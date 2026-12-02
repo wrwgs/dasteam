@@ -12,7 +12,9 @@ import tempfile
 import threading
 import unittest
 from dataclasses import replace
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from dasteam.adapters.codex import WS_MAGIC, wake_codex_thread
@@ -292,6 +294,38 @@ class TestPlatformAndAdapters(unittest.TestCase):
         codex_hooks = json.loads((fake_home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("hooks", codex_hooks)
         self.assertIn("Stop", codex_hooks["hooks"])
+
+    def test_top_header_fits_width_without_dropping_fields(self) -> None:
+        # Wide values: every header field must survive, each line within the terminal width.
+        m = HostMetrics(128, 128.0, 100.0, 0.0, 1024, 1024.0, 512.5, 511.5, 64.0, 32.0, 123.4, "critical", "b1", True,
+                        mem_free_gib=100.4, mem_cache_gib=200.0, mem_slab_gib=320.0, mem_headroom_gib=192.5)
+        fields = ["dasteam top [container]", "CPU 100% busy (128c, runq=1024)", "MEM 100/1024G slab 320",
+                  "SWAP 123.4 MiB/s [critical]"]
+        for width, n_header in ((140, 1), (110, 2), (60, 2), (40, 4)):
+            with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((width, 40))):
+                frame = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: m),
+                                     topics=["team-t"])
+            lines = frame.splitlines()
+            header = lines[: lines.index("-" * min(width, 120))]
+            self.assertEqual(len(header), n_header, (width, header))
+            for f in fields:
+                self.assertIn(f, frame, width)
+            self.assertTrue(all(len(ln) <= width for ln in lines), width)
+        # Normal pressure shows no tag; without a slab counter memory is free/total.
+        quiet = replace(m, pressure_level="normal", mem_slab_gib=None, mem_headroom_gib=512.5)
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((110, 40))):
+            header = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: quiet),
+                                  topics=["team-t"]).splitlines()[0]
+        self.assertTrue(header.endswith("| MEM 100/1024G | SWAP 123.4 MiB/s"), header)
+        # This VM's shape under pressure fits 110 columns on one line.
+        vm = HostMetrics(30, 30.0, 87.0, 13.0, 18, 78.5, 48.0, 30.5, 8.0, 1.0, 16.5, "critical", "b1", True,
+                         mem_free_gib=0.4, mem_cache_gib=9.0, mem_slab_gib=32.0, mem_headroom_gib=16.0)
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((110, 40))):
+            header = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: vm),
+                                  topics=["team-t"]).splitlines()[0]
+        self.assertEqual(
+            header, "dasteam top [container] | CPU 87% busy (30c, runq=18) | MEM 0/78G slab 32 | SWAP 16.5 MiB/s [critical]"
+        )
 
     def test_shared_prefix_install_across_containers(self) -> None:
         import subprocess
