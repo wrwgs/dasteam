@@ -74,8 +74,10 @@ class TeamMonitor:
         fired: list[dict[str, Any]] = []
         ts = now_ts()
 
-        # 1. Overdue unacked tasks
-        for task in self.store.overdue_tasks():
+        # 1. Overdue unacked tasks (+ auto-resolve cleared ack_overdue alerts)
+        overdue = self.store.overdue_tasks()
+        overdue_keys = {f"ack_overdue:task:{t['id']}" for t in overdue}
+        for task in overdue:
             age_m = int((ts - float(task["created_at"])) / 60.0)
             a = self._emit_alert(
                 kind="ack_overdue",
@@ -92,10 +94,12 @@ class TeamMonitor:
 
         # 2. Active top-level sessions missing a live listener past grace period
         roster = self.store.who(topic=self.topic, include_all=False)
+        healthy_agents: set[str] = set()
         for member in roster:
             if "." in member["agent_key"]:
                 continue  # sub-agents don't require persistent listeners
             if member["state"] == "done" or member["listening"]:
+                healthy_agents.add(member["agent_key"])
                 continue
             if float(member["age_s"]) >= self.listener_grace_s:
                 t_notify = self.topic or (member["topics"][0] if member["topics"] else None)
@@ -110,6 +114,14 @@ class TeamMonitor:
                     agent=member["agent_key"],
                 )
                 fired.append(a)
+
+        # Auto-resolve alerts whose underlying condition has cleared
+        for open_a in self.store.list_alerts(open_only=True, limit=200):
+            akind = open_a.get("kind")
+            if akind in ("listener_dead", "stop_hook_giveup") and open_a.get("agent") in healthy_agents:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "ack_overdue" and open_a.get("dedup_key") not in overdue_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
 
         # 3. Portable host memory floor alert (replaces broken Linux-only mem-watchdog)
         m = self.sampler.sample(0.0)

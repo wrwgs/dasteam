@@ -104,8 +104,11 @@ def build_parser() -> StrictMetaParser:
     pal.add_argument("--resolve", type=int, help="resolve alert ID")
 
     # install
-    pin = sub.add_parser("install", help="install skills & Stop hooks for Claude, Codex, and/or agy")
-    pin.add_argument("--cli", action="append", choices=("claude", "codex", "agy", "all"), default=[])
+    pin = sub.add_parser("install", help="install tools, skills & Stop hooks (supports shared --prefix)")
+    pin.add_argument("--prefix", help="shared installation point (<prefix>/{bin,lib,skills}; or $DASTEAM_PREFIX)")
+    pin.add_argument("--bin-dir", help="directory to symlink dasteam/msg/queue into (e.g. ~/.local/bin)")
+    pin.add_argument("--editable", action="store_true", help="symlink <prefix> to this repo checkout instead of copying")
+    pin.add_argument("--cli", action="append", choices=("claude", "codex", "agy", "all", "none"), default=[])
     pin.add_argument("--dry-run", action="store_true")
 
     return p
@@ -151,8 +154,22 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "install":
-            targets = args.cli or ["all"]
-            actions = install_cli_integrations(targets, dry_run=args.dry_run)
+            if "none" in args.cli:
+                targets: list[str] = []
+            elif args.cli:
+                targets = args.cli
+            elif args.prefix and not args.bin_dir:
+                # Staging a shared prefix alone defaults to staging only unless --cli is passed
+                targets = []
+            else:
+                targets = ["all"]
+            actions = install_cli_integrations(
+                targets,
+                prefix=args.prefix,
+                bin_dir=args.bin_dir,
+                editable=args.editable,
+                dry_run=args.dry_run,
+            )
             for a in actions:
                 print(a)
             return 0

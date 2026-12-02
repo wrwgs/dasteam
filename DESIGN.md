@@ -1,39 +1,39 @@
 # dasteam Design
 
-> Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient architecture for **`msg`**, **`queue`** (formerly `vq`/`vq2`), CLI integrations (**Claude Code**, **Codex**, **agy**), and their consolidated skills.
+> Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient architecture for **`msg`**, **`queue`**, CLI integrations (**Claude Code**, **Codex**, **agy**), and their consolidated skills.
 
 ---
 
 ## 1. Overview & Design Goals
 
-**dasteam** provides a unified multi-agent mailbox (`msg`), DAG job scheduler (`queue`), CLI adapter layer, and skill set for running collaborative agent teams.
+**dasteam** provides a unified multi-agent mailbox (`msg`), manifest-driven DAG job scheduler (`queue`), CLI adapter layer, and skill set for running collaborative agent teams.
 
 ### Core Objectives
-1. **Platform & deployment independence**: Run identically on **macOS** and **Linux**, both **natively** (no container required) and **in containers** (single container, multi-container shared Linux VM volume, or hybrid Mac host ↔ Linux containers). Zero GNU-only userland or Linux-only `/proc` hard dependencies.
+1. **Platform & deployment independence**: Run identically on **macOS** and **Linux**, both **natively** (no container required) and **in containers** (single container, multi-container shared Linux VM volume, or hybrid host ↔ containers). Zero GNU-only userland or Linux-only `/proc` hard dependencies.
 2. **Minimize agent token cost — including cold prompt-cache penalties**:
-   - Eliminate periodic idle wakes (e.g., 20-minute `wait --timeout` re-arms that hit after ~5-minute prompt-cache expiry and trigger full uncached context re-prefills).
+   - Eliminate periodic idle wakes (e.g., 20-minute wait timeouts that fire after ~5-minute prompt-cache expiry and trigger full uncached context re-prefills).
    - Move liveness heartbeats, Codex root wakeups, stall detection, queue polling, and machine-load sampling out of LLM turns into deterministic OS processes.
-   - Replace chatter-heavy patterns (ACK mail floods, `QUEUED` announcements, `--all` wake storms, double-reading bodies) with structured state transitions and compact-by-default CLI output.
-3. **Structured data organization with query operations**: Replace flat-directory `.md`/dotfile sprawl (up to 18k+ top-level files per topic) with a **SQLite (WAL + FTS5) database** for structured state and fast, token-budgeted queries, while keeping large artifacts and logs as immutable files on disk.
-4. **Manifest-parameterized `queue` scheduler**: Rename `vq`/`vq2` to **`queue`**, decouple it completely from Verex, and parameterize it via a declarative **Project Queue Manifest** (`queue.toml`) plus a streamlined **Job Manifest**, while retaining `vq2`'s proven scheduling, online memory learning, and containment guarantees.
+   - Replace chatter-heavy patterns (reply-all ACK floods, status announcements, broadcast/CC wake storms, double-reading bodies) with structured state transitions and compact-by-default CLI output.
+3. **Structured data organization with query operations**: Use a **SQLite (WAL + FTS5) database** for structured state and fast, token-budgeted queries, while keeping large artifacts and logs as immutable files on disk.
+4. **Manifest-parameterized `queue` scheduler**: Parameterize project workflows via a declarative **Project Queue Manifest** (`queue.toml`) plus an ad-hoc **Job Manifest**, combining DAG sharding, write-set locking, hierarchical fair-share scheduling, online memory learning, and process containment.
 5. **First-class Claude Code, Codex, and agy support**: Unify session binding, zero-token wakeup, Stop hooks, and skill/hook installation behind a clean CLI adapter layer.
 
 ---
 
-## 2. Empirical Motivation
+## 2. Design Drivers
 
-Analysis of prior multi-agent production sessions (~125,000 files, 10.1 GB across three weeks) directly shaped each mechanism:
+Measured data from a sample three-week multi-agent production workload (6–10 concurrent top-level agents, ~100–280 short-lived subagents, ~125,000 files / 10.1 GB across active topics) surfaced concrete bottlenecks that directly shape `dasteam`:
 
-| Area | Observed Bottleneck | Prior Root Cause | dasteam Design |
-|---|---|---|---|
-| **Idle cold-cache burn** | `msg wait --timeout 1200` woke every idle agent 3×/hr; manager woke 6×/hr (`10m` timer); `lead-check.py` fired 45 idle turns. | Timeout exits refreshed `.msg-alive-*`; liveness ran in LLM turns. | In-process heartbeats inside indefinite `msg wait` + non-LLM `dasteam monitor`. **0 idle LLM turns/hr.** |
-| **Codex listener tax** | 6+ Codex leads ran dedicated Sol LLM subagents looping `write_stdin` ≤60s (≥60 turns/hr, hitting spend caps; double-ingesting messages). | Codex lacks native idle wake from background shell commands. | Zero-token OS watcher (`dasteam watch --cli codex`) calling Codex's Unix control socket (`turn/start`) directly. |
-| **Chatter & wake storms** | In `perf-11-29` (45h): 5,245 msgs, **32.9% non-substantive chatter** (**4,271 wasted wakes**), incl. 528 pure `-ACK-` msgs (1,350 wakes) and 499 ceremony msgs (`QUEUED`/`LAUNCH`/`PING`). Peak: 575 msgs/hr. Banning `--all` for non-managers cut wakes/hr by **57.3%**. | No structured ACK/task state; no queue-completion hooks; `--all` and multi-CC overuse. | Non-waking `msg ack`, structured `tasks`, `queue submit --notify`, wake classes (`urgent`/`normal`/`fyi`), cold-context deferral, burst coalescing. |
-| **Flat-file scaling & corruption** | `verex-plain-values`: **18,314 top-level files** (101,991 total, 9.19 GB); `.msg-seen-sonja` hit **329 KB / 13,036 lines** with **240 duplicates**; **366 stale `.msg-alive-*` dotfiles**; every heartbeat bumped dir `mtime`, scanning 18k files every 2s. | Flat topic folder mixing messages, artifacts, unlocked seen lists, and presence dotfiles. | SQLite WAL + FTS5 with monotonic integer `seq`, O(1) dual cursors, DB-backed `sessions`/`listeners`, separate `artifacts/` tree. |
-| **Silent CLI/flag bugs** | **64 broken messages** where invented flags (`--cc`, `--subject`, `--body`, `--re`) were written silently into message bodies; typo `--topic` auto-created orphan dirs; inconsistent name casing. | Loose Bash arg parsing; implicit dir creation. | Strict parser (1-line error, exit 64), canonical case-insensitive names, explicit `msg topic create`. |
-| **Platform lock-in & bugs** | `bin/msg` used GNU `find -printf`, `stat -c`, `date +%s%N`, `xargs -d`, Bash 4 `mapfile`, `/proc/*`; `vq2` had a **1024× `ru_maxrss` bug** on macOS; `team-listener-watchdog` failed across containers; `mem-watchdog --kill` had a `NameError` (`root` undefined). | Ad-hoc Linux OrbStack container scripts. | Python 3.11+ package with `platform.metrics` & `platform.containment` (macOS + Linux, cgroup v2 + POSIX). |
-| **Queue scaling & isolation** | `jobs/` grew unboundedly (`O(all_time)` globs); `audit.log` unrotated (~45 MB/day); `VQ2_TARGET` drifted between wrapper and CLI; explicit `mem_cap` allowed a 51.46 GiB runaway; unauthorized `HOLD`s; Verex strings in `bin/vq2`. | Single 3,695-LOC script with ~500 LOC of `vq1` legacy baggage and env-var config. | Modular `queue` package, SQLite-backed jobs/history, unified config, bounded `mem_cap_gib`, named `pools` (incl. `exclusive`), project `queue.toml`. |
-| **Verbose outputs & skill bloat** | `vq show` dumped 100–150 lines; `vq list` dumped 15–40 lines of share tables; `submit` spammed 5–30 stderr `note:` lines; 4–6 shell calls per build; active skills totaled ~20.4 KB (+22 KB dead `SKILL.prev.md`). | Diagnostic defaults; multi-step workflows; duplicated prose. | Compact-by-default CLI, 1-call `queue run <recipe> --wait`, stdin manifests, slim ~6.9 KB total skills (~2.4 KB per primary `SKILL.md`). |
+| Challenge | Sample Workload Evidence | dasteam Solution |
+|---|---|---|
+| **Cold prompt-cache burn** | A 20-minute wait timeout wakes every idle agent 3×/hr after prompt-cache TTL (~5 min) expires; a 10-minute manager liveness timer adds 6×/hr (and a 3-min check loop fired 45 idle turns) — forcing full uncached prefills on 50k–200k-token contexts for no-op turns. | Indefinite `msg wait` with in-process heartbeats + non-LLM `dasteam monitor`. **0 idle LLM turns/hr.** |
+| **Codex wakeup overhead** | Dedicated LLM listener subagents looping ≤60s polls burned ≥60 LLM turns/hr per session, hit spend caps, and double-ingested every message. | Zero-token OS watcher (`dasteam watch --cli codex`) calling Codex's Unix control socket (`turn/start`) directly. |
+| **Chatter & wake storms** | In one 45-hour sprint (5,245 messages, peaking at 575/hr): **32.9%** were non-substantive chatter (**4,271 wasted wakes**), including 528 pure ACK messages (1,350 wakes) and 499 ceremony notices (`QUEUED`/`LAUNCH`/`PING`). Restricting broadcast/all-traffic listening cut wakes/hr by **57.3%** immediately. | Non-waking `msg ack`, structured `tasks`, `queue --notify`, wake classes (`urgent`/`normal`/`fyi`), cold-context deferral, burst coalescing. |
+| **Flat-file scaling** | A single flat topic directory grew to **18,314 top-level files** (101,991 total, 9.19 GB); one append-only seen file hit **329 KB / 13,036 lines** with **240 duplicate entries** from concurrent unlocked appends; **366 stale presence dotfiles** bumped directory `mtime` on every heartbeat, triggering full directory scans every 2s. | SQLite WAL + FTS5 with monotonic integer `seq`, O(1) dual cursors, DB-backed `sessions`/`listeners`, and separate `artifacts/` storage. |
+| **CLI parsing & topic drift** | **64 broken messages** resulted from unknown flags (`--cc`, `--subject`, `--body`, `--re`) being silently written into message bodies; a single typo in `--topic` silently created an orphan topic; mixed casing split identities across queries. | Strict parser (1-line error, exit 64), canonical case-insensitive names, explicit `msg topic create`. |
+| **Cross-OS & container gaps** | GNU-only userland (`find -printf`, `stat -c`, `date +%s%N`, `xargs -d`), Linux `/proc`, container-local `pgrep`, and Linux vs. macOS `ru_maxrss` unit differences (KiB vs. bytes — a 1024× mismatch) break portability and cross-container visibility. | Python 3.11+ package with pluggable `platform.metrics` & `platform.containment` (macOS + Linux, cgroup v2 + POSIX). |
+| **Resource contention & OOMs** | Uncoordinated runs held 51 GiB outside the scheduler; omitting swap from private-memory accounting hid zram pressure until host exhaustion; monolithic jobs with raised caps reached 51.5 GiB; casual queue holds stalled the whole team; unarchived job files scaled `O(all_time)`. | Online measured memory learning (incl. swap/compressed footprint), active host floor + per-shard cap enforcement, hierarchical fair-share, named `pools` (incl. `exclusive`), SQLite-backed jobs/history, and project `queue.toml`. |
+| **Output & prompt bloat** | Verbose multi-line status/show dumps (100–150 lines/call), 4–6 shell calls per build/test run, and >20 KB of overlapping skill prose inflated context on every turn. | Compact-by-default CLI, 1-call `queue run <recipe> --wait`, stdin manifests, and lean skills with on-demand references (~2.4–2.5 KB per primary `SKILL.md`). |
 
 ---
 
@@ -48,8 +48,13 @@ Analysis of prior multi-agent production sessions (~125,000 files, 10.1 GB acros
 ```
 dasteam/
 ├── DESIGN.md                    # This architecture reference
-├── README.md                    # Quickstart & install guide
+├── README.md                    # Quickstart & usage guide
+├── LICENSE                      # Apache-2.0
 ├── pyproject.toml
+├── bin/
+│   ├── dasteam                  # Portable live-checkout launchers (no venv required)
+│   ├── msg
+│   └── queue
 ├── src/dasteam/
 │   ├── __init__.py
 │   ├── config.py                # DASTEAM_HOME / DASTEAM_URL, config.toml, virtiofs/NFS guard, path maps
@@ -63,7 +68,7 @@ dasteam/
 │   │   ├── metrics.py           # Portable CPU/RAM/swap/footprint (Linux /proc + cgroup v2, macOS vm_stat/sysctl/ri_phys_footprint)
 │   │   └── containment.py       # Auto-selected Linux cgroup v2 or POSIX process-group containment & reaping
 │   ├── msg/
-│   │   ├── service.py           # Token-budgeted formatting, wait_for_mail() coalescing/heartbeat, v1 export/import
+│   │   ├── service.py           # Token-budgeted formatting, wait_for_mail() coalescing/heartbeat, Markdown export
 │   │   └── cli.py               # Compact-by-default `msg` CLI with strict flag validation
 │   ├── queue/
 │   │   ├── manifest.py          # Job Manifest validator (JSON/TOML), DAG/write-set checks, build-root detection
@@ -93,8 +98,6 @@ dasteam/
 │       ├── SKILL.md             # Unified queue + portable non-queue load sizing (2.5 KB)
 │       └── references/
 │           └── queue-toml.md    # Authoring reference for project queue.toml (3.1 KB)
-├── examples/
-│   └── verex-queue.toml         # Reference project queue.toml manifest for Verex
 └── tests/
     ├── test_store_and_msg.py
     ├── test_queue.py
@@ -120,7 +123,7 @@ dasteam/
 - **`message_artifacts`**: `(message_id, path, sha256, size_bytes, kind)` referencing files under `ArtifactStore`.
 - **`cursors`**: Dual O(1) watermarks per `(agent, topic)`: `last_seq` (actionable messages) and `last_fyi_seq` (passive `fyi`/`cc`/peer messages). Advancing `last_seq` on an urgent wake never silently drops unread passive messages.
 - **`tasks`**: Structured ownership board (`id`, `topic`, `title`, `owner`, `assigner`, `priority`, `state` in `assigned|acked|in_progress|blocked|done|cancelled`, `ack_due_at`, `summary`).
-- **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role, topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`. Eliminates `pgrep` and `.msg-alive-*` dotfiles.
+- **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role, topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`.
 - **`stop_hook_state`**: Per-session Stop-hook block chain state (`blocks`, `prev_unread`, `prev_listener`, `updated_at`, expires after 600s).
 - **`jobs`**, **`shards`**, **`shard_history`**, **`queue_meta`**: Full queue state, per-shard telemetry/attempts, learned resource history, and dispatcher metadata (`dispatcher_lease`, `accounts`, `hold`, `last_tick`).
 - **`alerts`**: Deduplicated operational alerts (`ack_overdue`, `listener_dead`, `stop_hook_giveup`, `mem_kill`, `swap_thrash`, `queue_hold`, `host_low_mem`, `codex_wake_failed`).
@@ -143,7 +146,7 @@ dasteam install --cli all
 
 # 2. Create the team topic and start background services (0 LLM tokens)
 msg topic create perf-sprint --desc "Solver performance sprint"
-queue serve --queue verex --file /path/to/verex/queue.toml &
+queue serve --queue myproj --file /path/to/myproj/queue.toml &
 dasteam monitor --manager Hermes --topic perf-sprint &
 
 # Optional (only when bridging Mac host <-> Linux containers over localhost):
@@ -158,7 +161,7 @@ The owner opens three terminals (or containers) and starts each CLI with a one-l
    ```bash
    msg join --as Priam --topic perf-sprint
    dasteam watch --cli codex --as Priam --topic perf-sprint &   # 0-token OS watcher (wakes Codex via UDS)
-   msg status "reviewing solver architecture & priorities"
+   msg status "reviewing architecture & priorities"
    ```
 2. **Claude Code — Manager (`Hermes`)**
    > *"You are Hermes and the manager on the team (topic: perf-sprint)."*
@@ -181,22 +184,22 @@ While idle, `msg wait` and `dasteam watch` refresh `listeners.heartbeat_at` ever
 
 **1. `Priam` (Lead) sets priority; `Hermes` (Manager) assigns `Hector` (Developer)**
 ```bash
-# Priam (Codex) sends an architecture decision (kind='decision' wakes Hermes immediately):
+# Priam (Codex) sends a design decision (kind='decision' wakes Hermes immediately):
 msg send --to Hermes --kind decision --status "prioritized cycle leak" \
-    "Prioritize solver cycle leak ahead of map-scaling sweep."
+    "Prioritize cycle leak fix ahead of map-scaling sweep."
 
 # Hermes (Claude) creates a tracked task for Hector (10-min ACK SLA monitored by dasteam monitor):
-msg task add --to Hector --title "Fix cycle leak in solver" --prio high --ack-min 10
+msg task add --to Hector --title "Fix cycle leak in engine" --prio high --ack-min 10
 # -> creates task #4 and sends msg #12 directly to Hector
 ```
 
-**2. `Hector` (`agy`) wakes, accepts silently, and runs builds via `queue`**
+**2. `Hector` (`agy`) wakes, accepts silently, and runs builds/tests via `queue`**
 Hector's background `msg wait` exits and prints msg `#12` inline (no double-read):
 ```bash
 # Non-waking ACK: marks task #4 -> acked and cancels Hermes's 10-min overdue timer without waking Hermes
 msg ack 12 "reproducing now"
 msg wait &                                                       # re-arm background listener
-msg status "implementing solver cycle-leak fix"
+msg status "implementing cycle-leak fix"
 
 # 1-call DAG execution (compiles queue.toml, runs DAG shards, prints 1-line verdict)
 queue run build --prio medium --wait
@@ -209,14 +212,14 @@ queue run e2e --param suite=verify --param names=cycle_test --wait
 msg send --to Priam --cc Hermes --kind review --re 12 --task 4 \
     --attach /tmp/cycle-fix.patch \
     --status "awaiting Priam review" \
-    "Solver cycle-leak fix + verify green (base abc1234)"
+    "Cycle-leak fix + verify green (base abc1234)"
 ```
 - **`Priam` (Codex)** is woken immediately by `dasteam watch` via Codex's Unix control socket (`turn/start`) with the compact summary and patch path/SHA-256.
 - **`Hermes` (Claude Code)** is **not woken** if its context is cold (>4 min idle) because `--cc` is passive `fyi`.
 - **Stop hook (`dasteam hook stop agy`)** verifies in ~10 ms that Hector has `unread == 0` and an active listener in `state.db` before allowing Hector's turn to finish.
 
 ### 5.4 Simulated Roster & Status Report by `Hermes` (Manager)
-When the owner asks Hermes *"Give me a team status"*, Hermes runs three compact queries (no file scanning):
+When the owner asks Hermes *"Give me a team status"*, Hermes runs three compact queries:
 ```bash
 msg who --topic perf-sprint
 msg task list --topic perf-sprint --state open
@@ -230,17 +233,17 @@ Priam               28s  listening [codex/warm]   reviewing cycle-fix.patch (#14
 Hermes               2s  listening [claude/warm]  managing perf-sprint backlog
 
 # msg task list --topic perf-sprint --state open
-#4  [acked       high  ] Hector         Fix cycle leak in solver
+#4  [acked       high  ] Hector         Fix cycle leak in engine
 #5  [in_progress medium] Priam          Draft map-scaling benchmark plan
 
 # queue list
-queue=verex | running=1 | cpu 6.4/21.6 | mem 58.2G avail (46.2G room)
-1202-050211-a91c  running   medium Hector         3/4 (R=1)    2m  verex:e2e
+queue=myproj | running=1 | cpu 6.4/21.6 | mem 58.2G avail (46.2G room)
+1202-050211-a91c  running   medium Hector         3/4 (R=1)    2m  myproj:e2e
 ```
 From those ~10 lines of structured output, Hermes gives the owner a concise status report:
 > **Team Roster & Status (`perf-sprint`)**
-> - **Priam** *(Lead · Codex · listening)* — Reviewing Hector's solver cycle-leak patch (`#14`, SHA-256 verified) while drafting the map-scaling benchmark plan (`task #5`, medium).
-> - **Hector** *(Developer · agy · listening)* — Fixed the solver cycle leak (`task #4`, high, acked); core build green and E2E verify job `1202-050211-a91c` at 3/4 shards (2m elapsed).
+> - **Priam** *(Lead · Codex · listening)* — Reviewing Hector's cycle-leak patch (`#14`, SHA-256 verified) while drafting the map-scaling benchmark plan (`task #5`, medium).
+> - **Hector** *(Developer · agy · listening)* — Fixed the cycle leak (`task #4`, high, acked); core build green and E2E verify job `1202-050211-a91c` at 3/4 shards (2m elapsed).
 > - **Hermes** *(Manager · Claude Code · listening)* — Monitoring backlog; 0 open SLA alerts, queue healthy (`58.2G` available RAM, `6.4/21.6` CPU).
 > - **Decisions / Blockers:** None pending owner input.
 
@@ -253,13 +256,13 @@ Because long-running sessions carry 50k–200k tokens of context, avoiding unnec
 | Optimization | Implementation |
 |---|---|
 | **Zero idle re-arm prefills** | `msg wait` defaults to `--timeout 0` (indefinite) and refreshes `listeners.heartbeat_at` every 20s in-process without updating `last_turn_at` or exiting. Idle agents stay asleep with **0 LLM turns/hr** while appearing `listening` in `msg who`. |
-| **Zero-token Codex wake watcher** | `dasteam watch --cli codex` waits in Python (0 tokens) and wakes the Codex root thread directly via Unix control socket (`turn/start`) only on actionable mail, retiring the 60-turns/hr Sol LLM subagent. |
+| **Zero-token Codex wake watcher** | `dasteam watch --cli codex` waits in Python (0 tokens) and wakes the Codex root thread directly via Unix control socket (`turn/start`) only on actionable mail. |
 | **Burst coalescing + cold-context deferral** | `msg wait` debounces rapid bursts (`--debounce 2s`, max `5s`) into 1 wake. `sessions.last_turn_at` tracks cache warmth (`cache_warm_s = 240s`). When cold, `--cc`, `--fyi`, and non-escalated manager-observed peer mail remain passive (readable via `msg check --fyi` or `msg digest`) while direct `normal`/`urgent` mail and escalated kinds (`decision`, `block`, `land`, `alert`, `escalate`) wake immediately. (`--wake-all` opts out.) |
 | **Non-waking `msg ack` & `tasks`** | `msg ack <id> [note]` records receipt and transitions any linked `assigned` task to `acked` without waking the assigner or manager. |
-| **Queue-to-mail auto-notifications** | `queue run/submit --notify <agent> [--on-fail-only]` posts one compact completion/failure message when a job finishes, eliminating `QUEUED` mail and `queue list` polling loops. |
-| **Non-LLM monitor & load helper** | `dasteam monitor` runs ACK-overdue, listener-dead, and host-memory checks in Python and wakes managers only on deduplicated breaches. `dasteam load --tier <prio>` replaces manual `vmstat`/`free` loops with a 1-line portable answer. |
+| **Queue-to-mail auto-notifications** | `queue run/submit --notify <agent> [--on-fail-only]` posts one compact completion/failure message when a job finishes, eliminating status mail and `queue list` polling loops. |
+| **Non-LLM monitor & load helper** | `dasteam monitor` runs ACK-overdue, listener-dead, and host-memory checks in Python and wakes managers only on deduplicated breaches. `dasteam load --tier <prio>` replaces manual host-load polling with a 1-line portable answer. |
 | **Token-budgeted delivery (no double-reads)** | `msg wait`/`msg check` prints full bodies inline when batch ≤ 2 KB and ≤ 3 messages (agent never re-reads); above that threshold, prints compact 1-line headlines so the agent pulls selectively via `msg read <id...>`. |
-| **Compact-by-default CLIs & slim skills** | Session-bound `--as`/`--topic`, 1-line strict errors, 1-call `queue run <recipe> --wait`, brief-by-default `queue show`, and consolidated skills totaling ~6.9 KB. |
+| **Compact-by-default CLIs & slim skills** | Session-bound `--as`/`--topic`, 1-line strict errors, 1-call `queue run <recipe> --wait`, brief-by-default `queue show`, and lean skills with on-demand references. |
 
 ---
 
@@ -282,7 +285,7 @@ msg search "<fts5-query>" [--from A] [--kind K] [--since 24h] [--limit 15] [--fu
 msg task   add|update|list ...
 msg who    [NAME] [--since 12h] [--all]
 msg digest [--since 1h] [--limit 25]
-msg export --out DIR   /   msg import-v1 <v1-handoff-dir> [--name T] [--limit N]
+msg export --out DIR
 ```
 
 *(Global flags `--as`, `--topic`, `--session`, `--home`, `--url`, `--json` precede the subcommand; `--as` and `--topic` auto-resolve from session binding.)*
@@ -299,11 +302,11 @@ msg export --out DIR   /   msg import-v1 <v1-handoff-dir> [--name T] [--limit N]
    - `[nodes.<id>]`: Static DAG nodes with `after`, `cmd`, `cwd`, `outputs`, `cores`, `expected_s`, `long`, `pools`. Compiling any node or recipe automatically pulls its transitive `after` closure.
    - `[generators.<id>]`: Dynamic shard generator commands accepting `--param k=v` and splicing emitted shards into the DAG after prerequisite nodes.
    - `[recipes.<name>]`: Named 1-call workflows (`queue run build --wait`, `queue run e2e --param suite=verify`).
-   - See [examples/verex-queue.toml](file:///home/wrw/work/dasteam/examples/verex-queue.toml) for a complete project definition.
+   - Full authoring specification: [skills/queue/references/queue-toml.md](skills/queue/references/queue-toml.md).
 2. **Ad-hoc Job Manifest (JSON or TOML, file or stdin `-`)**:
    - Top-level `env` and `defaults` inherited by all shards.
-   - Drops ignored `peak_gib`; enforces `long_step_s` (300s) against both declared `expected_s` and learned `History` median wall time.
-   - First-class `timeout_s` (exit `124`), bounded `mem_cap_gib` (capped by `max_shard_mem_cap_gib`), `always: true` cleanup shards, and named `pools` (e.g. `pools = { exclusive = 1 }` for quiet benchmarks instead of unauthorized `HOLD`s).
+   - Ignores untrusted RAM declarations; enforces `long_step_s` (300s) against both declared `expected_s` and learned `History` median wall time.
+   - First-class `timeout_s` (exit `124`), bounded `mem_cap_gib` (capped by `max_shard_mem_cap_gib`), `always: true` cleanup shards, and named `pools` (e.g. `pools = { exclusive = 1 }` for quiet benchmarks instead of holding the queue).
 
 ### 8.2 Pure 4-Stage Scheduler & Containment
 - **Online `History` learning**: Reserves memory strictly from measured anonymous/private peaks (`exact` max of last 20 within 7d, +25% if `<10` runs → `family` ≥3 runs → global p95 floor 2 GiB → cold default 4 GiB).
@@ -334,9 +337,11 @@ msg export --out DIR   /   msg import-v1 <v1-handoff-dir> [--name T] [--limit N]
 - **`CgroupV2Backend`**: Auto-selected on Linux when a writable delegated cgroup v2 subtree is available (exact `memory.current`, kernel `memory.max` + `memory.oom.group=1`, atomic `cgroup.kill=1`).
 - **`PosixPgidBackend`**: Used on macOS and unprivileged Linux containers (`start_new_session=True`, `pgid` + process tree tracking without requiring macOS `environ()`, optional Linux `QUEUE_TOKEN` orphan check, `killpg(SIGTERM)` → grace → `SIGKILL`).
 
-### Deployment Topologies
+### Deployment Topologies & Shared Installation Point
 1. **Native macOS / Linux**: Direct SQLite WAL at `~/.local/share/dasteam/state.db`.
-2. **Multi-container (shared Linux VM volume)**: `DASTEAM_HOME=/path/on/vm/volume/dasteam` — direct SQLite WAL across containers sharing one kernel.
+2. **Multi-container (shared Linux VM volume)**:
+   - **Shared runtime state**: `DASTEAM_HOME=/path/on/vm/volume/state/dasteam` — direct SQLite WAL across containers sharing one kernel.
+   - **Shared live checkout or `--prefix`**: Every container links directly to one shared checkout via `/path/to/shared/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all` (e.g. in `on-start.sh`), symlinking `~/.local/bin/{dasteam,msg,queue}`, CLI skill directories, and Stop hooks straight to the shared repo so live edits to tools and skills take effect immediately across all containers (preserving any shared config symlinks in place). A decoupled standalone copy is also supported via `--prefix <dir>`.
 3. **Hybrid Mac host ↔ Linux containers**: `dasteam daemon --host 127.0.0.1 --port 7742` on the DB-owning side; `DASTEAM_URL=http://127.0.0.1:7742` + `path_maps` on the remote/host side.
 
 ---

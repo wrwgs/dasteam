@@ -705,6 +705,17 @@ class LocalStore:
             # Refresh session heartbeat (NOT last_turn_at — waiting does not warm prompt cache!)
             if sid_fk:
                 conn.execute("UPDATE sessions SET heartbeat_at = ? WHERE session_id = ?", (ts, sid_fk))
+            # Auto-resolve open listener_dead / stop_hook_giveup alerts now that this agent is listening again
+            conn.execute(
+                """
+                UPDATE alerts
+                SET resolved_at = ?
+                WHERE resolved_at IS NULL AND agent = ? AND kind IN ('listener_dead', 'stop_hook_giveup')
+                """,
+                (ts, agent_key),
+            )
+            # Prune long-dead listener rows from crashed/SIGKILLed processes
+            conn.execute("DELETE FROM listeners WHERE heartbeat_at < ?", (ts - 600.0,))
             return {
                 "listener_id": listener_id,
                 "agent": agent_key,
@@ -860,6 +871,50 @@ class LocalStore:
                 "last_turn_at": sd["last_turn_at"],
                 "cache_warm": (ts - sd["last_turn_at"]) <= self.config.cache_warm_s,
             }
+
+        # Include agents with a live listener (e.g. `dasteam watch` started before `msg join`)
+        missing_listeners = {
+            ag: llist for ag, llist in live_listeners_by_agent.items() if ag not in by_agent
+        }
+        if missing_listeners:
+            with self._tx(write=False) as conn:
+                for ag, llist in missing_listeners.items():
+                    if name_key and ag != name_key:
+                        continue
+                    freshest = max(llist, key=lambda x: x["heartbeat_at"])
+                    ltopics = list(freshest["topics"])
+                    if topic_slug and topic_slug not in ltopics:
+                        continue
+                    disp_row = conn.execute(
+                        """
+                        SELECT recipient_disp AS disp, acked_at AS t FROM message_recipients
+                        WHERE recipient = ? AND acked_at IS NOT NULL
+                        UNION ALL
+                        SELECT sender_disp AS disp, created_at AS t FROM messages
+                        WHERE sender = ?
+                        ORDER BY t DESC LIMIT 1
+                        """,
+                        (ag, ag),
+                    ).fetchone()
+                    disp = disp_row["disp"] if disp_row else ag
+                    last_t = float(disp_row["t"]) if (disp_row and disp_row["t"]) else float(freshest["started_at"])
+                    cli = "codex" if str(freshest["listener_id"]).startswith("codex-watch-") else "script"
+                    age = max(0.0, ts - float(freshest["heartbeat_at"]))
+                    by_agent[ag] = {
+                        "agent": disp,
+                        "agent_key": ag,
+                        "cli": cli,
+                        "role": "manager" if freshest.get("mode") == "manager" else "member",
+                        "host": freshest["host"],
+                        "topics": ltopics,
+                        "state": "listening",
+                        "listening": True,
+                        "status": "(listener active)",
+                        "age_s": round(age, 1),
+                        "heartbeat_at": freshest["heartbeat_at"],
+                        "last_turn_at": last_t,
+                        "cache_warm": (ts - last_t) <= self.config.cache_warm_s,
+                    }
 
         return sorted(by_agent.values(), key=lambda x: x["heartbeat_at"], reverse=True)
 
@@ -1119,6 +1174,10 @@ class LocalStore:
                 )
                 if cur.rowcount > 0:
                     task_acked = mrow["task_id"]
+                    conn.execute(
+                        "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
+                        (ts, f"ack_overdue:task:{mrow['task_id']}"),
+                    )
             if session_id:
                 conn.execute(
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE session_id = ?",
@@ -1435,20 +1494,32 @@ class LocalStore:
         with self._tx(write=False) as conn:
             rows = conn.execute(
                 """
+                WITH threads AS (
+                    SELECT
+                        thread_id,
+                        COUNT(*) AS msg_count,
+                        MIN(id) AS first_id,
+                        MAX(id) AS last_id,
+                        MAX(created_at) AS last_at
+                    FROM messages
+                    WHERE topic = ? AND created_at >= ?
+                    GROUP BY thread_id
+                    ORDER BY last_at DESC
+                    LIMIT ?
+                )
                 SELECT
-                    m.thread_id,
-                    COUNT(*) AS msg_count,
-                    MIN(m.id) AS first_id,
-                    MAX(m.id) AS last_id,
-                    MAX(m.created_at) AS last_at,
-                    (SELECT subject FROM messages WHERE id = m.thread_id) AS subject,
-                    (SELECT sender_disp FROM messages WHERE id = MAX(m.id)) AS last_sender,
-                    (SELECT kind FROM messages WHERE id = MAX(m.id)) AS last_kind
-                FROM messages m
-                WHERE m.topic = ? AND m.created_at >= ?
-                GROUP BY m.thread_id
-                ORDER BY last_at DESC
-                LIMIT ?
+                    t.thread_id,
+                    t.msg_count,
+                    t.first_id,
+                    t.last_id,
+                    t.last_at,
+                    root.subject AS subject,
+                    lastm.sender_disp AS last_sender,
+                    lastm.kind AS last_kind
+                FROM threads t
+                JOIN messages root ON root.id = t.thread_id
+                JOIN messages lastm ON lastm.id = t.last_id
+                ORDER BY t.last_at DESC
                 """,
                 (slug, cutoff, max(1, min(int(limit), 100))),
             ).fetchall()
@@ -1552,6 +1623,11 @@ class LocalStore:
             cur = conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", params)
             if cur.rowcount == 0:
                 raise UsageError(f"task #{task_id} not found")
+            if state is not None and state.strip().lower() != "assigned":
+                conn.execute(
+                    "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
+                    (ts, f"ack_overdue:task:{int(task_id)}"),
+                )
             return dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
 
     def list_tasks(

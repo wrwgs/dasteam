@@ -80,6 +80,20 @@ class TestStoreAndMsg(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0]["id"], r1["id"])
 
+        # Digest (CTE query without aggregate-in-subquery)
+        dig = self.store.digest(topic="sprint-1", since_s=3600.0)
+        self.assertEqual(len(dig), 1)
+        self.assertEqual(dig[0]["msg_count"], 2)
+        self.assertEqual(dig[0]["last_sender"], "Bob")
+        self.assertEqual(dig[0]["last_kind"], "result")
+
+        # Listener-only agent (without `msg join`) still appears in `who()`
+        self.store.register_listener(
+            listener_id="codex-watch-test-1", agent="Aeneas", topics=["sprint-1"], pid=1
+        )
+        roster = self.store.who(topic="sprint-1", include_all=True)
+        self.assertTrue(any(r["agent_key"] == "aeneas" and r["state"] == "listening" for r in roster))
+
     def test_cold_context_deferral_and_dual_cursors(self) -> None:
         self.store.create_topic("t1")
         self.store.join_session(session_id="s-mgr", agent="Lead", topics=["t1"], role="manager")

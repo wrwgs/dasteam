@@ -220,6 +220,14 @@ class TestPlatformAndAdapters(unittest.TestCase):
         fired2 = mon.check_once()
         self.assertTrue(all(a.get("deduplicated") for a in fired2))
 
+        # Once Dev1 registers a live listener and acks the task, both alerts auto-resolve!
+        self.store.register_listener(
+            listener_id="l-dev1", agent="Dev1", topics=["team-t"], session_id="s-dev", pid=os.getpid()
+        )
+        self.store.update_task(task_id=t["id"], state="acked")
+        mon.check_once()
+        self.assertEqual(self.store.list_alerts(open_only=True), [])
+
         # Top dashboard renders cleanly
         frame = render_frame(self.store, self.cfg, HostSampler(), topics=["team-t"])
         self.assertIn("dasteam top", frame)
@@ -236,6 +244,101 @@ class TestPlatformAndAdapters(unittest.TestCase):
         codex_hooks = json.loads((fake_home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("hooks", codex_hooks)
         self.assertIn("Stop", codex_hooks["hooks"])
+
+    def test_shared_prefix_install_across_containers(self) -> None:
+        import subprocess
+
+        shared_prefix = Path(self.tmp.name) / "shared-tools" / "dasteam"
+        # 1. Stage shared prefix once (standalone copy, no repo needed at runtime)
+        actions = install_cli_integrations([], prefix=shared_prefix)
+        self.assertTrue((shared_prefix / "bin" / "dasteam").is_file())
+        self.assertTrue((shared_prefix / "bin" / "msg").is_file())
+        self.assertTrue((shared_prefix / "bin" / "queue").is_file())
+        self.assertTrue((shared_prefix / "skills" / "team" / "SKILL.md").is_file())
+        self.assertTrue((shared_prefix / "skills" / "queue" / "references" / "queue-toml.md").is_file())
+        self.assertGreaterEqual(len(actions), 5)
+
+        # 2. Verify launchers execute cleanly with empty PYTHONPATH
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        for tool in ("dasteam", "msg", "queue"):
+            proc = subprocess.run(
+                [str(shared_prefix / "bin" / tool), "--help"],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, f"{tool} failed: {proc.stderr}")
+
+        # 3. Simulate a container wiring itself to the shared prefix (with symlinked shared settings.json)
+        container_home = Path(self.tmp.name) / "container-home"
+        shared_claude_cfg = Path(self.tmp.name) / "shared-claude-settings.json"
+        shared_claude_cfg.write_text("{}\n", encoding="utf-8")
+        (container_home / ".claude").mkdir(parents=True)
+        (container_home / ".claude" / "settings.json").symlink_to(shared_claude_cfg)
+        container_bin = container_home / ".local" / "bin"
+
+        proc2 = subprocess.run(
+            [
+                str(shared_prefix / "bin" / "dasteam"),
+                "install",
+                "--bin-dir",
+                str(container_bin),
+                "--cli",
+                "all",
+            ],
+            env={**clean_env, "HOME": str(container_home)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
+        # Binaries & skills point to shared_prefix
+        self.assertEqual((container_bin / "msg").resolve(), (shared_prefix / "bin" / "msg").resolve())
+        self.assertEqual(
+            (container_home / ".claude" / "skills" / "team").resolve(),
+            (shared_prefix / "skills" / "team").resolve(),
+        )
+        self.assertEqual(
+            (container_home / ".gemini" / "config" / "skills" / "queue").resolve(),
+            (shared_prefix / "skills" / "queue").resolve(),
+        )
+        # Symlinked settings.json was preserved and updated through the symlink
+        self.assertTrue((container_home / ".claude" / "settings.json").is_symlink())
+        claude_cfg = json.loads(shared_claude_cfg.read_text(encoding="utf-8"))
+        cmd = claude_cfg["hooks"]["Stop"][0]["hooks"][0]["command"]
+        self.assertEqual(cmd, f"{shared_prefix.resolve() / 'bin' / 'dasteam'} hook stop claude")
+
+    def test_live_shared_checkout_install(self) -> None:
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parents[1]
+        container_home = Path(self.tmp.name) / "live-home"
+        container_bin = container_home / ".local" / "bin"
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        clean_env["HOME"] = str(container_home)
+
+        proc = subprocess.run(
+            [str(repo_root / "bin" / "dasteam"), "install", "--bin-dir", str(container_bin), "--cli", "all"],
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Symlinks point directly into the live shared repo checkout (edits take effect immediately!)
+        self.assertEqual((container_bin / "msg").resolve(), (repo_root / "bin" / "msg").resolve())
+        self.assertEqual(
+            (container_home / ".claude" / "skills" / "team").resolve(),
+            (repo_root / "skills" / "team").resolve(),
+        )
+        self.assertEqual(
+            (container_home / ".codex" / "skills" / "queue").resolve(),
+            (repo_root / "skills" / "queue").resolve(),
+        )
+        # Running linked binary directly works without PYTHONPATH
+        proc2 = subprocess.run([str(container_bin / "msg"), "--help"], env=clean_env, capture_output=True, text=True)
+        self.assertEqual(proc2.returncode, 0, proc2.stderr)
 
 
 if __name__ == "__main__":

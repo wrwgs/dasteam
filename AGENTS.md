@@ -1,0 +1,32 @@
+# AGENTS.md
+
+Guidance for coding agents working in `dasteam`. See [DESIGN.md](DESIGN.md) for the full architecture and [README.md](README.md) for user-facing usage.
+
+## Live-Linked Caution
+Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and Stop hooks **directly to this checkout**. Edits to `src/dasteam/`, `bin/`, or `skills/` take effect immediately across running sessions. Never test against the live `$DASTEAM_HOME` database — always use a temporary directory (`--home` or `tempfile.TemporaryDirectory()`).
+
+## Repository Map
+- `bin/{dasteam,msg,queue}` — portable Python 3 live-checkout launchers (no venv / `PYTHONPATH` required).
+- `src/dasteam/store/` — SQLite WAL + FTS5 `LocalStore` (`db.py`), HTTP/UDS `RemoteStore` (`client.py`), `ArtifactStore` (`artifacts.py`).
+- `src/dasteam/platform/` — macOS + Linux + container-aware `metrics.py` and cgroup v2 / POSIX `containment.py`.
+- `src/dasteam/msg/` — mailbox service (`wait_for_mail` in-process heartbeats, burst coalescing, cold-context deferral) & CLI.
+- `src/dasteam/queue/` — `queue.toml` (`graph.py`), Job Manifest (`manifest.py`), pure 4-stage `scheduler.py`, two-phase `runner.py`, `dispatcher.py`, & CLI.
+- `src/dasteam/daemon/` — optional HTTP+SSE bridge (`server.py`), non-LLM SLA/memory `monitor.py`, zero-token Codex `watch.py`.
+- `src/dasteam/adapters/` — Claude Code, Codex (RFC 6455 WS over Unix socket), and `agy` session detection, Stop hook (`stop_hook.py`), and `install.py`.
+- `src/dasteam/tui/top.py` — portable live dashboard.
+- `skills/{team,queue}/` — lean generic agent skills (`SKILL.md` + on-demand `references/`).
+
+## Design Invariants (Do Not Break)
+1. **Zero mandatory third-party deps:** Python 3.11+ stdlib only (`sqlite3` with FTS5, `tomllib`, `http.server`, `ctypes`, etc.). `psutil` is strictly optional with stdlib/OS fallbacks.
+2. **Cross-platform & container-independent:** Support macOS and Linux, native and containerized. Never introduce GNU-only shell tools or unguarded `/proc` calls; isolate OS logic in `src/dasteam/platform/`. Remember `ru_maxrss` is bytes on macOS vs. KiB on Linux, and macOS SIP restricts reading other processes' `environ()`.
+3. **Project-agnostic core & docs:** Never hardcode project-specific repo paths, tool names, or queue names into `src/dasteam/`, `skills/`, `README.md`, or `DESIGN.md`. Project workflows belong in each project's `queue.toml`.
+4. **Store & RPC contract:** Keep `assert_sqlite_safe_fs` guarding SQLite WAL off virtiofs/NFS. Every public `LocalStore` method must accept and return plain JSON-serializable values (and match `ALLOWED_RPC_METHODS` in `daemon/server.py` when exposed) so `RemoteStore` remains a drop-in proxy. Preserve dual O(1) cursors (`last_seq`, `last_fyi_seq`) and FTS5 sync triggers.
+5. **Token & cold-cache efficiency:** Never reintroduce periodic idle LLM wake timeouts or LLM polling loops. Keep CLI outputs compact by default, strict 1-line usage errors (`EX_USAGE = 64`), non-waking `msg ack`, auto-resolving monitor alerts, and lean `SKILL.md` files (put authoring specs in `references/`).
+6. **Stop-hook & CLI adapter safety:** `dasteam hook stop <cli>` must stay fast (<500 ms), strictly fail-open (exit 0 on any error), honor `DASTEAM_STOP_HOOK=off`, never inject untrusted message bodies into hook reasons, and preserve CLI schemas (`decision: "block"` for Claude/Codex, `decision: "continue"` + `{"mailbox-stop": {"Stop": [...]}}` for `agy`). `install.py` must write through config symlinks (`_write_json_preserving_symlink`) so shared configs stay shared.
+
+## Verification
+Run the full test suite with strict warnings before committing:
+```bash
+PYTHONPATH=src python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest discover -s tests -v
+```
+For CLI changes, also smoke-test `bin/dasteam`, `bin/msg`, and `bin/queue` with `PYTHONPATH` unset.

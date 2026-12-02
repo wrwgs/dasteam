@@ -2,16 +2,27 @@
 
 Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient multi-agent coordination mailbox (`msg`), manifest-parameterized DAG job queue (`queue`), and CLI integration toolkit for **Claude Code**, **Codex**, and **Antigravity (`agy`)**.
 
-See [DESIGN.md](DESIGN.md) for the complete architecture and empirical rationale.
+See [DESIGN.md](DESIGN.md) for the complete architecture.
 
 ## Install
 
-```bash
-# Editable install via uv or pip (Python 3.11+, zero mandatory deps; optional psutil for fast metrics)
-uv tool install --editable .[metrics]
-# or: pip install -e ".[metrics]"
+### Live shared checkout (recommended for containers & native dev)
+Clone `dasteam` once on a shared volume (or on macOS/Linux) and link every container (e.g., in `on-start.sh`) straight to it. Editing `src/dasteam/` or `skills/` takes effect immediately across all containers with zero reinstall step:
 
-# Wire skills (team + queue) and Stop hooks for Claude, Codex, and agy
+```bash
+/path/to/shared/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
+```
+
+This symlinks `~/.local/bin/{dasteam,msg,queue}`, Claude/Codex/agy skills (`team` and `queue`), and Stop hooks directly to the shared checkout (preserving any shared config symlinks such as `~/.claude/settings.json` or `~/.codex/hooks.json`).
+
+### Decoupled shared prefix or standard Python install
+```bash
+# Optional: stage a standalone copy into a shared prefix (decoupled from any git working tree)
+/path/to/dasteam/bin/dasteam install --prefix /path/to/shared/tools/dasteam
+/path/to/shared/tools/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
+
+# Or install as a Python tool on a single machine (Python 3.11+, zero mandatory deps; optional psutil)
+uv tool install --editable .[metrics]
 dasteam install --cli all
 ```
 
@@ -31,7 +42,7 @@ msg task add --to Bob --title "Fix parser" --prio high
 ### 2. Job Queue (`queue`)
 ```bash
 # Start dispatcher (one per queue)
-queue serve --queue verex --file examples/verex-queue.toml
+queue serve --queue myproj --file /path/to/myproj/queue.toml
 
 # 1-call recipe run from queue.toml
 queue run build --wait
@@ -48,7 +59,7 @@ queue submit --manifest - --notify Alice --on-fail-only < job.json
 
 ### 4. Zero-Token Watchers & Utilities
 ```bash
-dasteam watch --cli codex --as Codex --topic sprint-1   # replaces Codex Sol LLM listener
+dasteam watch --cli codex --as Codex --topic sprint-1   # zero-token Codex root wake watcher
 dasteam monitor --manager Lead --topic sprint-1         # non-LLM SLA/ACK/stall/memory monitor
 dasteam load --tier medium                              # portable 1-line concurrency helper
 dasteam top                                             # portable live dashboard
@@ -58,10 +69,10 @@ dasteam top                                             # portable live dashboar
 
 Once `dasteam install --cli all` has wired the `team` and `queue` skills and Stop hooks, you start the shared services once and launch each agent CLI in its own terminal (or container).
 
-**Step 1 — Start the topic, build queue, and SLA monitor (Terminal 0):**
+**Step 1 — Start the topic, job queue, and SLA monitor (Terminal 0):**
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"
-queue serve --queue verex --file /path/to/verex/queue.toml &
+queue serve --queue myproj --file /path/to/myproj/queue.toml &
 dasteam monitor --manager Hermes --topic perf-sprint &
 dasteam top                                             # optional live dashboard
 ```

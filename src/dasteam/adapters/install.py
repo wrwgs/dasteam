@@ -1,41 +1,175 @@
-"""Cross-platform installer (`dasteam install`) wiring skills & Stop hooks for Claude, Codex, and agy."""
+"""Cross-platform & shared-prefix installer (`dasteam install`).
+
+Supports a single shared installation point (`--prefix` / `$DASTEAM_PREFIX`) across
+containers or hosts:
+  <prefix>/
+    lib/dasteam/    (copied package, or symlink to repo src/dasteam with --editable)
+    skills/{team,queue}/
+    bin/{dasteam,msg,queue}   (portable Python 3 launchers — no compiled venv binaries)
+
+Each container (or native home) then links `~/.local/bin/*`, CLI skills, and Stop hooks
+to `<prefix>` via `<prefix>/bin/dasteam install --bin-dir ~/.local/bin --cli all`.
+"""
 
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import stat
 import sys
 from pathlib import Path
 from typing import Any
 
 from ..util import atomic_write_text
 
+LAUNCHERS: dict[str, tuple[str, str]] = {
+    "dasteam": ("dasteam.cli", "main"),
+    "msg": ("dasteam.msg.cli", "main"),
+    "queue": ("dasteam.queue.cli", "main"),
+}
 
-def _repo_skills_dir() -> Path:
-    # Works from editable source tree or installed package
-    here = Path(__file__).resolve()
-    for parent in here.parents:
+SKILL_NAMES: tuple[str, ...] = ("team", "queue")
+
+
+def _find_source_roots() -> tuple[Path, Path]:
+    """Locate (pkg_parent_dir, skills_dir) from either a repo checkout or a shared <prefix>."""
+    pkg_dir = Path(__file__).resolve().parents[1]  # .../dasteam
+    lib_root = pkg_dir.parent                      # .../src or .../<prefix>/lib
+    for parent in (lib_root, *lib_root.parents):
         cand = parent / "skills"
         if (cand / "team" / "SKILL.md").is_file():
-            return cand
+            return lib_root, cand
     raise FileNotFoundError("could not locate dasteam skills/ directory")
 
 
-def _dasteam_bin() -> str:
-    found = shutil.which("dasteam")
-    if found:
-        return found
-    return f"{sys.executable} -m dasteam.cli"
+def _detect_running_prefix() -> Path | None:
+    """Detect shared install root from either `<repo>/src/dasteam` (live checkout) or `<prefix>/lib/dasteam`."""
+    pkg_dir = Path(__file__).resolve().parents[1]
+    parent_dir = pkg_dir.parent
+    if parent_dir.name in ("lib", "src"):
+        root = parent_dir.parent
+        if (root / "bin" / "dasteam").exists() and (root / "skills").is_dir():
+            return root
+    return None
+
+
+def _render_launcher(module: str, func: str) -> str:
+    return (
+        "#!/usr/bin/env python3\n"
+        '"""Portable dasteam shared-prefix launcher."""\n'
+        "import sys\n"
+        "from pathlib import Path\n"
+        "PREFIX = Path(__file__).resolve().parent.parent\n"
+        "LIB = PREFIX / 'lib'\n"
+        "if str(LIB) not in sys.path:\n"
+        "    sys.path.insert(0, str(LIB))\n"
+        f"from {module} import {func}\n"
+        f"if __name__ == '__main__':\n"
+        f"    {func}()\n"
+    )
+
+
+def _sync_tree_or_link(src: Path, dst: Path, *, editable: bool, dry_run: bool) -> str:
+    src_res = src.resolve()
+    if editable:
+        if dst.is_symlink() and dst.resolve() == src_res:
+            return f"already linked {dst} -> {src_res}"
+        if not dry_run:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            elif dst.is_dir():
+                shutil.rmtree(dst)
+            dst.symlink_to(src_res)
+        return f"linked {dst} -> {src_res}"
+
+    if not dry_run:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(f".{dst.name}.tmp.{os.getpid()}")
+        if tmp.exists() or tmp.is_symlink():
+            shutil.rmtree(tmp) if tmp.is_dir() and not tmp.is_symlink() else tmp.unlink()
+        shutil.copytree(
+            src_res,
+            tmp,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        tmp.replace(dst)
+    return f"copied {src_res} -> {dst}"
+
+
+def stage_shared_prefix(
+    prefix: Path,
+    *,
+    editable: bool = False,
+    dry_run: bool = False,
+) -> list[str]:
+    """Populate/update a shared installation point `<prefix>/{lib,skills,bin}`."""
+    prefix = prefix.expanduser().resolve()
+    lib_root, src_skills = _find_source_roots()
+    src_pkg = lib_root / "dasteam"
+    actions: list[str] = []
+
+    dst_pkg = prefix / "lib" / "dasteam"
+    dst_skills = prefix / "skills"
+    dst_bin = prefix / "bin"
+
+    # Avoid self-overwriting if invoked directly from the same prefix
+    if dst_pkg.resolve(strict=False) != src_pkg.resolve():
+        actions.append("pkg: " + _sync_tree_or_link(src_pkg, dst_pkg, editable=editable, dry_run=dry_run))
+    else:
+        actions.append(f"pkg: already at {dst_pkg}")
+
+    if dst_skills.resolve(strict=False) != src_skills.resolve():
+        actions.append("skills: " + _sync_tree_or_link(src_skills, dst_skills, editable=editable, dry_run=dry_run))
+    else:
+        actions.append(f"skills: already at {dst_skills}")
+
+    if not dry_run:
+        dst_bin.mkdir(parents=True, exist_ok=True)
+    for name, (mod, fn) in LAUNCHERS.items():
+        lp = dst_bin / name
+        content = _render_launcher(mod, fn)
+        if not dry_run:
+            atomic_write_text(lp, content)
+            mode = lp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            lp.chmod(mode)
+        actions.append(f"bin {name}: {lp}")
+
+    return actions
+
+
+def _link_bins(bin_dir: Path, src_bin_dir: Path, *, dry_run: bool = False) -> list[str]:
+    actions: list[str] = []
+    bin_dir = bin_dir.expanduser()
+    if not dry_run:
+        bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in LAUNCHERS:
+        src = (src_bin_dir / name).resolve()
+        dst = bin_dir / name
+        if dst.resolve(strict=False) == src:
+            actions.append(f"bin {name}: already linked ({dst})")
+            continue
+        if not dry_run:
+            if dst.is_symlink() or dst.is_file():
+                dst.unlink()
+            dst.symlink_to(src)
+        actions.append(f"bin {name}: linked {dst} -> {src}")
+    return actions
 
 
 def _link_skills(target_skills_dir: Path, src_skills: Path, *, dry_run: bool = False) -> list[str]:
     actions: list[str] = []
     if not dry_run:
         target_skills_dir.mkdir(parents=True, exist_ok=True)
-    for name in ("team", "queue"):
-        src = src_skills / name
+    for name in SKILL_NAMES:
+        src = (src_skills / name).resolve()
         dst = target_skills_dir / name
-        if dst.is_symlink() and dst.resolve() == src.resolve():
+        if dst.is_symlink() and dst.resolve() == src:
             actions.append(f"skill {name}: already linked ({dst})")
             continue
         if not dry_run:
@@ -58,25 +192,48 @@ def _load_json(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _write_json_preserving_symlink(path: Path, data: dict[str, Any]) -> None:
+    """Write JSON atomically without replacing a shared config symlink with a local file."""
+    target = path.resolve(strict=False) if path.is_symlink() else path
+    atomic_write_text(target, json.dumps(data, indent=2) + "\n")
+
+
+def _upsert_stop_hook(
+    stop_list: list[Any],
+    *,
+    cli: str,
+    hook_cmd: str,
+    entry_name: str | None = None,
+) -> str:
+    """Insert or update the dasteam Stop hook in-place (avoids duplicates when switching to shared prefix)."""
+    suffix = f"hook stop {cli}"
+    for entry in stop_list:
+        if not isinstance(entry, dict):
+            continue
+        for h in entry.get("hooks") or []:
+            if isinstance(h, dict) and isinstance(h.get("command"), str):
+                cmd = h["command"]
+                if cmd == hook_cmd:
+                    return "unchanged"
+                if "dasteam" in cmd and cmd.rstrip().endswith(suffix):
+                    h["command"] = hook_cmd
+                    return "updated"
+    new_entry: dict[str, Any] = {"hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}]}
+    if entry_name:
+        new_entry = {"name": entry_name, **new_entry}
+    stop_list.append(new_entry)
+    return "added"
+
+
 def _install_claude(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
     actions = _link_skills(home / ".claude" / "skills", src_skills, dry_run=dry_run)
     settings_p = home / ".claude" / "settings.json"
     cfg = _load_json(settings_p)
-    hooks = cfg.setdefault("hooks", {})
-    stop_list = hooks.setdefault("Stop", [])
-    hook_cmd = f"{bin_cmd} hook stop claude"
-    already = any(
-        isinstance(e, dict)
-        and any(isinstance(h, dict) and h.get("command") == hook_cmd for h in (e.get("hooks") or []))
-        for e in stop_list
-    )
-    if not already:
-        stop_list.append({"hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}]})
-        if not dry_run:
-            atomic_write_text(settings_p, json.dumps(cfg, indent=2) + "\n")
-        actions.append(f"claude Stop hook added to {settings_p}")
-    else:
-        actions.append(f"claude Stop hook already present in {settings_p}")
+    stop_list = cfg.setdefault("hooks", {}).setdefault("Stop", [])
+    status = _upsert_stop_hook(stop_list, cli="claude", hook_cmd=f"{bin_cmd} hook stop claude")
+    if status != "unchanged" and not dry_run:
+        _write_json_preserving_symlink(settings_p, cfg)
+    actions.append(f"claude Stop hook {status} in {settings_p}")
     return actions
 
 
@@ -84,22 +241,11 @@ def _install_codex(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool 
     actions = _link_skills(home / ".codex" / "skills", src_skills, dry_run=dry_run)
     hooks_p = home / ".codex" / "hooks.json"
     cfg = _load_json(hooks_p)
-    # Codex requires top-level "hooks" wrapper
-    hooks = cfg.setdefault("hooks", {})
-    stop_list = hooks.setdefault("Stop", [])
-    hook_cmd = f"{bin_cmd} hook stop codex"
-    already = any(
-        isinstance(e, dict)
-        and any(isinstance(h, dict) and h.get("command") == hook_cmd for h in (e.get("hooks") or []))
-        for e in stop_list
-    )
-    if not already:
-        stop_list.append({"hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}]})
-        if not dry_run:
-            atomic_write_text(hooks_p, json.dumps(cfg, indent=2) + "\n")
-        actions.append(f"codex Stop hook added to {hooks_p}")
-    else:
-        actions.append(f"codex Stop hook already present in {hooks_p}")
+    stop_list = cfg.setdefault("hooks", {}).setdefault("Stop", [])
+    status = _upsert_stop_hook(stop_list, cli="codex", hook_cmd=f"{bin_cmd} hook stop codex")
+    if status != "unchanged" and not dry_run:
+        _write_json_preserving_symlink(hooks_p, cfg)
+    actions.append(f"codex Stop hook {status} in {hooks_p}")
     return actions
 
 
@@ -108,36 +254,71 @@ def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = 
     hooks_p = home / ".gemini" / "antigravity-cli" / "hooks.json"
     cfg = _load_json(hooks_p)
     hook_cmd = f"{bin_cmd} hook stop agy"
-    hooks_map = cfg.setdefault("hooks", {})
-    stop_list = hooks_map.setdefault("Stop", [])
-    already = any(
-        isinstance(e, dict)
-        and any(isinstance(h, dict) and h.get("command") == hook_cmd for h in (e.get("hooks") or []))
-        for e in stop_list
-    )
-    if not already:
-        stop_list.append(
-            {"name": "dasteam-mailbox-stop", "hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}]}
-        )
-        if not dry_run:
-            atomic_write_text(hooks_p, json.dumps(cfg, indent=2) + "\n")
-        actions.append(f"agy Stop hook added to {hooks_p}")
-    else:
-        actions.append(f"agy Stop hook already present in {hooks_p}")
+    group = cfg.setdefault("mailbox-stop", {})
+    if not isinstance(group, dict):
+        group = {}
+        cfg["mailbox-stop"] = group
+    stop_list = group.setdefault("Stop", [])
+    status = "added"
+    for h in stop_list:
+        if isinstance(h, dict) and isinstance(h.get("command"), str):
+            if h["command"] == hook_cmd:
+                status = "unchanged"
+                break
+            if ("dasteam" in h["command"] or "mailbox-stop-hook" in h["command"]) and h["command"].rstrip().endswith("agy"):
+                h["command"] = hook_cmd
+                status = "updated"
+                break
+    if status == "added":
+        stop_list.append({"type": "command", "command": hook_cmd, "timeout": 10})
+    if status != "unchanged" and not dry_run:
+        _write_json_preserving_symlink(hooks_p, cfg)
+    actions.append(f"agy Stop hook {status} in {hooks_p}")
     return actions
+
+
+def _resolve_dasteam_bin(prefix: Path | None) -> str:
+    if prefix is not None:
+        return str((prefix / "bin" / "dasteam").resolve())
+    found = shutil.which("dasteam")
+    if found:
+        return found
+    return f"{sys.executable} -m dasteam.cli"
 
 
 def install_cli_integrations(
     targets: list[str],
     *,
+    prefix: str | Path | None = None,
+    bin_dir: str | Path | None = None,
+    editable: bool = False,
     home_dir: Path | None = None,
     dry_run: bool = False,
 ) -> list[str]:
+    """Install/update optional shared `--prefix` and wire local bin links, skills, and Stop hooks."""
     home = (home_dir or Path.home()).expanduser()
-    src_skills = _repo_skills_dir()
-    bin_cmd = _dasteam_bin()
-    expanded = ["claude", "codex", "agy"] if "all" in targets else targets
     actions: list[str] = []
+
+    raw_prefix = prefix or os.environ.get("DASTEAM_PREFIX")
+    active_prefix: Path | None = None
+
+    if raw_prefix:
+        active_prefix = Path(raw_prefix).expanduser().resolve()
+        actions.extend(stage_shared_prefix(active_prefix, editable=editable, dry_run=dry_run))
+        src_skills = active_prefix / "skills"
+    else:
+        running_prefix = _detect_running_prefix()
+        if running_prefix is not None:
+            active_prefix = running_prefix
+            src_skills = running_prefix / "skills"
+        else:
+            _, src_skills = _find_source_roots()
+
+    if active_prefix is not None and bin_dir is not None:
+        actions.extend(_link_bins(Path(bin_dir), active_prefix / "bin", dry_run=dry_run))
+
+    bin_cmd = _resolve_dasteam_bin(active_prefix)
+    expanded = ["claude", "codex", "agy"] if "all" in targets else targets
     for t in expanded:
         if t == "claude":
             actions.extend(_install_claude(home, bin_cmd, src_skills, dry_run=dry_run))
