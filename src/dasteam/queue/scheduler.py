@@ -317,6 +317,27 @@ def _check_admission(
     return None
 
 
+def _fits_beside(
+    cand: CandidateShard,
+    held: CandidateShard,
+    *,
+    cpu_avail: float,
+    mem_room_gib: float,
+    running_pools: dict[str, int],
+    total_running_count: int,
+    cfg: QueueConfig,
+) -> bool:
+    """Whether `held` would still find its CPU, memory and pools with `cand` running."""
+    pools_after = dict(running_pools)
+    for name, need in (cand.spec.get("pools") or {}).items():
+        pools_after[name] = pools_after.get(name, 0) + need
+    return (
+        cand.need_cores + held.need_cores <= cpu_avail
+        and cand.bound_gib + held.bound_gib <= mem_room_gib
+        and _pool_conflict(held.spec.get("pools") or {}, pools_after, total_running_count + 1, cfg) is None
+    )
+
+
 def _at_job_cap(running_jobs: set[str], cfg: QueueConfig) -> bool:
     return cfg.job_cap is not None and len(running_jobs) >= cfg.job_cap
 
@@ -444,8 +465,8 @@ def plan(
         [c for c in pool_cands if (now - c.ready_at) >= cfg.aging_s],
         key=lambda c: c.ready_at,
     )
-    shadow_time: float | None = None
-    aged_reserved_writes: list[str] = []
+    held: CandidateShard | None = None
+    shadow_time = 0.0
     if aged:
         oldest = aged[0]
         why = _check_admission(
@@ -463,7 +484,7 @@ def plan(
         elif why in ("cpu", "mem", "writes"):
             # Establish an aged hold + EASY shadow time (earliest time current running finishes enough to fit)
             res.aged_hold_for = (oldest.job_id, oldest.shard_id)
-            aged_reserved_writes = list(oldest.spec.get("writes") or [])
+            held = oldest
             rem_times = sorted(r.remaining_s(now) for r in running)
             shadow_time = rem_times[0] if rem_times else 30.0
 
@@ -485,12 +506,22 @@ def plan(
             if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:
                 res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
                 continue
-            # If aged hold is active, only admit EASY backfill shards finishing before shadow_time without write conflict
-            if shadow_time is not None and (c.job_id, c.shard_id) != res.aged_hold_for:
-                if aged_reserved_writes and write_sets_overlap(c.spec.get("writes") or [], aged_reserved_writes):
+            # EASY backfill: under an aged hold, a shard starts only if it cannot delay the held one: it
+            # writes nothing the held shard writes, and it ends before shadow_time or leaves room for it.
+            if held is not None and (c.job_id, c.shard_id) != res.aged_hold_for:
+                held_writes = held.spec.get("writes") or []
+                if held_writes and write_sets_overlap(c.spec.get("writes") or [], held_writes):
                     res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
                     continue
-                if c.expected_s > shadow_time:
+                if c.expected_s > shadow_time and not _fits_beside(
+                    c,
+                    held,
+                    cpu_avail=cpu_avail,
+                    mem_room_gib=mem_room,
+                    running_pools=running_pools,
+                    total_running_count=running_count,
+                    cfg=cfg,
+                ):
                     res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold"
                     continue
             why = _check_admission(

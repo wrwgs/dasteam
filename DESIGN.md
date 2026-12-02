@@ -313,7 +313,7 @@ msg export --out DIR
 - **`Accounts` fair-share**: Hierarchical weighted fair-share (`team → class [6:3:1] → member`) over a 30-min rolling window with CPU overrun penalty after `ramp_s=30s`.
 - **Decomposed `plan()`**:
   1. Higher-priority class draining at the job cap, which is off unless `job_cap` is configured (`_stage1_jobcap_filter`).
-  2. Starvation aging (`aging_s=180s`, every `aging_every=10` dispatches), aged holds, and EASY shadow-time backfill.
+  2. Starvation aging (`aging_s=180s`, every `aging_every=10` dispatches), aged holds, and EASY backfill: under a hold, a shard starts only if it writes nothing the held shard writes, and it ends before the shadow time or leaves the held shard its CPU, memory and pools.
   3. Fair-share candidate selection with admission checks (CPU budget, memory headroom, write-set overlap, named `pools`).
   4. Wait reason attribution (`cpu`, `mem`, `writes`, `pool:*`, `jobcap`, `aged-hold`, `hold`).
 - **Crash-safe two-phase runner (`runner.py`)**: Atomic `O_EXCL` claim → 1-byte pipe-gated `_gate` exec → in-process `os.nice()` + containment attachment → timeout & portable `ru_maxrss_gib` measurement → survivor reaping → atomic receipt.
