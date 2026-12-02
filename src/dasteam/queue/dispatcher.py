@@ -182,7 +182,7 @@ class Dispatcher:
             "cwd": cand.spec["cwd"],
             "cores": cand.spec["cores"],
             "nice": self.qcfg.nice_by_prio.get(job["prio"], 12),
-            "timeout_s": cand.spec.get("timeout_s"),
+            "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "reap_grace_s": self.qcfg.reap_grace_s,
             "env": shard_env,
             "claim_path": str(claim_p),

@@ -363,6 +363,15 @@ def validate_manifest(
                 "split into shorter shards (30-90s) or declare 'long': '<reason>'"
             )
 
+        # The ceiling holds whatever the shard declares; only the queue's configuration lifts it
+        if eff_expected > qcfg.max_shard_s:
+            raise UsageError(
+                f"shard {sid}: expected duration {eff_expected:.0f}s exceeds the queue's ceiling of "
+                f"{qcfg.max_shard_s:.0f}s per shard; split it into shorter shards ('long' does not lift it)"
+            )
+        if timeout_s is not None and timeout_s > qcfg.max_shard_s:
+            warnings.append(f"shard {sid}: timeout_s={timeout_s:g} clamped to the ceiling {qcfg.max_shard_s:g}s")
+
         if expected_s < 30.0:
             warnings.append(f"shard {sid}: expected_s={expected_s:g}s (<30s)")
         elif expected_s > 90.0 and not long_reason:

@@ -305,7 +305,8 @@ msg export --out DIR
    - Full authoring specification: [skills/queue/references/queue-toml.md](skills/queue/references/queue-toml.md).
 2. **Ad-hoc Job Manifest (JSON or TOML, file or stdin `-`)**:
    - Top-level `env` and `defaults` inherited by all shards.
-   - Ignores untrusted RAM declarations; enforces `long_step_s` (300s) against both declared `expected_s` and learned `History` median wall time.
+   - Ignores untrusted RAM declarations; enforces `long_step_s` (300s) against both declared `expected_s` and learned `History` median wall time, and refuses any shard above the `max_shard_s` ceiling (600s).
+   - A hard per-shard wall-clock ceiling `max_shard_s` (600s): the dispatcher kills a shard there whatever it declares; only the queue's configuration raises it.
    - First-class `timeout_s` (exit `124`), bounded `mem_cap_gib` (capped by `max_shard_mem_cap_gib`), `always: true` cleanup shards, and named `pools` (e.g. `pools = { exclusive = 1 }` for quiet benchmarks instead of holding the queue).
 
 ### 8.2 Pure 4-Stage Scheduler & Containment
