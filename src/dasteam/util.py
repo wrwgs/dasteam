@@ -30,6 +30,14 @@ class UsageError(Exception):
     """CLI usage / validation error (exits with EX_USAGE=64)."""
 
 
+class StoreBusy(RuntimeError):
+    """The store stayed locked past its busy timeout; the operation did not happen.
+
+    Long-running loops (dispatcher, listeners, monitor, top) retry on their next
+    cycle instead of exiting.
+    """
+
+
 def validate_agent(name: str) -> tuple[str, str]:
     """Validate an agent name and return (canonical_lower, display_name)."""
     name = (name or "").strip()

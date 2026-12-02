@@ -70,6 +70,7 @@ def build_parser() -> StrictMetaParser:
     pm.add_argument("--topic", help="topic for manager alerts")
     pm.add_argument("--mem-alert-gib", type=float, default=6.0)
     pm.add_argument("--listener-grace", type=float, default=120.0)
+    pm.add_argument("--dispatcher-grace", type=float, default=60.0)
     pm.add_argument("--interval", type=float, default=30.0)
     pm.add_argument("--once", action="store_true")
 
@@ -205,6 +206,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 topic=args.topic,
                 mem_alert_gib=args.mem_alert_gib,
                 listener_grace_s=args.listener_grace,
+                dispatcher_grace_s=args.dispatcher_grace,
             )
             return mon.run(interval_s=args.interval, once=args.once)
 

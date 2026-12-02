@@ -109,7 +109,7 @@ dasteam/
 ## 4. Data Organization: SQLite Store, Query Operations & Artifact Separation
 
 ### 4.1 Storage Architecture & Cross-Kernel Safety
-- **Authoritative SQLite WAL + FTS5 database** (`<DASTEAM_HOME>/state.db`, `journal_mode=WAL`, `busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`).
+- **Authoritative SQLite WAL + FTS5 database** (`<DASTEAM_HOME>/state.db`, `journal_mode=WAL`, `busy_timeout=5000`, `synchronous=NORMAL`, `foreign_keys=ON`). Each `LocalStore` holds one idle anchor connection for its lifetime, so per-operation connections closing never trigger the exclusive-lock checkpoint-and-delete of the WAL; checkpoints run as passive autocheckpoints. A lock outlasting the busy timeout raises `StoreBusy` (HTTP 503 over the daemon), which long-running loops retry on their next cycle.
 - **Two transparent access modes behind one `Store` interface (`open_store()`)**:
   1. **Direct local mode (`LocalStore`, default)**: Native macOS, native Linux, and multi-container setups sharing a Linux VM-native volume (e.g. ext4 under one kernel) open `state.db` directly — **zero daemon required**.
   2. **Bridge / Daemon mode (`RemoteStore`, via `DASTEAM_URL=http://127.0.0.1:7742` or `unix:///path/to/dasteam.sock`)**: When bridging **Mac host ↔ Linux containers** (or remote SSH hosts), `dasteam daemon` runs on the side owning `state.db` and exposes `POST /rpc` (whitelisted store methods) + `GET /events` (SSE push).
@@ -126,7 +126,7 @@ dasteam/
 - **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role, topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`.
 - **`stop_hook_state`**: Per-session Stop-hook block chain state (`blocks`, `prev_unread`, `prev_listener`, `updated_at`, expires after 600s).
 - **`jobs`**, **`shards`**, **`shard_history`**, **`queue_meta`**: Full queue state, per-shard telemetry/attempts, learned resource history, and dispatcher metadata (`dispatcher_lease`, `accounts`, `hold`, `last_tick`).
-- **`alerts`**: Deduplicated operational alerts (`ack_overdue`, `listener_dead`, `stop_hook_giveup`, `mem_kill`, `swap_thrash`, `queue_hold`, `host_low_mem`, `codex_wake_failed`).
+- **`alerts`**: Deduplicated operational alerts (`ack_overdue`, `listener_dead`, `stop_hook_giveup`, `mem_kill`, `swap_thrash`, `queue_hold`, `host_low_mem`, `codex_wake_failed`, `dispatcher_dead`).
 
 ### 4.3 Built-In Query Operations & Artifact Portability
 - Compact query commands: `msg search`, `msg thread`, `msg tasks`, `msg digest`, `msg who`, `msg read`, `queue history`, and read-only `dasteam sql` (opens SQLite URI `?mode=ro` so mutations fail).

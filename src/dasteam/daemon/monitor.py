@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from typing import Any
 
@@ -9,7 +10,7 @@ from ..config import DasteamConfig
 from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import now_ts
+from ..util import StoreBusy, now_ts
 
 
 class TeamMonitor:
@@ -24,6 +25,7 @@ class TeamMonitor:
         topic: str | None = None,
         mem_alert_gib: float = 6.0,
         listener_grace_s: float = 120.0,
+        dispatcher_grace_s: float = 60.0,
     ) -> None:
         self.store = store
         self.config = config
@@ -31,6 +33,7 @@ class TeamMonitor:
         self.topic = topic
         self.mem_alert_gib = float(mem_alert_gib)
         self.listener_grace_s = float(listener_grace_s)
+        self.dispatcher_grace_s = float(dispatcher_grace_s)
         self.sampler = HostSampler()
         self._low_mem_streak = 0
 
@@ -115,6 +118,32 @@ class TeamMonitor:
                 )
                 fired.append(a)
 
+        # 3. Queues with active jobs whose dispatcher stopped renewing its lease. The
+        # dispatcher renews it every tick and deletes it on a clean exit, so a stale or
+        # missing lease means waiting jobs make no progress.
+        stalled_keys: set[str] = set()
+        for qname in self.store.active_queue_names():
+            lease = self.store.get_queue_meta(qname, "dispatcher_lease")
+            lease_t = float(lease["t"]) if lease else None
+            if lease_t is not None and ts - lease_t < self.dispatcher_grace_s:
+                continue
+            dedup_key = f"dispatcher_dead:{qname}:{int(lease_t) if lease_t is not None else 'none'}"
+            stalled_keys.add(dedup_key)
+            if lease is None:
+                detail = f"queue {qname!r} has active jobs but no dispatcher (start `queue serve`)"
+            else:
+                detail = (
+                    f"queue {qname!r} dispatcher (pid {lease.get('pid')} on {lease.get('host')}) "
+                    f"has not renewed its lease for {int(ts - float(lease_t))}s; jobs are not being scheduled"
+                )
+            fired.append(
+                self._emit_alert(
+                    kind="dispatcher_dead",
+                    dedup_key=dedup_key,
+                    detail=detail,
+                )
+            )
+
         # Auto-resolve alerts whose underlying condition has cleared
         for open_a in self.store.list_alerts(open_only=True, limit=200):
             akind = open_a.get("kind")
@@ -122,8 +151,10 @@ class TeamMonitor:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "ack_overdue" and open_a.get("dedup_key") not in overdue_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "dispatcher_dead" and open_a.get("dedup_key") not in stalled_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
 
-        # 3. Portable host memory floor alert (replaces broken Linux-only mem-watchdog)
+        # 4. Portable host memory floor alert (replaces broken Linux-only mem-watchdog)
         m = self.sampler.sample(0.0)
         if m.mem_avail_gib > 0 and m.mem_avail_gib < self.mem_alert_gib:
             self._low_mem_streak += 1
@@ -144,7 +175,12 @@ class TeamMonitor:
 
     def run(self, *, interval_s: float = 30.0, once: bool = False) -> int:
         while True:
-            self.check_once()
+            try:
+                self.check_once()
+            except StoreBusy as e:
+                if once:
+                    raise
+                print(f"dasteam monitor: store busy, retrying next check: {e}", file=sys.stderr, flush=True)
             if once:
                 return 0
             time.sleep(max(5.0, interval_s))

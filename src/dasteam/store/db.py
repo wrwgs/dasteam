@@ -8,6 +8,7 @@ import socket
 import sqlite3
 import time
 import uuid
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -18,6 +19,7 @@ from ..util import (
     VALID_PRIORITIES,
     VALID_QUEUE_PRIOS,
     VALID_TASK_STATES,
+    StoreBusy,
     UsageError,
     flatten_one_line,
     now_ts,
@@ -267,56 +269,91 @@ def _pid_alive_local(pid: int | None) -> bool:
         return False
 
 
+def _is_busy(e: BaseException) -> bool:
+    """SQLITE_BUSY / SQLITE_LOCKED, including their extended result codes."""
+    code = (getattr(e, "sqlite_errorcode", None) or 0) & 0xFF
+    return isinstance(e, sqlite3.OperationalError) and code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 class LocalStore:
     """Direct SQLite WAL store. All public methods take & return JSON-serializable values."""
 
     def __init__(self, config: DasteamConfig) -> None:
         self.config = config
         self.db_path = config.db_path
+        self.busy_timeout_s = 5.0
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         assert_sqlite_safe_fs(self.db_path, allow_unsafe=config.allow_unsafe_fs)
         self.artifacts = ArtifactStore(config)
-        self._init_db()
+        self._anchor = self._init_db()
+        # Closed on garbage collection or at interpreter exit, whichever comes first.
+        self._close_anchor = weakref.finalize(self, self._anchor.close)
+
+    def close(self) -> None:
+        """Release the anchor connection (see `_init_db`)."""
+        self._close_anchor()
 
     def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
         if readonly:
             uri = f"file:{self.db_path}?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+            conn = sqlite3.connect(uri, uri=True, timeout=self.busy_timeout_s, isolation_level=None)
         else:
-            conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+            conn = sqlite3.connect(str(self.db_path), timeout=self.busy_timeout_s, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute(f"PRAGMA busy_timeout = {int(self.busy_timeout_s * 1000)}")
         conn.execute("PRAGMA foreign_keys = ON")
         if not readonly:
-            conn.execute("PRAGMA journal_mode = WAL")
             conn.execute("PRAGMA synchronous = NORMAL")
         return conn
 
     @contextmanager
     def _tx(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
-        conn = self._connect(readonly=not write)
+        try:
+            conn = self._connect(readonly=not write)
+        except sqlite3.OperationalError as e:
+            if _is_busy(e):
+                raise StoreBusy(str(e)) from e
+            raise
         try:
             if write:
                 conn.execute("BEGIN IMMEDIATE")
             yield conn
             if write and conn.in_transaction:
                 conn.execute("COMMIT")
-        except BaseException:
+        except BaseException as e:
             if write and conn.in_transaction:
                 conn.execute("ROLLBACK")
+            if _is_busy(e):
+                raise StoreBusy(str(e)) from e
             raise
         finally:
             conn.close()
 
-    def _init_db(self) -> None:
-        conn = self._connect(readonly=False)
+    def _init_db(self) -> sqlite3.Connection:
+        """Create the schema and return the store's anchor connection.
+
+        The anchor stays open and idle for the store's lifetime. Closing the last
+        connection to a WAL database checkpoints it and deletes the WAL under an
+        exclusive lock, which stalls every other reader and writer, and the next
+        open must rebuild the WAL index. With per-operation connections that
+        happened whenever the database was momentarily idle; an open anchor in
+        any process prevents it, and checkpoints run as passive autocheckpoints
+        instead. WAL mode is persistent in the file, so it is set only here.
+        """
+        conn = sqlite3.connect(
+            str(self.db_path), timeout=5.0, isolation_level=None, check_same_thread=False
+        )
         try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA_SQL)
             ver = conn.execute("PRAGMA user_version").fetchone()[0]
             if ver < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        finally:
+        except BaseException:
             conn.close()
+            raise
+        return conn
 
     # ------------------------------------------------------------------
     # Topics
@@ -1818,6 +1855,14 @@ class LocalStore:
             ).fetchall()
             d["shards"] = [dict(s) for s in shards]
             return d
+
+    def active_queue_names(self) -> list[str]:
+        """Queues that have queued or running jobs."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT queue_name FROM jobs WHERE state IN ('queued', 'running') ORDER BY queue_name"
+            ).fetchall()
+            return [r["queue_name"] for r in rows]
 
     def list_jobs(
         self,

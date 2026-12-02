@@ -11,7 +11,7 @@
 
 ## Liveness without polling turns
 - Run `dasteam monitor --manager <Name> --topic <topic>` as a background OS process. Do **not** run periodic 10-minute LLM liveness loops.
-- React when `dasteam monitor` wakes you on `ack_overdue`, `listener_dead`, `stop_hook_giveup`, or `host_low_mem`. Check `dasteam top --once` or `dasteam alerts` for context.
+- React when `dasteam monitor` wakes you on `ack_overdue`, `listener_dead`, `stop_hook_giveup`, `host_low_mem`, or `dispatcher_dead` (restart `queue serve`). Check `dasteam top --once` or `dasteam alerts` for context.
 
 ## Safety & reporting
 - Quote soundness issues, regressions, vanished expected rejections, and owner decisions **verbatim** with message/artifact IDs.
