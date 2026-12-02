@@ -4,7 +4,7 @@ Cross-platform (**macOS** + **Linux**, **native** + **container**), token-effici
 
 Example of DasTeam dashboard:
 
-<img src="docs/dasteam-top.png" alt="DasTeam dashboard" width="75%">
+<img src="docs/dasteam-top.png" alt="DasTeam dashboard" width="100%">
 
 See [DESIGN.md](DESIGN.md) for the complete architecture.
 
