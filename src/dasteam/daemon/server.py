@@ -1,0 +1,238 @@
+"""Optional lightweight localhost HTTP/UDS bridge + SSE push broker (`dasteam daemon`).
+
+Enables safe Mac host <-> Linux container (or remote SSH) access to a single SQLite WAL store
+without ever placing SQLite on virtiofs/NFS.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import signal
+import socket
+import socketserver
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from ..config import DasteamConfig
+from ..store.db import LocalStore
+from ..util import UsageError, now_ts
+
+ALLOWED_RPC_METHODS = frozenset({
+    "create_topic",
+    "get_topic",
+    "list_topics",
+    "archive_topic",
+    "join_session",
+    "leave_session",
+    "get_session",
+    "update_status",
+    "touch_turn",
+    "register_listener",
+    "heartbeat_listener",
+    "unregister_listener",
+    "active_listeners",
+    "who",
+    "send_message",
+    "ack_message",
+    "unread",
+    "check_inbox",
+    "read_messages",
+    "get_thread",
+    "search_messages",
+    "recent_messages",
+    "digest",
+    "add_task",
+    "update_task",
+    "list_tasks",
+    "overdue_tasks",
+    "get_stop_hook_state",
+    "set_stop_hook_state",
+    "clear_stop_hook_state",
+    "create_alert",
+    "list_alerts",
+    "resolve_alert",
+    "submit_job",
+    "get_job",
+    "list_jobs",
+    "request_cancel",
+    "update_job_state",
+    "record_shard_history",
+    "load_shard_history",
+    "set_queue_meta",
+    "get_queue_meta",
+    "delete_queue_meta",
+    "query_sql",
+    "latest_event_id",
+})
+
+NOTIFY_METHODS = frozenset({
+    "send_message",
+    "ack_message",
+    "add_task",
+    "update_task",
+    "submit_job",
+    "update_job_state",
+    "request_cancel",
+    "create_alert",
+})
+
+
+class EventBroker:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subs: set[queue.Queue[dict[str, Any]]] = set()
+
+    def subscribe(self) -> queue.Queue[dict[str, Any]]:
+        q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=64)
+        with self._lock:
+            self._subs.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            self._subs.discard(q)
+
+    def publish(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            subs = list(self._subs)
+        for q in subs:
+            try:
+                q.put_nowait(event)
+            except queue.Full:
+                pass
+
+
+class _UnixThreadingHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _make_handler(store: LocalStore, broker: EventBroker) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass  # quiet by default
+
+        def _send_json(self, status: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body, default=str).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/health":
+                self._send_json(200, {"ok": True, "t": now_ts()})
+                return
+            if self.path == "/events":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                q = broker.subscribe()
+                try:
+                    self.wfile.write(b": connected\n\n")
+                    self.wfile.flush()
+                    while True:
+                        try:
+                            ev = q.get(timeout=15.0)
+                            payload = f"data: {json.dumps(ev)}\n\n".encode("utf-8")
+                            self.wfile.write(payload)
+                            self.wfile.flush()
+                        except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    pass
+                finally:
+                    broker.unsubscribe(q)
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if self.path != "/rpc":
+                self._send_json(404, {"error": "not found"})
+                return
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            try:
+                req = json.loads(raw.decode("utf-8"))
+                method = str(req.get("method", ""))
+                params = req.get("params") or {}
+                if method not in ALLOWED_RPC_METHODS:
+                    self._send_json(400, {"error": f"method not allowed: {method}"})
+                    return
+                fn = getattr(store, method)
+                result = fn(**params)
+                if method in NOTIFY_METHODS:
+                    broker.publish({"method": method, "t": now_ts()})
+                self._send_json(200, {"result": result})
+            except UsageError as e:
+                self._send_json(400, {"error": str(e), "error_type": "usage"})
+            except Exception as e:
+                self._send_json(500, {"error": str(e)})
+
+    return Handler
+
+
+def start_daemon(
+    config: DasteamConfig,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 7742,
+    unix_socket: str | Path | None = None,
+) -> tuple[Any, EventBroker]:
+    """Create & return a running-ready (server, broker) tuple (for CLI or background tests)."""
+    store = LocalStore(config)
+    broker = EventBroker()
+    handler = _make_handler(store, broker)
+    if unix_socket:
+        sp = Path(unix_socket).expanduser()
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        if sp.exists():
+            sp.unlink()
+        srv: Any = _UnixThreadingHTTPServer(str(sp), handler)
+        os.chmod(sp, 0o600)
+    else:
+        ThreadingHTTPServer.allow_reuse_address = True
+        srv = ThreadingHTTPServer((host, int(port)), handler)
+    return srv, broker
+
+
+def serve_daemon(
+    config: DasteamConfig,
+    *,
+    host: str = "127.0.0.1",
+    port: int = 7742,
+    unix_socket: str | Path | None = None,
+) -> int:
+    srv, _ = start_daemon(config, host=host, port=port, unix_socket=unix_socket)
+    target = f"unix://{unix_socket}" if unix_socket else f"http://{host}:{port}"
+    print(f"dasteam daemon listening on {target} (db={config.db_path})", flush=True)
+
+    def _shutdown(_sig: int, _frame: Any) -> None:
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    try:
+        signal.signal(signal.SIGTERM, _shutdown)
+        signal.signal(signal.SIGINT, _shutdown)
+    except ValueError:
+        pass
+
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    finally:
+        srv.server_close()
+        if unix_socket and Path(unix_socket).exists():
+            try:
+                Path(unix_socket).unlink()
+            except OSError:
+                pass
+    return 0

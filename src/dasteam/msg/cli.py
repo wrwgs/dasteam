@@ -1,0 +1,703 @@
+"""Compact-by-default `msg` CLI with strict flag validation and session binding."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, NoReturn
+
+from ..adapters.base import detect_cli_session
+from ..config import DasteamConfig, load_config
+from ..store.client import open_store
+from ..store.db import LocalStore
+from ..util import (
+    EX_USAGE,
+    UsageError,
+    fmt_age,
+    fmt_ts,
+    now_ts,
+    parse_duration,
+)
+from .service import (
+    export_topic_markdown,
+    format_delivery_batch,
+    format_message_full,
+    format_message_headline,
+    import_v1_topic,
+    wait_for_mail,
+)
+
+
+class StrictParser(argparse.ArgumentParser):
+    """Emits a crisp 1-line error (never a 35-line usage dump) and exits 64."""
+
+    def error(self, message: str) -> NoReturn:
+        hint = ""
+        if "--body" in message:
+            hint = " (pass body via stdin or positional text)"
+        elif "--subject" in message and "unrecognized" in message:
+            hint = " (use -s/--subject on `msg send`)"
+        elif "--reply-to" in message:
+            hint = " (use --re <msg-id>)"
+        print(f"msg: {message}{hint}", file=sys.stderr)
+        raise SystemExit(EX_USAGE)
+
+
+def _local_state_file(config: DasteamConfig) -> Path:
+    return config.home / "last_session.json"
+
+
+def _save_local_default(config: DasteamConfig, agent: str, topics: list[str], role: str) -> None:
+    try:
+        p = _local_state_file(config)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({"agent": agent, "topics": topics, "role": role}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _load_local_default(config: DasteamConfig) -> dict[str, Any]:
+    try:
+        p = _local_state_file(config)
+        if p.is_file():
+            return json.loads(p.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return {}
+
+
+def _resolve_identity(
+    store: Any,
+    config: DasteamConfig,
+    args: argparse.Namespace,
+    *,
+    require_agent: bool = True,
+    require_topic: bool = True,
+) -> tuple[str | None, list[str], str | None, str]:
+    """Resolve (agent, topics, session_id, role) from explicit flags -> session DB -> env -> local fallback."""
+    ctx = detect_cli_session()
+    session_id = getattr(args, "session", None) or ctx.session_id
+    sess = store.get_session(session_id=session_id) if session_id else None
+
+    agent = getattr(args, "agent", None) or os.environ.get("DASTEAM_AS")
+    if not agent and sess:
+        agent = sess["agent_disp"]
+
+    topics: list[str] = list(getattr(args, "topic", None) or [])
+    if not topics and os.environ.get("DASTEAM_TOPIC"):
+        topics = [t.strip() for t in os.environ["DASTEAM_TOPIC"].split(",") if t.strip()]
+    if not topics and sess and sess.get("topics"):
+        topics = list(sess["topics"])
+
+    role = (sess.get("role") if sess else None) or "member"
+
+    if not agent or not topics:
+        loc = _load_local_default(config)
+        if not agent and loc.get("agent"):
+            agent = loc["agent"]
+        if not topics and loc.get("topics"):
+            topics = list(loc["topics"])
+        if not sess and loc.get("role"):
+            role = loc["role"]
+
+    if require_agent and not agent:
+        raise UsageError("identity unknown; pass --as NAME or run `msg join --as NAME --topic T`")
+    if require_topic and not topics:
+        raise UsageError("topic unknown; pass --topic T or run `msg join --as NAME --topic T`")
+    return agent, topics, session_id, role
+
+
+def _split_csv(values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for v in values or []:
+        for item in v.split(","):
+            s = item.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def build_parser() -> StrictParser:
+    p = StrictParser(prog="msg", description="dasteam compact agent mailbox")
+    p.add_argument("--as", dest="agent", help="sender/reader identity")
+    p.add_argument("--topic", "-t", action="append", help="topic name (repeatable)")
+    p.add_argument("--session", help="override CLI session ID")
+    p.add_argument("--home", help="override DASTEAM_HOME")
+    p.add_argument("--url", help="override DASTEAM_URL daemon endpoint")
+    p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # topic
+    pt = sub.add_parser("topic", help="manage topics")
+    pt_sub = pt.add_subparsers(dest="topic_cmd", required=True)
+    ptc = pt_sub.add_parser("create", help="create topic")
+    ptc.add_argument("name")
+    ptc.add_argument("--desc", default="")
+    ptl = pt_sub.add_parser("list", help="list topics")
+    ptl.add_argument("--all", action="store_true")
+    pta = pt_sub.add_parser("archive", help="archive topic")
+    pta.add_argument("name")
+
+    # topics shortcut
+    pts = sub.add_parser("topics", help="list topics (alias)")
+    pts.add_argument("--all", action="store_true")
+
+    # join
+    pj = sub.add_parser("join", help="register session identity & topics")
+    pj.add_argument("--role", choices=("member", "manager"), default="member")
+    pj.add_argument("--subagent", action="store_true", help="mark as sub-agent (no stop-hook gating)")
+    pj.add_argument("--parent", help="explicit parent agent name for sub-agent")
+    pj.add_argument("--from-now", action="store_true", help="start cursor at latest message")
+    pj.add_argument("--create", action="store_true", help="create missing topic(s)")
+    pj.add_argument("--status", default="joined", help="initial status line")
+
+    # leave / retire
+    pl = sub.add_parser("leave", help="unregister session")
+    pl.add_argument("--done", help="retire with [DONE] outcome")
+    pr = sub.add_parser("retire", help="retire session/subagent with [DONE] status")
+    pr.add_argument("outcome", nargs="+")
+
+    # status (replaces heartbeat)
+    pst = sub.add_parser("status", help="update presence status without sending mail")
+    pst.add_argument("text", nargs="+")
+
+    # send
+    ps = sub.add_parser("send", help="send message")
+    ps.add_argument("--to", action="append", help="direct recipient(s), comma-separated")
+    ps.add_argument("--cc", action="append", help="passive CC recipient(s), comma-separated")
+    ps.add_argument("--broadcast", action="store_true", help="broadcast to all topic members")
+    ps.add_argument("--kind", "-k", default="note", help="message kind (e.g. review, result, question, decision)")
+    ps.add_argument("--subject", "-s", default="", help="1-line subject")
+    ps.add_argument("--re", type=int, help="reply to message ID")
+    ps.add_argument("--task", type=int, help="link to task ID")
+    ps.add_argument("--job", help="link to queue job ID")
+    ps.add_argument("--urgent", action="store_true", help="wake immediately even if context is cold")
+    ps.add_argument("--fyi", action="store_true", help="passive FYI (never wakes sleeping agents)")
+    ps.add_argument("--status", help="refresh sender status line")
+    ps.add_argument("--attach", action="append", default=[], help="attach file to artifact store")
+    ps.add_argument("--create", action="store_true", help="create topic if absent")
+    ps.add_argument("text", nargs="*", help="inline body (or read stdin if omitted)")
+
+    # ack
+    pa = sub.add_parser("ack", help="non-waking receipt & task acceptance")
+    pa.add_argument("message_id", type=int)
+    pa.add_argument("note", nargs="*")
+
+    # check
+    pc = sub.add_parser("check", help="fetch unread mail and advance cursor")
+    pc.add_argument("--fyi", action="store_true", help="fetch passive fyi/cc messages")
+    pc.add_argument("--all", action="store_true", help="fetch actionable + passive (and peer mail for managers)")
+    pc.add_argument("--manager", action="store_true", help="manager escalation filter")
+    pc.add_argument("--headlines", action="store_true", help="1-line headlines only")
+    pc.add_argument("--wake-all", action="store_true", help="ignore cold-context deferral")
+
+    # wait
+    pw = sub.add_parser("wait", help="wait for actionable mail (0 idle LLM turns, in-process heartbeat)")
+    pw.add_argument("--timeout", type=float, default=0.0, help="timeout seconds (0=indefinite, default)")
+    pw.add_argument("--debounce", type=float, help="burst coalescing quiet window (s)")
+    pw.add_argument("--max-debounce", type=float, help="max burst coalescing wait (s)")
+    pw.add_argument("--manager", action="store_true", help="manager escalation mode")
+    pw.add_argument("--all", action="store_true", help="receive all topic traffic")
+    pw.add_argument("--wake-all", action="store_true", help="disable cold-context deferral")
+    pw.add_argument("--headlines", action="store_true", help="print 1-line headlines only")
+
+    # unread
+    pu = sub.add_parser("unread", help="read-only unread probe")
+    pu.add_argument("--count", action="store_true")
+    pu.add_argument("--all", action="store_true")
+    pu.add_argument("--manager", action="store_true")
+    pu.add_argument("--include-fyi", action="store_true")
+
+    # read
+    prd = sub.add_parser("read", help="read specific message ID(s) in full")
+    prd.add_argument("ids", type=int, nargs="+")
+
+    # thread
+    pth = sub.add_parser("thread", help="show full reply thread for message ID")
+    pth.add_argument("message_id", type=int)
+    pth.add_argument("--compact", action="store_true")
+
+    # search
+    psr = sub.add_parser("search", help="FTS5 search over messages")
+    psr.add_argument("query")
+    psr.add_argument("--from", dest="sender")
+    psr.add_argument("--kind")
+    psr.add_argument("--since", help="duration e.g. 24h, 7d")
+    psr.add_argument("--limit", type=int, default=15)
+    psr.add_argument("--full", action="store_true")
+
+    # task
+    ptk = sub.add_parser("task", help="structured task ownership board")
+    ptk_sub = ptk.add_subparsers(dest="task_cmd", required=True)
+    ptka = ptk_sub.add_parser("add", help="assign task")
+    ptka.add_argument("--to", required=True, help="task owner")
+    ptka.add_argument("--title", required=True)
+    ptka.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
+    ptka.add_argument("--ack-min", type=float, default=10.0)
+    ptka.add_argument("--summary", default="")
+    ptka.add_argument("--no-notify", action="store_true")
+    ptku = ptk_sub.add_parser("update", help="update task state/owner")
+    ptku.add_argument("task_id", type=int)
+    ptku.add_argument("--state", choices=("assigned", "acked", "in_progress", "blocked", "done", "cancelled"))
+    ptku.add_argument("--owner")
+    ptku.add_argument("--summary")
+    ptkl = ptk_sub.add_parser("list", help="list tasks")
+    ptkl.add_argument("--owner")
+    ptkl.add_argument("--assigner")
+    ptkl.add_argument("--state", default="open", help="open|unacked|all|assigned|acked|in_progress|blocked|done")
+
+    # who
+    pwh = sub.add_parser("who", help="active team roster & listener status")
+    pwh.add_argument("name", nargs="?")
+    pwh.add_argument("--since", default="12h")
+    pwh.add_argument("--all", action="store_true")
+
+    # digest
+    pdg = sub.add_parser("digest", help="1-line-per-thread catchup")
+    pdg.add_argument("--since", default="1h")
+    pdg.add_argument("--limit", type=int, default=25)
+
+    # export / import-v1
+    pex = sub.add_parser("export", help="export topic to Markdown files")
+    pex.add_argument("--out", required=True)
+    pim = sub.add_parser("import-v1", help="import legacy ~/shared/handoff/<topic> dir")
+    pim.add_argument("dir")
+    pim.add_argument("--name", help="target topic name (default: dir basename)")
+    pim.add_argument("--limit", type=int, help="only import last N files")
+
+    return p
+
+
+def _emit_json(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, default=str))
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = load_config(home=args.home, url=args.url)
+    store = open_store(config)
+    tz = config.timezone
+
+    try:
+        cmd = args.cmd
+
+        if cmd == "topic":
+            if args.topic_cmd == "create":
+                res = store.create_topic(name=args.name, description=args.desc)
+                if args.json:
+                    _emit_json(res)
+                else:
+                    print(f"topic {res['name']} ready")
+                return 0
+            if args.topic_cmd == "list":
+                rows = store.list_topics(include_archived=args.all)
+                if args.json:
+                    _emit_json(rows)
+                else:
+                    for r in rows:
+                        age = fmt_age(now_ts() - (r["last_msg_at"] or r["created_at"]))
+                        arch = " [archived]" if r["archived_at"] else ""
+                        print(f"{r['name']}  msgs={r['msg_count']}  last={age}{arch}")
+                return 0
+            if args.topic_cmd == "archive":
+                res = store.archive_topic(name=args.name)
+                print(json.dumps(res) if args.json else f"archived {res['name']}")
+                return 0
+
+        if cmd == "topics":
+            rows = store.list_topics(include_archived=args.all)
+            if args.json:
+                _emit_json(rows)
+            else:
+                for r in rows:
+                    age = fmt_age(now_ts() - (r["last_msg_at"] or r["created_at"]))
+                    print(f"{r['name']}  msgs={r['msg_count']}  last={age}")
+            return 0
+
+        if cmd == "join":
+            ctx = detect_cli_session()
+            sid = args.session or ctx.session_id or f"local-{os.getpid()}"
+            agent = args.agent or os.environ.get("DASTEAM_AS")
+            if not agent:
+                raise UsageError("--as NAME is required for `msg join`")
+            topics = list(args.topic or [])
+            if not topics:
+                raise UsageError("--topic T is required for `msg join`")
+            parent = args.parent
+            if args.subagent and not parent:
+                parent = agent.split(".", 1)[0] if "." in agent else agent
+            res = store.join_session(
+                session_id=sid,
+                agent=agent,
+                topics=topics,
+                cli=ctx.cli,
+                role=args.role,
+                parent_agent=parent,
+                thread_id=ctx.thread_id,
+                pid=os.getpid(),
+                status=args.status,
+                from_now=args.from_now,
+                create_topics=args.create,
+            )
+            _save_local_default(config, res["agent_disp"], res["topics"], args.role)
+            open_tasks = store.list_tasks(owner=res["agent_disp"], states=["open"])
+            if args.json:
+                _emit_json({"session": res, "open_tasks": open_tasks})
+            else:
+                print(
+                    f"joined as {res['agent_disp']} ({args.role}, cli={ctx.cli}) "
+                    f"topics={','.join(res['topics'])} open_tasks={len(open_tasks)}"
+                )
+                for t in open_tasks[:5]:
+                    print(f"  task #{t['id']} [{t['state']}/{t['priority']}]: {t['title']}")
+            return 0
+
+        if cmd in ("leave", "retire"):
+            ctx = detect_cli_session()
+            sid = args.session or ctx.session_id
+            done_s = " ".join(args.outcome) if cmd == "retire" else args.done
+            agent = args.agent
+            if not sid and not agent:
+                agent, _, sid, _ = _resolve_identity(
+                    store, config, args, require_agent=False, require_topic=False
+                )
+            res = store.leave_session(session_id=sid, agent=agent, done_status=done_s)
+            if args.json:
+                _emit_json(res)
+            else:
+                print(f"left ({res.get('state', 'ok')})")
+            return 0
+
+        if cmd == "status":
+            agent, topics, sid, _ = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=False
+            )
+            res = store.update_status(
+                agent=agent or "",
+                status=" ".join(args.text),
+                session_id=sid,
+                topic=topics[0] if topics else None,
+            )
+            if args.json:
+                _emit_json(res)
+            else:
+                print(f"status {res['agent']}: {res['status']}")
+            return 0
+
+        if cmd == "send":
+            agent, topics, sid, _ = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=True
+            )
+            if len(topics) > 1:
+                raise UsageError("specify a single --topic when sending")
+            topic = topics[0]
+            if args.urgent and args.fyi:
+                raise UsageError("cannot combine --urgent and --fyi")
+            prio = "urgent" if args.urgent else ("fyi" if args.fyi else "normal")
+            to_list = _split_csv(args.to)
+            cc_list = _split_csv(args.cc)
+
+            if args.text:
+                body = " ".join(args.text)
+            elif not sys.stdin.isatty():
+                body = sys.stdin.read()
+            else:
+                body = args.subject
+            if not body and not args.subject and not args.attach:
+                raise UsageError("message body or --subject required")
+
+            attachments: list[dict[str, Any]] = []
+            if args.attach:
+                from ..store.artifacts import ArtifactStore
+
+                astore = ArtifactStore(config)
+                for pth in args.attach:
+                    attachments.append(astore.store_file(topic, pth))
+
+            msg = store.send_message(
+                topic=topic,
+                sender=agent or "",
+                to=to_list,
+                cc=cc_list,
+                broadcast=args.broadcast,
+                kind=args.kind,
+                subject=args.subject,
+                body=body,
+                priority=prio,
+                reply_to=args.re,
+                task_id=args.task,
+                job_id=args.job,
+                status=args.status,
+                session_id=sid,
+                attachments=attachments,
+                create_topic=args.create,
+            )
+            if args.json:
+                _emit_json(msg)
+            else:
+                print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}]")
+            return 0
+
+        if cmd == "ack":
+            agent, _, sid, _ = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=False
+            )
+            res = store.ack_message(
+                message_id=args.message_id,
+                agent=agent or "",
+                note=" ".join(args.note),
+                session_id=sid,
+            )
+            if args.json:
+                _emit_json(res)
+            else:
+                extra = f" task=#{res['task_acked']}->acked" if res.get("task_acked") else ""
+                print(f"acked #{res['message_id']}{extra}")
+            return 0
+
+        if cmd == "check":
+            agent, topics, sid, role = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=True
+            )
+            mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+            res = store.check_inbox(
+                agent=agent or "",
+                topics=topics,
+                mode=mode,
+                session_id=sid,
+                wake_all=args.wake_all,
+                fyi_only=args.fyi,
+                include_fyi=args.all,
+                mark_read=True,
+            )
+            if args.json:
+                _emit_json(res)
+                return 0 if res["messages"] else 1
+            if not res["messages"]:
+                if res["passive_pending"]:
+                    print(f"({res['passive_pending']} passive fyi; run `msg check --fyi`)")
+                return 1
+            print(
+                format_delivery_batch(
+                    res["messages"],
+                    passive_pending=res["passive_pending"],
+                    headlines_only=args.headlines,
+                    inline_budget=config.wait_inline_budget,
+                    tz=tz,
+                )
+            )
+            return 0
+
+        if cmd == "wait":
+            agent, topics, sid, role = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=True
+            )
+            mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+            rc, res = wait_for_mail(
+                store,
+                config,
+                agent=agent or "",
+                topics=topics,
+                mode=mode,
+                session_id=sid,
+                wake_all=args.wake_all,
+                timeout_s=args.timeout,
+                debounce_s=args.debounce,
+                max_debounce_s=args.max_debounce,
+            )
+            if rc == 0:
+                if args.json:
+                    _emit_json(res)
+                else:
+                    print(
+                        format_delivery_batch(
+                            res["messages"],
+                            passive_pending=res.get("passive_pending", 0),
+                            headlines_only=args.headlines,
+                            inline_budget=config.wait_inline_budget,
+                            tz=tz,
+                        )
+                    )
+            return rc
+
+        if cmd == "unread":
+            agent, topics, sid, role = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=True
+            )
+            mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+            res = store.unread(
+                agent=agent or "",
+                topics=topics,
+                mode=mode,
+                session_id=sid,
+                include_fyi=args.include_fyi,
+            )
+            if args.json:
+                _emit_json(res)
+            elif args.count:
+                print(res["actionable_count"])
+            else:
+                for m in res["messages"]:
+                    print(format_message_headline(m, tz))
+            return 0
+
+        if cmd == "read":
+            msgs = store.read_messages(ids=args.ids)
+            if args.json:
+                _emit_json(msgs)
+            else:
+                print("\n\n".join(format_message_full(m, tz) for m in msgs))
+            return 0
+
+        if cmd == "thread":
+            msgs = store.get_thread(message_id=args.message_id)
+            if args.json:
+                _emit_json(msgs)
+            elif args.compact:
+                for m in msgs:
+                    print(format_message_headline(m, tz))
+            else:
+                print("\n\n".join(format_message_full(m, tz) for m in msgs))
+            return 0
+
+        if cmd == "search":
+            since_s = parse_duration(args.since) if args.since else None
+            topic = args.topic[0] if args.topic else None
+            msgs = store.search_messages(
+                query=args.query,
+                topic=topic,
+                sender=args.sender,
+                kind=args.kind,
+                since_s=since_s,
+                limit=args.limit,
+            )
+            if args.json:
+                _emit_json(msgs)
+            else:
+                for m in msgs:
+                    print(format_message_full(m, tz) if args.full else format_message_headline(m, tz))
+            return 0
+
+        if cmd == "task":
+            if args.task_cmd == "add":
+                agent, topics, _, _ = _resolve_identity(
+                    store, config, args, require_agent=True, require_topic=True
+                )
+                res = store.add_task(
+                    topic=topics[0],
+                    title=args.title,
+                    owner=args.to,
+                    assigner=agent or "",
+                    priority=args.prio,
+                    ack_minutes=args.ack_min,
+                    summary=args.summary,
+                    notify=not args.no_notify,
+                )
+                if args.json:
+                    _emit_json(res)
+                else:
+                    msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
+                    print(f"task #{res['id']} -> {res['owner_disp']} [{res['priority']}]{msg_s}")
+                return 0
+            if args.task_cmd == "update":
+                res = store.update_task(
+                    task_id=args.task_id,
+                    state=args.state,
+                    owner=args.owner,
+                    summary=args.summary,
+                )
+                if args.json:
+                    _emit_json(res)
+                else:
+                    print(f"task #{res['id']} [{res['state']}] owner={res['owner_disp']}")
+                return 0
+            if args.task_cmd == "list":
+                topic = args.topic[0] if args.topic else None
+                states = None if args.state == "all" else [s.strip() for s in args.state.split(",")]
+                rows = store.list_tasks(
+                    topic=topic, owner=args.owner, assigner=args.assigner, states=states
+                )
+                if args.json:
+                    _emit_json(rows)
+                else:
+                    for t in rows:
+                        print(
+                            f"#{t['id']} [{t['state']:<11} {t['priority']:<6}] "
+                            f"{t['owner_disp']:<14} {t['title']}"
+                        )
+                return 0
+
+        if cmd == "who":
+            topic = args.topic[0] if args.topic else None
+            rows = store.who(
+                topic=topic,
+                name=args.name,
+                since_s=parse_duration(args.since),
+                include_all=args.all,
+            )
+            if args.json:
+                _emit_json(rows)
+            else:
+                if not rows:
+                    print("(no active members)")
+                    return 0
+                for r in rows:
+                    warm = "warm" if r["cache_warm"] else "cold"
+                    print(
+                        f"{r['agent']:<18} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
+                        f"[{r['cli']}/{warm}] {r['status']}"
+                    )
+            return 0
+
+        if cmd == "digest":
+            _, topics, _, _ = _resolve_identity(
+                store, config, args, require_agent=False, require_topic=True
+            )
+            rows = store.digest(topic=topics[0], since_s=parse_duration(args.since), limit=args.limit)
+            if args.json:
+                _emit_json(rows)
+            else:
+                for r in rows:
+                    age = fmt_age(now_ts() - r["last_at"])
+                    print(
+                        f"thread #{r['thread_id']} ({r['msg_count']} msgs, {age}, last={r['last_sender']}/{r['last_kind']}): {r['subject']}"
+                    )
+            return 0
+
+        if cmd == "export":
+            _, topics, _, _ = _resolve_identity(
+                store, config, args, require_agent=False, require_topic=True
+            )
+            n = export_topic_markdown(store, topic=topics[0], out_dir=Path(args.out), tz=tz)
+            print(f"exported {n} messages to {args.out}")
+            return 0
+
+        if cmd == "import-v1":
+            if not isinstance(store, LocalStore):
+                raise UsageError("import-v1 requires local SQLite store (unset DASTEAM_URL)")
+            res = import_v1_topic(
+                store, topic_dir=Path(args.dir), topic_name=args.name, limit=args.limit
+            )
+            if args.json:
+                _emit_json(res)
+            else:
+                print(f"imported={res['imported']} skipped={res['skipped']}")
+            return 0
+
+    except UsageError as e:
+        print(f"msg: {e}", file=sys.stderr)
+        return EX_USAGE
+    return 0
+
+
+def main() -> None:
+    raise SystemExit(run_cli())
+
+
+if __name__ == "__main__":
+    main()

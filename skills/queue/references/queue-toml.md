@@ -1,0 +1,71 @@
+# Authoring `queue.toml`
+
+A repository's `queue.toml` parameterizes `queue` with its job DAG (builds, tests, E2E suites, benchmarks, gates), write sets, dynamic shard generators, and named 1-call recipes (`queue run <recipe>`).
+
+## Discovery & validation
+`queue` locates the manifest in order: `--file <path>` (`-f`) → `$QUEUE_FILE` → walk up from `cwd` for `queue.toml` (stopping at `.git`).
+
+```bash
+queue graph                         # list recipes, generators, nodes, required env
+queue graph <target>                # dry-run DAG plan
+queue graph <target> --print        # emit compiled Job Manifest JSON
+```
+
+## Schema
+
+```toml
+version = 1
+project = "myproj"
+queue   = "myproj"                  # logical queue name in state.db
+
+[env]
+required         = ["REPO_ROOT"]    # required at compile time; forwarded to every shard
+optional         = ["EXTRA_ROOT"]   # forwarded if set
+dispatcher_unset = ["REPO_ROOT"]    # stripped from `queue serve` env to protect live checkouts
+
+[services.sccache]                  # started once by `queue serve` outside shard containment
+cmd      = ["sccache", "--start-server"]
+env      = { SCCACHE_IDLE_TIMEOUT = "0" }
+optional = true
+
+[defaults]
+cwd_base   = "${REPO_ROOT}"         # base dir for relative cwd/outputs/inputs (default: file dir)
+idempotent = true                   # retry on lost runner (up to 3 attempts)
+kind       = "build"
+timeout_s  = 600
+
+[nodes.core]
+cmd        = ["cargo", "build", "-p", "core", "-j", "{jobs}"]
+cwd        = "crates/core"
+outputs    = ["target"]             # overlapping outputs require an `after` edge
+cores      = 6
+expected_s = 60
+
+[nodes.cli]
+after      = ["core"]
+cmd        = ["cargo", "build", "-p", "cli", "-j", "{jobs}"]
+cwd        = "crates/cli"
+outputs    = ["target"]
+cores      = 4
+expected_s = 45
+
+[generators.e2e]                    # dynamic sharding (30–90s shards)
+after  = ["cli"]
+cmd    = ["python3", "${REPO_ROOT}/scripts/gen-e2e.py"]
+params = ["suite", "filter"]        # allowed `--param k=v` keys
+
+[recipes.build]
+label = "Build core and CLI"
+nodes = ["cli"]                     # transitive `after` deps (`core`) are pulled automatically
+
+[recipes.e2e]
+label     = "Run E2E suite"
+generator = "e2e"
+```
+
+## Rules & Contracts
+- **`${VAR}` interpolation**: works inside strings, arrays, and tables under `[defaults]`, `[nodes]`, and `[generators]`; unset variables fail fast at compile time.
+- **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after`, `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`), `inputs`, `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s), `pools` (e.g. `{ exclusive = 1 }`), `mem_cap_gib`, `env`, `label`.
+- **Write-set safety**: two nodes whose `outputs` overlap must have a transitive `after` edge; concurrent overlapping writes are rejected at compile time.
+- **Memory**: never declare RAM guesses; `queue` learns private-memory bounds automatically from measured runs.
+- **Generator contract**: `queue` runs `cmd` in `cwd_base`, passing each `--param k=v` as both CLI flags `--<k> <v>` and env var `QUEUE_PARAM_<K>=<v>`. The script prints JSON to stdout as `{"shards": [...]}` (or a bare JSON list `[...]`). Generated shards with no `after` automatically depend on the generator's `after` nodes.

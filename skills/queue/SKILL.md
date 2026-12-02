@@ -1,0 +1,50 @@
+---
+name: queue
+description: Schedule builds, tests, benchmarks, and gates via `queue` (`queue.toml` DAG scheduler) and size non-queue CPU/memory work portably across macOS and Linux.
+---
+
+# Shared Machine & Job Queue (`queue`)
+
+## 1. Use `queue` first
+Route every non-trivial build, test suite, benchmark, or verification run through `queue`. Work run outside `queue` is invisible to its memory floor and fair-share admission.
+
+- **Repo with `queue.toml` (1-call workflow):**
+  ```bash
+  queue graph                                           # list recipes & nodes
+  queue run <recipe> [--param k=v] [--prio P] --wait    # compile, submit, wait
+  ```
+  To author or edit a project's `queue.toml` (nodes, generators, recipes, services), read [queue.toml reference](references/queue-toml.md).
+- **Short one-off command** (<5 min):
+  ```bash
+  queue submit --prio medium --cores 4 --cwd <dir> [--writes <p>|--no-writes] --wait -- <cmd...>
+  ```
+- **Custom multi-shard DAG** (steps >5 min must split into 30–90s shards, or declare `long`):
+  ```bash
+  queue submit --manifest <file|-> [--notify <Name> --on-fail-only]
+  ```
+- **Monitor without polling loops:** pass `--wait` (background) or `--notify <Name>` instead of repeatedly running `queue list` or sending `QUEUED` mail. Inspect failures with `queue show <id>` (brief + focused error lines by default; `--full` for raw tails).
+
+### Minimal Job Manifest (JSON or TOML)
+```json
+{
+  "version": 1,
+  "label": "short description",
+  "workspace": "/path/to/repo",
+  "env": {"KEY": "VALUE"},
+  "defaults": {"cores": 4, "idempotent": true, "timeout_s": 300},
+  "shards": [
+    {"id": "build", "kind": "build", "cmd": ["cargo", "build"], "outputs": ["target"]},
+    {"id": "test-1", "kind": "task", "after": ["build"], "cmd": ["cargo", "test", "foo"]}
+  ]
+}
+```
+- Memory is learned automatically from measured private footprint (do not guess RAM).
+- Need a quiet machine for a benchmark? Request `"pools": {"exclusive": 1}` — never place the queue on `HOLD` without owner approval.
+
+## 2. Work outside `queue` (portable macOS + Linux)
+- Size concurrency via the portable 1-line helper instead of manual `vmstat`/`free` parsing:
+  ```bash
+  dasteam load --tier high|medium|low [--mem-per-job 2]
+  ```
+- Floors: **high** (25% idle CPU, 6 GB free, nice 0), **medium** (45%, 10 GB, nice 10), **low** (65%, 16 GB, nice 19).
+- Delegate priority only; scale back on `backoff`; never use `SIGSTOP`/`SIGCONT`; demote with `nice`/`renice` (remember demotion does not free memory).

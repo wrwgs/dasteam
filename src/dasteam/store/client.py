@@ -1,0 +1,104 @@
+"""RemoteStore (HTTP/UDS JSON-RPC + SSE client) and unified open_store() factory."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import socket
+import urllib.parse
+from typing import Any, Iterator
+
+from ..config import DasteamConfig
+from ..util import UsageError
+from .db import LocalStore
+
+
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, socket_path: str, timeout: float = 30.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+class RemoteStore:
+    """Drop-in client proxy to `dasteam daemon` over HTTP TCP or Unix domain socket."""
+
+    def __init__(self, config: DasteamConfig, url: str) -> None:
+        self.config = config
+        self.url = url.rstrip("/")
+
+    def _make_conn(self, timeout: float = 30.0) -> tuple[http.client.HTTPConnection, str]:
+        if self.url.startswith("unix://"):
+            sock_path = self.url[len("unix://") :]
+            return _UnixHTTPConnection(sock_path, timeout=timeout), ""
+        parsed = urllib.parse.urlparse(self.url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 7742)
+        base = parsed.path.rstrip("/")
+        if parsed.scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout), base
+        return http.client.HTTPConnection(host, port, timeout=timeout), base
+
+    def _call(self, method: str, **params: Any) -> Any:
+        conn, base = self._make_conn(timeout=30.0)
+        payload = json.dumps({"method": method, "params": params}).encode("utf-8")
+        try:
+            conn.request(
+                "POST",
+                f"{base}/rpc",
+                body=payload,
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw else {}
+            if resp.status == 400 and data.get("error_type") == "usage":
+                raise UsageError(data.get("error", "invalid usage"))
+            if resp.status >= 400:
+                raise RuntimeError(data.get("error", f"daemon RPC error {resp.status}"))
+            return data.get("result")
+        finally:
+            conn.close()
+
+    def stream_events(self, *, timeout: float = 25.0) -> Iterator[dict[str, Any]]:
+        """Yield SSE event dicts from `GET /events` until timeout or disconnect."""
+        conn, base = self._make_conn(timeout=timeout)
+        try:
+            conn.request("GET", f"{base}/events", headers={"Accept": "text/event-stream"})
+            resp = conn.getresponse()
+            if resp.status != 200:
+                return
+            while True:
+                line = resp.fp.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if text.startswith("data:"):
+                    try:
+                        yield json.loads(text[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+        except (TimeoutError, socket.timeout, OSError):
+            return
+        finally:
+            conn.close()
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        def _rpc(**kwargs: Any) -> Any:
+            return self._call(name, **kwargs)
+
+        return _rpc
+
+
+def open_store(config: DasteamConfig) -> LocalStore | RemoteStore:
+    if config.url:
+        return RemoteStore(config, config.url)
+    return LocalStore(config)

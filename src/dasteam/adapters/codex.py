@@ -1,0 +1,162 @@
+"""Codex CLI adapter: RFC 6455 WebSocket-over-Unix-domain-socket root wake client.
+
+Ported and hardened from `dev-config/skills/team/scripts/wake-codex-thread.py`.
+Eliminates the 60-turns/hr Sol LLM listener subagent completely.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import socket
+import stat
+import struct
+from pathlib import Path
+from typing import Any
+
+from .. import __version__
+
+MAX_WAKE_PROMPT_BYTES = 1000
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def default_codex_socket() -> Path:
+    codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser()
+    return codex_home / "app-server-control" / "app-server-control.sock"
+
+
+def _ws_send_text(sock: socket.socket, text: str) -> None:
+    payload = text.encode("utf-8")
+    mask = os.urandom(4)
+    header = bytearray([0x81])  # FIN + text frame
+    n = len(payload)
+    if n < 126:
+        header.append(0x80 | n)
+    elif n < 65536:
+        header.append(0x80 | 126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(0x80 | 127)
+        header.extend(struct.pack("!Q", n))
+    header.extend(mask)
+    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+    sock.sendall(bytes(header) + masked)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("codex control socket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_recv_text(sock: socket.socket) -> str:
+    while True:
+        b1, b2 = _recv_exact(sock, 2)
+        opcode = b1 & 0x0F
+        masked = bool(b2 & 0x80)
+        length = b2 & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", _recv_exact(sock, 2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+        mask = _recv_exact(sock, 4) if masked else b""
+        data = _recv_exact(sock, length)
+        if masked:
+            data = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        if opcode == 0x8:  # close
+            raise EOFError("codex websocket closed")
+        if opcode == 0x9:  # ping -> pong
+            sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+            continue
+        if opcode == 0x1:  # text
+            return data.decode("utf-8", errors="replace")
+
+
+def _ws_handshake(sock: socket.socket) -> None:
+    key = base64.b64encode(os.urandom(16)).decode("ascii")
+    req = (
+        "GET / HTTP/1.1\r\n"
+        "Host: localhost\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Key: {key}\r\n"
+        "Sec-WebSocket-Version: 13\r\n\r\n"
+    )
+    sock.sendall(req.encode("ascii"))
+    resp = b""
+    while b"\r\n\r\n" not in resp:
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise EOFError("codex handshake closed")
+        resp += chunk
+    header_text = resp.split(b"\r\n\r\n", 1)[0].decode("ascii", errors="replace")
+    if " 101 " not in header_text.splitlines()[0]:
+        raise RuntimeError(f"codex websocket upgrade failed: {header_text.splitlines()[0]}")
+    expected = base64.b64encode(hashlib.sha1((key + WS_MAGIC).encode("ascii")).digest()).decode("ascii")
+    if expected not in header_text:
+        raise RuntimeError("codex websocket accept key mismatch")
+
+
+def _rpc_call(sock: socket.socket, req_id: int, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    _ws_send_text(sock, json.dumps({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params}))
+    while True:
+        msg = json.loads(_ws_recv_text(sock))
+        if msg.get("id") == req_id:
+            if "error" in msg:
+                raise RuntimeError(f"codex RPC {method} error: {msg['error']}")
+            return msg.get("result") or {}
+
+
+def wake_codex_thread(
+    *,
+    thread_id: str,
+    prompt: str,
+    socket_path: Path | None = None,
+    check_only: bool = False,
+    timeout_s: float = 10.0,
+) -> dict[str, Any]:
+    """Verify thread ownership and inject a compact agent-notification wake turn via Codex UDS."""
+    sp = (socket_path or default_codex_socket()).expanduser()
+    st = os.stat(sp)
+    if not stat.S_ISSOCK(st.st_mode):
+        raise RuntimeError(f"not a Unix socket: {sp}")
+    if st.st_uid != os.getuid():
+        raise PermissionError(f"socket owner mismatch on {sp}")
+
+    prompt_clean = prompt.strip()
+    if not check_only:
+        if not prompt_clean:
+            raise ValueError("wake prompt must be non-empty")
+        if "agent notification" not in prompt_clean.lower():
+            prompt_clean = f"Agent notification: {prompt_clean}"
+        if len(prompt_clean.encode("utf-8")) > MAX_WAKE_PROMPT_BYTES:
+            prompt_clean = prompt_clean.encode("utf-8")[: MAX_WAKE_PROMPT_BYTES - 3].decode("utf-8", errors="ignore") + "..."
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(timeout_s)
+    try:
+        sock.connect(str(sp))
+        _ws_handshake(sock)
+        _rpc_call(sock, 1, "initialize", {"clientInfo": {"name": "dasteam-watch", "version": __version__}})
+        _ws_send_text(sock, json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}))
+        tinfo = _rpc_call(sock, 2, "thread/read", {"threadId": thread_id})
+        returned_id = (tinfo.get("thread") or {}).get("id") or tinfo.get("id")
+        if returned_id != thread_id:
+            raise RuntimeError(f"codex thread/read mismatch: expected {thread_id}, got {returned_id}")
+        if check_only:
+            return {"ok": True, "thread_id": thread_id, "checked": True}
+        res = _rpc_call(
+            sock,
+            3,
+            "turn/start",
+            {"threadId": thread_id, "input": [{"type": "text", "text": prompt_clean}]},
+        )
+        return {"ok": True, "thread_id": thread_id, "result": res}
+    finally:
+        sock.close()

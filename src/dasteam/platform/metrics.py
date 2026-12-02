@@ -1,0 +1,524 @@
+"""Cross-platform host & process metrics (macOS + Linux, native + container cgroup-aware)."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+try:
+    import psutil  # type: ignore
+except ImportError:  # pragma: no cover
+    psutil = None
+
+GIB = 1024.0 ** 3
+MIB = 1024.0 ** 2
+KIB = 1024.0
+
+# 3-tier non-queue machine sharing floors (from skills/container -> skills/queue)
+TIER_FLOORS: dict[str, tuple[float, float, int]] = {
+    # tier: (idle_cpu_floor_pct, avail_mem_floor_gib, starting_nice)
+    "high": (25.0, 6.0, 0),
+    "medium": (45.0, 10.0, 10),
+    "low": (65.0, 16.0, 19),
+}
+
+
+@dataclass
+class HostMetrics:
+    cores_total: int
+    cores_effective: float
+    cpu_busy_pct: float
+    cpu_idle_pct: float
+    runq: int
+    mem_total_gib: float
+    mem_avail_gib: float
+    mem_used_gib: float
+    swap_total_gib: float
+    swap_used_gib: float
+    swap_out_mib_s: float
+    pressure_level: str
+    boot_id: str
+    is_container: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cores_total": self.cores_total,
+            "cores_effective": round(self.cores_effective, 2),
+            "cpu_busy_pct": round(self.cpu_busy_pct, 1),
+            "cpu_idle_pct": round(self.cpu_idle_pct, 1),
+            "runq": self.runq,
+            "mem_total_gib": round(self.mem_total_gib, 2),
+            "mem_avail_gib": round(self.mem_avail_gib, 2),
+            "mem_used_gib": round(self.mem_used_gib, 2),
+            "swap_total_gib": round(self.swap_total_gib, 2),
+            "swap_used_gib": round(self.swap_used_gib, 2),
+            "swap_out_mib_s": round(self.swap_out_mib_s, 2),
+            "pressure_level": self.pressure_level,
+            "boot_id": self.boot_id,
+            "is_container": self.is_container,
+        }
+
+
+def is_container() -> bool:
+    if sys.platform != "linux":
+        return False
+    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        return True
+    try:
+        cg = Path("/proc/1/cgroup").read_text(encoding="utf-8", errors="replace")
+        return any(tok in cg for tok in ("docker", "containerd", "kubepods", "lxc", "podman"))
+    except OSError:
+        return False
+
+
+def boot_id() -> str:
+    if sys.platform == "linux":
+        p = Path("/proc/sys/kernel/random/boot_id")
+        try:
+            return p.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["sysctl", "-n", "kern.bootsessionuuid"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+            if out:
+                return out
+        except Exception:
+            pass
+    if psutil is not None:
+        return f"boot-{int(psutil.boot_time())}"
+    return "unknown"
+
+
+def ru_maxrss_gib(ru_maxrss: int | float) -> float:
+    """Convert resource.getrusage().ru_maxrss to GiB (bytes on macOS, KiB on Linux)."""
+    if sys.platform == "darwin":
+        return float(ru_maxrss) / GIB
+    return float(ru_maxrss) / (1024.0 * 1024.0)
+
+
+def _linux_cgroup_cpu_quota(cores_total: int) -> float:
+    p = Path("/sys/fs/cgroup/cpu.max")
+    try:
+        parts = p.read_text(encoding="utf-8").strip().split()
+        if len(parts) == 2 and parts[0] != "max":
+            quota = int(parts[0])
+            period = int(parts[1])
+            if quota > 0 and period > 0:
+                return min(float(cores_total), quota / period)
+    except OSError:
+        pass
+    return float(cores_total)
+
+
+def _linux_cgroup_mem_headroom() -> tuple[float | None, float | None]:
+    """Return (cgroup_limit_gib, cgroup_avail_gib) if container has a finite memory.max."""
+    try:
+        max_s = Path("/sys/fs/cgroup/memory.max").read_text(encoding="utf-8").strip()
+        if max_s == "max":
+            return None, None
+        cur_s = Path("/sys/fs/cgroup/memory.current").read_text(encoding="utf-8").strip()
+        lim = int(max_s) / GIB
+        cur = int(cur_s) / GIB
+        return lim, max(0.0, lim - cur)
+    except (OSError, ValueError):
+        return None, None
+
+
+def _linux_proc_stat() -> tuple[int, int, int]:
+    """Return (busy_ticks, total_ticks, procs_running) from /proc/stat."""
+    busy = 0
+    total = 0
+    runq = 0
+    try:
+        for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
+            if line.startswith("cpu "):
+                vals = [int(x) for x in line.split()[1:9]]
+                while len(vals) < 8:
+                    vals.append(0)
+                idle = vals[3] + vals[4]
+                total = sum(vals)
+                busy = total - idle
+            elif line.startswith("procs_running "):
+                runq = int(line.split()[1])
+    except OSError:
+        pass
+    return busy, total, runq
+
+
+def _linux_meminfo() -> dict[str, float]:
+    out: dict[str, float] = {}
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                k = parts[0].rstrip(":")
+                out[k] = float(parts[1]) / (1024.0 * 1024.0)  # KiB -> GiB
+    except OSError:
+        pass
+    return out
+
+
+def _linux_pswpout_bytes() -> float:
+    page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    try:
+        for line in Path("/proc/vmstat").read_text(encoding="utf-8").splitlines():
+            if line.startswith("pswpout "):
+                return float(line.split()[1]) * page_sz
+    except OSError:
+        pass
+    return 0.0
+
+
+def _linux_psi_level() -> str:
+    p = Path("/proc/pressure/memory")
+    try:
+        text = p.read_text(encoding="utf-8")
+        m = re.search(r"some\s+avg10=([0-9.]+)", text)
+        if m:
+            v = float(m.group(1))
+            if v >= 20.0:
+                return "critical"
+            if v >= 5.0:
+                return "warn"
+            return "normal"
+    except OSError:
+        pass
+    return "normal"
+
+
+def _darwin_vm_stat() -> tuple[float, float, float]:
+    """Return (total_gib, avail_gib, used_gib) on macOS via sysctl + vm_stat."""
+    total_b = 0
+    try:
+        total_b = int(
+            subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True).strip()
+        )
+    except Exception:
+        pass
+    total_gib = total_b / GIB if total_b else 0.0
+    if psutil is not None:
+        vm = psutil.virtual_memory()
+        return vm.total / GIB, vm.available / GIB, (vm.total - vm.available) / GIB
+    try:
+        out = subprocess.check_output(["vm_stat"], text=True)
+        m_ps = re.search(r"page size of (\d+) bytes", out)
+        page_sz = int(m_ps.group(1)) if m_ps else 16384
+        pages: dict[str, int] = {}
+        for line in out.splitlines():
+            m = re.match(r"Pages\s+([^:]+):\s+(\d+)\.", line.strip())
+            if m:
+                pages[m.group(1).strip().lower()] = int(m.group(2))
+        avail_pages = (
+            pages.get("free", 0)
+            + pages.get("inactive", 0)
+            + pages.get("speculative", 0)
+            + pages.get("purgeable", 0)
+        )
+        avail_gib = (avail_pages * page_sz) / GIB
+        return total_gib, avail_gib, max(0.0, total_gib - avail_gib)
+    except Exception:
+        return total_gib, 0.0, total_gib
+
+
+def _darwin_pressure_level() -> str:
+    try:
+        out = subprocess.check_output(
+            ["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        lvl = int(out)
+        if lvl >= 4:
+            return "critical"
+        if lvl >= 2:
+            return "warn"
+        return "normal"
+    except Exception:
+        return "normal"
+
+
+class HostSampler:
+    """Stateful sampler computing accurate CPU busy % and swap-out MiB/s across ticks."""
+
+    def __init__(self) -> None:
+        self._prev_t: float | None = None
+        self._prev_busy: float = 0.0
+        self._prev_total: float = 0.0
+        self._prev_sout: float = 0.0
+        self._boot_id = boot_id()
+        self._container = is_container()
+
+    def _read_cpu_raw(self) -> tuple[float, float, int]:
+        if sys.platform == "linux":
+            b, t, rq = _linux_proc_stat()
+            if t > 0:
+                return float(b), float(t), rq
+        if psutil is not None:
+            ct = psutil.cpu_times()
+            idle = float(getattr(ct, "idle", 0.0)) + float(getattr(ct, "iowait", 0.0))
+            tot = sum(float(v) for v in ct)
+            rq = int(round(os.getloadavg()[0])) if hasattr(os, "getloadavg") else 0
+            return max(0.0, tot - idle), tot, rq
+        rq = int(round(os.getloadavg()[0])) if hasattr(os, "getloadavg") else 0
+        return 0.0, 0.0, rq
+
+    def _read_sout_bytes(self) -> float:
+        if sys.platform == "linux":
+            return _linux_pswpout_bytes()
+        if psutil is not None:
+            try:
+                return float(psutil.swap_memory().sout)
+            except Exception:
+                return 0.0
+        return 0.0
+
+    def sample(self, interval_s: float = 0.0) -> HostMetrics:
+        if self._prev_t is None or interval_s > 0:
+            self._prev_busy, self._prev_total, _ = self._read_cpu_raw()
+            self._prev_sout = self._read_sout_bytes()
+            self._prev_t = time.monotonic()
+            if interval_s > 0:
+                time.sleep(interval_s)
+
+        now = time.monotonic()
+        dt = max(0.05, now - (self._prev_t or now))
+        busy, total, runq = self._read_cpu_raw()
+        sout = self._read_sout_bytes()
+
+        d_tot = total - self._prev_total
+        d_busy = busy - self._prev_busy
+        if d_tot > 0:
+            busy_pct = max(0.0, min(100.0, 100.0 * d_busy / d_tot))
+        elif psutil is not None:
+            busy_pct = float(psutil.cpu_percent(interval=None))
+        else:
+            busy_pct = 0.0
+        idle_pct = max(0.0, 100.0 - busy_pct)
+
+        sout_mib_s = max(0.0, (sout - self._prev_sout) / MIB / dt)
+
+        self._prev_busy, self._prev_total, self._prev_sout, self._prev_t = busy, total, sout, now
+
+        cores_total = os.cpu_count() or 1
+        cores_eff = _linux_cgroup_cpu_quota(cores_total) if sys.platform == "linux" else float(cores_total)
+
+        if sys.platform == "linux":
+            mi = _linux_meminfo()
+            mem_tot = mi.get("MemTotal", 0.0)
+            mem_avail = mi.get("MemAvailable", mi.get("MemFree", 0.0))
+            cg_lim, cg_avail = _linux_cgroup_mem_headroom()
+            if cg_lim is not None and cg_avail is not None:
+                mem_tot = min(mem_tot, cg_lim) if mem_tot else cg_lim
+                mem_avail = min(mem_avail, cg_avail)
+            mem_used = max(0.0, mem_tot - mem_avail)
+            swap_tot = mi.get("SwapTotal", 0.0)
+            swap_used = max(0.0, swap_tot - mi.get("SwapFree", 0.0))
+            pressure = _linux_psi_level()
+        elif sys.platform == "darwin":
+            mem_tot, mem_avail, mem_used = _darwin_vm_stat()
+            if psutil is not None:
+                sm = psutil.swap_memory()
+                swap_tot, swap_used = sm.total / GIB, sm.used / GIB
+            else:
+                swap_tot, swap_used = 0.0, 0.0
+            pressure = _darwin_pressure_level()
+        else:
+            if psutil is not None:
+                vm = psutil.virtual_memory()
+                sm = psutil.swap_memory()
+                mem_tot, mem_avail, mem_used = vm.total / GIB, vm.available / GIB, (vm.total - vm.available) / GIB
+                swap_tot, swap_used = sm.total / GIB, sm.used / GIB
+            else:
+                mem_tot = mem_avail = mem_used = swap_tot = swap_used = 0.0
+            pressure = "normal"
+
+        if sout_mib_s >= 16.0 and pressure == "normal":
+            pressure = "warn"
+
+        return HostMetrics(
+            cores_total=cores_total,
+            cores_effective=cores_eff,
+            cpu_busy_pct=busy_pct,
+            cpu_idle_pct=idle_pct,
+            runq=runq,
+            mem_total_gib=mem_tot,
+            mem_avail_gib=mem_avail,
+            mem_used_gib=mem_used,
+            swap_total_gib=swap_tot,
+            swap_used_gib=swap_used,
+            swap_out_mib_s=sout_mib_s,
+            pressure_level=pressure,
+            boot_id=self._boot_id,
+            is_container=self._container,
+        )
+
+
+# ------------------------------------------------------------------
+# Per-process private memory footprint (Linux RssAnon+Shmem+Swap; macOS ri_phys_footprint)
+# ------------------------------------------------------------------
+
+class _RusageInfoV4(ctypes.Structure):
+    # macOS <sys/resource.h> struct rusage_info_v4 (296 bytes on 64-bit)
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        ("ri_user_time", ctypes.c_uint64),
+        ("ri_system_time", ctypes.c_uint64),
+        ("ri_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_interrupt_wkups", ctypes.c_uint64),
+        ("ri_pageins", ctypes.c_uint64),
+        ("ri_wired_size", ctypes.c_uint64),
+        ("ri_resident_size", ctypes.c_uint64),
+        ("ri_phys_footprint", ctypes.c_uint64),
+        ("ri_proc_start_abstime", ctypes.c_uint64),
+        ("ri_proc_exit_abstime", ctypes.c_uint64),
+        ("ri_child_user_time", ctypes.c_uint64),
+        ("ri_child_system_time", ctypes.c_uint64),
+        ("ri_child_pkg_idle_wkups", ctypes.c_uint64),
+        ("ri_child_interrupt_wkups", ctypes.c_uint64),
+        ("ri_child_pageins", ctypes.c_uint64),
+        ("ri_child_elapsed_abstime", ctypes.c_uint64),
+        ("ri_diskio_bytesread", ctypes.c_uint64),
+        ("ri_diskio_byteswritten", ctypes.c_uint64),
+        ("ri_cpu_time_qos_default", ctypes.c_uint64),
+        ("ri_cpu_time_qos_maintenance", ctypes.c_uint64),
+        ("ri_cpu_time_qos_background", ctypes.c_uint64),
+        ("ri_cpu_time_qos_utility", ctypes.c_uint64),
+        ("ri_cpu_time_qos_legacy", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_initiated", ctypes.c_uint64),
+        ("ri_cpu_time_qos_user_interactive", ctypes.c_uint64),
+        ("ri_billed_system_time", ctypes.c_uint64),
+        ("ri_serviced_system_time", ctypes.c_uint64),
+        ("ri_logical_writes", ctypes.c_uint64),
+        ("ri_lifetime_max_phys_footprint", ctypes.c_uint64),
+        ("ri_instructions", ctypes.c_uint64),
+        ("ri_cycles", ctypes.c_uint64),
+        ("ri_billed_energy", ctypes.c_uint64),
+        ("ri_serviced_energy", ctypes.c_uint64),
+        ("ri_interval_max_phys_footprint", ctypes.c_uint64),
+        ("ri_runnable_time", ctypes.c_uint64),
+    ]
+
+
+_LIBPROC: Any = None
+
+
+def _darwin_phys_footprint_gib(pid: int) -> float | None:
+    global _LIBPROC
+    if sys.platform != "darwin":
+        return None
+    try:
+        if _LIBPROC is None:
+            _LIBPROC = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            _LIBPROC.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+            _LIBPROC.proc_pid_rusage.restype = ctypes.c_int
+        info = _RusageInfoV4()
+        rc = _LIBPROC.proc_pid_rusage(int(pid), 4, ctypes.byref(info))
+        if rc == 0:
+            return float(info.ri_phys_footprint) / GIB
+    except Exception:
+        pass
+    return None
+
+
+def proc_private_gib(pid: int) -> float:
+    """Measure private anonymous (+shmem+swap/compressed) footprint of one PID in GiB."""
+    if sys.platform == "linux":
+        try:
+            text = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace")
+            kib = 0.0
+            found = False
+            for line in text.splitlines():
+                if line.startswith(("RssAnon:", "RssShmem:", "VmSwap:")):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        kib += float(parts[1])
+                        found = True
+            if found:
+                return kib / (1024.0 * 1024.0)
+        except OSError:
+            return 0.0
+    elif sys.platform == "darwin":
+        fp = _darwin_phys_footprint_gib(pid)
+        if fp is not None:
+            return fp
+
+    if psutil is not None:
+        try:
+            p = psutil.Process(pid)
+            try:
+                return float(p.memory_full_info().uss) / GIB
+            except (psutil.AccessDenied, AttributeError):
+                return float(p.memory_info().rss) / GIB
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def proc_cpu_seconds(pid: int) -> float:
+    if psutil is not None:
+        try:
+            t = psutil.Process(pid).cpu_times()
+            return float(t.user + t.system)
+        except Exception:
+            return 0.0
+    if sys.platform == "linux":
+        try:
+            st = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            rparen = st.rfind(")")
+            fields = st[rparen + 2 :].split()
+            utime = int(fields[11])
+            stime = int(fields[12])
+            ticks = os.sysconf("SC_CLK_TCK")
+            return (utime + stime) / float(ticks)
+        except Exception:
+            return 0.0
+    return 0.0
+
+
+def recommend_concurrency(
+    tier: str, metrics: HostMetrics, *, mem_per_job_gib: float = 2.0
+) -> dict[str, Any]:
+    """Portable 3-tier sizing for work outside a project queue (`dasteam load --tier`)."""
+    t = tier.lower()
+    if t not in TIER_FLOORS:
+        raise ValueError(f"invalid tier {tier!r} (expected high|medium|low)")
+    idle_floor, mem_floor, nice_val = TIER_FLOORS[t]
+    reasons: list[str] = []
+    if metrics.mem_avail_gib < mem_floor:
+        reasons.append(f"mem {metrics.mem_avail_gib:.1f}G < {mem_floor:.0f}G")
+    if metrics.pressure_level == "critical" or metrics.swap_out_mib_s >= 16.0:
+        reasons.append(f"swap/pressure ({metrics.pressure_level}, {metrics.swap_out_mib_s:.1f} MiB/s)")
+    if metrics.cpu_idle_pct < idle_floor:
+        reasons.append(f"idle {metrics.cpu_idle_pct:.0f}% < {idle_floor:.0f}%")
+
+    if reasons:
+        return {
+            "status": "backoff",
+            "tier": t,
+            "max_jobs": 0,
+            "nice": nice_val,
+            "reasons": reasons,
+            "metrics": metrics.to_dict(),
+        }
+
+    cpu_spare = max(1, int((metrics.cpu_idle_pct - idle_floor) * metrics.cores_effective / 100.0))
+    mem_spare = max(1, int((metrics.mem_avail_gib - mem_floor) / max(0.5, mem_per_job_gib)))
+    max_jobs = max(1, min(cpu_spare, mem_spare))
+    return {
+        "status": "ok",
+        "tier": t,
+        "max_jobs": max_jobs,
+        "nice": nice_val,
+        "reasons": [],
+        "metrics": metrics.to_dict(),
+    }

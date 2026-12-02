@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dasteam"
+version = "0.1.0"
+description = "Cross-platform, token-efficient multi-agent mailbox, DAG job queue, and CLI integration toolkit"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+metrics = ["psutil>=5.9"]
+dev = ["pytest>=8.0", "psutil>=5.9"]
+
+[project.scripts]
+msg = "dasteam.msg.cli:main"
+queue = "dasteam.queue.cli:main"
+dasteam = "dasteam.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

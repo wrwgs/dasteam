@@ -1,0 +1,528 @@
+"""Compact-by-default `queue` CLI (queue.toml-parameterized, low-token outputs)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, NoReturn
+
+from ..adapters.base import detect_cli_session
+from ..config import DasteamConfig, load_config
+from ..platform.metrics import HostSampler
+from ..store.client import open_store
+from ..store.db import LocalStore
+from ..util import EX_USAGE, UsageError, fmt_age, now_ts
+from .dispatcher import Dispatcher
+from .graph import QueueGraph, discover_queue_file
+from .manifest import load_manifest_data, single_shard_manifest, validate_manifest
+from .scheduler import MEMORY_KILL_EXIT, History, extract_error_lines
+
+
+class StrictQueueParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        print(f"queue: {message}", file=sys.stderr)
+        raise SystemExit(EX_USAGE)
+
+
+def _new_job_id() -> str:
+    stamp = datetime.now(timezone.utc).strftime("%m%d-%H%M%S")
+    return f"{stamp}-{uuid.uuid4().hex[:4]}"
+
+
+def _resolve_who(store: Any, explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    if os.environ.get("QUEUE_WHO"):
+        return os.environ["QUEUE_WHO"]
+    if os.environ.get("DASTEAM_AS"):
+        return os.environ["DASTEAM_AS"]
+    ctx = detect_cli_session()
+    if ctx.session_id:
+        sess = store.get_session(session_id=ctx.session_id)
+        if sess:
+            return sess["agent_disp"]
+    return os.environ.get("USER", "agent")
+
+
+def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise UsageError(f"invalid --param {item!r} (expected key=value)")
+        k, v = item.split("=", 1)
+        out[k.strip()] = v.strip()
+    return out
+
+
+def _format_job_oneline(job: dict[str, Any]) -> str:
+    shards = job["shards"]
+    total = len(shards)
+    done_n = sum(1 for s in shards if s["state"] == "done")
+    run_n = sum(1 for s in shards if s["state"] == "running")
+    fail_n = sum(1 for s in shards if s["state"] == "failed")
+    age = fmt_age(now_ts() - float(job["created_at"]))
+    why_set = sorted({s["blocked_why"] for s in shards if s["state"] == "ready" and s.get("blocked_why")})
+    why_s = f" wait={','.join(why_set)}" if why_set else ""
+    extra = f" fail={fail_n}" if fail_n else ""
+    return (
+        f"{job['id']}  {job['state']:<9} {job['prio']:<6} {job['who']:<14} "
+        f"{done_n}/{total} (R={run_n}{extra}) {age:>5}  {job['label']}{why_s}"
+    )
+
+
+def _format_job_brief(job: dict[str, Any], *, tail_lines: int = 8) -> str:
+    lines = [_format_job_oneline(job)]
+    for sh in job["shards"]:
+        st = sh["state"]
+        if st in ("running", "failed"):
+            rc_s = f" rc={sh['exit_code']}" if sh.get("exit_code") is not None else ""
+            mem_s = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
+            wall_s = f" {sh['wall_s']:.0f}s" if sh.get("wall_s") else ""
+            log_s = f" log={sh['log_path']}" if sh.get("log_path") else ""
+            lines.append(f"  {sh['shard_id']} [{st}{rc_s}{mem_s}{wall_s}]{log_s}")
+            if st == "failed":
+                for err in extract_error_lines(sh.get("log_path"), max_lines=tail_lines):
+                    lines.append(f"    | {err}")
+    return "\n".join(lines)
+
+
+def _wait_for_job(store: Any, job_id: str, *, quiet: bool = False, poll_s: float = 1.0) -> tuple[int, dict[str, Any]]:
+    while True:
+        job = store.get_job(job_id=job_id)
+        if not job:
+            raise UsageError(f"job {job_id!r} not found")
+        if job["state"] in ("done", "failed", "cancelled"):
+            if job["state"] == "done":
+                rc = 0
+            elif any(s.get("exit_code") == MEMORY_KILL_EXIT for s in job["shards"]):
+                rc = MEMORY_KILL_EXIT
+            else:
+                rc = 1
+            if not quiet:
+                print(_format_job_brief(job))
+            return rc, job
+        time.sleep(poll_s)
+
+
+def build_parser() -> StrictQueueParser:
+    p = StrictQueueParser(prog="queue", description="dasteam manifest-driven DAG job scheduler")
+    p.add_argument("--queue", "-q", default=None, help="queue name (default from queue.toml or 'default')")
+    p.add_argument("--file", "-f", dest="queue_file", help="path to queue.toml")
+    p.add_argument("--home", help="override DASTEAM_HOME")
+    p.add_argument("--url", help="override DASTEAM_URL")
+    p.add_argument("--json", action="store_true", help="JSON output")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # run (1-call queue.toml target execution!)
+    pr = sub.add_parser("run", help="compile a queue.toml recipe/node and submit (1-call workflow)")
+    pr.add_argument("target", help="recipe, generator, or node name from queue.toml")
+    pr.add_argument("--param", action="append", default=[], help="generator param key=value (repeatable)")
+    pr.add_argument("--who", help="submitter identity (auto-detected from session)")
+    pr.add_argument("--team", default="default")
+    pr.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
+    pr.add_argument("--label", help="override job label")
+    pr.add_argument("--wait", action="store_true", help="wait until terminal state")
+    pr.add_argument("--notify", help="agent(s) to notify on finish")
+    pr.add_argument("--notify-topic", help="topic for completion notification")
+    pr.add_argument("--on-fail-only", action="store_true")
+
+    # submit
+    ps = sub.add_parser("submit", help="submit a Job Manifest or single command")
+    ps.add_argument("--manifest", "-m", help="manifest JSON/TOML path or '-' for stdin")
+    ps.add_argument("--who")
+    ps.add_argument("--team", default="default")
+    ps.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
+    ps.add_argument("--cores", type=int, default=4)
+    ps.add_argument("--cwd", default=".")
+    ps.add_argument("--label", default="")
+    ps.add_argument("--expected", type=float, default=60.0)
+    ps.add_argument("--timeout", type=float)
+    ps.add_argument("--mem-cap", type=float, dest="mem_cap")
+    ps.add_argument("--writes", action="append", default=[])
+    ps.add_argument("--no-writes", action="store_true")
+    ps.add_argument("--idempotent", action="store_true")
+    ps.add_argument("--long", dest="long_reason")
+    ps.add_argument("--pool", action="append", default=[], help="named pool requirement e.g. exclusive=1")
+    ps.add_argument("--wait", action="store_true")
+    ps.add_argument("--notify", help="agent(s) to notify on completion")
+    ps.add_argument("--notify-topic")
+    ps.add_argument("--on-fail-only", action="store_true")
+    ps.add_argument("--verbose", action="store_true", help="print non-fatal validation notes")
+    ps.add_argument("command", nargs=argparse.REMAINDER)
+
+    # validate
+    pv = sub.add_parser("validate", help="validate a Job Manifest and print DAG plan")
+    pv.add_argument("file", help="manifest path or '-'")
+    pv.add_argument("--no-check-paths", action="store_true")
+
+    # graph
+    pg = sub.add_parser("graph", help="inspect queue.toml or dry-run compile a target")
+    pg.add_argument("target", nargs="?")
+    pg.add_argument("--param", action="append", default=[])
+    pg.add_argument("--print", dest="print_manifest", action="store_true")
+
+    # list
+    pl = sub.add_parser("list", help="compact active queue view")
+    pl.add_argument("--who")
+    pl.add_argument("--shards", action="store_true")
+    pl.add_argument("--all", action="store_true")
+
+    # show
+    psh = sub.add_parser("show", help="show job summary (brief + focused error lines by default)")
+    psh.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
+    psh.add_argument("--full", action="store_true")
+    psh.add_argument("--tail", type=int, default=8)
+
+    # status
+    pst = sub.add_parser("status", help="single-line job status")
+    pst.add_argument("job_id")
+
+    # wait
+    pw = sub.add_parser("wait", help="wait for job completion")
+    pw.add_argument("job_id")
+    pw.add_argument("--quiet", action="store_true")
+
+    # cancel
+    pc = sub.add_parser("cancel", help="request cancellation of job or shard")
+    pc.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
+
+    # serve
+    psv = sub.add_parser("serve", help="run single-writer queue dispatcher")
+    psv.add_argument("--interval", type=float, default=5.0)
+    psv.add_argument("--once", action="store_true")
+    psv.add_argument("--drain", action="store_true")
+
+    # hold / resume
+    ph = sub.add_parser("hold", help="hold queue admission (requires --reason)")
+    ph.add_argument("--reason", required=True)
+    ph.add_argument("--allow", action="append", default=[])
+    sub.add_parser("resume", help="clear queue hold")
+
+    # load
+    sub.add_parser("load", help="compact host & queue load snapshot")
+
+    # history
+    phi = sub.add_parser("history", help="inspect learned shard resource bounds")
+    phi.add_argument("pattern", nargs="?", default="")
+    phi.add_argument("--limit", type=int, default=20)
+
+    return p
+
+
+def _load_graph_if_any(args: argparse.Namespace) -> QueueGraph | None:
+    if args.queue_file:
+        return QueueGraph.load(args.queue_file)
+    p = discover_queue_file()
+    return QueueGraph.load(p) if p else None
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = load_config(home=args.home, url=args.url)
+    store = open_store(config)
+
+    try:
+        bg = _load_graph_if_any(args)
+        queue_name = args.queue or (bg.queue_name if bg else "default")
+        qcfg = config.queue_config(queue_name)
+
+        if args.cmd == "graph":
+            if not bg:
+                raise UsageError("no queue.toml found (pass --file PATH)")
+            if not args.target:
+                s = bg.summary()
+                if args.json:
+                    print(json.dumps(s, indent=2))
+                else:
+                    print(f"project={s['project']} queue={s['queue']} ({s['path']})")
+                    print(f"  recipes:    {', '.join(s['recipes']) or '-'}")
+                    print(f"  generators: {', '.join(s['generators']) or '-'}")
+                    print(f"  nodes:      {', '.join(s['nodes']) or '-'}")
+                    if s["required_env"]:
+                        print(f"  env req:    {', '.join(s['required_env'])}")
+                return 0
+            hist = History(store.load_shard_history(queue_name=queue_name))
+            manifest, warns = bg.compile_target(
+                args.target,
+                params=_parse_kv_params(args.param),
+                queue_cfg=qcfg,
+                history_lookup=hist,
+            )
+            if args.json or args.print_manifest:
+                print(json.dumps(manifest, indent=2))
+            else:
+                print(f"{manifest['label']} ({len(manifest['shards'])} shards):")
+                for sh in manifest["shards"]:
+                    deps = f" after={','.join(sh['after'])}" if sh["after"] else ""
+                    print(f"  {sh['id']:<18} {sh['kind']:<5} cores={sh['cores']}{deps}")
+                for w in warns:
+                    print(f"  note: {w}", file=sys.stderr)
+            return 0
+
+        if args.cmd == "validate":
+            raw, base = load_manifest_data(args.file)
+            hist = History(store.load_shard_history(queue_name=queue_name))
+            norm, warns = validate_manifest(
+                raw,
+                base_dir=base,
+                queue_cfg=qcfg,
+                check_paths=not args.no_check_paths,
+                history_lookup=hist,
+            )
+            if args.json:
+                print(json.dumps({"manifest": norm, "warnings": warns}, indent=2))
+            else:
+                print(f"valid: {norm.get('label') or 'manifest'} ({len(norm['shards'])} shards)")
+                for sh in norm["shards"]:
+                    deps = f" after={','.join(sh['after'])}" if sh["after"] else ""
+                    print(f"  {sh['id']:<18} {sh['kind']:<5} cores={sh['cores']}{deps}")
+                for w in warns:
+                    print(f"  note: {w}", file=sys.stderr)
+            return 0
+
+        if args.cmd == "run":
+            if not bg:
+                raise UsageError("no queue.toml found (pass --file PATH)")
+            hist = History(store.load_shard_history(queue_name=queue_name))
+            manifest, _warns = bg.compile_target(
+                args.target,
+                params=_parse_kv_params(args.param),
+                queue_cfg=qcfg,
+                history_lookup=hist,
+            )
+            who = _resolve_who(store, args.who)
+            jid = _new_job_id()
+            job = store.submit_job(
+                job_id=jid,
+                queue_name=queue_name,
+                who=who,
+                team=args.team,
+                prio=args.prio,
+                label=args.label or manifest.get("label") or args.target,
+                manifest=manifest,
+                notify_to=args.notify,
+                notify_topic=args.notify_topic,
+                notify_on="fail" if args.on_fail_only else "terminal",
+            )
+            if args.wait:
+                rc, final = _wait_for_job(store, jid, quiet=args.json)
+                if args.json:
+                    print(json.dumps(final, indent=2))
+                return rc
+            if args.json:
+                print(json.dumps(job, indent=2))
+            else:
+                print(f"{jid} ({len(manifest['shards'])} shards)")
+            return 0
+
+        if args.cmd == "submit":
+            hist = History(store.load_shard_history(queue_name=queue_name))
+            if args.manifest:
+                raw, base = load_manifest_data(args.manifest)
+            else:
+                cmd = list(args.command or [])
+                if cmd and cmd[0] == "--":
+                    cmd = cmd[1:]
+                if not cmd:
+                    raise UsageError("provide --manifest FILE|- or `-- COMMAND...`")
+                pools = {k: int(v) for k, v in _parse_kv_params(args.pool).items()}
+                raw = single_shard_manifest(
+                    cmd=cmd,
+                    cwd=args.cwd,
+                    cores=args.cores,
+                    expected_s=args.expected,
+                    writes=args.writes or None,
+                    no_writes=args.no_writes,
+                    idempotent=args.idempotent,
+                    long_reason=args.long_reason,
+                    timeout_s=args.timeout,
+                    mem_cap_gib=args.mem_cap,
+                    pools=pools or None,
+                    label=args.label,
+                )
+                base = Path(args.cwd).expanduser().resolve()
+
+            manifest, warns = validate_manifest(
+                raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist
+            )
+            if args.verbose:
+                for w in warns:
+                    print(f"note: {w}", file=sys.stderr)
+            who = _resolve_who(store, args.who)
+            jid = _new_job_id()
+            job = store.submit_job(
+                job_id=jid,
+                queue_name=queue_name,
+                who=who,
+                team=args.team,
+                prio=args.prio,
+                label=args.label or manifest.get("label") or jid,
+                manifest=manifest,
+                notify_to=args.notify,
+                notify_topic=args.notify_topic,
+                notify_on="fail" if args.on_fail_only else "terminal",
+            )
+            if args.wait:
+                rc, final = _wait_for_job(store, jid, quiet=args.json)
+                if args.json:
+                    print(json.dumps(final, indent=2))
+                return rc
+            if args.json:
+                print(json.dumps(job, indent=2))
+            else:
+                print(f"{jid} ({len(manifest['shards'])} shards)")
+            return 0
+
+        if args.cmd == "list":
+            jobs = store.list_jobs(
+                queue_name=queue_name,
+                who=args.who,
+                active_only=not args.all,
+                include_archived=args.all,
+            )
+            tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
+            if args.json:
+                print(json.dumps({"queue": queue_name, "tick": tick, "jobs": jobs}, indent=2))
+                return 0
+            if tick:
+                hold_s = " [HOLD]" if tick.get("hold") else ""
+                print(
+                    f"queue={queue_name}{hold_s} | running={tick.get('running_shards', 0)} "
+                    f"| cpu {tick.get('cpu_used', 0):.1f}/{tick.get('cpu_budget', 0):.1f} "
+                    f"| mem {tick.get('mem_avail_gib', 0):.1f}G avail ({tick.get('mem_room_gib', 0):.1f}G room)"
+                )
+            if not jobs:
+                print("(queue idle)")
+                return 0
+            for j in jobs:
+                print(_format_job_oneline(j))
+                if args.shards:
+                    for sh in j["shards"]:
+                        why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
+                        mem = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
+                        print(f"    {sh['shard_id']:<18} {sh['state']:<9}{mem}{why}")
+            return 0
+
+        if args.cmd == "show":
+            jid, sid = (args.target.split("/", 1) + [None])[:2]
+            job = store.get_job(job_id=jid)
+            if not job:
+                raise UsageError(f"job {jid!r} not found")
+            if args.json:
+                print(json.dumps(job, indent=2))
+                return 0
+            if args.full or sid:
+                print(_format_job_oneline(job))
+                for sh in job["shards"]:
+                    if sid and sh["shard_id"] != sid:
+                        continue
+                    print(
+                        f"  {sh['shard_id']} state={sh['state']} att={sh['attempts']} "
+                        f"rc={sh.get('exit_code')} peak={sh.get('peak_gib')}G "
+                        f"wall={sh.get('wall_s')}s log={sh.get('log_path')}"
+                    )
+                    if sh.get("log_path") and Path(sh["log_path"]).is_file():
+                        lines = Path(sh["log_path"]).read_text(encoding="utf-8", errors="replace").splitlines()
+                        for ln in lines[-args.tail :]:
+                            print(f"    | {ln}")
+            else:
+                print(_format_job_brief(job, tail_lines=args.tail))
+            return 0
+
+        if args.cmd == "status":
+            job = store.get_job(job_id=args.job_id)
+            if not job:
+                raise UsageError(f"job {args.job_id!r} not found")
+            if args.json:
+                print(json.dumps(job, indent=2))
+            else:
+                print(_format_job_oneline(job))
+            return 0
+
+        if args.cmd == "wait":
+            rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json)
+            if args.json:
+                print(json.dumps(final, indent=2))
+            return rc
+
+        if args.cmd == "cancel":
+            jid, sid = (args.target.split("/", 1) + [None])[:2]
+            res = store.request_cancel(job_id=jid, shard_id=sid)
+            print(json.dumps(res) if args.json else f"cancel requested: {args.target}")
+            return 0
+
+        if args.cmd == "serve":
+            if not isinstance(store, LocalStore):
+                raise UsageError("`queue serve` must run on the host owning state.db (unset DASTEAM_URL)")
+            disp = Dispatcher(store, config, queue_name=queue_name, graph=bg)
+            return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain)
+
+        if args.cmd == "hold":
+            meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "at": now_ts()}
+            store.set_queue_meta(queue_name=queue_name, key="hold", value=meta)
+            store.create_alert(
+                kind="queue_hold",
+                detail=f"queue {queue_name} placed on HOLD: {args.reason} (allow={args.allow})",
+            )
+            print(json.dumps(meta) if args.json else f"queue {queue_name} HOLD active: {args.reason}")
+            return 0
+
+        if args.cmd == "resume":
+            store.delete_queue_meta(queue_name=queue_name, key="hold")
+            print(f"queue {queue_name} resumed")
+            return 0
+
+        if args.cmd == "load":
+            m = HostSampler().sample(0.25)
+            tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
+            if args.json:
+                print(json.dumps({"host": m.to_dict(), "tick": tick}, indent=2))
+            else:
+                print(
+                    f"cpu busy={m.cpu_busy_pct:.0f}% idle={m.cpu_idle_pct:.0f}% ({m.cores_effective:g}c runq={m.runq}) | "
+                    f"mem {m.mem_avail_gib:.1f}/{m.mem_total_gib:.1f}G avail | "
+                    f"swap_out={m.swap_out_mib_s:.1f}MiB/s [{m.pressure_level}]"
+                )
+            return 0
+
+        if args.cmd == "history":
+            rows = store.load_shard_history(queue_name=queue_name)
+            hist = History(rows)
+            seen_keys: dict[str, str] = {}
+            for r in rows:
+                if args.pattern and args.pattern.lower() not in r["key_exact"].lower():
+                    continue
+                seen_keys[r["key_exact"]] = r["key_family"]
+            items = []
+            for ek, fk in list(seen_keys.items())[: args.limit]:
+                bound, src = hist.mem_bound_gib(ek, fk)
+                exp = hist.expected_s(ek, fk, 60.0)
+                mc = hist.mean_cores(ek, fk, 1.0)
+                items.append({"key": ek, "mem_gib": bound, "source": src, "wall_s": round(exp, 1), "cores": round(mc, 2)})
+            if args.json:
+                print(json.dumps(items, indent=2))
+            else:
+                for it in items:
+                    print(f"{it['mem_gib']:5.2f}G ({it['source']:<10}) {it['wall_s']:5.0f}s {it['cores']:4.1f}c  {it['key']}")
+            return 0
+
+    except UsageError as e:
+        print(f"queue: {e}", file=sys.stderr)
+        return EX_USAGE
+    return 0
+
+
+def main() -> None:
+    raise SystemExit(run_cli())
+
+
+if __name__ == "__main__":
+    main()

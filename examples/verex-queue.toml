@@ -1,0 +1,107 @@
+# Reference `queue.toml` Project Manifest for Verex
+# Drop into the Verex repository root as `queue.toml` (or pass `--file`).
+
+version = 1
+project = "verex"
+queue   = "verex"
+
+[env]
+required         = ["VEREX_ROOT"]
+optional         = ["APTOS_CORE_ROOT"]
+dispatcher_unset = ["VEREX_ROOT", "APTOS_CORE_ROOT"]
+
+[services.sccache]
+# Managed outside shard containment so shard reaping never kills shared sccache
+cmd      = ["sccache", "--start-server"]
+env      = { SCCACHE_IDLE_TIMEOUT = "0" }
+optional = true
+
+[defaults]
+cwd_base   = "${VEREX_ROOT}"
+idempotent = true
+kind       = "build"
+timeout_s  = 600
+
+[nodes.ir-lib]
+cmd        = ["lake", "build", "VerexIR", "VerexSL"]
+cwd        = "verex-ir"
+outputs    = ["verex-ir/.lake"]
+cores      = 8
+expected_s = 90
+long       = "single lake library build"
+
+[nodes.ir-tests]
+after      = ["ir-lib"]
+cmd        = ["lake", "build", "VerexIRTests"]
+cwd        = "verex-ir"
+outputs    = ["verex-ir/.lake"]
+cores      = 8
+expected_s = 90
+long       = "single lake test library build"
+
+[nodes.move-lib]
+after      = ["ir-lib"]
+cmd        = ["lake", "build", "VerexMove"]
+cwd        = "verex-move"
+outputs    = ["verex-move/.lake"]
+cores      = 4
+expected_s = 60
+long       = "single lake library build"
+
+[nodes.move-tests]
+after      = ["move-lib"]
+cmd        = ["lake", "build", "Tests"]
+cwd        = "verex-move"
+outputs    = ["verex-move/.lake"]
+cores      = 4
+expected_s = 60
+long       = "single lake test library build"
+
+[nodes.rust-lib]
+after      = ["ir-lib"]
+cmd        = ["lake", "build", "VerexRust"]
+cwd        = "verex-rust"
+outputs    = ["verex-rust/.lake"]
+cores      = 4
+expected_s = 60
+long       = "single lake library build"
+
+[nodes.rust-tests]
+after      = ["rust-lib"]
+cmd        = ["lake", "build", "VerexRustTests"]
+cwd        = "verex-rust"
+outputs    = ["verex-rust/.lake"]
+cores      = 4
+expected_s = 60
+long       = "single lake test library build"
+
+[nodes.e2e-lib]
+after      = ["move-lib", "rust-lib"]
+cmd        = ["lake", "build", "VerexE2ETests"]
+cwd        = "verex-e2e-tests"
+outputs    = ["verex-e2e-tests/.lake"]
+cores      = 4
+expected_s = 60
+long       = "single lake library build"
+
+[generators.e2e]
+after  = ["e2e-lib"]
+cmd    = ["python3", "${VEREX_ROOT}/scripts/gen-e2e-shards.py"]
+params = ["suite", "names"]
+
+[generators.bench]
+after  = ["e2e-lib"]
+cmd    = ["python3", "${VEREX_ROOT}/scripts/verex-bench.py", "emit-shards"]
+params = ["results", "filter"]
+
+[recipes.build]
+label = "Verex core libraries"
+nodes = ["ir-lib", "move-lib", "rust-lib", "e2e-lib"]
+
+[recipes.build-all]
+label = "Verex libraries and test libraries"
+nodes = ["ir-lib", "ir-tests", "move-lib", "move-tests", "rust-lib", "rust-tests", "e2e-lib"]
+
+[recipes.e2e]
+label     = "Verex E2E suite"
+generator = "e2e"

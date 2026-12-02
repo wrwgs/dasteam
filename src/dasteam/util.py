@@ -1,0 +1,152 @@
+"""Shared utilities: validation, time formatting, hashing, atomic file I/O."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+EX_USAGE = 64
+
+AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*$")
+TOPIC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+KIND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SHARD_ID_RE = re.compile(r"^[A-Za-z0-9_.:+-]{1,120}$")
+DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
+
+VALID_PRIORITIES = ("urgent", "normal", "fyi")
+VALID_QUEUE_PRIOS = ("high", "medium", "low")
+VALID_TASK_STATES = ("assigned", "acked", "in_progress", "blocked", "done", "cancelled")
+ESCALATED_KINDS = frozenset({"decision", "block", "land", "alert", "escalate"})
+
+
+class UsageError(Exception):
+    """CLI usage / validation error (exits with EX_USAGE=64)."""
+
+
+def validate_agent(name: str) -> tuple[str, str]:
+    """Validate an agent name and return (canonical_lower, display_name)."""
+    name = (name or "").strip()
+    if not name or not AGENT_RE.match(name):
+        raise UsageError(f"invalid agent name {name!r}")
+    return name.lower(), name
+
+
+def validate_topic(name: str) -> tuple[str, str]:
+    """Validate a topic slug and return (canonical_lower, display_name)."""
+    name = (name or "").strip()
+    if not name or not TOPIC_RE.match(name) or name in (".", ".."):
+        raise UsageError(f"invalid topic name {name!r}")
+    return name.lower(), name
+
+
+def validate_kind(kind: str) -> str:
+    """Validate message kind (lowercased; refuses 'status')."""
+    kind = (kind or "").strip().lower()
+    if not kind or not KIND_RE.match(kind):
+        raise UsageError(f"invalid message kind {kind!r}")
+    if kind == "status":
+        raise UsageError("kind 'status' is refused; use `msg status \"...\"` instead")
+    return kind
+
+
+def parse_duration(spec: str | int | float) -> float:
+    """Parse duration like '30s', '15m', '24h', '7d' or plain seconds into seconds."""
+    if isinstance(spec, (int, float)):
+        return float(spec)
+    m = DURATION_RE.match(str(spec))
+    if not m:
+        raise UsageError(f"invalid duration {spec!r} (expected e.g. 30s, 15m, 24h, 7d)")
+    val = float(m.group(1))
+    unit = (m.group(2) or "s").lower()
+    mult = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}[unit]
+    return val * mult
+
+
+def now_ts() -> float:
+    return time.time()
+
+
+def fmt_ts(ts: float | None, tz_name: str | None = None, *, include_date: bool = True) -> str:
+    if not ts:
+        return "-"
+    try:
+        tz = ZoneInfo(tz_name) if tz_name else datetime.now().astimezone().tzinfo
+    except Exception:
+        tz = timezone.utc
+    dt = datetime.fromtimestamp(ts, tz=tz)
+    if include_date:
+        return dt.strftime("%Y-%m-%d %H:%M %Z")
+    return dt.strftime("%H:%M %Z")
+
+
+def fmt_age(seconds: float) -> str:
+    if seconds < 0:
+        seconds = 0
+    if seconds < 60:
+        return f"{int(seconds)}s"
+    if seconds < 3600:
+        return f"{int(seconds // 60)}m"
+    if seconds < 86400:
+        h = int(seconds // 3600)
+        m = int((seconds % 3600) // 60)
+        return f"{h}h{m:02d}m" if m else f"{h}h"
+    d = int(seconds // 86400)
+    h = int((seconds % 86400) // 3600)
+    return f"{d}d{h}h" if h else f"{d}d"
+
+
+def sha256_file(path: Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, text: str) -> None:
+    atomic_write_bytes(path, text.encode("utf-8"))
+
+
+def flatten_one_line(text: str, max_len: int = 200) -> str:
+    s = " ".join((text or "").split())
+    if len(s) > max_len:
+        return s[: max_len - 1] + "~"
+    return s
+
+
+def die_usage(msg: str) -> None:
+    print(f"error: {msg}", file=sys.stderr)
+    raise SystemExit(EX_USAGE)

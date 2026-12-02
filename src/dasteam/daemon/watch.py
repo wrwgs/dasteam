@@ -1,0 +1,132 @@
+"""Zero-token OS background watcher (`dasteam watch`) — replaces Codex Sol LLM listener subagents."""
+
+from __future__ import annotations
+
+import os
+import signal
+import socket
+import time
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ..adapters.codex import wake_codex_thread
+from ..config import DasteamConfig
+from ..msg.service import format_message_headline
+from ..store.client import RemoteStore
+from ..store.db import LocalStore
+
+
+def run_codex_watcher(
+    store: LocalStore | RemoteStore,
+    config: DasteamConfig,
+    *,
+    agent: str,
+    topics: list[str],
+    session_id: str,
+    thread_id: str,
+    mode: str = "direct",
+    wake_all: bool = False,
+    socket_path: Path | None = None,
+    debounce_s: float = 2.0,
+    heartbeat_interval_s: float = 20.0,
+    dry_run: bool = False,
+    once: bool = False,
+) -> int:
+    """Persistent zero-token OS watcher: holds `listeners` row and wakes Codex root only on actionable mail."""
+    listener_id = f"codex-watch-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
+    stop = False
+
+    def _on_sig(_s: int, _f: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    try:
+        signal.signal(signal.SIGTERM, _on_sig)
+        signal.signal(signal.SIGINT, _on_sig)
+    except ValueError:
+        pass
+
+    store.register_listener(
+        listener_id=listener_id,
+        agent=agent,
+        topics=topics,
+        mode=mode,
+        session_id=session_id,
+        host=socket.gethostname(),
+        pid=os.getpid(),
+    )
+
+    last_hb = time.monotonic()
+    last_woken_id = 0
+
+    try:
+        while not stop:
+            now_m = time.monotonic()
+            if now_m - last_hb >= heartbeat_interval_s:
+                store.heartbeat_listener(listener_id=listener_id)
+                last_hb = now_m
+
+            probe = store.unread(
+                agent=agent,
+                topics=topics,
+                mode=mode,
+                session_id=session_id,
+                wake_all=wake_all,
+            )
+            msgs = probe.get("messages") or []
+            newest_id = max((int(m["id"]) for m in msgs), default=0)
+            if newest_id > last_woken_id and msgs:
+                if debounce_s > 0:
+                    time.sleep(debounce_s)
+                    probe = store.unread(
+                        agent=agent,
+                        topics=topics,
+                        mode=mode,
+                        session_id=session_id,
+                        wake_all=wake_all,
+                    )
+                    msgs = probe.get("messages") or []
+                    newest_id = max((int(m["id"]) for m in msgs), default=0)
+
+                headlines = [format_message_headline(m, config.timezone) for m in msgs[:5]]
+                more = f" (+{len(msgs) - 5} more)" if len(msgs) > 5 else ""
+                prompt = (
+                    f"Agent notification: {len(msgs)} new mailbox message(s) for {agent}{more}. "
+                    f"Run `msg check` to read and handle.\n" + "\n".join(headlines)
+                )
+                if dry_run:
+                    print(prompt, flush=True)
+                    last_woken_id = newest_id
+                else:
+                    try:
+                        wake_codex_thread(
+                            thread_id=thread_id,
+                            prompt=prompt,
+                            socket_path=socket_path,
+                        )
+                        last_woken_id = newest_id
+                    except Exception as e:
+                        store.create_alert(
+                            kind="codex_wake_failed",
+                            dedup_key=f"codex_wake:{session_id}:{newest_id}",
+                            agent=agent.lower(),
+                            topic=topics[0] if topics else None,
+                            detail=f"failed to wake Codex thread {thread_id}: {e}",
+                        )
+                if once:
+                    return 0
+
+            if once:
+                return 0
+            if isinstance(store, RemoteStore):
+                for _ in store.stream_events(timeout=heartbeat_interval_s):
+                    break
+            else:
+                time.sleep(0.75)
+        return 0
+    finally:
+        try:
+            store.unregister_listener(listener_id=listener_id)
+        except Exception:
+            pass

@@ -1,0 +1,138 @@
+"""Non-LLM SLA & host-health monitor (replaces 10-min manager LLM polls, watchdogs & mem-watchdog)."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from ..config import DasteamConfig
+from ..platform.metrics import HostSampler
+from ..store.client import RemoteStore
+from ..store.db import LocalStore
+from ..util import now_ts
+
+
+class TeamMonitor:
+    """Deterministic Python monitor that wakes managers ONLY when an SLA actually trips."""
+
+    def __init__(
+        self,
+        store: LocalStore | RemoteStore,
+        config: DasteamConfig,
+        *,
+        manager: str | None = None,
+        topic: str | None = None,
+        mem_alert_gib: float = 6.0,
+        listener_grace_s: float = 120.0,
+    ) -> None:
+        self.store = store
+        self.config = config
+        self.manager = manager
+        self.topic = topic
+        self.mem_alert_gib = float(mem_alert_gib)
+        self.listener_grace_s = float(listener_grace_s)
+        self.sampler = HostSampler()
+        self._low_mem_streak = 0
+
+    def _emit_alert(
+        self,
+        *,
+        kind: str,
+        dedup_key: str,
+        detail: str,
+        topic: str | None = None,
+        agent: str | None = None,
+        notify_to: str | None = None,
+    ) -> dict[str, Any]:
+        alert = self.store.create_alert(
+            kind=kind,
+            dedup_key=dedup_key,
+            detail=detail,
+            topic=topic or self.topic,
+            agent=agent,
+        )
+        # Only wake manager/assigner the first time this alert fires (deduplicated!)
+        if not alert.get("deduplicated"):
+            target = notify_to or self.manager
+            tname = topic or self.topic
+            if target and tname:
+                try:
+                    self.store.send_message(
+                        topic=tname,
+                        sender="dasteam.monitor",
+                        to=[target],
+                        kind="alert",
+                        priority="urgent",
+                        subject=f"[monitor:{kind}] {detail[:100]}",
+                        body=detail,
+                    )
+                except Exception:
+                    pass
+        return alert
+
+    def check_once(self) -> list[dict[str, Any]]:
+        fired: list[dict[str, Any]] = []
+        ts = now_ts()
+
+        # 1. Overdue unacked tasks
+        for task in self.store.overdue_tasks():
+            age_m = int((ts - float(task["created_at"])) / 60.0)
+            a = self._emit_alert(
+                kind="ack_overdue",
+                dedup_key=f"ack_overdue:task:{task['id']}",
+                detail=(
+                    f"task #{task['id']} ({task['title']}) assigned to {task['owner_disp']} "
+                    f"is unacked after {age_m}m"
+                ),
+                topic=task["topic"],
+                agent=task["owner"],
+                notify_to=task["assigner_disp"],
+            )
+            fired.append(a)
+
+        # 2. Active top-level sessions missing a live listener past grace period
+        roster = self.store.who(topic=self.topic, include_all=False)
+        for member in roster:
+            if "." in member["agent_key"]:
+                continue  # sub-agents don't require persistent listeners
+            if member["state"] == "done" or member["listening"]:
+                continue
+            if float(member["age_s"]) >= self.listener_grace_s:
+                t_notify = self.topic or (member["topics"][0] if member["topics"] else None)
+                a = self._emit_alert(
+                    kind="listener_dead",
+                    dedup_key=f"listener_dead:{member['agent_key']}:{int(member['heartbeat_at'])}",
+                    detail=(
+                        f"{member['agent']} ({member['cli']} on {member['host']}) has no live listener "
+                        f"(last seen {int(member['age_s'])}s ago; status: {member['status']})"
+                    ),
+                    topic=t_notify,
+                    agent=member["agent_key"],
+                )
+                fired.append(a)
+
+        # 3. Portable host memory floor alert (replaces broken Linux-only mem-watchdog)
+        m = self.sampler.sample(0.0)
+        if m.mem_avail_gib > 0 and m.mem_avail_gib < self.mem_alert_gib:
+            self._low_mem_streak += 1
+            if self._low_mem_streak >= 2:
+                a = self._emit_alert(
+                    kind="host_low_mem",
+                    dedup_key=f"host_low_mem:{int(ts // 300)}",
+                    detail=(
+                        f"host available memory low: {m.mem_avail_gib:.1f}G / {m.mem_total_gib:.1f}G "
+                        f"(threshold {self.mem_alert_gib:.1f}G, pressure={m.pressure_level})"
+                    ),
+                )
+                fired.append(a)
+        else:
+            self._low_mem_streak = 0
+
+        return fired
+
+    def run(self, *, interval_s: float = 30.0, once: bool = False) -> int:
+        while True:
+            self.check_once()
+            if once:
+                return 0
+            time.sleep(max(5.0, interval_s))

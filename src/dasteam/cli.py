@@ -1,0 +1,235 @@
+"""`dasteam` meta-CLI: daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, sql, install."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import NoReturn
+
+from .adapters.base import detect_cli_session
+from .adapters.codex import wake_codex_thread
+from .adapters.install import install_cli_integrations
+from .adapters.stop_hook import run_stop_hook_cli
+from .config import load_config
+from .daemon.monitor import TeamMonitor
+from .daemon.server import serve_daemon
+from .daemon.watch import run_codex_watcher
+from .platform.metrics import HostSampler, recommend_concurrency
+from .store.client import open_store
+from .tui.top import run_top
+from .util import EX_USAGE, UsageError
+
+
+class StrictMetaParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        print(f"dasteam: {message}", file=sys.stderr)
+        raise SystemExit(EX_USAGE)
+
+
+def build_parser() -> StrictMetaParser:
+    p = StrictMetaParser(prog="dasteam", description="dasteam daemon, adapters, monitor, and utilities")
+    p.add_argument("--home", help="override DASTEAM_HOME")
+    p.add_argument("--url", help="override DASTEAM_URL")
+    p.add_argument("--json", action="store_true")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    # daemon
+    pd = sub.add_parser("daemon", help="run optional HTTP+SSE bridge daemon (for Mac <-> container / remote)")
+    pd.add_argument("--host", default="127.0.0.1")
+    pd.add_argument("--port", type=int, default=7742)
+    pd.add_argument("--unix", help="listen on Unix domain socket instead of TCP")
+
+    # watch (zero-token OS watcher, e.g. Codex)
+    pw = sub.add_parser("watch", help="zero-token OS background watcher (e.g. Codex root wake)")
+    pw.add_argument("--cli", choices=("codex",), default="codex")
+    pw.add_argument("--as", dest="agent", required=True)
+    pw.add_argument("--topic", "-t", action="append", required=True)
+    pw.add_argument("--session", help="CLI session ID (defaults to CODEX_SESSION_ID)")
+    pw.add_argument("--thread", help="Codex thread ID (defaults to CODEX_THREAD_ID)")
+    pw.add_argument("--socket", help="override Codex app-server-control.sock")
+    pw.add_argument("--manager", action="store_true")
+    pw.add_argument("--wake-all", action="store_true")
+    pw.add_argument("--debounce", type=float, default=2.0)
+    pw.add_argument("--dry-run", action="store_true")
+    pw.add_argument("--once", action="store_true")
+
+    # wake-codex (direct diagnostic / manual wake)
+    pwc = sub.add_parser("wake-codex", help="send one wake turn to a Codex thread via Unix socket")
+    pwc.add_argument("--thread", required=True)
+    pwc.add_argument("--socket")
+    pwc.add_argument("--check", action="store_true")
+    pwc.add_argument("prompt", nargs="*")
+
+    # monitor
+    pm = sub.add_parser("monitor", help="non-LLM SLA & host-health monitor")
+    pm.add_argument("--manager", help="manager agent to alert on SLA breach")
+    pm.add_argument("--topic", help="topic for manager alerts")
+    pm.add_argument("--mem-alert-gib", type=float, default=6.0)
+    pm.add_argument("--listener-grace", type=float, default=120.0)
+    pm.add_argument("--interval", type=float, default=30.0)
+    pm.add_argument("--once", action="store_true")
+
+    # hook
+    ph = sub.add_parser("hook", help="CLI hook handlers")
+    ph_sub = ph.add_subparsers(dest="hook_cmd", required=True)
+    phs = ph_sub.add_parser("stop", help="Stop hook handler")
+    phs.add_argument("cli", choices=("claude", "codex", "agy"))
+
+    # load (portable 1-line non-queue sizing helper)
+    pl = sub.add_parser("load", help="portable 1-line host load & non-queue concurrency recommendation")
+    pl.add_argument("--tier", choices=("high", "medium", "low"), default="medium")
+    pl.add_argument("--mem-per-job", type=float, default=2.0)
+    pl.add_argument("--sample", type=float, default=0.5)
+
+    # top
+    pt = sub.add_parser("top", help="portable live dashboard (system + queue + team + stream)")
+    pt.add_argument("--interval", type=float, default=5.0)
+    pt.add_argument("--once", action="store_true")
+    pt.add_argument("--queue")
+    pt.add_argument("--topic", action="append")
+    pt.add_argument("--all", action="store_true")
+
+    # sql (read-only escape hatch)
+    psq = sub.add_parser("sql", help="run a read-only SQL query against state.db")
+    psq.add_argument("query")
+    psq.add_argument("--limit", type=int, default=100)
+
+    # alerts
+    pal = sub.add_parser("alerts", help="list or resolve open alerts")
+    pal.add_argument("--all", action="store_true")
+    pal.add_argument("--resolve", type=int, help="resolve alert ID")
+
+    # install
+    pin = sub.add_parser("install", help="install skills & Stop hooks for Claude, Codex, and/or agy")
+    pin.add_argument("--cli", action="append", choices=("claude", "codex", "agy", "all"), default=[])
+    pin.add_argument("--dry-run", action="store_true")
+
+    return p
+
+
+def run_cli(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = load_config(home=args.home, url=args.url)
+
+    try:
+        if args.cmd == "daemon":
+            return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix)
+
+        if args.cmd == "hook" and args.hook_cmd == "stop":
+            return run_stop_hook_cli(args.cli, config)
+
+        if args.cmd == "load":
+            m = HostSampler().sample(args.sample)
+            rec = recommend_concurrency(args.tier, m, mem_per_job_gib=args.mem_per_job)
+            if args.json:
+                print(json.dumps(rec, indent=2))
+            elif rec["status"] == "ok":
+                print(
+                    f"ok tier={rec['tier']} max_jobs={rec['max_jobs']} nice={rec['nice']} "
+                    f"idle={m.cpu_idle_pct:.0f}% avail={m.mem_avail_gib:.1f}G pressure={m.pressure_level}"
+                )
+            else:
+                print(
+                    f"backoff tier={rec['tier']} max_jobs=0 nice={rec['nice']} "
+                    f"reason={'; '.join(rec['reasons'])}"
+                )
+            return 0
+
+        if args.cmd == "wake-codex":
+            res = wake_codex_thread(
+                thread_id=args.thread,
+                prompt=" ".join(args.prompt),
+                socket_path=Path(args.socket) if args.socket else None,
+                check_only=args.check,
+            )
+            print(json.dumps(res) if args.json else f"ok thread={res['thread_id']}")
+            return 0
+
+        if args.cmd == "install":
+            targets = args.cli or ["all"]
+            actions = install_cli_integrations(targets, dry_run=args.dry_run)
+            for a in actions:
+                print(a)
+            return 0
+
+        store = open_store(config)
+
+        if args.cmd == "watch":
+            ctx = detect_cli_session()
+            sid = args.session or ctx.session_id
+            tid = args.thread or ctx.thread_id or sid
+            if not sid or not tid:
+                raise UsageError("--session and --thread required (or run inside Codex session)")
+            return run_codex_watcher(
+                store,
+                config,
+                agent=args.agent,
+                topics=args.topic,
+                session_id=sid,
+                thread_id=tid,
+                mode="manager" if args.manager else "direct",
+                wake_all=args.wake_all,
+                socket_path=Path(args.socket) if args.socket else None,
+                debounce_s=args.debounce,
+                dry_run=args.dry_run,
+                once=args.once,
+            )
+
+        if args.cmd == "monitor":
+            mon = TeamMonitor(
+                store,
+                config,
+                manager=args.manager,
+                topic=args.topic,
+                mem_alert_gib=args.mem_alert_gib,
+                listener_grace_s=args.listener_grace,
+            )
+            return mon.run(interval_s=args.interval, once=args.once)
+
+        if args.cmd == "top":
+            return run_top(
+                store,
+                config,
+                interval_s=args.interval,
+                once=args.once,
+                queue_name=args.queue,
+                topics=args.topic,
+                include_all=args.all,
+            )
+
+        if args.cmd == "sql":
+            rows = store.query_sql(sql=args.query, limit=args.limit)
+            print(json.dumps(rows, indent=2, default=str))
+            return 0
+
+        if args.cmd == "alerts":
+            if args.resolve is not None:
+                res = store.resolve_alert(alert_id=args.resolve)
+                print(json.dumps(res) if args.json else f"resolved alert #{args.resolve}")
+                return 0
+            rows = store.list_alerts(open_only=not args.all)
+            if args.json:
+                print(json.dumps(rows, indent=2))
+            else:
+                for a in rows:
+                    st = "open" if a["resolved_at"] is None else "resolved"
+                    print(f"#{a['id']} [{st} {a['kind']}] {a['detail']}")
+            return 0
+
+    except UsageError as e:
+        print(f"dasteam: {e}", file=sys.stderr)
+        return EX_USAGE
+    return 0
+
+
+def main() -> None:
+    raise SystemExit(run_cli())
+
+
+if __name__ == "__main__":
+    main()

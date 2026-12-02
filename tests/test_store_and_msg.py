@@ -1,0 +1,236 @@
+"""Tests for SQLite WAL+FTS5 store, msg CLI, cache-warmth gating, artifacts, and HTTP+SSE daemon."""
+
+from __future__ import annotations
+
+import io
+import json
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+from dasteam.config import load_config
+from dasteam.daemon.server import start_daemon
+from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.msg.service import wait_for_mail
+from dasteam.store.client import RemoteStore
+from dasteam.store.db import LocalStore
+from dasteam.util import EX_USAGE, UsageError
+
+
+class TestStoreAndMsg(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "dasteam"
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_topics_strict_and_send_thread_search_ack(self) -> None:
+        # Sending to nonexistent topic fails cleanly
+        with self.assertRaises(UsageError):
+            self.store.send_message(topic="typo-topic", sender="Alice", to=["Bob"], kind="note", body="hi")
+
+        self.store.create_topic("sprint-1", "test sprint")
+        self.store.join_session(session_id="s-alice", agent="Alice", topics=["sprint-1"], cli="claude")
+        self.store.join_session(session_id="s-bob", agent="Bob", topics=["sprint-1"], cli="codex")
+
+        # kind=status refused
+        with self.assertRaises(UsageError):
+            self.store.send_message(topic="sprint-1", sender="Alice", to=["Bob"], kind="status", body="working")
+
+        # Task creation notifies Bob and links task_id
+        task = self.store.add_task(
+            topic="sprint-1", title="Fix memory leak", owner="Bob", assigner="Alice", priority="high"
+        )
+        self.assertEqual(task["state"], "assigned")
+        msg_id = task["message_id"]
+
+        # Bob checks inbox -> receives 1 actionable message
+        inbox = self.store.check_inbox(agent="Bob", topics=["sprint-1"], session_id="s-bob")
+        self.assertEqual(len(inbox["messages"]), 1)
+        self.assertEqual(inbox["messages"][0]["id"], msg_id)
+
+        # Bob sends non-waking ACK -> task transitions to acked, Alice gets 0 unread messages!
+        ack = self.store.ack_message(message_id=msg_id, agent="Bob", note="starting now", session_id="s-bob")
+        self.assertEqual(ack["task_acked"], task["id"])
+        tasks = self.store.list_tasks(topic="sprint-1", owner="Bob", states=["acked"])
+        self.assertEqual(len(tasks), 1)
+        alice_unread = self.store.unread(agent="Alice", topics=["sprint-1"], session_id="s-alice")
+        self.assertEqual(alice_unread["actionable_count"], 0)
+
+        # Reply thread + FTS5 search
+        r1 = self.store.send_message(
+            topic="sprint-1",
+            sender="Bob",
+            to=["Alice"],
+            kind="result",
+            reply_to=msg_id,
+            body="Fixed the slab allocator leak in parser.rs",
+        )
+        thread = self.store.get_thread(r1["id"])
+        self.assertEqual([m["id"] for m in thread], [msg_id, r1["id"]])
+
+        hits = self.store.search_messages(query="allocator", topic="sprint-1")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], r1["id"])
+
+    def test_cold_context_deferral_and_dual_cursors(self) -> None:
+        self.store.create_topic("t1")
+        self.store.join_session(session_id="s-mgr", agent="Lead", topics=["t1"], role="manager")
+        # Age Lead's last_turn_at so context is cold (>4 min)
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE sessions SET last_turn_at = last_turn_at - 600 WHERE session_id = 's-mgr'")
+
+        # Routine peer-to-peer message and --cc message should be passive while cold
+        m_peer = self.store.send_message(
+            topic="t1", sender="Dev1", to=["Dev2"], kind="note", body="routine peer chat"
+        )
+        m_cc = self.store.send_message(
+            topic="t1", sender="Dev1", to=["Dev2"], cc=["Lead"], kind="note", body="cc fyi"
+        )
+        probe = self.store.unread(agent="Lead", topics=["t1"], mode="manager", session_id="s-mgr")
+        self.assertEqual(probe["actionable_count"], 0)
+        self.assertEqual(probe["passive_count"], 2)
+
+        # Escalated kind ('block') wakes manager immediately even while cold!
+        m_blk = self.store.send_message(
+            topic="t1", sender="Dev1", to=["Dev2"], kind="block", body="CI broken on main"
+        )
+        inbox = self.store.check_inbox(agent="Lead", topics=["t1"], mode="manager", session_id="s-mgr")
+        self.assertEqual([m["id"] for m in inbox["messages"]], [m_blk["id"]])
+        self.assertEqual(inbox["passive_pending"], 2)
+
+        # Dual cursor guarantees passive messages were NOT lost when actionable cursor advanced past them!
+        fyi_inbox = self.store.check_inbox(
+            agent="Lead", topics=["t1"], mode="manager", session_id="s-mgr", fyi_only=True
+        )
+        self.assertEqual([m["id"] for m in fyi_inbox["messages"]], [m_peer["id"], m_cc["id"]])
+
+    def test_oversized_body_auto_offloads_to_artifact(self) -> None:
+        self.store.create_topic("big")
+        big_body = "x" * 6000
+        m = self.store.send_message(topic="big", sender="Alice", to=["Bob"], kind="report", body=big_body)
+        self.assertLess(len(m["body"]), 1500)
+        self.assertEqual(len(m["artifacts"]), 1)
+        art_path = Path(m["artifacts"][0]["resolved_path"])
+        self.assertTrue(art_path.is_file())
+        self.assertEqual(art_path.read_text(encoding="utf-8"), big_body)
+
+    def test_wait_burst_coalescing_and_in_process_heartbeat(self) -> None:
+        self.store.create_topic("burst")
+        self.store.join_session(session_id="s-w", agent="Worker", topics=["burst"])
+
+        def _sender() -> None:
+            time.sleep(0.15)
+            for i in range(3):
+                self.store.send_message(
+                    topic="burst", sender="Lead", to=["Worker"], kind="note", body=f"msg {i}"
+                )
+                time.sleep(0.05)
+
+        t = threading.Thread(target=_sender)
+        t.start()
+        rc, batch = wait_for_mail(
+            self.store,
+            self.cfg,
+            agent="Worker",
+            topics=["burst"],
+            session_id="s-w",
+            timeout_s=5.0,
+            debounce_s=0.25,
+            max_debounce_s=1.0,
+            heartbeat_interval_s=0.1,
+            poll_interval_s=0.05,
+        )
+        t.join()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(batch["messages"]), 3)
+        # Listener cleanly unregistered on exit
+        self.assertEqual(len(self.store.active_listeners(agent="Worker")), 0)
+
+    def test_readonly_sql_blocks_mutations(self) -> None:
+        self.store.create_topic("ro-test")
+        rows = self.store.query_sql("SELECT name FROM topics")
+        self.assertEqual(rows, [{"name": "ro-test"}])
+        with self.assertRaises(sqlite3.OperationalError):
+            self.store.query_sql("DELETE FROM topics")
+
+    def test_cli_strict_flags_and_import_v1(self) -> None:
+        # Unknown flag exits 64 with crisp 1-line error
+        err = io.StringIO()
+        with redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                msg_cli(["--home", str(self.home), "send", "--to", "Bob", "--body", "hi"])
+        self.assertEqual(cm.exception.code, EX_USAGE)
+        self.assertLessEqual(len(err.getvalue().strip().splitlines()), 2)
+
+        # Create topic + join + send + check via CLI
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = msg_cli(["--home", str(self.home), "topic", "create", "demo"])
+            self.assertEqual(rc, 0)
+            rc = msg_cli(["--home", str(self.home), "--as", "Alice", "--topic", "demo", "--session", "cli-1", "join"])
+            self.assertEqual(rc, 0)
+            rc = msg_cli([
+                "--home", str(self.home), "--session", "cli-1",
+                "send", "--to", "Alice", "--kind", "note", "hello world",
+            ])
+            self.assertEqual(rc, 0)
+            rc = msg_cli(["--home", str(self.home), "--session", "cli-1", "check"])
+            self.assertEqual(rc, 0)
+        self.assertIn("hello world", out.getvalue())
+
+        # v1 import
+        v1_dir = Path(self.tmp.name) / "old-topic"
+        v1_dir.mkdir()
+        (v1_dir / "ALICE-REVIEW-1.md").write_text(
+            "To: Bob. From: Alice. 2026-11-30 10:00 AM PST.\n\nPlease inspect patch.\n",
+            encoding="utf-8",
+        )
+        out2 = io.StringIO()
+        with redirect_stdout(out2):
+            rc = msg_cli(["--home", str(self.home), "import-v1", str(v1_dir), "--name", "imported"])
+        self.assertEqual(rc, 0)
+        self.assertIn("imported=1", out2.getvalue())
+
+    def test_daemon_http_and_unix_bridge(self) -> None:
+        # TCP HTTP+SSE bridge
+        srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th.start()
+        try:
+            remote = RemoteStore(self.cfg, f"http://127.0.0.1:{port}")
+            remote.create_topic(name="bridge-t", description="via http")
+            m = remote.send_message(
+                topic="bridge-t", sender="MacHost", to=["Dev1"], kind="note", body="cross-boundary"
+            )
+            self.assertEqual(m["seq"], 1)
+            hits = remote.search_messages(query="boundary", topic="bridge-t")
+            self.assertEqual(len(hits), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Unix domain socket bridge
+        sock_p = Path(self.tmp.name) / "dasteam.sock"
+        srv2, _ = start_daemon(self.cfg, unix_socket=sock_p)
+        th2 = threading.Thread(target=srv2.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th2.start()
+        try:
+            remote2 = RemoteStore(self.cfg, f"unix://{sock_p}")
+            topics = remote2.list_topics()
+            self.assertTrue(any(t["name"] == "bridge-t" for t in topics))
+        finally:
+            srv2.shutdown()
+            srv2.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

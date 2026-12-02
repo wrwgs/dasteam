@@ -1,0 +1,246 @@
+"""Project queue manifest (`queue.toml`) discovery, resolution, and recipe compilation."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tomllib
+from pathlib import Path
+from typing import Any
+
+from ..config import QueueConfig
+from ..util import UsageError
+from .manifest import validate_manifest
+
+VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+def discover_queue_file(start: Path | None = None) -> Path | None:
+    env_g = os.environ.get("QUEUE_FILE")
+    if env_g:
+        p = Path(env_g).expanduser().resolve()
+        return p if p.is_file() else None
+    cur = (start or Path.cwd()).resolve()
+    for d in (cur, *cur.parents):
+        cand = d / "queue.toml"
+        if cand.is_file():
+            return cand
+        if (d / ".git").exists():
+            break
+    return None
+
+
+def _interpolate(val: Any, env_map: dict[str, str], *, strict: bool = True) -> Any:
+    if isinstance(val, str):
+        def _repl(m: re.Match[str]) -> str:
+            k = m.group(1)
+            if k in env_map:
+                return env_map[k]
+            if strict:
+                raise UsageError(f"queue.toml variable ${{{k}}} is not set in environment")
+            return m.group(0)
+
+        return VAR_RE.sub(_repl, val)
+    if isinstance(val, list):
+        return [_interpolate(x, env_map, strict=strict) for x in val]
+    if isinstance(val, dict):
+        return {k: _interpolate(v, env_map, strict=strict) for k, v in val.items()}
+    return val
+
+
+class QueueGraph:
+    """Loaded `queue.toml` capable of compiling recipes/nodes into a Job Manifest."""
+
+    def __init__(self, path: Path, raw: dict[str, Any]) -> None:
+        self.path = path.resolve()
+        self.raw = raw
+        self.project: str = str(raw.get("project") or self.path.parent.name)
+        self.queue_name: str = str(raw.get("queue") or self.project or "default")
+        self.env_spec: dict[str, Any] = dict(raw.get("env") or {})
+        self.services: dict[str, Any] = dict(raw.get("services") or {})
+        self.defaults: dict[str, Any] = dict(raw.get("defaults") or {})
+        self.nodes: dict[str, dict[str, Any]] = dict(raw.get("nodes") or {})
+        self.generators: dict[str, dict[str, Any]] = dict(raw.get("generators") or {})
+        self.recipes: dict[str, dict[str, Any]] = dict(raw.get("recipes") or {})
+
+    @classmethod
+    def load(cls, path: str | Path) -> QueueGraph:
+        p = Path(path).expanduser().resolve()
+        if not p.is_file():
+            raise UsageError(f"queue.toml not found: {p}")
+        with p.open("rb") as f:
+            raw = tomllib.load(f)
+        if not isinstance(raw, dict):
+            raise UsageError(f"invalid queue.toml: {p}")
+        return cls(p, raw)
+
+    def dispatcher_unset_env(self) -> list[str]:
+        return [str(x) for x in (self.env_spec.get("dispatcher_unset") or [])]
+
+    def resolve_env(self, overrides: dict[str, str] | None = None) -> dict[str, str]:
+        env_map: dict[str, str] = {}
+        src = {**os.environ, **(overrides or {})}
+        for k in self.env_spec.get("required") or []:
+            k_s = str(k)
+            if k_s not in src or not src[k_s]:
+                raise UsageError(
+                    f"queue.toml ({self.project!r}) requires environment variable {k_s}"
+                )
+            env_map[k_s] = src[k_s]
+        for k in self.env_spec.get("optional") or []:
+            k_s = str(k)
+            if k_s in src and src[k_s]:
+                env_map[k_s] = src[k_s]
+        for k, v in (overrides or {}).items():
+            env_map[str(k)] = str(v)
+        return env_map
+
+    def _collect_node_closure(self, targets: list[str]) -> list[str]:
+        visited: set[str] = set()
+        order: list[str] = []
+
+        def _visit(nid: str, stack: set[str]) -> None:
+            if nid in stack:
+                raise UsageError(f"cycle detected in queue.toml at node {nid!r}")
+            if nid in visited:
+                return
+            if nid not in self.nodes:
+                raise UsageError(f"unknown queue.toml node {nid!r}")
+            stack.add(nid)
+            for dep in self.nodes[nid].get("after") or []:
+                _visit(str(dep), stack)
+            stack.remove(nid)
+            visited.add(nid)
+            order.append(nid)
+
+        for t in targets:
+            _visit(t, set())
+        return order
+
+    def compile_target(
+        self,
+        target: str,
+        *,
+        params: dict[str, str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+        queue_cfg: QueueConfig | None = None,
+        check_paths: bool = True,
+        history_lookup: Any = None,
+    ) -> tuple[dict[str, Any], list[str]]:
+        """Compile a recipe, generator, or static node name into a validated Job Manifest."""
+        env_map = self.resolve_env(env_overrides)
+        full_env = {**os.environ, **env_map}
+        cwd_base_raw = self.defaults.get("cwd_base") or str(self.path.parent)
+        workspace = str(_interpolate(cwd_base_raw, full_env))
+
+        node_targets: list[str] = []
+        gen_name: str | None = None
+        label = f"{self.project}:{target}"
+
+        if target in self.recipes:
+            rec = self.recipes[target]
+            node_targets = [str(n) for n in (rec.get("nodes") or [])]
+            gen_name = rec.get("generator")
+            if rec.get("label"):
+                label = str(rec["label"])
+        elif target in self.generators:
+            gen_name = target
+        elif target in self.nodes:
+            node_targets = [target]
+        else:
+            avail = sorted(set(self.recipes) | set(self.generators) | set(self.nodes))
+            raise UsageError(f"unknown queue.toml target {target!r} (available: {', '.join(avail)})")
+
+        gen_after: list[str] = []
+        if gen_name:
+            if gen_name not in self.generators:
+                raise UsageError(f"unknown queue.toml generator {gen_name!r}")
+            gen_after = [str(n) for n in (self.generators[gen_name].get("after") or [])]
+            for dep in gen_after:
+                if dep not in node_targets:
+                    node_targets.append(dep)
+
+        closure = self._collect_node_closure(node_targets)
+        default_block = {
+            k: _interpolate(v, full_env)
+            for k, v in self.defaults.items()
+            if k != "cwd_base"
+        }
+
+        shards: list[dict[str, Any]] = []
+        for nid in closure:
+            raw_n = _interpolate(self.nodes[nid], full_env)
+            sh = dict(raw_n)
+            sh["id"] = nid
+            shards.append(sh)
+
+        # Invoke dynamic generator if requested
+        if gen_name:
+            gen = _interpolate(self.generators[gen_name], full_env)
+            cmd = list(gen.get("cmd") or [])
+            if not cmd:
+                raise UsageError(f"generator {gen_name!r} has empty cmd")
+            allowed_params = set(str(x) for x in (gen.get("params") or []))
+            gen_env = dict(full_env)
+            for pk, pv in (params or {}).items():
+                if allowed_params and pk not in allowed_params:
+                    raise UsageError(
+                        f"generator {gen_name!r}: unknown param {pk!r} (allowed: {', '.join(sorted(allowed_params))})"
+                    )
+                cmd.extend([f"--{pk}", str(pv)])
+                gen_env[f"QUEUE_PARAM_{pk.upper()}"] = str(pv)
+            proc = subprocess.run(
+                cmd,
+                cwd=workspace,
+                env=gen_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip().splitlines()[:3]
+                raise UsageError(f"generator {gen_name!r} failed (rc={proc.returncode}): {' | '.join(err)}")
+            try:
+                gen_out = json.loads(proc.stdout)
+            except json.JSONDecodeError as e:
+                raise UsageError(f"generator {gen_name!r} emitted invalid JSON: {e}") from e
+            gen_shards = gen_out.get("shards", gen_out) if isinstance(gen_out, dict) else gen_out
+            if not isinstance(gen_shards, list) or not gen_shards:
+                raise UsageError(f"generator {gen_name!r} emitted no shards")
+            for gsh in gen_shards:
+                sh = dict(gsh)
+                if gen_after:
+                    existing_after = list(sh.get("after") or [])
+                    if not existing_after:
+                        sh["after"] = list(gen_after)
+                shards.append(sh)
+
+        manifest_raw: dict[str, Any] = {
+            "version": 1,
+            "label": label,
+            "workspace": workspace,
+            "env": env_map,
+            "defaults": default_block,
+            "shards": shards,
+        }
+        return validate_manifest(
+            manifest_raw,
+            base_dir=self.path.parent,
+            queue_cfg=queue_cfg,
+            check_paths=check_paths,
+            history_lookup=history_lookup,
+        )
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "project": self.project,
+            "queue": self.queue_name,
+            "path": str(self.path),
+            "recipes": sorted(self.recipes.keys()),
+            "generators": sorted(self.generators.keys()),
+            "nodes": sorted(self.nodes.keys()),
+            "services": sorted(self.services.keys()),
+            "required_env": list(self.env_spec.get("required") or []),
+        }

@@ -1,0 +1,1939 @@
+"""Authoritative SQLite WAL + FTS5 store for messages, tasks, presence, queue, and alerts."""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from ..config import DasteamConfig, assert_sqlite_safe_fs
+from ..util import (
+    ESCALATED_KINDS,
+    VALID_PRIORITIES,
+    VALID_QUEUE_PRIOS,
+    VALID_TASK_STATES,
+    UsageError,
+    flatten_one_line,
+    now_ts,
+    validate_agent,
+    validate_kind,
+    validate_topic,
+)
+from .artifacts import ArtifactStore
+
+SCHEMA_VERSION = 1
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS topics (
+    name        TEXT PRIMARY KEY,
+    display     TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at  REAL NOT NULL,
+    archived_at REAL
+);
+
+CREATE TABLE IF NOT EXISTS tasks (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic       TEXT NOT NULL REFERENCES topics(name),
+    title       TEXT NOT NULL,
+    owner       TEXT NOT NULL,
+    owner_disp  TEXT NOT NULL,
+    assigner    TEXT NOT NULL,
+    assigner_disp TEXT NOT NULL,
+    priority    TEXT NOT NULL DEFAULT 'medium',
+    state       TEXT NOT NULL DEFAULT 'assigned',
+    ack_due_at  REAL,
+    summary     TEXT NOT NULL DEFAULT '',
+    created_at  REAL NOT NULL,
+    updated_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_topic_state ON tasks(topic, state);
+CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner, state);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id          TEXT PRIMARY KEY,
+    queue_name  TEXT NOT NULL,
+    who         TEXT NOT NULL,
+    team        TEXT NOT NULL DEFAULT 'default',
+    prio        TEXT NOT NULL,
+    label       TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    manifest    TEXT NOT NULL,
+    notify_to   TEXT,
+    notify_topic TEXT,
+    notify_on   TEXT NOT NULL DEFAULT 'terminal',
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    cancel_shards_json TEXT NOT NULL DEFAULT '[]',
+    created_at  REAL NOT NULL,
+    started_at  REAL,
+    ended_at    REAL,
+    archived    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_queue_state ON jobs(queue_name, state, archived);
+
+CREATE TABLE IF NOT EXISTS shards (
+    job_id      TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    shard_id    TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    exit_code   INTEGER,
+    log_path    TEXT,
+    peak_gib    REAL,
+    cpu_s       REAL,
+    wall_s      REAL,
+    started_at  REAL,
+    ended_at    REAL,
+    ready_at    REAL,
+    blocked_why TEXT,
+    attempt_token TEXT,
+    attempt_pid INTEGER,
+    attempt_pgid INTEGER,
+    attempt_host TEXT,
+    PRIMARY KEY (job_id, shard_id)
+);
+
+CREATE TABLE IF NOT EXISTS shard_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    queue_name  TEXT NOT NULL,
+    key_exact   TEXT NOT NULL,
+    key_family  TEXT NOT NULL,
+    anon_gib    REAL NOT NULL,
+    mean_cores  REAL NOT NULL,
+    wall_s      REAL NOT NULL,
+    exit_code   INTEGER NOT NULL,
+    recorded_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_history_exact ON shard_history(queue_name, key_exact, recorded_at);
+CREATE INDEX IF NOT EXISTS idx_history_family ON shard_history(queue_name, key_family, recorded_at);
+
+CREATE TABLE IF NOT EXISTS queue_meta (
+    queue_name  TEXT NOT NULL,
+    key         TEXT NOT NULL,
+    value_json  TEXT NOT NULL,
+    updated_at  REAL NOT NULL,
+    PRIMARY KEY (queue_name, key)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic       TEXT NOT NULL REFERENCES topics(name),
+    seq         INTEGER NOT NULL,
+    sender      TEXT NOT NULL,
+    sender_disp TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    priority    TEXT NOT NULL DEFAULT 'normal',
+    subject     TEXT NOT NULL,
+    body        TEXT NOT NULL,
+    reply_to    INTEGER REFERENCES messages(id),
+    thread_id   INTEGER NOT NULL,
+    task_id     INTEGER REFERENCES tasks(id),
+    job_id      TEXT REFERENCES jobs(id),
+    broadcast   INTEGER NOT NULL DEFAULT 0,
+    created_at  REAL NOT NULL,
+    UNIQUE(topic, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_topic_seq ON messages(topic, seq);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);
+
+CREATE TABLE IF NOT EXISTS message_recipients (
+    message_id  INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    recipient   TEXT NOT NULL,
+    recipient_disp TEXT NOT NULL,
+    delivery    TEXT NOT NULL DEFAULT 'to',
+    acked_at    REAL,
+    ack_note    TEXT,
+    PRIMARY KEY (message_id, recipient)
+);
+CREATE INDEX IF NOT EXISTS idx_recips_recipient ON message_recipients(recipient, message_id);
+
+CREATE TABLE IF NOT EXISTS message_artifacts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id  INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    path        TEXT NOT NULL,
+    sha256      TEXT NOT NULL,
+    size_bytes  INTEGER NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'file'
+);
+CREATE INDEX IF NOT EXISTS idx_art_msg ON message_artifacts(message_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    subject, body, sender, kind,
+    content='messages', content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, subject, body, sender, kind)
+    VALUES (new.id, new.subject, new.body, new.sender, new.kind);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, body, sender, kind)
+    VALUES('delete', old.id, old.subject, old.body, old.sender, old.kind);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, subject, body, sender, kind)
+    VALUES('delete', old.id, old.subject, old.body, old.sender, old.kind);
+    INSERT INTO messages_fts(rowid, subject, body, sender, kind)
+    VALUES (new.id, new.subject, new.body, new.sender, new.kind);
+END;
+
+CREATE TABLE IF NOT EXISTS cursors (
+    agent        TEXT NOT NULL,
+    topic        TEXT NOT NULL REFERENCES topics(name),
+    last_seq     INTEGER NOT NULL DEFAULT 0,
+    last_fyi_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at   REAL NOT NULL,
+    PRIMARY KEY (agent, topic)
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    session_id      TEXT PRIMARY KEY,
+    agent           TEXT NOT NULL,
+    agent_disp      TEXT NOT NULL,
+    parent_agent    TEXT,
+    cli             TEXT NOT NULL DEFAULT 'script',
+    role            TEXT NOT NULL DEFAULT 'member',
+    topics_json     TEXT NOT NULL DEFAULT '[]',
+    thread_id       TEXT,
+    host            TEXT NOT NULL,
+    pid             INTEGER,
+    status          TEXT NOT NULL DEFAULT '',
+    state           TEXT NOT NULL DEFAULT 'active',
+    last_turn_at    REAL NOT NULL,
+    heartbeat_at    REAL NOT NULL,
+    retired_at      REAL
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
+
+CREATE TABLE IF NOT EXISTS listeners (
+    listener_id     TEXT PRIMARY KEY,
+    session_id      TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
+    agent           TEXT NOT NULL,
+    topics_json     TEXT NOT NULL,
+    mode            TEXT NOT NULL DEFAULT 'direct',
+    host            TEXT NOT NULL,
+    pid             INTEGER NOT NULL,
+    started_at      REAL NOT NULL,
+    heartbeat_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_listeners_agent ON listeners(agent, heartbeat_at);
+
+CREATE TABLE IF NOT EXISTS stop_hook_state (
+    session_id      TEXT PRIMARY KEY,
+    blocks          INTEGER NOT NULL DEFAULT 0,
+    prev_unread     INTEGER NOT NULL DEFAULT 0,
+    prev_listener   INTEGER NOT NULL DEFAULT 0,
+    updated_at      REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic       TEXT,
+    agent       TEXT,
+    kind        TEXT NOT NULL,
+    dedup_key   TEXT,
+    detail      TEXT NOT NULL,
+    resolved_at REAL,
+    created_at  REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_alerts_open ON alerts(resolved_at, created_at);
+"""
+
+
+def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return dict(row)
+
+
+def _pid_alive_local(pid: int | None) -> bool:
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class LocalStore:
+    """Direct SQLite WAL store. All public methods take & return JSON-serializable values."""
+
+    def __init__(self, config: DasteamConfig) -> None:
+        self.config = config
+        self.db_path = config.db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        assert_sqlite_safe_fs(self.db_path, allow_unsafe=config.allow_unsafe_fs)
+        self.artifacts = ArtifactStore(config)
+        self._init_db()
+
+    def _connect(self, *, readonly: bool = False) -> sqlite3.Connection:
+        if readonly:
+            uri = f"file:{self.db_path}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+        else:
+            conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000")
+        conn.execute("PRAGMA foreign_keys = ON")
+        if not readonly:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+        return conn
+
+    @contextmanager
+    def _tx(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        conn = self._connect(readonly=not write)
+        try:
+            if write:
+                conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            if write and conn.in_transaction:
+                conn.execute("COMMIT")
+        except BaseException:
+            if write and conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        conn = self._connect(readonly=False)
+        try:
+            conn.executescript(SCHEMA_SQL)
+            ver = conn.execute("PRAGMA user_version").fetchone()[0]
+            if ver < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Topics
+    # ------------------------------------------------------------------
+
+    def create_topic(self, name: str, description: str = "") -> dict[str, Any]:
+        slug, disp = validate_topic(name)
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            row = conn.execute("SELECT * FROM topics WHERE name = ?", (slug,)).fetchone()
+            if row:
+                return dict(row)
+            conn.execute(
+                "INSERT INTO topics(name, display, description, created_at) VALUES (?, ?, ?, ?)",
+                (slug, disp, description.strip(), ts),
+            )
+            return dict(conn.execute("SELECT * FROM topics WHERE name = ?", (slug,)).fetchone())
+
+    def get_topic(self, name: str) -> dict[str, Any] | None:
+        slug, _ = validate_topic(name)
+        with self._tx(write=False) as conn:
+            row = conn.execute("SELECT * FROM topics WHERE name = ?", (slug,)).fetchone()
+            return _row_dict(row)
+
+    def list_topics(self, *, include_archived: bool = False) -> list[dict[str, Any]]:
+        with self._tx(write=False) as conn:
+            where = "" if include_archived else "WHERE t.archived_at IS NULL"
+            rows = conn.execute(
+                f"""
+                SELECT t.*,
+                       COALESCE(MAX(m.seq), 0) AS msg_count,
+                       MAX(m.created_at) AS last_msg_at
+                FROM topics t
+                LEFT JOIN messages m ON m.topic = t.name
+                {where}
+                GROUP BY t.name
+                ORDER BY COALESCE(MAX(m.created_at), t.created_at) DESC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def archive_topic(self, name: str) -> dict[str, Any]:
+        slug, _ = validate_topic(name)
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            cur = conn.execute("UPDATE topics SET archived_at = ? WHERE name = ?", (ts, slug))
+            if cur.rowcount == 0:
+                raise UsageError(f"topic not found: {name}")
+            return dict(conn.execute("SELECT * FROM topics WHERE name = ?", (slug,)).fetchone())
+
+    # ------------------------------------------------------------------
+    # Sessions, Presence & Listeners
+    # ------------------------------------------------------------------
+
+    def join_session(
+        self,
+        *,
+        session_id: str,
+        agent: str,
+        topics: list[str],
+        cli: str = "script",
+        role: str = "member",
+        parent_agent: str | None = None,
+        thread_id: str | None = None,
+        host: str | None = None,
+        pid: int | None = None,
+        status: str = "",
+        from_now: bool = False,
+        create_topics: bool = False,
+    ) -> dict[str, Any]:
+        agent_key, agent_disp = validate_agent(agent)
+        if not topics:
+            raise UsageError("at least one --topic is required")
+        if role not in ("member", "manager"):
+            raise UsageError(f"invalid role {role!r} (expected member|manager)")
+        if parent_agent is None and "." in agent_key:
+            parent_agent = agent_key.split(".", 1)[0]
+        elif parent_agent:
+            parent_agent, _ = validate_agent(parent_agent)
+
+        canon_topics: list[str] = []
+        for t in topics:
+            slug, _ = validate_topic(t)
+            if slug not in canon_topics:
+                canon_topics.append(slug)
+
+        host_val = host or socket.gethostname()
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            for slug in canon_topics:
+                exists = conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone()
+                if not exists:
+                    if create_topics:
+                        conn.execute(
+                            "INSERT INTO topics(name, display, description, created_at) VALUES (?, ?, '', ?)",
+                            (slug, slug, ts),
+                        )
+                    else:
+                        raise UsageError(
+                            f"topic {slug!r} does not exist (run `msg topic create {slug}` or pass --create)"
+                        )
+
+            existing = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if existing and existing["agent"] != agent_key and existing["state"] == "active":
+                raise UsageError(
+                    f"session {session_id} is already registered as {existing['agent_disp']}; run `msg leave` first"
+                )
+
+            merged_topics = list(canon_topics)
+            if existing and existing["agent"] == agent_key and existing["state"] == "active":
+                for prev in json.loads(existing["topics_json"] or "[]"):
+                    if prev not in merged_topics:
+                        merged_topics.append(prev)
+
+            conn.execute(
+                """
+                INSERT INTO sessions(
+                    session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
+                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    agent = excluded.agent,
+                    agent_disp = excluded.agent_disp,
+                    parent_agent = excluded.parent_agent,
+                    cli = excluded.cli,
+                    role = excluded.role,
+                    topics_json = excluded.topics_json,
+                    thread_id = COALESCE(excluded.thread_id, sessions.thread_id),
+                    host = excluded.host,
+                    pid = COALESCE(excluded.pid, sessions.pid),
+                    status = CASE WHEN excluded.status != '' THEN excluded.status ELSE sessions.status END,
+                    state = 'active',
+                    last_turn_at = excluded.last_turn_at,
+                    heartbeat_at = excluded.heartbeat_at,
+                    retired_at = NULL
+                """,
+                (
+                    session_id,
+                    agent_key,
+                    agent_disp,
+                    parent_agent,
+                    cli,
+                    role,
+                    json.dumps(merged_topics),
+                    thread_id,
+                    host_val,
+                    pid,
+                    flatten_one_line(status) if status else "",
+                    ts,
+                    ts,
+                ),
+            )
+
+            # Initialize cursors for each joined topic
+            for slug in canon_topics:
+                cur = conn.execute(
+                    "SELECT * FROM cursors WHERE agent = ? AND topic = ?", (agent_key, slug)
+                ).fetchone()
+                if cur is None:
+                    max_seq = (
+                        conn.execute(
+                            "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE topic = ?", (slug,)
+                        ).fetchone()[0]
+                        if from_now
+                        else 0
+                    )
+                    conn.execute(
+                        "INSERT INTO cursors(agent, topic, last_seq, last_fyi_seq, updated_at) VALUES (?, ?, ?, ?, ?)",
+                        (agent_key, slug, max_seq, max_seq, ts),
+                    )
+                elif from_now:
+                    max_seq = conn.execute(
+                        "SELECT COALESCE(MAX(seq), 0) FROM messages WHERE topic = ?", (slug,)
+                    ).fetchone()[0]
+                    conn.execute(
+                        "UPDATE cursors SET last_seq = ?, last_fyi_seq = ?, updated_at = ? WHERE agent = ? AND topic = ?",
+                        (max_seq, max_seq, ts, agent_key, slug),
+                    )
+
+            row = dict(
+                conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchone()
+            )
+            row["topics"] = json.loads(row["topics_json"])
+            return row
+
+    def leave_session(
+        self,
+        *,
+        session_id: str | None = None,
+        agent: str | None = None,
+        done_status: str | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts()
+        state = "done" if done_status is not None else "retired"
+        status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
+        with self._tx(write=True) as conn:
+            if session_id:
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if not row:
+                    return {"left": False}
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET state = ?, retired_at = ?, heartbeat_at = ?,
+                        status = CASE WHEN ? != '' THEN ? ELSE status END
+                    WHERE session_id = ?
+                    """,
+                    (state, ts, ts, status_str, status_str, session_id),
+                )
+                conn.execute("DELETE FROM listeners WHERE session_id = ?", (session_id,))
+                conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (session_id,))
+                return {"left": True, "session_id": session_id, "agent": row["agent_disp"], "state": state}
+            if agent:
+                agent_key, agent_disp = validate_agent(agent)
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET state = ?, retired_at = ?, heartbeat_at = ?,
+                        status = CASE WHEN ? != '' THEN ? ELSE status END
+                    WHERE agent = ? AND state = 'active'
+                    """,
+                    (state, ts, ts, status_str, status_str, agent_key),
+                )
+                conn.execute("DELETE FROM listeners WHERE agent = ?", (agent_key,))
+                return {"left": True, "agent": agent_disp, "state": state}
+            raise UsageError("session_id or agent required")
+
+    def get_session(self, session_id: str) -> dict[str, Any] | None:
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["topics"] = json.loads(d["topics_json"] or "[]")
+            return d
+
+    def update_status(
+        self,
+        *,
+        agent: str,
+        status: str,
+        session_id: str | None = None,
+        topic: str | None = None,
+        touch_turn: bool = True,
+    ) -> dict[str, Any]:
+        agent_key, agent_disp = validate_agent(agent)
+        clean = flatten_one_line(status)
+        ts = now_ts()
+        state = "done" if clean.upper().startswith("[DONE]") else "active"
+        with self._tx(write=True) as conn:
+            if session_id:
+                cur = conn.execute(
+                    """
+                    UPDATE sessions
+                    SET status = ?, state = ?, heartbeat_at = ?,
+                        last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END,
+                        retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
+                    WHERE session_id = ?
+                    """,
+                    (clean, state, ts, 1 if touch_turn else 0, ts, state, ts, session_id),
+                )
+                if cur.rowcount > 0:
+                    return {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
+            # Fallback: update latest active session for agent or create lightweight session row
+            row = conn.execute(
+                "SELECT session_id FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC LIMIT 1",
+                (agent_key,),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    """
+                    UPDATE sessions
+                    SET status = ?, state = ?, heartbeat_at = ?,
+                        last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END,
+                        retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
+                    WHERE session_id = ?
+                    """,
+                    (clean, state, ts, 1 if touch_turn else 0, ts, state, ts, row["session_id"]),
+                )
+            else:
+                sid = session_id or f"adhoc-{agent_key}-{uuid.uuid4().hex[:8]}"
+                topics_list = [validate_topic(topic)[0]] if topic else []
+                parent = agent_key.split(".", 1)[0] if "." in agent_key else None
+                conn.execute(
+                    """
+                    INSERT INTO sessions(
+                        session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
+                        host, pid, status, state, last_turn_at, heartbeat_at, retired_at
+                    ) VALUES (?, ?, ?, ?, 'script', 'member', ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        agent_key,
+                        agent_disp,
+                        parent,
+                        json.dumps(topics_list),
+                        socket.gethostname(),
+                        os.getpid(),
+                        clean,
+                        state,
+                        ts,
+                        ts,
+                        ts if state == "done" else None,
+                    ),
+                )
+            return {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
+
+    def touch_turn(self, *, session_id: str | None = None, agent: str | None = None) -> None:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            if session_id:
+                conn.execute(
+                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE session_id = ?",
+                    (ts, ts, session_id),
+                )
+            elif agent:
+                agent_key, _ = validate_agent(agent)
+                conn.execute(
+                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE agent = ? AND state = 'active'",
+                    (ts, ts, agent_key),
+                )
+
+    def register_listener(
+        self,
+        *,
+        listener_id: str,
+        agent: str,
+        topics: list[str],
+        mode: str = "direct",
+        session_id: str | None = None,
+        host: str | None = None,
+        pid: int | None = None,
+    ) -> dict[str, Any]:
+        agent_key, _ = validate_agent(agent)
+        canon_topics = [validate_topic(t)[0] for t in topics]
+        host_val = host or socket.gethostname()
+        pid_val = pid if pid is not None else os.getpid()
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            # Refuse to arm listener for a [DONE] session
+            if session_id:
+                srow = conn.execute(
+                    "SELECT state, status FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if srow and srow["state"] == "done":
+                    raise UsageError(
+                        f"session {session_id} is marked [DONE]; update status before listening again"
+                    )
+            else:
+                srow = conn.execute(
+                    "SELECT state FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC LIMIT 1",
+                    (agent_key,),
+                ).fetchone()
+                if srow and srow["state"] == "done":
+                    raise UsageError(
+                        f"agent {agent} is marked [DONE]; run `msg status` or `msg join` before listening again"
+                    )
+            # Ensure session_id exists before FK bind
+            sid_fk = None
+            if session_id:
+                exists = conn.execute(
+                    "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if exists:
+                    sid_fk = session_id
+            conn.execute(
+                """
+                INSERT INTO listeners(
+                    listener_id, session_id, agent, topics_json, mode, host, pid, started_at, heartbeat_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(listener_id) DO UPDATE SET
+                    topics_json = excluded.topics_json,
+                    mode = excluded.mode,
+                    host = excluded.host,
+                    pid = excluded.pid,
+                    heartbeat_at = excluded.heartbeat_at
+                """,
+                (listener_id, sid_fk, agent_key, json.dumps(canon_topics), mode, host_val, pid_val, ts, ts),
+            )
+            # Refresh session heartbeat (NOT last_turn_at — waiting does not warm prompt cache!)
+            if sid_fk:
+                conn.execute("UPDATE sessions SET heartbeat_at = ? WHERE session_id = ?", (ts, sid_fk))
+            return {
+                "listener_id": listener_id,
+                "agent": agent_key,
+                "topics": canon_topics,
+                "mode": mode,
+                "host": host_val,
+                "pid": pid_val,
+                "heartbeat_at": ts,
+            }
+
+    def heartbeat_listener(self, listener_id: str) -> dict[str, Any]:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT session_id, agent FROM listeners WHERE listener_id = ?", (listener_id,)
+            ).fetchone()
+            if not row:
+                return {"ok": False}
+            conn.execute(
+                "UPDATE listeners SET heartbeat_at = ? WHERE listener_id = ?", (ts, listener_id)
+            )
+            if row["session_id"]:
+                conn.execute(
+                    "UPDATE sessions SET heartbeat_at = ? WHERE session_id = ?",
+                    (ts, row["session_id"]),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sessions SET heartbeat_at = ? WHERE agent = ? AND state = 'active'",
+                    (ts, row["agent"]),
+                )
+            return {"ok": True, "heartbeat_at": ts}
+
+    def unregister_listener(self, listener_id: str) -> dict[str, Any]:
+        with self._tx(write=True) as conn:
+            cur = conn.execute("DELETE FROM listeners WHERE listener_id = ?", (listener_id,))
+            return {"removed": cur.rowcount > 0}
+
+    def active_listeners(
+        self,
+        *,
+        session_id: str | None = None,
+        agent: str | None = None,
+        stale_s: float | None = None,
+    ) -> list[dict[str, Any]]:
+        cutoff = now_ts() - (stale_s if stale_s is not None else self.config.listener_stale_s)
+        local_host = socket.gethostname()
+        clauses = ["heartbeat_at >= ?"]
+        params: list[Any] = [cutoff]
+        if session_id:
+            clauses.append("session_id = ?")
+            params.append(session_id)
+        if agent:
+            clauses.append("agent = ?")
+            params.append(validate_agent(agent)[0])
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM listeners WHERE {' AND '.join(clauses)} ORDER BY heartbeat_at DESC",
+                params,
+            ).fetchall()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["topics"] = json.loads(d["topics_json"] or "[]")
+            # Verify PID locally if on same host
+            if d["host"] == local_host and not _pid_alive_local(d["pid"]):
+                continue
+            out.append(d)
+        return out
+
+    def who(
+        self,
+        *,
+        topic: str | None = None,
+        name: str | None = None,
+        since_s: float = 43200.0,
+        stale_s: float | None = None,
+        include_all: bool = False,
+    ) -> list[dict[str, Any]]:
+        ts = now_ts()
+        stale_thresh = stale_s if stale_s is not None else self.config.who_stale_s
+        min_ts = ts - since_s
+        topic_slug = validate_topic(topic)[0] if topic else None
+        name_key = validate_agent(name)[0] if name else None
+
+        with self._tx(write=False) as conn:
+            if name_key:
+                srows = conn.execute(
+                    "SELECT * FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC", (name_key,)
+                ).fetchall()
+            else:
+                srows = conn.execute(
+                    "SELECT * FROM sessions WHERE heartbeat_at >= ? OR state = 'active' ORDER BY heartbeat_at DESC",
+                    (min_ts,),
+                ).fetchall()
+            lrows = conn.execute(
+                "SELECT * FROM listeners WHERE heartbeat_at >= ?",
+                (ts - self.config.listener_stale_s,),
+            ).fetchall()
+
+        local_host = socket.gethostname()
+        live_listeners_by_agent: dict[str, list[dict[str, Any]]] = {}
+        for lr in lrows:
+            ld = dict(lr)
+            if ld["host"] == local_host and not _pid_alive_local(ld["pid"]):
+                continue
+            ld["topics"] = json.loads(ld["topics_json"] or "[]")
+            live_listeners_by_agent.setdefault(ld["agent"], []).append(ld)
+
+        by_agent: dict[str, dict[str, Any]] = {}
+        for sr in srows:
+            sd = dict(sr)
+            sd["topics"] = json.loads(sd["topics_json"] or "[]")
+            if topic_slug and sd["topics"] and topic_slug not in sd["topics"]:
+                continue
+            ag = sd["agent"]
+            if ag in by_agent:
+                continue  # keep freshest session per agent
+            listeners = live_listeners_by_agent.get(ag, [])
+            if topic_slug:
+                listening = any(topic_slug in l["topics"] for l in listeners)
+            else:
+                listening = len(listeners) > 0
+            age = max(0.0, ts - sd["heartbeat_at"])
+            if sd["state"] in ("done", "retired"):
+                eff_state = sd["state"]
+            elif listening:
+                eff_state = "listening"
+            elif age <= stale_thresh:
+                eff_state = "alive"
+            else:
+                eff_state = "silent"
+
+            is_sub = sd["parent_agent"] is not None or "." in ag
+            if not name_key and not include_all:
+                if eff_state in ("done", "retired"):
+                    continue
+                if is_sub and eff_state == "silent":
+                    continue
+
+            by_agent[ag] = {
+                "agent": sd["agent_disp"],
+                "agent_key": ag,
+                "cli": sd["cli"],
+                "role": sd["role"],
+                "host": sd["host"],
+                "topics": sd["topics"],
+                "state": eff_state,
+                "listening": listening,
+                "status": sd["status"],
+                "age_s": round(age, 1),
+                "heartbeat_at": sd["heartbeat_at"],
+                "last_turn_at": sd["last_turn_at"],
+                "cache_warm": (ts - sd["last_turn_at"]) <= self.config.cache_warm_s,
+            }
+
+        return sorted(by_agent.values(), key=lambda x: x["heartbeat_at"], reverse=True)
+
+    # ------------------------------------------------------------------
+    # Messages, ACKs, Cursors, Search & Threads
+    # ------------------------------------------------------------------
+
+    def send_message(
+        self,
+        *,
+        topic: str,
+        sender: str,
+        to: list[str] | None = None,
+        cc: list[str] | None = None,
+        broadcast: bool = False,
+        kind: str,
+        subject: str = "",
+        body: str = "",
+        priority: str = "normal",
+        reply_to: int | None = None,
+        task_id: int | None = None,
+        job_id: str | None = None,
+        status: str | None = None,
+        session_id: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        create_topic: bool = False,
+    ) -> dict[str, Any]:
+        topic_slug, _ = validate_topic(topic)
+        sender_key, sender_disp = validate_agent(sender)
+        kind_clean = validate_kind(kind)
+        prio = (priority or "normal").lower()
+        if prio not in VALID_PRIORITIES:
+            raise UsageError(f"invalid priority {priority!r} (expected urgent|normal|fyi)")
+
+        to_list = [validate_agent(r) for r in (to or []) if r and r != "*"]
+        if any(r == "*" for r in (to or [])):
+            broadcast = True
+        cc_list = [validate_agent(r) for r in (cc or []) if r]
+        if not broadcast and not to_list and not cc_list:
+            raise UsageError("must specify at least one recipient (--to, --cc, or --broadcast)")
+
+        body_text = (body or "").rstrip()
+        subj = flatten_one_line(subject) if subject else ""
+        if not subj:
+            first_line = next((ln.strip() for ln in body_text.splitlines() if ln.strip()), "")
+            subj = flatten_one_line(first_line or f"{kind_clean} from {sender_disp}", max_len=140)
+
+        stored_arts: list[dict[str, Any]] = list(attachments or [])
+        # Auto-offload oversized inline bodies to artifact store to protect agent context budgets
+        body_bytes = body_text.encode("utf-8")
+        if len(body_bytes) > self.config.inline_body_limit:
+            art = self.artifacts.store_bytes(
+                topic_slug,
+                f"{sender_key}-{kind_clean}.md",
+                body_bytes,
+                kind="report",
+            )
+            stored_arts.append(art)
+            preview = body_text[:600].rstrip()
+            body_text = (
+                f"{preview}\n\n[body truncated ({len(body_bytes)}B) — full text saved to artifact: {art['path']} "
+                f"sha256={art['sha256'][:12]}]"
+            )
+
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            trow = conn.execute("SELECT 1 FROM topics WHERE name = ?", (topic_slug,)).fetchone()
+            if not trow:
+                if create_topic:
+                    conn.execute(
+                        "INSERT INTO topics(name, display, description, created_at) VALUES (?, ?, '', ?)",
+                        (topic_slug, topic_slug, ts),
+                    )
+                else:
+                    raise UsageError(f"topic {topic_slug!r} does not exist (run `msg topic create {topic_slug}`)")
+
+            thread_id = 0
+            if reply_to is not None:
+                parent_row = conn.execute(
+                    "SELECT id, thread_id, topic FROM messages WHERE id = ?", (reply_to,)
+                ).fetchone()
+                if not parent_row:
+                    raise UsageError(f"reply_to message #{reply_to} not found")
+                thread_id = parent_row["thread_id"]
+
+            next_seq = (
+                conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE topic = ?", (topic_slug,)
+                ).fetchone()[0]
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO messages(
+                    topic, seq, sender, sender_disp, kind, priority, subject, body,
+                    reply_to, thread_id, task_id, job_id, broadcast, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    topic_slug,
+                    next_seq,
+                    sender_key,
+                    sender_disp,
+                    kind_clean,
+                    prio,
+                    subj,
+                    body_text,
+                    reply_to,
+                    thread_id,
+                    task_id,
+                    job_id,
+                    1 if broadcast else 0,
+                    ts,
+                ),
+            )
+            msg_id = int(cur.lastrowid)
+            if thread_id == 0:
+                thread_id = msg_id
+                conn.execute("UPDATE messages SET thread_id = ? WHERE id = ?", (thread_id, msg_id))
+
+            seen_r: set[str] = set()
+            for r_key, r_disp in to_list:
+                if r_key in seen_r:
+                    continue
+                seen_r.add(r_key)
+                conn.execute(
+                    "INSERT INTO message_recipients(message_id, recipient, recipient_disp, delivery) VALUES (?, ?, ?, 'to')",
+                    (msg_id, r_key, r_disp),
+                )
+            for r_key, r_disp in cc_list:
+                if r_key in seen_r:
+                    continue
+                seen_r.add(r_key)
+                conn.execute(
+                    "INSERT INTO message_recipients(message_id, recipient, recipient_disp, delivery) VALUES (?, ?, ?, 'cc')",
+                    (msg_id, r_key, r_disp),
+                )
+            if broadcast:
+                conn.execute(
+                    "INSERT OR IGNORE INTO message_recipients(message_id, recipient, recipient_disp, delivery) VALUES (?, '*', '*', 'to')",
+                    (msg_id,),
+                )
+
+            for art in stored_arts:
+                conn.execute(
+                    "INSERT INTO message_artifacts(message_id, path, sha256, size_bytes, kind) VALUES (?, ?, ?, ?, ?)",
+                    (msg_id, art["path"], art["sha256"], int(art["size_bytes"]), art.get("kind", "file")),
+                )
+
+            # Update sender session status + warm cache timestamp
+            if status is not None:
+                clean_status = flatten_one_line(status)
+                st_state = "done" if clean_status.upper().startswith("[DONE]") else "active"
+                if session_id:
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET status = ?, state = ?, heartbeat_at = ?, last_turn_at = ?,
+                            retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
+                        WHERE session_id = ?
+                        """,
+                        (clean_status, st_state, ts, ts, st_state, ts, session_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE sessions
+                        SET status = ?, state = ?, heartbeat_at = ?, last_turn_at = ?
+                        WHERE agent = ? AND state = 'active'
+                        """,
+                        (clean_status, st_state, ts, ts, sender_key),
+                    )
+            else:
+                if session_id:
+                    conn.execute(
+                        "UPDATE sessions SET heartbeat_at = ?, last_turn_at = ? WHERE session_id = ?",
+                        (ts, ts, session_id),
+                    )
+
+            return self._hydrate_messages(conn, [msg_id])[0]
+
+    def _hydrate_messages(self, conn: sqlite3.Connection, ids: list[int]) -> list[dict[str, Any]]:
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(
+            f"SELECT * FROM messages WHERE id IN ({placeholders}) ORDER BY topic, seq", ids
+        ).fetchall()
+        recips = conn.execute(
+            f"SELECT * FROM message_recipients WHERE message_id IN ({placeholders})", ids
+        ).fetchall()
+        arts = conn.execute(
+            f"SELECT * FROM message_artifacts WHERE message_id IN ({placeholders}) ORDER BY id", ids
+        ).fetchall()
+
+        rec_by_msg: dict[int, list[dict[str, Any]]] = {}
+        for r in recips:
+            rec_by_msg.setdefault(r["message_id"], []).append(dict(r))
+
+        art_by_msg: dict[int, list[dict[str, Any]]] = {}
+        for a in arts:
+            ad = dict(a)
+            ad["resolved_path"] = str(self.artifacts.resolve(ad["path"]))
+            art_by_msg.setdefault(a["message_id"], []).append(ad)
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["broadcast"] = bool(d["broadcast"])
+            rlist = rec_by_msg.get(d["id"], [])
+            d["to"] = [x["recipient_disp"] for x in rlist if x["delivery"] == "to"]
+            d["cc"] = [x["recipient_disp"] for x in rlist if x["delivery"] == "cc"]
+            d["acks"] = [
+                {"agent": x["recipient_disp"], "acked_at": x["acked_at"], "note": x["ack_note"]}
+                for x in rlist
+                if x["acked_at"] is not None
+            ]
+            d["artifacts"] = art_by_msg.get(d["id"], [])
+            out.append(d)
+        return out
+
+    def ack_message(
+        self,
+        *,
+        message_id: int,
+        agent: str,
+        note: str = "",
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Non-waking structured ACK: marks receipt and transitions linked assigned task to acked."""
+        agent_key, agent_disp = validate_agent(agent)
+        clean_note = flatten_one_line(note) if note else ""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            mrow = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            if not mrow:
+                raise UsageError(f"message #{message_id} not found")
+            conn.execute(
+                """
+                INSERT INTO message_recipients(message_id, recipient, recipient_disp, delivery, acked_at, ack_note)
+                VALUES (?, ?, ?, 'to', ?, ?)
+                ON CONFLICT(message_id, recipient) DO UPDATE SET
+                    acked_at = excluded.acked_at,
+                    ack_note = CASE WHEN excluded.ack_note != '' THEN excluded.ack_note ELSE message_recipients.ack_note END
+                """,
+                (message_id, agent_key, agent_disp, ts, clean_note),
+            )
+            task_acked = None
+            if mrow["task_id"] is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE tasks
+                    SET state = 'acked', updated_at = ?,
+                        summary = CASE WHEN ? != '' THEN ? ELSE summary END
+                    WHERE id = ? AND state = 'assigned'
+                    """,
+                    (ts, clean_note, clean_note, mrow["task_id"]),
+                )
+                if cur.rowcount > 0:
+                    task_acked = mrow["task_id"]
+            if session_id:
+                conn.execute(
+                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE session_id = ?",
+                    (ts, ts, session_id),
+                )
+            return {
+                "message_id": message_id,
+                "agent": agent_disp,
+                "acked_at": ts,
+                "note": clean_note,
+                "task_acked": task_acked,
+            }
+
+    def _classify_unread(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        agent_key: str,
+        topics: list[str],
+        mode: str = "direct",
+        session_id: str | None = None,
+        wake_all: bool = False,
+    ) -> dict[str, Any]:
+        """Split unread messages into actionable (wakes agent) vs passive (fyi/cc/cold-deferred)."""
+        ts = now_ts()
+        cache_warm = True
+        if session_id:
+            srow = conn.execute(
+                "SELECT last_turn_at FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if srow:
+                cache_warm = (ts - srow["last_turn_at"]) <= self.config.cache_warm_s
+        else:
+            srow = conn.execute(
+                "SELECT last_turn_at FROM sessions WHERE agent = ? ORDER BY last_turn_at DESC LIMIT 1",
+                (agent_key,),
+            ).fetchone()
+            if srow:
+                cache_warm = (ts - srow["last_turn_at"]) <= self.config.cache_warm_s
+
+        actionable_ids: list[int] = []
+        passive_ids: list[int] = []
+        max_act_seq: dict[str, int] = {}
+        max_fyi_seq: dict[str, int] = {}
+
+        for slug in topics:
+            crow = conn.execute(
+                "SELECT last_seq, last_fyi_seq FROM cursors WHERE agent = ? AND topic = ?",
+                (agent_key, slug),
+            ).fetchone()
+            last_seq = crow["last_seq"] if crow else 0
+            last_fyi_seq = crow["last_fyi_seq"] if crow else 0
+            min_seq = min(last_seq, last_fyi_seq)
+
+            rows = conn.execute(
+                """
+                SELECT m.id, m.seq, m.sender, m.kind, m.priority, m.broadcast,
+                       mr.delivery AS my_delivery
+                FROM messages m
+                LEFT JOIN message_recipients mr
+                  ON mr.message_id = m.id AND mr.recipient = ?
+                WHERE m.topic = ? AND m.seq > ?
+                ORDER BY m.seq ASC
+                """,
+                (agent_key, slug, min_seq),
+            ).fetchall()
+
+            for r in rows:
+                seq = r["seq"]
+                is_self = r["sender"] == agent_key
+                my_del = r["my_delivery"]  # 'to', 'cc', or None
+                is_bcast = bool(r["broadcast"]) and not is_self
+                prio = r["priority"]
+                kind = r["kind"]
+
+                # Determine relevance & wake class
+                relevant = False
+                is_actionable = False
+
+                if my_del == "to":
+                    relevant = True
+                    is_actionable = prio in ("urgent", "normal")
+                elif my_del == "cc":
+                    relevant = True
+                    is_actionable = (prio == "urgent") or (wake_all and prio != "fyi")
+                elif is_bcast:
+                    relevant = True
+                    is_actionable = prio in ("urgent", "normal")
+                elif mode == "manager" and not is_self:
+                    relevant = True
+                    is_actionable = (
+                        prio == "urgent"
+                        or kind in ESCALATED_KINDS
+                        or (wake_all and prio != "fyi")
+                    )
+                elif mode == "all" and not is_self:
+                    relevant = True
+                    is_actionable = (prio == "urgent") or (
+                        prio == "normal" and (cache_warm or wake_all)
+                    )
+
+                if not relevant:
+                    continue
+
+                if is_actionable:
+                    if seq > last_seq:
+                        actionable_ids.append(r["id"])
+                        max_act_seq[slug] = max(max_act_seq.get(slug, last_seq), seq)
+                else:
+                    if seq > last_fyi_seq:
+                        passive_ids.append(r["id"])
+                        max_fyi_seq[slug] = max(max_fyi_seq.get(slug, last_fyi_seq), seq)
+
+        return {
+            "actionable_ids": actionable_ids,
+            "passive_ids": passive_ids,
+            "max_act_seq": max_act_seq,
+            "max_fyi_seq": max_fyi_seq,
+            "cache_warm": cache_warm,
+        }
+
+    def unread(
+        self,
+        *,
+        agent: str,
+        topics: list[str],
+        mode: str = "direct",
+        session_id: str | None = None,
+        wake_all: bool = False,
+        include_fyi: bool = False,
+    ) -> dict[str, Any]:
+        agent_key, _ = validate_agent(agent)
+        canon = [validate_topic(t)[0] for t in topics]
+        with self._tx(write=False) as conn:
+            res = self._classify_unread(
+                conn,
+                agent_key=agent_key,
+                topics=canon,
+                mode=mode,
+                session_id=session_id,
+                wake_all=wake_all,
+            )
+            ids = list(res["actionable_ids"])
+            if include_fyi:
+                ids = sorted(set(ids) | set(res["passive_ids"]))
+            msgs = self._hydrate_messages(conn, ids)
+            return {
+                "actionable_count": len(res["actionable_ids"]),
+                "passive_count": len(res["passive_ids"]),
+                "cache_warm": res["cache_warm"],
+                "messages": msgs,
+            }
+
+    def check_inbox(
+        self,
+        *,
+        agent: str,
+        topics: list[str],
+        mode: str = "direct",
+        session_id: str | None = None,
+        wake_all: bool = False,
+        fyi_only: bool = False,
+        include_fyi: bool = False,
+        mark_read: bool = True,
+    ) -> dict[str, Any]:
+        agent_key, _ = validate_agent(agent)
+        canon = [validate_topic(t)[0] for t in topics]
+        ts = now_ts()
+        with self._tx(write=mark_read) as conn:
+            res = self._classify_unread(
+                conn,
+                agent_key=agent_key,
+                topics=canon,
+                mode=mode,
+                session_id=session_id,
+                wake_all=wake_all,
+            )
+            if fyi_only:
+                deliver_ids = res["passive_ids"]
+            elif include_fyi:
+                deliver_ids = sorted(set(res["actionable_ids"]) | set(res["passive_ids"]))
+            else:
+                deliver_ids = res["actionable_ids"]
+
+            msgs = self._hydrate_messages(conn, deliver_ids)
+
+            if mark_read:
+                if not fyi_only:
+                    for slug, seq in res["max_act_seq"].items():
+                        conn.execute(
+                            """
+                            INSERT INTO cursors(agent, topic, last_seq, last_fyi_seq, updated_at)
+                            VALUES (?, ?, ?, 0, ?)
+                            ON CONFLICT(agent, topic) DO UPDATE SET
+                                last_seq = MAX(cursors.last_seq, excluded.last_seq),
+                                updated_at = excluded.updated_at
+                            """,
+                            (agent_key, slug, seq, ts),
+                        )
+                if fyi_only or include_fyi:
+                    for slug, seq in res["max_fyi_seq"].items():
+                        conn.execute(
+                            """
+                            INSERT INTO cursors(agent, topic, last_seq, last_fyi_seq, updated_at)
+                            VALUES (?, ?, 0, ?, ?)
+                            ON CONFLICT(agent, topic) DO UPDATE SET
+                                last_fyi_seq = MAX(cursors.last_fyi_seq, excluded.last_fyi_seq),
+                                updated_at = excluded.updated_at
+                            """,
+                            (agent_key, slug, seq, ts),
+                        )
+                if session_id and deliver_ids:
+                    conn.execute(
+                        "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE session_id = ?",
+                        (ts, ts, session_id),
+                    )
+
+            remaining_passive = 0 if (fyi_only or include_fyi) else len(res["passive_ids"])
+            return {
+                "messages": msgs,
+                "passive_pending": remaining_passive,
+                "cache_warm": res["cache_warm"],
+            }
+
+    def read_messages(self, ids: list[int]) -> list[dict[str, Any]]:
+        with self._tx(write=False) as conn:
+            return self._hydrate_messages(conn, [int(i) for i in ids])
+
+    def get_thread(self, message_id: int) -> list[dict[str, Any]]:
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT thread_id FROM messages WHERE id = ?", (int(message_id),)
+            ).fetchone()
+            if not row:
+                raise UsageError(f"message #{message_id} not found")
+            ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM messages WHERE thread_id = ? ORDER BY id ASC",
+                    (row["thread_id"],),
+                ).fetchall()
+            ]
+            return self._hydrate_messages(conn, ids)
+
+    def search_messages(
+        self,
+        *,
+        query: str,
+        topic: str | None = None,
+        sender: str | None = None,
+        kind: str | None = None,
+        since_s: float | None = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        clauses = ["messages_fts MATCH ?"]
+        params: list[Any] = [query]
+        if topic:
+            clauses.append("m.topic = ?")
+            params.append(validate_topic(topic)[0])
+        if sender:
+            clauses.append("m.sender = ?")
+            params.append(validate_agent(sender)[0])
+        if kind:
+            clauses.append("m.kind = ?")
+            params.append(kind.strip().lower())
+        if since_s is not None:
+            clauses.append("m.created_at >= ?")
+            params.append(now_ts() - since_s)
+        params.append(max(1, min(int(limit), 200)))
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"""
+                SELECT m.id
+                FROM messages_fts
+                JOIN messages m ON m.id = messages_fts.rowid
+                WHERE {' AND '.join(clauses)}
+                ORDER BY m.created_at DESC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return self._hydrate_messages(conn, [r["id"] for r in rows])
+
+    def recent_messages(
+        self,
+        *,
+        topics: list[str] | None = None,
+        since_s: float | None = None,
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if topics:
+            slugs = [validate_topic(t)[0] for t in topics]
+            clauses.append(f"topic IN ({','.join('?' for _ in slugs)})")
+            params.extend(slugs)
+        if since_s is not None:
+            clauses.append("created_at >= ?")
+            params.append(now_ts() - since_s)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(int(limit), 500)))
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT id FROM messages {where} ORDER BY created_at DESC, id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            ids = [r["id"] for r in reversed(rows)]
+            return self._hydrate_messages(conn, ids)
+
+    def digest(self, *, topic: str, since_s: float = 3600.0, limit: int = 30) -> list[dict[str, Any]]:
+        """Compact 1-row-per-thread summary for rapid catchup with minimal tokens."""
+        slug, _ = validate_topic(topic)
+        cutoff = now_ts() - since_s
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    m.thread_id,
+                    COUNT(*) AS msg_count,
+                    MIN(m.id) AS first_id,
+                    MAX(m.id) AS last_id,
+                    MAX(m.created_at) AS last_at,
+                    (SELECT subject FROM messages WHERE id = m.thread_id) AS subject,
+                    (SELECT sender_disp FROM messages WHERE id = MAX(m.id)) AS last_sender,
+                    (SELECT kind FROM messages WHERE id = MAX(m.id)) AS last_kind
+                FROM messages m
+                WHERE m.topic = ? AND m.created_at >= ?
+                GROUP BY m.thread_id
+                ORDER BY last_at DESC
+                LIMIT ?
+                """,
+                (slug, cutoff, max(1, min(int(limit), 100))),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Tasks / Handoffs
+    # ------------------------------------------------------------------
+
+    def add_task(
+        self,
+        *,
+        topic: str,
+        title: str,
+        owner: str,
+        assigner: str,
+        priority: str = "medium",
+        ack_minutes: float | None = 10.0,
+        summary: str = "",
+        notify: bool = True,
+    ) -> dict[str, Any]:
+        slug, _ = validate_topic(topic)
+        owner_key, owner_disp = validate_agent(owner)
+        assigner_key, assigner_disp = validate_agent(assigner)
+        prio = (priority or "medium").lower()
+        if prio not in VALID_QUEUE_PRIOS:
+            raise UsageError(f"invalid task priority {priority!r} (expected high|medium|low)")
+        ts = now_ts()
+        ack_due = (ts + ack_minutes * 60.0) if (ack_minutes and ack_minutes > 0) else None
+        with self._tx(write=True) as conn:
+            if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
+                raise UsageError(f"topic {slug!r} does not exist")
+            cur = conn.execute(
+                """
+                INSERT INTO tasks(
+                    topic, title, owner, owner_disp, assigner, assigner_disp,
+                    priority, state, ack_due_at, summary, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'assigned', ?, ?, ?, ?)
+                """,
+                (
+                    slug,
+                    flatten_one_line(title),
+                    owner_key,
+                    owner_disp,
+                    assigner_key,
+                    assigner_disp,
+                    prio,
+                    ack_due,
+                    flatten_one_line(summary),
+                    ts,
+                    ts,
+                ),
+            )
+            task_id = int(cur.lastrowid)
+            task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+
+        if notify and owner_key != assigner_key:
+            msg = self.send_message(
+                topic=slug,
+                sender=assigner_disp,
+                to=[owner_disp],
+                kind="task",
+                priority="urgent" if prio == "high" else "normal",
+                subject=f"[task #{task_id} {prio}] {task['title']}",
+                body=(
+                    f"Assigned task #{task_id} ({prio}): {task['title']}\n"
+                    + (f"{summary}\n" if summary else "")
+                    + f"Accept with: msg ack <msg-id> (non-waking)"
+                ),
+                task_id=task_id,
+            )
+            task["message_id"] = msg["id"]
+        return task
+
+    def update_task(
+        self,
+        *,
+        task_id: int,
+        state: str | None = None,
+        owner: str | None = None,
+        summary: str | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts()
+        sets = ["updated_at = ?"]
+        params: list[Any] = [ts]
+        if state is not None:
+            st = state.strip().lower()
+            if st not in VALID_TASK_STATES:
+                raise UsageError(f"invalid task state {state!r}")
+            sets.append("state = ?")
+            params.append(st)
+        if owner is not None:
+            ok, od = validate_agent(owner)
+            sets.extend(["owner = ?", "owner_disp = ?"])
+            params.extend([ok, od])
+        if summary is not None:
+            sets.append("summary = ?")
+            params.append(flatten_one_line(summary))
+        params.append(int(task_id))
+        with self._tx(write=True) as conn:
+            cur = conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", params)
+            if cur.rowcount == 0:
+                raise UsageError(f"task #{task_id} not found")
+            return dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
+
+    def list_tasks(
+        self,
+        *,
+        topic: str | None = None,
+        owner: str | None = None,
+        assigner: str | None = None,
+        states: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if topic:
+            clauses.append("topic = ?")
+            params.append(validate_topic(topic)[0])
+        if owner:
+            clauses.append("owner = ?")
+            params.append(validate_agent(owner)[0])
+        if assigner:
+            clauses.append("assigner = ?")
+            params.append(validate_agent(assigner)[0])
+        if states:
+            expanded: list[str] = []
+            for s in states:
+                if s == "open":
+                    expanded.extend(["assigned", "acked", "in_progress", "blocked"])
+                elif s == "unacked":
+                    expanded.append("assigned")
+                else:
+                    expanded.append(s)
+            clauses.append(f"state IN ({','.join('?' for _ in expanded)})")
+            params.extend(expanded)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM tasks {where} ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, id ASC",
+                params,
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def overdue_tasks(self) -> list[dict[str, Any]]:
+        ts = now_ts()
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM tasks WHERE state = 'assigned' AND ack_due_at IS NOT NULL AND ack_due_at < ?",
+                (ts,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Stop-Hook State & Alerts
+    # ------------------------------------------------------------------
+
+    def get_stop_hook_state(self, session_id: str) -> dict[str, Any] | None:
+        with self._tx(write=False) as conn:
+            return _row_dict(
+                conn.execute("SELECT * FROM stop_hook_state WHERE session_id = ?", (session_id,)).fetchone()
+            )
+
+    def set_stop_hook_state(
+        self, session_id: str, blocks: int, prev_unread: int, prev_listener: int
+    ) -> None:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO stop_hook_state(session_id, blocks, prev_unread, prev_listener, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    blocks = excluded.blocks,
+                    prev_unread = excluded.prev_unread,
+                    prev_listener = excluded.prev_listener,
+                    updated_at = excluded.updated_at
+                """,
+                (session_id, blocks, prev_unread, prev_listener, ts),
+            )
+
+    def clear_stop_hook_state(self, session_id: str) -> None:
+        with self._tx(write=True) as conn:
+            conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (session_id,))
+
+    def create_alert(
+        self,
+        *,
+        kind: str,
+        detail: str,
+        topic: str | None = None,
+        agent: str | None = None,
+        dedup_key: str | None = None,
+    ) -> dict[str, Any]:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            if dedup_key:
+                existing = conn.execute(
+                    "SELECT * FROM alerts WHERE dedup_key = ? AND resolved_at IS NULL",
+                    (dedup_key,),
+                ).fetchone()
+                if existing:
+                    d = dict(existing)
+                    d["deduplicated"] = True
+                    return d
+            cur = conn.execute(
+                "INSERT INTO alerts(topic, agent, kind, dedup_key, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (topic, agent, kind, dedup_key, flatten_one_line(detail, 500), ts),
+            )
+            row = dict(conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone())
+            row["deduplicated"] = False
+            return row
+
+    def list_alerts(self, *, open_only: bool = True, limit: int = 50) -> list[dict[str, Any]]:
+        where = "WHERE resolved_at IS NULL" if open_only else ""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM alerts {where} ORDER BY created_at DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def resolve_alert(self, alert_id: int) -> dict[str, Any]:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (ts, int(alert_id)))
+            return {"resolved": True, "id": int(alert_id)}
+
+    # ------------------------------------------------------------------
+    # Queue Tables
+    # ------------------------------------------------------------------
+
+    def submit_job(
+        self,
+        *,
+        job_id: str,
+        queue_name: str,
+        who: str,
+        team: str,
+        prio: str,
+        label: str,
+        manifest: dict[str, Any],
+        notify_to: str | None = None,
+        notify_topic: str | None = None,
+        notify_on: str = "terminal",
+    ) -> dict[str, Any]:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO jobs(
+                    id, queue_name, who, team, prio, label, state, manifest,
+                    notify_to, notify_topic, notify_on, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                """,
+                (
+                    job_id,
+                    queue_name,
+                    who,
+                    team,
+                    prio,
+                    flatten_one_line(label),
+                    json.dumps(manifest),
+                    notify_to,
+                    notify_topic,
+                    notify_on,
+                    ts,
+                ),
+            )
+            for sh in manifest.get("shards", []):
+                st = "ready" if not sh.get("after") else "pending"
+                conn.execute(
+                    """
+                    INSERT INTO shards(job_id, shard_id, state, ready_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (job_id, sh["id"], st, ts if st == "ready" else None),
+                )
+        return self.get_job(job_id) or {}
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._tx(write=False) as conn:
+            row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            d["manifest"] = json.loads(d["manifest"])
+            d["cancel_shards"] = json.loads(d.pop("cancel_shards_json", "[]"))
+            d["cancel_requested"] = bool(d["cancel_requested"])
+            d["archived"] = bool(d["archived"])
+            shards = conn.execute(
+                "SELECT * FROM shards WHERE job_id = ? ORDER BY rowid ASC", (job_id,)
+            ).fetchall()
+            d["shards"] = [dict(s) for s in shards]
+            return d
+
+    def list_jobs(
+        self,
+        *,
+        queue_name: str | None = None,
+        who: str | None = None,
+        include_archived: bool = False,
+        active_only: bool = False,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if queue_name:
+            clauses.append("queue_name = ?")
+            params.append(queue_name)
+        if who:
+            w = who.lower()
+            clauses.append("(LOWER(who) = ? OR LOWER(who) LIKE ?)")
+            params.extend([w, f"{w}.%"])
+        if active_only:
+            clauses.append("state IN ('queued', 'running')")
+        elif not include_archived:
+            clauses.append("archived = 0")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        with self._tx(write=False) as conn:
+            jrows = conn.execute(
+                f"SELECT id FROM jobs {where} ORDER BY created_at DESC LIMIT ?", params
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for jr in jrows:
+                j = self.get_job(jr["id"])
+                if j:
+                    out.append(j)
+            return out
+
+    def request_cancel(self, job_id: str, shard_id: str | None = None) -> dict[str, Any]:
+        with self._tx(write=True) as conn:
+            row = conn.execute(
+                "SELECT state, cancel_shards_json FROM jobs WHERE id = ?", (job_id,)
+            ).fetchone()
+            if not row:
+                raise UsageError(f"job {job_id!r} not found")
+            if shard_id is None:
+                conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = ?", (job_id,))
+            else:
+                cur_list = json.loads(row["cancel_shards_json"] or "[]")
+                if shard_id not in cur_list:
+                    cur_list.append(shard_id)
+                conn.execute(
+                    "UPDATE jobs SET cancel_shards_json = ? WHERE id = ?",
+                    (json.dumps(cur_list), job_id),
+                )
+            return {"job_id": job_id, "shard_id": shard_id, "requested": True}
+
+    def update_job_state(
+        self,
+        *,
+        job_id: str,
+        state: str | None = None,
+        started_at: float | None = None,
+        ended_at: float | None = None,
+        archived: bool | None = None,
+        shards: list[dict[str, Any]] | None = None,
+    ) -> None:
+        with self._tx(write=True) as conn:
+            sets: list[str] = []
+            params: list[Any] = []
+            if state is not None:
+                sets.append("state = ?")
+                params.append(state)
+            if started_at is not None:
+                sets.append("started_at = COALESCE(started_at, ?)")
+                params.append(started_at)
+            if ended_at is not None:
+                sets.append("ended_at = ?")
+                params.append(ended_at)
+            if archived is not None:
+                sets.append("archived = ?")
+                params.append(1 if archived else 0)
+            if sets:
+                params.append(job_id)
+                conn.execute(f"UPDATE jobs SET {', '.join(sets)} WHERE id = ?", params)
+
+            for sh in shards or []:
+                sh_sets: list[str] = []
+                sh_params: list[Any] = []
+                for col in (
+                    "state",
+                    "attempts",
+                    "exit_code",
+                    "log_path",
+                    "peak_gib",
+                    "cpu_s",
+                    "wall_s",
+                    "started_at",
+                    "ended_at",
+                    "ready_at",
+                    "blocked_why",
+                    "attempt_token",
+                    "attempt_pid",
+                    "attempt_pgid",
+                    "attempt_host",
+                ):
+                    if col in sh:
+                        sh_sets.append(f"{col} = ?")
+                        sh_params.append(sh[col])
+                if sh_sets:
+                    sh_params.extend([job_id, sh["shard_id"]])
+                    conn.execute(
+                        f"UPDATE shards SET {', '.join(sh_sets)} WHERE job_id = ? AND shard_id = ?",
+                        sh_params,
+                    )
+
+    def record_shard_history(
+        self,
+        *,
+        queue_name: str,
+        key_exact: str,
+        key_family: str,
+        anon_gib: float,
+        mean_cores: float,
+        wall_s: float,
+        exit_code: int,
+        recorded_at: float | None = None,
+    ) -> None:
+        ts = recorded_at if recorded_at is not None else now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO shard_history(
+                    queue_name, key_exact, key_family, anon_gib, mean_cores, wall_s, exit_code, recorded_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts),
+            )
+
+    def load_shard_history(
+        self, *, queue_name: str, window_s: float = 7 * 86400.0
+    ) -> list[dict[str, Any]]:
+        cutoff = now_ts() - window_s
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM shard_history
+                WHERE queue_name = ? AND recorded_at >= ?
+                ORDER BY recorded_at ASC
+                """,
+                (queue_name, cutoff),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_queue_meta(self, queue_name: str, key: str, value: Any) -> None:
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO queue_meta(queue_name, key, value_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(queue_name, key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (queue_name, key, json.dumps(value), ts),
+            )
+
+    def get_queue_meta(self, queue_name: str, key: str) -> Any:
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT value_json FROM queue_meta WHERE queue_name = ? AND key = ?",
+                (queue_name, key),
+            ).fetchone()
+            return json.loads(row["value_json"]) if row else None
+
+    def delete_queue_meta(self, queue_name: str, key: str) -> None:
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "DELETE FROM queue_meta WHERE queue_name = ? AND key = ?", (queue_name, key)
+            )
+
+    # ------------------------------------------------------------------
+    # Read-only SQL escape hatch
+    # ------------------------------------------------------------------
+
+    def query_sql(self, sql: str, limit: int = 200) -> list[dict[str, Any]]:
+        with self._tx(write=False) as conn:
+            cur = conn.execute(sql)
+            rows = cur.fetchmany(limit)
+            return [dict(r) for r in rows]
+
+    def latest_event_id(self) -> tuple[int, int]:
+        with self._tx(write=False) as conn:
+            m = conn.execute("SELECT COALESCE(MAX(id), 0) FROM messages").fetchone()[0]
+            a = conn.execute("SELECT COALESCE(MAX(id), 0) FROM alerts").fetchone()[0]
+            return int(m), int(a)

@@ -1,0 +1,240 @@
+"""Configuration discovery, path mapping, and unsafe-FS (virtiofs/NFS) guard."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+UNSAFE_SQLITE_FSTYPES = frozenset({
+    "virtiofs",
+    "fuse.virtiofs",
+    "nfs",
+    "nfs4",
+    "cifs",
+    "smb",
+    "smb2",
+    "smb3",
+    "smbfs",
+    "fuse.sshfs",
+    "9p",
+})
+
+
+@dataclass
+class QueueConfig:
+    name: str = "default"
+    target_cpu: float = 1.00
+    mem_reserve_gib: float = 8.0
+    mem_kill_gib: float = 4.0
+    job_cap: int = 3
+    max_shard_mem_cap_gib: float = 24.0
+    shard_cap_floor_gib: float = 16.0
+    shard_cap_mult: float = 2.0
+    shard_cap_margin: float = 1.25
+    long_step_s: float = 300.0
+    ramp_s: float = 30.0
+    aging_s: float = 180.0
+    aging_every: int = 10
+    reap_grace_s: float = 10.0
+    max_attempts: int = 3
+    class_weights: dict[str, float] = field(
+        default_factory=lambda: {"high": 6.0, "medium": 3.0, "low": 1.0}
+    )
+    nice_by_prio: dict[str, int] = field(
+        default_factory=lambda: {"high": 5, "medium": 12, "low": 19}
+    )
+    teams: dict[str, dict[str, Any]] = field(default_factory=dict)
+    pools: dict[str, int] = field(default_factory=lambda: {"exclusive": 1})
+
+
+@dataclass
+class DasteamConfig:
+    home: Path
+    url: str | None = None
+    artifacts_dir: Path | None = None
+    timezone: str | None = None
+    cache_warm_s: float = 240.0
+    inline_body_limit: int = 4096
+    wait_inline_budget: int = 2048
+    wait_debounce_s: float = 2.0
+    wait_max_debounce_s: float = 5.0
+    listener_stale_s: float = 90.0
+    who_stale_s: float = 1500.0
+    allow_unsafe_fs: bool = False
+    path_maps: list[tuple[str, str]] = field(default_factory=list)
+    queues: dict[str, QueueConfig] = field(default_factory=dict)
+
+    @property
+    def db_path(self) -> Path:
+        return self.home / "state.db"
+
+    @property
+    def resolved_artifacts_dir(self) -> Path:
+        return self.artifacts_dir if self.artifacts_dir is not None else (self.home / "artifacts")
+
+    @property
+    def logs_dir(self) -> Path:
+        return self.home / "logs"
+
+    def queue_config(self, name: str = "default") -> QueueConfig:
+        if name in self.queues:
+            return self.queues[name]
+        return QueueConfig(name=name)
+
+    def resolve_artifact_path(self, rel_or_abs: str) -> Path:
+        p = Path(rel_or_abs)
+        if not p.is_absolute():
+            return self.resolved_artifacts_dir / p
+        s = str(p)
+        for src_prefix, dst_prefix in self.path_maps:
+            if s.startswith(src_prefix):
+                return Path(dst_prefix + s[len(src_prefix):])
+        return p
+
+
+def default_home() -> Path:
+    env_home = os.environ.get("DASTEAM_HOME")
+    if env_home:
+        return Path(env_home).expanduser()
+    xdg = os.environ.get("XDG_DATA_HOME")
+    if xdg:
+        return Path(xdg).expanduser() / "dasteam"
+    return Path.home() / ".local" / "share" / "dasteam"
+
+
+def _load_toml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    with path.open("rb") as f:
+        return tomllib.load(f)
+
+
+def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
+    qc = QueueConfig(name=name)
+    for k in (
+        "target_cpu",
+        "mem_reserve_gib",
+        "mem_kill_gib",
+        "job_cap",
+        "max_shard_mem_cap_gib",
+        "shard_cap_floor_gib",
+        "shard_cap_mult",
+        "shard_cap_margin",
+        "long_step_s",
+        "ramp_s",
+        "aging_s",
+        "aging_every",
+        "reap_grace_s",
+        "max_attempts",
+    ):
+        if k in raw:
+            setattr(qc, k, type(getattr(qc, k))(raw[k]))
+    if "class_weights" in raw and isinstance(raw["class_weights"], dict):
+        qc.class_weights = {str(k): float(v) for k, v in raw["class_weights"].items()}
+    if "nice_by_prio" in raw and isinstance(raw["nice_by_prio"], dict):
+        qc.nice_by_prio = {str(k): int(v) for k, v in raw["nice_by_prio"].items()}
+    if "teams" in raw and isinstance(raw["teams"], dict):
+        qc.teams = dict(raw["teams"])
+    if "pools" in raw and isinstance(raw["pools"], dict):
+        qc.pools = {str(k): int(v) for k, v in raw["pools"].items()}
+    return qc
+
+
+def load_config(
+    *,
+    home: str | Path | None = None,
+    url: str | None = None,
+    allow_unsafe_fs: bool | None = None,
+) -> DasteamConfig:
+    resolved_home = Path(home).expanduser() if home else default_home()
+
+    # Load user config (~/.config/dasteam/config.toml), then home-level config.toml
+    user_cfg_path = Path(
+        os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+    ).expanduser() / "dasteam" / "config.toml"
+    raw = _load_toml(user_cfg_path)
+    home_raw = _load_toml(resolved_home / "config.toml")
+    merged = {**raw, **home_raw}
+
+    if home is None and "home" in merged and not os.environ.get("DASTEAM_HOME"):
+        resolved_home = Path(str(merged["home"])).expanduser()
+
+    resolved_url = url or os.environ.get("DASTEAM_URL") or merged.get("url")
+    art_env = os.environ.get("DASTEAM_ARTIFACTS_DIR") or merged.get("artifacts_dir")
+    art_dir = Path(str(art_env)).expanduser() if art_env else None
+
+    unsafe_flag = (
+        allow_unsafe_fs
+        if allow_unsafe_fs is not None
+        else (os.environ.get("DASTEAM_ALLOW_UNSAFE_FS", "").lower() in ("1", "true", "yes")
+              or bool(merged.get("allow_unsafe_fs", False)))
+    )
+
+    path_maps: list[tuple[str, str]] = []
+    for entry in merged.get("path_maps", []):
+        if isinstance(entry, dict) and "from" in entry and "to" in entry:
+            path_maps.append((str(entry["from"]), str(entry["to"])))
+
+    queues: dict[str, QueueConfig] = {}
+    for qname, qraw in (merged.get("queues") or {}).items():
+        if isinstance(qraw, dict):
+            queues[str(qname)] = _merge_queue_cfg(str(qname), qraw)
+
+    return DasteamConfig(
+        home=resolved_home,
+        url=str(resolved_url) if resolved_url else None,
+        artifacts_dir=art_dir,
+        timezone=os.environ.get("DASTEAM_TZ") or merged.get("timezone"),
+        cache_warm_s=float(merged.get("cache_warm_s", 240.0)),
+        inline_body_limit=int(merged.get("inline_body_limit", 4096)),
+        wait_inline_budget=int(merged.get("wait_inline_budget", 2048)),
+        wait_debounce_s=float(merged.get("wait_debounce_s", 2.0)),
+        wait_max_debounce_s=float(merged.get("wait_max_debounce_s", 5.0)),
+        listener_stale_s=float(merged.get("listener_stale_s", 90.0)),
+        who_stale_s=float(merged.get("who_stale_s", 1500.0)),
+        allow_unsafe_fs=unsafe_flag,
+        path_maps=path_maps,
+        queues=queues,
+    )
+
+
+def detect_fs_type(path: Path) -> str | None:
+    """Best-effort filesystem type detection for guarding SQLite WAL on virtiofs/NFS."""
+    if sys.platform != "linux":
+        return None
+    mounts = Path("/proc/mounts")
+    if not mounts.is_file():
+        return None
+    target = path.resolve(strict=False)
+    best_mp = ""
+    best_fs: str | None = None
+    try:
+        for line in mounts.read_text(encoding="utf-8", errors="replace").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mp = parts[1].replace("\\040", " ")
+            fstype = parts[2]
+            if str(target) == mp or str(target).startswith(mp.rstrip("/") + "/") or mp == "/":
+                if len(mp) > len(best_mp):
+                    best_mp = mp
+                    best_fs = fstype
+    except OSError:
+        return None
+    return best_fs
+
+
+def assert_sqlite_safe_fs(path: Path, *, allow_unsafe: bool = False) -> None:
+    if allow_unsafe:
+        return
+    fstype = detect_fs_type(path)
+    if fstype and fstype.lower() in UNSAFE_SQLITE_FSTYPES:
+        raise RuntimeError(
+            f"refusing to open SQLite WAL on {fstype!r} ({path}); "
+            "use a kernel-local volume for DASTEAM_HOME or connect via DASTEAM_URL (`dasteam daemon`). "
+            "Override with DASTEAM_ALLOW_UNSAFE_FS=1 only for single-writer testing."
+        )
