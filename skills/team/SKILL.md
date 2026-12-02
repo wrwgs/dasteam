@@ -11,6 +11,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
    msg join --as <Name> --topic <topic> [--role manager] [--from-now]
    ```
    Sub-agents use `Parent.task --subagent` (not Stop-hook gated). Returning sessions follow [restart](references/restart.md).
+   **Codex sub-agents never use `msg`** (no join, wait, watch or send): a listener cannot wake them, because Codex refuses input to sub-agent threads. They return their result to the agent that launched them, which relays it. A Codex agent says so in every sub-agent brief.
 2. **Arm one long-lived listener** (no timeout — `msg wait` refreshes heartbeats in-process so idle sessions never suffer cold-cache wakes):
    - **Claude Code / agy:** run `msg wait` in the background (`--manager` for managers). Re-arm only after real mail arrives.
    - **Codex:** start the zero-token OS watcher once in the background: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]`. Never spawn an LLM sub-agent just to poll mail.
@@ -21,7 +22,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 - **Accept tasks silently:** use `msg ack <msg-id> [note]` to confirm receipt and mark linked tasks `acked` **without waking anyone**. Never send pure ACK mail.
 - **Keep status out of mail:** update progress with `msg status "what I am doing"` (or `--status` on `msg send`). Check roster via `msg who`, tasks via `msg task list`, history via `msg search` / `msg thread <id>` / `msg digest`.
 - **Attach large payloads:** use `--attach <file>` for patches, logs, and reports (bodies >4 KB auto-offload to artifacts). Include repo, base commit, and the action needed.
-- **Retire cleanly:** sub-agents finish with `msg retire "outcome"` and stop their listener.
+- **Retire cleanly:** sub-agents that use `msg` finish with `msg retire "outcome"` and stop their listener.
 
 ## Roles
 - **Lead / Manager:** follow [lead instructions](references/lead.md).

@@ -35,6 +35,8 @@ def render_frame(
 ) -> str:
     term = shutil.get_terminal_size(fallback=(110, 36))
     w, h = term.columns, term.lines
+    # Name columns fit their content, up to a share of the terminal width.
+    name_max = max(12, w // 4)
     m = sampler.sample(0.0)
     lines: list[str] = []
 
@@ -81,19 +83,22 @@ def render_frame(
     ranked_jobs.sort(key=lambda item: (-item[0], -item[1], item[2]))
     shown_jobs = ranked_jobs[:6]
     if shown_jobs:
-        who_w = min(22, max(12, max(len(str(item[3]["who"])) for item in shown_jobs)))
+        who_w = min(name_max, max(len(str(item[3]["who"])) for item in shown_jobs))
+        # <priority> r<running shards> s<done shards>/<total shards>
+        run_strs = [f"r{len(run_s)}" for _, _, _, _, run_s in shown_jobs]
         shards_strs = [
-            f"{len(run_s)}R/{sum(1 for s in j['shards'] if s['state'] == 'done')}D/{len(j['shards'])}"
-            for _, _, _, j, run_s in shown_jobs
+            f"s{sum(1 for s in j['shards'] if s['state'] == 'done')}/{len(j['shards'])}"
+            for _, _, _, j, _ in shown_jobs
         ]
-        shards_w = max(9, max(len(s) for s in shards_strs))
-        for (cpu_pct, _, _, j, run_s), sh_s in zip(shown_jobs, shards_strs):
+        run_w = max(len(s) for s in run_strs)
+        shards_w = max(len(s) for s in shards_strs)
+        for (cpu_pct, _, _, j, run_s), run_str, sh_s in zip(shown_jobs, run_strs, shards_strs):
             peak = sum(float(s.get("peak_gib") or 0.0) for s in run_s)
             age = fmt_age(now - float(j["created_at"]))
             who_s = _cut(str(j["who"]), who_w)
             lines.append(
-                f"  {cpu_pct:4.0f}% {j['state']:<8} {j['prio']:<6} {who_s:<{who_w}} "
-                f"{sh_s:>{shards_w}} {peak:5.1f}G {age:>5}  {j['label']}"
+                f"  {cpu_pct:4.0f}% {j['prio'][0]} {run_str:<{run_w}} {sh_s:<{shards_w}} "
+                f"{who_s:<{who_w}} {peak:5.1f}G {age:>5}  {j['label']}"
             )
     if len(jobs) > 6:
         lines.append(f"  ... +{len(jobs) - 6} more active jobs")
@@ -104,13 +109,17 @@ def render_frame(
     lines.append(f"TEAM ({len(roster)} shown):")
     shown_roster = roster[:12]
     if shown_roster:
-        name_w = min(22, max(12, max(len(str(r["agent"])) for r in shown_roster)))
+        name_w = min(name_max, max(len(str(r["agent"])) for r in shown_roster))
+        # "listening" is the normal state; only other states are shown.
+        states = ["" if r["state"] == "listening" else r["state"] for r in shown_roster]
+        state_w = max(len(st) for st in states)
         tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in shown_roster]
         tag_w = max(len(t) for t in tags)
-        for r, tag in zip(shown_roster, tags):
+        for r, st, tag in zip(shown_roster, states, tags):
             agent_s = _cut(str(r["agent"]), name_w)
+            state_col = f"{st:<{state_w}} " if state_w else ""
             lines.append(
-                f"  {agent_s:<{name_w}} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
+                f"  {agent_s:<{name_w}} {fmt_age(r['age_s']):>5}  {state_col}"
                 f"{tag:<{tag_w}}  {r['status']}"
             )
 

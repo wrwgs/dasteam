@@ -30,7 +30,7 @@ class QueueConfig:
     target_cpu: float = 1.00
     mem_reserve_gib: float = 8.0
     mem_kill_gib: float = 4.0
-    job_cap: int = 3
+    job_cap: int | None = None  # None: admission alone limits the running jobs
     max_shard_mem_cap_gib: float = 24.0
     shard_cap_floor_gib: float = 16.0
     shard_cap_mult: float = 2.0
@@ -119,7 +119,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "target_cpu",
         "mem_reserve_gib",
         "mem_kill_gib",
-        "job_cap",
         "max_shard_mem_cap_gib",
         "shard_cap_floor_gib",
         "shard_cap_mult",
@@ -133,6 +132,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     ):
         if k in raw:
             setattr(qc, k, type(getattr(qc, k))(raw[k]))
+    if "job_cap" in raw:
+        qc.job_cap = int(raw["job_cap"])
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):
         qc.class_weights = {str(k): float(v) for k, v in raw["class_weights"].items()}
     if "nice_by_prio" in raw and isinstance(raw["nice_by_prio"], dict):
