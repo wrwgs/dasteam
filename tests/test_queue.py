@@ -227,6 +227,34 @@ class TestSchedulerPolicies(unittest.TestCase):
             errs = extract_error_lines(lp)
             self.assertEqual(errs, ["FATAL: assertion failed at line 42"])
 
+    def test_no_job_cap_unless_configured(self) -> None:
+        now = now_ts()
+        running = [
+            RunningShardView(
+                job_id=f"r{i}", shard_id="s1", who="bob", team="default", prio="medium",
+                writes=[], pools={}, bound_gib=1.0, mem_gib=1.0, counted_cores=1.0,
+                started_at=now - 10, expected_s=30.0,
+            )
+            for i in range(8)
+        ]
+        job = {
+            "id": "next", "who": "alice", "team": "default", "prio": "medium", "state": "queued",
+            "created_at": now, "cancel_requested": False, "cancel_shards": [],
+            "manifest": {"shards": [{
+                "id": "s1", "cores": 1, "expected_s": 30.0, "writes": [], "pools": {},
+                "key_exact": "k|next", "key_family": "k|cmd",
+            }]},
+            "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now}],
+        }
+        starts = {}
+        for name, cfg in (("default", QueueConfig()), ("capped", QueueConfig(job_cap=8))):
+            pr = plan(
+                jobs=[job], running=running, cores_effective=32.0, outside_busy_cores=0.0,
+                mem_avail_gib=64.0, accounts=Accounts(), history=History([]), cfg=cfg, now=now,
+            )
+            starts[name] = [s.job_id for s in pr.starts]
+        self.assertEqual(starts, {"default": ["next"], "capped": []})
+
     def test_fair_share_exclusive_pool_and_jobcap_draining(self) -> None:
         cfg = QueueConfig(job_cap=2, target_cpu=1.0, mem_reserve_gib=4.0, pools={"exclusive": 1})
         now = now_ts()

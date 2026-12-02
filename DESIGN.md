@@ -312,7 +312,7 @@ msg export --out DIR
 - **Online `History` learning**: Reserves memory strictly from measured anonymous/private peaks (`exact` max of last 20 within 7d, +25% if `<10` runs → `family` ≥3 runs → global p95 floor 2 GiB → cold default 4 GiB).
 - **`Accounts` fair-share**: Hierarchical weighted fair-share (`team → class [6:3:1] → member`) over a 30-min rolling window with CPU overrun penalty after `ramp_s=30s`.
 - **Decomposed `plan()`**:
-  1. Job-cap & higher-priority class draining (`_stage1_jobcap_filter`).
+  1. Higher-priority class draining at the job cap, which is off unless `job_cap` is configured (`_stage1_jobcap_filter`).
   2. Starvation aging (`aging_s=180s`, every `aging_every=10` dispatches), aged holds, and EASY shadow-time backfill.
   3. Fair-share candidate selection with admission checks (CPU budget, memory headroom, write-set overlap, named `pools`).
   4. Wait reason attribution (`cpu`, `mem`, `writes`, `pool:*`, `jobcap`, `aged-hold`, `hold`).

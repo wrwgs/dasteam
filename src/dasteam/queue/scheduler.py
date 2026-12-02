@@ -317,6 +317,10 @@ def _check_admission(
     return None
 
 
+def _at_job_cap(running_jobs: set[str], cfg: QueueConfig) -> bool:
+    return cfg.job_cap is not None and len(running_jobs) >= cfg.job_cap
+
+
 def _stage1_jobcap_filter(
     candidates: list[CandidateShard],
     running: list[RunningShardView],
@@ -330,7 +334,7 @@ def _stage1_jobcap_filter(
     admissible: list[CandidateShard] = []
     for c in candidates:
         # If a higher-priority job is waiting and queue is at/above job_cap, drain lower-prio jobs
-        if len(running_jobs) >= cfg.job_cap:
+        if _at_job_cap(running_jobs, cfg):
             if c.job_id not in running_jobs:
                 blocked[(c.job_id, c.shard_id)] = "jobcap"
                 continue
@@ -478,7 +482,7 @@ def plan(
         )
         picked: CandidateShard | None = None
         for c in remaining:
-            if len(running_jobs) >= cfg.job_cap and c.job_id not in running_jobs:
+            if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:
                 res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
                 continue
             # If aged hold is active, only admit EASY backfill shards finishing before shadow_time without write conflict
