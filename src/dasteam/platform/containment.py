@@ -25,6 +25,7 @@ class UnitStats:
     mem_gib: float
     cpu_s: float
     alive: bool
+    pid_cpu_s: dict[int, float] | None = None
 
 
 class ContainmentBackend:
@@ -253,8 +254,9 @@ class PosixPgidBackend(ContainmentBackend):
     def unit_stats(self, unit: dict[str, Any], *, pid: int | None = None, pgid: int | None = None) -> UnitStats:
         pids = self._descendants(pid, pgid, unit.get("token"))
         mem_gib = sum(proc_private_gib(p) for p in pids)
-        cpu_s = sum(proc_cpu_seconds(p) for p in pids)
-        return UnitStats(pids=pids, mem_gib=mem_gib, cpu_s=cpu_s, alive=len(pids) > 0)
+        pid_cpu_s = {p: proc_cpu_seconds(p) for p in pids}
+        cpu_s = sum(pid_cpu_s.values())
+        return UnitStats(pids=pids, mem_gib=mem_gib, cpu_s=cpu_s, alive=len(pids) > 0, pid_cpu_s=pid_cpu_s)
 
     def kill_unit(
         self,

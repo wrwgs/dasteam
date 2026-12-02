@@ -59,8 +59,9 @@ class Dispatcher:
         self._lock_fh: Any = None
         self._live_units: dict[tuple[str, str], dict[str, Any]] = {}
         self._runner_procs: list[subprocess.Popen[Any]] = []
-        self._live_cpu_prev: dict[tuple[str, str], tuple[float, float]] = {}
+        self._live_cpu_prev: dict[tuple[str, str], tuple[float, float, dict[int, float] | None]] = {}
         self._live_cpu_ema: dict[tuple[str, str], float] = {}
+        self._lost_since: dict[tuple[str, str], float] = {}
         self._thrash_streak = 0
         self._stop = False
 
@@ -195,6 +196,11 @@ class Dispatcher:
         if self.graph:
             for k in self.graph.dispatcher_unset_env():
                 spawn_env.pop(k, None)
+        pkg_src = str(Path(__file__).resolve().parents[2])
+        existing_pp = spawn_env.get("PYTHONPATH", "")
+        pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
+        if pkg_src not in pp_parts:
+            spawn_env["PYTHONPATH"] = os.pathsep.join([pkg_src, *pp_parts]) if pp_parts else pkg_src
 
         proc = subprocess.Popen(
             [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
@@ -285,6 +291,7 @@ class Dispatcher:
         jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
         running_views: list[RunningShardView] = []
         queue_busy_cores = 0.0
+        job_cpu_cores: dict[str, float] = {}
 
         # 1. Reconcile running shards, receipts, cancellations, and runaway caps
         for job in jobs:
@@ -377,6 +384,7 @@ class Dispatcher:
                     self._live_units.pop(key, None)
                     self._live_cpu_prev.pop(key, None)
                     self._live_cpu_ema.pop(key, None)
+                    self._lost_since.pop(key, None)
                     continue
 
                 # Cancel running shard if requested
@@ -387,25 +395,31 @@ class Dispatcher:
                     sh["ended_at"] = now
                     shard_updates.append({"shard_id": sid, "state": "cancelled", "ended_at": now})
                     self._live_units.pop(key, None)
+                    self._lost_since.pop(key, None)
                     continue
 
                 # Live telemetry
                 st = self.containment.unit_stats(unit, pid=pid, pgid=pgid)
                 started_at = float(sh.get("started_at") or now)
 
-                # Detect lost runner (claim written & processes gone without receipt after grace)
-                if not st.alive and (now - started_at) > 5.0 and not receipt_p.is_file():
-                    if spec.get("idempotent") and att_n < self.qcfg.max_attempts:
-                        sh["state"] = "ready"
-                        sh["ready_at"] = now
-                        shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": now})
-                    else:
-                        sh["state"] = "failed"
-                        sh["exit_code"] = 137
-                        sh["ended_at"] = now
-                        shard_updates.append({"shard_id": sid, "state": "failed", "exit_code": 137, "ended_at": now})
-                    self._live_units.pop(key, None)
+                # Detect lost runner (wait >= 5s AFTER processes disappear without receipt so normal
+                # child exit right before runner flushes receipt_p never false-fails as rc=137)
+                if not st.alive and not receipt_p.is_file():
+                    lost_t = self._lost_since.setdefault(key, now)
+                    if (now - started_at) > 5.0 and (now - lost_t) >= 5.0:
+                        if spec.get("idempotent") and att_n < self.qcfg.max_attempts:
+                            sh["state"] = "ready"
+                            sh["ready_at"] = now
+                            shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": now})
+                        else:
+                            sh["state"] = "failed"
+                            sh["exit_code"] = 137
+                            sh["ended_at"] = now
+                            shard_updates.append({"shard_id": sid, "state": "failed", "exit_code": 137, "ended_at": now})
+                        self._live_units.pop(key, None)
+                        self._lost_since.pop(key, None)
                     continue
+                self._lost_since.pop(key, None)
 
                 # Per-shard runaway memory cap kill
                 if st.mem_gib > cap_gib:
@@ -438,14 +452,22 @@ class Dispatcher:
                     self._live_units.pop(key, None)
                     continue
 
-                # Update live CPU EMA
+                # Update live CPU EMA (per-PID delta on POSIX so exited children never erase live CPU)
                 prev = self._live_cpu_prev.get(key)
                 if prev is not None and now > prev[0]:
-                    inst_cores = max(0.0, (st.cpu_s - prev[1]) / (now - prev[0]))
+                    prev_t, prev_total = prev[0], prev[1]
+                    prev_pids = prev[2] if len(prev) > 2 else None
+                    if st.pid_cpu_s is not None and prev_pids is not None:
+                        delta_cpu = sum(
+                            max(0.0, c - prev_pids.get(p, 0.0)) for p, c in st.pid_cpu_s.items()
+                        )
+                    else:
+                        delta_cpu = max(0.0, st.cpu_s - prev_total)
+                    inst_cores = delta_cpu / (now - prev_t)
                     ema = 0.5 * inst_cores + 0.5 * self._live_cpu_ema.get(key, inst_cores)
                 else:
                     ema = history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
-                self._live_cpu_prev[key] = (now, st.cpu_s)
+                self._live_cpu_prev[key] = (now, st.cpu_s, st.pid_cpu_s)
                 self._live_cpu_ema[key] = ema
 
                 elapsed = now - started_at
@@ -453,6 +475,7 @@ class Dispatcher:
                     ema if elapsed >= self.qcfg.ramp_s else history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
                 )
                 queue_busy_cores += ema
+                job_cpu_cores[job["id"]] = job_cpu_cores.get(job["id"], 0.0) + ema
                 eff_bound = max(bound_gib, st.mem_gib)
 
                 # Debit fair-share accounts (with overrun penalty after ramp)
@@ -482,8 +505,14 @@ class Dispatcher:
                         expected_s=history.expected_s(spec["key_exact"], spec["key_family"], spec["expected_s"]),
                     )
                 )
-                if st.mem_gib > float(sh.get("peak_gib") or 0.0):
-                    shard_updates.append({"shard_id": sid, "peak_gib": round(st.mem_gib, 4), "cpu_s": round(st.cpu_s, 3)})
+                prev_peak = float(sh.get("peak_gib") or 0.0)
+                prev_cpu = float(sh.get("cpu_s") or 0.0)
+                if st.mem_gib > prev_peak or st.cpu_s > prev_cpu + 0.1:
+                    shard_updates.append({
+                        "shard_id": sid,
+                        "peak_gib": round(max(prev_peak, st.mem_gib), 4),
+                        "cpu_s": round(st.cpu_s, 3),
+                    })
 
             # Advance DAG & check job terminal state
             shard_updates.extend(advance_dag(job, now))
@@ -591,6 +620,7 @@ class Dispatcher:
             "mem_room_gib": plan_res.mem_room_gib,
             "hold": bool(hold_allow is not None),
             "containment": self.containment.name,
+            "job_cpu_cores": {k: round(v, 3) for k, v in job_cpu_cores.items()},
         }
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
         return tick_summary

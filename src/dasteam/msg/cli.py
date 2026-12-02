@@ -646,11 +646,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if not rows:
                     print("(no active members)")
                     return 0
-                for r in rows:
-                    warm = "warm" if r["cache_warm"] else "cold"
+                name_w = min(22, max(12, max(len(str(r["agent"])) for r in rows)))
+                tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in rows]
+                tag_w = max(len(t) for t in tags)
+                for r, tag in zip(rows, tags):
+                    ag = str(r["agent"])
+                    if len(ag) > name_w:
+                        ag = ag[: name_w - 1] + "~"
                     print(
-                        f"{r['agent']:<18} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
-                        f"[{r['cli']}/{warm}] {r['status']}"
+                        f"{ag:<{name_w}} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
+                        f"{tag:<{tag_w}}  {r['status']}"
                     )
             return 0
 
