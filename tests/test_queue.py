@@ -255,6 +255,54 @@ class TestSchedulerPolicies(unittest.TestCase):
             starts[name] = [s.job_id for s in pr.starts]
         self.assertEqual(starts, {"default": ["next"], "capped": []})
 
+    def test_aged_hold_blocks_only_what_would_delay_the_held_shard(self) -> None:
+        now = now_ts()
+        # A shard far past its estimate writes /a; the oldest waiting shard needs /a too.
+        running = [
+            RunningShardView(
+                job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
+                writes=["/a"], pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=1.0,
+                started_at=now - 1800, expected_s=60.0,
+            )
+        ]
+
+        def _mk_job(jid: str, writes: list, cores: int, age: float, pools: dict | None = None) -> dict:
+            return {
+                "id": jid, "who": jid, "team": "default", "prio": "medium", "state": "queued",
+                "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
+                "manifest": {"shards": [{
+                    "id": "s1", "cores": cores, "expected_s": 600.0, "writes": writes,
+                    "pools": pools or {}, "key_exact": f"k|{jid}", "key_family": "k|cmd",
+                }]},
+                "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - age}],
+            }
+
+        def _plan(jobs: list, cfg: QueueConfig | None = None) -> tuple:
+            pr = plan(
+                jobs=jobs, running=running, cores_effective=16.0, outside_busy_cores=0.0,
+                mem_avail_gib=64.0, accounts=Accounts(), history=History([]), cfg=cfg or QueueConfig(), now=now,
+            )
+            return [s.job_id for s in pr.starts], {k[0]: v for k, v in pr.blocked_reasons.items()}
+
+        held = _mk_job("held", ["/a"], 4, age=1000)
+        starts, why = _plan([held, _mk_job("other", ["/b"], 2, age=20), _mk_job("same", ["/a"], 2, age=20)])
+        self.assertEqual(starts, ["other"])
+        self.assertEqual(why, {"held": "writes", "same": "aged-hold-writes"})
+
+        # A long shard that would take the held shard's cores still waits.
+        starts, why = _plan([held, _mk_job("big", ["/b"], 13, age=20)])
+        self.assertEqual(starts, [])
+        self.assertEqual(why["big"], "aged-hold")
+
+        # So does one that would occupy a pool slot the held shard needs.
+        pooled = _mk_job("held", ["/a"], 1, age=1000, pools={"bench": 1})
+        starts, why = _plan(
+            [pooled, _mk_job("other", ["/b"], 1, age=20, pools={"bench": 1})],
+            QueueConfig(pools={"bench": 1}),
+        )
+        self.assertEqual(starts, [])
+        self.assertEqual(why["other"], "aged-hold")
+
     def test_fair_share_exclusive_pool_and_jobcap_draining(self) -> None:
         cfg = QueueConfig(job_cap=2, target_cpu=1.0, mem_reserve_gib=4.0, pools={"exclusive": 1})
         now = now_ts()
