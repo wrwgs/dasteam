@@ -15,6 +15,7 @@ from ..config import DasteamConfig
 from ..msg.service import format_message_headline
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
+from ..util import StoreBusy
 
 
 def run_codex_watcher(
@@ -62,67 +63,71 @@ def run_codex_watcher(
 
     try:
         while not stop:
-            now_m = time.monotonic()
-            if now_m - last_hb >= heartbeat_interval_s:
-                store.heartbeat_listener(listener_id=listener_id)
-                last_hb = now_m
+            try:
+                now_m = time.monotonic()
+                if now_m - last_hb >= heartbeat_interval_s:
+                    store.heartbeat_listener(listener_id=listener_id)
+                    last_hb = now_m
 
-            probe = store.unread(
-                agent=agent,
-                topics=topics,
-                mode=mode,
-                session_id=session_id,
-                wake_all=wake_all,
-            )
-            msgs = probe.get("messages") or []
-            newest_id = max((int(m["id"]) for m in msgs), default=0)
-            if newest_id > last_woken_id and msgs:
-                if debounce_s > 0:
-                    time.sleep(debounce_s)
-                    probe = store.unread(
-                        agent=agent,
-                        topics=topics,
-                        mode=mode,
-                        session_id=session_id,
-                        wake_all=wake_all,
-                    )
-                    msgs = probe.get("messages") or []
-                    newest_id = max((int(m["id"]) for m in msgs), default=0)
-
-                headlines = [format_message_headline(m, config.timezone) for m in msgs[:5]]
-                more = f" (+{len(msgs) - 5} more)" if len(msgs) > 5 else ""
-                prompt = (
-                    f"Agent notification: {len(msgs)} new mailbox message(s) for {agent}{more}. "
-                    f"Run `msg check` to read and handle.\n" + "\n".join(headlines)
+                probe = store.unread(
+                    agent=agent,
+                    topics=topics,
+                    mode=mode,
+                    session_id=session_id,
+                    wake_all=wake_all,
                 )
-                if dry_run:
-                    print(prompt, flush=True)
-                    last_woken_id = newest_id
-                else:
-                    try:
-                        wake_codex_thread(
-                            thread_id=thread_id,
-                            prompt=prompt,
-                            socket_path=socket_path,
+                msgs = probe.get("messages") or []
+                newest_id = max((int(m["id"]) for m in msgs), default=0)
+                if newest_id > last_woken_id and msgs:
+                    if debounce_s > 0:
+                        time.sleep(debounce_s)
+                        probe = store.unread(
+                            agent=agent,
+                            topics=topics,
+                            mode=mode,
+                            session_id=session_id,
+                            wake_all=wake_all,
                         )
+                        msgs = probe.get("messages") or []
+                        newest_id = max((int(m["id"]) for m in msgs), default=0)
+
+                    headlines = [format_message_headline(m, config.timezone) for m in msgs[:5]]
+                    more = f" (+{len(msgs) - 5} more)" if len(msgs) > 5 else ""
+                    prompt = (
+                        f"Agent notification: {len(msgs)} new mailbox message(s) for {agent}{more}. "
+                        f"Run `msg check` to read and handle.\n" + "\n".join(headlines)
+                    )
+                    if dry_run:
+                        print(prompt, flush=True)
                         last_woken_id = newest_id
-                    except Exception as e:
-                        store.create_alert(
-                            kind="codex_wake_failed",
-                            dedup_key=f"codex_wake:{session_id}:{newest_id}",
-                            agent=agent.lower(),
-                            topic=topics[0] if topics else None,
-                            detail=f"failed to wake Codex thread {thread_id}: {e}",
-                        )
+                    else:
+                        try:
+                            wake_codex_thread(
+                                thread_id=thread_id,
+                                prompt=prompt,
+                                socket_path=socket_path,
+                            )
+                            last_woken_id = newest_id
+                        except Exception as e:
+                            store.create_alert(
+                                kind="codex_wake_failed",
+                                dedup_key=f"codex_wake:{session_id}:{newest_id}",
+                                agent=agent.lower(),
+                                topic=topics[0] if topics else None,
+                                detail=f"failed to wake Codex thread {thread_id}: {e}",
+                            )
+                    if once:
+                        return 0
+
                 if once:
                     return 0
-
-            if once:
-                return 0
-            if isinstance(store, RemoteStore):
-                for _ in store.stream_events(timeout=heartbeat_interval_s):
-                    break
-            else:
+                if isinstance(store, RemoteStore):
+                    for _ in store.stream_events(timeout=heartbeat_interval_s):
+                        break
+                else:
+                    time.sleep(0.75)
+            except StoreBusy:
+                # Transient: the store stayed locked past its busy timeout.
                 time.sleep(0.75)
         return 0
     finally:

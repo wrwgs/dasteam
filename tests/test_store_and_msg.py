@@ -18,7 +18,7 @@ from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.msg.service import wait_for_mail
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
-from dasteam.util import EX_USAGE, UsageError
+from dasteam.util import EX_USAGE, StoreBusy, UsageError
 
 
 class TestStoreAndMsg(unittest.TestCase):
@@ -29,7 +29,32 @@ class TestStoreAndMsg(unittest.TestCase):
         self.store = LocalStore(self.cfg)
 
     def tearDown(self) -> None:
+        self.store.close()
         self.tmp.cleanup()
+
+    def test_anchor_keeps_wal_across_connection_churn(self) -> None:
+        # Closing the last connection to a WAL database checkpoints and deletes the
+        # WAL under an exclusive lock; the store's anchor connection prevents that.
+        wal = Path(f"{self.cfg.db_path}-wal")
+        self.store.create_topic("churn", "")
+        conn = sqlite3.connect(self.cfg.db_path)
+        conn.execute("SELECT name FROM topics").fetchall()
+        conn.close()
+        self.assertTrue(wal.exists())
+        self.store.close()
+        self.assertFalse(wal.exists())
+
+    def test_locked_store_raises_store_busy(self) -> None:
+        self.store.busy_timeout_s = 0.1
+        holder = sqlite3.connect(self.cfg.db_path, isolation_level=None)
+        try:
+            holder.execute("BEGIN EXCLUSIVE")
+            with self.assertRaises(StoreBusy):
+                self.store.create_topic("blocked", "")
+            holder.execute("ROLLBACK")
+        finally:
+            holder.close()
+        self.assertEqual(self.store.create_topic("blocked", "")["name"], "blocked")
 
     def test_topics_strict_and_send_thread_search_ack(self) -> None:
         # Sending to nonexistent topic fails cleanly

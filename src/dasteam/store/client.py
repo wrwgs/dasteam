@@ -9,7 +9,7 @@ import urllib.parse
 from typing import Any, Iterator
 
 from ..config import DasteamConfig
-from ..util import UsageError
+from ..util import StoreBusy, UsageError
 from .db import LocalStore
 
 
@@ -59,6 +59,8 @@ class RemoteStore:
             data = json.loads(raw) if raw else {}
             if resp.status == 400 and data.get("error_type") == "usage":
                 raise UsageError(data.get("error", "invalid usage"))
+            if resp.status == 503 and data.get("error_type") == "busy":
+                raise StoreBusy(data.get("error", "store busy"))
             if resp.status >= 400:
                 raise RuntimeError(data.get("error", f"daemon RPC error {resp.status}"))
             return data.get("result")

@@ -18,7 +18,7 @@ from ..config import DasteamConfig, QueueConfig
 from ..platform.containment import ContainmentBackend, select_containment_backend
 from ..platform.metrics import HostSampler, boot_id
 from ..store.db import LocalStore
-from ..util import atomic_write_text, now_ts
+from ..util import StoreBusy, atomic_write_text, now_ts
 from .graph import QueueGraph
 from .scheduler import (
     MEMORY_KILL_EXIT,
@@ -642,7 +642,15 @@ class Dispatcher:
 
         try:
             while not self._stop:
-                summary = self.tick(drain=drain)
+                try:
+                    summary = self.tick(drain=drain)
+                except StoreBusy as e:
+                    if once:
+                        raise
+                    # Transient; a retried tick reconciles like a dispatcher restart.
+                    print(f"queue serve: store busy, retrying next tick: {e}", file=sys.stderr, flush=True)
+                    time.sleep(max(0.5, interval_s))
+                    continue
                 if once:
                     return 0
                 if drain and summary["running_shards"] == 0:

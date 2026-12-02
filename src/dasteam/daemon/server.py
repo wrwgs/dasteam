@@ -19,7 +19,7 @@ from typing import Any
 
 from ..config import DasteamConfig
 from ..store.db import LocalStore
-from ..util import UsageError, now_ts
+from ..util import StoreBusy, UsageError, now_ts
 
 ALLOWED_RPC_METHODS = frozenset({
     "create_topic",
@@ -58,6 +58,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "submit_job",
     "get_job",
     "list_jobs",
+    "active_queue_names",
     "request_cancel",
     "update_job_state",
     "record_shard_history",
@@ -176,6 +177,8 @@ def _make_handler(store: LocalStore, broker: EventBroker) -> type[BaseHTTPReques
                 self._send_json(200, {"result": result})
             except UsageError as e:
                 self._send_json(400, {"error": str(e), "error_type": "usage"})
+            except StoreBusy as e:
+                self._send_json(503, {"error": str(e), "error_type": "busy"})
             except Exception as e:
                 self._send_json(500, {"error": str(e)})
 

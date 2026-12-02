@@ -14,7 +14,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import fmt_age, fmt_ts, now_ts, validate_topic
+from ..util import StoreBusy, fmt_age, fmt_ts, now_ts, validate_topic
 
 V1_HEADER_RE = re.compile(
     r"^To:\s*(?P<to>[^.]+)\.\s*From:\s*(?P<from>[^.]+)\.\s*(?P<date>.*)$",
@@ -146,60 +146,64 @@ def wait_for_mail(
 
     try:
         while not stop_flag:
-            now_m = time.monotonic()
-            if now_m - last_hb >= heartbeat_interval_s:
-                store.heartbeat_listener(listener_id=listener_id)
-                last_hb = now_m
+            try:
+                now_m = time.monotonic()
+                if now_m - last_hb >= heartbeat_interval_s:
+                    store.heartbeat_listener(listener_id=listener_id)
+                    last_hb = now_m
 
-            probe = store.unread(
-                agent=agent,
-                topics=topics,
-                mode=mode,
-                session_id=session_id,
-                wake_all=wake_all,
-            )
-            cnt = int(probe.get("actionable_count", 0))
-            if cnt > 0:
-                if first_seen_at is None:
-                    first_seen_at = now_m
-                    last_seen_count = cnt
-                    last_change_at = now_m
-                elif cnt > last_seen_count:
-                    last_seen_count = cnt
-                    last_change_at = now_m
+                probe = store.unread(
+                    agent=agent,
+                    topics=topics,
+                    mode=mode,
+                    session_id=session_id,
+                    wake_all=wake_all,
+                )
+                cnt = int(probe.get("actionable_count", 0))
+                if cnt > 0:
+                    if first_seen_at is None:
+                        first_seen_at = now_m
+                        last_seen_count = cnt
+                        last_change_at = now_m
+                    elif cnt > last_seen_count:
+                        last_seen_count = cnt
+                        last_change_at = now_m
 
-                settled = deb <= 0 or (now_m - (last_change_at or now_m)) >= deb
-                capped = (now_m - first_seen_at) >= max_deb
-                if settled or capped:
-                    batch = store.check_inbox(
-                        agent=agent,
-                        topics=topics,
-                        mode=mode,
-                        session_id=session_id,
-                        wake_all=wake_all,
-                        mark_read=True,
-                    )
-                    return 0, batch
+                    settled = deb <= 0 or (now_m - (last_change_at or now_m)) >= deb
+                    capped = (now_m - first_seen_at) >= max_deb
+                    if settled or capped:
+                        batch = store.check_inbox(
+                            agent=agent,
+                            topics=topics,
+                            mode=mode,
+                            session_id=session_id,
+                            wake_all=wake_all,
+                            mark_read=True,
+                        )
+                        return 0, batch
 
-            if timeout_s > 0 and (now_m - start_mono) >= timeout_s:
-                return 2, {"messages": [], "passive_pending": int(probe.get("passive_count", 0))}
-
-            sleep_for = poll_interval_s
-            if first_seen_at is not None and deb > 0:
-                sleep_for = min(0.2, deb)
-            elif timeout_s > 0:
-                rem = timeout_s - (now_m - start_mono)
-                if rem <= 0:
+                if timeout_s > 0 and (now_m - start_mono) >= timeout_s:
                     return 2, {"messages": [], "passive_pending": int(probe.get("passive_count", 0))}
-                sleep_for = min(sleep_for, rem)
 
-            if isinstance(store, RemoteStore) and first_seen_at is None:
-                # Wait on SSE push up to heartbeat/timeout slice
-                wait_slice = min(heartbeat_interval_s, timeout_s - (now_m - start_mono)) if timeout_s > 0 else heartbeat_interval_s
-                for _ev in store.stream_events(timeout=max(0.5, wait_slice)):
-                    break
-            else:
-                time.sleep(sleep_for)
+                sleep_for = poll_interval_s
+                if first_seen_at is not None and deb > 0:
+                    sleep_for = min(0.2, deb)
+                elif timeout_s > 0:
+                    rem = timeout_s - (now_m - start_mono)
+                    if rem <= 0:
+                        return 2, {"messages": [], "passive_pending": int(probe.get("passive_count", 0))}
+                    sleep_for = min(sleep_for, rem)
+
+                if isinstance(store, RemoteStore) and first_seen_at is None:
+                    # Wait on SSE push up to heartbeat/timeout slice
+                    wait_slice = min(heartbeat_interval_s, timeout_s - (now_m - start_mono)) if timeout_s > 0 else heartbeat_interval_s
+                    for _ev in store.stream_events(timeout=max(0.5, wait_slice)):
+                        break
+                else:
+                    time.sleep(sleep_for)
+            except StoreBusy:
+                # Transient: the store stayed locked past its busy timeout.
+                time.sleep(poll_interval_s)
 
         return 130, {"messages": [], "passive_pending": 0}
     finally:

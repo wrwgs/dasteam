@@ -15,7 +15,7 @@ from ..msg.service import format_message_headline
 from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import fmt_age, now_ts
+from ..util import StoreBusy, fmt_age, now_ts
 
 
 def _cut(text: str, width: int) -> str:
@@ -187,9 +187,14 @@ def run_top(
                     old_tty = None
 
         while True:
-            frame = render_frame(
-                store, config, sampler, queue_name=queue_name, topics=topics, include_all=include_all
-            )
+            try:
+                frame = render_frame(
+                    store, config, sampler, queue_name=queue_name, topics=topics, include_all=include_all
+                )
+            except StoreBusy as e:
+                if once:
+                    raise
+                frame = f"dasteam top: store busy, retrying ({e})\n"
             if use_alt:
                 sys.stdout.write("\033[H\033[J" + frame)
             else:

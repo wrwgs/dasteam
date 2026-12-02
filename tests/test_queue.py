@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 
 from dasteam.config import QueueConfig, load_config
@@ -24,7 +26,7 @@ from dasteam.queue.scheduler import (
     shard_mem_cap_gib,
 )
 from dasteam.store.db import LocalStore
-from dasteam.util import UsageError, now_ts
+from dasteam.util import StoreBusy, UsageError, now_ts
 
 
 class TestQueueManifestAndGraph(unittest.TestCase):
@@ -360,6 +362,27 @@ class TestSchedulerPolicies(unittest.TestCase):
 
 
 class TestLiveDispatcherAndRunner(unittest.TestCase):
+    def test_serve_retries_tick_when_store_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            calls: list[int] = []
+
+            def tick(*, drain: bool = False) -> dict[str, int]:
+                calls.append(1)
+                if len(calls) == 1:
+                    raise StoreBusy("database is locked")
+                disp._stop = True
+                return {"running_shards": 0}
+
+            disp.tick = tick  # type: ignore[method-assign]
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = disp.serve(interval_s=0.0)
+            self.assertEqual((rc, len(calls)), (0, 2))
+            self.assertIn("store busy", err.getvalue())
+
     def test_end_to_end_dag_timeout_and_msg_notify(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"

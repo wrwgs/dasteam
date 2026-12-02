@@ -22,7 +22,9 @@ from dasteam.daemon.monitor import TeamMonitor
 from dasteam.daemon.watch import run_codex_watcher
 from dasteam.platform.metrics import HostMetrics, HostSampler, recommend_concurrency, ru_maxrss_gib
 from dasteam.store.db import LocalStore
+from dasteam.queue.manifest import single_shard_manifest
 from dasteam.tui.top import render_frame
+from dasteam.util import now_ts
 
 
 def _mock_codex_ws_server(sock_path: Path, expected_thread: str, received: list[dict]) -> threading.Thread:
@@ -108,6 +110,25 @@ class TestPlatformAndAdapters(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_monitor_flags_dead_dispatcher_and_resolves(self) -> None:
+        manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
+        self.store.submit_job(
+            job_id="j1", queue_name="q1", who="Dev1", team="default", prio="medium", label="x", manifest=manifest
+        )
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, dispatcher_grace_s=60.0)
+
+        def dispatcher_alerts() -> list[dict]:
+            return [a for a in self.store.list_alerts(open_only=True) if a["kind"] == "dispatcher_dead"]
+
+        mon.check_once()  # no lease at all
+        self.assertEqual(len(dispatcher_alerts()), 1)
+        self.store.set_queue_meta("q1", "dispatcher_lease", {"pid": 1, "host": "h", "t": now_ts() - 600})
+        mon.check_once()  # stale lease: a dead dispatcher; supersedes the first alert
+        self.assertEqual(["not renewed" in a["detail"] for a in dispatcher_alerts()], [True])
+        self.store.set_queue_meta("q1", "dispatcher_lease", {"pid": 1, "host": "h", "t": now_ts()})
+        mon.check_once()  # fresh lease resolves
+        self.assertEqual(dispatcher_alerts(), [])
 
     def test_ru_maxrss_units_linux_vs_darwin_and_load_recommendation(self) -> None:
         with mock.patch("sys.platform", "linux"):
