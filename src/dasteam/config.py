@@ -36,7 +36,7 @@ class QueueConfig:
     shard_cap_mult: float = 2.0
     shard_cap_margin: float = 1.25
     long_step_s: float = 300.0
-    max_shard_s: float = 600.0  # hard ceiling; no manifest field lifts it
+    max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
     ramp_s: float = 30.0
     aging_s: float = 180.0
     aging_every: int = 10

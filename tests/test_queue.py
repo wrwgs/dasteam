@@ -10,10 +10,12 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
+from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.scheduler import (
     TIMEOUT_EXIT,
@@ -252,7 +254,7 @@ class TestSchedulerPolicies(unittest.TestCase):
         for name, cfg in (("default", QueueConfig()), ("capped", QueueConfig(job_cap=8))):
             pr = plan(
                 jobs=[job], running=running, cores_effective=32.0, outside_busy_cores=0.0,
-                mem_avail_gib=64.0, accounts=Accounts(), history=History([]), cfg=cfg, now=now,
+                mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=cfg, now=now,
             )
             starts[name] = [s.job_id for s in pr.starts]
         self.assertEqual(starts, {"default": ["next"], "capped": []})
@@ -282,7 +284,7 @@ class TestSchedulerPolicies(unittest.TestCase):
         def _plan(jobs: list, cfg: QueueConfig | None = None) -> tuple:
             pr = plan(
                 jobs=jobs, running=running, cores_effective=16.0, outside_busy_cores=0.0,
-                mem_avail_gib=64.0, accounts=Accounts(), history=History([]), cfg=cfg or QueueConfig(), now=now,
+                mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=cfg or QueueConfig(), now=now,
             )
             return [s.job_id for s in pr.starts], {k[0]: v for k, v in pr.blocked_reasons.items()}
 
@@ -348,7 +350,7 @@ class TestSchedulerPolicies(unittest.TestCase):
         j_excl = _mk_job("j-excl", "alice", "high", pools={"exclusive": 1})
         pr = plan(
             jobs=[j_excl], running=running, cores_effective=8.0, outside_busy_cores=0.0,
-            mem_avail_gib=32.0, accounts=accts, history=hist, cfg=cfg, now=now,
+            mem_headroom_gib=32.0, accounts=accts, history=hist, cfg=cfg, now=now,
         )
         self.assertEqual(pr.starts, [])
         self.assertEqual(pr.blocked_reasons[("j-excl", "s1")], "pool:exclusive")
@@ -356,7 +358,7 @@ class TestSchedulerPolicies(unittest.TestCase):
         # When queue is empty, exclusive shard starts immediately
         pr2 = plan(
             jobs=[j_excl], running=[], cores_effective=8.0, outside_busy_cores=0.0,
-            mem_avail_gib=32.0, accounts=accts, history=hist, cfg=cfg, now=now,
+            mem_headroom_gib=32.0, accounts=accts, history=hist, cfg=cfg, now=now,
         )
         self.assertEqual([s.job_id for s in pr2.starts], ["j-excl"])
 
@@ -404,9 +406,9 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=queue_cfg)
                 return m
 
-            with self.assertRaisesRegex(UsageError, "ceiling of 600s"):
-                _manifest(900.0, QueueConfig(name="testq"))
-            _manifest(900.0, QueueConfig(name="testq", max_shard_s=1200.0))  # only configuration lifts it
+            with self.assertRaisesRegex(UsageError, "ceiling of 1800s"):
+                _manifest(2400.0, QueueConfig(name="testq"))
+            _manifest(2400.0, QueueConfig(name="testq", max_shard_s=3600.0))  # only configuration lifts it
 
             cfg.queues["testq"] = ceiling
             store = LocalStore(cfg)
@@ -428,6 +430,41 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             finally:
                 disp._release_lock()
             self.assertEqual(store.get_job("job-ceiling")["shards"][0]["exit_code"], TIMEOUT_EXIT)
+
+    def test_admission_does_not_count_reclaimable_slab(self) -> None:
+        # 48 GiB "available", 32 GiB of it reclaimable slab: headroom is 16 GiB. With a
+        # 15.5 GiB reserve the room is 0.5 GiB, so the shard must wait on memory.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=15.5, mem_kill_gib=0.0)
+            cfg.queues["testq"] = qcfg
+            store = LocalStore(cfg)
+            m, _ = validate_manifest(
+                {"version": 2, "workspace": str(ws), "shards": [
+                    {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "pass"], "cores": 1}
+                ]},
+                queue_cfg=qcfg,
+            )
+            store.submit_job(
+                job_id="job-slab", queue_name="testq", who="Alice", team="default", prio="medium",
+                label="slab", manifest=m,
+            )
+            metrics = HostMetrics(
+                16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False,
+                mem_free_gib=0.4, mem_cache_gib=9.0, mem_slab_gib=32.0, mem_headroom_gib=16.0,
+            )
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: metrics)  # type: ignore[assignment]
+            disp._acquire_lock()
+            try:
+                tick = disp.tick()
+            finally:
+                disp._release_lock()
+            self.assertEqual((tick["started"], tick["mem_room_gib"], tick["mem_slab_gib"]), (0, 0.5, 32.0))
+            self.assertEqual(store.get_job("job-slab")["shards"][0]["blocked_why"], "mem")
 
     def test_end_to_end_dag_timeout_and_msg_notify(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -135,7 +135,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             elif rec["status"] == "ok":
                 print(
                     f"ok tier={rec['tier']} max_jobs={rec['max_jobs']} nice={rec['nice']} "
-                    f"idle={m.cpu_idle_pct:.0f}% avail={m.mem_avail_gib:.1f}G pressure={m.pressure_level}"
+                    f"idle={m.cpu_idle_pct:.0f}% headroom={m.mem_headroom_gib:.1f}G pressure={m.pressure_level}"
                 )
             else:
                 print(

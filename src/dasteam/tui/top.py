@@ -43,7 +43,7 @@ def render_frame(
     env_tag = "container" if m.is_container else sys.platform
     lines.append(
         f"dasteam top [{env_tag}] | CPU {m.cpu_busy_pct:4.0f}% busy ({m.cores_effective:g}c, runq={m.runq}) | "
-        f"MEM {m.mem_avail_gib:.1f}/{m.mem_total_gib:.1f}G avail | SWAP out {m.swap_out_mib_s:.1f} MiB/s [{m.pressure_level}]"
+        f"MEM {m.mem_summary()} | SWAP out {m.swap_out_mib_s:.1f} MiB/s [{m.pressure_level}]"
     )
     lines.append("-" * min(w, 120))
 

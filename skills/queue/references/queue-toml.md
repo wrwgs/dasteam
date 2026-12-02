@@ -65,7 +65,7 @@ generator = "e2e"
 
 ## Rules & Contracts
 - **`${VAR}` interpolation**: works inside strings, arrays, and tables under `[defaults]`, `[nodes]`, and `[generators]`; unset variables fail fast at compile time.
-- **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after`, `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`), `inputs`, `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s; it does not lift the queue's 600s ceiling per shard, which kills), `pools` (e.g. `{ exclusive = 1 }`), `mem_cap_gib`, `env`, `label`.
+- **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after`, `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`), `inputs`, `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s; it does not lift the queue's 1800s ceiling per shard, which kills), `pools` (e.g. `{ exclusive = 1 }`), `mem_cap_gib`, `env`, `label`.
 - **Write-set safety**: two nodes whose `outputs` overlap must have a transitive `after` edge; concurrent overlapping writes are rejected at compile time.
 - **Memory**: never declare RAM guesses; `queue` learns private-memory bounds automatically from measured runs.
 - **Generator contract**: `queue` runs `cmd` in `cwd_base`, passing each `--param k=v` as both CLI flags `--<k> <v>` and env var `QUEUE_PARAM_<K>=<v>`. The script prints JSON to stdout as `{"shards": [...]}` (or a bare JSON list `[...]`). Generated shards with no `after` automatically depend on the generator's `after` nodes.
@@ -78,7 +78,7 @@ change; submissions read it each time. Keep the file valid: every `queue` and `m
 
 ```toml
 [queues.default]
-max_shard_s = 600.0            # hard ceiling per shard; no manifest field lifts it
+max_shard_s = 1800.0           # hard ceiling per shard; no manifest field lifts it
 long_step_s = 300.0            # above this a shard must declare `long`
 target_cpu = 1.00              # CPU budget as a fraction of the cores
 mem_reserve_gib = 8.0          # kept free at admission

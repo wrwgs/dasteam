@@ -372,7 +372,7 @@ def plan(
     running: list[RunningShardView],
     cores_effective: float,
     outside_busy_cores: float,
-    mem_avail_gib: float,
+    mem_headroom_gib: float,
     accounts: Accounts,
     history: History,
     cfg: QueueConfig,
@@ -386,7 +386,7 @@ def plan(
 
     # Reserve memory: account for unallocated headroom of running shards (bound - current_mem)
     pending_claim = sum(max(0.0, r.bound_gib - r.mem_gib) for r in running)
-    mem_room = max(0.0, mem_avail_gib - cfg.mem_reserve_gib - pending_claim)
+    mem_room = max(0.0, mem_headroom_gib - cfg.mem_reserve_gib - pending_claim)
 
     res = PlanResult(cpu_budget=round(cpu_budget, 2), cpu_used=round(cpu_used, 2), mem_room_gib=round(mem_room, 2))
 

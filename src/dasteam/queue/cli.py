@@ -394,10 +394,12 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return 0
             if tick:
                 hold_s = " [HOLD]" if tick.get("hold") else ""
+                slab = tick.get("mem_slab_gib")
+                slab_s = f" slab {slab:.1f}G" if slab is not None else ""
                 print(
                     f"queue={queue_name}{hold_s} | running={tick.get('running_shards', 0)} "
                     f"| cpu {tick.get('cpu_used', 0):.1f}/{tick.get('cpu_budget', 0):.1f} "
-                    f"| mem {tick.get('mem_avail_gib', 0):.1f}G avail ({tick.get('mem_room_gib', 0):.1f}G room)"
+                    f"| mem {tick.get('mem_avail_gib', 0):.1f}G avail{slab_s} ({tick.get('mem_room_gib', 0):.1f}G room)"
                 )
             if not jobs:
                 print("(queue idle)")
@@ -488,7 +490,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             else:
                 print(
                     f"cpu busy={m.cpu_busy_pct:.0f}% idle={m.cpu_idle_pct:.0f}% ({m.cores_effective:g}c runq={m.runq}) | "
-                    f"mem {m.mem_avail_gib:.1f}/{m.mem_total_gib:.1f}G avail | "
+                    f"mem {m.mem_summary()} | "
                     f"swap_out={m.swap_out_mib_s:.1f}MiB/s [{m.pressure_level}]"
                 )
             return 0
