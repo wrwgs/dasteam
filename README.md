@@ -2,6 +2,10 @@
 
 Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient multi-agent coordination mailbox (`msg`), manifest-parameterized DAG job queue (`queue`), and CLI integration toolkit for **Claude Code**, **Codex**, and **Antigravity (`agy`)**.
 
+Example of DasTeam dashboard:
+
+<img src="docs/dasteam-top.png" alt="DasTeam dashboard" width="75%">
+
 See [DESIGN.md](DESIGN.md) for the complete architecture.
 
 ## Install
