@@ -383,6 +383,52 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             self.assertEqual((rc, len(calls)), (0, 2))
             self.assertIn("store busy", err.getvalue())
 
+    def test_shard_ceiling_holds_whatever_the_shard_declares(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            ceiling = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, max_shard_s=0.6)
+
+            def _manifest(expected_s: float, queue_cfg: QueueConfig) -> dict:
+                shard = {
+                    "id": "hang",
+                    "kind": "task",
+                    "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                    "cores": 1,
+                    "expected_s": expected_s,
+                    "timeout_s": 18000,
+                    "long": "declared long",
+                }
+                m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=queue_cfg)
+                return m
+
+            with self.assertRaisesRegex(UsageError, "ceiling of 600s"):
+                _manifest(900.0, QueueConfig(name="testq"))
+            _manifest(900.0, QueueConfig(name="testq", max_shard_s=1200.0))  # only configuration lifts it
+
+            cfg.queues["testq"] = ceiling
+            store = LocalStore(cfg)
+            store.submit_job(
+                job_id="job-ceiling", queue_name="testq", who="Alice", team="default", prio="medium",
+                label="ceiling-test", manifest=_manifest(0.1, ceiling),
+            )
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp._acquire_lock()
+            try:
+                import time
+
+                for _ in range(40):
+                    disp.tick()
+                    job = store.get_job("job-ceiling")
+                    if job["state"] == "failed":
+                        break
+                    time.sleep(0.25)
+            finally:
+                disp._release_lock()
+            self.assertEqual(store.get_job("job-ceiling")["shards"][0]["exit_code"], TIMEOUT_EXIT)
+
     def test_end_to_end_dag_timeout_and_msg_notify(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"

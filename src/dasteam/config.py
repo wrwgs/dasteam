@@ -36,6 +36,7 @@ class QueueConfig:
     shard_cap_mult: float = 2.0
     shard_cap_margin: float = 1.25
     long_step_s: float = 300.0
+    max_shard_s: float = 600.0  # hard ceiling; no manifest field lifts it
     ramp_s: float = 30.0
     aging_s: float = 180.0
     aging_every: int = 10
@@ -49,6 +50,10 @@ class QueueConfig:
     )
     teams: dict[str, dict[str, Any]] = field(default_factory=dict)
     pools: dict[str, int] = field(default_factory=lambda: {"exclusive": 1})
+
+    def shard_timeout_s(self, declared: float | None) -> float:
+        """The wall-clock limit of a shard: its declared timeout, never above the ceiling."""
+        return self.max_shard_s if declared is None else min(float(declared), self.max_shard_s)
 
 
 @dataclass
@@ -124,6 +129,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "shard_cap_mult",
         "shard_cap_margin",
         "long_step_s",
+        "max_shard_s",
         "ramp_s",
         "aging_s",
         "aging_every",
