@@ -11,6 +11,7 @@ import struct
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -20,7 +21,7 @@ from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.config import load_config
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.daemon.watch import run_codex_watcher
-from dasteam.platform.metrics import HostMetrics, HostSampler, recommend_concurrency, ru_maxrss_gib
+from dasteam.platform.metrics import HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
 from dasteam.store.db import LocalStore
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.tui.top import render_frame
@@ -145,6 +146,32 @@ class TestPlatformAndAdapters(unittest.TestCase):
         rec2 = recommend_concurrency("medium", m_low)
         self.assertEqual(rec2["status"], "backoff")
         self.assertEqual(rec2["max_jobs"], 0)
+
+    def test_memory_breakdown_and_slab_free_headroom(self) -> None:
+        mi = {"MemTotal": 78.0, "MemFree": 0.4, "MemAvailable": 48.0,
+              "Active(file)": 3.0, "Inactive(file)": 6.0, "SReclaimable": 32.0}
+        mem = linux_memory(mi, None)
+        self.assertEqual(
+            (mem["avail"], mem["free"], mem["cache"], mem["slab"], mem["headroom"]), (48.0, 0.4, 9.0, 32.0, 16.0)
+        )
+        # A limited cgroup reports its own free/cache/slab; its free memory caps avail and headroom.
+        cg = {"limit": 20.0, "avail": 12.0, "cache": 2.0, "slab": 1.0}
+        mem = linux_memory(mi, cg)
+        self.assertEqual(
+            (mem["total"], mem["avail"], mem["free"], mem["cache"], mem["slab"], mem["headroom"]),
+            (20.0, 12.0, 0.4, 2.0, 1.0, 12.0),
+        )
+        # Without SReclaimable (older kernels) headroom is MemAvailable.
+        self.assertEqual(linux_memory({"MemTotal": 8.0, "MemAvailable": 5.0}, None)["headroom"], 5.0)
+
+        m = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False,
+                        mem_free_gib=0.4, mem_cache_gib=9.0, mem_slab_gib=32.0, mem_headroom_gib=16.0)
+        self.assertEqual(m.mem_summary(), "48.0/78.0G avail free 0.4 cache 9.0 slab 32.0")
+        rec = recommend_concurrency("medium", m, mem_per_job_gib=2.0)  # 16G headroom - 10G floor
+        self.assertEqual((rec["status"], rec["max_jobs"]), ("ok", 3))
+        self.assertEqual(recommend_concurrency("low", replace(m, mem_headroom_gib=15.0))["status"], "backoff")
+        bare = HostMetrics(16, 16.0, 0.0, 100.0, 0, 64.0, 40.0, 24.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        self.assertEqual((bare.mem_headroom_gib, bare.mem_summary()), (40.0, "40.0/64.0G avail"))
 
     def test_stop_hook_across_claude_codex_agy(self) -> None:
         # Register 3 sessions (claude, codex, agy) + 1 subagent

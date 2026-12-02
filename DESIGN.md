@@ -237,7 +237,7 @@ Hermes               2s  listening [claude/warm]  managing perf-sprint backlog
 #5  [in_progress medium] Priam          Draft map-scaling benchmark plan
 
 # queue list
-queue=myproj | running=1 | cpu 6.4/21.6 | mem 58.2G avail (46.2G room)
+queue=myproj | running=1 | cpu 6.4/21.6 | mem 58.2G avail slab 3.1G (43.1G room)
 1202-050211-a91c  running   medium Hector         3/4 (R=1)    2m  myproj:e2e
 ```
 From those ~10 lines of structured output, Hermes gives the owner a concise status report:
@@ -315,10 +315,10 @@ msg export --out DIR
 - **Decomposed `plan()`**:
   1. Higher-priority class draining at the job cap, which is off unless `job_cap` is configured (`_stage1_jobcap_filter`).
   2. Starvation aging (`aging_s=180s`, every `aging_every=10` dispatches), aged holds, and EASY backfill: under a hold, a shard starts only if it writes nothing the held shard writes, and it ends before the shadow time or leaves the held shard its CPU, memory and pools.
-  3. Fair-share candidate selection with admission checks (CPU budget, memory headroom, write-set overlap, named `pools`).
+  3. Fair-share candidate selection with admission checks (CPU budget, memory headroom, write-set overlap, named `pools`). Memory headroom is available memory minus reclaimable kernel slab (Linux `MemAvailable - SReclaimable`, capped by the cgroup's `memory.max - memory.current`; plain available memory where the platform has no slab counter), less `mem_reserve_gib` and the unclaimed bounds of running shards. The kernel counts reclaimable slab as available, but under pressure it returns slab far slower than page cache, so admitting against it lets free memory reach zero while "available" still looks ample. `dasteam load` sizes against the same headroom.
   4. Wait reason attribution (`cpu`, `mem`, `writes`, `pool:*`, `jobcap`, `aged-hold`, `hold`).
 - **Crash-safe two-phase runner (`runner.py`)**: Atomic `O_EXCL` claim → 1-byte pipe-gated `_gate` exec → in-process `os.nice()` + containment attachment → timeout & portable `ru_maxrss_gib` measurement → survivor reaping → atomic receipt.
-- **Active memory protection**: Per-shard runaway cap kill + host memory floor victim kill (exit `3`, immediate history update, structured `mem_kill` alert) + swap-thrash streak alert.
+- **Active memory protection**: Per-shard runaway cap kill + host memory floor victim kill when available memory (slab included) falls below `mem_kill_gib` (exit `3`, immediate history update, structured `mem_kill` alert) + swap-thrash streak alert.
 
 ---
 
@@ -329,6 +329,8 @@ msg export --out DIR
 |---|---|---|
 | CPU & cores | `/proc/stat`, capped by cgroup v2 `cpu.max` quota when present | `psutil.cpu_times()` / `sysctl` |
 | Available RAM | `/proc/meminfo` `MemAvailable`, capped by cgroup v2 `memory.max - memory.current` | `vm_stat` / `psutil.virtual_memory()` + `kern.memorystatus_vm_pressure_level` |
+| Free / cache / slab | `MemFree`, `Active(file) + Inactive(file)`, `SReclaimable`; in a limited cgroup `memory.max - memory.current` and `memory.stat` `file`, `slab_reclaimable` | `vm_stat` free + speculative, file-backed; no slab counter |
+| Admission headroom | Available RAM minus reclaimable slab (cgroup cap unchanged, since it charges the cgroup's own cache and slab) | Available RAM |
 | Swap / pressure | `/proc/pressure/memory` (PSI) + `/proc/vmstat` `pswpout` | `psutil.swap_memory().sout` + macOS pressure level |
 | Process private RAM | `/proc/<pid>/status` (`RssAnon + RssShmem + VmSwap`) or cgroup `memory.current` | `proc_pid_rusage` (`ri_phys_footprint` via `ctypes` `libSystem`) / `psutil` `uss` fallback |
 | `ru_maxrss` units | KiB (`ru_maxrss / 1024**2`) | Bytes (`ru_maxrss / 1024**3`) |

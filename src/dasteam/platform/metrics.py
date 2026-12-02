@@ -23,7 +23,7 @@ KIB = 1024.0
 
 # 3-tier non-queue machine sharing floors (from skills/container -> skills/queue)
 TIER_FLOORS: dict[str, tuple[float, float, int]] = {
-    # tier: (idle_cpu_floor_pct, avail_mem_floor_gib, starting_nice)
+    # tier: (idle_cpu_floor_pct, mem_headroom_floor_gib, starting_nice)
     "high": (25.0, 6.0, 0),
     "medium": (45.0, 10.0, 10),
     "low": (65.0, 16.0, 19),
@@ -46,6 +46,26 @@ class HostMetrics:
     pressure_level: str
     boot_id: str
     is_container: bool
+    # Breakdown of memory beyond "available" (None where the platform does not expose it):
+    # truly free memory, file-content page cache, and reclaimable kernel slab.
+    mem_free_gib: float | None = None
+    mem_cache_gib: float | None = None
+    mem_slab_gib: float | None = None
+    # Memory admission may count on: available memory without reclaimable slab, which the
+    # kernel may give back far slower than page cache. Defaults to mem_avail_gib.
+    mem_headroom_gib: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.mem_headroom_gib is None:
+            self.mem_headroom_gib = self.mem_avail_gib
+
+    def mem_summary(self) -> str:
+        """Compact memory line: `avail/total` plus whatever breakdown the platform exposes."""
+        parts = [f"{self.mem_avail_gib:.1f}/{self.mem_total_gib:.1f}G avail"]
+        for label, val in (("free", self.mem_free_gib), ("cache", self.mem_cache_gib), ("slab", self.mem_slab_gib)):
+            if val is not None:
+                parts.append(f"{label} {val:.1f}")
+        return " ".join(parts)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,7 +83,15 @@ class HostMetrics:
             "pressure_level": self.pressure_level,
             "boot_id": self.boot_id,
             "is_container": self.is_container,
+            "mem_free_gib": _round_opt(self.mem_free_gib),
+            "mem_cache_gib": _round_opt(self.mem_cache_gib),
+            "mem_slab_gib": _round_opt(self.mem_slab_gib),
+            "mem_headroom_gib": _round_opt(self.mem_headroom_gib),
         }
+
+
+def _round_opt(v: float | None) -> float | None:
+    return None if v is None else round(v, 2)
 
 
 def is_container() -> bool:
@@ -120,18 +148,66 @@ def _linux_cgroup_cpu_quota(cores_total: int) -> float:
     return float(cores_total)
 
 
-def _linux_cgroup_mem_headroom() -> tuple[float | None, float | None]:
-    """Return (cgroup_limit_gib, cgroup_avail_gib) if container has a finite memory.max."""
+def _linux_cgroup_mem() -> dict[str, float] | None:
+    """Return the container's cgroup v2 memory view if it has a finite memory.max, else None.
+
+    Keys: `limit`, `avail` (memory.max - memory.current, which charges the cgroup's own page
+    cache and slab as used), and, from memory.stat, `cache` (file) and `slab` (slab_reclaimable).
+    """
+    root = Path("/sys/fs/cgroup")
     try:
-        max_s = Path("/sys/fs/cgroup/memory.max").read_text(encoding="utf-8").strip()
+        max_s = (root / "memory.max").read_text(encoding="utf-8").strip()
         if max_s == "max":
-            return None, None
-        cur_s = Path("/sys/fs/cgroup/memory.current").read_text(encoding="utf-8").strip()
+            return None
         lim = int(max_s) / GIB
-        cur = int(cur_s) / GIB
-        return lim, max(0.0, lim - cur)
+        cur = int((root / "memory.current").read_text(encoding="utf-8").strip()) / GIB
     except (OSError, ValueError):
-        return None, None
+        return None
+    out = {"limit": lim, "avail": max(0.0, lim - cur)}
+    try:
+        for line in (root / "memory.stat").read_text(encoding="utf-8").splitlines():
+            k, _, v = line.partition(" ")
+            if k == "file":
+                out["cache"] = int(v) / GIB
+            elif k == "slab_reclaimable":
+                out["slab"] = int(v) / GIB
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def linux_memory(mi: dict[str, float], cg: dict[str, float] | None) -> dict[str, float | None]:
+    """Combine /proc/meminfo (GiB) and an optional cgroup view into the HostMetrics memory fields.
+
+    `headroom` is MemAvailable without SReclaimable: the kernel counts reclaimable slab as
+    available, but under pressure it gives slab back far slower than page cache, so admitting
+    work against it lets free memory reach zero. A cgroup's `avail` already charges its own
+    cache and slab as used, so it caps both `avail` and `headroom` unchanged.
+    """
+    tot = mi.get("MemTotal", 0.0)
+    avail = mi.get("MemAvailable", mi.get("MemFree", 0.0))
+    free = mi.get("MemFree")
+    cache: float | None = None
+    if "Active(file)" in mi and "Inactive(file)" in mi:
+        cache = mi["Active(file)"] + mi["Inactive(file)"]
+    slab = mi.get("SReclaimable")
+    headroom = max(0.0, avail - (slab or 0.0))
+    if cg is not None:
+        tot = min(tot, cg["limit"]) if tot else cg["limit"]
+        avail = min(avail, cg["avail"])
+        headroom = min(headroom, cg["avail"])
+        free = min(free, cg["avail"]) if free is not None else cg["avail"]
+        cache = cg.get("cache")
+        slab = cg.get("slab")
+    return {
+        "total": tot,
+        "avail": avail,
+        "used": max(0.0, tot - avail),
+        "free": free,
+        "cache": cache,
+        "slab": slab,
+        "headroom": headroom,
+    }
 
 
 def _linux_proc_stat() -> tuple[int, int, int]:
@@ -196,8 +272,12 @@ def _linux_psi_level() -> str:
     return "normal"
 
 
-def _darwin_vm_stat() -> tuple[float, float, float]:
-    """Return (total_gib, avail_gib, used_gib) on macOS via sysctl + vm_stat."""
+def _darwin_vm_stat() -> dict[str, float | None]:
+    """Return macOS memory fields (GiB) via sysctl + vm_stat (psutil for `avail` when present).
+
+    `free` is free + speculative pages and `cache` is file-backed pages; macOS has no
+    reclaimable-slab counter, so `slab` is None and `headroom` equals `avail`.
+    """
     total_b = 0
     try:
         total_b = int(
@@ -206,28 +286,43 @@ def _darwin_vm_stat() -> tuple[float, float, float]:
     except Exception:
         pass
     total_gib = total_b / GIB if total_b else 0.0
-    if psutil is not None:
-        vm = psutil.virtual_memory()
-        return vm.total / GIB, vm.available / GIB, (vm.total - vm.available) / GIB
+    pages: dict[str, int] = {}
+    page_sz = 16384
     try:
         out = subprocess.check_output(["vm_stat"], text=True)
         m_ps = re.search(r"page size of (\d+) bytes", out)
-        page_sz = int(m_ps.group(1)) if m_ps else 16384
-        pages: dict[str, int] = {}
+        page_sz = int(m_ps.group(1)) if m_ps else page_sz
         for line in out.splitlines():
             m = re.match(r"Pages\s+([^:]+):\s+(\d+)\.", line.strip())
             if m:
                 pages[m.group(1).strip().lower()] = int(m.group(2))
-        avail_pages = (
-            pages.get("free", 0)
-            + pages.get("inactive", 0)
-            + pages.get("speculative", 0)
-            + pages.get("purgeable", 0)
-        )
-        avail_gib = (avail_pages * page_sz) / GIB
-        return total_gib, avail_gib, max(0.0, total_gib - avail_gib)
+            m = re.match(r"File-backed pages:\s+(\d+)\.", line.strip())
+            if m:
+                pages["file-backed"] = int(m.group(1))
     except Exception:
-        return total_gib, 0.0, total_gib
+        pass
+
+    def _gib(*keys: str) -> float:
+        return sum(pages.get(k, 0) for k in keys) * page_sz / GIB
+
+    free = _gib("free", "speculative") if pages else None
+    cache = _gib("file-backed") if "file-backed" in pages else None
+    if psutil is not None:
+        vm = psutil.virtual_memory()
+        total_gib, avail_gib = vm.total / GIB, vm.available / GIB
+    elif pages:
+        avail_gib = _gib("free", "inactive", "speculative", "purgeable")
+    else:
+        avail_gib = 0.0
+    return {
+        "total": total_gib,
+        "avail": avail_gib,
+        "used": max(0.0, total_gib - avail_gib),
+        "free": free,
+        "cache": cache,
+        "slab": None,
+        "headroom": avail_gib,
+    }
 
 
 def _darwin_pressure_level() -> str:
@@ -312,20 +407,15 @@ class HostSampler:
         cores_total = os.cpu_count() or 1
         cores_eff = _linux_cgroup_cpu_quota(cores_total) if sys.platform == "linux" else float(cores_total)
 
+        mem: dict[str, float | None] = {"free": None, "cache": None, "slab": None, "headroom": None}
         if sys.platform == "linux":
             mi = _linux_meminfo()
-            mem_tot = mi.get("MemTotal", 0.0)
-            mem_avail = mi.get("MemAvailable", mi.get("MemFree", 0.0))
-            cg_lim, cg_avail = _linux_cgroup_mem_headroom()
-            if cg_lim is not None and cg_avail is not None:
-                mem_tot = min(mem_tot, cg_lim) if mem_tot else cg_lim
-                mem_avail = min(mem_avail, cg_avail)
-            mem_used = max(0.0, mem_tot - mem_avail)
+            mem = linux_memory(mi, _linux_cgroup_mem())
             swap_tot = mi.get("SwapTotal", 0.0)
             swap_used = max(0.0, swap_tot - mi.get("SwapFree", 0.0))
             pressure = _linux_psi_level()
         elif sys.platform == "darwin":
-            mem_tot, mem_avail, mem_used = _darwin_vm_stat()
+            mem = _darwin_vm_stat()
             if psutil is not None:
                 sm = psutil.swap_memory()
                 swap_tot, swap_used = sm.total / GIB, sm.used / GIB
@@ -336,10 +426,11 @@ class HostSampler:
             if psutil is not None:
                 vm = psutil.virtual_memory()
                 sm = psutil.swap_memory()
-                mem_tot, mem_avail, mem_used = vm.total / GIB, vm.available / GIB, (vm.total - vm.available) / GIB
+                mem.update(total=vm.total / GIB, avail=vm.available / GIB, used=(vm.total - vm.available) / GIB)
                 swap_tot, swap_used = sm.total / GIB, sm.used / GIB
             else:
-                mem_tot = mem_avail = mem_used = swap_tot = swap_used = 0.0
+                mem.update(total=0.0, avail=0.0, used=0.0)
+                swap_tot = swap_used = 0.0
             pressure = "normal"
 
         if sout_mib_s >= 16.0 and pressure == "normal":
@@ -351,15 +442,19 @@ class HostSampler:
             cpu_busy_pct=busy_pct,
             cpu_idle_pct=idle_pct,
             runq=runq,
-            mem_total_gib=mem_tot,
-            mem_avail_gib=mem_avail,
-            mem_used_gib=mem_used,
+            mem_total_gib=float(mem["total"] or 0.0),
+            mem_avail_gib=float(mem["avail"] or 0.0),
+            mem_used_gib=float(mem["used"] or 0.0),
             swap_total_gib=swap_tot,
             swap_used_gib=swap_used,
             swap_out_mib_s=sout_mib_s,
             pressure_level=pressure,
             boot_id=self._boot_id,
             is_container=self._container,
+            mem_free_gib=mem["free"],
+            mem_cache_gib=mem["cache"],
+            mem_slab_gib=mem["slab"],
+            mem_headroom_gib=mem["headroom"],
         )
 
 
@@ -494,8 +589,9 @@ def recommend_concurrency(
         raise ValueError(f"invalid tier {tier!r} (expected high|medium|low)")
     idle_floor, mem_floor, nice_val = TIER_FLOORS[t]
     reasons: list[str] = []
-    if metrics.mem_avail_gib < mem_floor:
-        reasons.append(f"mem {metrics.mem_avail_gib:.1f}G < {mem_floor:.0f}G")
+    headroom = float(metrics.mem_headroom_gib or 0.0)
+    if headroom < mem_floor:
+        reasons.append(f"mem headroom {headroom:.1f}G < {mem_floor:.0f}G")
     if metrics.pressure_level == "critical" or metrics.swap_out_mib_s >= 16.0:
         reasons.append(f"swap/pressure ({metrics.pressure_level}, {metrics.swap_out_mib_s:.1f} MiB/s)")
     if metrics.cpu_idle_pct < idle_floor:
@@ -512,7 +608,7 @@ def recommend_concurrency(
         }
 
     cpu_spare = max(1, int((metrics.cpu_idle_pct - idle_floor) * metrics.cores_effective / 100.0))
-    mem_spare = max(1, int((metrics.mem_avail_gib - mem_floor) / max(0.5, mem_per_job_gib)))
+    mem_spare = max(1, int((headroom - mem_floor) / max(0.5, mem_per_job_gib)))
     max_jobs = max(1, min(cpu_spare, mem_spare))
     return {
         "status": "ok",
