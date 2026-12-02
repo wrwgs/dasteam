@@ -18,7 +18,7 @@ Route every non-trivial build, test suite, benchmark, or verification run throug
   ```bash
   queue submit --prio medium --cores 4 --cwd <dir> [--writes <p>|--no-writes] --wait -- <cmd...>
   ```
-- **Custom multi-shard DAG** (steps >5 min must split into 30–90s shards, or declare `long`; **no shard may run over 10 min**: it is refused or killed whatever it declares):
+- **Custom multi-shard DAG** (steps >5 min must split into 30–90s shards, or declare `long`; **no shard may run over 30 min**: it is refused or killed whatever it declares):
   ```bash
   queue submit --manifest <file|-> [--notify <Name> --on-fail-only]
   ```

@@ -406,9 +406,9 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=queue_cfg)
                 return m
 
-            with self.assertRaisesRegex(UsageError, "ceiling of 600s"):
-                _manifest(900.0, QueueConfig(name="testq"))
-            _manifest(900.0, QueueConfig(name="testq", max_shard_s=1200.0))  # only configuration lifts it
+            with self.assertRaisesRegex(UsageError, "ceiling of 1800s"):
+                _manifest(2400.0, QueueConfig(name="testq"))
+            _manifest(2400.0, QueueConfig(name="testq", max_shard_s=3600.0))  # only configuration lifts it
 
             cfg.queues["testq"] = ceiling
             store = LocalStore(cfg)
