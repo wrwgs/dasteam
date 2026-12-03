@@ -292,6 +292,9 @@ class Dispatcher:
         running_views: list[RunningShardView] = []
         queue_busy_cores = 0.0
         job_cpu_cores: dict[str, float] = {}
+        # What the host-wide memory kill below needs to find a running shard's processes. The
+        # unit alone is enough for cgroups, but the POSIX backend needs the pid and pgid.
+        kill_targets: dict[tuple[str, str], tuple[dict[str, Any], int | None, int | None]] = {}
 
         # 1. Reconcile running shards, receipts, cancellations, and runaway caps
         for job in jobs:
@@ -336,6 +339,7 @@ class Dispatcher:
                         shard_updates.append({"shard_id": sid, "attempt_pid": pid, "attempt_pgid": pgid})
                     except Exception:
                         pass
+                kill_targets[key] = (unit, pid, pgid)
 
                 # Check receipt first
                 if receipt_p.is_file():
@@ -544,10 +548,11 @@ class Dispatcher:
             ])
             if victim:
                 vkey = (victim["job_id"], victim["shard_id"])
-                live = self._live_units.get(vkey)
-                if live:
-                    self.containment.kill_unit(live["unit"], grace_s=5.0)
-                    self.containment.cleanup_unit(live["unit"])
+                target = kill_targets.get(vkey)
+                if target:
+                    vunit, vpid, vpgid = target
+                    self.containment.kill_unit(vunit, pid=vpid, pgid=vpgid, grace_s=5.0)
+                    self.containment.cleanup_unit(vunit)
                 self.store.create_alert(
                     kind="mem_kill",
                     detail=(

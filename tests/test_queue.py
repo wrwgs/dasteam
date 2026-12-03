@@ -32,6 +32,16 @@ from dasteam.store.db import LocalStore
 from dasteam.util import StoreBusy, UsageError, now_ts
 
 
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 class TestQueueManifestAndGraph(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -508,8 +518,16 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                         break
                     time.sleep(0.1)
                 self.assertEqual((tick["started"], tick["running_shards"]), (0, 1))
+                claim = json.loads(disp._attempt_paths("job-kill", "s", 1)[1].read_text(encoding="utf-8"))
                 current[0] = squeezed
                 disp.tick()
+                # The kill must stop the shard's processes, not only mark it failed. The runner
+                # reaps the killed child, so its pid disappears.
+                child_pid = int(claim["child_pid"])
+                deadline = time.monotonic() + 10.0
+                while _pid_alive(child_pid) and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                self.assertFalse(_pid_alive(child_pid), "memory-killed shard is still running")
             finally:
                 disp._release_lock()
             shard = store.get_job("job-kill")["shards"][0]
