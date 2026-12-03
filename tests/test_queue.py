@@ -18,6 +18,7 @@ from dasteam.queue.graph import QueueGraph
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.scheduler import (
+    MEMORY_KILL_EXIT,
     TIMEOUT_EXIT,
     Accounts,
     History,
@@ -465,6 +466,57 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 disp._release_lock()
             self.assertEqual((tick["started"], tick["mem_room_gib"], tick["mem_slab_gib"]), (0, 0.5, 32.0))
             self.assertEqual(store.get_job("job-slab")["shards"][0]["blocked_why"], "mem")
+
+    def test_memory_kill_floor_does_not_count_reclaimable_slab(self) -> None:
+        # A running shard; then 48 GiB "available" of which 46 GiB is reclaimable slab: headroom
+        # 2 GiB is under the 4 GiB kill floor, so the dispatcher must kill the shard.
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=4.0)
+            cfg.queues["testq"] = qcfg
+            store = LocalStore(cfg)
+            m, _ = validate_manifest(
+                {"version": 2, "workspace": str(ws), "shards": [
+                    {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                     "cores": 1}
+                ]},
+                queue_cfg=qcfg,
+            )
+            store.submit_job(
+                job_id="job-kill", queue_name="testq", who="Alice", team="default", prio="medium",
+                label="kill", manifest=m,
+            )
+            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+            squeezed = HostMetrics(
+                16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False,
+                mem_free_gib=0.4, mem_cache_gib=1.6, mem_slab_gib=46.0, mem_headroom_gib=2.0,
+            )
+            current = [ample]
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: current[0])  # type: ignore[assignment]
+            disp._acquire_lock()
+            try:
+                import time
+
+                tick: dict = {}
+                for _ in range(50):  # until the dispatcher sees the shard live (not just launched)
+                    tick = disp.tick()
+                    if tick["started"] == 0 and tick["running_shards"] == 1:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual((tick["started"], tick["running_shards"]), (0, 1))
+                current[0] = squeezed
+                disp.tick()
+            finally:
+                disp._release_lock()
+            shard = store.get_job("job-kill")["shards"][0]
+            self.assertEqual((shard["state"], shard["exit_code"]), ("failed", MEMORY_KILL_EXIT))
+            kills = [a for a in store.list_alerts(open_only=True) if a["kind"] == "mem_kill"]
+            self.assertEqual(len(kills), 1)
+            self.assertIn("headroom 2.0G < 4.0G", kills[0]["detail"])
 
     def test_end_to_end_dag_timeout_and_msg_notify(self) -> None:
         with tempfile.TemporaryDirectory() as td:

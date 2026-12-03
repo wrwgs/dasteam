@@ -133,6 +133,18 @@ class TestPlatformAndAdapters(unittest.TestCase):
         mon.check_once()  # fresh lease resolves
         self.assertEqual(dispatcher_alerts(), [])
 
+    def test_low_memory_alert_does_not_count_reclaimable_slab(self) -> None:
+        # 48 GiB "available", 47.6 GiB of it reclaimable slab: headroom 0.4 GiB < 6 GiB alerts.
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=6.0)
+        squeezed = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False,
+                               mem_free_gib=0.4, mem_cache_gib=0.0, mem_slab_gib=47.6, mem_headroom_gib=0.4)
+        mon.sampler = SimpleNamespace(sample=lambda interval_s=0.0: squeezed)  # type: ignore[assignment]
+        mon.check_once()
+        mon.check_once()  # second low sample in a row fires
+        low = [a for a in self.store.list_alerts(open_only=True) if a["kind"] == "host_low_mem"]
+        self.assertEqual(len(low), 1)
+        self.assertIn("headroom low: 0.4G (avail 48.0G)", low[0]["detail"])
+
     def test_ru_maxrss_units_linux_vs_darwin_and_load_recommendation(self) -> None:
         with mock.patch("sys.platform", "linux"):
             self.assertAlmostEqual(ru_maxrss_gib(1024 * 1024), 1.0, places=5)

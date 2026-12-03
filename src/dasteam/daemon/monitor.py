@@ -155,15 +155,19 @@ class TeamMonitor:
                 self.store.resolve_alert(alert_id=open_a["id"])
 
         # 4. Portable host memory floor alert (replaces broken Linux-only mem-watchdog)
+        # Compared on headroom (available without reclaimable slab), like queue admission and
+        # the kill floor; mem_avail_gib > 0 only tells that the platform reported memory at all.
         m = self.sampler.sample(0.0)
-        if m.mem_avail_gib > 0 and m.mem_avail_gib < self.mem_alert_gib:
+        headroom = float(m.mem_headroom_gib or 0.0)
+        if m.mem_avail_gib > 0 and headroom < self.mem_alert_gib:
             self._low_mem_streak += 1
             if self._low_mem_streak >= 2:
                 a = self._emit_alert(
                     kind="host_low_mem",
                     dedup_key=f"host_low_mem:{int(ts // 300)}",
                     detail=(
-                        f"host available memory low: {m.mem_avail_gib:.1f}G / {m.mem_total_gib:.1f}G "
+                        f"host memory headroom low: {headroom:.1f}G (avail {m.mem_avail_gib:.1f}G) "
+                        f"/ {m.mem_total_gib:.1f}G "
                         f"(threshold {self.mem_alert_gib:.1f}G, pressure={m.pressure_level})"
                     ),
                 )

@@ -527,8 +527,10 @@ class Dispatcher:
             elif shard_updates:
                 self.store.update_job_state(job_id=job["id"], shards=shard_updates)
 
-        # 2. Host-wide memory floor protection (kill 1 victim if mem_avail < mem_kill_gib)
-        if metrics.mem_avail_gib < self.qcfg.mem_kill_gib and running_views:
+        # 2. Host-wide memory floor protection: kill 1 victim if headroom (available memory
+        # without reclaimable slab, the same figure admission uses) < mem_kill_gib
+        headroom = float(metrics.mem_headroom_gib or 0.0)
+        if headroom < self.qcfg.mem_kill_gib and running_views:
             victim = pick_memory_victim([
                 {
                     "job_id": r.job_id,
@@ -549,7 +551,8 @@ class Dispatcher:
                 self.store.create_alert(
                     kind="mem_kill",
                     detail=(
-                        f"host mem {metrics.mem_avail_gib:.1f}G < {self.qcfg.mem_kill_gib:.1f}G; "
+                        f"host mem headroom {headroom:.1f}G < {self.qcfg.mem_kill_gib:.1f}G "
+                        f"(avail {metrics.mem_avail_gib:.1f}G); "
                         f"killed {victim['job_id']}/{victim['shard_id']} ({victim['mem_gib']:.1f}G)"
                     ),
                 )
@@ -587,7 +590,7 @@ class Dispatcher:
             running=running_views,
             cores_effective=metrics.cores_effective,
             outside_busy_cores=outside_busy,
-            mem_headroom_gib=float(metrics.mem_headroom_gib or 0.0),
+            mem_headroom_gib=headroom,
             accounts=accounts,
             history=history,
             cfg=self.qcfg,

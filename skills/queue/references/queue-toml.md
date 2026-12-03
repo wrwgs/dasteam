@@ -82,7 +82,7 @@ max_shard_s = 1800.0           # hard ceiling per shard; no manifest field lifts
 long_step_s = 300.0            # above this a shard must declare `long`
 target_cpu = 1.00              # CPU budget as a fraction of the cores
 mem_reserve_gib = 8.0          # kept free at admission
-mem_kill_gib = 4.0             # below this the queue kills one of its shards
+mem_kill_gib = 4.0             # headroom below this: the queue kills one of its shards
 max_shard_mem_cap_gib = 24.0
 # job_cap = 8                  # unset: admission alone limits the running jobs
 ```
