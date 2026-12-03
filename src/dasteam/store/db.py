@@ -29,7 +29,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -138,6 +138,7 @@ CREATE TABLE IF NOT EXISTS messages (
     job_id      TEXT REFERENCES jobs(id),
     broadcast   INTEGER NOT NULL DEFAULT 0,
     created_at  REAL NOT NULL,
+    origin_topic TEXT REFERENCES topics(name),
     UNIQUE(topic, seq)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_topic_seq ON messages(topic, seq);
@@ -347,13 +348,37 @@ class LocalStore:
             conn.execute("PRAGMA busy_timeout = 5000")
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(SCHEMA_SQL)
-            ver = conn.execute("PRAGMA user_version").fetchone()[0]
-            if ver < SCHEMA_VERSION:
-                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            self._migrate(conn)
         except BaseException:
             conn.close()
             raise
         return conn
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Bring an older database forward in place; additive only, so older processes keep working.
+
+        Version 2 adds the nullable `messages.origin_topic` (set on team-to-team
+        messages). Processes from before it name their insert columns and read
+        rows by name, so the column is invisible to them. The check and the
+        change run in one write transaction, so concurrent openers apply it once.
+        """
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
+            if "origin_topic" not in cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN origin_topic TEXT REFERENCES topics(name)")
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
+                "WHERE origin_topic IS NOT NULL"
+            )
+            if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
 
     # ------------------------------------------------------------------
     # Topics
@@ -979,19 +1004,144 @@ class LocalStore:
         attachments: list[dict[str, Any]] | None = None,
         create_topic: bool = False,
     ) -> dict[str, Any]:
+        to_list = [validate_agent(r) for r in (to or []) if r and r != "*"]
+        if any(r == "*" for r in (to or [])):
+            broadcast = True
+        cc_list = [validate_agent(r) for r in (cc or []) if r]
+        if not broadcast and not to_list and not cc_list:
+            raise UsageError("must specify at least one recipient (--to, --cc, --broadcast, or --team)")
+        return self._send(
+            topic=topic,
+            sender=sender,
+            to_list=to_list,
+            cc_list=cc_list,
+            broadcast=broadcast,
+            kind=kind,
+            subject=subject,
+            body=body,
+            priority=priority,
+            reply_to=reply_to,
+            task_id=task_id,
+            job_id=job_id,
+            status=status,
+            session_id=session_id,
+            attachments=attachments,
+            create_topic=create_topic,
+        )
+
+    def send_team_message(
+        self,
+        *,
+        topic: str,
+        sender: str,
+        team: str | None = None,
+        kind: str,
+        subject: str = "",
+        body: str = "",
+        priority: str = "normal",
+        reply_to: int | None = None,
+        task_id: int | None = None,
+        job_id: str | None = None,
+        status: str | None = None,
+        session_id: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Team-to-team message from the sender's team `topic` to the managers of team `team`.
+
+        It is stored in the destination topic with `origin_topic = topic`, addressed
+        to every active manager session there, so their ordinary listeners and Stop
+        hooks see it as direct mail. A reply to a team message (`reply_to`) goes back
+        to the origin team's managers with the original sender copied; `team` may
+        then be omitted. Fails, sending nothing, when the destination has no manager.
+        """
+        return self._send(
+            topic=topic,
+            sender=sender,
+            to_list=[],
+            cc_list=[],
+            broadcast=False,
+            kind=kind,
+            subject=subject,
+            body=body,
+            priority=priority,
+            reply_to=reply_to,
+            task_id=task_id,
+            job_id=job_id,
+            status=status,
+            session_id=session_id,
+            attachments=attachments,
+            create_topic=False,
+            team=team or "",
+            team_route=True,
+        )
+
+    def _team_route(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        origin: str,
+        team: str,
+        parent: sqlite3.Row | None,
+    ) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]]:
+        """Resolve (destination topic, manager recipients, copied recipients) inside the send transaction."""
+        if team:
+            dest, _ = validate_topic(team)
+        elif parent is not None and parent["origin_topic"] and parent["topic"] == origin:
+            dest = parent["origin_topic"]
+        else:
+            raise UsageError("must specify at least one recipient (--to, --cc, --broadcast, or --team)")
+        if dest == origin:
+            raise UsageError(f"team {dest!r} is your own topic; use --to")
+        trow = conn.execute("SELECT archived_at FROM topics WHERE name = ?", (dest,)).fetchone()
+        if not trow:
+            raise UsageError(f"team {dest!r} does not exist; nothing sent")
+        if trow["archived_at"] is not None:
+            raise UsageError(f"team {dest!r} is archived; nothing sent")
+        rows = conn.execute(
+            """
+            SELECT s.agent, s.agent_disp
+            FROM sessions s, json_each(s.topics_json) t
+            WHERE s.state = 'active' AND s.role = 'manager' AND s.parent_agent IS NULL AND t.value = ?
+            ORDER BY s.agent, s.heartbeat_at
+            """,
+            (dest,),
+        ).fetchall()
+        managers = list({r["agent"]: (r["agent"], r["agent_disp"]) for r in rows}.values())
+        if not managers:
+            raise UsageError(f"team {dest!r} has no active manager; nothing sent")
+        copied: list[tuple[str, str]] = []
+        if parent is not None and parent["origin_topic"] == dest:
+            copied.append((parent["sender"], parent["sender_disp"]))
+        return dest, managers, copied
+
+    def _send(
+        self,
+        *,
+        topic: str,
+        sender: str,
+        to_list: list[tuple[str, str]],
+        cc_list: list[tuple[str, str]],
+        broadcast: bool,
+        kind: str,
+        subject: str,
+        body: str,
+        priority: str,
+        reply_to: int | None,
+        task_id: int | None,
+        job_id: str | None,
+        status: str | None,
+        session_id: str | None,
+        attachments: list[dict[str, Any]] | None,
+        create_topic: bool,
+        team: str = "",
+        team_route: bool = False,
+    ) -> dict[str, Any]:
         topic_slug, _ = validate_topic(topic)
         sender_key, sender_disp = validate_agent(sender)
         kind_clean = validate_kind(kind)
         prio = (priority or "normal").lower()
         if prio not in VALID_PRIORITIES:
             raise UsageError(f"invalid priority {priority!r} (expected urgent|normal|fyi)")
-
-        to_list = [validate_agent(r) for r in (to or []) if r and r != "*"]
-        if any(r == "*" for r in (to or [])):
-            broadcast = True
-        cc_list = [validate_agent(r) for r in (cc or []) if r]
-        if not broadcast and not to_list and not cc_list:
-            raise UsageError("must specify at least one recipient (--to, --cc, or --broadcast)")
 
         body_text = (body or "").rstrip()
         subj = flatten_one_line(subject) if subject else ""
@@ -1029,13 +1179,22 @@ class LocalStore:
                     raise UsageError(f"topic {topic_slug!r} does not exist (run `msg topic create {topic_slug}`)")
 
             thread_id = 0
+            parent_row = None
             if reply_to is not None:
                 parent_row = conn.execute(
-                    "SELECT id, thread_id, topic FROM messages WHERE id = ?", (reply_to,)
+                    "SELECT id, thread_id, topic, origin_topic, sender, sender_disp FROM messages WHERE id = ?",
+                    (reply_to,),
                 ).fetchone()
                 if not parent_row:
                     raise UsageError(f"reply_to message #{reply_to} not found")
                 thread_id = parent_row["thread_id"]
+
+            origin_topic = None
+            if team_route:
+                origin_topic = topic_slug
+                topic_slug, to_list, cc_list = self._team_route(
+                    conn, origin=origin_topic, team=team, parent=parent_row
+                )
 
             next_seq = (
                 conn.execute(
@@ -1046,8 +1205,8 @@ class LocalStore:
                 """
                 INSERT INTO messages(
                     topic, seq, sender, sender_disp, kind, priority, subject, body,
-                    reply_to, thread_id, task_id, job_id, broadcast, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    reply_to, thread_id, task_id, job_id, broadcast, created_at, origin_topic
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     topic_slug,
@@ -1064,6 +1223,7 @@ class LocalStore:
                     job_id,
                     1 if broadcast else 0,
                     ts,
+                    origin_topic,
                 ),
             )
             msg_id = int(cur.lastrowid)
@@ -1457,7 +1617,8 @@ class LocalStore:
                     (row["thread_id"],),
                 ).fetchall()
             ]
-            return self._hydrate_messages(conn, ids)
+            # Chronological: a thread that crossed teams spans topics.
+            return sorted(self._hydrate_messages(conn, ids), key=lambda m: m["id"])
 
     def search_messages(
         self,
@@ -1472,8 +1633,8 @@ class LocalStore:
         clauses = ["messages_fts MATCH ?"]
         params: list[Any] = [query]
         if topic:
-            clauses.append("m.topic = ?")
-            params.append(validate_topic(topic)[0])
+            clauses.append("(m.topic = ? OR m.origin_topic = ?)")
+            params.extend([validate_topic(topic)[0]] * 2)
         if sender:
             clauses.append("m.sender = ?")
             params.append(validate_agent(sender)[0])
@@ -1525,7 +1686,11 @@ class LocalStore:
             return self._hydrate_messages(conn, ids)
 
     def digest(self, *, topic: str, since_s: float = 3600.0, limit: int = 30) -> list[dict[str, Any]]:
-        """Compact 1-row-per-thread summary for rapid catchup with minimal tokens."""
+        """Compact 1-row-per-thread summary for rapid catchup with minimal tokens.
+
+        A team's threads include the team-to-team messages it sent (`origin_topic`);
+        `peer` names the other team of a thread that crossed teams.
+        """
         slug, _ = validate_topic(topic)
         cutoff = now_ts() - since_s
         with self._tx(write=False) as conn:
@@ -1537,9 +1702,11 @@ class LocalStore:
                         COUNT(*) AS msg_count,
                         MIN(id) AS first_id,
                         MAX(id) AS last_id,
-                        MAX(created_at) AS last_at
+                        MAX(created_at) AS last_at,
+                        MAX(CASE WHEN origin_topic IS NULL THEN NULL
+                                 WHEN topic = ? THEN origin_topic ELSE topic END) AS peer
                     FROM messages
-                    WHERE topic = ? AND created_at >= ?
+                    WHERE (topic = ? OR origin_topic = ?) AND created_at >= ?
                     GROUP BY thread_id
                     ORDER BY last_at DESC
                     LIMIT ?
@@ -1552,13 +1719,14 @@ class LocalStore:
                     t.last_at,
                     root.subject AS subject,
                     lastm.sender_disp AS last_sender,
-                    lastm.kind AS last_kind
+                    lastm.kind AS last_kind,
+                    t.peer
                 FROM threads t
                 JOIN messages root ON root.id = t.thread_id
                 JOIN messages lastm ON lastm.id = t.last_id
                 ORDER BY t.last_at DESC
                 """,
-                (slug, cutoff, max(1, min(int(limit), 100))),
+                (slug, slug, slug, cutoff, max(1, min(int(limit), 100))),
             ).fetchall()
             return [dict(r) for r in rows]
 

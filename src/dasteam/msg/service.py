@@ -35,8 +35,9 @@ def format_message_headline(m: dict[str, Any], tz: str | None = None) -> str:
     sz_s = f" ({b_len}B)" if b_len > 300 else ""
     ts_s = fmt_ts(m.get("created_at"), tz, include_date=False)
     tag = f"{prio} " if prio else ""
+    origin_s = f"@{m['origin_topic']}" if m.get("origin_topic") else ""
     return (
-        f"#{m['id']} [{m['topic']}:{m['seq']}] {ts_s} {tag}{m['sender_disp']} -> {to_s}{cc_s} "
+        f"#{m['id']} [{m['topic']}:{m['seq']}] {ts_s} {tag}{m['sender_disp']}{origin_s} -> {to_s}{cc_s} "
         f"({m['kind']}{re_s}{task_s}{job_s}): {m['subject']}{sz_s}{art_s}"
     )
 

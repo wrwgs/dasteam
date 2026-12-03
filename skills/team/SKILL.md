@@ -19,6 +19,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 
 ## Communicate without noise
 - **Direct addressing:** use `--to A,B` for people who must act; `--cc C` for passive FYI (held while cold); `--broadcast` only for rules, main-tip, or ownership changes everyone must know.
+- **Other teams:** `msg send --team <their-topic> ...` reaches that team's manager without joining or listening there; answer a team message with `msg send --re <id> ...` (back to the origin team's manager, sender cc'd). Never send into another team's topic.
 - **Accept tasks silently:** use `msg ack <msg-id> [note]` to confirm receipt and mark linked tasks `acked` **without waking anyone**. Never send pure ACK mail.
 - **Keep status out of mail:** update progress with `msg status "what I am doing"` (or `--status` on `msg send`). Check roster via `msg who`, tasks via `msg task list`, history via `msg search` / `msg thread <id>` / `msg digest`.
 - **Attach large payloads:** use `--attach <file>` for patches, logs, and reports (bodies >4 KB auto-offload to artifacts). Include repo, base commit, and the action needed.

@@ -37,6 +37,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "active_listeners",
     "who",
     "send_message",
+    "send_team_message",
     "ack_message",
     "unread",
     "check_inbox",
@@ -72,6 +73,7 @@ ALLOWED_RPC_METHODS = frozenset({
 
 NOTIFY_METHODS = frozenset({
     "send_message",
+    "send_team_message",
     "ack_message",
     "add_task",
     "update_task",
