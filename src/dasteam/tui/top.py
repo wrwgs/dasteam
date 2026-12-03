@@ -11,7 +11,7 @@ import tty
 from typing import Any
 
 from ..config import DasteamConfig
-from ..msg.service import format_message_headline
+from ..msg.service import format_message_headline, format_status
 from ..platform.metrics import HostMetrics, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
@@ -36,12 +36,16 @@ def _pack(segments: list[str], width: int) -> list[str]:
 
 
 def _mem_tag(m: HostMetrics) -> str:
-    """`MEM <free>/<total>G slab <reclaimable slab>`; `slab` only where the platform counts it,
-    and `MEM avail <avail>/<total>G` where it does not report truly free memory."""
-    if m.mem_free_gib is None:
-        return f"MEM avail {m.mem_avail_gib:.0f}/{m.mem_total_gib:.0f}G"
-    tag = f"MEM {m.mem_free_gib:.0f}/{m.mem_total_gib:.0f}G"
-    return tag if m.mem_slab_gib is None else f"{tag} slab {m.mem_slab_gib:.0f}"
+    """`MEM <used>+<reclaimable slab>/<total>G`, or `MEM <used>/<total>G` without a slab counter.
+
+    used + slab is total minus headroom, so used is total - available where available counts
+    the slab. A limited cgroup's `memory.max - memory.current` charges its slab as used already;
+    deriving used from headroom keeps that slab from being counted twice.
+    """
+    slab = m.mem_slab_gib
+    used = max(0.0, m.mem_total_gib - m.mem_headroom_gib - (slab or 0.0))
+    slab_s = "" if slab is None else f"+{slab:.0f}"
+    return f"MEM {used:.0f}{slab_s}/{m.mem_total_gib:.0f}G"
 
 
 def _header(m: HostMetrics, width: int) -> list[str]:
@@ -140,22 +144,21 @@ def render_frame(
     lines.append(f"TEAM ({len(roster)} shown):")
     shown_roster = roster[:12]
     if shown_roster:
-        name_w = min(name_max, max(len(str(r["agent"])) for r in shown_roster))
-        # "listening" is the normal state; only other states are shown.
-        states = ["" if r["state"] == "listening" else r["state"] for r in shown_roster]
+        names = [("  " if r.get("parent") else "") + str(r["agent"]) for r in shown_roster]  # sub-agents indented
+        name_w = min(name_max, max(len(n) for n in names))
+        states = [str(r["state"]) for r in shown_roster]
         state_w = max(len(st) for st in states)
         tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in shown_roster]
         tag_w = max(len(t) for t in tags)
-        for r, st, tag in zip(shown_roster, states, tags):
-            agent_s = _cut(str(r["agent"]), name_w)
-            state_col = f"{st:<{state_w}} " if state_w else ""
+        for r, name, st, tag in zip(shown_roster, names, states, tags):
+            agent_s = _cut(name, name_w)
             lines.append(
-                f"  {agent_s:<{name_w}} {fmt_age(r['age_s']):>5}  {state_col}"
-                f"{tag:<{tag_w}}  {r['status']}"
+                f"  {agent_s:<{name_w}} {fmt_age(r['age_s']):>5}  {st:<{state_w}} "
+                f"{tag:<{tag_w}}  {format_status(r, now_ts())}"
             )
 
     # Open alerts
-    alerts = store.list_alerts(open_only=True, limit=3)
+    alerts = store.list_alerts(open_only=True, limit=3, topics=topics)
     if alerts:
         lines.append("")
         lines.append(f"ALERTS ({len(alerts)} open):")

@@ -100,7 +100,7 @@ To you, this means one rule: ask your own team's manager to pass things on ("ask
 - Pass `--team <topic>` to `queue run` and `queue submit`. The queue shares capacity fairly between teams first, then by priority class and member. Jobs without it all count as one team, `default`.
 - There is one dispatcher and one `config.toml`: restarting the dispatcher or changing a limit affects every team, so let one manager do it and tell the others.
 - Scratch trees, caches and disk are shared too. Each team removes only what it created.
-- `dasteam top --topic <topic>` shows one team's members next to the whole queue.
+- `dasteam top --topic <topic>` shows one team's members, messages and alerts next to the whole queue; `dasteam alerts --topic <topic>` lists its alerts. Machine-wide alerts (memory, queue) show for every team.
 
 ## Operating Tips
 

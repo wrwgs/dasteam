@@ -204,25 +204,41 @@ def _upsert_stop_hook(
     cli: str,
     hook_cmd: str,
     entry_name: str | None = None,
+    event: str = "stop",
 ) -> str:
-    """Insert or update the dasteam Stop hook in-place (avoids duplicates when switching to shared prefix)."""
-    suffix = f"hook stop {cli}"
+    """Insert or update a dasteam hook in-place (avoids duplicates when switching to shared prefix)."""
+    suffix = f"hook {event} {cli}"
+    bin_cmd = hook_cmd.removesuffix(f" {suffix}")
     for entry in stop_list:
         if not isinstance(entry, dict):
             continue
         for h in entry.get("hooks") or []:
             if isinstance(h, dict) and isinstance(h.get("command"), str):
                 cmd = h["command"]
-                if cmd == hook_cmd:
+                if "dasteam" not in cmd or suffix not in cmd:
+                    continue
+                # A hand-written wrapper around the same binary (e.g. one that exits 0 when
+                # the checkout is missing) is kept as is; another binary is repointed.
+                if cmd == hook_cmd or bin_cmd in cmd:
                     return "unchanged"
-                if "dasteam" in cmd and cmd.rstrip().endswith(suffix):
-                    h["command"] = hook_cmd
-                    return "updated"
+                h["command"] = hook_cmd
+                return "updated"
     new_entry: dict[str, Any] = {"hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}]}
     if entry_name:
         new_entry = {"name": entry_name, **new_entry}
     stop_list.append(new_entry)
     return "added"
+
+
+def _upsert_subagent_hooks(cfg: dict[str, Any], cli: str, bin_cmd: str) -> list[str]:
+    """Insert or update the SubagentStart and SubagentStop hooks that register sub-agents."""
+    hooks = cfg.setdefault("hooks", {})
+    return [
+        _upsert_stop_hook(
+            hooks.setdefault(key, []), cli=cli, hook_cmd=f"{bin_cmd} hook {event} {cli}", event=event
+        )
+        for key, event in (("SubagentStart", "subagent-start"), ("SubagentStop", "subagent-stop"))
+    ]
 
 
 def _install_claude(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
@@ -231,9 +247,11 @@ def _install_claude(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool
     cfg = _load_json(settings_p)
     stop_list = cfg.setdefault("hooks", {}).setdefault("Stop", [])
     status = _upsert_stop_hook(stop_list, cli="claude", hook_cmd=f"{bin_cmd} hook stop claude")
-    if status != "unchanged" and not dry_run:
+    statuses = [status, *_upsert_subagent_hooks(cfg, "claude", bin_cmd)]
+    if any(st != "unchanged" for st in statuses) and not dry_run:
         _write_json_preserving_symlink(settings_p, cfg)
     actions.append(f"claude Stop hook {status} in {settings_p}")
+    actions.append(f"claude SubagentStart/SubagentStop hooks {'/'.join(statuses[1:])} in {settings_p}")
     return actions
 
 
@@ -243,9 +261,11 @@ def _install_codex(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool 
     cfg = _load_json(hooks_p)
     stop_list = cfg.setdefault("hooks", {}).setdefault("Stop", [])
     status = _upsert_stop_hook(stop_list, cli="codex", hook_cmd=f"{bin_cmd} hook stop codex")
-    if status != "unchanged" and not dry_run:
+    statuses = [status, *_upsert_subagent_hooks(cfg, "codex", bin_cmd)]
+    if any(st != "unchanged" for st in statuses) and not dry_run:
         _write_json_preserving_symlink(hooks_p, cfg)
     actions.append(f"codex Stop hook {status} in {hooks_p}")
+    actions.append(f"codex SubagentStart/SubagentStop hooks {'/'.join(statuses[1:])} in {hooks_p}")
     return actions
 
 

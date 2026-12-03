@@ -22,6 +22,18 @@ V1_HEADER_RE = re.compile(
 )
 
 
+STALE_STATUS_S = 300.0
+
+
+def format_status(row: dict[str, Any], now: float) -> str:
+    """A roster row's status line, marked `[>= NNm]` once it was set more than 5 minutes ago."""
+    status = str(row.get("status") or "")
+    set_at = row.get("status_at")
+    if not status or set_at is None or row.get("state") == "done" or now - float(set_at) <= STALE_STATUS_S:
+        return status
+    return f"[>= {int((now - float(set_at)) // 60)}m] {status}"
+
+
 def format_message_headline(m: dict[str, Any], tz: str | None = None) -> str:
     to_s = "*" if m.get("broadcast") else ",".join(m.get("to") or [])
     cc_s = f" cc:{','.join(m['cc'])}" if m.get("cc") else ""
@@ -109,7 +121,8 @@ def wait_for_mail(
 ) -> tuple[int, dict[str, Any]]:
     """Wait indefinitely (or until timeout_s) for actionable mail with in-process heartbeats and burst coalescing.
 
-    Returns (exit_code, result_dict): exit 0 on mail arrival, 2 on timeout, 130 on signal.
+    Returns (exit_code, result_dict): exit 0 on mail arrival, 2 on timeout, 3 once the session
+    was removed (a deregistered sub-agent), 130 on signal.
     """
     deb = config.wait_debounce_s if debounce_s is None else float(debounce_s)
     max_deb = config.wait_max_debounce_s if max_debounce_s is None else float(max_debounce_s)
@@ -150,7 +163,16 @@ def wait_for_mail(
             try:
                 now_m = time.monotonic()
                 if now_m - last_hb >= heartbeat_interval_s:
-                    store.heartbeat_listener(listener_id=listener_id)
+                    if not store.heartbeat_listener(listener_id=listener_id).get("ok"):
+                        # The listener row is gone: its session was removed (a sub-agent
+                        # deregistered), or the row was pruned after a long stall.
+                        sess = store.get_session(session_id=session_id) if session_id else None
+                        if session_id and (sess is None or sess.get("state") != "active"):
+                            return 3, {"messages": [], "passive_pending": 0, "deregistered": True}
+                        store.register_listener(
+                            listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+                            session_id=session_id, host=socket.gethostname(), pid=os.getpid(),
+                        )
                     last_hb = now_m
 
                 probe = store.unread(

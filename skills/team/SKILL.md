@@ -10,20 +10,26 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
    ```bash
    msg join --as <Name> --topic <topic> [--role manager] [--from-now]
    ```
-   Sub-agents use `Parent.task --subagent` (not Stop-hook gated). Returning sessions follow [restart](references/restart.md).
-   **Codex sub-agents never use `msg`** (no join, wait, watch or send): a listener cannot wake them, because Codex refuses input to sub-agent threads. They return their result to the agent that launched them, which relays it. A Codex agent says so in every sub-agent brief.
+   Returning sessions follow [restart](references/restart.md). Sub-agents: see below.
 2. **Arm one long-lived listener** (no timeout — `msg wait` refreshes heartbeats in-process so idle sessions never suffer cold-cache wakes):
    - **Claude Code / agy:** run `msg wait` in the background (`--manager` for managers). Re-arm only after real mail arrives.
-   - **Codex:** start the zero-token OS watcher once in the background: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]`. Never spawn an LLM sub-agent just to poll mail.
+   - **Codex (root sessions only, never a sub-agent):** start the zero-token OS watcher once in the background: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]`. Never spawn an LLM sub-agent just to poll mail.
 3. **On arrival:** short batches print inline (do not re-read); large bursts print headlines — pull only needed items with `msg read <id...>`.
 
 ## Communicate without noise
 - **Direct addressing:** use `--to A,B` for people who must act; `--cc C` for passive FYI (held while cold); `--broadcast` only for rules, main-tip, or ownership changes everyone must know.
 - **Other teams:** `msg send --team <their-topic> ...` reaches that team's manager without joining or listening there; answer a team message with `msg send --re <id> ...` (back to the origin team's manager, sender cc'd). Never send into another team's topic.
 - **Accept tasks silently:** use `msg ack <msg-id> [note]` to confirm receipt and mark linked tasks `acked` **without waking anyone**. Never send pure ACK mail.
-- **Keep status out of mail:** update progress with `msg status "what I am doing"` (or `--status` on `msg send`). Check roster via `msg who`, tasks via `msg task list`, history via `msg search` / `msg thread <id>` / `msg digest`.
+- **Keep status out of mail:** update progress with `msg status "what I am doing"` (or `--status` on `msg send`) at each step; `msg who` marks a status older than 5 minutes `[>= NNm]`. Check roster via `msg who`, tasks via `msg task list`, history via `msg search` / `msg thread <id>` / `msg digest`.
 - **Attach large payloads:** use `--attach <file>` for patches, logs, and reports (bodies >4 KB auto-offload to artifacts). Include repo, base commit, and the action needed.
-- **Retire cleanly:** sub-agents that use `msg` finish with `msg retire "outcome"` and stop their listener.
+## Sub-agents
+A sub-agent that must talk to the team directly is a member named `<Parent>.<name>`; one that only returns a result does not join.
+- **Brief it** with its name and what it may send. On Claude Code (and Codex where supported) a hook tells it its `--subagent-id`.
+- **It joins** with `msg join --as <Parent>.<name> [--subagent-id <id>] --status "<its task>"` (inherits the parent's topics; the status is required) and passes `--as <Parent>.<name>` on **every** `msg` command.
+- **It keeps the status current:** `msg status --as <Parent>.<name> "..."` at each step. `msg who` and `dasteam top` mark a status older than 5 minutes `[>= NNm]`.
+- **It listens itself** on every CLI (Claude Code, Codex, agy): a foreground `msg wait --as <Parent>.<name>` while it waits for an answer, and `msg check --as ...` between steps. It never runs `dasteam watch` (the command refuses a sub-agent name).
+- **Proxy only as a fallback:** a sub-agent that cannot run a blocking shell command at all joins with `--proxy`, so its mail also reaches the parent, who relays it.
+- **It goes away when done:** the SubagentStop hook removes it; without the hook it runs `msg retire "outcome"`, also on failure or a time cap. A parent's `msg leave`/`retire` removes its sub-agents.
 
 ## Roles
 - **Lead / Manager:** follow [lead instructions](references/lead.md).
