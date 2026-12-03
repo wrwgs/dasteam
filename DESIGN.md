@@ -90,7 +90,7 @@ dasteam/
 │       └── top.py               # Portable `dasteam top` live dashboard
 ├── skills/
 │   ├── team/
-│   │   ├── SKILL.md             # Slim universal team protocol (2.9 KB)
+│   │   ├── SKILL.md             # Slim universal team protocol (3.2 KB)
 │   │   └── references/
 │   │       ├── lead.md          # Lead/manager policies (1.6 KB)
 │   │       └── restart.md       # Restart & handover protocol (0.8 KB)
@@ -373,5 +373,5 @@ msg export --out DIR
 
 Generic skills live in `dasteam` (linked into `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills` by `dasteam install`), while project-specific skills and `queue.toml` files stay in their own repositories:
 
-- **[skills/team/SKILL.md](skills/team/SKILL.md)** (2.9 KB) + on-demand [lead.md](skills/team/references/lead.md) (1.6 KB) & [restart.md](skills/team/references/restart.md) (0.8 KB): Session join, indefinite wait / Codex OS watcher, non-waking `msg ack`, task board, tight addressing, team-to-team mail, artifact discipline, and clean sub-agent retirement.
+- **[skills/team/SKILL.md](skills/team/SKILL.md)** (3.2 KB) + on-demand [lead.md](skills/team/references/lead.md) (1.6 KB) & [restart.md](skills/team/references/restart.md) (0.8 KB): Session join, indefinite wait / Codex OS watcher, non-waking `msg ack`, task board, tight addressing, team-to-team mail, artifact discipline, and clean sub-agent retirement.
 - **[skills/queue/SKILL.md](skills/queue/SKILL.md)** (2.5 KB) + on-demand [queue-toml.md](skills/queue/references/queue-toml.md) (3.1 KB): Scheduler-first rule, 1-call `queue run`, minimal Job Manifest cheatsheet, `queue.toml` authoring reference, `exclusive` pool policy, and portable non-queue sizing via `dasteam load --tier`.
