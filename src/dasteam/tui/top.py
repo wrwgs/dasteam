@@ -12,7 +12,7 @@ from typing import Any
 
 from ..config import DasteamConfig
 from ..msg.service import format_message_headline
-from ..platform.metrics import HostSampler
+from ..platform.metrics import HostMetrics, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, fmt_age, now_ts
@@ -22,6 +22,41 @@ def _cut(text: str, width: int) -> str:
     if width <= 4 or len(text) <= width:
         return text
     return text[: width - 1] + "~"
+
+
+def _pack(segments: list[str], width: int) -> list[str]:
+    """Join segments with " | " into as few lines as fit `width`; a segment never splits."""
+    out: list[str] = []
+    for seg in segments:
+        if out and len(out[-1]) + 3 + len(seg) <= width:
+            out[-1] += " | " + seg
+        else:
+            out.append(seg)
+    return out
+
+
+def _mem_tag(m: HostMetrics) -> str:
+    """`MEM <free>/<total>G slab <reclaimable slab>`; `slab` only where the platform counts it,
+    and `MEM avail <avail>/<total>G` where it does not report truly free memory."""
+    if m.mem_free_gib is None:
+        return f"MEM avail {m.mem_avail_gib:.0f}/{m.mem_total_gib:.0f}G"
+    tag = f"MEM {m.mem_free_gib:.0f}/{m.mem_total_gib:.0f}G"
+    return tag if m.mem_slab_gib is None else f"{tag} slab {m.mem_slab_gib:.0f}"
+
+
+def _header(m: HostMetrics, width: int) -> list[str]:
+    """Host header packed to `width`; the pressure tag appears only when it is not normal."""
+    env_tag = "container" if m.is_container else sys.platform
+    pressure = "" if m.pressure_level == "normal" else f" [{m.pressure_level}]"
+    return _pack(
+        [
+            f"dasteam top [{env_tag}]",
+            f"CPU {m.cpu_busy_pct:.0f}% busy ({m.cores_effective:g}c, runq={m.runq})",
+            _mem_tag(m),
+            f"SWAP {m.swap_out_mib_s:.1f} MiB/s{pressure}",
+        ],
+        width,
+    )
 
 
 def render_frame(
@@ -40,11 +75,7 @@ def render_frame(
     m = sampler.sample(0.0)
     lines: list[str] = []
 
-    env_tag = "container" if m.is_container else sys.platform
-    lines.append(
-        f"dasteam top [{env_tag}] | CPU {m.cpu_busy_pct:4.0f}% busy ({m.cores_effective:g}c, runq={m.runq}) | "
-        f"MEM {m.mem_summary()} | SWAP out {m.swap_out_mib_s:.1f} MiB/s [{m.pressure_level}]"
-    )
+    lines.extend(_header(m, w))
     lines.append("-" * min(w, 120))
 
     # Queue section
