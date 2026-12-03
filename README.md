@@ -68,6 +68,40 @@ queue serve --drain                  # drain the queue before a reboot
 dasteam load --tier medium           # portable 1-line concurrency helper
 ```
 
+## Running Several Teams
+
+One state directory serves any number of teams: each team is a topic, and all teams share the job queue and the machine.
+
+### Set up
+```bash
+msg topic create solver --desc "Solver performance"
+msg topic create frontend --desc "Rust frontend"
+claude "You are Athens and the manager on the team on topic solver."
+claude "You are Loki and the manager on the team on topic frontend."
+```
+- **Names:** use distinct agent names across teams, so that `dasteam top` and `queue list` stay readable.
+- **Managers:** only the manager joins with `--role manager`; a lead joins as a plain member. Mail from other teams goes to every active manager of a team, so keep at least one joined while the team runs.
+- **Monitor:** run one `dasteam monitor --manager <Name> --topic <topic>` per team.
+
+### Talking across teams
+Agents stay in their own topic and use the team-to-team channel:
+```bash
+msg send --team frontend --kind question "Are you changing the parser this week?"
+msg send --re 42 "Yes, until Friday"   # answers a team message; goes back to the sending team
+```
+- The message reaches the other team's manager as ordinary direct mail, shown as `Sender@solver`. Neither side joins or listens on the other topic.
+- A reply goes to the origin team's managers, with the original sender copied.
+- The send fails, and stores nothing, if the other team does not exist, is archived or has no active manager.
+- Do not post into another team's topic or address its members directly: the manager decides who acts.
+
+To you, this means one rule: ask your own team's manager to pass things on ("ask the solver team whether ..."), instead of copying messages between terminals.
+
+### Sharing the machine
+- Pass `--team <topic>` to `queue run` and `queue submit`. The queue shares capacity fairly between teams first, then by priority class and member. Jobs without it all count as one team, `default`.
+- There is one dispatcher and one `config.toml`: restarting the dispatcher or changing a limit affects every team, so let one manager do it and tell the others.
+- Scratch trees, caches and disk are shared too. Each team removes only what it created.
+- `dasteam top --topic <topic>` shows one team's members next to the whole queue.
+
 ## Operating Tips
 
 - **Mostly talk to the manager and lead.** Use the manager terminal for status, re-prioritizing, staffing changes, and unblocking; use the lead terminal for design and technical direction. You rarely need to type into developer terminals unless one is stuck, needs a restart, or you want to steer something directly.
