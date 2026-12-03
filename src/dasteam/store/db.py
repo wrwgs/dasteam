@@ -1942,11 +1942,22 @@ class LocalStore:
             row["deduplicated"] = False
             return row
 
-    def list_alerts(self, *, open_only: bool = True, limit: int = 50) -> list[dict[str, Any]]:
-        where = "WHERE resolved_at IS NULL" if open_only else ""
+    def list_alerts(
+        self, *, open_only: bool = True, limit: int = 50, topics: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Newest alerts first. With `topics`, those teams' alerts and the machine-wide ones (no topic)."""
+        conds: list[str] = []
+        params: list[Any] = []
+        if open_only:
+            conds.append("resolved_at IS NULL")
+        if topics:
+            slugs = [validate_topic(t)[0] for t in topics]
+            conds.append(f"(topic IS NULL OR topic IN ({','.join('?' * len(slugs))}))")
+            params.extend(slugs)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
         with self._tx(write=False) as conn:
             rows = conn.execute(
-                f"SELECT * FROM alerts {where} ORDER BY created_at DESC LIMIT ?", (int(limit),)
+                f"SELECT * FROM alerts {where} ORDER BY created_at DESC LIMIT ?", (*params, int(limit))
             ).fetchall()
             return [dict(r) for r in rows]
 

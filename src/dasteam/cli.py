@@ -102,6 +102,7 @@ def build_parser() -> StrictMetaParser:
     # alerts
     pal = sub.add_parser("alerts", help="list or resolve open alerts")
     pal.add_argument("--all", action="store_true")
+    pal.add_argument("--topic", action="append", help="only this team's alerts and machine-wide ones (repeatable)")
     pal.add_argument("--resolve", type=int, help="resolve alert ID")
 
     # install
@@ -231,7 +232,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 res = store.resolve_alert(alert_id=args.resolve)
                 print(json.dumps(res) if args.json else f"resolved alert #{args.resolve}")
                 return 0
-            rows = store.list_alerts(open_only=not args.all)
+            rows = store.list_alerts(open_only=not args.all, topics=args.topic)
             if args.json:
                 print(json.dumps(rows, indent=2))
             else:

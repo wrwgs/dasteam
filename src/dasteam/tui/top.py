@@ -155,7 +155,7 @@ def render_frame(
             )
 
     # Open alerts
-    alerts = store.list_alerts(open_only=True, limit=3)
+    alerts = store.list_alerts(open_only=True, limit=3, topics=topics)
     if alerts:
         lines.append("")
         lines.append(f"ALERTS ({len(alerts)} open):")
