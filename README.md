@@ -91,6 +91,8 @@ The installed `team` and `queue` skills teach agents these commands; they are li
 msg join --as Alice --topic sprint-1
 msg wait                                   # 0 idle LLM turns (in-process heartbeats)
 msg send --to Bob --kind review "Check PR #42"
+msg send --team rust-sprint --kind question "Is the API frozen?"  # to another team's manager(s)
+msg send --re 7 "Yes, until Friday"       # a reply to team mail returns to the origin team's manager
 msg ack 1 "on it"                          # non-waking receipt + task acceptance
 msg search "memory" --since 24h            # FTS5 search
 msg task add --to Bob --title "Fix parser" --prio high

@@ -170,6 +170,7 @@ def build_parser() -> StrictParser:
     ps.add_argument("--to", action="append", help="direct recipient(s), comma-separated")
     ps.add_argument("--cc", action="append", help="passive CC recipient(s), comma-separated")
     ps.add_argument("--broadcast", action="store_true", help="broadcast to all topic members")
+    ps.add_argument("--team", help="another team's topic: deliver to its manager(s) without joining it")
     ps.add_argument("--kind", "-k", default="note", help="message kind (e.g. review, result, question, decision)")
     ps.add_argument("--subject", "-s", default="", help="1-line subject")
     ps.add_argument("--re", type=int, help="reply to message ID")
@@ -419,12 +420,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 for pth in args.attach:
                     attachments.append(astore.store_file(topic, pth))
 
-            msg = store.send_message(
+            common: dict[str, Any] = dict(
                 topic=topic,
                 sender=agent or "",
-                to=to_list,
-                cc=cc_list,
-                broadcast=args.broadcast,
                 kind=args.kind,
                 subject=args.subject,
                 body=body,
@@ -435,10 +433,22 @@ def run_cli(argv: list[str] | None = None) -> int:
                 status=args.status,
                 session_id=sid,
                 attachments=attachments,
-                create_topic=args.create,
             )
+            direct = bool(to_list or cc_list or args.broadcast)
+            if args.team and (direct or args.create):
+                raise UsageError("--team excludes --to, --cc, --broadcast and --create")
+            if args.team or (args.re is not None and not direct):
+                # A team message, or a recipient-less reply routed back to a team message's origin.
+                msg = store.send_team_message(team=args.team, **common)
+            else:
+                msg = store.send_message(
+                    to=to_list, cc=cc_list, broadcast=args.broadcast, create_topic=args.create, **common
+                )
             if args.json:
                 _emit_json(msg)
+            elif msg.get("origin_topic"):
+                cc_s = f" cc:{','.join(msg['cc'])}" if msg.get("cc") else ""
+                print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}] to {','.join(msg['to'])}{cc_s}")
             else:
                 print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}]")
             return 0
@@ -669,8 +679,9 @@ def run_cli(argv: list[str] | None = None) -> int:
             else:
                 for r in rows:
                     age = fmt_age(now_ts() - r["last_at"])
+                    peer = f", team={r['peer']}" if r.get("peer") else ""
                     print(
-                        f"thread #{r['thread_id']} ({r['msg_count']} msgs, {age}, last={r['last_sender']}/{r['last_kind']}): {r['subject']}"
+                        f"thread #{r['thread_id']} ({r['msg_count']} msgs, {age}, last={r['last_sender']}/{r['last_kind']}{peer}): {r['subject']}"
                     )
             return 0
 

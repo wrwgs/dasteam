@@ -90,9 +90,9 @@ dasteam/
 │       └── top.py               # Portable `dasteam top` live dashboard
 ├── skills/
 │   ├── team/
-│   │   ├── SKILL.md             # Slim universal team protocol (2.4 KB)
+│   │   ├── SKILL.md             # Slim universal team protocol (2.9 KB)
 │   │   └── references/
-│   │       ├── lead.md          # Lead/manager policies (1.3 KB)
+│   │       ├── lead.md          # Lead/manager policies (1.6 KB)
 │   │       └── restart.md       # Restart & handover protocol (0.8 KB)
 │   └── queue/
 │       ├── SKILL.md             # Unified queue + portable non-queue load sizing (2.5 KB)
@@ -100,6 +100,7 @@ dasteam/
 │           └── queue-toml.md    # Authoring reference for project queue.toml (3.1 KB)
 └── tests/
     ├── test_store_and_msg.py
+    ├── test_team_channel.py
     ├── test_queue.py
     └── test_platform_and_adapters.py
 ```
@@ -115,9 +116,9 @@ dasteam/
   2. **Bridge / Daemon mode (`RemoteStore`, via `DASTEAM_URL=http://127.0.0.1:7742` or `unix:///path/to/dasteam.sock`)**: When bridging **Mac host ↔ Linux containers** (or remote SSH hosts), `dasteam daemon` runs on the side owning `state.db` and exposes `POST /rpc` (whitelisted store methods) + `GET /events` (SSE push).
 - **Unsafe-FS guard (`assert_sqlite_safe_fs`)**: On Linux, `LocalStore` inspects `/proc/mounts` and refuses to open SQLite WAL directly on `virtiofs`, `nfs`, `cifs`/`smb`, `sshfs`, or `9p` (preventing cross-kernel WAL corruption), directing users to a kernel-local volume or `DASTEAM_URL`.
 
-### 4.2 Relational & FTS5 Schema (`SCHEMA_VERSION = 1`)
+### 4.2 Relational & FTS5 Schema (`SCHEMA_VERSION = 2`)
 - **`topics`**: `name` (canonical lowercase PK), `display`, `description`, `created_at`, `archived_at`. Explicit creation prevents typo-topic pollution.
-- **`messages`**: Immutable records with strictly monotonic per-topic `seq`, `sender`/`sender_disp`, `kind`, `priority` (`urgent` | `normal` | `fyi`), `subject`, `body`, `reply_to`, `thread_id`, optional `task_id` / `job_id`, `broadcast`, `created_at`.
+- **`messages`**: Immutable records with strictly monotonic per-topic `seq`, `sender`/`sender_disp`, `kind`, `priority` (`urgent` | `normal` | `fyi`), `subject`, `body`, `reply_to`, `thread_id`, optional `task_id` / `job_id`, `broadcast`, `created_at`, and `origin_topic` (the sending team of a team-to-team message, §4.4; NULL otherwise).
 - **`messages_fts`**: External-content FTS5 virtual table over `(subject, body, sender, kind)` kept automatically in sync by `AFTER INSERT/UPDATE/DELETE` triggers.
 - **`message_recipients`**: `(message_id, recipient)` with `delivery` (`to` | `cc`), `acked_at`, and `ack_note` (non-waking structured ACK).
 - **`message_artifacts`**: `(message_id, path, sha256, size_bytes, kind)` referencing files under `ArtifactStore`.
@@ -126,12 +127,18 @@ dasteam/
 - **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role, topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`.
 - **`stop_hook_state`**: Per-session Stop-hook block chain state (`blocks`, `prev_unread`, `prev_listener`, `updated_at`, expires after 600s).
 - **`jobs`**, **`shards`**, **`shard_history`**, **`queue_meta`**: Full queue state, per-shard telemetry/attempts, learned resource history, and dispatcher metadata (`dispatcher_lease`, `accounts`, `hold`, `last_tick`).
+- **Migration**: `LocalStore` opens migrate forward in place under `PRAGMA user_version`, in one write transaction so concurrent openers apply a step once. Steps are additive (a nullable column, an index), so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. Version 2 adds `messages.origin_topic` and its partial index.
 - **`alerts`**: Deduplicated operational alerts (`ack_overdue`, `listener_dead`, `stop_hook_giveup`, `mem_kill`, `swap_thrash`, `queue_hold`, `host_low_mem`, `codex_wake_failed`, `dispatcher_dead`).
 
 ### 4.3 Built-In Query Operations & Artifact Portability
 - Compact query commands: `msg search`, `msg thread`, `msg tasks`, `msg digest`, `msg who`, `msg read`, `queue history`, and read-only `dasteam sql` (opens SQLite URI `?mode=ro` so mutations fail).
 - **Body size discipline**: Inline bodies exceeding `inline_body_limit` (default 4 KB) are automatically written to `<artifacts_dir>/<topic>/<YYYY-MM-DD>/<hash>-<name>` and replaced with a concise preview + artifact path + SHA-256.
 - **Host↔container path mapping**: `config.toml` `path_maps` (`[{from = "...", to = "..."}]`) and `artifacts_dir` let each side resolve relative/mapped artifact paths natively.
+
+### 4.4 Team-to-Team Messages
+A team is a topic; its managers are its active, non-sub-agent sessions joined with `--role manager`. `msg send --team <topic>` (`send_team_message`) lets any agent reach another team without joining it: the message is stored **in the destination topic** with `origin_topic` set to the sender's topic and addressed `to` every destination manager. It is therefore ordinary direct mail there: it wakes the managers' existing `msg wait --manager` (or Codex watcher), counts as actionable for their Stop hook, and needs no listener on any foreign topic, also for processes running code from before the column existed. Headlines show the sender as `Sender@origin`; the send reports the managers it reached.
+
+A recipient-less `msg send --re <id>` on a team message received in the replier's topic returns the same way: stored in the origin topic, `to` its managers, the original sender `cc` (passive unless `--urgent`). `thread_id` spans both topics, so `msg thread` shows the exchange in order; `msg digest` and topic-filtered `msg search` of a team include the team messages it sent, and a digest row names the other team (`team=<topic>`). A destination that does not exist, is archived, is the sender's own topic, or has no active manager fails with a one-line usage error and stores nothing.
 
 ---
 
@@ -273,7 +280,7 @@ msg topic create|list|archive ...
 msg join   --as NAME --topic T... [--role member|manager] [--subagent] [--from-now] [--create]
 msg leave  [--done "outcome"]   /   msg retire "outcome"
 msg status "what I am doing"
-msg send   [--to A,B] [--cc C] [--broadcast] --kind K [--subject S] [--re ID] [--task ID] [--job ID]
+msg send   [--to A,B] [--cc C] [--broadcast | --team T] --kind K [--subject S] [--re ID] [--task ID] [--job ID]
            [--urgent|--fyi] [--status LINE] [--attach FILE]... [TEXT / stdin]
 msg ack    <msg-id> [note]
 msg check  [--fyi] [--all] [--manager] [--headlines] [--wake-all]
@@ -366,5 +373,5 @@ msg export --out DIR
 
 Generic skills live in `dasteam` (linked into `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills` by `dasteam install`), while project-specific skills and `queue.toml` files stay in their own repositories:
 
-- **[skills/team/SKILL.md](skills/team/SKILL.md)** (2.4 KB) + on-demand [lead.md](skills/team/references/lead.md) (1.3 KB) & [restart.md](skills/team/references/restart.md) (0.8 KB): Session join, indefinite wait / Codex OS watcher, non-waking `msg ack`, task board, tight addressing, artifact discipline, and clean sub-agent retirement.
+- **[skills/team/SKILL.md](skills/team/SKILL.md)** (2.9 KB) + on-demand [lead.md](skills/team/references/lead.md) (1.6 KB) & [restart.md](skills/team/references/restart.md) (0.8 KB): Session join, indefinite wait / Codex OS watcher, non-waking `msg ack`, task board, tight addressing, team-to-team mail, artifact discipline, and clean sub-agent retirement.
 - **[skills/queue/SKILL.md](skills/queue/SKILL.md)** (2.5 KB) + on-demand [queue-toml.md](skills/queue/references/queue-toml.md) (3.1 KB): Scheduler-first rule, 1-call `queue run`, minimal Job Manifest cheatsheet, `queue.toml` authoring reference, `exclusive` pool policy, and portable non-queue sizing via `dasteam load --tier`.
