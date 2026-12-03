@@ -15,7 +15,7 @@ from ..config import DasteamConfig
 from ..msg.service import format_message_headline
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy
+from ..util import StoreBusy, UsageError
 
 
 def run_codex_watcher(
@@ -35,6 +35,13 @@ def run_codex_watcher(
     once: bool = False,
 ) -> int:
     """Persistent zero-token OS watcher: holds `listeners` row and wakes Codex root only on actionable mail."""
+    # A dotted name is a sub-agent. Codex refuses app-server input to a sub-agent thread,
+    # so a watcher for one could never wake it and would only raise alerts.
+    if "." in agent:
+        raise UsageError(
+            f"{agent} is a sub-agent and cannot be woken by a watcher: use `msg wait --as {agent}` "
+            f"in the foreground while waiting, and `msg check --as {agent}` between steps"
+        )
     listener_id = f"codex-watch-{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     stop = False
 

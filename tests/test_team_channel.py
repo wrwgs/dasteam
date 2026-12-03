@@ -12,6 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 from dasteam.adapters.stop_hook import evaluate_stop_hook
+from dasteam.cli import run_cli as meta_cli
 from dasteam.config import load_config
 from dasteam.daemon.server import start_daemon
 from dasteam.msg.cli import run_cli as msg_cli
@@ -35,9 +36,9 @@ class TestTeamChannel(unittest.TestCase):
         s.join_session(session_id="rob", agent="Rob", topics=["rust"], cli="claude")
         s.join_session(session_id="ed", agent="Ed", topics=["empty"], cli="claude")
         # A manager's sub-agent is not a manager of the team.
-        s.join_session(
-            session_id="loki-sub", agent="Loki.sub", topics=["rust"], role="manager", parent_agent="Loki"
-        )
+        with self.assertRaises(UsageError):
+            s.join_session(session_id="loki-sub", agent="Loki.sub", topics=["rust"], role="manager")
+        s.join_session(session_id="loki-sub", agent="Loki.sub", topics=["rust"])
 
     def tearDown(self) -> None:
         self.store.close()
@@ -144,6 +145,20 @@ class TestTeamChannel(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_alerts_filter_by_team(self) -> None:
+        s = self.store
+        for topic, key in (("perf", "a"), ("rust", "b"), (None, "c")):
+            s.create_alert(kind="listener_dead", detail=key, topic=topic, dedup_key=key)
+        details = lambda **kw: sorted(a["detail"] for a in s.list_alerts(**kw))
+        self.assertEqual(details(), ["a", "b", "c"])
+        self.assertEqual(details(topics=["rust"]), ["b", "c"])
+        self.assertEqual(details(topics=["Rust"]), ["b", "c"])
+        self.assertEqual(details(topics=["perf", "rust"]), ["a", "b", "c"])
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(meta_cli(["--home", str(self.home), "alerts", "--topic", "perf"]), 0)
+        self.assertNotIn(" b", out.getvalue())
 
 
 class TestSchemaMigration(unittest.TestCase):

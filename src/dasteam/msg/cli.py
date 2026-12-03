@@ -26,6 +26,7 @@ from .service import (
     format_delivery_batch,
     format_message_full,
     format_message_headline,
+    format_status,
     import_v1_topic,
     wait_for_mail,
 )
@@ -85,6 +86,14 @@ def _resolve_identity(
     agent = getattr(args, "agent", None) or os.environ.get("DASTEAM_AS")
     if not agent and sess:
         agent = sess["agent_disp"]
+    elif agent and not getattr(args, "session", None) and (not sess or sess["agent"] != agent.lower()):
+        # An explicit identity other than the CLI session's own, e.g. a sub-agent running
+        # inside its parent's session: use that identity's session, never the parent's.
+        sess = store.get_session(agent=agent)
+        session_id = sess["session_id"] if sess else None
+        if sess is None and "." in agent and require_agent:
+            # Never act for an unregistered sub-agent, nor guess its topics from host-wide defaults.
+            raise UsageError(f"sub-agent {agent} is not registered; run `msg join --as {agent}` first")
 
     topics: list[str] = list(getattr(args, "topic", None) or [])
     if not topics and os.environ.get("DASTEAM_TOPIC"):
@@ -120,14 +129,31 @@ def _split_csv(values: list[str] | None) -> list[str]:
     return out
 
 
+def _add_global_options(p: argparse.ArgumentParser, *, suppress: bool = False) -> None:
+    """Options accepted before or after the subcommand (`msg --as A join` == `msg join --as A`).
+
+    On subcommands they default to SUPPRESS, so a value given before the subcommand survives.
+    """
+    kw: dict[str, Any] = {"default": argparse.SUPPRESS} if suppress else {}
+    p.add_argument("--as", dest="agent", help="sender/reader identity", **kw)
+    p.add_argument("--topic", "-t", action="append", help="topic name (repeatable)", **kw)
+    p.add_argument("--session", help="override CLI session ID", **kw)
+    p.add_argument("--home", help="override DASTEAM_HOME", **kw)
+    p.add_argument("--url", help="override DASTEAM_URL daemon endpoint", **kw)
+    p.add_argument("--json", action="store_true", help="machine-readable JSON output", **kw)
+
+
+def _add_global_options_to_subcommands(p: argparse.ArgumentParser) -> None:
+    for action in p._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sp in dict.fromkeys(action.choices.values()):
+                _add_global_options(sp, suppress=True)
+                _add_global_options_to_subcommands(sp)
+
+
 def build_parser() -> StrictParser:
     p = StrictParser(prog="msg", description="dasteam compact agent mailbox")
-    p.add_argument("--as", dest="agent", help="sender/reader identity")
-    p.add_argument("--topic", "-t", action="append", help="topic name (repeatable)")
-    p.add_argument("--session", help="override CLI session ID")
-    p.add_argument("--home", help="override DASTEAM_HOME")
-    p.add_argument("--url", help="override DASTEAM_URL daemon endpoint")
-    p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    _add_global_options(p)
 
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -149,16 +175,17 @@ def build_parser() -> StrictParser:
     # join
     pj = sub.add_parser("join", help="register session identity & topics")
     pj.add_argument("--role", choices=("member", "manager"), default="member")
-    pj.add_argument("--subagent", action="store_true", help="mark as sub-agent (no stop-hook gating)")
-    pj.add_argument("--parent", help="explicit parent agent name for sub-agent")
+    pj.add_argument("--subagent", action="store_true", help="assert a sub-agent name (<member>.<name>)")
+    pj.add_argument("--subagent-id", help="the CLI's sub-agent id (from the SubagentStart notice)")
+    pj.add_argument("--proxy", action="store_true", help="sub-agent cannot listen: also deliver its mail to the parent")
     pj.add_argument("--from-now", action="store_true", help="start cursor at latest message")
     pj.add_argument("--create", action="store_true", help="create missing topic(s)")
-    pj.add_argument("--status", default="joined", help="initial status line")
+    pj.add_argument("--status", help="initial status line (required for a sub-agent: its task)")
 
     # leave / retire
     pl = sub.add_parser("leave", help="unregister session")
     pl.add_argument("--done", help="retire with [DONE] outcome")
-    pr = sub.add_parser("retire", help="retire session/subagent with [DONE] status")
+    pr = sub.add_parser("retire", help="retire a session with [DONE] status (a sub-agent is removed)")
     pr.add_argument("outcome", nargs="+")
 
     # status (replaces heartbeat)
@@ -270,6 +297,7 @@ def build_parser() -> StrictParser:
     pim.add_argument("--name", help="target topic name (default: dir basename)")
     pim.add_argument("--limit", type=int, help="only import last N files")
 
+    _add_global_options_to_subcommands(p)
     return p
 
 
@@ -322,30 +350,53 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if cmd == "join":
             ctx = detect_cli_session()
-            sid = args.session or ctx.session_id or f"local-{os.getpid()}"
             agent = args.agent or os.environ.get("DASTEAM_AS")
             if not agent:
                 raise UsageError("--as NAME is required for `msg join`")
             topics = list(args.topic or [])
-            if not topics:
+            is_sub = "." in agent
+            if args.subagent and not is_sub:
+                raise UsageError("a sub-agent is named <member>.<name>")
+            if args.subagent_id and not is_sub:
+                raise UsageError("--subagent-id applies only to a sub-agent (<member>.<name>)")
+            if not is_sub and not topics:
                 raise UsageError("--topic T is required for `msg join`")
-            parent = args.parent
-            if args.subagent and not parent:
-                parent = agent.split(".", 1)[0] if "." in agent else agent
+            if is_sub:
+                # A sub-agent runs inside its parent's CLI session: it gets its own session,
+                # keyed by the CLI's sub-agent id when known so the SubagentStop hook can remove it.
+                parent_key = agent.split(".", 1)[0].lower()
+                host_sess = store.get_session(session_id=ctx.session_id) if ctx.session_id else None
+                if host_sess and host_sess["state"] == "active" and not host_sess.get("parent_agent") \
+                        and host_sess["agent"] != parent_key:
+                    raise UsageError(
+                        f"this session belongs to {host_sess['agent_disp']}; "
+                        f"name the sub-agent {host_sess['agent_disp']}.<name>"
+                    )
+                if not (args.status or "").strip():
+                    raise UsageError(
+                        f"a sub-agent joins with its task: add --status \"<what you are doing>\" "
+                        f"(and keep it current with `msg status --as {agent}`)"
+                    )
+                sid = args.session or args.subagent_id or (
+                    f"{ctx.session_id or f'local-{os.getpid()}'}/{agent.split('.', 1)[1].lower()}"
+                )
+            else:
+                sid = args.session or ctx.session_id or f"local-{os.getpid()}"
             res = store.join_session(
                 session_id=sid,
                 agent=agent,
                 topics=topics,
                 cli=ctx.cli,
                 role=args.role,
-                parent_agent=parent,
                 thread_id=ctx.thread_id,
                 pid=os.getpid(),
-                status=args.status,
+                status=args.status or "joined",
                 from_now=args.from_now,
                 create_topics=args.create,
+                proxy=args.proxy,
             )
-            _save_local_default(config, res["agent_disp"], res["topics"], args.role)
+            if not is_sub:
+                _save_local_default(config, res["agent_disp"], res["topics"], args.role)
             open_tasks = store.list_tasks(owner=res["agent_disp"], states=["open"])
             if args.json:
                 _emit_json({"session": res, "open_tasks": open_tasks})
@@ -359,15 +410,13 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if cmd in ("leave", "retire"):
-            ctx = detect_cli_session()
-            sid = args.session or ctx.session_id
             done_s = " ".join(args.outcome) if cmd == "retire" else args.done
-            agent = args.agent
+            agent, _, sid, _ = _resolve_identity(
+                store, config, args, require_agent=False, require_topic=False
+            )
             if not sid and not agent:
-                agent, _, sid, _ = _resolve_identity(
-                    store, config, args, require_agent=False, require_topic=False
-                )
-            res = store.leave_session(session_id=sid, agent=agent, done_status=done_s)
+                raise UsageError("identity unknown; pass --as NAME")
+            res = store.leave_session(session_id=sid, agent=None if sid else agent, done_status=done_s)
             if args.json:
                 _emit_json(res)
             else:
@@ -533,6 +582,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                             tz=tz,
                         )
                     )
+            elif rc == 3:
+                print(f"msg wait: {agent} is no longer registered; listener stopped", file=sys.stderr)
             return rc
 
         if cmd == "unread":
@@ -656,16 +707,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if not rows:
                     print("(no active members)")
                     return 0
-                name_w = min(22, max(12, max(len(str(r["agent"])) for r in rows)))
+                name_w = min(24, max(12, max(len(str(r["agent"])) + (2 if r.get("parent") else 0) for r in rows)))
                 tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in rows]
                 tag_w = max(len(t) for t in tags)
                 for r, tag in zip(rows, tags):
-                    ag = str(r["agent"])
+                    ag = ("  " if r.get("parent") else "") + str(r["agent"])  # sub-agents under their parent
                     if len(ag) > name_w:
                         ag = ag[: name_w - 1] + "~"
                     print(
                         f"{ag:<{name_w}} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
-                        f"{tag:<{tag_w}}  {r['status']}"
+                        f"{tag:<{tag_w}}  {format_status(r, now_ts())}"
                     )
             return 0
 

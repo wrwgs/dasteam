@@ -116,7 +116,7 @@ dasteam/
   2. **Bridge / Daemon mode (`RemoteStore`, via `DASTEAM_URL=http://127.0.0.1:7742` or `unix:///path/to/dasteam.sock`)**: When bridging **Mac host ↔ Linux containers** (or remote SSH hosts), `dasteam daemon` runs on the side owning `state.db` and exposes `POST /rpc` (whitelisted store methods) + `GET /events` (SSE push).
 - **Unsafe-FS guard (`assert_sqlite_safe_fs`)**: On Linux, `LocalStore` inspects `/proc/mounts` and refuses to open SQLite WAL directly on `virtiofs`, `nfs`, `cifs`/`smb`, `sshfs`, or `9p` (preventing cross-kernel WAL corruption), directing users to a kernel-local volume or `DASTEAM_URL`.
 
-### 4.2 Relational & FTS5 Schema (`SCHEMA_VERSION = 2`)
+### 4.2 Relational & FTS5 Schema (`SCHEMA_VERSION = 4`)
 - **`topics`**: `name` (canonical lowercase PK), `display`, `description`, `created_at`, `archived_at`. Explicit creation prevents typo-topic pollution.
 - **`messages`**: Immutable records with strictly monotonic per-topic `seq`, `sender`/`sender_disp`, `kind`, `priority` (`urgent` | `normal` | `fyi`), `subject`, `body`, `reply_to`, `thread_id`, optional `task_id` / `job_id`, `broadcast`, `created_at`, and `origin_topic` (the sending team of a team-to-team message, §4.4; NULL otherwise).
 - **`messages_fts`**: External-content FTS5 virtual table over `(subject, body, sender, kind)` kept automatically in sync by `AFTER INSERT/UPDATE/DELETE` triggers.
@@ -127,7 +127,7 @@ dasteam/
 - **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role, topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`.
 - **`stop_hook_state`**: Per-session Stop-hook block chain state (`blocks`, `prev_unread`, `prev_listener`, `updated_at`, expires after 600s).
 - **`jobs`**, **`shards`**, **`shard_history`**, **`queue_meta`**: Full queue state, per-shard telemetry/attempts, learned resource history, and dispatcher metadata (`dispatcher_lease`, `accounts`, `hold`, `last_tick`).
-- **Migration**: `LocalStore` opens migrate forward in place under `PRAGMA user_version`, in one write transaction so concurrent openers apply a step once. Steps are additive (a nullable column, an index), so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. Version 2 adds `messages.origin_topic` and its partial index.
+- **Migration**: `LocalStore` opens migrate forward in place under `PRAGMA user_version`, in one write transaction so concurrent openers apply a step once. Steps are additive (a nullable column, an index), so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. Version 2 adds `messages.origin_topic` and its partial index. Version 3 adds `sessions.proxy`. Version 4 adds `sessions.status_at`, when the status line was last set; `who` and `top` mark one older than 5 minutes `[>= NNm]`.
 - **`alerts`**: Deduplicated operational alerts (`ack_overdue`, `listener_dead`, `stop_hook_giveup`, `mem_kill`, `swap_thrash`, `queue_hold`, `host_low_mem`, `codex_wake_failed`, `dispatcher_dead`).
 
 ### 4.3 Built-In Query Operations & Artifact Portability
@@ -139,6 +139,11 @@ dasteam/
 A team is a topic; its managers are its active, non-sub-agent sessions joined with `--role manager`. `msg send --team <topic>` (`send_team_message`) lets any agent reach another team without joining it: the message is stored **in the destination topic** with `origin_topic` set to the sender's topic and addressed `to` every destination manager. It is therefore ordinary direct mail there: it wakes the managers' existing `msg wait --manager` (or Codex watcher), counts as actionable for their Stop hook, and needs no listener on any foreign topic, also for processes running code from before the column existed. Headlines show the sender as `Sender@origin`; the send reports the managers it reached.
 
 A recipient-less `msg send --re <id>` on a team message received in the replier's topic returns the same way: stored in the origin topic, `to` its managers, the original sender `cc` (passive unless `--urgent`). `thread_id` spans both topics, so `msg thread` shows the exchange in order; `msg digest` and topic-filtered `msg search` of a team include the team messages it sent, and a digest row names the other team (`team=<topic>`). A destination that does not exist, is archived, is the sender's own topic, or has no active manager fails with a one-line usage error and stores nothing.
+
+### 4.5 Sub-agents
+A sub-agent is a member named `<parent>.<name>` (`sessions.parent_agent`); it can send, receive and listen like any member. It runs inside its parent's CLI session and sees the same session id, so it never binds identity from the session: it passes `--as <parent>.<name>`, and identity resolution then uses that name's own session, never the parent's. Its session is keyed by the CLI's sub-agent id (`--subagent-id`, which the `SubagentStart` hook announces to it when the parent is an active member), else `<parent session>/<name>`. Joining requires an active top-level parent, joins as a plain member (never a manager) and inherits the parent's topics.
+
+Sub-agent sessions exist only while registered: `msg retire`/`leave`, the `SubagentStop` hook (by `agent_id`), and the parent's own leave **delete** them with their listeners and hook state; messages and cursors stay. A `msg wait` whose session disappeared exits with status 3 at its next heartbeat. Sub-agents listen themselves on every supported CLI (Claude Code, Codex, agy) with a foreground `msg wait`; `dasteam watch` refuses them, since Codex rejects injected input to sub-agent threads. Only a sub-agent that cannot run a blocking shell command joins with `--proxy` (`sessions.proxy`, schema version 3): a message addressed to it is also addressed to its parent with the same delivery, so the parent's existing listener wakes and relays. Sub-agents are exempt from the Stop hook and the listener monitor; `msg who` and `dasteam top` list them indented under their parent.
 
 ---
 
@@ -263,7 +268,7 @@ Because long-running sessions carry 50k–200k tokens of context, avoiding unnec
 | Optimization | Implementation |
 |---|---|
 | **Zero idle re-arm prefills** | `msg wait` defaults to `--timeout 0` (indefinite) and refreshes `listeners.heartbeat_at` every 20s in-process without updating `last_turn_at` or exiting. Idle agents stay asleep with **0 LLM turns/hr** while appearing `listening` in `msg who`. |
-| **Zero-token Codex wake watcher** | `dasteam watch --cli codex` waits in Python (0 tokens) and wakes the Codex root thread directly via Unix control socket (`turn/start`) only on actionable mail. |
+| **Zero-token Codex wake watcher** | `dasteam watch --cli codex` waits in Python (0 tokens) and wakes the Codex root thread directly via Unix control socket (`turn/start`) only on actionable mail. It refuses a sub-agent name (`<member>.<name>`), whose thread Codex does not let it wake. |
 | **Burst coalescing + cold-context deferral** | `msg wait` debounces rapid bursts (`--debounce 2s`, max `5s`) into 1 wake. `sessions.last_turn_at` tracks cache warmth (`cache_warm_s = 240s`). When cold, `--cc`, `--fyi`, and non-escalated manager-observed peer mail remain passive (readable via `msg check --fyi` or `msg digest`) while direct `normal`/`urgent` mail and escalated kinds (`decision`, `block`, `land`, `alert`, `escalate`) wake immediately. (`--wake-all` opts out.) |
 | **Non-waking `msg ack` & `tasks`** | `msg ack <id> [note]` records receipt and transitions any linked `assigned` task to `acked` without waking the assigner or manager. |
 | **Queue-to-mail auto-notifications** | `queue run/submit --notify <agent> [--on-fail-only]` posts one compact completion/failure message when a job finishes, eliminating status mail and `queue list` polling loops. |
@@ -277,7 +282,8 @@ Because long-running sessions carry 50k–200k tokens of context, avoiding unnec
 
 ```
 msg topic create|list|archive ...
-msg join   --as NAME --topic T... [--role member|manager] [--subagent] [--from-now] [--create]
+msg join   --as NAME --topic T... [--role member|manager] [--from-now] [--create]
+msg join   --as PARENT.NAME --status LINE [--subagent-id ID] [--proxy]  # sub-agent; topics from the parent
 msg leave  [--done "outcome"]   /   msg retire "outcome"
 msg status "what I am doing"
 msg send   [--to A,B] [--cc C] [--broadcast | --team T] --kind K [--subject S] [--re ID] [--task ID] [--job ID]

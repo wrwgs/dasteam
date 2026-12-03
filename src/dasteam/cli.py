@@ -13,6 +13,7 @@ from .adapters.base import detect_cli_session
 from .adapters.codex import wake_codex_thread
 from .adapters.install import install_cli_integrations
 from .adapters.stop_hook import run_stop_hook_cli
+from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
 from .daemon.monitor import TeamMonitor
 from .daemon.server import serve_daemon
@@ -79,6 +80,9 @@ def build_parser() -> StrictMetaParser:
     ph_sub = ph.add_subparsers(dest="hook_cmd", required=True)
     phs = ph_sub.add_parser("stop", help="Stop hook handler")
     phs.add_argument("cli", choices=("claude", "codex", "agy"))
+    for ev in ("subagent-start", "subagent-stop"):
+        phx = ph_sub.add_parser(ev, help=f"{ev} hook handler (sub-agent registration)")
+        phx.add_argument("cli", choices=("claude", "codex"))
 
     # load (portable 1-line non-queue sizing helper)
     pl = sub.add_parser("load", help="portable 1-line host load & non-queue concurrency recommendation")
@@ -102,6 +106,7 @@ def build_parser() -> StrictMetaParser:
     # alerts
     pal = sub.add_parser("alerts", help="list or resolve open alerts")
     pal.add_argument("--all", action="store_true")
+    pal.add_argument("--topic", action="append", help="only this team's alerts and machine-wide ones (repeatable)")
     pal.add_argument("--resolve", type=int, help="resolve alert ID")
 
     # install
@@ -126,6 +131,8 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "hook" and args.hook_cmd == "stop":
             return run_stop_hook_cli(args.cli, config)
+        if args.cmd == "hook" and args.hook_cmd in ("subagent-start", "subagent-stop"):
+            return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
 
         if args.cmd == "load":
             m = HostSampler().sample(args.sample)
@@ -231,7 +238,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 res = store.resolve_alert(alert_id=args.resolve)
                 print(json.dumps(res) if args.json else f"resolved alert #{args.resolve}")
                 return 0
-            rows = store.list_alerts(open_only=not args.all)
+            rows = store.list_alerts(open_only=not args.all, topics=args.topic)
             if args.json:
                 print(json.dumps(rows, indent=2))
             else:

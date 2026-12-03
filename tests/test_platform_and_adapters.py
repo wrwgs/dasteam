@@ -26,7 +26,7 @@ from dasteam.daemon.watch import run_codex_watcher
 from dasteam.platform.metrics import HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
 from dasteam.store.db import LocalStore
 from dasteam.queue.manifest import single_shard_manifest
-from dasteam.tui.top import render_frame
+from dasteam.tui.top import _mem_tag, render_frame
 from dasteam.util import now_ts
 
 
@@ -193,7 +193,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.store.join_session(session_id="cx-1", agent="Astra", topics=["team-t"], cli="codex", thread_id="th-1")
         self.store.join_session(session_id="ag-1", agent="Carbon", topics=["team-t"], cli="agy")
         self.store.join_session(
-            session_id="sub-1", agent="Fable.worker", topics=["team-t"], cli="claude", parent_agent="Fable"
+            session_id="sub-1", agent="Fable.worker", topics=["team-t"], cli="claude"
         )
 
         # Sub-agent is never blocked
@@ -311,9 +311,9 @@ class TestPlatformAndAdapters(unittest.TestCase):
         # Wide values: every header field must survive, each line within the terminal width.
         m = HostMetrics(128, 128.0, 100.0, 0.0, 1024, 1024.0, 512.5, 511.5, 64.0, 32.0, 123.4, "critical", "b1", True,
                         mem_free_gib=100.4, mem_cache_gib=200.0, mem_slab_gib=320.0, mem_headroom_gib=192.5)
-        fields = ["dasteam top [container]", "CPU 100% busy (128c, runq=1024)", "MEM 100/1024G slab 320",
+        fields = ["dasteam top [container]", "CPU 100% busy (128c, runq=1024)", "MEM 512+320/1024G",
                   "SWAP 123.4 MiB/s [critical]"]
-        for width, n_header in ((140, 1), (110, 2), (60, 2), (40, 4)):
+        for width, n_header in ((140, 1), (110, 1), (100, 2), (60, 2), (40, 4)):
             with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((width, 40))):
                 frame = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: m),
                                      topics=["team-t"])
@@ -323,12 +323,12 @@ class TestPlatformAndAdapters(unittest.TestCase):
             for f in fields:
                 self.assertIn(f, frame, width)
             self.assertTrue(all(len(ln) <= width for ln in lines), width)
-        # Normal pressure shows no tag; without a slab counter memory is free/total.
+        # Normal pressure shows no tag; without a slab counter memory is used/total.
         quiet = replace(m, pressure_level="normal", mem_slab_gib=None, mem_headroom_gib=512.5)
         with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((110, 40))):
             header = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: quiet),
                                   topics=["team-t"]).splitlines()[0]
-        self.assertTrue(header.endswith("| MEM 100/1024G | SWAP 123.4 MiB/s"), header)
+        self.assertTrue(header.endswith("| MEM 512/1024G | SWAP 123.4 MiB/s"), header)
         # This VM's shape under pressure fits 110 columns on one line.
         vm = HostMetrics(30, 30.0, 87.0, 13.0, 18, 78.5, 48.0, 30.5, 8.0, 1.0, 16.5, "critical", "b1", True,
                          mem_free_gib=0.4, mem_cache_gib=9.0, mem_slab_gib=32.0, mem_headroom_gib=16.0)
@@ -336,8 +336,24 @@ class TestPlatformAndAdapters(unittest.TestCase):
             header = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: vm),
                                   topics=["team-t"]).splitlines()[0]
         self.assertEqual(
-            header, "dasteam top [container] | CPU 87% busy (30c, runq=18) | MEM 0/78G slab 32 | SWAP 16.5 MiB/s [critical]"
+            header, "dasteam top [container] | CPU 87% busy (30c, runq=18) | MEM 30+32/78G | SWAP 16.5 MiB/s [critical]"
         )
+
+    def test_top_memory_figures_add_up_to_total_minus_headroom(self) -> None:
+        def tag(mi: dict[str, float], cg: dict[str, float] | None) -> str:
+            mem = linux_memory(mi, cg)
+            m = HostMetrics(16, 16.0, 0.0, 100.0, 0, mem["total"], mem["avail"], mem["used"], 0.0, 0.0, 0.0,
+                            "normal", "b1", cg is not None, mem_free_gib=mem["free"], mem_slab_gib=mem["slab"],
+                            mem_headroom_gib=mem["headroom"])
+            return _mem_tag(m)
+
+        mi = {"MemTotal": 78.0, "MemFree": 40.0, "MemAvailable": 46.0, "SReclaimable": 13.0}
+        self.assertEqual(tag(mi, None), "MEM 32+13/78G")  # used = total - available
+        # A binding cgroup limit: 14 GiB charged, 3 of it reclaimable slab, counted once.
+        self.assertEqual(tag(mi, {"limit": 20.0, "avail": 6.0, "slab": 3.0}), "MEM 11+3/20G")
+        # The host binds inside a larger cgroup: still used + slab = total - headroom (60 - 33).
+        self.assertEqual(tag(mi, {"limit": 60.0, "avail": 50.0, "slab": 3.0}), "MEM 24+3/60G")
+        self.assertEqual(tag({"MemTotal": 8.0, "MemAvailable": 5.0}, None), "MEM 3/8G")
 
     def test_shared_prefix_install_across_containers(self) -> None:
         import subprocess

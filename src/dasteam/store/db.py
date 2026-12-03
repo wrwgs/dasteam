@@ -29,7 +29,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -211,7 +211,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     state           TEXT NOT NULL DEFAULT 'active',
     last_turn_at    REAL NOT NULL,
     heartbeat_at    REAL NOT NULL,
-    retired_at      REAL
+    retired_at      REAL,
+    proxy           INTEGER NOT NULL DEFAULT 0,
+    status_at       REAL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
 
@@ -358,7 +360,9 @@ class LocalStore:
         """Bring an older database forward in place; additive only, so older processes keep working.
 
         Version 2 adds the nullable `messages.origin_topic` (set on team-to-team
-        messages). Processes from before it name their insert columns and read
+        messages); version 3 adds `sessions.proxy` (a sub-agent whose parent receives
+        its mail); version 4 adds `sessions.status_at` (when the status line was last
+        set; existing lines count from the migration). Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -369,6 +373,12 @@ class LocalStore:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "origin_topic" not in cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN origin_topic TEXT REFERENCES topics(name)")
+            scols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "proxy" not in scols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0")
+            if "status_at" not in scols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN status_at REAL")
+                conn.execute("UPDATE sessions SET status_at = ? WHERE status != ''", (now_ts(),))
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
                 "WHERE origin_topic IS NOT NULL"
@@ -441,23 +451,29 @@ class LocalStore:
         topics: list[str],
         cli: str = "script",
         role: str = "member",
-        parent_agent: str | None = None,
         thread_id: str | None = None,
         host: str | None = None,
         pid: int | None = None,
         status: str = "",
         from_now: bool = False,
         create_topics: bool = False,
+        proxy: bool = False,
     ) -> dict[str, Any]:
+        """Register a session. A dotted name `<member>.<name>` is a sub-agent of `<member>`.
+
+        A sub-agent needs its parent to be an active top-level member, joins as a plain
+        member, and inherits the parent's topics when none are given. With `proxy` its
+        mail is also delivered to the parent, for sub-agents whose CLI cannot listen.
+        Its session lives only while it is registered: leaving deletes it.
+        """
         agent_key, agent_disp = validate_agent(agent)
-        if not topics:
-            raise UsageError("at least one --topic is required")
+        parent_agent = agent_key.split(".", 1)[0] if "." in agent_key else None
         if role not in ("member", "manager"):
             raise UsageError(f"invalid role {role!r} (expected member|manager)")
-        if parent_agent is None and "." in agent_key:
-            parent_agent = agent_key.split(".", 1)[0]
-        elif parent_agent:
-            parent_agent, _ = validate_agent(parent_agent)
+        if parent_agent is None and proxy:
+            raise UsageError("--proxy applies only to a sub-agent (<member>.<name>)")
+        if parent_agent is not None and role != "member":
+            raise UsageError("a sub-agent joins as a member")
 
         canon_topics: list[str] = []
         for t in topics:
@@ -468,6 +484,18 @@ class LocalStore:
         host_val = host or socket.gethostname()
         ts = now_ts()
         with self._tx(write=True) as conn:
+            if parent_agent is not None:
+                prow = conn.execute(
+                    "SELECT topics_json FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
+                    "ORDER BY heartbeat_at DESC LIMIT 1",
+                    (parent_agent,),
+                ).fetchone()
+                if prow is None:
+                    raise UsageError(f"sub-agent {agent_disp}: parent {parent_agent!r} is not an active member")
+                if not canon_topics:
+                    canon_topics = list(json.loads(prow["topics_json"] or "[]"))
+            if not canon_topics:
+                raise UsageError("at least one --topic is required")
             for slug in canon_topics:
                 exists = conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone()
                 if not exists:
@@ -499,8 +527,8 @@ class LocalStore:
                 """
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
-                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL)
+                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     agent = excluded.agent,
                     agent_disp = excluded.agent_disp,
@@ -512,10 +540,12 @@ class LocalStore:
                     host = excluded.host,
                     pid = COALESCE(excluded.pid, sessions.pid),
                     status = CASE WHEN excluded.status != '' THEN excluded.status ELSE sessions.status END,
+                    status_at = CASE WHEN excluded.status != '' THEN excluded.status_at ELSE sessions.status_at END,
                     state = 'active',
                     last_turn_at = excluded.last_turn_at,
                     heartbeat_at = excluded.heartbeat_at,
-                    retired_at = NULL
+                    retired_at = NULL,
+                    proxy = excluded.proxy
                 """,
                 (
                     session_id,
@@ -531,6 +561,8 @@ class LocalStore:
                     flatten_one_line(status) if status else "",
                     ts,
                     ts,
+                    1 if proxy else 0,
+                    ts if status else None,
                 ),
             )
 
@@ -573,6 +605,7 @@ class LocalStore:
         agent: str | None = None,
         done_status: str | None = None,
     ) -> dict[str, Any]:
+        """Leave a session. A sub-agent's session is deleted; a member's sub-agents leave with it."""
         ts = now_ts()
         state = "done" if done_status is not None else "retired"
         status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
@@ -583,6 +616,10 @@ class LocalStore:
                 ).fetchone()
                 if not row:
                     return {"left": False}
+                if row["parent_agent"] is not None:
+                    self._drop_sessions(conn, "session_id = ?", (session_id,))
+                    return {"left": True, "session_id": session_id, "agent": row["agent_disp"], "state": "removed"}
+                self._drop_sessions(conn, "parent_agent = ?", (row["agent"],))
                 conn.execute(
                     """
                     UPDATE sessions
@@ -597,6 +634,10 @@ class LocalStore:
                 return {"left": True, "session_id": session_id, "agent": row["agent_disp"], "state": state}
             if agent:
                 agent_key, agent_disp = validate_agent(agent)
+                if "." in agent_key:
+                    self._drop_sessions(conn, "agent = ?", (agent_key,))
+                    return {"left": True, "agent": agent_disp, "state": "removed"}
+                self._drop_sessions(conn, "parent_agent = ?", (agent_key,))
                 conn.execute(
                     """
                     UPDATE sessions
@@ -610,11 +651,55 @@ class LocalStore:
                 return {"left": True, "agent": agent_disp, "state": state}
             raise UsageError("session_id or agent required")
 
-    def get_session(self, session_id: str) -> dict[str, Any] | None:
-        with self._tx(write=False) as conn:
+    @staticmethod
+    def _drop_sessions(conn: sqlite3.Connection, where: str, params: tuple[Any, ...]) -> None:
+        """Delete sub-agent sessions matching `where` with their listeners and hook state.
+
+        Messages and read cursors stay, so history keeps its sender and a reused name
+        resumes where it left off.
+        """
+        rows = conn.execute(
+            f"SELECT session_id, agent FROM sessions WHERE parent_agent IS NOT NULL AND {where}", params
+        ).fetchall()
+        for r in rows:
+            conn.execute("DELETE FROM listeners WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
+            conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (r["session_id"],))
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", (r["session_id"],))
+
+    @staticmethod
+    def _with_proxies(conn: sqlite3.Connection, recips: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        """Add the parent of every proxied sub-agent recipient, with the same delivery."""
+        out = list(recips)
+        keys = {k for k, _ in recips}
+        for key, _ in recips:
+            if "." not in key:
+                continue
             row = conn.execute(
-                "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                "SELECT s.parent_agent, p.agent_disp FROM sessions s "
+                "JOIN sessions p ON p.agent = s.parent_agent AND p.parent_agent IS NULL "
+                "WHERE s.agent = ? AND s.state = 'active' AND s.proxy = 1 "
+                "ORDER BY p.heartbeat_at DESC LIMIT 1",
+                (key,),
             ).fetchone()
+            if row and row["parent_agent"] not in keys:
+                keys.add(row["parent_agent"])
+                out.append((row["parent_agent"], row["agent_disp"]))
+        return out
+
+    def get_session(self, session_id: str | None = None, *, agent: str | None = None) -> dict[str, Any] | None:
+        """A session by id, or the freshest active session of `agent`."""
+        with self._tx(write=False) as conn:
+            if session_id:
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+            elif agent:
+                row = conn.execute(
+                    "SELECT * FROM sessions WHERE agent = ? AND state = 'active' ORDER BY heartbeat_at DESC LIMIT 1",
+                    (validate_agent(agent)[0],),
+                ).fetchone()
+            else:
+                raise UsageError("session_id or agent required")
             if not row:
                 return None
             d = dict(row)
@@ -639,12 +724,12 @@ class LocalStore:
                 cur = conn.execute(
                     """
                     UPDATE sessions
-                    SET status = ?, state = ?, heartbeat_at = ?,
+                    SET status = ?, status_at = ?, state = ?, heartbeat_at = ?,
                         last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END,
                         retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
                     WHERE session_id = ?
                     """,
-                    (clean, state, ts, 1 if touch_turn else 0, ts, state, ts, session_id),
+                    (clean, ts, state, ts, 1 if touch_turn else 0, ts, state, ts, session_id),
                 )
                 if cur.rowcount > 0:
                     return {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
@@ -657,12 +742,12 @@ class LocalStore:
                 conn.execute(
                     """
                     UPDATE sessions
-                    SET status = ?, state = ?, heartbeat_at = ?,
+                    SET status = ?, status_at = ?, state = ?, heartbeat_at = ?,
                         last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END,
                         retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
                     WHERE session_id = ?
                     """,
-                    (clean, state, ts, 1 if touch_turn else 0, ts, state, ts, row["session_id"]),
+                    (clean, ts, state, ts, 1 if touch_turn else 0, ts, state, ts, row["session_id"]),
                 )
             else:
                 sid = session_id or f"adhoc-{agent_key}-{uuid.uuid4().hex[:8]}"
@@ -672,8 +757,8 @@ class LocalStore:
                     """
                     INSERT INTO sessions(
                         session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
-                        host, pid, status, state, last_turn_at, heartbeat_at, retired_at
-                    ) VALUES (?, ?, ?, ?, 'script', 'member', ?, ?, ?, ?, ?, ?, ?, ?)
+                        host, pid, status, state, last_turn_at, heartbeat_at, retired_at, status_at
+                    ) VALUES (?, ?, ?, ?, 'script', 'member', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         sid,
@@ -688,6 +773,7 @@ class LocalStore:
                         ts,
                         ts,
                         ts if state == "done" else None,
+                        ts,
                     ),
                 )
             return {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
@@ -907,7 +993,7 @@ class LocalStore:
             elif listening:
                 eff_state = "listening"
             elif age <= stale_thresh:
-                eff_state = "alive"
+                eff_state = "active"
             else:
                 eff_state = "silent"
 
@@ -921,6 +1007,8 @@ class LocalStore:
             by_agent[ag] = {
                 "agent": sd["agent_disp"],
                 "agent_key": ag,
+                "parent": sd["parent_agent"],
+                "proxy": bool(sd.get("proxy")),
                 "cli": sd["cli"],
                 "role": sd["role"],
                 "host": sd["host"],
@@ -928,6 +1016,7 @@ class LocalStore:
                 "state": eff_state,
                 "listening": listening,
                 "status": sd["status"],
+                "status_at": sd.get("status_at"),
                 "age_s": round(age, 1),
                 "heartbeat_at": sd["heartbeat_at"],
                 "last_turn_at": sd["last_turn_at"],
@@ -965,6 +1054,8 @@ class LocalStore:
                     by_agent[ag] = {
                         "agent": disp,
                         "agent_key": ag,
+                        "parent": ag.split(".", 1)[0] if "." in ag else None,
+                        "proxy": False,
                         "cli": cli,
                         "role": "manager" if freshest.get("mode") == "manager" else "member",
                         "host": freshest["host"],
@@ -972,13 +1063,23 @@ class LocalStore:
                         "state": "listening",
                         "listening": True,
                         "status": "(listener active)",
+                        "status_at": None,
                         "age_s": round(age, 1),
                         "heartbeat_at": freshest["heartbeat_at"],
                         "last_turn_at": last_t,
                         "cache_warm": (ts - last_t) <= self.config.cache_warm_s,
                     }
 
-        return sorted(by_agent.values(), key=lambda x: x["heartbeat_at"], reverse=True)
+        # Freshest first, each member followed by its sub-agents.
+        rows = sorted(by_agent.values(), key=lambda x: x["heartbeat_at"], reverse=True)
+        tops = [r for r in rows if not r["parent"]]
+        top_keys = {r["agent_key"] for r in tops}
+        out: list[dict[str, Any]] = []
+        for t in tops:
+            out.append(t)
+            out.extend(r for r in rows if r["parent"] == t["agent_key"])
+        out.extend(r for r in rows if r["parent"] and r["parent"] not in top_keys)
+        return out
 
     # ------------------------------------------------------------------
     # Messages, ACKs, Cursors, Search & Threads
@@ -1195,6 +1296,9 @@ class LocalStore:
                 topic_slug, to_list, cc_list = self._team_route(
                     conn, origin=origin_topic, team=team, parent=parent_row
                 )
+            else:
+                to_list = self._with_proxies(conn, to_list)
+                cc_list = self._with_proxies(conn, cc_list)
 
             next_seq = (
                 conn.execute(
@@ -1268,20 +1372,20 @@ class LocalStore:
                     conn.execute(
                         """
                         UPDATE sessions
-                        SET status = ?, state = ?, heartbeat_at = ?, last_turn_at = ?,
+                        SET status = ?, status_at = ?, state = ?, heartbeat_at = ?, last_turn_at = ?,
                             retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
                         WHERE session_id = ?
                         """,
-                        (clean_status, st_state, ts, ts, st_state, ts, session_id),
+                        (clean_status, ts, st_state, ts, ts, st_state, ts, session_id),
                     )
                 else:
                     conn.execute(
                         """
                         UPDATE sessions
-                        SET status = ?, state = ?, heartbeat_at = ?, last_turn_at = ?
+                        SET status = ?, status_at = ?, state = ?, heartbeat_at = ?, last_turn_at = ?
                         WHERE agent = ? AND state = 'active'
                         """,
-                        (clean_status, st_state, ts, ts, sender_key),
+                        (clean_status, ts, st_state, ts, ts, sender_key),
                     )
             else:
                 if session_id:
@@ -1942,11 +2046,22 @@ class LocalStore:
             row["deduplicated"] = False
             return row
 
-    def list_alerts(self, *, open_only: bool = True, limit: int = 50) -> list[dict[str, Any]]:
-        where = "WHERE resolved_at IS NULL" if open_only else ""
+    def list_alerts(
+        self, *, open_only: bool = True, limit: int = 50, topics: list[str] | None = None
+    ) -> list[dict[str, Any]]:
+        """Newest alerts first. With `topics`, those teams' alerts and the machine-wide ones (no topic)."""
+        conds: list[str] = []
+        params: list[Any] = []
+        if open_only:
+            conds.append("resolved_at IS NULL")
+        if topics:
+            slugs = [validate_topic(t)[0] for t in topics]
+            conds.append(f"(topic IS NULL OR topic IN ({','.join('?' * len(slugs))}))")
+            params.extend(slugs)
+        where = f"WHERE {' AND '.join(conds)}" if conds else ""
         with self._tx(write=False) as conn:
             rows = conn.execute(
-                f"SELECT * FROM alerts {where} ORDER BY created_at DESC LIMIT ?", (int(limit),)
+                f"SELECT * FROM alerts {where} ORDER BY created_at DESC LIMIT ?", (*params, int(limit))
             ).fetchall()
             return [dict(r) for r in rows]
 
