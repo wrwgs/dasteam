@@ -32,8 +32,6 @@ class QueueConfig:
     mem_kill_gib: float = 4.0
     job_cap: int | None = None  # None: admission alone limits the running jobs
     max_shard_mem_cap_gib: float = 24.0
-    shard_cap_floor_gib: float = 16.0
-    shard_cap_mult: float = 2.0
     shard_cap_margin: float = 1.25
     long_step_s: float = 300.0
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
@@ -125,8 +123,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "mem_reserve_gib",
         "mem_kill_gib",
         "max_shard_mem_cap_gib",
-        "shard_cap_floor_gib",
-        "shard_cap_mult",
         "shard_cap_margin",
         "long_step_s",
         "max_shard_s",

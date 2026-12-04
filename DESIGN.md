@@ -318,7 +318,7 @@ msg export --out DIR
    - Full authoring specification: [skills/queue/references/queue-toml.md](skills/queue/references/queue-toml.md).
 2. **Ad-hoc Job Manifest (JSON or TOML, file or stdin `-`)**:
    - Top-level `env` and `defaults` inherited by all shards.
-   - Ignores untrusted RAM declarations; enforces `long_step_s` (300s) against both declared `expected_s` and learned `History` median wall time, and refuses any shard above the `max_shard_s` ceiling (1800s).
+   - Reserves memory from measured history (75th percentile of recent peaks plus 25%; a shard may grow past its reservation while memory is plentiful); a declared `mem_gib` lowers that bound (never raises a measured one). Enforces `long_step_s` (300s) against both declared `expected_s` and learned `History` median wall time, and refuses any shard above the `max_shard_s` ceiling (1800s).
    - A hard per-shard wall-clock ceiling `max_shard_s` (1800s): the dispatcher kills a shard there whatever it declares; only the queue's configuration raises it.
    - First-class `timeout_s` (exit `124`), bounded `mem_cap_gib` (capped by `max_shard_mem_cap_gib`), `always: true` cleanup shards, and named `pools` (e.g. `pools = { exclusive = 1 }` for quiet benchmarks instead of holding the queue).
 
@@ -327,11 +327,11 @@ msg export --out DIR
 - **`Accounts` fair-share**: Hierarchical weighted fair-share (`team → class [6:3:1] → member`) over a 30-min rolling window with CPU overrun penalty after `ramp_s=30s`.
 - **Decomposed `plan()`**:
   1. Higher-priority class draining at the job cap, which is off unless `job_cap` is configured (`_stage1_jobcap_filter`).
-  2. Starvation aging (`aging_s=180s`, every `aging_every=10` dispatches), aged holds, and EASY backfill: under a hold, a shard starts only if it writes nothing the held shard writes, and it ends before the shadow time or leaves the held shard its CPU, memory and pools.
+  2. Starvation aging (`aging_s=180s`, every `aging_every=10` dispatches), aged holds (never for a low-priority shard: it waits for room), and EASY backfill: under a hold, a shard starts only if it writes nothing the held shard writes, and it ends before the shadow time or leaves the held shard its CPU, memory and pools.
   3. Fair-share candidate selection with admission checks (CPU budget, memory headroom, write-set overlap, named `pools`). Memory headroom is available memory minus reclaimable kernel slab (Linux `MemAvailable - SReclaimable`, capped by the cgroup's `memory.max - memory.current`; plain available memory where the platform has no slab counter), less `mem_reserve_gib` and the unclaimed bounds of running shards. The kernel counts reclaimable slab as available, but under pressure it returns slab far slower than page cache, so admitting against it lets free memory reach zero while "available" still looks ample. `dasteam load` sizes against the same headroom, the memory kill floor below fires on it, and `dasteam monitor` raises `host_low_mem` on it.
   4. Wait reason attribution (`cpu`, `mem`, `writes`, `pool:*`, `jobcap`, `aged-hold`, `hold`).
 - **Crash-safe two-phase runner (`runner.py`)**: Atomic `O_EXCL` claim → 1-byte pipe-gated `_gate` exec → in-process `os.nice()` + containment attachment → timeout & portable `ru_maxrss_gib` measurement → survivor reaping → atomic receipt.
-- **Active memory protection**: Per-shard runaway cap kill + host memory floor victim kill when memory headroom (available without reclaimable slab, as for admission) falls below `mem_kill_gib` (exit `3`, immediate history update, structured `mem_kill` alert) + swap-thrash streak alert.
+- **Active memory protection**: Per-shard kill only at the absolute ceiling (`max_shard_mem_cap_gib`, or measured peak plus margin) + host memory floor victim kill when memory headroom (available without reclaimable slab, as for admission) falls below `mem_kill_gib` (exit `3`, immediate history update, structured `mem_kill` alert) + swap-thrash streak alert.
 
 ---
 

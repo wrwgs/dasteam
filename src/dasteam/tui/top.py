@@ -2,26 +2,55 @@
 
 from __future__ import annotations
 
+import os
+import re
 import select
 import shutil
 import sys
 import termios
 import time
 import tty
+from dataclasses import dataclass
 from typing import Any
 
 from ..config import DasteamConfig
-from ..msg.service import format_message_headline, format_status
+from ..msg.service import format_message_headline, stale_status_minutes
 from ..platform.metrics import HostMetrics, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, fmt_age, now_ts
+from ..util import StoreBusy, fmt_age, fmt_age_short, now_ts
+
+
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+
+def _visible_len(text: str) -> int:
+    return len(_ANSI_RE.sub("", text))
+
+
+def _pad(text: str, width: int) -> str:
+    """Left-align `text` in `width` visible columns."""
+    return text + " " * max(0, width - _visible_len(text))
 
 
 def _cut(text: str, width: int) -> str:
-    if width <= 4 or len(text) <= width:
+    """Cut `text` to `width` visible columns, ending in "~"; colour codes take no columns."""
+    if width <= 4 or _visible_len(text) <= width:
         return text
-    return text[: width - 1] + "~"
+    out: list[str] = []
+    seen = 0
+    pos = 0
+    while pos < len(text) and seen < width - 1:
+        m = _ANSI_RE.match(text, pos)
+        if m:
+            out.append(m.group())
+            pos = m.end()
+            continue
+        out.append(text[pos])
+        seen += 1
+        pos += 1
+    tail = RESET if "\033[" in text else ""
+    return "".join(out) + "~" + tail
 
 
 def _pack(segments: list[str], width: int) -> list[str]:
@@ -63,6 +92,99 @@ def _header(m: HostMetrics, width: int) -> list[str]:
     )
 
 
+RESET = "\033[0m"
+_COLORS = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "blue": "34", "cyan": "36"}
+
+
+@dataclass(frozen=True)
+class Style:
+    """How `top` draws indicators: single-column Unicode glyphs and/or ANSI colour.
+
+    Glyphs are all one column wide (no emoji, which many terminals draw two wide), so the
+    columns stay aligned. The plain style is the ASCII text output."""
+
+    glyphs: bool = False
+    color: bool = False
+
+    @classmethod
+    def detect(cls, stream: Any, plain: bool = False) -> "Style":
+        """Glyphs when the stream is UTF-8; colour on a terminal unless NO_COLOR or TERM=dumb."""
+        if plain:
+            return cls()
+        utf8 = "utf" in str(getattr(stream, "encoding", "") or "").lower()
+        tty_ = bool(getattr(stream, "isatty", lambda: False)())
+        color = tty_ and not os.environ.get("NO_COLOR") and os.environ.get("TERM", "") != "dumb"
+        return cls(glyphs=utf8, color=color)
+
+    def paint(self, text: str, *colors: str) -> str:
+        if not self.color or not text or not colors:
+            return text
+        return f"\033[{';'.join(_COLORS[c] for c in colors)}m{text}{RESET}"
+
+    def rule(self, width: int) -> str:
+        return self.paint(("─" if self.glyphs else "-") * width, "dim")
+
+    def title(self, text: str) -> str:
+        return self.paint(text, "bold")
+
+    def state(self, state: str) -> str:
+        """One roster state: a glyph or two letters, coloured by how reachable the member is."""
+        glyph, abbrev, color = _STATES.get(state, ("?", state[:2], ""))
+        return self.paint(glyph if self.glyphs else abbrev, *([color] if color else []))
+
+    def cache(self, cli: str, warm: bool, cli_w: int = 0) -> str:
+        """The CLI and its prompt cache; with glyphs the CLI is padded to `cli_w` so the marks align."""
+        if not self.glyphs:
+            return f"[{cli}/{'warm' if warm else 'cold'}]"
+        return f"{cli:<{cli_w}} " + self.paint("▴" if warm else "▾", "yellow" if warm else "blue")
+
+    def prio(self, prio: str) -> str:
+        if not self.glyphs:
+            return prio[:1]
+        glyph, color = {"high": ("↑", "red"), "low": ("↓", "dim")}.get(prio, ("·", ""))
+        return self.paint(glyph, *([color] if color else []))
+
+    def stale(self, minutes: int | None) -> str:
+        if minutes is None:
+            return ""
+        return self.paint(f"≥{minutes}m" if self.glyphs else f"[>= {minutes}m]", "yellow") + " "
+
+    def alert(self) -> str:
+        return self.paint("!", "red", "bold")
+
+    def pressure(self, line: str, level: str) -> str:
+        tag = f"[{level}]"
+        return line.replace(tag, self.paint(tag, "red" if level == "critical" else "yellow"))
+
+
+# Roster state -> (glyph, two-letter code, colour). Two letters keep the plain TEAM list narrow.
+_STATES = {
+    "listening": ("●", "li", "green"),
+    "alive": ("○", "al", "cyan"),
+    "silent": ("◌", "si", "red"),
+    "done": ("✓", "dn", "dim"),
+    "retired": ("✓", "rt", "dim"),
+}
+
+# Relative share of the screen rows for each list: jobs, team, alerts, messages.
+# Recent messages need only a few lines; they get more only when the other lists are short.
+SECTION_WEIGHTS = {"jobs": 6, "team": 12, "alerts": 3, "messages": 3}
+
+
+def _allocate_rows(demand: dict[str, int], weights: dict[str, int], budget: int) -> dict[str, int]:
+    """Split `budget` rows between sections in proportion to `weights`, never giving a section
+    more rows than it has items: rows a short section does not need go to the others. Every
+    section with items gets a row before any gets a second (in `weights` order)."""
+    alloc = {k: 0 for k in weights}
+    for _ in range(max(0, budget)):
+        open_ = [k for k in weights if alloc[k] < demand.get(k, 0)]
+        if not open_:
+            break
+        k = min(open_, key=lambda k: alloc[k] / weights[k])
+        alloc[k] += 1
+    return alloc
+
+
 def render_frame(
     store: LocalStore | RemoteStore,
     config: DasteamConfig,
@@ -71,23 +193,42 @@ def render_frame(
     queue_name: str | None = None,
     topics: list[str] | None = None,
     include_all: bool = False,
+    style: Style | None = None,
 ) -> str:
+    st = style or Style()
     term = shutil.get_terminal_size(fallback=(110, 36))
     w, h = term.columns, term.lines
     # Name columns fit their content, up to a share of the terminal width.
     name_max = max(12, w // 4)
     m = sampler.sample(0.0)
-    lines: list[str] = []
+    now = now_ts()
+    header = _header(m, w)
 
-    lines.extend(_header(m, w))
-    lines.append("-" * min(w, 120))
+    # Gather every list first, then size the lists to the terminal height.
+    jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=max(50, h))
+    roster = store.who(topic=topics[0] if topics and len(topics) == 1 else None, include_all=include_all)
+    alerts = store.list_alerts(open_only=True, limit=max(50, h), topics=topics)
+    msgs = store.recent_messages(topics=topics, limit=max(8, h))
+
+    # Fixed lines: header, rule, QUEUE title, blank + TEAM title, blank + ALERTS title (if any),
+    # blank + MESSAGES title. The frame uses h - 1 lines, leaving the cursor line free.
+    fixed = len(header) + 1 + 1 + 2 + (2 if alerts else 0) + 2
+    rows = _allocate_rows(
+        {"jobs": len(jobs), "team": len(roster), "alerts": len(alerts), "messages": len(msgs)},
+        SECTION_WEIGHTS,
+        h - 1 - fixed,
+    )
+    # A cut job list spends its last row on the "+N more" line.
+    n_jobs = rows["jobs"] if rows["jobs"] >= len(jobs) else max(0, rows["jobs"] - 1)
+
+    lines: list[str] = []
+    lines.extend(st.pressure(ln, m.pressure_level) for ln in header)
+    lines.append(st.rule(min(w, 120)))
 
     # Queue section
-    now = now_ts()
-    jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=50)
     running_n = sum(sum(1 for s in j["shards"] if s["state"] == "running") for j in jobs)
     queued_n = sum(sum(1 for s in j["shards"] if s["state"] == "ready") for j in jobs)
-    lines.append(f"QUEUE ({queue_name or 'all'}): {len(jobs)} active jobs | {running_n} running, {queued_n} ready")
+    lines.append(st.title(f"QUEUE ({queue_name or 'all'}):") + f" {len(jobs)} active jobs | {running_n} running, {queued_n} ready")
 
     # Live per-job CPU% (prefer dispatcher EMA in last_tick; fallback to running shards' cpu_s/elapsed)
     job_cpu_cores: dict[str, float] = {}
@@ -116,7 +257,7 @@ def render_frame(
         ranked_jobs.append((cpu_pct, len(run_s), float(j["created_at"]), j, run_s))
 
     ranked_jobs.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    shown_jobs = ranked_jobs[:6]
+    shown_jobs = ranked_jobs[:n_jobs]
     if shown_jobs:
         who_w = min(name_max, max(len(str(item[3]["who"])) for item in shown_jobs))
         # <priority> r<running shards> s<done shards>/<total shards>
@@ -132,44 +273,45 @@ def render_frame(
             age = fmt_age(now - float(j["created_at"]))
             who_s = _cut(str(j["who"]), who_w)
             lines.append(
-                f"  {cpu_pct:4.0f}% {j['prio'][0]} {run_str:<{run_w}} {sh_s:<{shards_w}} "
+                f"  {cpu_pct:4.0f}% {st.prio(j['prio'])} {run_str:<{run_w}} {sh_s:<{shards_w}} "
                 f"{who_s:<{who_w}} {peak:5.1f}G {age:>5}  {j['label']}"
             )
-    if len(jobs) > 6:
-        lines.append(f"  ... +{len(jobs) - 6} more active jobs")
+    if rows["jobs"] and len(jobs) > n_jobs:
+        lines.append(f"  ... +{len(jobs) - n_jobs} more active jobs")
 
     # Roster section (aligned dynamic columns)
-    roster = store.who(topic=topics[0] if topics and len(topics) == 1 else None, include_all=include_all)
+    shown_roster = roster[: rows["team"]]
     lines.append("")
-    lines.append(f"TEAM ({len(roster)} shown):")
-    shown_roster = roster[:12]
+    lines.append(st.title(f"TEAM ({len(shown_roster)}/{len(roster)} shown):" if len(shown_roster) < len(roster)
+                          else f"TEAM ({len(roster)} shown):"))
     if shown_roster:
         names = [("  " if r.get("parent") else "") + str(r["agent"]) for r in shown_roster]  # sub-agents indented
         name_w = min(name_max, max(len(n) for n in names))
-        states = [str(r["state"]) for r in shown_roster]
-        state_w = max(len(st) for st in states)
-        tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in shown_roster]
-        tag_w = max(len(t) for t in tags)
-        for r, name, st, tag in zip(shown_roster, names, states, tags):
+        # Indicators are padded by their plain width: colour codes take no columns.
+        states = [st.state(str(r["state"])) for r in shown_roster]
+        state_w = max(_visible_len(x) for x in states)
+        cli_w = max(len(str(r["cli"])) for r in shown_roster)
+        tags = [st.cache(str(r["cli"]), bool(r["cache_warm"]), cli_w) for r in shown_roster]
+        tag_w = max(_visible_len(t) for t in tags)
+        for r, name, state_s, tag in zip(shown_roster, names, states, tags):
             agent_s = _cut(name, name_w)
             lines.append(
-                f"  {agent_s:<{name_w}} {fmt_age(r['age_s']):>5}  {st:<{state_w}} "
-                f"{tag:<{tag_w}}  {format_status(r, now_ts())}"
+                f"  {agent_s:<{name_w}} {fmt_age_short(r['age_s']):>4} {_pad(state_s, state_w)} "
+                f"{_pad(tag, tag_w)}  {st.stale(stale_status_minutes(r, now))}{r['status']}".rstrip()
             )
 
     # Open alerts
-    alerts = store.list_alerts(open_only=True, limit=3, topics=topics)
     if alerts:
         lines.append("")
-        lines.append(f"ALERTS ({len(alerts)} open):")
-        for a in alerts:
-            lines.append(f"  !#{a['id']} [{a['kind']}] {a['detail']}")
+        lines.append(st.title(f"ALERTS ({len(alerts)} open):"))
+        for a in alerts[: rows["alerts"]]:
+            lines.append(f"  {st.alert()}#{a['id']} [{a['kind']}] {a['detail']}")
 
-    # Recent messages
-    msgs = store.recent_messages(topics=topics, limit=8)
+    # Recent messages (oldest first from the store): the newest that fit, newest on top
+    shown_msgs = list(reversed(msgs[-rows["messages"]:])) if rows["messages"] else []
     lines.append("")
-    lines.append(f"RECENT MESSAGES ({len(msgs)}):")
-    for msg in reversed(msgs):
+    lines.append(st.title(f"RECENT MESSAGES ({len(shown_msgs)}):"))
+    for msg in shown_msgs:
         lines.append("  " + format_message_headline(msg, config.timezone))
 
     clipped = [_cut(ln, w) for ln in lines[: max(10, h - 1)]]
@@ -202,7 +344,9 @@ def run_top(
     queue_name: str | None = None,
     topics: list[str] | None = None,
     include_all: bool = False,
+    plain: bool = False,
 ) -> int:
+    style = Style.detect(sys.stdout, plain=plain)
     sampler = HostSampler()
     sampler.sample(0.15)
     is_tty = sys.stdout.isatty()
@@ -223,7 +367,8 @@ def run_top(
         while True:
             try:
                 frame = render_frame(
-                    store, config, sampler, queue_name=queue_name, topics=topics, include_all=include_all
+                    store, config, sampler, queue_name=queue_name, topics=topics, include_all=include_all,
+                    style=style,
                 )
             except StoreBusy as e:
                 if once:

@@ -94,6 +94,15 @@ def fmt_ts(ts: float | None, tz_name: str | None = None, *, include_date: bool =
     return dt.strftime("%H:%M %Z")
 
 
+def fmt_age_short(seconds: float) -> str:
+    """An age in at most 4 characters: 59s, 99m, 99h, 999d."""
+    seconds = max(0.0, seconds)
+    for unit, size, top in (("s", 1, 60), ("m", 60, 100), ("h", 3600, 100)):
+        if seconds < size * top:
+            return f"{int(seconds // size)}{unit}"
+    return f"{min(999, int(seconds // 86400))}d"
+
+
 def fmt_age(seconds: float) -> str:
     if seconds < 0:
         seconds = 0

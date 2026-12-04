@@ -154,6 +154,7 @@ def single_shard_manifest(
     long_reason: str | None = None,
     timeout_s: float | None = None,
     mem_cap_gib: float | None = None,
+    mem_gib: float | None = None,
     pools: dict[str, int] | None = None,
     env: dict[str, str] | None = None,
     label: str = "",
@@ -185,6 +186,8 @@ def single_shard_manifest(
         shard["timeout_s"] = float(timeout_s)
     if mem_cap_gib is not None:
         shard["mem_cap_gib"] = float(mem_cap_gib)
+    if mem_gib is not None:
+        shard["mem_gib"] = float(mem_gib)
     if pools:
         shard["pools"] = dict(pools)
     if env:
@@ -334,6 +337,17 @@ def validate_manifest(
                     f"{qcfg.max_shard_mem_cap_gib:g} GiB"
                 )
 
+        mem_decl = merged.get("mem_gib")
+        if mem_decl is not None:
+            mem_decl = float(mem_decl)
+            if not math.isfinite(mem_decl) or mem_decl <= 0:
+                raise UsageError(f"shard {sid}: mem_gib must be positive")
+            if mem_decl > qcfg.max_shard_mem_cap_gib:
+                raise UsageError(
+                    f"shard {sid}: mem_gib={mem_decl:g} exceeds queue ceiling "
+                    f"{qcfg.max_shard_mem_cap_gib:g} GiB"
+                )
+
         pools_raw = merged.get("pools") or {}
         if not isinstance(pools_raw, dict):
             raise UsageError(f"shard {sid}: 'pools' must be a mapping of pool_name -> count")
@@ -392,6 +406,7 @@ def validate_manifest(
             "long": long_reason,
             "timeout_s": timeout_s,
             "mem_cap_gib": mem_cap,
+            "mem_gib": mem_decl,
             "pools": pools,
             "env": shard_env,
             "label": str(merged.get("label") or sid),

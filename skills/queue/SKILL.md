@@ -38,7 +38,9 @@ Route every non-trivial build, test suite, benchmark, or verification run throug
   ]
 }
 ```
-- Memory is learned automatically from measured private footprint (do not guess RAM).
+- **Low priority never holds others:** a `--prio low` shard that does not fit just waits for room.
+- **Name the submitter:** a job without one is rejected. Pass `--who <Name>` unless the shell is a joined `msg` session (or sets `QUEUE_WHO` / `DASTEAM_AS`).
+- **Memory:** learned from measured private footprint. If you know a shard needs less than history suggests, declare it (`--mem <GiB>`, manifest `mem_gib`): admission reserves the lower of the two. Growing past it is allowed; only when the host runs short is the furthest overshooter killed (or at the 24 GiB ceiling). Do not declare what you have not measured.
 - Need a quiet machine for a benchmark? Request `"pools": {"exclusive": 1}` — never place the queue on `HOLD` without owner approval.
 
 ## 2. Work outside `queue` (portable macOS + Linux)

@@ -97,6 +97,7 @@ def build_parser() -> StrictMetaParser:
     pt.add_argument("--queue")
     pt.add_argument("--topic", action="append")
     pt.add_argument("--all", action="store_true")
+    pt.add_argument("--plain", action="store_true", help="ASCII text: no Unicode glyphs or colour")
 
     # sql (read-only escape hatch)
     psq = sub.add_parser("sql", help="run a read-only SQL query against state.db")
@@ -226,6 +227,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 queue_name=args.queue,
                 topics=args.topic,
                 include_all=args.all,
+                plain=args.plain,
             )
 
         if args.cmd == "sql":
