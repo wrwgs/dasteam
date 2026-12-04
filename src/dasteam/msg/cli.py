@@ -14,13 +14,19 @@ from ..config import DasteamConfig, load_config
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import (
+    EX_UNAVAILABLE,
     EX_USAGE,
+    ServiceUnavailable,
+    VALID_ROLES,
+    VALID_TASK_KINDS,
+    VALID_TASK_STATES,
     UsageError,
     fmt_age,
     fmt_ts,
     now_ts,
     parse_duration,
 )
+from ..daemon.github import parse_pr_ref, require_poller
 from .service import (
     export_topic_markdown,
     format_delivery_batch,
@@ -151,6 +157,20 @@ def _add_global_options_to_subcommands(p: argparse.ArgumentParser) -> None:
                 _add_global_options_to_subcommands(sp)
 
 
+def _pr_ref(ref: str | None) -> str | None:
+    """A pull request reference as tasks store it: `owner/name#N` (lowercase)."""
+    if not ref:
+        return None
+    repo, number = parse_pr_ref(ref)
+    return f"{repo}#{number}"
+
+
+def _task_line(t: dict[str, Any]) -> str:
+    kind = "" if t["kind"] == "task" else f"{t['kind']}: "
+    pr = f"  ({t['pr']})" if t.get("pr") else ""
+    return f"#{t['id']} [{t['state']:<11} {t['priority']:<6}] {t['owner_disp'] or '-':<14} {kind}{t['title']}{pr}"
+
+
 def build_parser() -> StrictParser:
     p = StrictParser(prog="msg", description="dasteam compact agent mailbox")
     _add_global_options(p)
@@ -174,7 +194,8 @@ def build_parser() -> StrictParser:
 
     # join
     pj = sub.add_parser("join", help="register session identity & topics")
-    pj.add_argument("--role", choices=("member", "manager"), default="member")
+    pj.add_argument("--role", choices=VALID_ROLES, default="member",
+                    help="only manager changes behaviour (other teams' mail); the rest label what you do")
     pj.add_argument("--subagent", action="store_true", help="assert a sub-agent name (<member>.<name>)")
     pj.add_argument("--subagent-id", help="the CLI's sub-agent id (from the SubagentStart notice)")
     pj.add_argument("--proxy", action="store_true", help="sub-agent cannot listen: also deliver its mail to the parent")
@@ -261,22 +282,46 @@ def build_parser() -> StrictParser:
     # task
     ptk = sub.add_parser("task", help="structured task ownership board")
     ptk_sub = ptk.add_subparsers(dest="task_cmd", required=True)
-    ptka = ptk_sub.add_parser("add", help="assign task")
-    ptka.add_argument("--to", required=True, help="task owner")
+    ptka = ptk_sub.add_parser("add", help="assign a task, or put one in the backlog (no --to)")
+    ptka.add_argument("--to", help="task owner (omit: the task goes to the backlog)")
     ptka.add_argument("--title", required=True)
+    ptka.add_argument("--kind", choices=VALID_TASK_KINDS, default="task")
     ptka.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
+    ptka.add_argument("--pr", help="pull request URL or owner/name#N; its merge (if watched) marks the task done")
     ptka.add_argument("--ack-min", type=float, default=10.0)
     ptka.add_argument("--summary", default="")
     ptka.add_argument("--no-notify", action="store_true")
-    ptku = ptk_sub.add_parser("update", help="update task state/owner")
+    ptku = ptk_sub.add_parser("update", help="change a task; --owner on a backlog task assigns it")
     ptku.add_argument("task_id", type=int)
-    ptku.add_argument("--state", choices=("assigned", "acked", "in_progress", "blocked", "done", "cancelled"))
+    ptku.add_argument("--state", choices=VALID_TASK_STATES)
     ptku.add_argument("--owner")
+    ptku.add_argument("--kind", choices=VALID_TASK_KINDS)
+    ptku.add_argument("--prio", choices=("high", "medium", "low"))
+    ptku.add_argument("--title")
+    ptku.add_argument("--pr", help="link a pull request (URL or owner/name#N)")
+    ptku.add_argument("--no-pr", action="store_true", help="remove the pull request link")
     ptku.add_argument("--summary")
+    ptku.add_argument("--ack-min", type=float, default=10.0, help="ACK deadline when this assigns the task")
     ptkl = ptk_sub.add_parser("list", help="list tasks")
     ptkl.add_argument("--owner")
     ptkl.add_argument("--assigner")
-    ptkl.add_argument("--state", default="open", help="open|unacked|all|assigned|acked|in_progress|blocked|done")
+    ptkl.add_argument("--kind", choices=VALID_TASK_KINDS)
+    ptkl.add_argument("--state", default="open", help="open|unacked|backlog|all|assigned|acked|in_progress|blocked|done|cancelled (comma-separated)")
+    ptks = ptk_sub.add_parser("show", help="a task with its history")
+    ptks.add_argument("task_id", type=int)
+
+    # pr (GitHub pull request watches, polled by `dasteam monitor`)
+    ppr = sub.add_parser("pr", help="mail on GitHub pull request changes (no polling by you)")
+    ppr_sub = ppr.add_subparsers(dest="pr_cmd", required=True)
+    pprw = ppr_sub.add_parser("watch", help="mail on state, push, conflict, CI result and reviews")
+    pprw.add_argument("ref", nargs="+", help="pull request URL or owner/name#N")
+    pprw.add_argument("--notify", help="member to mail (default: you)")
+    ppru = ppr_sub.add_parser("unwatch", help="stop watching")
+    ppru.add_argument("ref", nargs="+", help="pull request URL or owner/name#N")
+    ppru.add_argument("--notify", help="member whose watch to remove (default: you)")
+    ppru.add_argument("--everyone", action="store_true", help="remove every member's watch of it")
+    pprl = ppr_sub.add_parser("list", help="list watches")
+    pprl.add_argument("--all", action="store_true", help="every member's watches, not only yours")
 
     # who
     pwh = sub.add_parser("who", help="active team roster & listener status")
@@ -658,39 +703,98 @@ def run_cli(argv: list[str] | None = None) -> int:
                     ack_minutes=args.ack_min,
                     summary=args.summary,
                     notify=not args.no_notify,
+                    kind=args.kind,
+                    pr=_pr_ref(args.pr),
                 )
                 if args.json:
                     _emit_json(res)
                 else:
                     msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
-                    print(f"task #{res['id']} -> {res['owner_disp']} [{res['priority']}]{msg_s}")
+                    who_s = res["owner_disp"] or "backlog"
+                    print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}]{msg_s}")
                 return 0
             if args.task_cmd == "update":
+                if args.pr and args.no_pr:
+                    raise UsageError("use --pr or --no-pr, not both")
+                agent, _, _, _ = _resolve_identity(store, config, args, require_agent=False, require_topic=False)
                 res = store.update_task(
                     task_id=args.task_id,
                     state=args.state,
                     owner=args.owner,
                     summary=args.summary,
+                    kind=args.kind,
+                    priority=args.prio,
+                    title=args.title,
+                    pr="" if args.no_pr else _pr_ref(args.pr),
+                    actor=agent,
+                    ack_minutes=args.ack_min,
                 )
                 if args.json:
                     _emit_json(res)
                 else:
-                    print(f"task #{res['id']} [{res['state']}] owner={res['owner_disp']}")
+                    msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
+                    print(f"task #{res['id']} [{res['state']}] owner={res['owner_disp'] or '-'}{msg_s}")
                 return 0
             if args.task_cmd == "list":
                 topic = args.topic[0] if args.topic else None
-                states = None if args.state == "all" else [s.strip() for s in args.state.split(",")]
+                states = None if args.state == "all" else [x.strip() for x in args.state.split(",")]
                 rows = store.list_tasks(
-                    topic=topic, owner=args.owner, assigner=args.assigner, states=states
+                    topic=topic, owner=args.owner, assigner=args.assigner, states=states, kind=args.kind
                 )
                 if args.json:
                     _emit_json(rows)
                 else:
                     for t in rows:
-                        print(
-                            f"#{t['id']} [{t['state']:<11} {t['priority']:<6}] "
-                            f"{t['owner_disp']:<14} {t['title']}"
-                        )
+                        print(_task_line(t))
+                return 0
+            if args.task_cmd == "show":
+                t = store.get_task(task_id=args.task_id)
+                if args.json:
+                    _emit_json(t)
+                else:
+                    print(_task_line(t))
+                    print(f"  topic {t['topic']}, by {t['assigner_disp']}" + (f", PR {t['pr']}" if t.get("pr") else ""))
+                    if t["summary"]:
+                        print(f"  {t['summary']}")
+                    for e in t["events"]:
+                        print(f"  {fmt_ts(e['at'], config.timezone)} {e['actor']}: {e['change']}")
+                return 0
+
+        if cmd == "pr":
+            if args.pr_cmd == "watch":
+                agent, topics, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=True)
+                target = args.notify or agent or ""
+                refs = [parse_pr_ref(ref) for ref in args.ref]
+                require_poller(store)
+                for repo, number in refs:
+                    w = store.add_pr_watch(repo=repo, number=number, agent=target, topic=topics[0])
+                    if args.json:
+                        _emit_json(w)
+                    else:
+                        print(f"watching {w['repo']}#{w['number']} for {w['agent_disp']} in {w['topic']}")
+                return 0
+            if args.pr_cmd == "unwatch":
+                agent = None
+                if not args.everyone:
+                    agent, _, _, _ = _resolve_identity(store, config, args, require_agent=not args.notify, require_topic=False)
+                    agent = args.notify or agent
+                n = 0
+                for ref in args.ref:
+                    repo, number = parse_pr_ref(ref)
+                    n += store.remove_pr_watch(repo=repo, number=number, agent=agent)
+                print(json.dumps({"removed": n}) if args.json else f"removed {n} watch(es)")
+                return 0
+            if args.pr_cmd == "list":
+                agent = None
+                if not args.all:
+                    agent, _, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=False)
+                rows = store.list_pr_watches(agent=agent)
+                if args.json:
+                    _emit_json(rows)
+                else:
+                    for w in rows:
+                        polled = "never polled" if not w["polled_at"] else f"polled {fmt_age(now_ts() - w['polled_at'])} ago"
+                        print(f"{w['repo']}#{w['number']:<6} {w['agent_disp']:<16} {w['topic']:<14} {polled}")
                 return 0
 
         if cmd == "who":
@@ -759,6 +863,9 @@ def run_cli(argv: list[str] | None = None) -> int:
     except UsageError as e:
         print(f"msg: {e}", file=sys.stderr)
         return EX_USAGE
+    except ServiceUnavailable as e:
+        print(f"msg: {e}", file=sys.stderr)
+        return EX_UNAVAILABLE
     return 0
 
 

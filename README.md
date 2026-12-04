@@ -35,7 +35,7 @@ queue serve &                                          # job queue for builds/te
 ```
 Optional extras:
 ```bash
-dasteam monitor --manager Hermes --topic perf-sprint & # non-LLM SLA/ACK/stall/memory monitor
+dasteam monitor --manager Hermes --topic perf-sprint & # non-LLM SLA/ACK/stall/memory monitor (incl. idle shards); polls watched PRs
 dasteam top                                            # live dashboard
 ```
 No project configuration is needed up front. As work recurs, agents author a `queue.toml` in your repo (you can also ask the lead to set one up). It defines the project's builds and tests as a dependency graph of named recipes, so agents run a whole workflow in one call (`queue run build`) that the queue can safely parallelize across the team.
@@ -87,8 +87,8 @@ claude "You are Athens and the manager on the team on topic solver."
 claude "You are Loki and the manager on the team on topic frontend."
 ```
 - **Names:** use distinct agent names across teams, so that `dasteam top` and `queue list` stay readable.
-- **Managers:** only the manager joins with `--role manager`; a lead joins as a plain member. Mail from other teams goes to every active manager of a team, so keep at least one joined while the team runs.
-- **Monitor:** run one `dasteam monitor --manager <Name> --topic <topic>` per team.
+- **Managers:** only the manager joins with `--role manager`; a lead joins with `--role lead`, which behaves like a member. Mail from other teams goes to every active manager of a team, so keep at least one joined while the team runs.
+- **Monitor:** run a single `dasteam monitor --manager <Name> --topic <topic>` for all teams: each team's alerts (dead listeners, stalled jobs) go to its own managers; machine-wide ones (memory, dispatcher) to the monitor's manager.
 
 ### Talking across teams
 Agents stay in their own topic and use the team-to-team channel:
@@ -107,7 +107,16 @@ To you, this means one rule: ask your own team's manager to pass things on ("ask
 - Pass `--team <topic>` to `queue run` and `queue submit`. The queue shares capacity fairly between teams first, then by priority class and member. Jobs without it all count as one team, `default`.
 - There is one dispatcher and one `config.toml`: restarting the dispatcher or changing a limit affects every team, so let one manager do it and tell the others.
 - Scratch trees, caches and disk are shared too. Each team removes only what it created.
-- `dasteam top --topic <topic>` shows one team's members, messages and alerts next to the whole queue; `dasteam alerts --topic <topic>` lists its alerts. Machine-wide alerts (memory, queue) show for every team.
+- `dasteam top`'s QUEUE line splits the used memory into the queue's running shards, its services (a shared compile server with the compilers it runs) and the rest (agents, editors, everything outside the queue).
+- `dasteam top --topic <topic>` shows one team's members (each marked by role: `★` lead, `◆` manager, `·` developer, `◇` reviewer, `▫` operator; no mark for a plain member), messages and alerts next to the whole queue; `dasteam alerts --topic <topic>` lists its alerts. Machine-wide alerts (memory, queue) show for every team.
+
+## GitHub Pull Requests (optional)
+
+Agents can wait on a pull request without polling it: `msg pr watch <PR URL>` mails the agent when the PR is merged, closed, reopened, marked ready or draft, pushed, gets a merge conflict or a review (including bots such as Cursor Bugbot), or when a check fails (marked required or optional) or all required checks pass. A merged or closed PR ends the watch.
+
+- **Setup:** run `dasteam monitor` where `gh` is logged in (`gh auth login`) or `GH_TOKEN` is set. The monitor checks this once at start and warns if there is no token; log in and restart it. One monitor serves every team on the same state directory, polling each watched PR every 30 seconds with conditional requests that do not count against GitHub's rate limit.
+- **Without it:** `msg pr watch` is refused with the reason, and agents check their PRs themselves at their natural steps.
+- `msg pr list --all` shows every watch and when it was last polled. `dasteam top` lists the watched PRs under the queue: bold numbers for ready PRs, grey ones with `ᵈ` for drafts, a green `✓` when all required checks passed, a red `✗` when one failed, a yellow `…` while they are pending, `↓` when stacked on another PR; each number links to its PR.
 
 ## Operating Tips
 
@@ -137,6 +146,8 @@ msg send --re 7 "Yes, until Friday"       # a reply to team mail returns to the 
 msg ack 1 "on it"                          # non-waking receipt + task acceptance
 msg search "memory" --since 24h            # FTS5 search
 msg task add --to Bob --title "Fix parser" --prio high
+msg task add --kind bug --title "Flaky e2e test"   # no --to: goes to the backlog
+msg pr watch https://github.com/org/repo/pull/42   # mail on merge/close, push, conflict, review, check failed, required checks passed
 ```
 
 ### Job queue (`queue`)

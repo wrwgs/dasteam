@@ -16,7 +16,7 @@ from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
 from ..platform.containment import ContainmentBackend, select_containment_backend
-from ..platform.metrics import HostSampler, boot_id
+from ..platform.metrics import HostSampler, boot_id, named_tree_private_gib, process_table
 from ..store.db import LocalStore
 from ..util import StoreBusy, atomic_write_text, now_ts
 from .graph import QueueGraph
@@ -35,6 +35,25 @@ from .scheduler import (
 )
 
 
+
+# A managed service found not running is started again at most this often.
+SERVICE_RESTART_S = 60.0
+
+# Below this many cores (EMA) a running shard counts as idle: no progress, whatever it waits on.
+STALL_CORES = 0.02
+
+
+def track_idle(
+    idle_since: dict[tuple[str, str], float], key: tuple[str, str], ema: float, elapsed: float, ramp_s: float, now: float
+) -> bool:
+    """Record whether a running shard is idle and return it. Idle starts at the first tick
+    after its ramp with an EMA below STALL_CORES and ends at the first tick above it."""
+    if elapsed >= ramp_s and ema < STALL_CORES:
+        idle_since.setdefault(key, now)
+        return True
+    idle_since.pop(key, None)
+    return False
+
 class Dispatcher:
     def __init__(
         self,
@@ -51,6 +70,23 @@ class Dispatcher:
         self.qcfg: QueueConfig = config.queue_config(queue_name)
         self.graph = graph
         self.containment = containment or select_containment_backend()
+        # Shared services by name -> their process names: the project's declared services
+        # (their `procs`, by default their command's name) and the queue config's `services`
+        # (running outside the queue). No shard owns them (see ContainmentBackend.shared_services).
+        # Managed services (started and kept running by `queue serve`): the project's, then
+        # the queue config's (machine-wide), the latter winning on a name clash.
+        self._managed: dict[str, dict[str, Any]] = {**(graph.services if graph else {}), **self.qcfg.managed_services}
+        self._service_started_at: dict[str, float] = {}
+        self._service_names: dict[str, set[str]] = {}
+        for sname, sspec in self._managed.items():
+            cmd = list(sspec.get("cmd") or [])
+            names = set(sspec.get("procs") or ([os.path.basename(str(cmd[0]))] if cmd else []))
+            if names:
+                self._service_names[sname] = names
+        for name in self.qcfg.services:
+            if not any(name in names for names in self._service_names.values()):
+                self._service_names[name] = {name}
+        self.containment.shared_services = frozenset(n for names in self._service_names.values() for n in names)
         self.sampler = HostSampler()
         self.attempts_dir = config.home / "attempts" / queue_name
         self.logs_dir = config.logs_dir / queue_name
@@ -61,6 +97,8 @@ class Dispatcher:
         self._runner_procs: list[subprocess.Popen[Any]] = []
         self._live_cpu_prev: dict[tuple[str, str], tuple[float, float, dict[int, float] | None]] = {}
         self._live_cpu_ema: dict[tuple[str, str], float] = {}
+        # Since when each running shard has used next to no CPU (after its ramp); see track_idle.
+        self._idle_since: dict[tuple[str, str], float] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
         self._thrash_streak = 0
         self._stop = False
@@ -110,32 +148,57 @@ class Dispatcher:
                 pass
             self._lock_fh = None
 
+    def _start_service(self, sname: str, sspec: dict[str, Any]) -> bool:
+        """Run a managed service's start command outside every shard; True if it ran."""
+        cmd = [str(c) for c in (sspec.get("cmd") or [])]
+        if not cmd:
+            return False
+        env = dict(os.environ)
+        for k in (self.graph.dispatcher_unset_env() if self.graph else []):
+            env.pop(k, None)
+        for k, v in (sspec.get("env") or {}).items():
+            env[str(k)] = str(v)
+        self._service_started_at[sname] = time.time()
+        try:
+            subprocess.run(
+                cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, timeout=10.0, check=False,
+            )
+            return True
+        except Exception:
+            return False
+
     def _start_managed_services(self) -> None:
-        """Start optional project-declared services (e.g. untagged sccache) outside shard containment."""
-        if not self.graph:
-            return
-        for sname, sspec in self.graph.services.items():
-            cmd = list(sspec.get("cmd") or [])
-            if not cmd:
+        """Start the managed services (project-declared and queue-config ones) outside shard containment."""
+        for sname, sspec in self._managed.items():
+            if not self._start_service(sname, sspec) and not sspec.get("optional", True):
+                raise RuntimeError(f"failed to start required queue service {sname!r}")
+
+    def _ensure_services(self, table: list[tuple[int, int, int, str]], shard_pgids: set[int], now: float) -> None:
+        """Start a managed service again when no process of it runs outside the shards (a
+        shard's clients of the same name do not count), at most once a minute, with an alert."""
+        for sname, sspec in self._managed.items():
+            names = self._service_names.get(sname)
+            if not names or now - self._service_started_at.get(sname, 0.0) < SERVICE_RESTART_S:
                 continue
-            env = dict(os.environ)
-            for k in self.graph.dispatcher_unset_env():
-                env.pop(k, None)
-            for k, v in (sspec.get("env") or {}).items():
-                env[str(k)] = str(v)
-            try:
-                subprocess.run(
-                    cmd,
-                    env=env,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                    timeout=10.0,
-                    check=False,
-                )
-            except Exception:
-                if not sspec.get("optional", True):
-                    raise RuntimeError(f"failed to start required queue service {sname!r}")
+            want = {n[:15] for n in names}
+            if any(comm[:15] in want and pgid not in shard_pgids for _, _, pgid, comm in table):
+                continue
+            self._start_service(sname, sspec)
+            self.store.create_alert(
+                kind="service_restarted",
+                dedup_key=f"service_restarted:{self.queue_name}:{sname}:{int(now // 600)}",
+                detail=f"queue {self.queue_name!r}: service {sname!r} was not running; started it again",
+            )
+
+    def _services_mem_gib(self, table: list[tuple[int, int, int, str]], shard_pgids: set[int]) -> dict[str, float]:
+        """Current private memory of each shared service with everything it runs (a compile
+        server's compilers count here, not in any shard). Processes inside running shards are
+        skipped, since a service's clients run there under the same name."""
+        return {
+            sname: round(named_tree_private_gib(names, exclude_pgids=shard_pgids, table=table), 3)
+            for sname, names in self._service_names.items()
+        }
 
     def _attempt_paths(self, job_id: str, shard_id: str, attempt_n: int) -> tuple[Path, Path, Path, Path]:
         safe_sh = "".join(c if c.isalnum() or c in "-_." else "_" for c in shard_id)
@@ -292,6 +355,9 @@ class Dispatcher:
         running_views: list[RunningShardView] = []
         queue_busy_cores = 0.0
         job_cpu_cores: dict[str, float] = {}
+        stalled: list[dict[str, Any]] = []  # running shards using next to no CPU, for the monitor
+        job_mem_gib: dict[str, float] = {}  # current private memory of each job's running shards
+        shard_pgids: set[int] = set()
         # What the host-wide memory kill below needs to find a running shard's processes. The
         # unit alone is enough for cgroups, but the POSIX backend needs the pid and pgid.
         kill_targets: dict[tuple[str, str], tuple[dict[str, Any], int | None, int | None]] = {}
@@ -475,7 +541,17 @@ class Dispatcher:
                 self._live_cpu_prev[key] = (now, st.cpu_s, st.pid_cpu_s)
                 self._live_cpu_ema[key] = ema
 
+                job_mem_gib[job["id"]] = job_mem_gib.get(job["id"], 0.0) + st.mem_gib
+                if sh.get("attempt_pgid"):
+                    shard_pgids.add(int(sh["attempt_pgid"]))
                 elapsed = now - started_at
+                if track_idle(self._idle_since, key, ema, elapsed, self.qcfg.ramp_s, now):
+                    stalled.append({
+                        "job_id": job["id"], "shard_id": sid, "who": job["who"],
+                        "team": job.get("team", "default"), "label": str(job.get("label") or ""),
+                        "idle_since": self._idle_since[key], "mem_gib": round(st.mem_gib, 2),
+                        "bound_gib": round(bound_gib, 2),
+                    })
                 counted_cores = (
                     ema if elapsed >= self.qcfg.ramp_s else history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
                 )
@@ -619,6 +695,9 @@ class Dispatcher:
             self.store.update_job_state(job_id=jid, shards=upd)
 
         self.store.set_queue_meta(self.queue_name, "accounts", accounts.to_dict())
+        table = process_table() if self._service_names else []
+        if not drain:
+            self._ensure_services(table, shard_pgids, now)
         tick_summary = {
             "t": now,
             "running_shards": len(running_views) + (0 if drain else len(plan_res.starts)),
@@ -631,7 +710,14 @@ class Dispatcher:
             "hold": bool(hold_allow is not None),
             "containment": self.containment.name,
             "job_cpu_cores": {k: round(v, 3) for k, v in job_cpu_cores.items()},
+            "stalled": stalled,
+            "job_mem_gib": {k: round(v, 3) for k, v in job_mem_gib.items()},
+            "services_mem_gib": self._services_mem_gib(table, shard_pgids),
         }
+        # Forget shards that are no longer running.
+        live = {(x["job_id"], x["shard_id"]) for x in stalled}
+        for k in [k for k in self._idle_since if k not in live]:
+            del self._idle_since[k]
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
         return tick_summary
 

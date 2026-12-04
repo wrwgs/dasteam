@@ -1,0 +1,369 @@
+"""GitHub pull request watches: polling with ETags, events, delivery, monitor and CLI."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from dasteam.config import load_config
+from dasteam.daemon.github import GitHubClient, GitHubError, GitHubWatcher, parse_pr_ref
+from dasteam.daemon.monitor import TeamMonitor
+from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.store.db import LocalStore
+from dasteam.util import EX_UNAVAILABLE, UsageError
+
+
+class FakeGitHub:
+    """One pull request; answers `304` when the caller's ETag matches the current body."""
+
+    def __init__(self) -> None:
+        self.pr: dict[str, Any] = {
+            "state": "open", "merged": False, "draft": True, "head": {"sha": "a" * 40},
+            "base": {"ref": "main"}, "mergeable_state": "clean", "title": "Add things",
+        }
+        self.reviews: list[dict[str, Any]] = []
+        self.runs: dict[str, list[dict[str, Any]]] = {}
+        self.statuses: dict[str, list[dict[str, Any]]] = {}
+        self.required: list[str] = []  # branch protection
+        self.ruleset_required: list[str] = []
+        self.rules_error: int | None = None
+        self.calls: list[tuple[str, int]] = []
+        self.fail: Exception | None = None
+
+    def body(self, path: str) -> Any:
+        base, _, query = path.partition("?")
+        params = dict(kv.split("=") for kv in query.split("&") if kv)
+        page, size = int(params.get("page", 1)), int(params.get("per_page", 30))
+        window = slice((page - 1) * size, page * size)
+        if base == "/repos/o/r/pulls/7":
+            return self.pr
+        if base == "/repos/o/r/pulls/7/reviews":
+            return self.reviews[window]
+        if base.startswith("/repos/o/r/commits/") and base.endswith("/check-runs"):
+            runs = self.runs.get(base.split("/")[5], [])
+            return {"total_count": len(runs), "check_runs": runs[window]}
+        if base.startswith("/repos/o/r/commits/") and base.endswith("/status"):
+            sts = self.statuses.get(base.split("/")[5], [])
+            return {"total_count": len(sts), "statuses": sts[window]}
+        if base == "/repos/o/r/branches/main":
+            prot = {"required_status_checks": {"contexts": self.required}} if self.required else {}
+            return {"name": "main", "protected": bool(self.required), "protection": prot}
+        if base == "/repos/o/r/rules/branches/main":
+            if self.rules_error:
+                raise GitHubError(f"GitHub {self.rules_error}", code=self.rules_error)
+            return [{"type": "required_status_checks",
+                     "parameters": {"required_status_checks": [{"context": c} for c in self.ruleset_required]}}]
+        raise GitHubError(f"GitHub 404 for {path}", code=404)
+
+    def get(self, path: str, etag: str | None) -> tuple[int, str | None, Any]:
+        if self.fail:
+            raise self.fail
+        body = self.body(path)
+        tag = f'"{hash(json.dumps(body, sort_keys=True))}"'
+        status = 304 if etag == tag else 200
+        self.calls.append((path, status))
+        return status, tag, None if status == 304 else json.loads(json.dumps(body))
+
+    def run(self, rid: int, name: str, status: str = "completed", conclusion: str | None = "success") -> None:
+        self.runs.setdefault(self.pr["head"]["sha"], [])
+        runs = [r for r in self.runs[self.pr["head"]["sha"]] if r["id"] != rid]
+        runs.append({"id": rid, "name": name, "status": status, "conclusion": conclusion})
+        self.runs[self.pr["head"]["sha"]] = runs
+
+    def status(self, sid: int, context: str, state: str) -> None:
+        """The latest commit status of `context` (the combined endpoint keeps one per context)."""
+        sts = [st for st in self.statuses.get(self.pr["head"]["sha"], []) if st["context"] != context]
+        sts.append({"id": sid, "context": context, "state": state})
+        self.statuses[self.pr["head"]["sha"]] = sts
+
+
+class TestGitHubWatches(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("team-t")
+        self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"])
+        self.gh = FakeGitHub()
+        self.watcher = GitHubWatcher(self.store, interval_s=0.0, fetch=self.gh.get)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def poll(self) -> list[str]:
+        sent, errors = self.watcher.poll_once()
+        self.assertEqual(errors, [])
+        return [m["subject"] for m in sent]
+
+    def test_parse_pr_ref(self) -> None:
+        for ref in ("https://github.com/O/R/pull/7", "https://github.com/o/r/pull/7/checks", "O/R#7"):
+            self.assertEqual(parse_pr_ref(ref), ("o/r", 7), ref)
+        for bad in ("https://github.com/o/r/issues/7", "o/r", "#7", "https://example.com/o/r/pull/7"):
+            with self.assertRaises(UsageError, msg=bad):
+                parse_pr_ref(bad)
+
+    def test_events_from_first_poll_to_merge(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.gh.run(1, "build", "in_progress", None)
+        self.assertEqual(self.poll(), [])  # the first poll records, it does not replay
+        # Nothing changed: every part answers 304 and nothing is mailed.
+        self.gh.calls.clear()
+        self.assertEqual(self.poll(), [])
+        self.assertTrue(all(status == 304 for _, status in self.gh.calls), self.gh.calls)
+
+        self.gh.pr["draft"] = False
+        self.gh.run(1, "build", conclusion="failure")
+        self.gh.run(2, "lint", "in_progress", None)
+        self.assertEqual(self.poll(), ["PR o/r#7 marked ready for review; required check failed: build"])
+        self.gh.run(3, "test", conclusion="failure")
+        self.assertEqual(self.poll(), ["PR o/r#7 required check failed: test"])  # each new failure
+        self.assertEqual(self.poll(), [])
+
+        # A push starts over: all green is reported once it holds for two polls.
+        self.gh.pr["head"]["sha"] = "b" * 40
+        self.gh.run(4, "build")
+        self.assertEqual(self.poll(), ["PR o/r#7 new head bbbbbbbb"])
+        self.gh.run(5, "test", "queued", None)
+        self.assertEqual(self.poll(), [])
+        self.gh.run(5, "test")
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.poll(), ["PR o/r#7 all checks passed (2; the branch requires none)"])
+        self.assertEqual(self.poll(), [])
+
+        self.gh.reviews.append({"id": 9, "user": {"login": "cursor[bot]"}, "state": "COMMENTED"})
+        self.gh.reviews.append({"id": 10, "user": {"login": "someone"}, "state": "PENDING"})
+        self.gh.pr["mergeable_state"] = "dirty"
+        self.assertEqual(self.poll(), ["PR o/r#7 has a merge conflict; review by cursor[bot]: commented"])
+
+        self.gh.pr.update(state="closed", merged=True)
+        self.assertEqual(self.poll(), ["PR o/r#7 merged; watch removed"])
+        self.assertEqual(self.store.list_pr_watches(), [])
+        mail = self.store.recent_messages(topics=["team-t"])
+        self.assertEqual({(m["sender_disp"], m["kind"], tuple(m["to"])) for m in mail}, {("dasteam.github", "github", ("Priam",))})
+        self.assertIn("https://github.com/o/r/pull/7", mail[-1]["body"])
+
+    def test_long_lists_are_read_across_pages(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        for i in range(150):
+            self.gh.run(i, f"job{i}")
+        self.gh.run(149, "job149", "in_progress", None)  # on the second page
+        self.gh.reviews = [{"id": i, "user": {"login": "r"}, "state": "COMMENTED"} for i in range(120)]
+        self.assertEqual(self.poll(), [])
+        self.gh.run(149, "job149", conclusion="failure")
+        self.gh.reviews.append({"id": 500, "user": {"login": "late"}, "state": "APPROVED"})
+        self.assertEqual(self.poll(), ["PR o/r#7 review by late: approved; required check failed: job149"])
+
+    def test_a_rerun_that_turns_green_reports_passed(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.gh.run(1, "build", conclusion="failure")
+        self.assertEqual(self.poll(), [])
+        self.gh.run(2, "build", "in_progress", None)  # the rerun is a new run of the same name
+        self.assertEqual(self.poll(), [])
+        self.gh.run(2, "build", conclusion="failure")
+        self.assertEqual(self.poll(), ["PR o/r#7 required check failed: build"])
+        self.gh.run(3, "build")
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.poll(), ["PR o/r#7 all checks passed (1; the branch requires none)"])
+
+    def test_all_required_checks_passed(self) -> None:
+        # Required: a check run (branch protection) and a commit status (ruleset).
+        self.gh.required = ["build"]
+        self.gh.ruleset_required = ["ci/external"]
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.gh.run(1, "build", "in_progress", None)
+        self.gh.run(2, "slow-optional", "in_progress", None)
+        self.assertEqual(self.poll(), [])
+        self.gh.run(1, "build")
+        self.assertEqual(self.poll(), [])  # ci/external has not reported yet
+        self.gh.status(10, "ci/external", "pending")
+        self.assertEqual(self.poll(), [])
+        self.gh.status(11, "ci/external", "success")
+        # At once, without a confirming poll, and while an optional check still runs.
+        self.assertEqual(self.poll(), ["PR o/r#7 all required checks passed (2)"])
+        self.gh.run(2, "slow-optional", conclusion="failure")
+        self.assertEqual(self.poll(), ["PR o/r#7 optional check failed: slow-optional"])
+        # A failing commit status is a failed check too; a new push starts over.
+        self.gh.pr["head"]["sha"] = "c" * 40
+        self.gh.run(3, "build")
+        self.gh.status(12, "ci/external", "error")
+        self.assertEqual(self.poll(), ["PR o/r#7 new head cccccccc; required check failed: ci/external"])
+        self.gh.status(13, "ci/external", "success")
+        self.assertEqual(self.poll(), ["PR o/r#7 all required checks passed (2)"])
+
+    def test_unreadable_rulesets_require_nothing(self) -> None:
+        self.gh.required = ["build"]
+        self.gh.rules_error = 403
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.gh.run(1, "build", "in_progress", None)
+        self.assertEqual(self.poll(), [])
+        self.gh.run(1, "build")
+        self.assertEqual(self.poll(), ["PR o/r#7 all required checks passed (1)"])
+
+    def test_closed_or_missing_pull_requests_end_the_watch(self) -> None:
+        self.gh.pr.update(state="closed")
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.assertEqual(self.poll(), ["PR o/r#7 already closed; watch removed"])
+        self.store.add_pr_watch(repo="o/r", number=8, agent="Priam", topic="team-t")
+        self.assertEqual(self.poll(), ["PR o/r#8 not found or not visible with these credentials; watch removed"])
+        self.assertEqual(self.store.list_pr_watches(), [])
+
+    def test_mail_for_a_finished_sub_agent_goes_to_its_parent(self) -> None:
+        self.store.join_session(session_id="a-1", agent="Priam.ci", topics=[])
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam.ci", topic="team-t")
+        self.poll()
+        self.gh.pr["draft"] = False
+        self.poll()
+        self.assertEqual(self.store.recent_messages(topics=["team-t"])[-1]["to"], ["Priam.ci"])
+        self.store.leave_session(session_id="a-1")
+        self.gh.pr["draft"] = True
+        self.poll()
+        self.assertEqual(self.store.recent_messages(topics=["team-t"])[-1]["to"], ["Priam"])
+
+    def test_a_watch_due_within_half_a_check_is_polled_now(self) -> None:
+        # 30s interval, monitor checks every 30s: a watch polled 29s ago is polled again now.
+        w = GitHubWatcher(self.store, interval_s=30.0, fetch=self.gh.get)
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE pr_watches SET polled_at = strftime('%s','now') - 29")
+        w.poll_once()
+        self.assertEqual(len(self.gh.calls), 6)
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE pr_watches SET polled_at = strftime('%s','now') - 10")
+        w.poll_once()
+        self.assertEqual(len(self.gh.calls), 6)
+
+    def test_snapshots_of_older_code_are_re_recorded_silently(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.gh.run(1, "build", conclusion="failure")
+        self.poll()
+        w = self.store.list_pr_watches()[0]
+        old = {k: w["snapshot"][k] for k in ("pr", "reviews", "checks")}  # the previous format
+        old["ci"] = {"sha": self.gh.pr["head"]["sha"], "verdict": "failed", "pending": None}
+        self.store.save_pr_watch(watch_id=w["id"], snapshot=old, etags={})
+        self.assertEqual(self.poll(), [])  # no repeated failure, no error
+        self.gh.pr["draft"] = False
+        self.gh.run(2, "lint", conclusion="failure")
+        self.assertEqual(self.poll(), ["PR o/r#7 marked ready for review; required check failed: lint"])
+
+    def test_one_broken_watch_does_not_stop_the_others(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Hector", topic="team-t")
+        self.poll()
+        bad = self.store.list_pr_watches()[0]
+        self.store.save_pr_watch(watch_id=bad["id"], snapshot={"pr": {}}, etags={})
+        self.gh.pr["draft"] = False
+        sent, errors = self.watcher.poll_once()
+        self.assertEqual(len(errors), 1)
+        self.assertEqual([m["to"] for m in sent], [["Priam" if bad["agent"] == "hector" else "Hector"]])
+
+    def test_stacked_prs_and_snapshots_of_older_code_are_read_again(self) -> None:
+        self.gh.pr["base"] = {"ref": "feature", "repo": {"default_branch": "main"}}
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.poll()
+        w = self.store.list_pr_watches()[0]
+        self.assertTrue(w["snapshot"]["pr"]["stacked"])
+        # A snapshot without the version (older code) is read in full: no ETags are sent.
+        old = dict(w["snapshot"])
+        old.pop("v")
+        old["pr"] = {k: v for k, v in old["pr"].items() if k != "stacked"}
+        self.store.save_pr_watch(watch_id=w["id"], snapshot=old, etags=w["etags"])
+        self.gh.calls.clear()
+        self.assertEqual(self.poll(), [])
+        self.assertTrue(all(status == 200 for _, status in self.gh.calls), self.gh.calls)
+        self.assertTrue(self.store.list_pr_watches()[0]["snapshot"]["pr"]["stacked"])
+
+    def test_claims_poll_each_watch_once_per_interval(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.assertEqual(len(self.store.claim_pr_watches(interval_s=60)), 1)
+        self.assertEqual(self.store.claim_pr_watches(interval_s=60), [])
+
+    def test_monitor_raises_and_resolves_one_alert_when_github_is_unreachable(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=self.watcher)
+        self.gh.fail = GitHubError("no GitHub credentials")
+        mon.check_once()
+        mon.check_once()
+        alerts = [a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn("no GitHub credentials", alerts[0]["detail"])
+        self.gh.fail = None
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"], [])
+        self.assertEqual(self.store.recent_messages(topics=["team-t"]), [])  # no one was woken
+
+    def run_msg(self, *argv: str) -> tuple[int, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch.dict("os.environ", {"CLAUDE_CODE_SESSION_ID": "p-sid"}):
+            rc = msg_cli(["--home", str(self.home), *argv])
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_without_credentials_the_monitor_warns_and_watches_are_refused(self) -> None:
+        # No monitor at all: the watch is refused with what to do.
+        rc, out = self.run_msg("pr", "watch", "o/r#7")
+        self.assertEqual(rc, EX_UNAVAILABLE, out)
+        self.assertIn("no `dasteam monitor` is polling GitHub pull requests", out)
+        self.assertIn("No watch was added", out)
+
+        # A monitor without credentials warns at start, never polls, and the refusal names it.
+        missing = "no GitHub credentials: run `gh auth login` or set GH_TOKEN"
+        watcher = GitHubWatcher(self.store, interval_s=0.0, fetch=self.gh.get, credentials=lambda: missing)
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=watcher)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            mon.run(once=True)
+        self.assertIn("WARNING: " + missing, err.getvalue())
+        rc, out = self.run_msg("pr", "watch", "o/r#8")
+        self.assertEqual(rc, EX_UNAVAILABLE, out)
+        self.assertIn(f"cannot poll GitHub ({missing} on that host; restart the monitor", out)
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        mon.check_once()
+        self.assertEqual((self.store.list_pr_watches()[0]["polled_at"], self.gh.calls), (0, []))
+
+        # A monitor with credentials makes watches possible.
+        GitHubWatcher(self.store, interval_s=0.0, fetch=self.gh.get).poll_once()
+        self.assertEqual(self.run_msg("pr", "watch", "o/r#8")[0], 0)
+
+        # A monitor that stopped reporting no longer counts.
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE service_status SET fresh_until = 0")
+        self.assertEqual(self.run_msg("pr", "watch", "o/r#9")[0], EX_UNAVAILABLE)
+
+    def test_client_reports_missing_credentials(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")}
+        not_logged_in = mock.Mock(returncode=1, stdout="", stderr="not logged in")
+        with mock.patch.dict("os.environ", env, clear=True), mock.patch("subprocess.run", return_value=not_logged_in):
+            self.assertEqual(GitHubClient().credentials_error(), "no GitHub credentials: run `gh auth login` or set GH_TOKEN")
+            with mock.patch.dict("os.environ", {"GH_TOKEN": "t"}):
+                self.assertIsNone(GitHubClient().credentials_error())
+
+    def test_cli_watch_list_unwatch(self) -> None:
+        run = self.run_msg
+        self.store.report_service(name="github:h:1", data={"host": "h", "pid": 1, "credentials": True}, fresh_s=60)
+
+        rc, out = run("pr", "watch", "https://github.com/O/R/pull/7", "o/r#8")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("watching o/r#7 for Priam in team-t", out)
+        rc, out = run("pr", "watch", "o/r#7", "--notify", "Hector")
+        self.assertEqual(rc, 0, out)
+        rc, out = run("pr", "list")
+        self.assertEqual(out.count("Priam"), 2, out)
+        self.assertIn("never polled", out)
+        rc, out = run("pr", "list", "--all")
+        self.assertIn("Hector", out)
+        self.assertEqual(run("pr", "unwatch", "o/r#7")[1].strip(), "removed 1 watch(es)")
+        self.assertEqual(run("pr", "unwatch", "o/r#7", "--everyone")[1].strip(), "removed 1 watch(es)")
+        rc, out = run("pr", "watch", "o/r")
+        self.assertEqual(rc, 64, out)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,6 +13,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 EX_USAGE = 64
+EX_UNAVAILABLE = 69  # a service the command relies on is not running or not usable
 
 AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*$")
 TOPIC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -22,12 +23,20 @@ DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
 
 VALID_PRIORITIES = ("urgent", "normal", "fyi")
 VALID_QUEUE_PRIOS = ("high", "medium", "low")
-VALID_TASK_STATES = ("assigned", "acked", "in_progress", "blocked", "done", "cancelled")
+VALID_TASK_STATES = ("backlog", "assigned", "acked", "in_progress", "blocked", "done", "cancelled")
+VALID_TASK_KINDS = ("task", "bug", "feature", "chore")
+# Team roles. Only `manager` behaves differently (other teams' mail, manager wakes); the rest
+# say what a member does and behave like `member`.
+VALID_ROLES = ("member", "manager", "lead", "developer", "reviewer", "operator")
 ESCALATED_KINDS = frozenset({"decision", "block", "land", "alert", "escalate"})
 
 
 class UsageError(Exception):
     """CLI usage / validation error (exits with EX_USAGE=64)."""
+
+
+class ServiceUnavailable(Exception):
+    """A service the command relies on is missing or cannot work (exits with EX_UNAVAILABLE=69)."""
 
 
 class StoreBusy(RuntimeError):
@@ -44,6 +53,17 @@ def validate_agent(name: str) -> tuple[str, str]:
     if not name or not AGENT_RE.match(name):
         raise UsageError(f"invalid agent name {name!r}")
     return name.lower(), name
+
+
+REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$")
+
+
+def validate_repo(repo: str) -> str:
+    """Validate a GitHub `owner/name` and return it in lowercase (GitHub names are case-insensitive)."""
+    repo = (repo or "").strip()
+    if not REPO_RE.match(repo) or repo.endswith(("/.", "/..")):
+        raise UsageError(f"invalid GitHub repository {repo!r} (expected owner/name)")
+    return repo.lower()
 
 
 def validate_topic(name: str) -> tuple[str, str]:

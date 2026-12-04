@@ -1,0 +1,528 @@
+"""GitHub pull request watches: mail a member when a watched PR changes, without LLM polling.
+
+`msg pr watch` registers a pull request; `dasteam monitor` polls the registered ones with
+conditional requests (an unchanged answer is a free `304`) and mails the watching member
+when one of these events happens:
+
+- state changed: merged, closed, reopened, marked ready for review, converted to draft
+- head changed: a push to the head branch
+- merge conflict
+- review submitted
+- check failed: a check run or commit status on the head commit failed, labeled required
+  (blocks merging; without required checks every check counts) or optional
+- all required checks passed: every check the base branch requires (branch protection or
+  rulesets) passed on the head commit; without required checks, every check that ran
+
+The events are the ones `gh event listen` can deliver or derive, so the polling can later be
+replaced by it. The first poll of a watch only records the current state: earlier events are
+not replayed. A merged or closed pull request ends its watches.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+from typing import Any, Callable
+
+from ..store.client import RemoteStore
+from ..store.db import LocalStore
+from ..util import ServiceUnavailable, StoreBusy, UsageError, validate_repo
+
+API = "https://api.github.com"
+PAGE = 100  # items per page, GitHub's maximum
+SENDER = "dasteam.github"
+# Check outcomes as GitHub counts them for required checks: these pass, these fail; anything
+# else (queued, in progress, cancelled, stale, pending) is neither.
+PASS_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+FAIL_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure", "action_required"})
+FAIL_STATUS_STATES = frozenset({"failure", "error"})
+# Version of the CI bookkeeping in a watch's snapshot; another version is re-recorded silently.
+CI_VERSION = 2
+# Version of the parts a snapshot holds; a snapshot of another version is read again in full.
+SNAPSHOT_VERSION = 2
+
+_PR_URL_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)(?:[/?#].*)?$")
+_PR_SHORT_RE = re.compile(r"^([^/\s#]+/[^/\s#]+)#(\d+)$")
+
+# (status, etag, json body) for a GET of an API path, sending `If-None-Match: etag` when given.
+Fetch = Callable[[str, "str | None"], "tuple[int, str | None, Any]"]
+
+
+class GitHubError(Exception):
+    """GitHub could not be asked or refused: no credentials, network, HTTP error (`code`)."""
+
+    def __init__(self, message: str, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class PullRequestNotFound(GitHubError):
+    """The pull request does not exist or the credentials cannot see it."""
+
+
+def parse_pr_ref(ref: str) -> tuple[str, int]:
+    """`https://github.com/owner/name/pull/N` or `owner/name#N` -> (owner/name lowercased, N)."""
+    ref = (ref or "").strip()
+    m = _PR_URL_RE.match(ref) or _PR_SHORT_RE.match(ref)
+    if not m:
+        raise UsageError(f"not a GitHub pull request: {ref!r} (use its URL or owner/name#N)")
+    return validate_repo(m.group(1)), int(m.group(2))
+
+
+def pr_url(repo: str, number: int) -> str:
+    return f"https://github.com/{repo}/pull/{number}"
+
+
+class GitHubClient:
+    """Minimal REST client over `urllib`; the token comes from `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token`."""
+
+    def __init__(self, *, timeout_s: float = 20.0) -> None:
+        self.timeout_s = timeout_s
+        self._token: str | None = None
+
+    def _get_token(self) -> str:
+        if self._token:
+            return self._token
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if not token:
+            try:
+                out = subprocess.run(
+                    ["gh", "auth", "token"], capture_output=True, text=True, timeout=15, check=False
+                )
+            except (OSError, subprocess.SubprocessError) as e:
+                raise GitHubError(f"no GitHub credentials: `gh auth token` failed ({e})") from e
+            token = out.stdout.strip() if out.returncode == 0 else ""
+            if not token:
+                raise GitHubError("no GitHub credentials: run `gh auth login` or set GH_TOKEN")
+        self._token = token
+        return token
+
+    def credentials_error(self) -> str | None:
+        """None when a token is available, else why not."""
+        try:
+            self._get_token()
+            return None
+        except GitHubError as e:
+            return str(e)
+
+    def get(self, path: str, etag: str | None) -> tuple[int, str | None, Any]:
+        req = urllib.request.Request(API + path)
+        req.add_header("Accept", "application/vnd.github+json")
+        req.add_header("X-GitHub-Api-Version", "2022-11-28")
+        req.add_header("User-Agent", "dasteam-monitor")
+        req.add_header("Authorization", f"Bearer {self._get_token()}")
+        if etag:
+            req.add_header("If-None-Match", etag)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                return resp.status, resp.headers.get("ETag"), json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            e.close()
+            if e.code == 304:
+                return 304, etag, None
+            raise GitHubError(f"GitHub {e.code} for {path}", code=e.code) from e
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise GitHubError(f"GitHub request failed for {path}: {e}") from e
+
+
+def fetch_snapshot(
+    get: Fetch, repo: str, number: int, old: dict[str, Any] | None, etags: dict[str, str]
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """The pull request's state, reviews, head checks (check runs and commit statuses) and the
+    base branch's required checks, asking only for what changed.
+
+    A part GitHub answers `304` for is taken from `old`; an ETag is sent only for a part
+    `old` holds, so a first poll always reads everything."""
+    old = old or {}
+    # Parts kept by older code lack fields: read everything again (the old parts still serve
+    # as the previous state for events).
+    have_parts = old.get("v") == SNAPSHOT_VERSION
+    etags = dict(etags) if have_parts else {}
+
+    def part(key: str, path: str, have: Any, distill: Callable[[Any, list[Any]], Any], rest: Callable[[Any], list[Any]] | None = None) -> Any:
+        """One resource; `rest` fetches the pages after the first. A resource spanning pages
+        keeps no ETag: an unchanged first page does not prove the later ones unchanged."""
+        have = have if have_parts else None
+        status, tag, body = get(path, etags.get(key) if have is not None else None)
+        if status == 304 and have is not None:
+            return have
+        more = rest(body) if rest else []
+        if tag and not more:
+            etags[key] = tag
+        else:
+            etags.pop(key, None)
+        return distill(body, more)
+
+    def pages(path: str, first: list[Any], total: int | None, items: Callable[[Any], list[Any]]) -> list[Any]:
+        out: list[Any] = []
+        page = 2
+        while len(first) + len(out) < (total if total is not None else float("inf")) and page <= 30:
+            if total is None and len(first) + len(out) < PAGE * (page - 1):
+                break  # a short page was the last one
+            _, _, body = get(f"{path}&page={page}", None)
+            got = items(body)
+            if not got:
+                break
+            out.extend(got)
+            page += 1
+        return out
+
+    def of_pr(key: str, path: str, have: Any, distill: Callable[[Any, list[Any]], Any], rest: Callable[[Any], list[Any]] | None = None) -> Any:
+        """A part of the pull request itself: a 404 means the PR is gone or invisible."""
+        try:
+            return part(key, path, have, distill, rest)
+        except GitHubError as e:
+            if e.code == 404:
+                raise PullRequestNotFound(f"{repo}#{number}", code=404) from e
+            raise
+
+    def same(key: str, field: str, value: Any) -> Any:
+        """`old[key]` if it was read for the same head commit or base branch, else None."""
+        have = old.get(key)
+        return have if (have or {}).get(field) == value else None
+
+    pr = of_pr(
+        "pr",
+        f"/repos/{repo}/pulls/{number}",
+        old.get("pr"),
+        lambda d, _: {
+            "state": d["state"],
+            "merged": bool(d.get("merged") or d.get("merged_at")),
+            "draft": bool(d.get("draft")),
+            "head": d["head"]["sha"],
+            "base": d["base"]["ref"],
+            # Stacked: it merges into another branch than the repository's default (another PR's).
+            "stacked": d["base"]["ref"] != ((d["base"].get("repo") or {}).get("default_branch") or d["base"]["ref"]),
+            "mergeable_state": d.get("mergeable_state"),
+            "title": str(d.get("title") or ""),
+        },
+    )
+    reviews_path = f"/repos/{repo}/pulls/{number}/reviews?per_page={PAGE}"
+    reviews = of_pr(
+        "reviews",
+        reviews_path,
+        old.get("reviews"),
+        lambda d, more: [
+            {"id": r["id"], "user": (r.get("user") or {}).get("login", "?"), "state": r.get("state", "")}
+            for r in [*d, *more]
+            if r.get("state") != "PENDING"
+        ],
+        lambda d: pages(reviews_path, d, None, lambda b: b) if len(d) >= PAGE else [],
+    )
+    head, base = pr["head"], pr["base"]
+    checks_path = f"/repos/{repo}/commits/{head}/check-runs?per_page={PAGE}"
+    checks = of_pr(
+        "checks",
+        checks_path,
+        same("checks", "sha", head),
+        lambda d, more: {
+            "sha": head,
+            "runs": [
+                {"id": r["id"], "name": r.get("name", "?"), "status": r.get("status"), "conclusion": r.get("conclusion")}
+                for r in [*d.get("check_runs", []), *more]
+            ],
+        },
+        lambda d: pages(checks_path, d.get("check_runs", []), int(d.get("total_count") or 0), lambda b: b.get("check_runs", [])),
+    )
+    statuses_path = f"/repos/{repo}/commits/{head}/status?per_page={PAGE}"
+    statuses = of_pr(
+        "statuses",
+        statuses_path,
+        same("statuses", "sha", head),
+        lambda d, more: {
+            "sha": head,
+            "items": [
+                {"id": st["id"], "context": st.get("context", "?"), "state": st.get("state")}
+                for st in [*d.get("statuses", []), *more]
+            ],
+        },
+        lambda d: pages(statuses_path, d.get("statuses", []), int(d.get("total_count") or 0), lambda b: b.get("statuses", [])),
+    )
+
+    def required_part(key: str, path: str, names: Callable[[Any], list[str]]) -> dict[str, Any]:
+        """Required check names from one source; a source the token cannot read requires none."""
+        try:
+            return part(key, path, same(key, "base", base), lambda d, _: {"base": base, "names": sorted(set(names(d)))})
+        except GitHubError as e:
+            if e.code in (403, 404):
+                etags.pop(key, None)
+                return {"base": base, "names": []}
+            raise
+
+    protection = required_part(
+        "protection",
+        f"/repos/{repo}/branches/{base}",
+        lambda d: ((d.get("protection") or {}).get("required_status_checks") or {}).get("contexts") or [],
+    )
+    rules = required_part(
+        "rules",
+        f"/repos/{repo}/rules/branches/{base}",
+        lambda d: [
+            c.get("context", "")
+            for rule in d
+            if rule.get("type") == "required_status_checks"
+            for c in (rule.get("parameters") or {}).get("required_status_checks", [])
+        ],
+    )
+    return {
+        "v": SNAPSHOT_VERSION, "pr": pr, "reviews": reviews, "checks": checks, "statuses": statuses,
+        "protection": protection, "rules": rules, "ci": old.get("ci"),
+    }, etags
+
+
+def pr_display_state(snapshot: dict[str, Any] | None) -> dict[str, bool] | None:
+    """What a dashboard shows of a watched PR, or None before its first poll: `draft`,
+    `failed` (a required check failed on the head; without required checks any check),
+    `passed` (all required checks passed), `pending` (neither yet: a required check has no
+    passing result; without required checks, a check is still running) and `stacked` (it
+    merges into another PR's branch)."""
+    if not snapshot or not snapshot.get("pr"):
+        return None
+    pr, ci = snapshot["pr"], snapshot.get("ci") or {}
+    on_head = ci.get("sha") == pr.get("head")
+    failed = on_head and ci.get("verdict") == "failed"
+    passed = on_head and ci.get("verdict") == "passed"
+    pending = False
+    if not failed and not passed and snapshot.get("checks"):
+        checks = head_checks(snapshot)
+        required = set((snapshot.get("protection") or {}).get("names", [])) | set((snapshot.get("rules") or {}).get("names", []))
+        if required:
+            pending = any(checks.get(n, {}).get("state") != "pass" for n in required)
+        else:
+            pending = any(c["state"] == "wait" for c in checks.values())
+    return {"draft": bool(pr.get("draft")), "failed": failed, "passed": passed, "pending": pending, "stacked": bool(pr.get("stacked"))}
+
+
+def _label(pr: dict[str, Any]) -> str:
+    if pr["merged"]:
+        return "merged"
+    if pr["state"] == "closed":
+        return "closed"
+    return "draft" if pr["draft"] else "open"
+
+
+_TRANSITIONS = {
+    ("open", "draft"): "converted to draft",
+    ("draft", "open"): "marked ready for review",
+    ("closed", "open"): "reopened",
+    ("closed", "draft"): "reopened",
+}
+
+
+def head_checks(snap: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """The latest result of each check on the head commit, by name: `{"key", "state"}` with
+    state `pass`, `fail` or `wait`. Check runs and commit statuses count alike; a rerun
+    (a newer run of the same name) replaces the earlier one."""
+    head = snap["pr"]["head"]
+    out: dict[str, dict[str, str]] = {}
+    if snap["checks"]["sha"] == head:
+        for r in sorted(snap["checks"]["runs"], key=lambda r: r["id"]):
+            done = r["status"] == "completed"
+            state = "pass" if done and r["conclusion"] in PASS_CONCLUSIONS else "fail" if done and r["conclusion"] in FAIL_CONCLUSIONS else "wait"
+            out[r["name"]] = {"key": f"run:{r['id']}", "state": state}
+    if (snap.get("statuses") or {}).get("sha") == head:
+        for st in snap["statuses"]["items"]:
+            state = "pass" if st["state"] == "success" else "fail" if st["state"] in FAIL_STATUS_STATES else "wait"
+            out[st["context"]] = {"key": f"status:{st['id']}", "state": state}
+    return out
+
+
+def diff_events(old: dict[str, Any] | None, new: dict[str, Any]) -> tuple[list[str], dict[str, Any], bool]:
+    """(events since `old`, `new` with its CI bookkeeping, whether the PR is merged or closed).
+
+    - required / optional check failed: each check result newly seen failing (a rerun that
+      fails again counts); without required checks every check counts as required.
+    - all required checks passed, once per head commit (again after a later failure): every
+      required check exists on the head and its latest result passes. Without required
+      checks, every check that ran must pass, seen in two polls in a row, since checks of
+      later workflows and apps can appear after the first ones finish."""
+    pr = new["pr"]
+    head = pr["head"]
+    checks = head_checks(new)
+    required = sorted(set(new["protection"]["names"]) | set(new["rules"]["names"]))
+    failing = {c["key"]: name for name, c in checks.items() if c["state"] == "fail"}
+    if required:
+        all_pass = all(checks.get(name, {}).get("state") == "pass" for name in required)
+    else:
+        all_pass = bool(checks) and all(c["state"] == "pass" for c in checks.values())
+    sig = sorted(c["key"] for c in checks.values())
+
+    baseline = {"v": CI_VERSION, "sha": head, "failed": sorted(failing), "verdict": "passed" if all_pass else None, "pending": None}
+    old_ci = (old or {}).get("ci") or {}
+    if old_ci.get("sha") != head:
+        ci = {"v": CI_VERSION, "sha": head, "failed": [], "verdict": None, "pending": None}
+    elif old_ci.get("v") != CI_VERSION:
+        ci = baseline  # kept by older code in another form: record the current state, report nothing
+    else:
+        ci = dict(old_ci)
+    events: list[str] = []
+
+    if old is None:
+        return events, {**new, "ci": baseline}, _label(pr) in ("merged", "closed")
+
+    before, now = _label(old["pr"]), _label(pr)
+    if before != now:
+        events.append(_TRANSITIONS.get((before, now), now))
+    if old["pr"]["head"] != head:
+        events.append(f"new head {head[:8]}")
+    if pr.get("mergeable_state") == "dirty" and old["pr"].get("mergeable_state") != "dirty" and now in ("open", "draft"):
+        events.append("has a merge conflict")
+    seen = {r["id"] for r in old["reviews"]}
+    for r in new["reviews"]:
+        if r["id"] not in seen:
+            events.append(f"review by {r['user']}: {r['state'].lower().replace('_', ' ')}")
+
+    new_fail = sorted({failing[k] for k in failing if k not in set(ci["failed"])})
+    ci["failed"] = sorted(set(ci["failed"]) | set(failing))
+    # Without required checks every check counts as required.
+    req_fail = [n for n in new_fail if n in required] if required else new_fail
+    opt_fail = [n for n in new_fail if n not in req_fail]
+    for label, names in (("required check failed", req_fail), ("optional check failed", opt_fail)):
+        if names:
+            more = f" (+{len(names) - 3} more)" if len(names) > 3 else ""
+            events.append(f"{label}: {', '.join(names[:3])}{more}")
+    if req_fail:
+        ci["verdict"] = "failed"  # a later all-pass (a rerun) is reported again
+    if not all_pass:
+        ci["pending"] = None
+    elif ci["verdict"] != "passed":
+        if required:
+            events.append(f"all required checks passed ({len(required)})")
+            ci["verdict"], ci["pending"] = "passed", None
+        elif ci.get("pending") == sig:
+            events.append(f"all checks passed ({len(sig)}; the branch requires none)")
+            ci["verdict"], ci["pending"] = "passed", None
+        else:
+            ci["pending"] = sig
+    return events, {**new, "ci": ci}, _label(pr) in ("merged", "closed")
+
+
+class GitHubWatcher:
+    """Polls the due watches once per call; `dasteam monitor` calls it every check."""
+
+    def __init__(
+        self,
+        store: LocalStore | RemoteStore,
+        *,
+        interval_s: float = 30.0,
+        fetch: Fetch | None = None,
+        credentials: Callable[[], str | None] | None = None,
+    ) -> None:
+        self.store = store
+        self.interval_s = float(interval_s)
+        client = GitHubClient()
+        self.fetch: Fetch = fetch or client.get
+        # Decided once at start: without a token this monitor never polls (restart it after logging in).
+        self.credentials_error: str | None = (credentials or ((lambda: None) if fetch else client.credentials_error))()
+        self.check_interval_s = 30.0  # how often the monitor calls poll_once; set by TeamMonitor.run
+        self.service_name = f"github:{socket.gethostname()}:{os.getpid()}"
+
+    def warn_if_unusable(self) -> None:
+        if self.credentials_error:
+            print(
+                f"dasteam monitor: WARNING: {self.credentials_error}; this monitor does not poll pull "
+                f"request watches (`msg pr watch` is refused) until it is restarted with credentials",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    def _report(self) -> None:
+        """Tell `msg pr watch` that this monitor runs and whether it can poll."""
+        self.store.report_service(
+            name=self.service_name,
+            data={
+                "host": socket.gethostname(),
+                "pid": os.getpid(),
+                "credentials": self.credentials_error is None,
+                "error": self.credentials_error,
+                "interval_s": self.interval_s,
+            },
+            fresh_s=3 * self.check_interval_s + 30.0,
+        )
+
+    def _recipient(self, agent_disp: str) -> str:
+        """A sub-agent that has gone away is represented by its parent."""
+        if "." in agent_disp and not self.store.get_session(agent=agent_disp):
+            return agent_disp.split(".", 1)[0]
+        return agent_disp
+
+    def _mail(self, w: dict[str, Any], title: str, lines: list[str]) -> dict[str, Any]:
+        ref = f"{w['repo']}#{w['number']}"
+        body = "\n".join([f"{ref}: {title}".rstrip(": "), pr_url(w["repo"], w["number"]), *lines])
+        return self.store.send_message(
+            topic=w["topic"],
+            sender=SENDER,
+            to=[self._recipient(w["agent_disp"])],
+            kind="github",
+            subject=f"PR {ref} " + "; ".join(lines)[:160],
+            body=body,
+        )
+
+    def _poll_watch(self, w: dict[str, Any]) -> list[dict[str, Any]]:
+        """Poll one watch; returns the mail sent."""
+        try:
+            snap, etags = fetch_snapshot(self.fetch, w["repo"], w["number"], w["snapshot"], w["etags"])
+        except PullRequestNotFound:
+            self.store.delete_pr_watch(watch_id=w["id"])
+            return [self._mail(w, "", ["not found or not visible with these credentials; watch removed"])]
+        events, snap, closed = diff_events(w["snapshot"], snap)
+        if w["snapshot"] is None and closed:
+            events = [f"already {_label(snap['pr'])}; watch removed"]
+        elif closed:
+            events.append("watch removed")
+        if closed and snap["pr"]["merged"]:
+            ref = f"{w['repo']}#{w['number']}"
+            done = self.store.close_tasks_for_pr(pr=ref, actor=SENDER, note=f"done: PR {ref} merged")
+            if done:
+                events.append("done: " + ", ".join(f"task #{t}" for t in done))
+        # Mail first, then record: a monitor killed in between mails the event again
+        # after its restart rather than losing it.
+        sent = [self._mail(w, snap["pr"]["title"], events)] if events else []
+        if closed:
+            self.store.delete_pr_watch(watch_id=w["id"])
+        else:
+            self.store.save_pr_watch(watch_id=w["id"], snapshot=snap, etags=etags)
+        return sent
+
+    def poll_once(self) -> tuple[list[dict[str, Any]], list[str]]:
+        """(messages sent, errors). Errors leave the watch to the next interval."""
+        sent: list[dict[str, Any]] = []
+        errors: list[str] = []
+        self._report()
+        if self.credentials_error:
+            return sent, errors
+        # A watch due within half a monitor check counts as due now; otherwise timing jitter
+        # would often push it to the next check and double the interval.
+        due_s = max(0.0, self.interval_s - self.check_interval_s / 2)
+        for w in self.store.claim_pr_watches(interval_s=due_s):
+            try:
+                sent.extend(self._poll_watch(w))
+            except StoreBusy:
+                raise
+            except Exception as e:  # one watch's trouble must not stop the others
+                errors.append(f"{w['repo']}#{w['number']}: {type(e).__name__}: {e}")
+        return sent, errors
+
+
+def require_poller(store: LocalStore | RemoteStore) -> None:
+    """Raise ServiceUnavailable unless a running `dasteam monitor` can poll GitHub."""
+    services = store.current_services(prefix="github:")
+    if any(svc.get("credentials") for svc in services):
+        return
+    if services:
+        svc = services[0]
+        raise ServiceUnavailable(
+            f"the `dasteam monitor` on {svc.get('host')} (pid {svc.get('pid')}) cannot poll GitHub "
+            f"({svc.get('error')} on that host; restart the monitor after logging in). No watch was added"
+        )
+    raise ServiceUnavailable(
+        "no `dasteam monitor` is polling GitHub pull requests, so a watch would never fire. Start one "
+        "where `gh` is logged in (`dasteam monitor --manager <Name> --topic <topic>`) or ask the "
+        "operator to. No watch was added"
+    )
