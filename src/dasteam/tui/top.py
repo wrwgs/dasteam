@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import DasteamConfig
+from ..daemon.github import pr_display_state, pr_url
 from ..msg.service import format_message_headline, stale_status_minutes
 from ..platform.metrics import HostMetrics, HostSampler
 from ..store.client import RemoteStore
@@ -21,7 +22,9 @@ from ..store.db import LocalStore
 from ..util import StoreBusy, fmt_age, fmt_age_short, now_ts
 
 
-_ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+# Colour codes and OSC 8 hyperlinks (`ESC ]8;;URL ESC \\ text ESC ]8;; ESC \\`) take no columns.
+_ANSI_RE = re.compile(r"\033\[[0-9;]*m|\033\]8;[^\033]*\033\\")
+LINK_END = "\033]8;;\033\\"
 
 
 def _visible_len(text: str) -> int:
@@ -49,7 +52,7 @@ def _cut(text: str, width: int) -> str:
         out.append(text[pos])
         seen += 1
         pos += 1
-    tail = RESET if "\033[" in text else ""
+    tail = (RESET if "\033[" in text else "") + (LINK_END if "\033]8;" in text else "")
     return "".join(out) + "~" + tail
 
 
@@ -77,6 +80,14 @@ def _mem_tag(m: HostMetrics) -> str:
     return f"MEM {used:.0f}{slab_s}/{m.mem_total_gib:.0f}G"
 
 
+def _mem_breakdown(m: HostMetrics, shards_gib: float, services_gib: float) -> str:
+    """Where the header's used memory is: the queue's running shards, its services (with what
+    they run, e.g. a compile server's compilers) and the rest (agents, editors, everything else)."""
+    used = max(0.0, m.mem_total_gib - m.mem_headroom_gib - (m.mem_slab_gib or 0.0))
+    rest = max(0.0, used - shards_gib - services_gib)
+    return f"mem: shards {shards_gib:.1f}G, services {services_gib:.1f}G, rest {rest:.0f}G"
+
+
 def _header(m: HostMetrics, width: int) -> list[str]:
     """Host header packed to `width`; the pressure tag appears only when it is not normal."""
     env_tag = "container" if m.is_container else sys.platform
@@ -93,7 +104,7 @@ def _header(m: HostMetrics, width: int) -> list[str]:
 
 
 RESET = "\033[0m"
-_COLORS = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "blue": "34", "cyan": "36"}
+_COLORS = {"bold": "1", "dim": "2", "red": "31", "green": "32", "yellow": "33", "blue": "34", "cyan": "36", "gray": "90"}
 
 
 @dataclass(frozen=True)
@@ -105,6 +116,7 @@ class Style:
 
     glyphs: bool = False
     color: bool = False
+    links: bool = False
 
     @classmethod
     def detect(cls, stream: Any, plain: bool = False) -> "Style":
@@ -114,7 +126,7 @@ class Style:
         utf8 = "utf" in str(getattr(stream, "encoding", "") or "").lower()
         tty_ = bool(getattr(stream, "isatty", lambda: False)())
         color = tty_ and not os.environ.get("NO_COLOR") and os.environ.get("TERM", "") != "dumb"
-        return cls(glyphs=utf8, color=color)
+        return cls(glyphs=utf8, color=color, links=color)
 
     def paint(self, text: str, *colors: str) -> str:
         if not self.color or not text or not colors:
@@ -131,6 +143,11 @@ class Style:
         """One roster state: a glyph or two letters, coloured by how reachable the member is."""
         glyph, abbrev, color = _STATES.get(state, ("?", state[:2], ""))
         return self.paint(glyph if self.glyphs else abbrev, *([color] if color else []))
+
+    def role(self, role: str) -> str:
+        """One column for a member's role (see _ROLES)."""
+        glyph, letter = _ROLES.get(role, _ROLES["member"])
+        return glyph if self.glyphs else letter
 
     def cache(self, cli: str, warm: bool, cli_w: int = 0) -> str:
         """The CLI and its prompt cache; with glyphs the CLI is padded to `cli_w` so the marks align."""
@@ -149,6 +166,31 @@ class Style:
             return ""
         return self.paint(f"≥{minutes}m" if self.glyphs else f"[>= {minutes}m]", "yellow") + " "
 
+    def link(self, text: str, url: str) -> str:
+        return f"\033]8;;{url}\033\\{text}{LINK_END}" if self.links else text
+
+    def pr(self, number: int, url: str, state: dict[str, bool] | None) -> str:
+        """`#N` linked to the PR: bold when ready, grey with `ᵈ` (`d`) for a draft; then the CI mark (`✓` green: all required
+        checks passed, `✗` red: a required check failed, `…` yellow: pending; `+`/`!`/`~`
+        without glyphs) and `↓`/`v`
+        when stacked on another PR. Without colour a draft gets the suffix `d`."""
+        state = state or {}
+        text = self.link(f"#{number}", url)
+        if state.get("draft"):
+            # A mark that does not depend on colour (grey is faint on light backgrounds).
+            text = (self.paint(text, "gray") if self.color else text) + ("ᵈ" if self.glyphs else "d")
+        elif state:
+            text = self.paint(text, "bold")  # ready: stands out in light and dark themes
+        if state.get("failed"):
+            text += self.paint("✗" if self.glyphs else "!", "red")
+        elif state.get("passed"):
+            text += self.paint("✓" if self.glyphs else "+", "green")
+        elif state.get("pending"):
+            text += self.paint("…" if self.glyphs else "~", "yellow")
+        if state.get("stacked"):
+            text += "↓" if self.glyphs else "v"
+        return text
+
     def alert(self) -> str:
         return self.paint("!", "red", "bold")
 
@@ -156,6 +198,17 @@ class Style:
         tag = f"[{level}]"
         return line.replace(tag, self.paint(tag, "red" if level == "critical" else "yellow"))
 
+
+# Role -> (glyph, plain letter). Single-column shapes only: circled letters and the like are
+# drawn as two-column emoji by some terminals.
+_ROLES = {
+    "lead": ("★", "L"),
+    "manager": ("◆", "M"),
+    "developer": ("·", "D"),
+    "reviewer": ("◇", "R"),
+    "operator": ("▫", "O"),
+    "member": (" ", "-"),  # no specific role: no mark
+}
 
 # Roster state -> (glyph, two-letter code, colour). Two letters keep the plain TEAM list narrow.
 _STATES = {
@@ -169,6 +222,41 @@ _STATES = {
 # Relative share of the screen rows for each list: jobs, team, alerts, messages.
 # Recent messages need only a few lines; they get more only when the other lists are short.
 SECTION_WEIGHTS = {"jobs": 6, "team": 12, "alerts": 3, "messages": 3}
+
+
+# At most this many lines of watched pull requests; they take their rows from the queue.
+PR_LINES_MAX = 3
+
+
+def _pr_watch_lines(watches: list[dict[str, Any]], width: int, st: "Style | None" = None) -> list[str]:
+    """Watched pull requests, one run of numbers per repository (`  verex: #100 #158`),
+    wrapped under its label and styled by `st`. A repository is named without its owner unless
+    that is ambiguous. A PR's state comes from its most recently polled watch."""
+    st = st or Style()
+    latest: dict[tuple[str, int], dict[str, Any]] = {}
+    for pw in watches:
+        key = (pw["repo"], pw["number"])
+        if key not in latest or pw.get("polled_at", 0) > latest[key].get("polled_at", 0):
+            latest[key] = pw
+    by_repo: dict[str, list[int]] = {}
+    for repo, number in latest:
+        by_repo.setdefault(repo, []).append(number)
+    names = [r.split("/", 1)[1] for r in by_repo]
+    out: list[str] = []
+    for repo in sorted(by_repo):
+        short = repo.split("/", 1)[1]
+        label = f"  {short if names.count(short) == 1 else repo}: "
+        line, used = label, len(label)
+        numbers = sorted(by_repo[repo])
+        for n in numbers:
+            tok = st.pr(n, pr_url(repo, n), pr_display_state(latest[(repo, n)].get("snapshot")))
+            if used + _visible_len(tok) > width and used > len(label):
+                out.append(line.rstrip())
+                line, used = " " * len(label), len(label)
+            line += tok + " "
+            used += _visible_len(tok) + 1
+        out.append(line.rstrip())
+    return out
 
 
 def _allocate_rows(demand: dict[str, int], weights: dict[str, int], budget: int) -> dict[str, int]:
@@ -212,12 +300,20 @@ def render_frame(
 
     # Fixed lines: header, rule, QUEUE title, blank + TEAM title, blank + ALERTS title (if any),
     # blank + MESSAGES title. The frame uses h - 1 lines, leaving the cursor line free.
+    slugs = {t.lower() for t in topics} if topics else None
+    watches = [pw for pw in store.list_pr_watches() if slugs is None or pw["topic"] in slugs]
+    pr_lines = _pr_watch_lines(watches, w, st)
+    # Blank + title + up to PR_LINES_MAX lines, taken from the queue's rows.
+    pr_rows = 2 + min(len(pr_lines), PR_LINES_MAX) if pr_lines else 0
+
     fixed = len(header) + 1 + 1 + 2 + (2 if alerts else 0) + 2
     rows = _allocate_rows(
-        {"jobs": len(jobs), "team": len(roster), "alerts": len(alerts), "messages": len(msgs)},
+        {"jobs": len(jobs) + pr_rows, "team": len(roster), "alerts": len(alerts), "messages": len(msgs)},
         SECTION_WEIGHTS,
         h - 1 - fixed,
     )
+    pr_take = min(pr_rows, rows["jobs"]) if pr_rows and rows["jobs"] >= 3 else 0
+    rows["jobs"] -= pr_take
     # A cut job list spends its last row on the "+N more" line.
     n_jobs = rows["jobs"] if rows["jobs"] >= len(jobs) else max(0, rows["jobs"] - 1)
 
@@ -228,18 +324,26 @@ def render_frame(
     # Queue section
     running_n = sum(sum(1 for s in j["shards"] if s["state"] == "running") for j in jobs)
     queued_n = sum(sum(1 for s in j["shards"] if s["state"] == "ready") for j in jobs)
-    lines.append(st.title(f"QUEUE ({queue_name or 'all'}):") + f" {len(jobs)} active jobs | {running_n} running, {queued_n} ready")
 
     # Live per-job CPU% (prefer dispatcher EMA in last_tick; fallback to running shards' cpu_s/elapsed)
     job_cpu_cores: dict[str, float] = {}
+    job_mem: dict[str, float] = {}
+    services_gib = 0.0
     seen_queues = {str(j.get("queue") or "default") for j in jobs}
     for qn in seen_queues:
         try:
             lt = store.get_queue_meta(qn, "last_tick") or {}
             for jid, c in (lt.get("job_cpu_cores") or {}).items():
                 job_cpu_cores[str(jid)] = float(c)
+            for jid, g in (lt.get("job_mem_gib") or {}).items():
+                job_mem[str(jid)] = float(g)
+            services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
         except Exception:
             pass
+    lines.append(
+        st.title(f"QUEUE ({queue_name or 'all'}):") + f" {len(jobs)} active jobs | {running_n} running, {queued_n} ready"
+        + (f" | {_mem_breakdown(m, sum(job_mem.values()), services_gib)}" if job_mem or services_gib else "")
+    )
 
     ranked_jobs: list[tuple[float, int, float, dict[str, Any], list[dict[str, Any]]]] = []
     for j in jobs:
@@ -269,7 +373,8 @@ def render_frame(
         run_w = max(len(s) for s in run_strs)
         shards_w = max(len(s) for s in shards_strs)
         for (cpu_pct, _, _, j, run_s), run_str, sh_s in zip(shown_jobs, run_strs, shards_strs):
-            peak = sum(float(s.get("peak_gib") or 0.0) for s in run_s)
+            # Current memory from the dispatcher's last tick; the recorded peak until it reports.
+            peak = job_mem.get(j["id"], sum(float(s.get("peak_gib") or 0.0) for s in run_s))
             age = fmt_age(now - float(j["created_at"]))
             who_s = _cut(str(j["who"]), who_w)
             lines.append(
@@ -279,13 +384,24 @@ def render_frame(
     if rows["jobs"] and len(jobs) > n_jobs:
         lines.append(f"  ... +{len(jobs) - n_jobs} more active jobs")
 
+    # Watched pull requests
+    if pr_take:
+        n_prs = len({(pw["repo"], pw["number"]) for pw in watches})
+        lines.append("")
+        lines.append(st.title(f"PR WATCHES ({n_prs}):"))
+        shown_pr = pr_lines[: pr_take - 2]
+        if len(shown_pr) < len(pr_lines):
+            shown_pr[-1] += " ..."  # more below; the frame clips it to the width
+        lines.extend(shown_pr)
+
     # Roster section (aligned dynamic columns)
     shown_roster = roster[: rows["team"]]
     lines.append("")
     lines.append(st.title(f"TEAM ({len(shown_roster)}/{len(roster)} shown):" if len(shown_roster) < len(roster)
                           else f"TEAM ({len(roster)} shown):"))
     if shown_roster:
-        names = [("  " if r.get("parent") else "") + str(r["agent"]) for r in shown_roster]  # sub-agents indented
+        # Sub-agents indented; each name after its role mark.
+        names = [("  " if r.get("parent") else "") + st.role(str(r.get("role") or "member")) + " " + str(r["agent"]) for r in shown_roster]
         name_w = min(name_max, max(len(n) for n in names))
         # Indicators are padded by their plain width: colour codes take no columns.
         states = [st.state(str(r["state"])) for r in shown_roster]

@@ -15,6 +15,7 @@ from .adapters.install import install_cli_integrations
 from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
+from .daemon.github import GitHubWatcher
 from .daemon.monitor import TeamMonitor
 from .daemon.server import serve_daemon
 from .daemon.watch import run_codex_watcher
@@ -73,6 +74,9 @@ def build_parser() -> StrictMetaParser:
     pm.add_argument("--listener-grace", type=float, default=120.0)
     pm.add_argument("--dispatcher-grace", type=float, default=60.0)
     pm.add_argument("--interval", type=float, default=30.0)
+    pm.add_argument("--stall-minutes", type=float, default=5.0, help="alert on a running shard idle (~0 CPU) this long; 0: off")
+    pm.add_argument("--github-interval", type=float, default=30.0, help="seconds between polls of a watched PR")
+    pm.add_argument("--no-github", action="store_true", help="do not poll watched GitHub pull requests")
     pm.add_argument("--once", action="store_true")
 
     # hook
@@ -215,6 +219,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 mem_alert_gib=args.mem_alert_gib,
                 listener_grace_s=args.listener_grace,
                 dispatcher_grace_s=args.dispatcher_grace,
+                github=None if args.no_github else GitHubWatcher(store, interval_s=args.github_interval),
+                stall_s=max(0.0, args.stall_minutes) * 60.0,
             )
             return mon.run(interval_s=args.interval, once=args.once)
 

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .metrics import GIB, proc_cpu_seconds, proc_private_gib
+from .metrics import GIB, named_tree_pids, proc_cpu_seconds, proc_private_gib
 
 try:
     import psutil  # type: ignore
@@ -30,6 +30,10 @@ class UnitStats:
 
 class ContainmentBackend:
     name: str = "posix"
+    # Process names of shared services (e.g. a compile server). A shard that starts one
+    # leaves it running with the shard's environment; it still belongs to no shard, so the
+    # backend neither counts nor kills it (or what it runs) as the shard's.
+    shared_services: frozenset[str] = frozenset()
 
     def create_unit(self, token: str, *, mem_cap_gib: float | None = None) -> dict[str, Any]:
         raise NotImplementedError
@@ -187,6 +191,16 @@ class PosixPgidBackend(ContainmentBackend):
         return {"backend": self.name, "token": token, "mem_cap_gib": mem_cap_gib}
 
     def _descendants(self, root_pid: int | None, pgid: int | None, token: str | None) -> list[int]:
+        """The shard's processes without any shared service it started (see shared_services):
+        such a server runs in its own process group, while the shard's own clients of the same
+        name stay in the shard's."""
+        found = self._unit_pids(root_pid, pgid, token)
+        if found and self.shared_services:
+            shared = named_tree_pids(set(self.shared_services), exclude_pgids={pgid} if pgid else set())
+            found = [p for p in found if p not in shared]
+        return found
+
+    def _unit_pids(self, root_pid: int | None, pgid: int | None, token: str | None) -> list[int]:
         found: set[int] = set()
         if psutil is not None:
             if root_pid:

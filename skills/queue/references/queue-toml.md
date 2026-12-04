@@ -25,6 +25,7 @@ dispatcher_unset = ["REPO_ROOT"]    # stripped from `queue serve` env to protect
 
 [services.sccache]                  # started once by `queue serve` outside shard containment
 cmd      = ["sccache", "--start-server"]
+procs    = ["sccache"]              # process names whose trees are its memory (default: cmd's name)
 env      = { SCCACHE_IDLE_TIMEOUT = "0" }
 optional = true
 
@@ -85,4 +86,13 @@ mem_reserve_gib = 8.0          # kept free at admission
 mem_kill_gib = 4.0             # headroom below this: the queue kills one of its shards
 max_shard_mem_cap_gib = 24.0
 # job_cap = 8                  # unset: admission alone limits the running jobs
+# services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
+                               # memory (with what they run) as `services`; accounting only
+
+# Or a managed shared service: `queue serve` starts it outside every shard, starts it again when
+# its process is gone (alert `service_restarted`), shows its memory, and no shard owns it.
+# [queues.default.services.sccache]
+# cmd = ["sccache", "--start-server"]
+# env = { SCCACHE_IDLE_TIMEOUT = "0" }   # never idle out, so no shard starts its own server
+# procs = ["sccache"]                    # default: the command's name
 ```

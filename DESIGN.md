@@ -80,6 +80,7 @@ dasteam/
 │   ├── daemon/
 │   │   ├── server.py            # Lightweight HTTP/UDS JSON-RPC + SSE push broker (`dasteam daemon`)
 │   │   ├── monitor.py           # TeamMonitor: non-LLM ACK-overdue, listener-dead, and host-memory alerting
+│   │   ├── github.py            # GitHub pull request watches: conditional polling, events, mail
 │   │   └── watch.py             # Zero-token OS watcher (`dasteam watch --cli codex`)
 │   ├── adapters/
 │   │   ├── base.py              # CLI session/thread detection (Claude, Codex, agy)
@@ -116,18 +117,19 @@ dasteam/
   2. **Bridge / Daemon mode (`RemoteStore`, via `DASTEAM_URL=http://127.0.0.1:7742` or `unix:///path/to/dasteam.sock`)**: When bridging **Mac host ↔ Linux containers** (or remote SSH hosts), `dasteam daemon` runs on the side owning `state.db` and exposes `POST /rpc` (whitelisted store methods) + `GET /events` (SSE push).
 - **Unsafe-FS guard (`assert_sqlite_safe_fs`)**: On Linux, `LocalStore` inspects `/proc/mounts` and refuses to open SQLite WAL directly on `virtiofs`, `nfs`, `cifs`/`smb`, `sshfs`, or `9p` (preventing cross-kernel WAL corruption), directing users to a kernel-local volume or `DASTEAM_URL`.
 
-### 4.2 Relational & FTS5 Schema (`SCHEMA_VERSION = 4`)
+### 4.2 Relational & FTS5 Schema (`SCHEMA_VERSION = 6`)
 - **`topics`**: `name` (canonical lowercase PK), `display`, `description`, `created_at`, `archived_at`. Explicit creation prevents typo-topic pollution.
 - **`messages`**: Immutable records with strictly monotonic per-topic `seq`, `sender`/`sender_disp`, `kind`, `priority` (`urgent` | `normal` | `fyi`), `subject`, `body`, `reply_to`, `thread_id`, optional `task_id` / `job_id`, `broadcast`, `created_at`, and `origin_topic` (the sending team of a team-to-team message, §4.4; NULL otherwise).
 - **`messages_fts`**: External-content FTS5 virtual table over `(subject, body, sender, kind)` kept automatically in sync by `AFTER INSERT/UPDATE/DELETE` triggers.
 - **`message_recipients`**: `(message_id, recipient)` with `delivery` (`to` | `cc`), `acked_at`, and `ack_note` (non-waking structured ACK).
 - **`message_artifacts`**: `(message_id, path, sha256, size_bytes, kind)` referencing files under `ArtifactStore`.
 - **`cursors`**: Dual O(1) watermarks per `(agent, topic)`: `last_seq` (actionable messages) and `last_fyi_seq` (passive `fyi`/`cc`/peer messages). Advancing `last_seq` on an urgent wake never silently drops unread passive messages.
-- **`tasks`**: Structured ownership board (`id`, `topic`, `title`, `owner`, `assigner`, `priority`, `state` in `assigned|acked|in_progress|blocked|done|cancelled`, `ack_due_at`, `summary`).
-- **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role, topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`.
+- **`tasks`**: Structured ownership board and backlog (`id`, `topic`, `title`, `owner`, `assigner`, `priority`, `kind` in `task|bug|feature|chore`, `state` in `backlog|assigned|acked|in_progress|blocked|done|cancelled`, `ack_due_at`, `summary`, `pr` as `owner/name#N`). A backlog item has no owner (`owner = ''`) and no ACK deadline; giving it an owner assigns it (deadline starts, owner mailed). A watched PR's merge marks its linked open tasks done.
+- **`task_events`**: Per-task history (`task_id`, `at`, `actor`, `change`): creation, assignment, acks, and every field change, shown by `msg task show`.
+- **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role (`manager`, which receives other teams' mail and wakes on escalations, or `member`, `lead`, `developer`, `reviewer`, `operator`, which all behave alike and label what a member does), topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`.
 - **`stop_hook_state`**: Per-session Stop-hook block chain state (`blocks`, `prev_unread`, `prev_listener`, `updated_at`, expires after 600s).
 - **`jobs`**, **`shards`**, **`shard_history`**, **`queue_meta`**: Full queue state, per-shard telemetry/attempts, learned resource history, and dispatcher metadata (`dispatcher_lease`, `accounts`, `hold`, `last_tick`).
-- **Migration**: `LocalStore` opens migrate forward in place under `PRAGMA user_version`, in one write transaction so concurrent openers apply a step once. Steps are additive (a nullable column, an index), so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. Version 2 adds `messages.origin_topic` and its partial index. Version 3 adds `sessions.proxy`. Version 4 adds `sessions.status_at`, when the status line was last set; `who` and `top` mark one older than 5 minutes `[>= NNm]`.
+- **Migration**: `LocalStore` opens migrate forward in place under `PRAGMA user_version`, in one write transaction so concurrent openers apply a step once. Steps are additive (a nullable column, an index), so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. Version 2 adds `messages.origin_topic` and its partial index. Version 3 adds `sessions.proxy`. Version 4 adds `sessions.status_at`, when the status line was last set; `who` and `top` mark one older than 5 minutes `[>= NNm]`. Version 5 adds the `pr_watches` and `service_status` tables (§4.6). Version 6 adds `tasks.kind`, `tasks.pr` and the `task_events` table.
 - **`alerts`**: Deduplicated operational alerts (`ack_overdue`, `listener_dead`, `stop_hook_giveup`, `mem_kill`, `swap_thrash`, `queue_hold`, `host_low_mem`, `codex_wake_failed`, `dispatcher_dead`).
 
 ### 4.3 Built-In Query Operations & Artifact Portability
@@ -146,6 +148,15 @@ A sub-agent is a member named `<parent>.<name>` (`sessions.parent_agent`); it ca
 Sub-agent sessions exist only while registered: `msg retire`/`leave`, the `SubagentStop` hook (by `agent_id`), and the parent's own leave **delete** them with their listeners and hook state; messages and cursors stay. A `msg wait` whose session disappeared exits with status 3 at its next heartbeat. Sub-agents listen themselves on every supported CLI (Claude Code, Codex, agy) with a foreground `msg wait`; `dasteam watch` refuses them, since Codex rejects injected input to sub-agent threads. Only a sub-agent that cannot run a blocking shell command joins with `--proxy` (`sessions.proxy`, schema version 3): a message addressed to it is also addressed to its parent with the same delivery, so the parent's existing listener wakes and relays. Sub-agents are exempt from the Stop hook and the listener monitor; `msg who` and `dasteam top` list them indented under their parent.
 
 ---
+
+### 4.6 GitHub Pull Request Watches
+`msg pr watch <url|owner/name#N> [--notify NAME]` stores a row in `pr_watches` (schema version 5): repository, number, the member to mail and its topic. `dasteam monitor` polls the watches, so no agent loops on `gh`:
+- **Claiming:** `claim_pr_watches` selects the watches not polled for `--github-interval` (30s; a watch due within half a monitor check counts as due, so jitter does not double the interval) and marks them polled in the same write transaction, so several team monitors never poll one watch twice per interval.
+- **Conditional requests:** each poll reads the pull request, its reviews, the head commit's check runs and commit statuses, and the base branch's required checks with `If-None-Match`; an unchanged answer is a `304` that GitHub does not count against the rate limit, and the stored snapshot stands in for it. A list longer than one page keeps no ETag and is read in full. Credentials come from `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token`.
+- **Events** (those `gh event listen` delivers or lets one derive, so it can replace the polling later): state changed (merged, closed, reopened, ready for review, draft), head changed, merge conflict (`mergeable_state` becomes `dirty`), a review submitted, **check failed** and **all required checks passed**. Checks are the head commit's check runs and commit statuses, the latest result per name. A newly failing one (`failure`, `timed_out`, `startup_failure`, `action_required`; status `failure`/`error`) is reported as required or optional; the required checks are the base branch's, from branch protection (`GET /repos/{repo}/branches/{base}`) and rulesets (`/rules/branches/{base}`), a source the token cannot read requiring none. "All required checks passed" is sent once per head commit (again after a required failure) when every required check exists and passes (`success`, `neutral`, `skipped`). Without required checks every check counts as required, and the all-pass must hold in two polls in a row, since checks of later workflows and apps can appear after the first finish.
+- **Dashboard:** `dasteam top` shows the watched PRs (of its `--topic`s) in the queue's rows, one run of numbers per repository on up to 3 lines: bold when ready, grey with `ᵈ` for drafts, a CI mark (`✓` green: all required passed, `✗` red: a required check failed, `…` yellow: a required check has no passing result yet, or without required checks one still runs), `↓` when the base is not the default branch (stacked), each an OSC 8 link on a terminal. A snapshot carries a version (`v`); one of another version is read again in full, without ETags.
+- **Delivery:** the first poll records without mailing (earlier events are not replayed). A poll mails before it records the new snapshot, so a monitor killed in between repeats the event after its restart instead of losing it. Events of one poll go out as one message of kind `github` from `dasteam.github`, with the PR link; a sub-agent that has gone away is represented by its parent. A merged, closed, missing or invisible pull request ends its watch.
+- **Credentials and failures:** a monitor reads its token once at start (`GH_TOKEN`, `GITHUB_TOKEN`, or `gh auth token`). Without one it warns on stderr and never polls until restarted. Each polling monitor reports in `service_status` (`github:<host>:<pid>`) that it runs and whether it has a token; `msg pr watch` refuses (exit 69, `EX_UNAVAILABLE`) unless a current report shows one with a token, and then the member handles the PR itself. Failed requests of a monitor with a token (network, rate limit) raise one machine-wide `github_unavailable` alert, resolved by the next working poll; nobody is woken. `--no-github` turns the polling off.
 
 ## 5. End-to-End Multi-CLI Use Case
 
@@ -282,8 +293,9 @@ Because long-running sessions carry 50k–200k tokens of context, avoiding unnec
 
 ```
 msg topic create|list|archive ...
-msg join   --as NAME --topic T... [--role member|manager] [--from-now] [--create]
+msg join   --as NAME --topic T... [--role member|manager|lead|developer|reviewer|operator] [--from-now] [--create]
 msg join   --as PARENT.NAME --status LINE [--subagent-id ID] [--proxy]  # sub-agent; topics from the parent
+msg pr watch|unwatch REF... [--notify NAME]  /  msg pr list [--all]     # GitHub PR watches, polled by `dasteam monitor`
 msg leave  [--done "outcome"]   /   msg retire "outcome"
 msg status "what I am doing"
 msg send   [--to A,B] [--cc C] [--broadcast | --team T] --kind K [--subject S] [--re ID] [--task ID] [--job ID]
@@ -295,7 +307,7 @@ msg unread [--count] [--all] [--manager] [--include-fyi]
 msg read   <id...>
 msg thread <msg-id> [--compact]
 msg search "<fts5-query>" [--from A] [--kind K] [--since 24h] [--limit 15] [--full]
-msg task   add|update|list ...
+msg task   add [--to OWNER] [--kind K] [--pr PR] | update ID [--owner|--state|--kind|--prio|--title|--pr|--no-pr] | list [--state backlog|open|...] [--kind K] | show ID
 msg who    [NAME] [--since 12h] [--all]
 msg digest [--since 1h] [--limit 25]
 msg export --out DIR
@@ -331,6 +343,9 @@ msg export --out DIR
   3. Fair-share candidate selection with admission checks (CPU budget, memory headroom, write-set overlap, named `pools`). Memory headroom is available memory minus reclaimable kernel slab (Linux `MemAvailable - SReclaimable`, capped by the cgroup's `memory.max - memory.current`; plain available memory where the platform has no slab counter), less `mem_reserve_gib` and the unclaimed bounds of running shards. The kernel counts reclaimable slab as available, but under pressure it returns slab far slower than page cache, so admitting against it lets free memory reach zero while "available" still looks ample. `dasteam load` sizes against the same headroom, the memory kill floor below fires on it, and `dasteam monitor` raises `host_low_mem` on it.
   4. Wait reason attribution (`cpu`, `mem`, `writes`, `pool:*`, `jobcap`, `aged-hold`, `hold`).
 - **Crash-safe two-phase runner (`runner.py`)**: Atomic `O_EXCL` claim → 1-byte pipe-gated `_gate` exec → in-process `os.nice()` + containment attachment → timeout & portable `ru_maxrss_gib` measurement → survivor reaping → atomic receipt.
+- **Shared services**: a compile server (sccache) is shared by every shard. A managed service, declared in a project's `queue.toml` `[services]` or machine-wide in `config.toml` `[queues.<q>.services.<name>]` (`cmd`, `env`, `procs`), is started by `queue serve` outside every shard and started again (at most once a minute, alert `service_restarted`) when no process of it runs outside the shards. `services = [names]` names unmanaged ones. No shard owns a shared service: the containment backend's `shared_services` keeps such a process, and what it runs, out of a shard's processes even when the shard started it and it carries the shard's `QUEUE_TOKEN` (an auto-started server would otherwise be charged to that shard and killed when it ends, mid-compile for the others).
+- **Memory display**: each tick the dispatcher publishes every job's current private memory (`last_tick.job_mem_gib`) and each shared service's (`services_mem_gib`): a project-declared service's processes named by its `procs` (default: its command's name), and the process names in the queue's `services` config for services running outside the queue (accounting only) with all their descendants, skipping running shards' process groups (a service's clients run there under the same name). A compile server's compilers are thus charged to the service, not to any shard. `dasteam top` shows current job memory and, in the QUEUE line, `mem: shards, services, rest`, which add up to the header's used memory.
+- **Stalled shards**: each tick the dispatcher records since when every running shard's CPU EMA has stayed below `STALL_CORES` (0.02 cores, after its ramp) and publishes those shards in `last_tick.stalled`. `dasteam monitor` raises `shard_stalled` for one idle `--stall-minutes` (5; 0 turns it off), naming the shard, its submitter and its reservation, and resolves it once the shard uses CPU or ends. The alert goes to the managers of the job's team (its `--team` topic) over the team channel, or to the monitor's manager for its own or an unknown team. It catches a hung shared service (a deadlocked build cache keeps its clients idle while their reservations block the queue) by its symptom; restarting stays with a person.
 - **Active memory protection**: Per-shard kill only at the absolute ceiling (`max_shard_mem_cap_gib`, or measured peak plus margin) + host memory floor victim kill when memory headroom (available without reclaimable slab, as for admission) falls below `mem_kill_gib` (exit `3`, immediate history update, structured `mem_kill` alert) + swap-thrash streak alert.
 
 ---

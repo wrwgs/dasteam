@@ -27,8 +27,8 @@ from dasteam.daemon.watch import run_codex_watcher
 from dasteam.platform.metrics import HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
 from dasteam.store.db import LocalStore
 from dasteam.queue.manifest import single_shard_manifest
-from dasteam.tui.top import SECTION_WEIGHTS, Style, _allocate_rows, _cut, _mem_tag, _visible_len, render_frame
-from dasteam.util import fmt_age_short, now_ts
+from dasteam.tui.top import SECTION_WEIGHTS, Style, _pr_watch_lines, _allocate_rows, _cut, _mem_tag, _visible_len, render_frame
+from dasteam.util import UsageError, fmt_age_short, now_ts
 
 
 def _mock_codex_ws_server(sock_path: Path, expected_thread: str, received: list[dict]) -> threading.Thread:
@@ -345,8 +345,28 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.store.join_session(session_id="s2", agent="Bob", topics=["team-t"])
         m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "normal", "b1", False)
         frame = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: m), topics=["team-t"])
-        self.assertRegex(frame, r"\n  Ann +0s li \[")
-        self.assertRegex(frame, r"\n  Bob +0s al \[")
+        self.assertRegex(frame, r"\n  - Ann +0s li \[")
+        self.assertRegex(frame, r"\n  - Bob +0s al \[")
+
+    def test_top_marks_each_members_role(self) -> None:
+        for sid, name, role in (("s1", "Priam", "lead"), ("s2", "Hermes", "manager"), ("s3", "Hector", "developer"),
+                                ("s4", "Rev", "reviewer"), ("s5", "Op", "operator"), ("s6", "Max", "member")):
+            self.store.join_session(session_id=sid, agent=name, topics=["team-t"], role=role)
+        self.store.join_session(session_id="s7", agent="Hector.scout", topics=[], role="operator")
+        with self.assertRaisesRegex(UsageError, "cannot be a manager"):
+            self.store.join_session(session_id="s8", agent="Hector.boss", topics=[], role="manager")
+        with self.assertRaisesRegex(UsageError, "invalid role"):
+            self.store.join_session(session_id="s9", agent="X", topics=["team-t"], role="boss")
+        m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        sampler = SimpleNamespace(sample=lambda interval_s=0.0: m)
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((100, 40))):
+            glyph = render_frame(self.store, self.cfg, sampler, topics=["team-t"], style=Style(glyphs=True))
+            plain = render_frame(self.store, self.cfg, sampler, topics=["team-t"])
+        for mark, name in (("★", "Priam"), ("◆", "Hermes"), ("·", "Hector"), ("◇", "Rev"), ("▫", "Op"), (" ", "Max")):
+            self.assertRegex(glyph, rf"\n  {mark} {name} ")
+        self.assertRegex(glyph, r"\n    ▫ Hector\.scout ")
+        for letter, name in (("L", "Priam"), ("M", "Hermes"), ("D", "Hector"), ("-", "Max")):
+            self.assertRegex(plain, rf"\n  {letter} {name} ")
 
     def test_top_glyphs_and_colour(self) -> None:
         self.store.join_session(session_id="s1", agent="Ann", topics=["team-t"], cli="claude")
@@ -358,8 +378,8 @@ class TestPlatformAndAdapters(unittest.TestCase):
         with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((80, 30))):
             glyph = render_frame(self.store, self.cfg, sampler, topics=["team-t"], style=Style(glyphs=True))
             color = render_frame(self.store, self.cfg, sampler, topics=["team-t"], style=Style(glyphs=True, color=True))
-        self.assertRegex(glyph, r"\n  Ann +0s ● claude ▴\n")
-        self.assertRegex(glyph, r"\n  Bob +0s ○ codex  ▴\n")
+        self.assertRegex(glyph, r"\n    Ann +0s ● claude ▴\n")
+        self.assertRegex(glyph, r"\n    Bob +0s ○ codex  ▴\n")
         self.assertIn("─" * 80, glyph)
         self.assertNotIn("\033[", glyph)
         # Colour adds escape codes only: stripped, the frame is the glyph frame, and no
@@ -374,7 +394,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
         tty = SimpleNamespace(encoding="UTF-8", isatty=lambda: True)
         with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=False):
             os.environ.pop("NO_COLOR", None)
-            self.assertEqual(Style.detect(tty), Style(glyphs=True, color=True))
+            self.assertEqual(Style.detect(tty), Style(glyphs=True, color=True, links=True))
             self.assertEqual(Style.detect(tty, plain=True), Style())
             self.assertEqual(Style.detect(SimpleNamespace(encoding="ascii", isatty=lambda: False)), Style())
             with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
@@ -394,6 +414,65 @@ class TestPlatformAndAdapters(unittest.TestCase):
         shown = [re.search(r"m\d$", ln).group() for ln in frame[frame.index(next(ln for ln in frame if ln.startswith("RECENT"))) + 1:]]
         self.assertGreater(len(shown), 1)
         self.assertEqual(shown, [f"m{i}" for i in range(9, 9 - len(shown), -1)])
+
+    def test_top_shows_watched_prs_in_the_queue_space(self) -> None:
+        rows = [{"repo": "o/verex", "number": n} for n in (186, 100, 158, 100)] + [
+            {"repo": "o/dasteam", "number": 15}, {"repo": "p/dasteam", "number": 3}]
+        self.assertEqual(_pr_watch_lines(rows, 80), [
+            "  o/dasteam: #15", "  verex: #100 #158 #186", "  p/dasteam: #3"])
+        self.assertEqual(_pr_watch_lines(rows[:3], 18), ["  verex: #100 #158", "         #186"])
+
+        # State: colour (red failed, dim draft, green ready), stacked arrow, link; plain suffixes.
+        def snap(draft: bool, verdict: str | None, stacked: bool) -> dict:
+            return {"pr": {"draft": draft, "head": "h", "stacked": stacked}, "ci": {"sha": "h", "verdict": verdict}}
+        states = [{"repo": "o/r", "number": 1, "snapshot": snap(False, "failed", False)},
+                  {"repo": "o/r", "number": 2, "snapshot": snap(True, None, True)},
+                  {"repo": "o/r", "number": 3, "snapshot": snap(False, "passed", False)},
+                  {"repo": "o/r", "number": 4, "snapshot": None}]
+        rich = _pr_watch_lines(states, 80, Style(glyphs=True, color=True, links=True))[0]
+        link = "\033]8;;https://github.com/o/r/pull/{n}\033\\#{n}\033]8;;\033\\"
+        self.assertIn(" \033[1m" + link.format(n=1) + "\033[0m\033[31m✗\033[0m ", rich)  # ready, required failed
+        self.assertIn("\033[90m" + link.format(n=2) + "\033[0mᵈ↓ ", rich)  # draft, pending, stacked
+        self.assertIn(" \033[1m" + link.format(n=3) + "\033[0m\033[32m✓\033[0m ", rich)  # ready, passed
+        self.assertTrue(rich.endswith(" " + link.format(n=4)), rich)  # not polled yet
+        self.assertEqual(re.sub(r"\033\[[0-9;]*m|\033\]8;[^\033]*\033\\", "", rich), "  r: #1✗ #2ᵈ↓ #3✓ #4")
+        self.assertEqual(_pr_watch_lines(states, 80, Style(glyphs=True)), ["  r: #1✗ #2ᵈ↓ #3✓ #4"])
+        self.assertEqual(_pr_watch_lines(states, 80), ["  r: #1! #2dv #3+ #4"])
+        # Pending: a required check without a passing result, or (none required) a running check.
+        def checks_snap(runs: list, required: list) -> dict:
+            return {**snap(False, None, False), "checks": {"sha": "h", "runs": runs},
+                    "protection": {"names": required}, "rules": {"names": []}}
+        running = {"id": 1, "name": "build", "status": "in_progress", "conclusion": None}
+        done = {"id": 1, "name": "build", "status": "completed", "conclusion": "success"}
+        for runs, required, mark in (([running], [], "~"), ([done], [], ""), ([done], ["build", "e2e"], "~"),
+                                     ([running], ["lint"], "~"), ([], [], "")):
+            row = [{"repo": "o/r", "number": 6, "snapshot": checks_snap(runs, required)}]
+            self.assertEqual(_pr_watch_lines(row, 80), [f"  r: #6{mark}"], (runs, required))
+        yellow = _pr_watch_lines([{"repo": "o/r", "number": 6, "snapshot": checks_snap([running], [])}], 80,
+                                 Style(glyphs=True, color=True))[0]
+        self.assertTrue(yellow.endswith("\033[1m#6\033[0m\033[33m…\033[0m"), yellow)
+        draft_green = [{"repo": "o/r", "number": 5, "snapshot": snap(True, "passed", False)}]
+        self.assertEqual(_pr_watch_lines(draft_green, 80, Style(glyphs=True, color=True))[0],
+                         "  r: \033[90m#5\033[0mᵈ\033[32m✓\033[0m")
+        # Wrapping counts visible columns only.
+        self.assertEqual(len(_pr_watch_lines(states, 22, Style(glyphs=True, color=True, links=True))), 1)
+        self.assertEqual(_cut(link.format(n=12345), 5), link.format(n=12345)[:-len("\033]8;;\033\\")].replace("#12345", "#123~") + "\033]8;;\033\\")
+
+        self.store.create_topic("other")
+        self.store.join_session(session_id="s1", agent="Ann", topics=["team-t"])
+        for n in (7, 9):
+            self.store.add_pr_watch(repo="o/r", number=n, agent="Ann", topic="team-t")
+        self.store.add_pr_watch(repo="o/x", number=1, agent="Ann", topic="other")
+        m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        sampler = SimpleNamespace(sample=lambda interval_s=0.0: m)
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((80, 36))):
+            frame = render_frame(self.store, self.cfg, sampler, topics=["team-t"]).splitlines()
+            everyone = render_frame(self.store, self.cfg, sampler).splitlines()
+        i = frame.index("PR WATCHES (2):")
+        self.assertEqual(frame[i + 1], "  r: #7 #9")
+        self.assertLess(i, next(k for k, ln in enumerate(frame) if ln.startswith("TEAM")))
+        self.assertIn("PR WATCHES (3):", everyone)
+        self.assertLessEqual(len(frame), 35)
 
     def test_top_header_fits_width_without_dropping_fields(self) -> None:
         # Wide values: every header field must survive, each line within the terminal width.

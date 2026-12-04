@@ -559,6 +559,53 @@ def proc_private_gib(pid: int) -> float:
     return 0.0
 
 
+def process_table() -> list[tuple[int, int, int, str]]:
+    """(pid, ppid, pgid, command name) of every visible process, via portable `ps`."""
+    try:
+        out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,pgid=,comm="], text=True, stderr=subprocess.DEVNULL, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[0].isdigit() and parts[1].isdigit() and parts[2].isdigit():
+            rows.append((int(parts[0]), int(parts[1]), int(parts[2]), os.path.basename(parts[3].strip())))
+    return rows
+
+
+def named_tree_pids(
+    names: set[str], *, exclude_pgids: set[int] | None = None, table: list[tuple[int, int, int, str]] | None = None
+) -> set[int]:
+    """The processes named `names` and all their descendants, skipping processes in
+    `exclude_pgids` (with their subtrees). Linux truncates command names to 15 characters,
+    so names compare on their first 15."""
+    if not names:
+        return set()
+    rows = process_table() if table is None else table
+    want = {n[:15] for n in names}
+    excluded = exclude_pgids or set()
+    children: dict[int, list[int]] = {}
+    for pid, ppid, _, _ in rows:
+        children.setdefault(ppid, []).append(pid)
+    pgid_of = {pid: pgid for pid, _, pgid, _ in rows}
+    seen: set[int] = set()
+    stack = [pid for pid, _, pgid, comm in rows if comm[:15] in want and pgid not in excluded]
+    while stack:
+        pid = stack.pop()
+        if pid in seen or pgid_of.get(pid) in excluded:
+            continue
+        seen.add(pid)
+        stack.extend(children.get(pid, []))
+    return seen
+
+
+def named_tree_private_gib(
+    names: set[str], *, exclude_pgids: set[int] | None = None, table: list[tuple[int, int, int, str]] | None = None
+) -> float:
+    """Private memory of the processes `named_tree_pids` finds."""
+    return sum(proc_private_gib(pid) for pid in named_tree_pids(names, exclude_pgids=exclude_pgids, table=table))
+
+
 def proc_cpu_seconds(pid: int) -> float:
     if psutil is not None:
         try:

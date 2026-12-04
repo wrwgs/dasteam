@@ -10,11 +10,17 @@ from ..config import DasteamConfig
 from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, now_ts
+from ..util import StoreBusy, fmt_age, now_ts, validate_topic
+from .github import GitHubWatcher
 
 
 class TeamMonitor:
-    """Deterministic Python monitor that wakes managers ONLY when an SLA actually trips."""
+    """Deterministic Python monitor that wakes managers ONLY when an SLA actually trips.
+
+    One monitor serves every team on the mailbox: alerts about a team's members or jobs go to
+    that team's managers (over the team channel when it is not the monitor's own `topic`);
+    machine-wide alerts go to the monitor's `manager`. Alerts deduplicate across monitors, so
+    an extra monitor does no harm."""
 
     def __init__(
         self,
@@ -26,6 +32,8 @@ class TeamMonitor:
         mem_alert_gib: float = 6.0,
         listener_grace_s: float = 120.0,
         dispatcher_grace_s: float = 60.0,
+        github: GitHubWatcher | None = None,
+        stall_s: float = 300.0,
     ) -> None:
         self.store = store
         self.config = config
@@ -36,6 +44,8 @@ class TeamMonitor:
         self.dispatcher_grace_s = float(dispatcher_grace_s)
         self.sampler = HostSampler()
         self._low_mem_streak = 0
+        self.github = github
+        self.stall_s = float(stall_s)  # 0: no stalled-shard alerts
 
     def _emit_alert(
         self,
@@ -46,6 +56,7 @@ class TeamMonitor:
         topic: str | None = None,
         agent: str | None = None,
         notify_to: str | None = None,
+        notify_team: str | None = None,
     ) -> dict[str, Any]:
         alert = self.store.create_alert(
             kind=kind,
@@ -56,6 +67,21 @@ class TeamMonitor:
         )
         # Only wake manager/assigner the first time this alert fires (deduplicated!)
         if not alert.get("deduplicated"):
+            # Another team's alert goes to that team's managers over the team channel.
+            if notify_team and self.topic and validate_topic(notify_team)[0] != validate_topic(self.topic)[0]:
+                try:
+                    self.store.send_team_message(
+                        topic=self.topic,
+                        sender="dasteam.monitor",
+                        team=notify_team,
+                        kind="alert",
+                        priority="urgent",
+                        subject=f"[monitor:{kind}] {detail[:100]}",
+                        body=detail,
+                    )
+                    return alert
+                except Exception:
+                    pass  # no such team or no manager there: tell our own manager
             target = notify_to or self.manager
             tname = topic or self.topic
             if target and tname:
@@ -95,8 +121,9 @@ class TeamMonitor:
             )
             fired.append(a)
 
-        # 2. Active top-level sessions missing a live listener past grace period
-        roster = self.store.who(topic=self.topic, include_all=False)
+        # 2. Active top-level sessions missing a live listener past grace period, in every
+        # team: one monitor serves them all, alerting each member's own team's managers.
+        roster = self.store.who(topic=None, include_all=False)
         healthy_agents: set[str] = set()
         for member in roster:
             if "." in member["agent_key"]:
@@ -105,7 +132,9 @@ class TeamMonitor:
                 healthy_agents.add(member["agent_key"])
                 continue
             if float(member["age_s"]) >= self.listener_grace_s:
-                t_notify = self.topic or (member["topics"][0] if member["topics"] else None)
+                topics = member["topics"] or []
+                own = self.topic.lower() if self.topic else None
+                t_notify = own if own in topics else (topics[0] if topics else self.topic)
                 a = self._emit_alert(
                     kind="listener_dead",
                     dedup_key=f"listener_dead:{member['agent_key']}:{int(member['heartbeat_at'])}",
@@ -115,20 +144,21 @@ class TeamMonitor:
                     ),
                     topic=t_notify,
                     agent=member["agent_key"],
+                    notify_team=t_notify,
                 )
                 fired.append(a)
 
         # 3. Queues with active jobs whose dispatcher stopped renewing its lease. The
         # dispatcher renews it every tick and deletes it on a clean exit, so a stale or
         # missing lease means waiting jobs make no progress.
-        stalled_keys: set[str] = set()
+        dead_keys: set[str] = set()
         for qname in self.store.active_queue_names():
             lease = self.store.get_queue_meta(qname, "dispatcher_lease")
             lease_t = float(lease["t"]) if lease else None
             if lease_t is not None and ts - lease_t < self.dispatcher_grace_s:
                 continue
             dedup_key = f"dispatcher_dead:{qname}:{int(lease_t) if lease_t is not None else 'none'}"
-            stalled_keys.add(dedup_key)
+            dead_keys.add(dedup_key)
             if lease is None:
                 detail = f"queue {qname!r} has active jobs but no dispatcher (start `queue serve`)"
             else:
@@ -144,6 +174,40 @@ class TeamMonitor:
                 )
             )
 
+        # 3b. Running shards that have used next to no CPU for stall_s (e.g. a deadlocked
+        # build cache): they make no progress but keep their memory reservations. The
+        # dispatcher reports since when each is idle; only a live dispatcher's report counts.
+        stalled_keys: set[str] = set()
+        if self.stall_s > 0:
+            topics = {t["name"] for t in self.store.list_topics()}
+            for qname in self.store.active_queue_names():
+                tick = self.store.get_queue_meta(qname, "last_tick") or {}
+                if not tick or ts - float(tick.get("t") or 0.0) >= self.dispatcher_grace_s:
+                    continue
+                for sh in tick.get("stalled") or []:
+                    idle_s = float(tick["t"]) - float(sh["idle_since"])
+                    if idle_s < self.stall_s:
+                        continue
+                    key = f"shard_stalled:{sh['job_id']}:{sh['shard_id']}:{int(sh['idle_since'])}"
+                    stalled_keys.add(key)
+                    team = str(sh.get("team") or "")
+                    team = team if team.lower() in topics else None
+                    fired.append(
+                        self._emit_alert(
+                            kind="shard_stalled",
+                            dedup_key=key,
+                            detail=(
+                                f"shard {sh['job_id']}/{sh['shard_id']} ({sh['who']}: {sh['label'][:60]}) has used "
+                                f"~0 CPU for {fmt_age(idle_s)} while reserving {sh['bound_gib']:.1f}G "
+                                f"(using {sh['mem_gib']:.1f}G); check what it waits on (e.g. a hung build cache "
+                                f"or lock) before restarting anything"
+                            ),
+                            topic=team,
+                            agent=str(sh["who"]).lower(),
+                            notify_team=team,
+                        )
+                    )
+
         # Auto-resolve alerts whose underlying condition has cleared
         for open_a in self.store.list_alerts(open_only=True, limit=200):
             akind = open_a.get("kind")
@@ -151,7 +215,9 @@ class TeamMonitor:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "ack_overdue" and open_a.get("dedup_key") not in overdue_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
-            elif akind == "dispatcher_dead" and open_a.get("dedup_key") not in stalled_keys:
+            elif akind == "dispatcher_dead" and open_a.get("dedup_key") not in dead_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "shard_stalled" and open_a.get("dedup_key") not in stalled_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
 
         # 4. Portable host memory floor alert (replaces broken Linux-only mem-watchdog)
@@ -175,9 +241,35 @@ class TeamMonitor:
         else:
             self._low_mem_streak = 0
 
+        # 5. Watched GitHub pull requests. Failures to reach GitHub are one machine-wide
+        # alert, resolved by the next poll that works; the watching members are not woken.
+        if self.github is not None:
+            try:
+                _, errors = self.github.poll_once()
+            except StoreBusy:
+                raise
+            except Exception as e:  # never let GitHub stop the SLA checks
+                errors = [f"{type(e).__name__}: {e}"]
+            if errors:
+                fired.append(
+                    self.store.create_alert(
+                        kind="github_unavailable",
+                        dedup_key="github_unavailable",
+                        detail=f"pull request watches cannot reach GitHub: {errors[0]}"
+                        + (f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""),
+                    )
+                )
+            else:
+                for open_a in self.store.list_alerts(open_only=True, limit=200):
+                    if open_a.get("kind") == "github_unavailable":
+                        self.store.resolve_alert(alert_id=open_a["id"])
+
         return fired
 
     def run(self, *, interval_s: float = 30.0, once: bool = False) -> int:
+        if self.github is not None:
+            self.github.check_interval_s = max(5.0, interval_s)
+            self.github.warn_if_unusable()
         while True:
             try:
                 self.check_once()

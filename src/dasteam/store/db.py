@@ -18,6 +18,8 @@ from ..util import (
     ESCALATED_KINDS,
     VALID_PRIORITIES,
     VALID_QUEUE_PRIOS,
+    VALID_ROLES,
+    VALID_TASK_KINDS,
     VALID_TASK_STATES,
     StoreBusy,
     UsageError,
@@ -25,11 +27,12 @@ from ..util import (
     now_ts,
     validate_agent,
     validate_kind,
+    validate_repo,
     validate_topic,
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 6
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -53,10 +56,22 @@ CREATE TABLE IF NOT EXISTS tasks (
     ack_due_at  REAL,
     summary     TEXT NOT NULL DEFAULT '',
     created_at  REAL NOT NULL,
-    updated_at  REAL NOT NULL
+    updated_at  REAL NOT NULL,
+    kind        TEXT NOT NULL DEFAULT 'task',
+    pr          TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_topic_state ON tasks(topic, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner, state);
+
+-- What happened to a task, oldest first: who created, assigned, acked or changed it.
+CREATE TABLE IF NOT EXISTS task_events (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id INTEGER NOT NULL REFERENCES tasks(id),
+    at      REAL NOT NULL,
+    actor   TEXT NOT NULL,
+    change  TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, id);
 
 CREATE TABLE IF NOT EXISTS jobs (
     id          TEXT PRIMARY KEY,
@@ -249,6 +264,32 @@ CREATE TABLE IF NOT EXISTS alerts (
     created_at  REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_open ON alerts(resolved_at, created_at);
+
+-- GitHub pull requests a member watches (`msg pr watch`); `dasteam monitor` polls them and
+-- mails changes. `snapshot_json` is NULL until the first poll, which records without mailing.
+CREATE TABLE IF NOT EXISTS pr_watches (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    repo          TEXT NOT NULL,
+    number        INTEGER NOT NULL,
+    agent         TEXT NOT NULL,
+    agent_disp    TEXT NOT NULL,
+    topic         TEXT NOT NULL REFERENCES topics(name),
+    created_at    REAL NOT NULL,
+    polled_at     REAL NOT NULL DEFAULT 0,
+    snapshot_json TEXT,
+    etags_json    TEXT NOT NULL DEFAULT '{}',
+    UNIQUE(repo, number, agent)
+);
+
+-- Background services report here what they can do (e.g. `github:<host>:<pid>`, a monitor
+-- polling pull requests and whether it has credentials), so commands can refuse work no
+-- service would carry out. A report is current until `fresh_until`.
+CREATE TABLE IF NOT EXISTS service_status (
+    name        TEXT PRIMARY KEY,
+    data_json   TEXT NOT NULL,
+    updated_at  REAL NOT NULL,
+    fresh_until REAL NOT NULL
+);
 """
 
 
@@ -362,7 +403,10 @@ class LocalStore:
         Version 2 adds the nullable `messages.origin_topic` (set on team-to-team
         messages); version 3 adds `sessions.proxy` (a sub-agent whose parent receives
         its mail); version 4 adds `sessions.status_at` (when the status line was last
-        set; existing lines count from the migration). Processes from before it name their insert columns and read
+        set; existing lines count from the migration); version 5 adds the `pr_watches`
+        and `service_status` tables (created by the schema script, so they need no step here);
+        version 6 adds `tasks.kind` and `tasks.pr` (backlog tasks have no owner: `owner = ''`,
+        state `backlog`) and the `task_events` history table. Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -376,6 +420,11 @@ class LocalStore:
             scols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
             if "proxy" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0")
+            tcols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+            if "kind" not in tcols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'")
+            if "pr" not in tcols:
+                conn.execute("ALTER TABLE tasks ADD COLUMN pr TEXT")
             if "status_at" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN status_at REAL")
                 conn.execute("UPDATE sessions SET status_at = ? WHERE status != ''", (now_ts(),))
@@ -468,12 +517,12 @@ class LocalStore:
         """
         agent_key, agent_disp = validate_agent(agent)
         parent_agent = agent_key.split(".", 1)[0] if "." in agent_key else None
-        if role not in ("member", "manager"):
-            raise UsageError(f"invalid role {role!r} (expected member|manager)")
+        if role not in VALID_ROLES:
+            raise UsageError(f"invalid role {role!r} (expected {'|'.join(VALID_ROLES)})")
         if parent_agent is None and proxy:
             raise UsageError("--proxy applies only to a sub-agent (<member>.<name>)")
-        if parent_agent is not None and role != "member":
-            raise UsageError("a sub-agent joins as a member")
+        if parent_agent is not None and role == "manager":
+            raise UsageError("a sub-agent cannot be a manager")
 
         canon_topics: list[str] = []
         for t in topics:
@@ -1475,6 +1524,7 @@ class LocalStore:
                 )
                 if cur.rowcount > 0:
                     task_acked = mrow["task_id"]
+                    self._task_event(conn, mrow["task_id"], agent_disp, "acked" + (f": {clean_note}" if clean_note else ""))
                     conn.execute(
                         "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
                         (ts, f"ack_overdue:task:{mrow['task_id']}"),
@@ -1839,26 +1889,61 @@ class LocalStore:
     # Tasks / Handoffs
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _task_event(conn: sqlite3.Connection, task_id: int, actor: str, change: str) -> None:
+        conn.execute(
+            "INSERT INTO task_events(task_id, at, actor, change) VALUES (?, ?, ?, ?)",
+            (int(task_id), now_ts(), actor or "?", flatten_one_line(change, 300)),
+        )
+
+    def _notify_owner(self, task: dict[str, Any], sender_disp: str) -> int:
+        """Mail a task to its new owner; the mail's `msg ack` accepts the task."""
+        prio = task["priority"]
+        kind = "" if task["kind"] == "task" else f"{task['kind']} "
+        msg = self.send_message(
+            topic=task["topic"],
+            sender=sender_disp,
+            to=[task["owner_disp"]],
+            kind="task",
+            priority="urgent" if prio == "high" else "normal",
+            subject=f"[task #{task['id']} {kind}{prio}] {task['title']}",
+            body=(
+                f"Assigned {kind}task #{task['id']} ({prio}): {task['title']}\n"
+                + (f"{task['summary']}\n" if task["summary"] else "")
+                + (f"PR: {task['pr']}\n" if task.get("pr") else "")
+                + "Accept with: msg ack <msg-id> (non-waking)"
+            ),
+            task_id=task["id"],
+        )
+        return int(msg["id"])
+
     def add_task(
         self,
         *,
         topic: str,
         title: str,
-        owner: str,
+        owner: str | None,
         assigner: str,
         priority: str = "medium",
         ack_minutes: float | None = 10.0,
         summary: str = "",
         notify: bool = True,
+        kind: str = "task",
+        pr: str | None = None,
     ) -> dict[str, Any]:
+        """A task for `owner`, or without one a backlog item (state `backlog`, no ACK deadline)."""
         slug, _ = validate_topic(topic)
-        owner_key, owner_disp = validate_agent(owner)
+        owner_key, owner_disp = validate_agent(owner) if owner else ("", "")
         assigner_key, assigner_disp = validate_agent(assigner)
         prio = (priority or "medium").lower()
         if prio not in VALID_QUEUE_PRIOS:
             raise UsageError(f"invalid task priority {priority!r} (expected high|medium|low)")
+        kind = (kind or "task").lower()
+        if kind not in VALID_TASK_KINDS:
+            raise UsageError(f"invalid task kind {kind!r} (expected {'|'.join(VALID_TASK_KINDS)})")
         ts = now_ts()
-        ack_due = (ts + ack_minutes * 60.0) if (ack_minutes and ack_minutes > 0) else None
+        ack_due = (ts + ack_minutes * 60.0) if (owner_key and ack_minutes and ack_minutes > 0) else None
+        state = "assigned" if owner_key else "backlog"
         with self._tx(write=True) as conn:
             if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
                 raise UsageError(f"topic {slug!r} does not exist")
@@ -1866,42 +1951,24 @@ class LocalStore:
                 """
                 INSERT INTO tasks(
                     topic, title, owner, owner_disp, assigner, assigner_disp,
-                    priority, state, ack_due_at, summary, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'assigned', ?, ?, ?, ?)
+                    priority, state, ack_due_at, summary, created_at, updated_at, kind, pr
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    slug,
-                    flatten_one_line(title),
-                    owner_key,
-                    owner_disp,
-                    assigner_key,
-                    assigner_disp,
-                    prio,
-                    ack_due,
-                    flatten_one_line(summary),
-                    ts,
-                    ts,
+                    slug, flatten_one_line(title), owner_key, owner_disp, assigner_key, assigner_disp,
+                    prio, state, ack_due, flatten_one_line(summary), ts, ts, kind, pr or None,
                 ),
             )
             task_id = int(cur.lastrowid)
+            self._task_event(
+                conn, task_id, assigner_disp,
+                f"created ({kind}, {prio})" + (f", assigned to {owner_disp}" if owner_key else ", backlog")
+                + (f", PR {pr}" if pr else ""),
+            )
             task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
 
-        if notify and owner_key != assigner_key:
-            msg = self.send_message(
-                topic=slug,
-                sender=assigner_disp,
-                to=[owner_disp],
-                kind="task",
-                priority="urgent" if prio == "high" else "normal",
-                subject=f"[task #{task_id} {prio}] {task['title']}",
-                body=(
-                    f"Assigned task #{task_id} ({prio}): {task['title']}\n"
-                    + (f"{summary}\n" if summary else "")
-                    + f"Accept with: msg ack <msg-id> (non-waking)"
-                ),
-                task_id=task_id,
-            )
-            task["message_id"] = msg["id"]
+        if notify and owner_key and owner_key != assigner_key:
+            task["message_id"] = self._notify_owner(task, assigner_disp)
         return task
 
     def update_task(
@@ -1911,34 +1978,116 @@ class LocalStore:
         state: str | None = None,
         owner: str | None = None,
         summary: str | None = None,
+        kind: str | None = None,
+        priority: str | None = None,
+        title: str | None = None,
+        pr: str | None = None,
+        actor: str | None = None,
+        ack_minutes: float | None = 10.0,
+        notify: bool = True,
     ) -> dict[str, Any]:
+        """Change a task and record it. Giving a backlog task an owner assigns it: the ACK
+        deadline starts and the owner is mailed. `pr=""` removes the PR link."""
         ts = now_ts()
-        sets = ["updated_at = ?"]
-        params: list[Any] = [ts]
-        if state is not None:
-            st = state.strip().lower()
-            if st not in VALID_TASK_STATES:
-                raise UsageError(f"invalid task state {state!r}")
-            sets.append("state = ?")
-            params.append(st)
-        if owner is not None:
-            ok, od = validate_agent(owner)
-            sets.extend(["owner = ?", "owner_disp = ?"])
-            params.extend([ok, od])
-        if summary is not None:
-            sets.append("summary = ?")
-            params.append(flatten_one_line(summary))
-        params.append(int(task_id))
+        actor_disp = validate_agent(actor)[1] if actor else "?"
         with self._tx(write=True) as conn:
-            cur = conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", params)
-            if cur.rowcount == 0:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+            if not row:
                 raise UsageError(f"task #{task_id} not found")
-            if state is not None and state.strip().lower() != "assigned":
+            old = dict(row)
+            new: dict[str, Any] = {}
+            changes: list[str] = []
+            if owner is not None:
+                ok, od = validate_agent(owner)
+                if ok != old["owner"]:
+                    new.update(owner=ok, owner_disp=od)
+                    changes.append(f"owner {old['owner_disp'] or '-'} -> {od}")
+                    if old["state"] == "backlog" and state is None:
+                        state = "assigned"
+            if state is not None:
+                st = state.strip().lower()
+                if st not in VALID_TASK_STATES:
+                    raise UsageError(f"invalid task state {state!r}")
+                if st != "backlog" and not (new.get("owner") or old["owner"]):
+                    raise UsageError(f"task #{task_id} has no owner: assign it with --owner")
+                if st != old["state"]:
+                    new["state"] = st
+                    changes.append(f"state {old['state']} -> {st}")
+                    if st == "assigned":
+                        new["ack_due_at"] = (ts + ack_minutes * 60.0) if ack_minutes and ack_minutes > 0 else None
+            if kind is not None:
+                k = kind.strip().lower()
+                if k not in VALID_TASK_KINDS:
+                    raise UsageError(f"invalid task kind {kind!r} (expected {'|'.join(VALID_TASK_KINDS)})")
+                if k != old["kind"]:
+                    new["kind"] = k
+                    changes.append(f"kind {old['kind']} -> {k}")
+            if priority is not None:
+                pv = priority.strip().lower()
+                if pv not in VALID_QUEUE_PRIOS:
+                    raise UsageError(f"invalid task priority {priority!r} (expected high|medium|low)")
+                if pv != old["priority"]:
+                    new["priority"] = pv
+                    changes.append(f"priority {old['priority']} -> {pv}")
+            if title is not None and flatten_one_line(title) != old["title"]:
+                new["title"] = flatten_one_line(title)
+                changes.append("title changed")
+            if pr is not None and (pr or None) != old["pr"]:
+                new["pr"] = pr or None
+                changes.append(f"PR {pr}" if pr else "PR link removed")
+            if summary is not None and flatten_one_line(summary) != old["summary"]:
+                new["summary"] = flatten_one_line(summary)
+                changes.append("summary: " + new["summary"])
+            if new:
+                new["updated_at"] = ts
+                conn.execute(
+                    f"UPDATE tasks SET {', '.join(f'{k} = ?' for k in new)} WHERE id = ?",
+                    [*new.values(), int(task_id)],
+                )
+                self._task_event(conn, int(task_id), actor_disp, "; ".join(changes))
+            if new.get("state", old["state"]) != "assigned":
                 conn.execute(
                     "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
                     (ts, f"ack_overdue:task:{int(task_id)}"),
                 )
-            return dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
+            task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
+        # Mail an owner who has just been given the task, unless they took it themselves.
+        actor_key = validate_agent(actor)[0] if actor else None
+        if notify and "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key:
+            task["message_id"] = self._notify_owner(task, actor_disp if actor else task["assigner_disp"])
+        return task
+
+    def get_task(self, *, task_id: int) -> dict[str, Any]:
+        """A task with its history (`events`, oldest first)."""
+        with self._tx(write=False) as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
+            if not row:
+                raise UsageError(f"task #{task_id} not found")
+            task = dict(row)
+            task["events"] = [
+                dict(r) for r in conn.execute(
+                    "SELECT at, actor, change FROM task_events WHERE task_id = ? ORDER BY id", (int(task_id),)
+                ).fetchall()
+            ]
+            return task
+
+    def close_tasks_for_pr(self, *, pr: str, actor: str, note: str) -> list[int]:
+        """Mark the open tasks linked to `pr` done (its merge); returns their ids."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            ids = [
+                int(r["id"]) for r in conn.execute(
+                    "SELECT id FROM tasks WHERE pr = ? AND state NOT IN ('done', 'cancelled')", (pr,)
+                ).fetchall()
+            ]
+            for tid in ids:
+                conn.execute("UPDATE tasks SET state = 'done', updated_at = ? WHERE id = ?", (ts, tid))
+                conn.execute(
+                    "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
+                    (ts, f"ack_overdue:task:{tid}"),
+                )
+                self._task_event(conn, tid, actor, note)
+            return ids
 
     def list_tasks(
         self,
@@ -1947,6 +2096,7 @@ class LocalStore:
         owner: str | None = None,
         assigner: str | None = None,
         states: list[str] | None = None,
+        kind: str | None = None,
     ) -> list[dict[str, Any]]:
         clauses: list[str] = []
         params: list[Any] = []
@@ -1959,15 +2109,18 @@ class LocalStore:
         if assigner:
             clauses.append("assigner = ?")
             params.append(validate_agent(assigner)[0])
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind.strip().lower())
         if states:
             expanded: list[str] = []
-            for s in states:
-                if s == "open":
+            for st in states:
+                if st == "open":
                     expanded.extend(["assigned", "acked", "in_progress", "blocked"])
-                elif s == "unacked":
+                elif st == "unacked":
                     expanded.append("assigned")
                 else:
-                    expanded.append(s)
+                    expanded.append(st)
             clauses.append(f"state IN ({','.join('?' for _ in expanded)})")
             params.extend(expanded)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -2046,6 +2199,117 @@ class LocalStore:
             row = dict(conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone())
             row["deduplicated"] = False
             return row
+
+    # ------------------------------------------------------------------
+    # GitHub pull request watches
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _watch_dict(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["snapshot"] = json.loads(d.pop("snapshot_json")) if d.get("snapshot_json") else None
+        d["etags"] = json.loads(d.pop("etags_json") or "{}")
+        return d
+
+    def add_pr_watch(self, *, repo: str, number: int, agent: str, topic: str) -> dict[str, Any]:
+        """Watch `repo#number` for `agent`, mailing it in `topic`. Re-adding keeps what was seen."""
+        agent_key, agent_disp = validate_agent(agent)
+        slug, _ = validate_topic(topic)
+        repo_key = validate_repo(repo)
+        if int(number) <= 0:
+            raise UsageError(f"invalid pull request number {number!r}")
+        with self._tx(write=True) as conn:
+            if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
+                raise UsageError(f"unknown topic {topic!r}")
+            conn.execute(
+                """
+                INSERT INTO pr_watches(repo, number, agent, agent_disp, topic, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(repo, number, agent) DO UPDATE SET
+                    agent_disp = excluded.agent_disp, topic = excluded.topic
+                """,
+                (repo_key, int(number), agent_key, agent_disp, slug, now_ts()),
+            )
+            row = conn.execute(
+                "SELECT * FROM pr_watches WHERE repo = ? AND number = ? AND agent = ?",
+                (repo_key, int(number), agent_key),
+            ).fetchone()
+            return self._watch_dict(row)
+
+    def remove_pr_watch(self, *, repo: str, number: int, agent: str | None = None) -> int:
+        """Stop watching `repo#number` for `agent`, or for everyone without one; returns the count."""
+        repo_key = validate_repo(repo)
+        sql, params = "DELETE FROM pr_watches WHERE repo = ? AND number = ?", [repo_key, int(number)]
+        if agent:
+            sql += " AND agent = ?"
+            params.append(validate_agent(agent)[0])
+        with self._tx(write=True) as conn:
+            return conn.execute(sql, params).rowcount
+
+    def list_pr_watches(self, *, agent: str | None = None) -> list[dict[str, Any]]:
+        sql, params = "SELECT * FROM pr_watches", []
+        if agent:
+            sql += " WHERE agent = ?"
+            params.append(validate_agent(agent)[0])
+        with self._tx(write=False) as conn:
+            rows = conn.execute(sql + " ORDER BY repo, number, agent", params).fetchall()
+            return [self._watch_dict(r) for r in rows]
+
+    def claim_pr_watches(self, *, interval_s: float, limit: int = 100) -> list[dict[str, Any]]:
+        """Watches not polled for `interval_s`, marked polled now in the same transaction, so
+        concurrent monitors never poll the same watch twice in one interval."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            rows = conn.execute(
+                "SELECT * FROM pr_watches WHERE polled_at <= ? ORDER BY polled_at LIMIT ?",
+                (ts - float(interval_s), int(limit)),
+            ).fetchall()
+            conn.executemany(
+                "UPDATE pr_watches SET polled_at = ? WHERE id = ?", [(ts, r["id"]) for r in rows]
+            )
+            return [self._watch_dict(r) for r in rows]
+
+    def save_pr_watch(self, *, watch_id: int, snapshot: dict[str, Any], etags: dict[str, str]) -> bool:
+        """Record what a poll saw; False if the watch was removed meanwhile."""
+        with self._tx(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE pr_watches SET snapshot_json = ?, etags_json = ? WHERE id = ?",
+                (json.dumps(snapshot, sort_keys=True), json.dumps(etags, sort_keys=True), int(watch_id)),
+            )
+            return cur.rowcount > 0
+
+    def delete_pr_watch(self, *, watch_id: int) -> bool:
+        with self._tx(write=True) as conn:
+            return conn.execute("DELETE FROM pr_watches WHERE id = ?", (int(watch_id),)).rowcount > 0
+
+    def report_service(self, *, name: str, data: dict[str, Any], fresh_s: float) -> None:
+        """Record a background service's state, current for `fresh_s`; drops reports a day stale."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO service_status(name, data_json, updated_at, fresh_until) VALUES (?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                    data_json = excluded.data_json, updated_at = excluded.updated_at,
+                    fresh_until = excluded.fresh_until
+                """,
+                (name, json.dumps(data, sort_keys=True), ts, ts + float(fresh_s)),
+            )
+            conn.execute("DELETE FROM service_status WHERE fresh_until < ?", (ts - 86400.0,))
+
+    def current_services(self, *, prefix: str) -> list[dict[str, Any]]:
+        """The services under `prefix` whose report is still current, freshest first."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM service_status WHERE name LIKE ? AND fresh_until >= ? ORDER BY updated_at DESC",
+                (prefix.replace("%", "") + "%", now_ts()),
+            ).fetchall()
+        out = []
+        for r in rows:
+            d = json.loads(r["data_json"])
+            d.update(name=r["name"], updated_at=r["updated_at"])
+            out.append(d)
+        return out
 
     def list_alerts(
         self, *, open_only: bool = True, limit: int = 50, topics: list[str] | None = None

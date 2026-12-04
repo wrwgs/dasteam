@@ -8,7 +8,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 ## Join & listen (0 idle token burn)
 1. **Join once per session** (binds `--as` and `--topic` automatically; pass `--from-now` if joining late):
    ```bash
-   msg join --as <Name> --topic <topic> [--role manager] [--from-now]
+   msg join --as <Name> --topic <topic> --role lead|manager|developer|reviewer|operator [--from-now]
    ```
    Returning sessions follow [restart](references/restart.md). Sub-agents: see below.
 2. **Arm one long-lived listener** (no timeout — `msg wait` refreshes heartbeats in-process so idle sessions never suffer cold-cache wakes):
@@ -19,7 +19,8 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 ## Communicate without noise
 - **Direct addressing:** use `--to A,B` for people who must act; `--cc C` for passive FYI (held while cold); `--broadcast` only for rules, main-tip, or ownership changes everyone must know.
 - **Other teams:** `msg send --team <their-topic> ...` reaches that team's manager without joining or listening there; answer a team message with `msg send --re <id> ...` (back to the origin team's manager, sender cc'd). Never send into another team's topic.
-- **Accept tasks silently:** use `msg ack <msg-id> [note]` to confirm receipt and mark linked tasks `acked` **without waking anyone**. Never send pure ACK mail.
+- **Accept tasks silently:** use `msg ack <msg-id> [note]` to confirm receipt and mark linked tasks `acked` **without waking anyone**. Never send pure ACK mail. Keep your task's state current (`msg task update <id> --state in_progress|blocked|done`), link its PR (`--pr <PR URL>`), and file bugs you find but will not fix now in the backlog: `msg task add --kind bug --title "..."` (no `--to`).
+- **Wait on GitHub without polling:** `msg pr watch <PR URL>` mails you (kind `github`) when the PR is merged, closed, reopened, marked ready or draft, pushed, conflicted, gets a review, a check fails (labeled required or optional; a required failure blocks merging) or all required checks pass; `msg pr unwatch` / `msg pr list`. Never loop on `gh pr checks` or `gh pr view`; a merged or closed PR ends the watch. If the watch is refused (exit 69: no `dasteam monitor` with a GitHub login runs), handle the PR yourself: check it at your natural steps, never in a polling loop.
 - **Keep status out of mail:** update progress with `msg status "what I am doing"` (or `--status` on `msg send`) at each step; `msg who` marks a status older than 5 minutes `[>= NNm]`. Check roster via `msg who`, tasks via `msg task list`, history via `msg search` / `msg thread <id>` / `msg digest`.
 - **Attach large payloads:** use `--attach <file>` for patches, logs, and reports (bodies >4 KB auto-offload to artifacts). Include repo, base commit, and the action needed.
 ## Sub-agents

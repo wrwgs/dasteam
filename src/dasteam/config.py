@@ -48,6 +48,13 @@ class QueueConfig:
     )
     teams: dict[str, dict[str, Any]] = field(default_factory=dict)
     pools: dict[str, int] = field(default_factory=lambda: {"exclusive": 1})
+    # Shared services (e.g. a compile server); no shard owns them, and `dasteam top` shows
+    # their memory, with everything they run, as `services`. `services = ["name", ...]` names
+    # ones running outside the queue (accounting only); a `[queues.<q>.services.<name>]` table
+    # with `cmd` (and optional `env`, `procs`) is a managed service: `queue serve` starts it
+    # outside every shard and starts it again whenever its process is gone.
+    services: list[str] = field(default_factory=list)
+    managed_services: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def shard_timeout_s(self, declared: float | None) -> float:
         """The wall-clock limit of a shard: its declared timeout, never above the ceiling."""
@@ -144,6 +151,12 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.teams = dict(raw["teams"])
     if "pools" in raw and isinstance(raw["pools"], dict):
         qc.pools = {str(k): int(v) for k, v in raw["pools"].items()}
+    if "services" in raw and isinstance(raw["services"], list):
+        qc.services = [str(x) for x in raw["services"] if str(x).strip()]
+    elif "services" in raw and isinstance(raw["services"], dict):
+        for sname, sspec in raw["services"].items():
+            if isinstance(sspec, dict) and sspec.get("cmd"):
+                qc.managed_services[str(sname)] = dict(sspec)
     return qc
 
 
