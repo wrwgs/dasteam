@@ -47,7 +47,9 @@ def _resolve_who(store: Any, explicit: str | None) -> str:
         sess = store.get_session(session_id=ctx.session_id)
         if sess:
             return sess["agent_disp"]
-    return os.environ.get("USER", "agent")
+    raise UsageError(
+        "submitter unknown: pass --who NAME (or set QUEUE_WHO / DASTEAM_AS, or submit from a joined msg session)"
+    )
 
 
 def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
@@ -144,6 +146,7 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--label", default="")
     ps.add_argument("--expected", type=float, default=60.0)
     ps.add_argument("--timeout", type=float)
+    ps.add_argument("--mem", type=float, dest="mem_gib", help="expected peak memory in GiB; bounds the historical estimate and is enforced")
     ps.add_argument("--mem-cap", type=float, dest="mem_cap")
     ps.add_argument("--writes", action="append", default=[])
     ps.add_argument("--no-writes", action="store_true")
@@ -345,6 +348,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     long_reason=args.long_reason,
                     timeout_s=args.timeout,
                     mem_cap_gib=args.mem_cap,
+                    mem_gib=args.mem_gib,
                     pools=pools or None,
                     label=args.label,
                 )

@@ -155,7 +155,7 @@ class Dispatcher:
         out_dir.mkdir(parents=True, exist_ok=True)
         log_p.parent.mkdir(parents=True, exist_ok=True)
 
-        cap_gib = shard_mem_cap_gib(bound_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
+        cap_gib = shard_mem_cap_gib(cand.peak_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
         unit = self.containment.create_unit(token, mem_cap_gib=cap_gib)
 
         shard_env = dict(cand.spec.get("env") or {})
@@ -324,9 +324,10 @@ class Dispatcher:
                 bound_gib = (
                     live["bound_gib"]
                     if live
-                    else history.mem_bound_gib(spec["key_exact"], spec["key_family"])[0]
+                    else history.shard_bound_gib(spec)[0]
                 )
-                cap_gib = shard_mem_cap_gib(bound_gib, spec.get("mem_cap_gib"), self.qcfg)
+                peak_gib = history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0]
+                cap_gib = shard_mem_cap_gib(peak_gib, spec.get("mem_cap_gib"), self.qcfg)
 
                 # Read claim if not yet recorded
                 pid = sh.get("attempt_pid")

@@ -1,7 +1,7 @@
 """Pure, I/O-free scheduling core for `queue` (decomposed 4-stage planner + History + Accounts).
 
 Preserves all proven vq2 invariants:
-- Online measured memory learning (ignores untrusted declared RAM)
+- Online measured memory learning; a declared `mem_gib` can only lower the reservation
 - Hierarchical weighted fair-share (team -> priority class [6:3:1] -> member) with overrun penalty
 - Starvation aging (every Nth dispatch after aging_s), aged holds, EASY shadow-time backfilling
 - Job-cap draining (higher class waiting stops lower class from starting new shards)
@@ -48,19 +48,45 @@ class History:
             self._by_exact.setdefault(r["key_exact"], []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
 
-    def mem_bound_gib(self, key_exact: str, key_family: str) -> tuple[float, str]:
-        """Return (reserved_gib, source_tag) purely from measured runs."""
+    def shard_bound_gib(self, spec: dict[str, Any]) -> tuple[float, str]:
+        """Memory to reserve for a shard: the lower of what it declares (`mem_gib`) and what
+        runs of this command measured. Without a measurement of its own the declaration stands."""
+        bound, source = self.mem_bound_gib(spec["key_exact"], spec["key_family"])
+        declared = spec.get("mem_gib")
+        if declared is None:
+            return bound, source
+        measured = source.startswith(("exact", "family"))
+        if measured and bound <= float(declared):
+            return bound, source
+        return float(declared), "declared"
+
+    def _recent(self, key_exact: str, key_family: str) -> tuple[list[float], str]:
+        """Sorted peaks of the last runs of this command, else of its family (3 or more)."""
         exact = self._by_exact.get(key_exact, [])[-20:]
         if exact:
-            peak = max(float(r["anon_gib"]) for r in exact)
-            margin = 1.25 if len(exact) < 10 else 1.0
-            return max(0.5, round(peak * margin, 3)), f"exact({len(exact)})"
-
+            return sorted(float(r["anon_gib"]) for r in exact), f"exact({len(exact)})"
         fam = self._by_family.get(key_family, [])[-20:]
         if len(fam) >= 3:
-            peak = max(float(r["anon_gib"]) for r in fam)
-            margin = 1.25 if len(fam) < 10 else 1.0
-            return max(0.5, round(peak * margin, 3)), f"family({len(fam)})"
+            return sorted(float(r["anon_gib"]) for r in fam), f"family({len(fam)})"
+        return [], ""
+
+    def mem_peak_gib(self, key_exact: str, key_family: str) -> tuple[float, str]:
+        """The largest recent peak (with a margin while there are few runs): what kill
+        thresholds are measured against."""
+        peaks, source = self._recent(key_exact, key_family)
+        if peaks:
+            margin = 1.25 if len(peaks) < 10 else 1.0
+            return max(0.5, round(peaks[-1] * margin, 3)), source
+        return self.mem_bound_gib(key_exact, key_family)
+
+    def mem_bound_gib(self, key_exact: str, key_family: str) -> tuple[float, str]:
+        """Return (reserved_gib, source_tag) purely from measured runs: the 75th percentile
+        of the recent peaks plus 25%, never above `mem_peak_gib`."""
+        peaks, source = self._recent(key_exact, key_family)
+        if peaks:
+            p75 = peaks[max(0, math.ceil(0.75 * len(peaks)) - 1)]
+            margin = 1.25 if len(peaks) < 10 else 1.0
+            return max(0.5, round(min(p75 * 1.25, peaks[-1] * margin), 3)), source
 
         if len(self.rows) >= 20:
             vals = sorted(float(r["anon_gib"]) for r in self.rows[-200:])
@@ -198,14 +224,14 @@ def job_terminal_state(job: dict[str, Any]) -> str | None:
     return "done"
 
 
-def shard_mem_cap_gib(bound_gib: float, override_gib: float | None, cfg: QueueConfig) -> float:
-    base_cap = max(
-        min(max(bound_gib * cfg.shard_cap_mult, cfg.shard_cap_floor_gib), cfg.max_shard_mem_cap_gib),
-        bound_gib * cfg.shard_cap_margin,
-    )
+def shard_mem_cap_gib(peak_gib: float, override_gib: float | None, cfg: QueueConfig) -> float:
+    """The absolute size at which one running shard is killed however much memory is free.
+    Growing past its reservation or declaration is allowed; when the host runs short, the
+    memory floor picks its victim by that overshoot. A command measured above the ceiling
+    keeps its measured size plus margin, and an explicit `mem_cap_gib` replaces both."""
     if override_gib is not None:
         return min(float(override_gib), cfg.max_shard_mem_cap_gib)
-    return base_cap
+    return max(cfg.max_shard_mem_cap_gib, peak_gib * cfg.shard_cap_margin)
 
 
 def pick_memory_victim(running: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -261,6 +287,7 @@ class CandidateShard:
     bound_gib: float
     need_cores: float
     expected_s: float
+    peak_gib: float = 0.0
 
 
 @dataclass
@@ -406,7 +433,7 @@ def plan(
             if sh["state"] != "ready" or sh["shard_id"] in cancel_shards:
                 continue
             spec = spec_by_id[sh["shard_id"]]
-            bound, _ = history.mem_bound_gib(spec["key_exact"], spec["key_family"])
+            bound, _ = history.shard_bound_gib(spec)
             need_cores = history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
             exp_s = history.expected_s(spec["key_exact"], spec["key_family"], spec["expected_s"])
             candidates.append(
@@ -419,6 +446,7 @@ def plan(
                     spec=spec,
                     ready_at=float(sh.get("ready_at") or job["created_at"]),
                     bound_gib=bound,
+                    peak_gib=history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0],
                     need_cores=need_cores,
                     expected_s=exp_s,
                 )
@@ -468,7 +496,9 @@ def plan(
     held: CandidateShard | None = None
     shadow_time = 0.0
     if aged:
-        oldest = aged[0]
+        # A low-priority shard never holds others back: it takes the aged turn only when no
+        # other shard has aged, and a blocked one just waits for room.
+        oldest = next((c for c in aged if c.prio != "low"), aged[0])
         why = _check_admission(
             oldest,
             cpu_avail=cpu_avail,
@@ -481,7 +511,7 @@ def plan(
         if why is None and (accounts.aged_dispatches % max(1, cfg.aging_every) == 0 or len(running) == 0):
             _commit(oldest)
             pool_cands = [c for c in pool_cands if (c.job_id, c.shard_id) != (oldest.job_id, oldest.shard_id)]
-        elif why in ("cpu", "mem", "writes"):
+        elif why in ("cpu", "mem", "writes") and oldest.prio != "low":
             # Establish an aged hold + EASY shadow time (earliest time current running finishes enough to fit)
             res.aged_hold_for = (oldest.job_id, oldest.shard_id)
             held = oldest

@@ -25,13 +25,19 @@ V1_HEADER_RE = re.compile(
 STALE_STATUS_S = 300.0
 
 
+def stale_status_minutes(row: dict[str, Any], now: float) -> int | None:
+    """Minutes since a roster row's status line was set, once that is over 5 minutes; else None."""
+    set_at = row.get("status_at")
+    if not row.get("status") or set_at is None or row.get("state") == "done" or now - float(set_at) <= STALE_STATUS_S:
+        return None
+    return int((now - float(set_at)) // 60)
+
+
 def format_status(row: dict[str, Any], now: float) -> str:
     """A roster row's status line, marked `[>= NNm]` once it was set more than 5 minutes ago."""
     status = str(row.get("status") or "")
-    set_at = row.get("status_at")
-    if not status or set_at is None or row.get("state") == "done" or now - float(set_at) <= STALE_STATUS_S:
-        return status
-    return f"[>= {int((now - float(set_at)) // 60)}m] {status}"
+    mins = stale_status_minutes(row, now)
+    return status if mins is None else f"[>= {mins}m] {status}"
 
 
 def format_message_headline(m: dict[str, Any], tz: str | None = None) -> str:

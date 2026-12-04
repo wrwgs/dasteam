@@ -993,7 +993,7 @@ class LocalStore:
             elif listening:
                 eff_state = "listening"
             elif age <= stale_thresh:
-                eff_state = "active"
+                eff_state = "alive"
             else:
                 eff_state = "silent"
 
@@ -1786,8 +1786,9 @@ class LocalStore:
                 f"SELECT id FROM messages {where} ORDER BY created_at DESC, id DESC LIMIT ?",
                 params,
             ).fetchall()
-            ids = [r["id"] for r in reversed(rows)]
-            return self._hydrate_messages(conn, ids)
+            msgs = self._hydrate_messages(conn, [r["id"] for r in rows])
+            # Oldest first by time (hydration orders by topic and seq).
+            return sorted(msgs, key=lambda m: (m["created_at"], m["id"]))
 
     def digest(self, *, topic: str, since_s: float = 3600.0, limit: int = 30) -> list[dict[str, Any]]:
         """Compact 1-row-per-thread summary for rapid catchup with minimal tokens.

@@ -16,6 +16,7 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
 from dasteam.platform.metrics import HostMetrics
+from dasteam.queue import cli as queue_cli
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.scheduler import (
     MEMORY_KILL_EXIT,
@@ -196,10 +197,53 @@ generator = "tests"
         self.assertEqual(len(ids), 7)
 
 
+class TestDeclaredMemoryAndSubmitter(unittest.TestCase):
+    def _history(self, anon_gib: float) -> History:
+        return History([
+            {"key_exact": "k", "key_family": "f", "anon_gib": anon_gib, "mean_cores": 1.0, "wall_s": 10.0, "exit_code": 0}
+        ])
+
+    def test_bound_is_the_lower_of_declared_and_measured(self) -> None:
+        spec = {"key_exact": "k", "key_family": "f", "mem_gib": 4.0}
+        self.assertEqual(self._history(20.0).shard_bound_gib(spec), (4.0, "declared"))
+        self.assertLess(self._history(1.0).shard_bound_gib(spec)[0], 4.0)  # measurement is lower
+        self.assertEqual(History([]).shard_bound_gib(spec), (4.0, "declared"))  # nothing measured
+        self.assertEqual(History([]).shard_bound_gib({"key_exact": "k", "key_family": "f"})[1], "cold-default")
+
+    def test_reservation_is_p75_and_peak_is_kept(self) -> None:
+        rows = [
+            {"key_exact": "k", "key_family": "f", "anon_gib": a, "mean_cores": 1.0, "wall_s": 10.0, "exit_code": 0}
+            for a in [1.0] * 15 + [10.0] * 5
+        ]
+        h = History(rows)
+        spec = {"key_exact": "k", "key_family": "f"}
+        self.assertEqual(h.shard_bound_gib(spec)[0], 1.25)  # 75th percentile 1.0, plus 25%
+        self.assertEqual(h.mem_peak_gib("k", "f")[0], 10.0)
+
+    def test_shard_is_killed_for_size_only_at_the_ceiling(self) -> None:
+        cfg = QueueConfig()
+        self.assertEqual(shard_mem_cap_gib(0.5, None, cfg), 24.0)  # small bound, plenty of room to grow
+        self.assertEqual(shard_mem_cap_gib(28.0, None, cfg), 35.0)  # measured above the ceiling
+        self.assertEqual(shard_mem_cap_gib(4.0, 12.0, cfg), 12.0)  # explicit cap wins
+
+    def test_job_without_submitter_is_rejected(self) -> None:
+        names = ("QUEUE_WHO", "DASTEAM_AS")
+        saved = {k: os.environ.pop(k) for k in names if k in os.environ}
+        detect = queue_cli.detect_cli_session
+        queue_cli.detect_cli_session = lambda: SimpleNamespace(session_id=None)
+        try:
+            with self.assertRaises(UsageError):
+                queue_cli._resolve_who(None, None)
+            self.assertEqual(queue_cli._resolve_who(None, "Paris"), "Paris")
+        finally:
+            queue_cli.detect_cli_session = detect
+            os.environ.update(saved)
+
+
 class TestSchedulerPolicies(unittest.TestCase):
     def test_history_learning_and_victim_and_error_extractor(self) -> None:
         now = now_ts()
-        # 5 runs of exact key -> +25% margin over max peak (4.0 * 1.25 = 5.0)
+        # 5 runs of exact key: reserve p75 (3.5) +25%; the kill basis is the max (4.0) +25%
         rows = [
             {
                 "key_exact": "pkg|lake build",
@@ -214,12 +258,13 @@ class TestSchedulerPolicies(unittest.TestCase):
         ]
         h = History(rows)
         bound, src = h.mem_bound_gib("pkg|lake build", "pkg|lake")
-        self.assertEqual(bound, 5.0)
+        self.assertEqual(bound, 4.375)
+        self.assertEqual(h.mem_peak_gib("pkg|lake build", "pkg|lake")[0], 5.0)
         self.assertTrue(src.startswith("exact"))
 
         # Unseen exact key falls back to family (>=3 runs)
         bound_f, src_f = h.mem_bound_gib("pkg|lake test", "pkg|lake")
-        self.assertEqual(bound_f, 5.0)
+        self.assertEqual(bound_f, 4.375)
         self.assertTrue(src_f.startswith("family"))
 
         # Victim selection picks overshoot over bound first, else lowest prio + newest
@@ -230,7 +275,7 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertEqual(v["job_id"], "j2")
 
         cfg = QueueConfig()
-        self.assertGreaterEqual(shard_mem_cap_gib(4.0, None, cfg), 16.0)
+        self.assertGreaterEqual(shard_mem_cap_gib(4.0, None, cfg), 24.0)
 
         # Error extractor ignores benign '0 failed' / '0 errors' / 'ok'
         with tempfile.TemporaryDirectory() as td:
@@ -269,6 +314,46 @@ class TestSchedulerPolicies(unittest.TestCase):
             )
             starts[name] = [s.job_id for s in pr.starts]
         self.assertEqual(starts, {"default": ["next"], "capped": []})
+
+    def test_low_priority_shard_never_holds_others(self) -> None:
+        now = now_ts()
+
+        def _mk_job(jid: str, prio: str, cores: int, age: float) -> dict:
+            return {
+                "id": jid, "who": jid, "team": "default", "prio": prio, "state": "queued",
+                "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
+                "manifest": {"shards": [{
+                    "id": "s1", "cores": cores, "expected_s": 600.0, "writes": [],
+                    "pools": {}, "key_exact": f"k|{jid}", "key_family": "k|cmd",
+                }]},
+                "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - age}],
+            }
+
+        running = [
+            RunningShardView(
+                job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
+                writes=[], pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=8.0,
+                started_at=now - 1800, expected_s=60.0,
+            )
+        ]
+
+        def _plan(jobs: list) -> tuple:
+            pr = plan(
+                jobs=jobs, running=running, cores_effective=16.0, outside_busy_cores=0.0,
+                mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now,
+            )
+            return sorted(s.job_id for s in pr.starts), pr.aged_hold_for
+
+        small = _mk_job("small", "medium", 2, age=20)
+        # A long-waiting low shard too big to fit holds nothing back.
+        starts, held = _plan([_mk_job("low", "low", 15, age=1000), small])
+        self.assertEqual((starts, held), (["small"], None))
+        # The same shard at medium priority does hold.
+        starts, held = _plan([_mk_job("med", "medium", 15, age=1000), small])
+        self.assertEqual(held, ("med", "s1"))
+        # An older low shard does not hide a medium one that has aged.
+        starts, held = _plan([_mk_job("low", "low", 15, age=2000), _mk_job("med", "medium", 15, age=1000), small])
+        self.assertEqual(held, ("med", "s1"))
 
     def test_aged_hold_blocks_only_what_would_delay_the_held_shard(self) -> None:
         now = now_ts()

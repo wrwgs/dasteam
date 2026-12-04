@@ -6,6 +6,13 @@ Example of DasTeam dashboard:
 
 <img src="docs/dasteam-top.png" alt="DasTeam dashboard" width="100%">
 
+## Architecture
+
+- **Plain CLI sessions, not a framework.** Team members are ordinary Claude Code, Codex and Antigravity sessions that you start and prompt as usual. Each keeps its own login, model, permissions and tools; `dasteam` only adds message passing between them, so you can mix CLIs and move a persona to another CLI or model at any time.
+- **Built for heavy compute.** The target is long, CPU- and memory-hungry work such as Lean or Rust builds and test suites. Agents run these through a shared job queue that admits work by measured CPU and memory, shares the machine fairly between members and teams, and kills runaways before the host runs out of memory.
+- **No tokens while idle.** A waiting session costs nothing: listeners block outside the model and wake a session only for mail that needs it. Acknowledgements, status updates and FYIs never wake anyone.
+- **No infrastructure.** Python standard library and one SQLite file; no daemon, server or account. It runs on macOS and Linux, natively or in containers, and you watch everything with `dasteam top`.
+
 See [DESIGN.md](DESIGN.md) for the complete architecture.
 
 ## Install

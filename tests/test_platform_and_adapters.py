@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import socket
 import struct
 import tempfile
@@ -26,8 +27,8 @@ from dasteam.daemon.watch import run_codex_watcher
 from dasteam.platform.metrics import HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
 from dasteam.store.db import LocalStore
 from dasteam.queue.manifest import single_shard_manifest
-from dasteam.tui.top import _mem_tag, render_frame
-from dasteam.util import now_ts
+from dasteam.tui.top import SECTION_WEIGHTS, Style, _allocate_rows, _cut, _mem_tag, _visible_len, render_frame
+from dasteam.util import fmt_age_short, now_ts
 
 
 def _mock_codex_ws_server(sock_path: Path, expected_thread: str, received: list[dict]) -> threading.Thread:
@@ -306,6 +307,93 @@ class TestPlatformAndAdapters(unittest.TestCase):
         codex_hooks = json.loads((fake_home / ".codex" / "hooks.json").read_text(encoding="utf-8"))
         self.assertIn("hooks", codex_hooks)
         self.assertIn("Stop", codex_hooks["hooks"])
+
+    def test_top_lists_stretch_with_terminal_height(self) -> None:
+        # Proportional to the weights when every list is long enough.
+        many = {k: 1000 for k in SECTION_WEIGHTS}
+        self.assertEqual(_allocate_rows(many, SECTION_WEIGHTS, 24), {"jobs": 6, "team": 12, "alerts": 3, "messages": 3})
+        self.assertEqual(_allocate_rows(many, SECTION_WEIGHTS, 48), {"jobs": 12, "team": 24, "alerts": 6, "messages": 6})
+        # A short list keeps only what it needs; the rest goes to the others.
+        rows = _allocate_rows({"jobs": 2, "team": 5, "alerts": 0, "messages": 1000}, SECTION_WEIGHTS, 50)
+        self.assertEqual(rows, {"jobs": 2, "team": 5, "alerts": 0, "messages": 43})
+        # A tiny screen still gives each non-empty list a row first.
+        self.assertEqual(_allocate_rows(many, SECTION_WEIGHTS, 3), {"jobs": 1, "team": 1, "alerts": 1, "messages": 0})
+
+        for i in range(60):
+            self.store.join_session(session_id=f"s{i}", agent=f"Dev{i}", topics=["team-t"])
+            self.store.send_message(sender=f"Dev{i}", topic="team-t", to=["Dev0"], kind="info", body=f"m{i}")
+        m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        frames = {}
+        for height in (36, 72):
+            with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((110, height))):
+                frames[height] = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: m),
+                                              topics=["team-t"]).splitlines()
+            self.assertEqual(len(frames[height]), height - 1)
+        def section_rows(frame: list[str], title: str) -> int:
+            start = next(i for i, ln in enumerate(frame) if ln.startswith(title)) + 1
+            return next((i for i in range(start, len(frame)) if frame[i] == ""), len(frame)) - start
+
+        for title in ("TEAM", "RECENT MESSAGES"):
+            self.assertGreater(section_rows(frames[72], title), section_rows(frames[36], title), title)
+        self.assertTrue(any(ln.startswith("TEAM (") and "/60 shown" in ln for ln in frames[36]))
+
+    def test_top_team_columns_are_compact(self) -> None:
+        cases = {0: "0s", 59: "59s", 60: "1m", 5999: "99m", 6000: "1h", 359999: "99h", 360000: "4d", 10**9: "999d"}
+        self.assertEqual({s: fmt_age_short(s) for s in cases}, cases)
+        self.store.join_session(session_id="s1", agent="Ann", topics=["team-t"])
+        self.store.register_listener(listener_id="l1", agent="Ann", topics=["team-t"], session_id="s1", pid=os.getpid())
+        self.store.join_session(session_id="s2", agent="Bob", topics=["team-t"])
+        m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        frame = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: m), topics=["team-t"])
+        self.assertRegex(frame, r"\n  Ann +0s li \[")
+        self.assertRegex(frame, r"\n  Bob +0s al \[")
+
+    def test_top_glyphs_and_colour(self) -> None:
+        self.store.join_session(session_id="s1", agent="Ann", topics=["team-t"], cli="claude")
+        self.store.register_listener(listener_id="l1", agent="Ann", topics=["team-t"], session_id="s1", pid=os.getpid())
+        self.store.join_session(session_id="s2", agent="Bob", topics=["team-t"], cli="codex")
+        self.store.create_alert(kind="listener_dead", detail="x" * 300, topic="team-t", dedup_key="k")
+        m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "critical", "b1", False)
+        sampler = SimpleNamespace(sample=lambda interval_s=0.0: m)
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((80, 30))):
+            glyph = render_frame(self.store, self.cfg, sampler, topics=["team-t"], style=Style(glyphs=True))
+            color = render_frame(self.store, self.cfg, sampler, topics=["team-t"], style=Style(glyphs=True, color=True))
+        self.assertRegex(glyph, r"\n  Ann +0s ● claude ▴\n")
+        self.assertRegex(glyph, r"\n  Bob +0s ○ codex  ▴\n")
+        self.assertIn("─" * 80, glyph)
+        self.assertNotIn("\033[", glyph)
+        # Colour adds escape codes only: stripped, the frame is the glyph frame, and no
+        # line is wider than the terminal (the long alert is cut by visible columns).
+        self.assertIn("\033[32m●\033[0m", color)
+        self.assertIn("\033[31m[critical]\033[0m", color)
+        plain = re.sub(r"\033\[[0-9;]*m", "", color)
+        self.assertEqual(plain, glyph)
+        self.assertTrue(all(_visible_len(ln) <= 80 for ln in color.splitlines()))
+        self.assertEqual(_cut("\033[1mabcdefgh\033[0m", 5), "\033[1mabcd~\033[0m")
+        # Detection: plain without a UTF-8 terminal, no colour under NO_COLOR or when piped.
+        tty = SimpleNamespace(encoding="UTF-8", isatty=lambda: True)
+        with mock.patch.dict(os.environ, {"TERM": "xterm-256color"}, clear=False):
+            os.environ.pop("NO_COLOR", None)
+            self.assertEqual(Style.detect(tty), Style(glyphs=True, color=True))
+            self.assertEqual(Style.detect(tty, plain=True), Style())
+            self.assertEqual(Style.detect(SimpleNamespace(encoding="ascii", isatty=lambda: False)), Style())
+            with mock.patch.dict(os.environ, {"NO_COLOR": "1"}):
+                self.assertEqual(Style.detect(tty), Style(glyphs=True))
+
+    def test_recent_messages_are_by_time_and_top_shows_the_newest(self) -> None:
+        self.store.create_topic("other")
+        for i in range(10):
+            # Alternate topics so topic/seq order differs from time order.
+            self.store.send_message(sender="Ann", topic=("team-t", "other")[i % 2], to=["Bob"], kind="info", body=f"m{i}")
+        msgs = self.store.recent_messages(topics=["team-t", "other"], limit=6)
+        self.assertEqual([m["body"] for m in msgs], [f"m{i}" for i in range(4, 10)])
+        m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((110, 14))):
+            frame = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: m),
+                                 topics=["team-t", "other"]).splitlines()
+        shown = [re.search(r"m\d$", ln).group() for ln in frame[frame.index(next(ln for ln in frame if ln.startswith("RECENT"))) + 1:]]
+        self.assertGreater(len(shown), 1)
+        self.assertEqual(shown, [f"m{i}" for i in range(9, 9 - len(shown), -1)])
 
     def test_top_header_fits_width_without_dropping_fields(self) -> None:
         # Wide values: every header field must survive, each line within the terminal width.
