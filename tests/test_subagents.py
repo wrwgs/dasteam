@@ -18,7 +18,7 @@ from dasteam.adapters.subagent_hook import evaluate_subagent_start, evaluate_sub
 from dasteam.config import load_config
 from dasteam.daemon.watch import run_codex_watcher
 from dasteam.msg.cli import run_cli as msg_cli
-from dasteam.msg.service import format_status
+from dasteam.msg.service import format_status, stale_status_minutes
 from dasteam.msg.service import wait_for_mail
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
@@ -109,28 +109,37 @@ class TestSubagents(unittest.TestCase):
             self.assertIn("a sub-agent joins with its task", err)
         self.assertEqual(self.store.who(topic="team-t", include_all=True, name="Priam.mute"), [])
 
-    def test_status_is_marked_once_older_than_five_minutes(self) -> None:
+    def test_status_goes_stale_only_while_its_member_keeps_working(self) -> None:
         self.assertEqual(self._msg("--as", "Priam.slow", "join", "--status", "probing")[0], 0)
         row = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Priam.slow")
         t0 = row["status_at"]
-        self.assertEqual(format_status(row, t0 + 300), "probing")
-        self.assertEqual(format_status(row, t0 + 301), "[>= 5m] probing")
-        self.assertEqual(format_status(row, t0 + 2520), "[>= 42m] probing")
-        self.assertEqual(format_status({**row, "state": "done"}, t0 + 2520), "probing")
+        # Idle since the status (waiting): never stale, however old.
+        self.assertEqual(format_status({**row, "last_turn_at": t0}, t0 + 7200), "probing")
+        # Working 10 minutes past it: still current; past that: stale, shown with its age.
+        self.assertEqual(format_status({**row, "last_turn_at": t0 + 600}, t0 + 600), "probing")
+        self.assertEqual(format_status({**row, "last_turn_at": t0 + 601}, t0 + 2520), "[>= 42m] probing")
+        self.assertEqual(stale_status_minutes(row, t0 + 601, active_now=True), 10)
+        self.assertIsNone(stale_status_minutes(row, t0 + 599, active_now=True))
+        self.assertEqual(format_status({**row, "state": "done", "last_turn_at": t0 + 9000}, t0 + 9000), "probing")
         self.assertNotIn("[>=", self._msg("who", "--topic", "team-t")[1])
+
+        # Status set 15 minutes ago, working now: `msg who` marks it; the member's own commands warn.
         self.store.close()
         old = sqlite3.connect(self.cfg.db_path)
-        old.execute("UPDATE sessions SET status_at = status_at - 600")
+        old.execute("UPDATE sessions SET status_at = status_at - 900")
         old.commit()
         old.close()
         self.store = LocalStore(self.cfg)
-        self.assertIn("[>= 10m] probing", self._msg("who", "--topic", "team-t")[1])
-        # Setting the status again clears the mark, also through `msg send --status`.
+        rc, _, err = self._msg("--as", "Priam.slow", "check")
+        self.assertEqual(rc, 0)
+        self.assertIn("msg: your status is 15m old", err)
+        self.assertIn("[>= 15m] probing", self._msg("who", "--topic", "team-t")[1])
+        # Setting the status again clears both, also through `msg send --status`.
         self.assertEqual(self._msg("--as", "Priam.slow", "status", "building")[0], 0)
-        self.assertNotIn("[>= 10m] building", self._msg("who", "--topic", "team-t")[1])
-        self.assertEqual(self._msg("--as", "Priam.slow", "send", "--to", "Hector", "--status", "waiting", "hi")[0], 0)
-        row = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Priam.slow")
-        self.assertEqual((row["status"], format_status(row, row["status_at"] + 1)), ("waiting", "waiting"))
+        self.assertNotIn("[>=", self._msg("who", "--topic", "team-t")[1])
+        rc, _, err = self._msg("--as", "Priam.slow", "send", "--to", "Hector", "--status", "waiting", "result: 3 failures")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("your status is", err)
 
     def test_proxy_delivers_to_parent(self) -> None:
         self.store.join_session(session_id="a-1", agent="Priam.cx", topics=[], cli="codex", proxy=True)

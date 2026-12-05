@@ -349,7 +349,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.assertRegex(frame, r"\n  - Bob +0s al \[")
 
     def test_top_marks_each_members_role(self) -> None:
-        for sid, name, role in (("s1", "Priam", "lead"), ("s2", "Hermes", "manager"), ("s3", "Hector", "developer"),
+        for sid, name, role in (("s1", "Priam", "architect"), ("s2", "Hermes", "manager"), ("s3", "Hector", "developer"),
                                 ("s4", "Rev", "reviewer"), ("s5", "Op", "operator"), ("s6", "Max", "member")):
             self.store.join_session(session_id=sid, agent=name, topics=["team-t"], role=role)
         self.store.join_session(session_id="s7", agent="Hector.scout", topics=[], role="operator")
@@ -365,7 +365,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
         for mark, name in (("★", "Priam"), ("◆", "Hermes"), ("·", "Hector"), ("◇", "Rev"), ("▫", "Op"), (" ", "Max")):
             self.assertRegex(glyph, rf"\n  {mark} {name} ")
         self.assertRegex(glyph, r"\n    ▫ Hector\.scout ")
-        for letter, name in (("L", "Priam"), ("M", "Hermes"), ("D", "Hector"), ("-", "Max")):
+        for letter, name in (("A", "Priam"), ("M", "Hermes"), ("D", "Hector"), ("-", "Max")):
             self.assertRegex(plain, rf"\n  {letter} {name} ")
 
     def test_top_glyphs_and_colour(self) -> None:
@@ -454,6 +454,15 @@ class TestPlatformAndAdapters(unittest.TestCase):
         draft_green = [{"repo": "o/r", "number": 5, "snapshot": snap(True, "passed", False)}]
         self.assertEqual(_pr_watch_lines(draft_green, 80, Style(glyphs=True, color=True))[0],
                          "  r: \033[90m#5\033[0mᵈ\033[32m✓\033[0m")
+        # Stacks: a PR follows the PR whose head branch it merges into; `↓` when it is not shown right after it.
+        def stk(head: str, base: str) -> dict:
+            return {"pr": {"draft": False, "head": "h", "head_ref": head, "base": base, "stacked": base != "main"}}
+        stack = [{"repo": "o/r", "number": n, "snapshot": stk(h, b)} for n, h, b in (
+            (31, "a", "main"), (32, "b", "a"), (34, "c", "b"), (30, "d", "main"), (35, "e", "d"),
+            (36, "f", "a"), (40, "g", "gone"))]
+        self.assertEqual(_pr_watch_lines(stack, 80), ["  r: #30 <- #35 #31 <- #32 <- #34 #36v #40v"])
+        self.assertEqual(_pr_watch_lines(stack[:3], 80, Style(glyphs=True)), ["  r: #31 ← #32 ← #34"])
+        self.assertEqual(_pr_watch_lines(stack[:3], 18), ["  r: #31 <- #32 <-", "     #34"])
         # Wrapping counts visible columns only.
         self.assertEqual(len(_pr_watch_lines(states, 22, Style(glyphs=True, color=True, links=True))), 1)
         self.assertEqual(_cut(link.format(n=12345), 5), link.format(n=12345)[:-len("\033]8;;\033\\")].replace("#12345", "#123~") + "\033]8;;\033\\")

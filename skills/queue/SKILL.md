@@ -22,7 +22,10 @@ Route every non-trivial build, test suite, benchmark, or verification run throug
   ```bash
   queue submit --manifest <file|-> [--notify <Name> --on-fail-only]
   ```
-- **Monitor without polling loops:** pass `--wait` (background) or `--notify <Name>` instead of repeatedly running `queue list` or sending `QUEUED` mail. Inspect failures with `queue show <id>` (brief + focused error lines by default; `--full` for raw tails).
+- **Wait without polling:** a job's result is mailed to its submitter (`--who`, by default your joined name), so a team member simply keeps its `msg wait` listener. To block on one job, run one `queue wait <id>` (or submit with `--wait`):
+  - **Claude Code:** run it in the background; you get one notification when it ends (a foreground wait is moved to the background after a few minutes anyway).
+  - **Codex / agy:** one blocking `queue wait <id>` in the shell.
+  Never loop on `queue list/show/status`, `sleep`, until-loops or a polling Monitor, and never send `QUEUED` mail. Inspect failures with `queue show <id>` (brief + focused error lines by default; `--full` for raw tails).
 
 ### Minimal Job Manifest (JSON or TOML)
 ```json

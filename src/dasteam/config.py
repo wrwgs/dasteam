@@ -55,6 +55,12 @@ class QueueConfig:
     # outside every shard and starts it again whenever its process is gone.
     services: list[str] = field(default_factory=list)
     managed_services: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Process names of servers agents run outside the queue (e.g. a language server). Shown
+    # as `local` memory in `dasteam top`; each server's process tree is stopped when it grows
+    # past `local_cap_gib` or uses no CPU for `local_idle_s` (0 turns either off).
+    local: list[str] = field(default_factory=list)
+    local_cap_gib: float = 10.0
+    local_idle_s: float = 1800.0
 
     def shard_timeout_s(self, declared: float | None) -> float:
         """The wall-clock limit of a shard: its declared timeout, never above the ceiling."""
@@ -77,6 +83,8 @@ class DasteamConfig:
     allow_unsafe_fs: bool = False
     path_maps: list[tuple[str, str]] = field(default_factory=list)
     queues: dict[str, QueueConfig] = field(default_factory=dict)
+    # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam_ctrl` needs no flags.
+    monitor: dict[str, Any] = field(default_factory=dict)
 
     @property
     def db_path(self) -> Path:
@@ -151,6 +159,12 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.teams = dict(raw["teams"])
     if "pools" in raw and isinstance(raw["pools"], dict):
         qc.pools = {str(k): int(v) for k, v in raw["pools"].items()}
+    if "local" in raw and isinstance(raw["local"], list):
+        qc.local = [str(x) for x in raw["local"] if str(x).strip()]
+    if "local_cap_gib" in raw:
+        qc.local_cap_gib = float(raw["local_cap_gib"])
+    if "local_idle_minutes" in raw:
+        qc.local_idle_s = float(raw["local_idle_minutes"]) * 60.0
     if "services" in raw and isinstance(raw["services"], list):
         qc.services = [str(x) for x in raw["services"] if str(x).strip()]
     elif "services" in raw and isinstance(raw["services"], dict):
@@ -215,6 +229,7 @@ def load_config(
         allow_unsafe_fs=unsafe_flag,
         path_maps=path_maps,
         queues=queues,
+        monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
     )
 
 

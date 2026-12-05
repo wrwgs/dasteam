@@ -205,7 +205,7 @@ class TestStoreAndMsg(unittest.TestCase):
         err = io.StringIO()
         with redirect_stderr(err):
             with self.assertRaises(SystemExit) as cm:
-                msg_cli(["--home", str(self.home), "send", "--to", "Bob", "--body", "hi"])
+                msg_cli(["--home", str(self.home), "send", "--to", "Bob", "--bogus", "hi"])
         self.assertEqual(cm.exception.code, EX_USAGE)
         self.assertLessEqual(len(err.getvalue().strip().splitlines()), 2)
 

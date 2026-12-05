@@ -32,7 +32,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -406,7 +406,8 @@ class LocalStore:
         set; existing lines count from the migration); version 5 adds the `pr_watches`
         and `service_status` tables (created by the schema script, so they need no step here);
         version 6 adds `tasks.kind` and `tasks.pr` (backlog tasks have no owner: `owner = ''`,
-        state `backlog`) and the `task_events` history table. Processes from before it name their insert columns and read
+        state `backlog`) and the `task_events` history table; version 7 renames the role
+        `lead` to `architect`. Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -425,6 +426,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'")
             if "pr" not in tcols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN pr TEXT")
+            # Version 7: the `lead` role is now `architect`.
+            conn.execute("UPDATE sessions SET role = 'architect' WHERE role = 'lead'")
             if "status_at" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN status_at REAL")
                 conn.execute("UPDATE sessions SET status_at = ? WHERE status != ''", (now_ts(),))
@@ -1799,18 +1802,25 @@ class LocalStore:
             clauses.append("m.created_at >= ?")
             params.append(now_ts() - since_s)
         params.append(max(1, min(int(limit), 200)))
+        sql = f"""
+            SELECT m.id
+            FROM messages_fts
+            JOIN messages m ON m.id = messages_fts.rowid
+            WHERE {' AND '.join(clauses)}
+            ORDER BY m.created_at DESC
+            LIMIT ?
+        """
         with self._tx(write=False) as conn:
-            rows = conn.execute(
-                f"""
-                SELECT m.id
-                FROM messages_fts
-                JOIN messages m ON m.id = messages_fts.rowid
-                WHERE {' AND '.join(clauses)}
-                ORDER BY m.created_at DESC
-                LIMIT ?
-                """,
-                params,
-            ).fetchall()
+            try:
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                # Not valid FTS5 syntax (a hyphen, `#`, `:`, a quote or a bare operator): match
+                # the words literally instead, as one phrase each.
+                words = query.split()
+                if not words:
+                    raise UsageError("empty search query") from None
+                params[0] = " ".join('"' + w.replace('"', '""') + '"' for w in words)
+                rows = conn.execute(sql, params).fetchall()
             return self._hydrate_messages(conn, [r["id"] for r in rows])
 
     def recent_messages(

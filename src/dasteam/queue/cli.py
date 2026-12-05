@@ -52,6 +52,25 @@ def _resolve_who(store: Any, explicit: str | None) -> str:
     )
 
 
+def _notify_target(store: Any, args: argparse.Namespace, who: str) -> tuple[str | None, str | None]:
+    """Who gets the job's result as mail, and in which topic. By default the submitter, when it
+    is a joined team member and does not block on the job with --wait; the topic defaults to
+    the recipient's own session topic."""
+    if getattr(args, "no_notify", False):
+        return None, None
+    to = args.notify or (None if args.wait else who)
+    if not to:
+        return None, None
+    topic = args.notify_topic
+    if not topic:
+        first = to.split(",")[0].strip()
+        sess = store.get_session(agent=first) if first else None
+        topic = (sess.get("topics") or [None])[0] if sess else None
+        if topic is None and args.notify:
+            raise UsageError(f"--notify {to}: no session to take the topic from; pass --notify-topic")
+    return (to, topic) if topic else (None, None)
+
+
 def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in items or []:
@@ -112,13 +131,21 @@ def _wait_for_job(store: Any, job_id: str, *, quiet: bool = False, poll_s: float
         time.sleep(poll_s)
 
 
+def _add_global_options(p: argparse.ArgumentParser, *, suppress: bool = False) -> None:
+    """Options accepted before or after the subcommand. On subcommands they default to SUPPRESS,
+    so a value given before the subcommand survives."""
+    kw: dict[str, Any] = {"default": argparse.SUPPRESS} if suppress else {}
+    p.add_argument("--queue", "-q", help="queue name (default from queue.toml or 'default')",
+                   **(kw or {"default": None}))
+    p.add_argument("--file", "-f", dest="queue_file", help="path to queue.toml", **kw)
+    p.add_argument("--home", help="override DASTEAM_HOME", **kw)
+    p.add_argument("--url", help="override DASTEAM_URL", **kw)
+    p.add_argument("--json", action="store_true", help="JSON output", **kw)
+
+
 def build_parser() -> StrictQueueParser:
     p = StrictQueueParser(prog="queue", description="dasteam manifest-driven DAG job scheduler")
-    p.add_argument("--queue", "-q", default=None, help="queue name (default from queue.toml or 'default')")
-    p.add_argument("--file", "-f", dest="queue_file", help="path to queue.toml")
-    p.add_argument("--home", help="override DASTEAM_HOME")
-    p.add_argument("--url", help="override DASTEAM_URL")
-    p.add_argument("--json", action="store_true", help="JSON output")
+    _add_global_options(p)
 
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -131,7 +158,8 @@ def build_parser() -> StrictQueueParser:
     pr.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
     pr.add_argument("--label", help="override job label")
     pr.add_argument("--wait", action="store_true", help="wait until terminal state")
-    pr.add_argument("--notify", help="agent(s) to notify on finish")
+    pr.add_argument("--notify", help="agent(s) to mail the result to (default: you, unless --wait)")
+    pr.add_argument("--no-notify", action="store_true", help="mail the result to no one")
     pr.add_argument("--notify-topic", help="topic for completion notification")
     pr.add_argument("--on-fail-only", action="store_true")
 
@@ -154,7 +182,8 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--long", dest="long_reason")
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement e.g. exclusive=1")
     ps.add_argument("--wait", action="store_true")
-    ps.add_argument("--notify", help="agent(s) to notify on completion")
+    ps.add_argument("--notify", help="agent(s) to mail the result to (default: you, unless --wait)")
+    ps.add_argument("--no-notify", action="store_true", help="mail the result to no one")
     ps.add_argument("--notify-topic")
     ps.add_argument("--on-fail-only", action="store_true")
     ps.add_argument("--verbose", action="store_true", help="print non-fatal validation notes")
@@ -200,7 +229,8 @@ def build_parser() -> StrictQueueParser:
     psv = sub.add_parser("serve", help="run single-writer queue dispatcher")
     psv.add_argument("--interval", type=float, default=5.0)
     psv.add_argument("--once", action="store_true")
-    psv.add_argument("--drain", action="store_true")
+    psv.add_argument("--drain", action="store_true", help="admit nothing; exit once the running shards are done")
+    psv.add_argument("--take-over", action="store_true", help="count shards still running on another host as lost")
 
     # hold / resume
     ph = sub.add_parser("hold", help="hold queue admission (requires --reason)")
@@ -216,6 +246,11 @@ def build_parser() -> StrictQueueParser:
     phi.add_argument("pattern", nargs="?", default="")
     phi.add_argument("--limit", type=int, default=20)
 
+    # The global options work after the subcommand too (`queue show ID --json`).
+    for action in p._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for sp in dict.fromkeys(action.choices.values()):
+                _add_global_options(sp, suppress=True)
     return p
 
 
@@ -302,6 +337,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 history_lookup=hist,
             )
             who = _resolve_who(store, args.who)
+            notify_to, notify_topic = _notify_target(store, args, who)
             jid = _new_job_id()
             job = store.submit_job(
                 job_id=jid,
@@ -311,8 +347,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 prio=args.prio,
                 label=args.label or manifest.get("label") or args.target,
                 manifest=manifest,
-                notify_to=args.notify,
-                notify_topic=args.notify_topic,
+                notify_to=notify_to,
+                notify_topic=notify_topic,
                 notify_on="fail" if args.on_fail_only else "terminal",
             )
             if args.wait:
@@ -361,6 +397,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 for w in warns:
                     print(f"note: {w}", file=sys.stderr)
             who = _resolve_who(store, args.who)
+            notify_to, notify_topic = _notify_target(store, args, who)
             jid = _new_job_id()
             job = store.submit_job(
                 job_id=jid,
@@ -370,8 +407,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 prio=args.prio,
                 label=args.label or manifest.get("label") or jid,
                 manifest=manifest,
-                notify_to=args.notify,
-                notify_topic=args.notify_topic,
+                notify_to=notify_to,
+                notify_topic=notify_topic,
                 notify_on="fail" if args.on_fail_only else "terminal",
             )
             if args.wait:
@@ -469,7 +506,11 @@ def run_cli(argv: list[str] | None = None) -> int:
             if not isinstance(store, LocalStore):
                 raise UsageError("`queue serve` must run on the host owning state.db (unset DASTEAM_URL)")
             disp = Dispatcher(store, config, queue_name=queue_name, graph=bg)
-            return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain)
+            try:
+                return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain, take_over=args.take_over)
+            except RuntimeError as e:  # another dispatcher, or shards running on another host
+                print(f"queue serve: {e}", file=sys.stderr)
+                return 1
 
         if args.cmd == "hold":
             meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "at": now_ts()}

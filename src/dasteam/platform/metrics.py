@@ -599,6 +599,49 @@ def named_tree_pids(
     return seen
 
 
+def named_process_trees(
+    names: set[str], *, exclude_pgids: set[int] | None = None, table: list[tuple[int, int, int, str]] | None = None
+) -> dict[int, set[int]]:
+    """Each process named `names` whose ancestors are not also named, with all its descendants
+    (one entry per server), skipping processes in `exclude_pgids`."""
+    rows = process_table() if table is None else table
+    want = {n[:15] for n in names}
+    excluded = exclude_pgids or set()
+    parent = {pid: ppid for pid, ppid, _, _ in rows}
+    named = {pid for pid, _, pgid, comm in rows if comm[:15] in want and pgid not in excluded}
+
+    def has_named_ancestor(pid: int) -> bool:
+        seen: set[int] = set()
+        cur = parent.get(pid)
+        while cur and cur not in seen:
+            if cur in named:
+                return True
+            seen.add(cur)
+            cur = parent.get(cur)
+        return False
+
+    trees: dict[int, set[int]] = {}
+    for root in sorted(p for p in named if not has_named_ancestor(p)):
+        trees[root] = _descendants_of(root, rows, excluded)
+    return trees
+
+
+def _descendants_of(root: int, rows: list[tuple[int, int, int, str]], excluded: set[int]) -> set[int]:
+    children: dict[int, list[int]] = {}
+    pgid_of = {pid: pgid for pid, _, pgid, _ in rows}
+    for pid, ppid, _, _ in rows:
+        children.setdefault(ppid, []).append(pid)
+    out: set[int] = set()
+    stack = [root]
+    while stack:
+        pid = stack.pop()
+        if pid in out or pgid_of.get(pid) in excluded:
+            continue
+        out.add(pid)
+        stack.extend(children.get(pid, []))
+    return out
+
+
 def named_tree_private_gib(
     names: set[str], *, exclude_pgids: set[int] | None = None, table: list[tuple[int, int, int, str]] | None = None
 ) -> float:

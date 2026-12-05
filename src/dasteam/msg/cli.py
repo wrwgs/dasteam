@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, NoReturn
@@ -33,6 +34,7 @@ from .service import (
     format_message_full,
     format_message_headline,
     format_status,
+    stale_status_minutes,
     import_v1_topic,
     wait_for_mail,
 )
@@ -157,6 +159,32 @@ def _add_global_options_to_subcommands(p: argparse.ArgumentParser) -> None:
                 _add_global_options_to_subcommands(sp)
 
 
+_ACK_RE = re.compile(
+    r"^\s*(re:\s*)?(ack(ed|nowledged)?|received|noted|thanks|thank you|got it|on it|will do|"
+    r"ok(ay)?|roger|copy( that)?|understood)\b",
+    re.IGNORECASE,
+)
+
+
+def _reads_as_ack(body: str) -> bool:
+    """A short mail that opens like an acknowledgement (it should be `msg ack`)."""
+    text = (body or "").strip()
+    return len(text) <= 160 and bool(_ACK_RE.match(text))
+
+
+def _warn_if_status_stale(store: Any, agent: str | None, session_id: str | None) -> None:
+    """Tell a joined member on stderr that its own status went stale while it worked."""
+    try:
+        sess = store.get_session(session_id=session_id) if session_id else None
+        if not sess or (agent and sess.get("agent_disp", "").lower() != agent.lower()):
+            sess = store.get_session(agent=agent) if agent else None
+        mins = stale_status_minutes(sess, now_ts(), active_now=True) if sess else None
+    except Exception:
+        return
+    if mins is not None:
+        print(f"msg: your status is {mins}m old: update it with `msg status \"what you are doing or waiting on\"`", file=sys.stderr)
+
+
 def _pr_ref(ref: str | None) -> str | None:
     """A pull request reference as tasks store it: `owner/name#N` (lowercase)."""
     if not ref:
@@ -229,6 +257,8 @@ def build_parser() -> StrictParser:
     ps.add_argument("--status", help="refresh sender status line")
     ps.add_argument("--attach", action="append", default=[], help="attach file to artifact store")
     ps.add_argument("--create", action="store_true", help="create topic if absent")
+    ps.add_argument("--body", help="message body (same as the trailing text)")
+    ps.add_argument("--force", action="store_true", help="send even though the body reads as a bare acknowledgement")
     ps.add_argument("text", nargs="*", help="inline body (or read stdin if omitted)")
 
     # ack
@@ -497,7 +527,11 @@ def run_cli(argv: list[str] | None = None) -> int:
             to_list = _split_csv(args.to)
             cc_list = _split_csv(args.cc)
 
-            if args.text:
+            if args.body is not None and args.text:
+                raise UsageError("give the body either with --body or as trailing text, not both")
+            if args.body is not None:
+                body = args.body
+            elif args.text:
                 body = " ".join(args.text)
             elif not sys.stdin.isatty():
                 body = sys.stdin.read()
@@ -505,6 +539,13 @@ def run_cli(argv: list[str] | None = None) -> int:
                 body = args.subject
             if not body and not args.subject and not args.attach:
                 raise UsageError("message body or --subject required")
+            if args.kind.strip().lower() == "ack":
+                raise UsageError("no acknowledgement mail: use `msg ack <msg-id> [note]` (wakes no one) and `msg status`")
+            if not args.force and not args.attach and _reads_as_ack(body or args.subject):
+                raise UsageError(
+                    "this reads as a bare acknowledgement: use `msg ack <msg-id> \"plan\"` (wakes no one) and "
+                    "`msg status`; if a reader must act, say what (or send with --force)"
+                )
 
             attachments: list[dict[str, Any]] = []
             if args.attach:
@@ -545,6 +586,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}] to {','.join(msg['to'])}{cc_s}")
             else:
                 print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}]")
+            if not args.status:
+                _warn_if_status_stale(store, agent, sid)
             return 0
 
         if cmd == "ack":
@@ -579,13 +622,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                 include_fyi=args.all,
                 mark_read=True,
             )
+            _warn_if_status_stale(store, agent, sid)
             if args.json:
                 _emit_json(res)
-                return 0 if res["messages"] else 1
+                return 0
             if not res["messages"]:
-                if res["passive_pending"]:
-                    print(f"({res['passive_pending']} passive fyi; run `msg check --fyi`)")
-                return 1
+                print(
+                    f"no new mail ({res['passive_pending']} passive fyi; run `msg check --fyi`)"
+                    if res["passive_pending"] else "no new mail"
+                )
+                return 0
             print(
                 format_delivery_batch(
                     res["messages"],
@@ -602,6 +648,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 store, config, args, require_agent=True, require_topic=True
             )
             mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+            _warn_if_status_stale(store, agent, sid)
             rc, res = wait_for_mail(
                 store,
                 config,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fcntl
 import json
 import os
 import signal
@@ -16,6 +15,8 @@ from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
 from ..platform.containment import ContainmentBackend, select_containment_backend
+from ..platform import singleton
+from ..platform.local_guard import LocalServerGuard
 from ..platform.metrics import HostSampler, boot_id, named_tree_private_gib, process_table
 from ..store.db import LocalStore
 from ..util import StoreBusy, atomic_write_text, now_ts
@@ -77,6 +78,9 @@ class Dispatcher:
         # the queue config's (machine-wide), the latter winning on a name clash.
         self._managed: dict[str, dict[str, Any]] = {**(graph.services if graph else {}), **self.qcfg.managed_services}
         self._service_started_at: dict[str, float] = {}
+        # Servers agents run outside the queue whose session has no live listener (orphans);
+        # each listener guards its own (see daemon/local_guard.py).
+        self._local_guard = LocalServerGuard(store, self.qcfg, orphans=True, sender=f"queue.{queue_name}")
         self._service_names: dict[str, set[str]] = {}
         for sname, sspec in self._managed.items():
             cmd = list(sspec.get("cmd") or [])
@@ -104,16 +108,23 @@ class Dispatcher:
         self._stop = False
 
     def _acquire_lock(self) -> None:
-        lock_path = self.config.home / f"dispatcher-{self.queue_name}.lock"
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fh = lock_path.open("a+")
         try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as e:
-            fh.close()
-            raise RuntimeError(f"another dispatcher is already running for queue {self.queue_name!r}") from e
-        self._lock_fh = fh
+            self._lock_fh = singleton.acquire(self.config.home / f"dispatcher-{self.queue_name}.lock")
+        except singleton.AlreadyRunning as e:
+            raise RuntimeError(f"another dispatcher is already running for queue {self.queue_name!r}: {e}") from e
         self._write_lease()
+
+    def foreign_running_shards(self) -> dict[str, int]:
+        """Running shards started by a dispatcher on another host, by host. This dispatcher
+        cannot see their processes and would take them for lost."""
+        here = socket.gethostname()
+        hosts: dict[str, int] = {}
+        for job in self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=10000):
+            for sh in job.get("shards") or []:
+                host = sh.get("attempt_host")
+                if sh.get("state") == "running" and host and host != here:
+                    hosts[host] = hosts.get(host, 0) + 1
+        return hosts
 
     def _write_lease(self) -> None:
         self.store.set_queue_meta(
@@ -140,13 +151,11 @@ class Dispatcher:
             self.store.delete_queue_meta(self.queue_name, "dispatcher_lease")
         except Exception:
             pass
-        if self._lock_fh is not None:
-            try:
-                fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
-                self._lock_fh.close()
-            except Exception:
-                pass
-            self._lock_fh = None
+        try:
+            singleton.release(self._lock_fh)
+        except Exception:
+            pass
+        self._lock_fh = None
 
     def _start_service(self, sname: str, sspec: dict[str, Any]) -> bool:
         """Run a managed service's start command outside every shard; True if it ran."""
@@ -695,9 +704,11 @@ class Dispatcher:
             self.store.update_job_state(job_id=jid, shards=upd)
 
         self.store.set_queue_meta(self.queue_name, "accounts", accounts.to_dict())
-        table = process_table() if self._service_names else []
+        table = process_table() if (self._service_names or self.qcfg.local) else []
         if not drain:
             self._ensure_services(table, shard_pgids, now)
+        if self._local_guard.enabled:
+            self._local_guard.check(now=now, table=table, exclude_pgids=shard_pgids)
         tick_summary = {
             "t": now,
             "running_shards": len(running_views) + (0 if drain else len(plan_res.starts)),
@@ -721,8 +732,15 @@ class Dispatcher:
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
         return tick_summary
 
-    def serve(self, *, interval_s: float = 5.0, once: bool = False, drain: bool = False) -> int:
+    def serve(self, *, interval_s: float = 5.0, once: bool = False, drain: bool = False, take_over: bool = False) -> int:
         self._acquire_lock()
+        foreign = self.foreign_running_shards()
+        if foreign and not take_over:
+            self._release_lock()
+            where = ", ".join(f"{n} on {h}" for h, n in sorted(foreign.items()))
+            raise RuntimeError(
+                f"running shards were started on another host ({where}): run the dispatcher there, "
+                "or let them finish there first (`queue serve --drain`); `--take-over` counts them as lost")
         self._start_managed_services()
 
         def _on_sig(_s: int, _f: Any) -> None:

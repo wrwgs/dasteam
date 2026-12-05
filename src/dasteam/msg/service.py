@@ -14,6 +14,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
+from ..platform.local_guard import LocalServerGuard
 from ..util import StoreBusy, fmt_age, fmt_ts, now_ts, validate_topic
 
 V1_HEADER_RE = re.compile(
@@ -22,19 +23,26 @@ V1_HEADER_RE = re.compile(
 )
 
 
-STALE_STATUS_S = 300.0
+# A status is stale once its member has kept working this long after setting it. Activity is
+# the session's last turn (msg commands, turn ends via the Stop hook); a member idling in a wait
+# does not go stale, so there is no reason to refresh a true "waiting on X" on a timer.
+STALE_STATUS_S = 600.0
 
 
-def stale_status_minutes(row: dict[str, Any], now: float) -> int | None:
-    """Minutes since a roster row's status line was set, once that is over 5 minutes; else None."""
+def stale_status_minutes(row: dict[str, Any], now: float, *, active_now: bool = False) -> int | None:
+    """Minutes since a member's status was set, when it is stale; else None. With `active_now`
+    the member is acting at this moment (its own command or turn end)."""
     set_at = row.get("status_at")
-    if not row.get("status") or set_at is None or row.get("state") == "done" or now - float(set_at) <= STALE_STATUS_S:
+    if not row.get("status") or set_at is None or row.get("state") in ("done", "retired"):
+        return None
+    activity = now if active_now else float(row.get("last_turn_at") or 0.0)
+    if activity - float(set_at) <= STALE_STATUS_S:
         return None
     return int((now - float(set_at)) // 60)
 
 
 def format_status(row: dict[str, Any], now: float) -> str:
-    """A roster row's status line, marked `[>= NNm]` once it was set more than 5 minutes ago."""
+    """A roster row's status line, marked `[>= NNm]` once it is stale (see STALE_STATUS_S)."""
     status = str(row.get("status") or "")
     mins = stale_status_minutes(row, now)
     return status if mins is None else f"[>= {mins}m] {status}"
@@ -110,6 +118,18 @@ def format_delivery_batch(
     return "\n\n".join(parts) if not use_headlines else "\n".join(parts)
 
 
+def _guard_local(guard: LocalServerGuard) -> None:
+    """One local-server check; never lets a failure reach the listener."""
+    if not guard.enabled:
+        return
+    try:
+        guard.check()
+    except StoreBusy:
+        pass
+    except Exception:
+        pass
+
+
 def wait_for_mail(
     store: LocalStore | RemoteStore,
     config: DasteamConfig,
@@ -133,6 +153,8 @@ def wait_for_mail(
     deb = config.wait_debounce_s if debounce_s is None else float(debounce_s)
     max_deb = config.wait_max_debounce_s if max_debounce_s is None else float(max_debounce_s)
     listener_id = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    # The listener also guards the local servers (e.g. a language server) its session started.
+    guard = LocalServerGuard(store, config.queue_config("default"), session_id=session_id)
 
     stop_flag = False
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -169,6 +191,7 @@ def wait_for_mail(
             try:
                 now_m = time.monotonic()
                 if now_m - last_hb >= heartbeat_interval_s:
+                    _guard_local(guard)
                     if not store.heartbeat_listener(listener_id=listener_id).get("ok"):
                         # The listener row is gone: its session was removed (a sub-agent
                         # deregistered), or the row was pruned after a long stall.

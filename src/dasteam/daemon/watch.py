@@ -12,10 +12,11 @@ from typing import Any
 
 from ..adapters.codex import wake_codex_thread
 from ..config import DasteamConfig
-from ..msg.service import format_message_headline
+from ..msg.service import _guard_local, format_message_headline
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError
+from ..platform.local_guard import LocalServerGuard
 
 
 def run_codex_watcher(
@@ -67,6 +68,7 @@ def run_codex_watcher(
 
     last_hb = time.monotonic()
     last_woken_id = 0
+    guard = LocalServerGuard(store, config.queue_config("default"), session_id=session_id)
 
     try:
         while not stop:
@@ -74,6 +76,7 @@ def run_codex_watcher(
                 now_m = time.monotonic()
                 if now_m - last_hb >= heartbeat_interval_s:
                     store.heartbeat_listener(listener_id=listener_id)
+                    _guard_local(guard)
                     last_hb = now_m
 
                 probe = store.unread(
@@ -97,6 +100,8 @@ def run_codex_watcher(
                         )
                         msgs = probe.get("messages") or []
                         newest_id = max((int(m["id"]) for m in msgs), default=0)
+                        if not msgs:
+                            continue  # read meanwhile (e.g. by the session itself): nothing to wake for
 
                     headlines = [format_message_headline(m, config.timezone) for m in msgs[:5]]
                     more = f" (+{len(msgs) - 5} more)" if len(msgs) > 5 else ""

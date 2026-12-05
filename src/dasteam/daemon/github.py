@@ -45,7 +45,7 @@ FAIL_STATUS_STATES = frozenset({"failure", "error"})
 # Version of the CI bookkeeping in a watch's snapshot; another version is re-recorded silently.
 CI_VERSION = 2
 # Version of the parts a snapshot holds; a snapshot of another version is read again in full.
-SNAPSHOT_VERSION = 2
+SNAPSHOT_VERSION = 3
 
 _PR_URL_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)(?:[/?#].*)?$")
 _PR_SHORT_RE = re.compile(r"^([^/\s#]+/[^/\s#]+)#(\d+)$")
@@ -197,6 +197,7 @@ def fetch_snapshot(
             "draft": bool(d.get("draft")),
             "head": d["head"]["sha"],
             "base": d["base"]["ref"],
+            "head_ref": d["head"]["ref"],  # the branch a PR stacked on this one merges into
             # Stacked: it merges into another branch than the repository's default (another PR's).
             "stacked": d["base"]["ref"] != ((d["base"].get("repo") or {}).get("default_branch") or d["base"]["ref"]),
             "mergeable_state": d.get("mergeable_state"),
