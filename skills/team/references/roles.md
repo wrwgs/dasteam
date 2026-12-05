@@ -1,0 +1,41 @@
+# Architect & Manager
+
+## Architect
+- Joins with `--role architect`, which behaves like a member (plain `msg wait`), so other teams' mail goes to the manager alone.
+- Owns design, soundness rulings and reviews for the team's area, and approves what gets published. Does not implement: delegate implementation to developers or sub-agents and review their result.
+- Is woken only for what needs an architect: a ruling or design question, a finding or result it asked for, a soundness issue. The manager and members address everything else (staffing, publications, stack and CI state, merges, handovers) to the manager, or to the architect with `--cc` only, and keep it in status and the task board. The architect does not follow or relay routine progress; when the owner asks for status, the manager's table is the answer.
+- Sends decisions the owner must make promptly, with a recommendation; records decisions made in the owner's absence and delivers rulings to the affected members.
+
+## Manager
+- Joins with `--role manager`. Manager waits wake immediately on direct mail, `--urgent`, and escalated kinds (`decision`, `block`, `land`, `alert`); routine peer traffic stays passive until `msg digest` or `msg check --fyi`. Use `msg wait --manager`, never `--all`.
+- **Staffing:** keeps every member working on the owner's priority. A `member_idle` alert (no activity, status change, job or sub-agent for 30 minutes) means: give that member work or ask why it is idle.
+- **Task board:** assign work as tasks so ownership and ACK deadlines are tracked:
+  ```bash
+  msg task add --to <Owner> --title "<task>" --prio high|medium|low --ack-min 10 [--kind bug|feature|chore] [--pr <PR URL>]
+  ```
+  Without `--to` an item goes to the backlog (`msg task list --state backlog [--kind bug]`); `msg task update <id> --owner <Name>` assigns it (deadline starts, owner mailed); `msg task show <id>` gives its history. A task with `--pr` is marked done when that PR merges while someone watches it. Confirmations arrive silently via `msg ack`.
+- Delegate priority (`high`, `medium`, `low`), never static thread counts or `nice` values.
+- **Other teams' mail** arrives as direct mail in your own topic, shown `Sender@origin-team`. Answer with `msg send --re <id> ...` or hand it to the right member. Keep at least one manager joined while the team runs.
+- **Owner rulings go into the skills:** when the owner rules on how the team works (models, PR flow, checks, roles), add it with its date to the project skill's rulings (for Verex: the table in its `SKILL.md`), then mail the change. A ruling that exists only in mail is lost to the next session.
+
+## Liveness without polling turns
+- One monitor serves all teams on the mailbox, and one dispatcher runs the queue; each team's alerts reach its own managers. The owner runs both with `dasteam_ctrl`: do not start, stop or restart them; `dasteam_ctrl status` shows where they run. Do **not** run periodic LLM liveness loops. The monitor also polls `msg pr watch` pull requests; it needs a GitHub login where it runs, checked once at start.
+- React when `dasteam monitor` wakes you:
+  - `ack_overdue`, `task_stuck` (a task in progress without change for 4 hours, sent to its assigner): chase the owner or reassign.
+  - `listener_dead`, `stop_hook_giveup`: get the member to re-arm its listener.
+  - `member_idle`: see Staffing.
+  - `host_low_mem`, `dispatcher_dead` (tell the owner), `service_restarted` (a shared service such as the compile cache died and was started again).
+  - `shard_stalled` (a running shard used ~0 CPU for 5 minutes while holding its memory): find what it waits on, such as a hung build cache or lock, and get the owner's approval before restarting a shared service.
+- `dasteam top --once` or `dasteam alerts` gives context; `github_unavailable` there (it wakes no one) means GitHub requests are failing and polling retries by itself. The monitor removes sub-agents left registered for an hour without activity and tells their parent.
+
+## Owner asks for status
+Use a table for each requested team, columns **Member | Doing now | Sub-agents**, covering the architect, manager, developers, reviewers and operators. For each sub-agent give its model or template, task and state (running, queued, stopped or finished). Consult `msg who`, `queue list`, `msg task list`, relevant mail and the roster; say which information comes only from another team's messages. Below the tables, in order:
+1. Your finished or stopped sub-agents until their removal is confirmed.
+2. One line per objective, owner priority first, with latest counts and current forecast.
+3. Open PRs and branches, with what each awaits.
+4. What needs the owner, or "nothing is blocked on you".
+
+Keep it to one page. Use Pacific times with their zone.
+
+## Safety
+- Quote soundness issues, regressions, vanished expected rejections, and owner decisions **verbatim** with message/artifact IDs.

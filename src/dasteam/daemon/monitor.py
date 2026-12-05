@@ -14,6 +14,18 @@ from ..util import StoreBusy, fmt_age, now_ts, validate_topic
 from .github import GitHubWatcher
 
 
+# Alerts reporting an event rather than a condition: nothing clears them, so they are resolved
+# once this old (minutes). `[monitor.alert_ttl_minutes]` in config.toml overrides or adds kinds.
+EVENT_ALERT_TTL_MIN: dict[str, float] = {
+    "swap_thrash": 5.0,
+    "host_low_mem": 5.0,
+    "local_server_stopped": 5.0,
+    "codex_wake_failed": 5.0,
+    "mem_kill": 30.0,
+    "service_restarted": 30.0,
+}
+
+
 class TeamMonitor:
     """Deterministic Python monitor that wakes managers ONLY when an SLA actually trips.
 
@@ -34,6 +46,9 @@ class TeamMonitor:
         dispatcher_grace_s: float = 60.0,
         github: GitHubWatcher | None = None,
         stall_s: float = 300.0,
+        subagent_idle_s: float = 3600.0,
+        member_idle_s: float = 1800.0,
+        task_stuck_s: float = 4 * 3600.0,
     ) -> None:
         self.store = store
         self.config = config
@@ -46,6 +61,12 @@ class TeamMonitor:
         self._low_mem_streak = 0
         self.github = github
         self.stall_s = float(stall_s)  # 0: no stalled-shard alerts
+        self.subagent_idle_s = float(subagent_idle_s)  # 0: never remove leftover sub-agents
+        self.member_idle_s = float(member_idle_s)  # 0: no member_idle alerts
+        self.task_stuck_s = float(task_stuck_s)  # 0: no task_stuck alerts
+        ttl = dict(EVENT_ALERT_TTL_MIN)
+        ttl.update({str(k): float(v) for k, v in (config.monitor.get("alert_ttl_minutes") or {}).items()})
+        self.alert_ttl_s = {k: v * 60.0 for k, v in ttl.items() if v > 0}  # 0: kept until resolved by hand
 
     def _emit_alert(
         self,
@@ -208,6 +229,92 @@ class TeamMonitor:
                         )
                     )
 
+        # 3c. Leftover sub-agents: registered, no listener, no running job and no activity for
+        # subagent_idle_s. A finished sub-agent that never retired (Codex and Antigravity have
+        # no stop hook for sub-agents) is removed and its parent told, without waking it.
+        everyone = self.store.who(topic=None, include_all=True)
+        active_who = {str(j["who"]).lower() for j in self.store.list_jobs(active_only=True, limit=500)}
+        if self.subagent_idle_s > 0:
+            for sub in everyone:
+                if not sub.get("parent") or sub["state"] in ("done", "retired") or sub["listening"]:
+                    continue
+                if float(sub["age_s"]) < self.subagent_idle_s or sub["agent_key"] in active_who:
+                    continue
+                self.store.leave_session(agent=sub["agent"])
+                if sub["topics"]:
+                    try:
+                        self.store.send_message(
+                            topic=sub["topics"][0],
+                            sender="dasteam.monitor",
+                            to=[str(sub["agent"]).split(".", 1)[0]],
+                            kind="note",
+                            priority="fyi",
+                            subject=f"removed sub-agent {sub['agent']}: no activity for {int(sub['age_s'] // 60)}m",
+                            body=(
+                                f"{sub['agent']} had no listener, no running job and no activity for "
+                                f"{int(sub['age_s'] // 60)}m, so it was removed from the roster. Sub-agents "
+                                f"retire as soon as their result is delivered (`msg retire`)."
+                            ),
+                        )
+                    except Exception:
+                        pass
+
+        # 3d. Idle members: no activity, no status change, no running job (their own or a
+        # sub-agent's) and no live sub-agent for member_idle_s. Tells their team's managers.
+        idle_keys: set[str] = set()
+        if self.member_idle_s > 0:
+            live_subs = {
+                str(r["parent"]) for r in everyone
+                if r.get("parent") and r["state"] not in ("done", "retired") and float(r["age_s"]) < 600
+            }
+            for m in everyone:
+                if m.get("parent") or m["state"] in ("done", "retired") or m.get("role") == "manager":
+                    continue
+                key = m["agent_key"]
+                last = max(float(m.get("last_turn_at") or 0.0), float(m.get("status_at") or 0.0))
+                if ts - last < self.member_idle_s or key in live_subs:
+                    continue
+                if any(w == key or w.startswith(key + ".") for w in active_who):
+                    continue
+                dedup = f"member_idle:{key}:{int(last)}"
+                idle_keys.add(dedup)
+                team = (m["topics"] or [self.topic])[0]
+                fired.append(
+                    self._emit_alert(
+                        kind="member_idle",
+                        dedup_key=dedup,
+                        detail=(
+                            f"{m['agent']} has been idle for {int((ts - last) // 60)}m: no activity, no status "
+                            f"change, no running job and no sub-agent (status: {m['status']})"
+                        ),
+                        topic=team,
+                        agent=key,
+                        notify_team=team,
+                    )
+                )
+
+        # 3e. Tasks in progress without any change for task_stuck_s: tell the assigner.
+        stuck_keys: set[str] = set()
+        if self.task_stuck_s > 0:
+            for t in self.store.list_tasks(states=["in_progress"]):
+                if ts - float(t["updated_at"]) < self.task_stuck_s:
+                    continue
+                dedup = f"task_stuck:{t['id']}:{int(float(t['updated_at']))}"
+                stuck_keys.add(dedup)
+                fired.append(
+                    self._emit_alert(
+                        kind="task_stuck",
+                        dedup_key=dedup,
+                        detail=(
+                            f"task #{t['id']} ({t['title']}) owned by {t['owner_disp']} has been in progress "
+                            f"without an update for {int((ts - float(t['updated_at'])) // 3600)}h"
+                        ),
+                        topic=t["topic"],
+                        agent=t["owner"],
+                        notify_to=t["assigner_disp"],
+                    )
+                )
+
         # Auto-resolve alerts whose underlying condition has cleared
         for open_a in self.store.list_alerts(open_only=True, limit=200):
             akind = open_a.get("kind")
@@ -219,6 +326,12 @@ class TeamMonitor:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "shard_stalled" and open_a.get("dedup_key") not in stalled_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "member_idle" and open_a.get("dedup_key") not in idle_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "task_stuck" and open_a.get("dedup_key") not in stuck_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind in self.alert_ttl_s and ts - float(open_a["created_at"]) >= self.alert_ttl_s[akind]:
+                self.store.resolve_alert(alert_id=open_a["id"])  # an event, now old
 
         # 4. Portable host memory floor alert (replaces broken Linux-only mem-watchdog)
         # Compared on headroom (available without reclaimable slab), like queue admission and

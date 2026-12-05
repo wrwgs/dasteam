@@ -27,7 +27,7 @@ VALID_TASK_STATES = ("backlog", "assigned", "acked", "in_progress", "blocked", "
 VALID_TASK_KINDS = ("task", "bug", "feature", "chore")
 # Team roles. Only `manager` behaves differently (other teams' mail, manager wakes); the rest
 # say what a member does and behave like `member`.
-VALID_ROLES = ("member", "manager", "lead", "developer", "reviewer", "operator")
+VALID_ROLES = ("member", "manager", "architect", "developer", "reviewer", "operator")
 ESCALATED_KINDS = frozenset({"decision", "block", "land", "alert", "escalate"})
 
 

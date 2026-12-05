@@ -1,0 +1,304 @@
+"""Tool backstops for team discipline: status nudges, no ACK mail, leftover sub-agents, idle
+members, stuck tasks, and the CLI fixes found in the transcript analysis."""
+
+from __future__ import annotations
+
+import io
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from dasteam.adapters.stop_hook import evaluate_stop_hook
+from dasteam.config import load_config
+from dasteam.daemon.monitor import TeamMonitor
+from dasteam.daemon.watch import run_codex_watcher
+from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.queue.cli import build_parser as queue_parser
+from dasteam.queue.cli import run_cli as queue_cli
+from dasteam.queue.manifest import single_shard_manifest
+from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.util import EX_USAGE, now_ts
+
+
+class TestDiscipline(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        for t in ("team-t", "perf"):
+            self.store.create_topic(t)
+        self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"], role="manager", status="managing")
+        self.store.join_session(session_id="h-sid", agent="Hector", topics=["team-t"], role="developer", status="coding")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def sql(self, statement: str, *params: object) -> None:
+        conn = sqlite3.connect(self.cfg.db_path)
+        conn.execute(statement, params)
+        conn.commit()
+        conn.close()
+
+    def msg(self, *argv: str, session: str = "h-sid") -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), mock.patch.dict("os.environ", {"CLAUDE_CODE_SESSION_ID": session}):
+            rc = msg_cli(["--home", str(self.home), *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    # Status backstop --------------------------------------------------------------------
+
+    def test_stop_hook_asks_once_for_a_stale_status_and_records_activity(self) -> None:
+        self.store.register_listener(listener_id="l", agent="Hector", topics=["team-t"], session_id="h-sid", pid=1)
+        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg))  # fresh status
+        self.sql("UPDATE sessions SET status_at = status_at - 1200, last_turn_at = last_turn_at - 1200 WHERE session_id = 'h-sid'")
+        before = self.store.get_session(session_id="h-sid")["last_turn_at"]
+        resp = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)
+        self.assertEqual(resp["decision"], "block")
+        self.assertIn("your `msg status` is 20m old while you kept working", resp["reason"])
+        self.assertGreater(self.store.get_session(session_id="h-sid")["last_turn_at"], before)  # a turn end is activity
+        # The continuation it caused is not asked again; agy gets its own decision word.
+        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid", "stop_hook_active": True}, self.cfg))
+        self.assertEqual(evaluate_stop_hook("agy", {"conversationId": "h-sid"}, self.cfg)["decision"], "continue")
+        # Combined with a missing listener, both are named.
+        self.sql("DELETE FROM listeners")
+        reason = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)["reason"]
+        self.assertIn("no active listener", reason)
+        self.assertIn("your `msg status` is", reason)
+
+    # No ACK mail, --body, check ------------------------------------------------------------
+
+    def test_acknowledgement_mail_is_refused(self) -> None:
+        for argv in (("--kind", "ack", "plan: rebase then test"), ("Ack #12, on it",), ("Thanks — will do",),
+                     ("Received; passed to our lead",)):
+            rc, _, err = self.msg("send", "--to", "Priam", *argv)
+            self.assertEqual(rc, EX_USAGE, argv)
+            self.assertIn("msg ack", err)
+        self.assertEqual(self.msg("send", "--to", "Priam", "Ack #12, on it", "--force")[0], 0)
+        self.assertEqual(self.msg("send", "--to", "Priam", "Result: 3 failures in e2e, see log")[0], 0)
+        self.assertEqual(self.msg("send", "--to", "Priam", "--body", "Ready for review: PR 12")[0], 0)
+        rc, _, err = self.msg("send", "--to", "Priam", "--body", "x", "y")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertEqual([m["body"] for m in self.store.recent_messages(topics=["team-t"])][-1], "Ready for review: PR 12")
+
+    def test_check_exits_0_without_mail(self) -> None:
+        self.assertEqual(self.msg("check", session="p-sid")[0], 0)
+        self.assertEqual(self.msg("check")[1].strip(), "no new mail")
+        self.assertEqual(self.msg("check", "--json")[0], 0)
+
+    def test_search_takes_plain_text(self) -> None:
+        self.store.send_message(topic="team-t", sender="Hector", to=["Priam"], kind="note", body="PR #191 lock-free x:y (draft)")
+        for q in ("#191", "lock-free", "x:y", '"draft', "(draft", "191*", "lock OR nothing"):
+            rc, out, err = self.msg("search", q)
+            self.assertEqual(rc, 0, (q, err))
+            self.assertIn("PR #191", out, q)
+        self.assertEqual(self.msg("search", "NOT")[0], 0)  # a bare operator: no match, no traceback
+
+    def test_queue_global_options_after_the_subcommand(self) -> None:
+        args = queue_parser().parse_args(["show", "j1", "--json", "--home", "/h"])
+        self.assertEqual((args.json, args.home, args.target), (True, "/h", "j1"))
+        args = queue_parser().parse_args(["--json", "list"])
+        self.assertTrue(args.json)
+
+    def test_queue_mails_the_result_to_the_submitter_by_default(self) -> None:
+        def submit(*extra: str) -> dict:
+            out = io.StringIO()
+            with redirect_stdout(out), redirect_stderr(io.StringIO()), \
+                    mock.patch.dict("os.environ", {"CLAUDE_CODE_SESSION_ID": "h-sid"}):
+                rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--cwd", str(self.home),
+                                "--json", *extra, "--", "true"])
+            self.assertEqual(rc, 0, out.getvalue())
+            jobs = self.store.list_jobs(active_only=False, limit=50)
+            return max(jobs, key=lambda j: j["created_at"])
+        job = submit()
+        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector", "Hector", "team-t"))
+        self.assertIsNone(submit("--no-notify")["notify_to"])
+        job = submit("--notify", "Priam")  # topic from Priam's own session (was: no mail at all)
+        self.assertEqual((job["notify_to"], job["notify_topic"]), ("Priam", "team-t"))
+
+    def test_watcher_does_not_wake_for_mail_read_meanwhile(self) -> None:
+        self.store.send_message(topic="team-t", sender="Priam", to=["Hector"], kind="note", body="please look")
+        out = io.StringIO()
+
+        def read_during_debounce(_s: float) -> None:
+            self.store.check_inbox(agent="Hector", topics=["team-t"], mode="direct", session_id="h-sid", mark_read=True)
+
+        with redirect_stdout(out), mock.patch("dasteam.daemon.watch.time.sleep", side_effect=read_during_debounce):
+            run_codex_watcher(self.store, self.cfg, agent="Hector", topics=["team-t"], session_id="h-sid",
+                              thread_id="t", once=True, dry_run=True, debounce_s=0.1)
+        self.assertNotIn("0 new mailbox", out.getvalue())
+        self.assertNotIn("Agent notification", out.getvalue())
+
+    # Monitor ----------------------------------------------------------------------------
+
+    def monitor(self, **kw: float) -> TeamMonitor:
+        return TeamMonitor(self.store, self.cfg, manager="Priam", topic="team-t", mem_alert_gib=0.0,
+                           listener_grace_s=1e9, **kw)
+
+    def test_leftover_subagents_are_removed_unless_working(self) -> None:
+        for name in ("Hector.done", "Hector.queued", "Hector.listening"):
+            self.store.join_session(session_id=f"s-{name}", agent=name, topics=[], status="x")
+        self.sql("UPDATE sessions SET heartbeat_at = heartbeat_at - 7200 WHERE parent_agent IS NOT NULL")
+        self.store.register_listener(listener_id="l2", agent="Hector.listening", topics=["team-t"], session_id="s-Hector.listening", pid=1)
+        manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
+        self.store.submit_job(job_id="j1", queue_name="q", who="Hector.queued", team="team-t", prio="low", label="x", manifest=manifest)
+        self.monitor().check_once()
+        left = {r["agent"] for r in self.store.who(topic=None, include_all=True) if r.get("parent")}
+        self.assertEqual(left, {"Hector.queued", "Hector.listening"})
+        note = [m for m in self.store.recent_messages(topics=["team-t"]) if "removed sub-agent" in (m["subject"] or "")]
+        self.assertEqual([(m["to"], m["priority"]) for m in note], [(["Hector"], "fyi")])
+
+    def test_idle_member_alert_goes_to_the_team_and_resolves(self) -> None:
+        self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")
+        self.monitor().check_once()
+        idle = {a["agent"] for a in self.store.list_alerts() if a["kind"] == "member_idle"}
+        self.assertEqual(idle, {"hector"})  # managers are not flagged
+        mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
+        self.assertEqual([m["to"] for m in mail], [["Priam"]])
+        self.assertIn("Hector has been idle for 60m", mail[0]["body"])
+        self.store.update_status(agent="Hector", session_id="h-sid", status="new work")
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
+
+    def test_member_with_a_running_job_or_live_subagent_is_not_idle(self) -> None:
+        self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")
+        manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
+        self.store.submit_job(job_id="j2", queue_name="q", who="Hector.build", team="team-t", prio="low", label="x", manifest=manifest)
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
+
+    def test_stuck_task_alerts_the_assigner(self) -> None:
+        t = self.store.add_task(topic="team-t", title="Fix parser", owner="Hector", assigner="Priam", notify=False)
+        self.store.update_task(task_id=t["id"], state="in_progress", actor="Hector")
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "task_stuck"], [])
+        self.sql("UPDATE tasks SET updated_at = updated_at - 5 * 3600")
+        self.monitor().check_once()
+        [alert] = [a for a in self.store.list_alerts() if a["kind"] == "task_stuck"]
+        self.assertIn("task #1 (Fix parser) owned by Hector has been in progress without an update for 5h", alert["detail"])
+        self.store.update_task(task_id=t["id"], summary="half done", actor="Hector")
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "task_stuck"], [])
+
+    # Local servers (outside the queue) -------------------------------------------------------
+
+    def start_local_server(self, d: str, mib: int, session: str = "h-sid") -> "subprocess.Popen[bytes]":
+        server = Path(d) / "beam-daemon"
+        if not server.exists():
+            server.symlink_to(sys.executable)
+        code = f"import time; x = bytearray({mib} * 1024 * 1024); x[::4096] = b'x' * len(x[::4096]); time.sleep(60)"
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE_CODE", "CODEX_", "ANTIGRAVITY_"))}
+        env["CLAUDE_CODE_SESSION_ID"] = session
+        proc = subprocess.Popen([str(server), "-c", code], env=env, start_new_session=True)
+        time.sleep(1.0)
+        return proc
+
+    def local_qcfg(self, cap: float = 0.25) -> "object":
+        (self.home / "config.toml").write_text(
+            f'[queues.default]\nlocal = ["beam-daemon"]\nlocal_cap_gib = {cap}\nlocal_idle_minutes = 30\n', encoding="utf-8")
+        return load_config(home=self.home, allow_unsafe_fs=True).queue_config("default")
+
+    @unittest.skipUnless(sys.platform == "linux", "owners are read from /proc/<pid>/environ")
+    def test_a_listener_guards_its_own_local_servers(self) -> None:
+        from dasteam.platform.local_guard import LocalServerGuard
+        qcfg = self.local_qcfg()
+        with tempfile.TemporaryDirectory() as d:
+            small, big, other = self.start_local_server(d, 50), self.start_local_server(d, 400), self.start_local_server(d, 400, "p-sid")
+            try:
+                guard = LocalServerGuard(self.store, qcfg, session_id="h-sid")
+                mem = guard.check()
+                self.assertGreater(mem["beam-daemon"], 0.03)
+                time.sleep(0.5)
+                self.assertIsNotNone(big.poll())    # over the cap: stopped
+                self.assertIsNone(small.poll())
+                self.assertIsNone(other.poll())     # another session's server: not this guard's
+                [alert] = [a for a in self.store.list_alerts() if a["kind"] == "local_server_stopped"]
+                self.assertIn(f"(pid {big.pid} on ", alert["detail"])
+                self.assertIn("of Hector: its memory grew to", alert["detail"])
+                mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
+                self.assertEqual([(m["to"], m["priority"]) for m in mail], [(["Hector"], "normal")])
+                [rep] = [r for r in self.store.current_services(prefix="local:") if r["session_id"] == "h-sid"]
+                self.assertGreater(rep["local_mem_gib"]["beam-daemon"], 0.03)
+                # Idle timers live in the report: a re-armed listener's new guard continues them.
+                guard.state[str(small.pid)][1] = now_ts() - 3600
+                guard.check()
+                time.sleep(0.5)
+                self.assertIsNotNone(small.poll())  # idle for an hour: stopped
+            except AssertionError:
+                raise
+            finally:
+                for p in (small, big, other):
+                    if p.poll() is None:
+                        p.kill()
+                    p.wait()
+
+    @unittest.skipUnless(sys.platform == "linux", "owners are read from /proc/<pid>/environ")
+    def test_idle_timer_survives_a_rearm_and_orphans_go_to_the_dispatcher(self) -> None:
+        from dasteam.platform.local_guard import LocalServerGuard
+        from dasteam.queue.dispatcher import Dispatcher
+        qcfg = self.local_qcfg(cap=10)
+        with tempfile.TemporaryDirectory() as d:
+            idle, orphan = self.start_local_server(d, 20), self.start_local_server(d, 20, "p-sid")
+            try:
+                first = LocalServerGuard(self.store, qcfg, session_id="h-sid")
+                first.check()
+                first.state[str(idle.pid)][1] = now_ts() - 3600  # idle for an hour
+                first.check(now=now_ts())  # stops it ...
+                time.sleep(0.5)
+                self.assertIsNotNone(idle.poll())
+                fyi = [m for m in self.store.recent_messages(topics=["team-t"]) if "no CPU" in (m["subject"] or "")]
+                self.assertEqual([m["priority"] for m in fyi], ["fyi"])
+                # A fresh guard (re-armed listener) resumes from the report.
+                second = LocalServerGuard(self.store, qcfg, session_id="h-sid")
+                second.check()
+                self.assertIsNotNone(second.state)
+                # Priam's server: Priam has no listener, so the dispatcher guards it ...
+                self.store.register_listener(listener_id="lp", agent="Priam", topics=["team-t"], session_id="p-sid", pid=1)
+                disp = Dispatcher(self.store, load_config(home=self.home, allow_unsafe_fs=True), queue_name="default")
+                disp._local_guard.check()
+                self.assertNotIn(str(orphan.pid), disp._local_guard.state)  # ... not while Priam's listener lives
+                self.sql("DELETE FROM listeners")
+                disp._local_guard.check()
+                self.assertIn(str(orphan.pid), disp._local_guard.state)
+            finally:
+                for p in (idle, orphan):
+                    if p.poll() is None:
+                        p.kill()
+                    p.wait()
+
+    def test_local_memory_is_its_own_part_of_the_breakdown(self) -> None:
+        from dasteam.platform.metrics import HostMetrics, named_process_trees
+        from dasteam.tui.top import _mem_breakdown
+        m = HostMetrics(30, 30.0, 50.0, 50.0, 0, 78.0, 44.0, 34.0, 8.0, 1.0, 0.0, "normal", "b1", True,
+                        mem_slab_gib=5.0, mem_headroom_gib=45.0)
+        self.assertEqual(_mem_breakdown(m, 9.0, 1.0, 7.4), "mem: shards 9.0G, services 1.0G, local 7.4G, rest 11G")
+        self.assertEqual(_mem_breakdown(m, 9.0, 1.0), "mem: shards 9.0G, services 1.0G, rest 18G")
+        table = [(10, 1, 10, "beam-daemon"), (11, 10, 10, "lean"), (12, 11, 10, "lean"),
+                 (20, 1, 20, "beam-daemon"), (21, 20, 20, "lean"), (30, 1, 30, "zsh"), (40, 5, 40, "beam-daemon")]
+        self.assertEqual(named_process_trees({"beam-daemon"}, exclude_pgids={40}, table=table),
+                         {10: {10, 11, 12}, 20: {20, 21}})
+
+    # Roles --------------------------------------------------------------------------------
+
+    def test_lead_role_becomes_architect(self) -> None:
+        self.sql("UPDATE sessions SET role = 'lead' WHERE session_id = 'h-sid'")
+        self.sql("PRAGMA user_version = 6")
+        self.store.close()
+        self.store = LocalStore(self.cfg)
+        self.assertEqual(self.store.get_session(session_id="h-sid")["role"], "architect")
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        with self.assertRaises(SystemExit) as cm:
+            self.msg("join", "--as", "Hector", "--topic", "team-t", "--role", "lead")
+        self.assertEqual(cm.exception.code, EX_USAGE)
+
+
+if __name__ == "__main__":
+    unittest.main()

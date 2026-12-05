@@ -25,7 +25,7 @@ class FakeGitHub:
 
     def __init__(self) -> None:
         self.pr: dict[str, Any] = {
-            "state": "open", "merged": False, "draft": True, "head": {"sha": "a" * 40},
+            "state": "open", "merged": False, "draft": True, "head": {"sha": "a" * 40, "ref": "topic"},
             "base": {"ref": "main"}, "mergeable_state": "clean", "title": "Add things",
         }
         self.reviews: list[dict[str, Any]] = []
@@ -271,6 +271,7 @@ class TestGitHubWatches(unittest.TestCase):
         self.poll()
         w = self.store.list_pr_watches()[0]
         self.assertTrue(w["snapshot"]["pr"]["stacked"])
+        self.assertEqual(w["snapshot"]["pr"]["head_ref"], "topic")
         # A snapshot without the version (older code) is read in full: no ETags are sent.
         old = dict(w["snapshot"])
         old.pop("v")

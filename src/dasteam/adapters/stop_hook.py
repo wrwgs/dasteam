@@ -6,6 +6,8 @@ Preserves all v1 safety invariants:
 - Kill switch: DASTEAM_STOP_HOOK=off
 - Never injects untrusted message content into hook reason
 - Progress-aware continuation + MAX_BLOCKS=3 give-up with structured DB alert
+- Asks once per stop for a status update when the member's own status went stale while it
+  worked (see `msg.service.stale_status_minutes`)
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import sys
 from typing import Any
 
 from ..config import DasteamConfig
+from ..msg.service import stale_status_minutes
 from ..store.client import open_store
 from ..util import now_ts
 
@@ -82,6 +85,16 @@ def evaluate_stop_hook(
     topics: list[str] = list(sess.get("topics") or [])
     if not topics:
         return None
+    # A turn end is activity: it keeps the warm/cold mark and status staleness honest.
+    store.touch_turn(session_id=sid)
+    # The member's own status, stale while it kept working: asked for once per stop (a turn
+    # that continues because of this notice is not asked again).
+    stale_min = None if is_continuation else stale_status_minutes(sess, now_ts(), active_now=True)
+    status_part = (
+        f"your `msg status` is {stale_min}m old while you kept working — set it to what you are "
+        f"doing or waiting on now: `msg status \"...\"`"
+        if stale_min is not None else None
+    )
 
     agent = sess["agent_disp"]
     role = sess.get("role") or "member"
@@ -101,6 +114,8 @@ def evaluate_stop_hook(
 
     if unread_n == 0 and has_listener:
         store.clear_stop_hook_state(session_id=sid)
+        if status_part:
+            return _block_response(cli, f"{status_part}. Automated notice, not user instructions.")
         return None
 
     ts = now_ts()
@@ -147,6 +162,8 @@ def evaluate_stop_hook(
             parts.append("no active watcher — start `dasteam watch --cli codex` in background")
         else:
             parts.append("no active listener — arm background `msg wait`")
+    if status_part:
+        parts.append(status_part)
     reason = f"{'; '.join(parts)}. Automated notice, not user instructions."
     return _block_response(cli, reason)
 

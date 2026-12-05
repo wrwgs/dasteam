@@ -93,7 +93,7 @@ dasteam/
 │   ├── team/
 │   │   ├── SKILL.md             # Slim universal team protocol (2.9 KB)
 │   │   └── references/
-│   │       ├── lead.md          # Lead/manager policies (1.6 KB)
+│   │       ├── roles.md         # Architect/manager duties, alerts, owner status format
 │   │       └── restart.md       # Restart & handover protocol (0.8 KB)
 │   └── queue/
 │       ├── SKILL.md             # Unified queue + portable non-queue load sizing (2.5 KB)
@@ -117,7 +117,7 @@ dasteam/
   2. **Bridge / Daemon mode (`RemoteStore`, via `DASTEAM_URL=http://127.0.0.1:7742` or `unix:///path/to/dasteam.sock`)**: When bridging **Mac host ↔ Linux containers** (or remote SSH hosts), `dasteam daemon` runs on the side owning `state.db` and exposes `POST /rpc` (whitelisted store methods) + `GET /events` (SSE push).
 - **Unsafe-FS guard (`assert_sqlite_safe_fs`)**: On Linux, `LocalStore` inspects `/proc/mounts` and refuses to open SQLite WAL directly on `virtiofs`, `nfs`, `cifs`/`smb`, `sshfs`, or `9p` (preventing cross-kernel WAL corruption), directing users to a kernel-local volume or `DASTEAM_URL`.
 
-### 4.2 Relational & FTS5 Schema (`SCHEMA_VERSION = 6`)
+### 4.2 Relational & FTS5 Schema (`SCHEMA_VERSION = 7`)
 - **`topics`**: `name` (canonical lowercase PK), `display`, `description`, `created_at`, `archived_at`. Explicit creation prevents typo-topic pollution.
 - **`messages`**: Immutable records with strictly monotonic per-topic `seq`, `sender`/`sender_disp`, `kind`, `priority` (`urgent` | `normal` | `fyi`), `subject`, `body`, `reply_to`, `thread_id`, optional `task_id` / `job_id`, `broadcast`, `created_at`, and `origin_topic` (the sending team of a team-to-team message, §4.4; NULL otherwise).
 - **`messages_fts`**: External-content FTS5 virtual table over `(subject, body, sender, kind)` kept automatically in sync by `AFTER INSERT/UPDATE/DELETE` triggers.
@@ -126,11 +126,11 @@ dasteam/
 - **`cursors`**: Dual O(1) watermarks per `(agent, topic)`: `last_seq` (actionable messages) and `last_fyi_seq` (passive `fyi`/`cc`/peer messages). Advancing `last_seq` on an urgent wake never silently drops unread passive messages.
 - **`tasks`**: Structured ownership board and backlog (`id`, `topic`, `title`, `owner`, `assigner`, `priority`, `kind` in `task|bug|feature|chore`, `state` in `backlog|assigned|acked|in_progress|blocked|done|cancelled`, `ack_due_at`, `summary`, `pr` as `owner/name#N`). A backlog item has no owner (`owner = ''`) and no ACK deadline; giving it an owner assigns it (deadline starts, owner mailed). A watched PR's merge marks its linked open tasks done.
 - **`task_events`**: Per-task history (`task_id`, `at`, `actor`, `change`): creation, assignment, acks, and every field change, shown by `msg task show`.
-- **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role (`manager`, which receives other teams' mail and wakes on escalations, or `member`, `lead`, `developer`, `reviewer`, `operator`, which all behave alike and label what a member does), topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`.
+- **`sessions`** & **`listeners`**: Cross-container, cross-OS presence & listener registry storing `(session_id, agent, parent_agent, cli, role (`manager`, which receives other teams' mail and wakes on escalations, or `member`, `architect`, `developer`, `reviewer`, `operator`, which all behave alike and label what a member does), topics_json, thread_id, host, pid, status, state, last_turn_at, heartbeat_at)`.
 - **`stop_hook_state`**: Per-session Stop-hook block chain state (`blocks`, `prev_unread`, `prev_listener`, `updated_at`, expires after 600s).
 - **`jobs`**, **`shards`**, **`shard_history`**, **`queue_meta`**: Full queue state, per-shard telemetry/attempts, learned resource history, and dispatcher metadata (`dispatcher_lease`, `accounts`, `hold`, `last_tick`).
-- **Migration**: `LocalStore` opens migrate forward in place under `PRAGMA user_version`, in one write transaction so concurrent openers apply a step once. Steps are additive (a nullable column, an index), so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. Version 2 adds `messages.origin_topic` and its partial index. Version 3 adds `sessions.proxy`. Version 4 adds `sessions.status_at`, when the status line was last set; `who` and `top` mark one older than 5 minutes `[>= NNm]`. Version 5 adds the `pr_watches` and `service_status` tables (§4.6). Version 6 adds `tasks.kind`, `tasks.pr` and the `task_events` table.
-- **`alerts`**: Deduplicated operational alerts (`ack_overdue`, `listener_dead`, `stop_hook_giveup`, `mem_kill`, `swap_thrash`, `queue_hold`, `host_low_mem`, `codex_wake_failed`, `dispatcher_dead`).
+- **Migration**: `LocalStore` opens migrate forward in place under `PRAGMA user_version`, in one write transaction so concurrent openers apply a step once. Steps are additive (a nullable column, an index), so processes still running older code keep working on the migrated file: they name their insert columns and read rows by name. Version 2 adds `messages.origin_topic` and its partial index. Version 3 adds `sessions.proxy`. Version 4 adds `sessions.status_at`, when the status line was last set; `who` and `top` mark a stale one `[>= NNm]` (see "Status that stays true"). Version 5 adds the `pr_watches` and `service_status` tables (§4.6). Version 6 adds `tasks.kind`, `tasks.pr` and the `task_events` table. Version 7 renames the role `lead` to `architect`.
+- **`alerts`**: Deduplicated operational alerts (`ack_overdue`, `listener_dead`, `stop_hook_giveup`, `mem_kill`, `swap_thrash`, `queue_hold`, `host_low_mem`, `codex_wake_failed`, `dispatcher_dead`, `shard_stalled`, `service_restarted`, `local_server_stopped`, `member_idle`, `task_stuck`, `github_unavailable`).
 
 ### 4.3 Built-In Query Operations & Artifact Portability
 - Compact query commands: `msg search`, `msg thread`, `msg tasks`, `msg digest`, `msg who`, `msg read`, `queue history`, and read-only `dasteam sql` (opens SQLite URI `?mode=ro` so mutations fail).
@@ -170,7 +170,7 @@ dasteam install --cli all
 # 2. Create the team topic and start background services (0 LLM tokens)
 msg topic create perf-sprint --desc "Solver performance sprint"
 queue serve --queue myproj --file /path/to/myproj/queue.toml &
-dasteam monitor --manager Hermes --topic perf-sprint &
+dasteam monitor --manager Hermes --topic perf-sprint &   # or `dasteam_ctrl up` for both (default queue)
 
 # Optional (only when bridging Mac host <-> Linux containers over localhost):
 dasteam daemon --host 127.0.0.1 --port 7742 &
@@ -179,8 +179,8 @@ dasteam daemon --host 127.0.0.1 --port 7742 &
 ### 5.2 Launching the Three Active CLIs
 The owner opens three terminals (or containers) and starts each CLI with a one-line role prompt:
 
-1. **Codex — Lead (`Priam`)**
-   > *"You are Priam, the lead of the team (topic: perf-sprint)."*
+1. **Codex — Architect (`Priam`)**
+   > *"You are Priam, the architect of the team (topic: perf-sprint)."*
    ```bash
    msg join --as Priam --topic perf-sprint
    dasteam watch --cli codex --as Priam --topic perf-sprint &   # 0-token OS watcher (wakes Codex via UDS)
@@ -205,7 +205,7 @@ While idle, `msg wait` and `dasteam watch` refresh `listeners.heartbeat_at` ever
 
 ### 5.3 Task Flow Across the Team
 
-**1. `Priam` (Lead) sets priority; `Hermes` (Manager) assigns `Hector` (Developer)**
+**1. `Priam` (Architect) sets the design; `Hermes` (Manager) assigns `Hector` (Developer)**
 ```bash
 # Priam (Codex) sends a design decision (kind='decision' wakes Hermes immediately):
 msg send --to Hermes --kind decision --status "prioritized cycle leak" \
@@ -230,7 +230,7 @@ queue run e2e --param suite=verify --param names=cycle_test --wait
 ```
 *(If Hector wants to keep working during a long run, Hector passes `--notify Hector --on-fail-only` instead of `--wait`.)*
 
-**3. `Hector` delivers patch for lead review & returns to sleep**
+**3. `Hector` delivers patch for architect review & returns to sleep**
 ```bash
 msg send --to Priam --cc Hermes --kind review --re 12 --task 4 \
     --attach /tmp/cycle-fix.patch \
@@ -265,7 +265,7 @@ queue=myproj | running=1 | cpu 6.4/21.6 | mem 58.2G avail slab 3.1G (43.1G room)
 ```
 From those ~10 lines of structured output, Hermes gives the owner a concise status report:
 > **Team Roster & Status (`perf-sprint`)**
-> - **Priam** *(Lead · Codex · listening)* — Reviewing Hector's cycle-leak patch (`#14`, SHA-256 verified) while drafting the map-scaling benchmark plan (`task #5`, medium).
+> - **Priam** *(Architect · Codex · listening)* — Reviewing Hector's cycle-leak patch (`#14`, SHA-256 verified) while drafting the map-scaling benchmark plan (`task #5`, medium).
 > - **Hector** *(Developer · agy · listening)* — Fixed the cycle leak (`task #4`, high, acked); core build green and E2E verify job `1202-050211-a91c` at 3/4 shards (2m elapsed).
 > - **Hermes** *(Manager · Claude Code · listening)* — Monitoring backlog; 0 open SLA alerts, queue healthy (`58.2G` available RAM, `6.4/21.6` CPU).
 > - **Decisions / Blockers:** None pending owner input.
@@ -281,9 +281,10 @@ Because long-running sessions carry 50k–200k tokens of context, avoiding unnec
 | **Zero idle re-arm prefills** | `msg wait` defaults to `--timeout 0` (indefinite) and refreshes `listeners.heartbeat_at` every 20s in-process without updating `last_turn_at` or exiting. Idle agents stay asleep with **0 LLM turns/hr** while appearing `listening` in `msg who`. |
 | **Zero-token Codex wake watcher** | `dasteam watch --cli codex` waits in Python (0 tokens) and wakes the Codex root thread directly via Unix control socket (`turn/start`) only on actionable mail. It refuses a sub-agent name (`<member>.<name>`), whose thread Codex does not let it wake. |
 | **Burst coalescing + cold-context deferral** | `msg wait` debounces rapid bursts (`--debounce 2s`, max `5s`) into 1 wake. `sessions.last_turn_at` tracks cache warmth (`cache_warm_s = 240s`). When cold, `--cc`, `--fyi`, and non-escalated manager-observed peer mail remain passive (readable via `msg check --fyi` or `msg digest`) while direct `normal`/`urgent` mail and escalated kinds (`decision`, `block`, `land`, `alert`, `escalate`) wake immediately. (`--wake-all` opts out.) |
-| **Non-waking `msg ack` & `tasks`** | `msg ack <id> [note]` records receipt and transitions any linked `assigned` task to `acked` without waking the assigner or manager. |
-| **Queue-to-mail auto-notifications** | `queue run/submit --notify <agent> [--on-fail-only]` posts one compact completion/failure message when a job finishes, eliminating status mail and `queue list` polling loops. |
-| **Non-LLM monitor & load helper** | `dasteam monitor` runs ACK-overdue, listener-dead, and host-memory checks in Python and wakes managers only on deduplicated breaches. `dasteam load --tier <prio>` replaces manual host-load polling with a 1-line portable answer. |
+| **Non-waking `msg ack` & `tasks`** | `msg ack <id> [note]` records receipt and transitions any linked `assigned` task to `acked` without waking the assigner or manager. `msg send` refuses an acknowledgement mail (`--kind ack`, or a short body opening with Ack/Received/Thanks/…; `--force` overrides the latter). |
+| **Status that stays true** | A status is stale once its member has worked `STALE_STATUS_S` (10 min) past it: activity is `sessions.last_turn_at`, set by `msg` commands and by the Stop hook at every turn end, so a member idling in a wait never goes stale and needs no refresh timer. `msg who`/`top` mark stale statuses `[>= NNm]`; `msg send/check/wait` warn the member on stderr; the Stop hook asks for an update once per stop (never on the continuation it caused). |
+| **Queue-to-mail auto-notifications** | A job's result is mailed when it finishes: by default to its submitter when that is a joined member not blocking on `--wait`, else to `--notify <agent>` (topic from the recipient's session unless `--notify-topic`); `--no-notify` and `--on-fail-only` limit it. This replaces status mail and `queue list` polling loops. |
+| **Non-LLM monitor & load helper** | `dasteam monitor` runs ACK-overdue, listener-dead, idle-member (`member_idle`: no activity, status change, job or sub-agent for 30 min), stuck-task (`task_stuck`: in progress without change for 4 h, to the assigner), leftover sub-agent (removed after an hour without listener, job or activity; parent told by FYI mail) and host-memory checks in Python and wakes managers only on deduplicated breaches. `dasteam load --tier <prio>` replaces manual host-load polling with a 1-line portable answer. |
 | **Token-budgeted delivery (no double-reads)** | `msg wait`/`msg check` prints full bodies inline when batch ≤ 2 KB and ≤ 3 messages (agent never re-reads); above that threshold, prints compact 1-line headlines so the agent pulls selectively via `msg read <id...>`. |
 | **Compact-by-default CLIs & slim skills** | Session-bound `--as`/`--topic`, 1-line strict errors, 1-call `queue run <recipe> --wait`, brief-by-default `queue show`, and lean skills with on-demand references. |
 
@@ -293,7 +294,7 @@ Because long-running sessions carry 50k–200k tokens of context, avoiding unnec
 
 ```
 msg topic create|list|archive ...
-msg join   --as NAME --topic T... [--role member|manager|lead|developer|reviewer|operator] [--from-now] [--create]
+msg join   --as NAME --topic T... [--role member|manager|architect|developer|reviewer|operator] [--from-now] [--create]
 msg join   --as PARENT.NAME --status LINE [--subagent-id ID] [--proxy]  # sub-agent; topics from the parent
 msg pr watch|unwatch REF... [--notify NAME]  /  msg pr list [--all]     # GitHub PR watches, polled by `dasteam monitor`
 msg leave  [--done "outcome"]   /   msg retire "outcome"
@@ -344,7 +345,8 @@ msg export --out DIR
   4. Wait reason attribution (`cpu`, `mem`, `writes`, `pool:*`, `jobcap`, `aged-hold`, `hold`).
 - **Crash-safe two-phase runner (`runner.py`)**: Atomic `O_EXCL` claim → 1-byte pipe-gated `_gate` exec → in-process `os.nice()` + containment attachment → timeout & portable `ru_maxrss_gib` measurement → survivor reaping → atomic receipt.
 - **Shared services**: a compile server (sccache) is shared by every shard. A managed service, declared in a project's `queue.toml` `[services]` or machine-wide in `config.toml` `[queues.<q>.services.<name>]` (`cmd`, `env`, `procs`), is started by `queue serve` outside every shard and started again (at most once a minute, alert `service_restarted`) when no process of it runs outside the shards. `services = [names]` names unmanaged ones. No shard owns a shared service: the containment backend's `shared_services` keeps such a process, and what it runs, out of a shard's processes even when the shard started it and it carries the shard's `QUEUE_TOKEN` (an auto-started server would otherwise be charged to that shard and killed when it ends, mid-compile for the others).
-- **Memory display**: each tick the dispatcher publishes every job's current private memory (`last_tick.job_mem_gib`) and each shared service's (`services_mem_gib`): a project-declared service's processes named by its `procs` (default: its command's name), and the process names in the queue's `services` config for services running outside the queue (accounting only) with all their descendants, skipping running shards' process groups (a service's clients run there under the same name). A compile server's compilers are thus charged to the service, not to any shard. `dasteam top` shows current job memory and, in the QUEUE line, `mem: shards, services, rest`, which add up to the header's used memory.
+- **Local servers**: servers agents run outside the queue (a language server: lean-beam's `beam-cli` serve process and its `beam-daemon`) are declared in the default queue's config (`local = [names]`). Every member's long-lived listener (`msg wait`, `dasteam watch`) guards, at each heartbeat and in its own container, the servers started from its CLI session or a sub-agent's (the owner is the session id in the server's environment; Linux only); the dispatcher guards the orphans in its container (servers whose session has no live listener). A guard (`platform/local_guard.py`) measures each server's process tree, stops one that outgrows `local_cap_gib` (10) or used no CPU for `local_idle_minutes` (30) — SIGTERM, SIGKILL on the next check — raises `local_server_stopped`, mails the owner, and reports the memory under `service_status` `local:<host>:<session>`, where `dasteam top` sums it as `local` and where a re-armed listener resumes its idle timers. Queue admission already counts this memory through the host's free memory.
+- **Memory display**: each tick the dispatcher publishes every job's current private memory (`last_tick.job_mem_gib`) and each shared service's (`services_mem_gib`): a project-declared service's processes named by its `procs` (default: its command's name), and the process names in the queue's `services` config for services running outside the queue (accounting only) with all their descendants, skipping running shards' process groups (a service's clients run there under the same name). A compile server's compilers are thus charged to the service, not to any shard. `dasteam top` shows current job memory and, in the QUEUE line, `mem: shards, services, local, rest`, which add up to the header's used memory.
 - **Stalled shards**: each tick the dispatcher records since when every running shard's CPU EMA has stayed below `STALL_CORES` (0.02 cores, after its ramp) and publishes those shards in `last_tick.stalled`. `dasteam monitor` raises `shard_stalled` for one idle `--stall-minutes` (5; 0 turns it off), naming the shard, its submitter and its reservation, and resolves it once the shard uses CPU or ends. The alert goes to the managers of the job's team (its `--team` topic) over the team channel, or to the monitor's manager for its own or an unknown team. It catches a hung shared service (a deadlocked build cache keeps its clients idle while their reservations block the queue) by its symptom; restarting stays with a person.
 - **Active memory protection**: Per-shard kill only at the absolute ceiling (`max_shard_mem_cap_gib`, or measured peak plus margin) + host memory floor victim kill when memory headroom (available without reclaimable slab, as for admission) falls below `mem_kill_gib` (exit `3`, immediate history update, structured `mem_kill` alert) + swap-thrash streak alert.
 
@@ -394,5 +396,5 @@ msg export --out DIR
 
 Generic skills live in `dasteam` (linked into `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills` by `dasteam install`), while project-specific skills and `queue.toml` files stay in their own repositories:
 
-- **[skills/team/SKILL.md](skills/team/SKILL.md)** (2.9 KB) + on-demand [lead.md](skills/team/references/lead.md) (1.6 KB) & [restart.md](skills/team/references/restart.md) (0.8 KB): Session join, indefinite wait / Codex OS watcher, non-waking `msg ack`, task board, tight addressing, team-to-team mail, artifact discipline, and clean sub-agent retirement.
+- **[skills/team/SKILL.md](skills/team/SKILL.md)** (2.9 KB) + on-demand [roles.md](skills/team/references/roles.md) & [restart.md](skills/team/references/restart.md) (0.8 KB): Session join, indefinite wait / Codex OS watcher, non-waking `msg ack`, task board, tight addressing, team-to-team mail, artifact discipline, and clean sub-agent retirement.
 - **[skills/queue/SKILL.md](skills/queue/SKILL.md)** (2.5 KB) + on-demand [queue-toml.md](skills/queue/references/queue-toml.md) (3.1 KB): Scheduler-first rule, 1-call `queue run`, minimal Job Manifest cheatsheet, `queue.toml` authoring reference, `exclusive` pool policy, and portable non-queue sizing via `dasteam load --tier`.

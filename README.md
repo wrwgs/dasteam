@@ -31,19 +31,25 @@ This puts `dasteam`, `msg`, and `queue` on your `PATH` (`~/.local/bin`) and inst
 ### 1. Start the shared services (once)
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"
-queue serve &                                          # job queue for builds/tests (optional)
+dasteam_ctrl up        # the monitor and the queue dispatcher, detached; `down`, `restart`, `status`
+dasteam top            # live dashboard
 ```
-Optional extras:
-```bash
-dasteam monitor --manager Hermes --topic perf-sprint & # non-LLM SLA/ACK/stall/memory monitor (incl. idle shards); polls watched PRs
-dasteam top                                            # live dashboard
+`dasteam_ctrl` runs one non-LLM monitor (SLA/ACK/stall/memory alerts, watched PRs) and one dispatcher (`queue serve`) for every team. Each holds a lock file in `$DASTEAM_HOME` naming its host and pid, so a second one, in any container sharing that directory, refuses to start; `down` works where the daemon runs. The monitor reads its manager and topic from `config.toml`:
+```toml
+[monitor]
+manager = "Hermes"   # alerts for teams without their own manager
+topic = "perf-sprint"
+# Event alerts (swap_thrash, host_low_mem, mem_kill, ...) are resolved once this old; 0 keeps one.
+# alert_ttl_minutes = { swap_thrash = 5, mem_kill = 30 }
 ```
-No project configuration is needed up front. As work recurs, agents author a `queue.toml` in your repo (you can also ask the lead to set one up). It defines the project's builds and tests as a dependency graph of named recipes, so agents run a whole workflow in one call (`queue run build`) that the queue can safely parallelize across the team.
+Alerts about a condition (a dead listener, a stalled shard) resolve when it clears.
+A dispatcher cannot see shards another container started: it refuses to start while such shards run. Move it by draining the old one (`queue serve --drain` there) first.
+No project configuration is needed up front. As work recurs, agents author a `queue.toml` in your repo (you can also ask the architect to set one up). It defines the project's builds and tests as a dependency graph of named recipes, so agents run a whole workflow in one call (`queue run build`) that the queue can safely parallelize across the team.
 
 ### 2. Launch agent CLIs with role prompts
 ```bash
-# Terminal 1 (Codex — Lead)
-codex "You are Priam, the lead of the team on topic perf-sprint."
+# Terminal 1 (Codex — Architect)
+codex "You are Priam, the architect of the team on topic perf-sprint."
 
 # Terminal 2 (Claude Code — Manager)
 claude "You are Hermes and the manager on the team on topic perf-sprint."
@@ -59,7 +65,7 @@ Following the installed `team` skill, each agent automatically binds its session
 > *(Hermes runs `msg who --topic perf-sprint`, `msg task list --topic perf-sprint --state open`, and `queue list`, then replies:)*
 >
 > **Hermes:**
-> - **Priam** *(Lead · Codex · listening)* — Reviewing Hector's solver cycle-leak patch (`#14`) and drafting the map-scaling benchmark plan (`task #5`, medium).
+> - **Priam** *(Architect · Codex · listening)* — Reviewing Hector's solver cycle-leak patch (`#14`) and drafting the map-scaling benchmark plan (`task #5`, medium).
 > - **Hector** *(Developer · agy · listening)* — Fixed the solver cycle leak (`task #4`, high, acked); core build green, E2E job `1202-050211-a91c` running (`3/4` shards, `2m`).
 > - **Hermes** *(Manager · Claude Code · listening)* — Tracking backlog; `0` open SLA alerts, queue healthy (`58.2G` avail RAM, `6.4/21.6` CPU).
 > - **Decisions / Blockers:** None pending your input.
@@ -87,8 +93,8 @@ claude "You are Athens and the manager on the team on topic solver."
 claude "You are Loki and the manager on the team on topic frontend."
 ```
 - **Names:** use distinct agent names across teams, so that `dasteam top` and `queue list` stay readable.
-- **Managers:** only the manager joins with `--role manager`; a lead joins with `--role lead`, which behaves like a member. Mail from other teams goes to every active manager of a team, so keep at least one joined while the team runs.
-- **Monitor:** run a single `dasteam monitor --manager <Name> --topic <topic>` for all teams: each team's alerts (dead listeners, stalled jobs) go to its own managers; machine-wide ones (memory, dispatcher) to the monitor's manager.
+- **Roles:** only the manager joins with `--role manager` and receives other teams' mail. The architect (`--role architect`: design, soundness rulings and reviews, no implementation), developers, reviewers and operators all behave like members. Mail from other teams goes to every active manager of a team, so keep at least one joined while the team runs.
+- **Monitor:** a single monitor (`dasteam_ctrl up`) serves all teams: each team's alerts (dead listeners, stalled jobs) go to its own managers; machine-wide ones (memory, dispatcher) to the monitor's manager.
 
 ### Talking across teams
 Agents stay in their own topic and use the team-to-team channel:
@@ -107,8 +113,8 @@ To you, this means one rule: ask your own team's manager to pass things on ("ask
 - Pass `--team <topic>` to `queue run` and `queue submit`. The queue shares capacity fairly between teams first, then by priority class and member. Jobs without it all count as one team, `default`.
 - There is one dispatcher and one `config.toml`: restarting the dispatcher or changing a limit affects every team, so let one manager do it and tell the others.
 - Scratch trees, caches and disk are shared too. Each team removes only what it created.
-- `dasteam top`'s QUEUE line splits the used memory into the queue's running shards, its services (a shared compile server with the compilers it runs) and the rest (agents, editors, everything outside the queue).
-- `dasteam top --topic <topic>` shows one team's members (each marked by role: `★` lead, `◆` manager, `·` developer, `◇` reviewer, `▫` operator; no mark for a plain member), messages and alerts next to the whole queue; `dasteam alerts --topic <topic>` lists its alerts. Machine-wide alerts (memory, queue) show for every team.
+- `dasteam top`'s QUEUE line splits the used memory into the queue's running shards, its services (a shared compile server with the compilers it runs), declared servers agents run outside the queue (`local`, e.g. language servers; each agent's listener stops its own server once it passes its memory cap or stays idle) and the rest (agents, editors, everything else).
+- `dasteam top --topic <topic>` shows one team's members (each marked by role: `★` architect, `◆` manager, `·` developer, `◇` reviewer, `▫` operator; no mark for a plain member), messages and alerts next to the whole queue; `dasteam alerts --topic <topic>` lists its alerts. Machine-wide alerts (memory, queue) show for every team.
 
 ## GitHub Pull Requests (optional)
 
@@ -120,17 +126,17 @@ Agents can wait on a pull request without polling it: `msg pr watch <PR URL>` ma
 
 ## Operating Tips
 
-- **Mostly talk to the manager and lead.** Use the manager terminal for status, re-prioritizing, staffing changes, and unblocking; use the lead terminal for design and technical direction. You rarely need to type into developer terminals unless one is stuck, needs a restart, or you want to steer something directly.
+- **Mostly talk to the manager and architect.** Use the manager terminal for status, re-prioritizing, staffing changes, and unblocking; use the architect terminal for design and technical direction. You rarely need to type into developer terminals unless one is stuck, needs a restart, or you want to steer something directly.
 - **Check `dasteam top` before interrupting an agent.** Asking an agent for status wakes a large context window. `dasteam top` lets you silently spot the three most common operational issues:
   - *Quiet queue while work is open* — usually a review/approval bottleneck or an unexpected `HOLD`; nudge the manager.
   - *High message churn* — rapid-fire chatter burns tokens fast; tell the manager to tighten addressing.
   - *A `silent` member or open alert* — check that terminal directly; it usually hit a spend cap, auth refresh, rate limit, or prompt waiting for you.
 - **Move personas across CLIs or models freely.** Names belong to roles, not a specific terminal or provider. If a session hits a spend cap, fills its context, or needs a stronger model, tell it to hand over and retire, then open a fresh CLI (Claude, Codex, or `agy`) with the same persona prompt (`"You are Hector..."`).
-- **Change priorities in one place.** Tell the lead or manager rather than contradicting assignments in individual developer windows, so the team doesn't split effort.
+- **Change priorities in one place.** Tell the architect or manager rather than contradicting assignments in individual developer windows, so the team doesn't split effort.
 - **Cancel runaway jobs yourself when needed.** If `dasteam top` shows a job hogging memory or stuck, you can inspect (`queue show <id>`) or cancel it directly (`queue cancel <id>`) without waiting for an agent turn.
 - **Ask for verbatim quotes when something matters.** When reviewing a surprising result, soundness issue, regression, or vanished test failure, ask the manager to show the exact error or message ID rather than a summary.
 - **Coordinate clean stops before reboots or container rebuilds.** Tell the manager to pause and collect handovers before shutting down terminals or draining the queue (`queue serve --drain`) so unlanded patches aren't left stranded in scratch trees.
-- **Assign stronger models to judgment, cheaper models to volume.** At launch time, give the lead/reviewer terminals your strongest reasoning models and developers/operators faster coding models; you can mix Claude Code, Codex, and `agy` freely in the same topic.
+- **Assign stronger models to judgment, cheaper models to volume.** At launch time, give the architect/reviewer terminals your strongest reasoning models and developers/operators faster coding models; you can mix Claude Code, Codex, and `agy` freely in the same topic.
 
 ## How Agents Use It
 

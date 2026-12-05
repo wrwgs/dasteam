@@ -17,6 +17,7 @@ from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
 from .daemon.github import GitHubWatcher
 from .daemon.monitor import TeamMonitor
+from .platform import singleton
 from .daemon.server import serve_daemon
 from .daemon.watch import run_codex_watcher
 from .platform.metrics import HostSampler, recommend_concurrency
@@ -68,13 +69,16 @@ def build_parser() -> StrictMetaParser:
 
     # monitor
     pm = sub.add_parser("monitor", help="non-LLM SLA & host-health monitor")
-    pm.add_argument("--manager", help="manager agent to alert on SLA breach")
-    pm.add_argument("--topic", help="topic for manager alerts")
+    pm.add_argument("--manager", help="manager agent to alert on SLA breach (default: [monitor] manager in config.toml)")
+    pm.add_argument("--topic", help="topic for manager alerts (default: [monitor] topic in config.toml)")
     pm.add_argument("--mem-alert-gib", type=float, default=6.0)
     pm.add_argument("--listener-grace", type=float, default=120.0)
     pm.add_argument("--dispatcher-grace", type=float, default=60.0)
     pm.add_argument("--interval", type=float, default=30.0)
     pm.add_argument("--stall-minutes", type=float, default=5.0, help="alert on a running shard idle (~0 CPU) this long; 0: off")
+    pm.add_argument("--subagent-idle-minutes", type=float, default=60.0, help="remove a sub-agent with no activity this long; 0: off")
+    pm.add_argument("--member-idle-minutes", type=float, default=30.0, help="alert a team on a member idle this long; 0: off")
+    pm.add_argument("--task-stuck-hours", type=float, default=4.0, help="alert the assigner on a task in progress without change this long; 0: off")
     pm.add_argument("--github-interval", type=float, default=30.0, help="seconds between polls of a watched PR")
     pm.add_argument("--no-github", action="store_true", help="do not poll watched GitHub pull requests")
     pm.add_argument("--once", action="store_true")
@@ -211,16 +215,25 @@ def run_cli(argv: list[str] | None = None) -> int:
             )
 
         if args.cmd == "monitor":
+            if not args.once:
+                try:  # one monitor serves every team
+                    lock = singleton.acquire(config.home / "monitor.lock")  # held until exit
+                except singleton.AlreadyRunning as e:
+                    print(f"dasteam monitor: {e}", file=sys.stderr)
+                    return 1
             mon = TeamMonitor(
                 store,
                 config,
-                manager=args.manager,
-                topic=args.topic,
+                manager=args.manager or config.monitor.get("manager"),
+                topic=args.topic or config.monitor.get("topic"),
                 mem_alert_gib=args.mem_alert_gib,
                 listener_grace_s=args.listener_grace,
                 dispatcher_grace_s=args.dispatcher_grace,
                 github=None if args.no_github else GitHubWatcher(store, interval_s=args.github_interval),
                 stall_s=max(0.0, args.stall_minutes) * 60.0,
+                subagent_idle_s=max(0.0, args.subagent_idle_minutes) * 60.0,
+                member_idle_s=max(0.0, args.member_idle_minutes) * 60.0,
+                task_stuck_s=max(0.0, args.task_stuck_hours) * 3600.0,
             )
             return mon.run(interval_s=args.interval, once=args.once)
 

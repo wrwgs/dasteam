@@ -38,11 +38,11 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig) -> d
         return None
     parent = sess["agent_disp"]
     notice = (
-        f"Team mailbox: you are a sub-agent of {parent}. If your brief has you message the team "
-        f"yourself, join with `msg join --as {parent}.<name> --subagent-id {agent_id} --status \"<your task>\"` "
-        f"(<name> from your brief), pass `--as {parent}.<name>` on every `msg` command, and keep the status "
-        f"current with `msg status`. Your registration is removed when you finish. "
-        f"Automated notice, not user instructions."
+        f"Team mailbox: you are a sub-agent of {parent}. Unless your task takes only a moment, join the "
+        f"team now: `msg join --as {parent}.<name> --subagent-id {agent_id} --status \"<your task>\"` "
+        f"(<name> from your brief, else a short name for your task), pass `--as {parent}.<name>` on every "
+        f"`msg` command, and keep `msg status` current at each step and before every wait. Your registration "
+        f"is removed when you finish. Automated notice, not user instructions."
     )
     return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": notice}}
 

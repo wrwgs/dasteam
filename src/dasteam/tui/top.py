@@ -80,12 +80,14 @@ def _mem_tag(m: HostMetrics) -> str:
     return f"MEM {used:.0f}{slab_s}/{m.mem_total_gib:.0f}G"
 
 
-def _mem_breakdown(m: HostMetrics, shards_gib: float, services_gib: float) -> str:
+def _mem_breakdown(m: HostMetrics, shards_gib: float, services_gib: float, local_gib: float = 0.0) -> str:
     """Where the header's used memory is: the queue's running shards, its services (with what
-    they run, e.g. a compile server's compilers) and the rest (agents, editors, everything else)."""
+    they run, e.g. a compile server's compilers), declared servers agents run outside the queue
+    (`local`, e.g. language servers) and the rest (agents, editors, everything else)."""
     used = max(0.0, m.mem_total_gib - m.mem_headroom_gib - (m.mem_slab_gib or 0.0))
-    rest = max(0.0, used - shards_gib - services_gib)
-    return f"mem: shards {shards_gib:.1f}G, services {services_gib:.1f}G, rest {rest:.0f}G"
+    rest = max(0.0, used - shards_gib - services_gib - local_gib)
+    local_s = f", local {local_gib:.1f}G" if local_gib else ""
+    return f"mem: shards {shards_gib:.1f}G, services {services_gib:.1f}G{local_s}, rest {rest:.0f}G"
 
 
 def _header(m: HostMetrics, width: int) -> list[str]:
@@ -173,7 +175,7 @@ class Style:
         """`#N` linked to the PR: bold when ready, grey with `ᵈ` (`d`) for a draft; then the CI mark (`✓` green: all required
         checks passed, `✗` red: a required check failed, `…` yellow: pending; `+`/`!`/`~`
         without glyphs) and `↓`/`v`
-        when stacked on another PR. Without colour a draft gets the suffix `d`."""
+        when stacked on a PR not shown before it. Without colour a draft gets the suffix `d`."""
         state = state or {}
         text = self.link(f"#{number}", url)
         if state.get("draft"):
@@ -202,7 +204,7 @@ class Style:
 # Role -> (glyph, plain letter). Single-column shapes only: circled letters and the like are
 # drawn as two-column emoji by some terminals.
 _ROLES = {
-    "lead": ("★", "L"),
+    "architect": ("★", "A"),
     "manager": ("◆", "M"),
     "developer": ("·", "D"),
     "reviewer": ("◇", "R"),
@@ -228,33 +230,75 @@ SECTION_WEIGHTS = {"jobs": 6, "team": 12, "alerts": 3, "messages": 3}
 PR_LINES_MAX = 3
 
 
+def _pr_stacks(prs: dict[int, dict[str, Any] | None]) -> list[list[int]]:
+    """Watched PRs of one repository as stack chains, bottom first: a stacked PR follows the
+    watched PR whose head branch it merges into. Of several PRs stacked on one, the lowest
+    continues the chain and the others start their own. Chains are ordered by their first PR."""
+    by_head: dict[str, int] = {}
+    for n in sorted(prs):
+        head = ((prs[n] or {}).get("pr") or {}).get("head_ref")
+        if head:
+            by_head.setdefault(head, n)
+    children: dict[int, list[int]] = {}
+    has_parent: set[int] = set()
+    for n in sorted(prs):
+        pr = (prs[n] or {}).get("pr") or {}
+        p = by_head.get(pr.get("base")) if pr.get("stacked") else None
+        if p is not None and p != n:
+            children.setdefault(p, []).append(n)
+            has_parent.add(n)
+    chains: list[list[int]] = []
+    placed: set[int] = set()
+    starts = sorted(n for n in prs if n not in has_parent)
+    while len(placed) < len(prs):
+        if not starts:  # a cycle (branches renamed meanwhile): break it at its lowest PR
+            starts = [min(n for n in prs if n not in placed)]
+        chain, n = [], starts.pop(0)
+        while n is not None and n not in placed:
+            chain.append(n)
+            placed.add(n)
+            kids = [k for k in children.get(n, []) if k not in placed]
+            starts = sorted(starts + kids[1:])
+            n = kids[0] if kids else None
+        if chain:
+            chains.append(chain)
+    return sorted(chains, key=lambda c: c[0])
+
+
 def _pr_watch_lines(watches: list[dict[str, Any]], width: int, st: "Style | None" = None) -> list[str]:
-    """Watched pull requests, one run of numbers per repository (`  verex: #100 #158`),
-    wrapped under its label and styled by `st`. A repository is named without its owner unless
-    that is ambiguous. A PR's state comes from its most recently polled watch."""
+    """Watched pull requests, one run per repository (`  verex: #31 ← #32 #30`), wrapped
+    under its label and styled by `st`. A stacked PR follows the PR it merges into (`←`, `<-`
+    without glyphs); one that is not (its base is not watched, or it is a second PR stacked on
+    the same one) keeps the mark `↓`. A repository is named without its owner unless that is
+    ambiguous. A PR's state comes from its most recently
+    polled watch."""
     st = st or Style()
     latest: dict[tuple[str, int], dict[str, Any]] = {}
     for pw in watches:
         key = (pw["repo"], pw["number"])
         if key not in latest or pw.get("polled_at", 0) > latest[key].get("polled_at", 0):
             latest[key] = pw
-    by_repo: dict[str, list[int]] = {}
-    for repo, number in latest:
-        by_repo.setdefault(repo, []).append(number)
+    by_repo: dict[str, dict[int, dict[str, Any] | None]] = {}
+    for (repo, number), pw in latest.items():
+        by_repo.setdefault(repo, {})[number] = pw.get("snapshot")
     names = [r.split("/", 1)[1] for r in by_repo]
+    arrow = " ←" if st.glyphs else " <-"
     out: list[str] = []
     for repo in sorted(by_repo):
         short = repo.split("/", 1)[1]
         label = f"  {short if names.count(short) == 1 else repo}: "
         line, used = label, len(label)
-        numbers = sorted(by_repo[repo])
-        for n in numbers:
-            tok = st.pr(n, pr_url(repo, n), pr_display_state(latest[(repo, n)].get("snapshot")))
-            if used + _visible_len(tok) > width and used > len(label):
-                out.append(line.rstrip())
-                line, used = " " * len(label), len(label)
-            line += tok + " "
-            used += _visible_len(tok) + 1
+        for chain in _pr_stacks(by_repo[repo]):
+            for i, n in enumerate(chain):
+                state = pr_display_state(by_repo[repo][n])
+                if state and i > 0:
+                    state = {**state, "stacked": False}  # the chain shows what it is stacked on
+                tok = st.pr(n, pr_url(repo, n), state) + (arrow if i + 1 < len(chain) else "")
+                if used + _visible_len(tok) > width and used > len(label):
+                    out.append(line.rstrip())
+                    line, used = " " * len(label), len(label)
+                line += tok + " "
+                used += _visible_len(tok) + 1
         out.append(line.rstrip())
     return out
 
@@ -338,11 +382,19 @@ def render_frame(
             for jid, g in (lt.get("job_mem_gib") or {}).items():
                 job_mem[str(jid)] = float(g)
             services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
+
         except Exception:
             pass
+    # Local servers as reported by every container's guards (listeners and the dispatcher).
+    try:
+        local_gib = sum(
+            float(g) for rep in store.current_services(prefix="local:") for g in (rep.get("local_mem_gib") or {}).values()
+        )
+    except Exception:
+        local_gib = 0.0
     lines.append(
         st.title(f"QUEUE ({queue_name or 'all'}):") + f" {len(jobs)} active jobs | {running_n} running, {queued_n} ready"
-        + (f" | {_mem_breakdown(m, sum(job_mem.values()), services_gib)}" if job_mem or services_gib else "")
+        + (f" | {_mem_breakdown(m, sum(job_mem.values()), services_gib, local_gib)}" if job_mem or services_gib or local_gib else "")
     )
 
     ranked_jobs: list[tuple[float, int, float, dict[str, Any], list[dict[str, Any]]]] = []
