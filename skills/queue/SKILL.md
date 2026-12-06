@@ -44,7 +44,7 @@ Route every non-trivial build, test suite, benchmark, or verification run throug
 - **Low priority never holds others:** a `--prio low` shard that does not fit just waits for room.
 - **Name the submitter:** a job without one is rejected. Pass `--who <Name>` unless the shell is a joined `msg` session (or sets `QUEUE_WHO` / `DASTEAM_AS`).
 - **Memory:** learned from measured private footprint. If you know a shard needs less than history suggests, declare it (`--mem <GiB>`, manifest `mem_gib`): admission reserves the lower of the two. Growing past it is allowed; only when the host runs short is the furthest overshooter killed (or at the 24 GiB ceiling). Do not declare what you have not measured.
-- Need a quiet machine for a benchmark? Request `"pools": {"exclusive": 1}` — never place the queue on `HOLD` without owner approval.
+- Exclusive shards (`"pools": {"exclusive": 1}`) stop the whole machine, so they are rare: wall time is seldom the goal, and A/B comparisons interleaved in one job need no quiet machine. One needs a reason (`--exclusive "<why>"` on `queue run`/`submit`) and waits (`wait=approval`) until an architect of the job's team runs `queue approve <job>` (or `queue deny <job> "<reason>"`, which cancels it). Never place the queue on `HOLD` without owner approval.
 
 ## 2. Work outside `queue` (portable macOS + Linux)
 - Size concurrency via the portable 1-line helper instead of manual `vmstat`/`free` parsing:

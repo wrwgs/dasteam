@@ -32,7 +32,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 # Alerts about a member being absent or idle: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle")
 # `who` states of a member who is there: listening for mail, or active within `who_stale_s`.
@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     notify_on   TEXT NOT NULL DEFAULT 'terminal',
     cancel_requested INTEGER NOT NULL DEFAULT 0,
     cancel_shards_json TEXT NOT NULL DEFAULT '[]',
+    approval    TEXT,
+    approved_by TEXT,
     created_at  REAL NOT NULL,
     started_at  REAL,
     ended_at    REAL,
@@ -413,7 +415,8 @@ class LocalStore:
         version 6 adds `tasks.kind` and `tasks.pr` (backlog tasks have no owner: `owner = ''`,
         state `backlog`) and the `task_events` history table; version 7 renames the role
         `lead` to `architect`; version 8 adds `sessions.model` (the model a session last ran on,
-        recorded at each turn end). Processes from before it name their insert columns and read
+        recorded at each turn end); version 9 adds `jobs.approval` and `jobs.approved_by` (a job
+        with exclusive shards waits for an architect's approval). Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -439,6 +442,10 @@ class LocalStore:
                 conn.execute("UPDATE sessions SET status_at = ? WHERE status != ''", (now_ts(),))
             if "model" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN model TEXT")
+            jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
+            if "approval" not in jcols:
+                conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
+                conn.execute("ALTER TABLE jobs ADD COLUMN approved_by TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
                 "WHERE origin_topic IS NOT NULL"
@@ -2466,15 +2473,21 @@ class LocalStore:
         notify_to: str | None = None,
         notify_topic: str | None = None,
         notify_on: str = "terminal",
+        approval: str | None = None,
+        approved_by: str | None = None,
     ) -> dict[str, Any]:
+        """Queue a job. `approval` is `pending` while its exclusive shards await an architect
+        (`approve_job`), `approved` once they may run, None when nothing needs approval."""
+        if approval not in (None, "pending", "approved"):
+            raise UsageError(f"invalid approval {approval!r}")
         ts = now_ts()
         with self._tx(write=True) as conn:
             conn.execute(
                 """
                 INSERT INTO jobs(
                     id, queue_name, who, team, prio, label, state, manifest,
-                    notify_to, notify_topic, notify_on, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+                    notify_to, notify_topic, notify_on, approval, approved_by, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -2487,6 +2500,8 @@ class LocalStore:
                     notify_to,
                     notify_topic,
                     notify_on,
+                    approval,
+                    approved_by,
                     ts,
                 ),
             )
@@ -2500,6 +2515,27 @@ class LocalStore:
                     (job_id, sh["id"], st, ts if st == "ready" else None),
                 )
         return self.get_job(job_id) or {}
+
+    def approve_job(self, *, job_id: str, by: str, approve: bool = True) -> dict[str, Any]:
+        """Decide a job awaiting approval: approved, its exclusive shards may run; denied
+        (`approve=False`), it is cancelled. Returns the job; a job not awaiting approval is a usage error."""
+        _, by_disp = validate_agent(by)
+        with self._tx(write=True) as conn:
+            row = conn.execute("SELECT approval, state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                raise UsageError(f"job {job_id!r} not found")
+            if row["approval"] != "pending" or row["state"] not in ("queued", "running"):
+                raise UsageError(f"job {job_id} is not awaiting approval")
+            conn.execute(
+                "UPDATE jobs SET approval = ?, approved_by = ?, cancel_requested = ? WHERE id = ?",
+                ("approved" if approve else "denied", by_disp, 0 if approve else 1, job_id),
+            )
+        return self.get_job(job_id) or {}
+
+    def team_architects(self, *, topic: str) -> list[str]:
+        """The architects of team `topic` who have not left or retired (display names)."""
+        return [r["agent"] for r in self.who(topic=topic, include_all=False)
+                if r.get("role") == "architect" and not r.get("parent") and r["state"] not in ("done", "retired")]
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._tx(write=False) as conn:

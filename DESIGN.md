@@ -336,7 +336,7 @@ msg export --out DIR
    - Top-level `env` and `defaults` inherited by all shards.
    - Reserves memory from measured history (75th percentile of recent peaks plus 25%; a shard may grow past its reservation while memory is plentiful); a declared `mem_gib` lowers that bound (never raises a measured one). Enforces `long_step_s` (300s) against both declared `expected_s` and learned `History` median wall time, and refuses any shard above the `max_shard_s` ceiling (1800s).
    - A hard per-shard wall-clock ceiling `max_shard_s` (1800s): the dispatcher kills a shard there whatever it declares; only the queue's configuration raises it.
-   - First-class `timeout_s` (exit `124`), bounded `mem_cap_gib` (capped by `max_shard_mem_cap_gib`), `always: true` cleanup shards, and named `pools` (e.g. `pools = { exclusive = 1 }` for quiet benchmarks instead of holding the queue).
+   - First-class `timeout_s` (exit `124`), bounded `mem_cap_gib` (capped by `max_shard_mem_cap_gib`), `always: true` cleanup shards, and named `pools` (e.g. `pools = { exclusive = 1 }` for quiet benchmarks instead of holding the queue). An exclusive shard stops the whole machine, so it needs a reason (`--exclusive`) and an architect of the job's team: the job is queued with `approval = pending`, its architects are mailed, and its exclusive shards wait (`approval`) until `queue approve` (`queue deny` cancels the job). An architect's own job is approved at submission; a team without an architect cannot submit one.
 
 ### 8.2 Pure 4-Stage Scheduler & Containment
 - **Online `History` learning**: Reserves memory strictly from measured anonymous/private peaks (`exact` max of last 20 within 7d, +25% if `<10` runs → `family` ≥3 runs → global p95 floor 2 GiB → cold default 4 GiB).

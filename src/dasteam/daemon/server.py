@@ -34,6 +34,8 @@ ALLOWED_RPC_METHODS = frozenset({
     "subagent_sessions",
     "route_recipients",
     "agent_states",
+    "approve_job",
+    "team_architects",
     "conversation_sessions",
     "set_session_models",
     "register_listener",
