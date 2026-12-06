@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import signal
 import socket
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -75,6 +76,12 @@ def run_codex_watcher(
             try:
                 now_m = time.monotonic()
                 if now_m - last_hb >= heartbeat_interval_s:
+                    # A session that left (retired, done, or removed) has nobody to wake: a
+                    # watcher left running would only raise codex_wake_failed alerts.
+                    sess = store.get_session(session_id)
+                    if not sess or sess.get("state") != "active":
+                        print(f"dasteam watch: session of {agent} has ended; stopping", file=sys.stderr, flush=True)
+                        return 0
                     store.heartbeat_listener(listener_id=listener_id)
                     _guard_local(guard)
                     last_hb = now_m

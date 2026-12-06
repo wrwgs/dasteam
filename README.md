@@ -2,16 +2,16 @@
 
 Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient multi-agent coordination mailbox (`msg`), manifest-parameterized DAG job queue (`queue`), and CLI integration toolkit for **Claude Code**, **Codex**, and **Antigravity (`agy`)**.
 
-Example of DasTeam dashboard:
+Example of the DasTeam web dashboard:
 
-<img src="docs/dasteam-top.png" alt="DasTeam dashboard" width="100%">
+<img src="docs/dasteam-web.png" alt="DasTeam web dashboard" width="100%">
 
 ## Architecture
 
 - **Plain CLI sessions, not a framework.** Team members are ordinary Claude Code, Codex and Antigravity sessions that you start and prompt as usual. Each keeps its own login, model, permissions and tools; `dasteam` only adds message passing between them, so you can mix CLIs and move a persona to another CLI or model at any time.
 - **Built for heavy compute.** The target is long, CPU- and memory-hungry work such as Lean or Rust builds and test suites. Agents run these through a shared job queue that admits work by measured CPU and memory, shares the machine fairly between members and teams, and kills runaways before the host runs out of memory.
 - **No tokens while idle.** A waiting session costs nothing: listeners block outside the model and wake a session only for mail that needs it. Acknowledgements, status updates and FYIs never wake anyone.
-- **No infrastructure.** Python standard library and one SQLite file; no daemon, server or account. It runs on macOS and Linux, natively or in containers, and you watch everything with `dasteam top`.
+- **No infrastructure.** Python standard library and one SQLite file; no daemon, server or account. It runs on macOS and Linux, natively or in containers, and you watch everything in a live web dashboard (or `dasteam top` in a terminal).
 
 See [DESIGN.md](DESIGN.md) for the complete architecture.
 
@@ -31,10 +31,11 @@ This puts `dasteam`, `msg`, and `queue` on your `PATH` (`~/.local/bin`) and inst
 ### 1. Start the shared services (once)
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"
-dasteam_ctrl up        # the monitor and the queue dispatcher, detached; `down`, `restart`, `status`
-dasteam top            # live dashboard
+dasteam_ctrl up        # monitor, queue dispatcher and web dashboard, detached; prints the dashboard's link
 ```
-`dasteam_ctrl` runs one non-LLM monitor (SLA/ACK/stall/memory alerts, watched PRs) and one dispatcher (`queue serve`) for every team. Each holds a lock file in `$DASTEAM_HOME` naming its host and pid, so a second one, in any container sharing that directory, refuses to start; `down` works where the daemon runs. The monitor reads its manager and topic from `config.toml`:
+Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening it also forwards the port out of a container). `dasteam top` shows the same dashboard in a terminal. `dasteam_ctrl down|restart|status [monitor|dispatcher|web]` manages the daemons.
+
+`dasteam_ctrl` runs one non-LLM monitor (SLA/ACK/stall/memory alerts, watched PRs) and one dispatcher (`queue serve`) for every team, and a web dashboard in the container where you run it. Each holds a lock file in `$DASTEAM_HOME` naming its host and pid, so a second one, in any container sharing that directory, refuses to start; `down` works where the daemon runs. The monitor reads its manager and topic from `config.toml`:
 ```toml
 [monitor]
 manager = "Hermes"   # alerts for teams without their own manager
@@ -44,6 +45,21 @@ topic = "perf-sprint"
 ```
 Alerts about a condition (a dead listener, a stalled shard) resolve when it clears.
 A dispatcher cannot see shards another container started: it refuses to start while such shards run. Move it by draining the old one (`queue serve --drain` there) first.
+
+**Web dashboard.** `dasteam_ctrl up` runs it (`dasteam top --http 127.0.0.1:8765` by hand): the dashboard as a live web page, pushed to the browser every second: expandable jobs and messages (full bodies, artifacts), stacked PRs with CI marks linking to GitHub, open tasks, CPU and swap sparklines, a memory bar split into shards, services, local servers and the rest, and filters by team and text. It is read-only, listens on localhost unless given a host, and answers only requests addressed to a local name. Each container may run one (the page is reachable only from where it listens). Its settings, all optional:
+```toml
+[web]
+# enabled = false           # `dasteam_ctrl up` then leaves it out
+# listen = "127.0.0.1:8765" # needs a restart (`dasteam_ctrl restart web`); the rest applies live
+# interval = 1              # seconds between pushes
+# list_max = 20             # messages and tasks shown
+# team = "perf-sprint"      # the team a browser starts with (until it picks one)
+# theme = "system"          # light | dark | system (until a browser picks one)
+# pr_links = "graphite"     # where PR badges open: github (default) | graphite, or per repository:
+# pr_links = { verex = "graphite" }
+# layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # left 60%, right 40%; also `top`; omit a section to hide it
+```
+`dasteam_ctrl status web` prints the page's link again.
 No project configuration is needed up front. As work recurs, agents author a `queue.toml` in your repo (you can also ask the architect to set one up). It defines the project's builds and tests as a dependency graph of named recipes, so agents run a whole workflow in one call (`queue run build`) that the queue can safely parallelize across the team.
 
 ### 2. Launch agent CLIs with role prompts
@@ -73,7 +89,8 @@ Following the installed `team` skill, each agent automatically binds its session
 ### 4. Operator commands
 Beyond creating the topic, you rarely need `msg` yourself; these are the commands useful to a human:
 ```bash
-dasteam top                          # live dashboard: members, queue, alerts
+dasteam_ctrl status web              # the web dashboard's link
+dasteam top                          # the dashboard in a terminal
 queue list                           # jobs
 queue show <id>                      # inspect a job
 queue cancel <id>                    # cancel a runaway job

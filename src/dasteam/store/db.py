@@ -32,7 +32,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -228,7 +228,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     heartbeat_at    REAL NOT NULL,
     retired_at      REAL,
     proxy           INTEGER NOT NULL DEFAULT 0,
-    status_at       REAL
+    status_at       REAL,
+    model           TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
 
@@ -407,7 +408,8 @@ class LocalStore:
         and `service_status` tables (created by the schema script, so they need no step here);
         version 6 adds `tasks.kind` and `tasks.pr` (backlog tasks have no owner: `owner = ''`,
         state `backlog`) and the `task_events` history table; version 7 renames the role
-        `lead` to `architect`. Processes from before it name their insert columns and read
+        `lead` to `architect`; version 8 adds `sessions.model` (the model a session last ran on,
+        recorded at each turn end). Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -431,6 +433,8 @@ class LocalStore:
             if "status_at" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN status_at REAL")
                 conn.execute("UPDATE sessions SET status_at = ? WHERE status != ''", (now_ts(),))
+            if "model" not in scols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN model TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
                 "WHERE origin_topic IS NOT NULL"
@@ -510,6 +514,7 @@ class LocalStore:
         from_now: bool = False,
         create_topics: bool = False,
         proxy: bool = False,
+        model: str | None = None,
     ) -> dict[str, Any]:
         """Register a session. A dotted name `<member>.<name>` is a sub-agent of `<member>`.
 
@@ -579,8 +584,8 @@ class LocalStore:
                 """
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
-                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?)
+                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     agent = excluded.agent,
                     agent_disp = excluded.agent_disp,
@@ -597,7 +602,8 @@ class LocalStore:
                     last_turn_at = excluded.last_turn_at,
                     heartbeat_at = excluded.heartbeat_at,
                     retired_at = NULL,
-                    proxy = excluded.proxy
+                    proxy = excluded.proxy,
+                    model = COALESCE(excluded.model, sessions.model)
                 """,
                 (
                     session_id,
@@ -615,6 +621,7 @@ class LocalStore:
                     ts,
                     1 if proxy else 0,
                     ts if status else None,
+                    model,
                 ),
             )
 
@@ -657,7 +664,10 @@ class LocalStore:
         agent: str | None = None,
         done_status: str | None = None,
     ) -> dict[str, Any]:
-        """Leave a session. A sub-agent's session is deleted; a member's sub-agents leave with it."""
+        """Leave a session. A sub-agent's session is deleted; a member's sub-agents leave with it.
+        Retiring (`done_status`) also removes the PR watches of the member and its sub-agents (whose
+        mail goes to the member once they are gone): nobody reads it any more. A plain leave keeps
+        them for the session that rejoins (a restart)."""
         ts = now_ts()
         state = "done" if done_status is not None else "retired"
         status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
@@ -683,6 +693,8 @@ class LocalStore:
                 )
                 conn.execute("DELETE FROM listeners WHERE session_id = ?", (session_id,))
                 conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (session_id,))
+                if state == "done":
+                    conn.execute("DELETE FROM pr_watches WHERE agent = ? OR agent LIKE ? || '.%'", (row["agent"], row["agent"]))
                 return {"left": True, "session_id": session_id, "agent": row["agent_disp"], "state": state}
             if agent:
                 agent_key, agent_disp = validate_agent(agent)
@@ -700,6 +712,8 @@ class LocalStore:
                     (state, ts, ts, status_str, status_str, agent_key),
                 )
                 conn.execute("DELETE FROM listeners WHERE agent = ?", (agent_key,))
+                if state == "done":
+                    conn.execute("DELETE FROM pr_watches WHERE agent = ? OR agent LIKE ? || '.%'", (agent_key, agent_key))
                 return {"left": True, "agent": agent_disp, "state": state}
             raise UsageError("session_id or agent required")
 
@@ -830,13 +844,14 @@ class LocalStore:
                 )
             return {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
 
-    def touch_turn(self, *, session_id: str | None = None, agent: str | None = None) -> None:
+    def touch_turn(self, *, session_id: str | None = None, agent: str | None = None, model: str | None = None) -> None:
+        """A turn ended: activity now; `model` is the one the session ran it on, when known."""
         ts = now_ts()
         with self._tx(write=True) as conn:
             if session_id:
                 conn.execute(
-                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE session_id = ?",
-                    (ts, ts, session_id),
+                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model) WHERE session_id = ?",
+                    (ts, ts, model, session_id),
                 )
             elif agent:
                 agent_key, _ = validate_agent(agent)
@@ -844,6 +859,37 @@ class LocalStore:
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE agent = ? AND state = 'active'",
                     (ts, ts, agent_key),
                 )
+
+    def subagent_sessions(self, *, parent: str) -> list[dict[str, Any]]:
+        """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`, `cli`, `model`."""
+        parent_key, _ = validate_agent(parent)
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT session_id, agent_disp AS agent, cli, model FROM sessions "
+                "WHERE parent_agent = ? AND state = 'active'",
+                (parent_key,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def conversation_sessions(self, *, conversation: str) -> list[dict[str, Any]]:
+        """The active sub-agent sessions joined from inside CLI conversation `conversation` (their ids
+        are `<conversation>/<name>`, see `msg join --subagent`): `session_id`, `agent`, `cli`, `model`."""
+        prefix = f"{conversation}/"
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT session_id, agent_disp AS agent, cli, model FROM sessions "
+                "WHERE substr(session_id, 1, ?) = ? AND parent_agent IS NOT NULL AND state = 'active'",
+                (len(prefix), prefix),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def set_session_models(self, *, models: dict[str, str]) -> int:
+        """Record the model each session (by id) runs on, without counting it as activity."""
+        with self._tx(write=True) as conn:
+            n = 0
+            for sid, model in models.items():
+                n += conn.execute("UPDATE sessions SET model = ? WHERE session_id = ?", (str(model), str(sid))).rowcount
+            return n
 
     def register_listener(
         self,
@@ -1069,6 +1115,7 @@ class LocalStore:
                 "listening": listening,
                 "status": sd["status"],
                 "status_at": sd.get("status_at"),
+                "model": sd.get("model"),
                 "age_s": round(age, 1),
                 "heartbeat_at": sd["heartbeat_at"],
                 "last_turn_at": sd["last_turn_at"],

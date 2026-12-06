@@ -23,6 +23,8 @@ from .daemon.watch import run_codex_watcher
 from .platform.metrics import HostSampler, recommend_concurrency
 from .store.client import open_store
 from .tui.top import run_top
+from .tui.web import lock_name as web_lock_name
+from .tui.web import serve_dashboard
 from .util import EX_USAGE, UsageError
 
 
@@ -100,8 +102,9 @@ def build_parser() -> StrictMetaParser:
 
     # top
     pt = sub.add_parser("top", help="portable live dashboard (system + queue + team + stream)")
-    pt.add_argument("--interval", type=float, default=5.0)
+    pt.add_argument("--interval", type=float, help="seconds between refreshes (default: 5; with --http [web] interval, or 1)")
     pt.add_argument("--once", action="store_true")
+    pt.add_argument("--http", metavar="[HOST:]PORT", help="serve the dashboard as a live web page instead (default host 127.0.0.1)")
     pt.add_argument("--queue")
     pt.add_argument("--topic", action="append")
     pt.add_argument("--all", action="store_true")
@@ -237,11 +240,21 @@ def run_cli(argv: list[str] | None = None) -> int:
             )
             return mon.run(interval_s=args.interval, once=args.once)
 
+        if args.cmd == "top" and args.http:
+            if args.once or args.topic or args.all or args.plain:
+                raise UsageError("--http takes only --interval and --queue (the page filters by team itself)")
+            try:  # one dashboard per container
+                lock = singleton.acquire(config.home / web_lock_name())  # held until exit
+            except singleton.AlreadyRunning as e:
+                print(f"dasteam top --http: {e}", file=sys.stderr)
+                return 1
+            return serve_dashboard(store, config, args.http, queue_name=args.queue, interval_s=args.interval)
+
         if args.cmd == "top":
             return run_top(
                 store,
                 config,
-                interval_s=args.interval,
+                interval_s=args.interval if args.interval is not None else 5.0,
                 once=args.once,
                 queue_name=args.queue,
                 topics=args.topic,

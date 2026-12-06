@@ -227,6 +227,7 @@ def build_parser() -> StrictParser:
     pj.add_argument("--subagent", action="store_true", help="assert a sub-agent name (<member>.<name>)")
     pj.add_argument("--subagent-id", help="the CLI's sub-agent id (from the SubagentStart notice)")
     pj.add_argument("--proxy", action="store_true", help="sub-agent cannot listen: also deliver its mail to the parent")
+    pj.add_argument("--model", help="the model this session runs on (the SubagentStart notice gives a sub-agent its own)")
     pj.add_argument("--from-now", action="store_true", help="start cursor at latest message")
     pj.add_argument("--create", action="store_true", help="create missing topic(s)")
     pj.add_argument("--status", help="initial status line (required for a sub-agent: its task)")
@@ -469,6 +470,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 from_now=args.from_now,
                 create_topics=args.create,
                 proxy=args.proxy,
+                model=args.model or None,
             )
             if not is_sub:
                 _save_local_default(config, res["agent_disp"], res["topics"], args.role)

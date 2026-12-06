@@ -4,6 +4,7 @@ members, stuck tasks, and the CLI fixes found in the transcript analysis."""
 from __future__ import annotations
 
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -136,6 +137,53 @@ class TestDiscipline(unittest.TestCase):
                               thread_id="t", once=True, dry_run=True, debounce_s=0.1)
         self.assertNotIn("0 new mailbox", out.getvalue())
         self.assertNotIn("Agent notification", out.getvalue())
+
+    def test_watcher_stops_when_its_session_ends(self) -> None:
+        polls = []
+
+        def retire_during_first_poll(_s: float) -> None:  # the session retires while its watcher runs
+            if polls:
+                raise AssertionError("kept watching")
+            polls.append(_s)
+            self.store.leave_session(session_id="h-sid", done_status="finished")
+            self.store.send_message(topic="team-t", sender="Priam", to=["Hector"], kind="note", body="please look")
+
+        err = io.StringIO()
+        with redirect_stderr(err), mock.patch("dasteam.daemon.watch.time.sleep", side_effect=retire_during_first_poll), \
+                mock.patch("dasteam.daemon.watch.wake_codex_thread", side_effect=AssertionError("woke a retired session")):
+            rc = run_codex_watcher(self.store, self.cfg, agent="Hector", topics=["team-t"], session_id="h-sid",
+                                   thread_id="t", heartbeat_interval_s=0.0, debounce_s=0.0)
+        self.assertEqual(rc, 0)
+        self.assertIn("has ended; stopping", err.getvalue())
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "codex_wake_failed"], [])
+
+    def test_agy_subagent_turn_records_its_model(self) -> None:
+        self.store.join_session(session_id="conv-p", agent="Poseidon", topics=["team-t"], cli="agy", status="leading")
+        self.store.join_session(session_id="conv-s/fix", agent="Poseidon.fix", topics=[], cli="agy", status="fixing")
+        payload = {"conversationId": "conv-s", "modelName": "Gemini 4 Neon (Medium)"}
+        self.assertIsNone(evaluate_stop_hook("agy", payload, self.cfg))  # a sub-agent is never gated
+        self.assertEqual(self.store.get_session(session_id="conv-s/fix")["model"], "Gemini 4 Neon (Medium)")
+        self.assertIsNone(self.store.get_session(session_id="conv-p")["model"])
+        self.assertEqual(self.store.conversation_sessions(conversation="conv"), [])  # whole ids only
+
+    def test_turn_end_records_the_model(self) -> None:
+        from dasteam.adapters.stop_hook import turn_model
+        transcript = Path(self.tmp.name) / "t.jsonl"
+        lines = [{"type": "assistant", "message": {"model": "claude-opus-5-5"}},
+                 {"type": "assistant", "message": {"model": "<synthetic>"}},
+                 {"type": "assistant", "message": {"model": "claude-fable-5-2"}}, {"type": "user"}]
+        transcript.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+        self.assertEqual(turn_model({"transcript_path": str(transcript)}), "claude-fable-5-2")
+        self.assertEqual(turn_model({"model": "gpt-6.2-astra", "transcript_path": str(transcript)}), "gpt-6.2-astra")
+        self.assertIsNone(turn_model({"transcript_path": str(transcript) + ".missing"}))
+        # agy names the model by its label, at the top or under `common`; nothing else is taken.
+        self.assertEqual(turn_model({"modelName": "Gemini 4 Neon (Medium)"}), "Gemini 4 Neon (Medium)")
+        self.assertEqual(turn_model({"common": {"modelName": "auto"}}), "auto")
+        self.assertIsNone(turn_model({"modelName": "bad\nlabel"}))
+        self.store.touch_turn(session_id="h-sid", model="claude-fable-5-2")
+        self.store.touch_turn(session_id="h-sid")  # unknown this time: keeps the last one
+        [hector] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
+        self.assertEqual(hector["model"], "claude-fable-5-2")
 
     # Monitor ----------------------------------------------------------------------------
 

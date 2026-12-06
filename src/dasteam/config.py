@@ -85,6 +85,8 @@ class DasteamConfig:
     queues: dict[str, QueueConfig] = field(default_factory=dict)
     # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam_ctrl` needs no flags.
     monitor: dict[str, Any] = field(default_factory=dict)
+    # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam_ctrl` runs (`dasteam top --http`).
+    web: dict[str, Any] = field(default_factory=dict)
 
     @property
     def db_path(self) -> Path:
@@ -230,6 +232,7 @@ def load_config(
         path_maps=path_maps,
         queues=queues,
         monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
+        web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
     )
 
 

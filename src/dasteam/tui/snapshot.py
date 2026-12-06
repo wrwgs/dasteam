@@ -1,0 +1,259 @@
+"""What `dasteam top` shows, gathered once as plain JSON-serializable data.
+
+The terminal view (`top.py`) lays it out to the terminal size; the web view (`web.py`) sends
+it to the browser. Neither gathers anything itself, so the two cannot drift apart.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict
+from typing import Any
+
+from ..config import DasteamConfig
+from ..daemon.github import pr_display_state, pr_url
+from ..msg.service import format_message_headline, stale_status_minutes
+from ..platform.metrics import HostMetrics, HostSampler
+from ..store.client import RemoteStore
+from ..store.db import LocalStore
+from ..util import fmt_ts, now_ts
+
+# Message bodies longer than this are cut in a snapshot; the web view fetches the rest.
+# A job is shown without its manifest, and its shards with these fields only.
+SHARD_FIELDS = ("shard_id", "state", "attempts", "exit_code", "peak_gib", "cpu_s", "started_at", "ended_at", "blocked_why")
+BODY_PREVIEW = 600
+
+
+# Roster order within a team: by role, then by name (a stable list, not by last activity).
+ROLE_ORDER = ("architect", "manager", "developer", "reviewer", "operator", "member")
+
+
+def order_roster(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Members grouped by team (their first topic), then by role (`ROLE_ORDER`) and name, each
+    followed by its sub-agents by name; sub-agents whose parent is not listed come last."""
+    rank = {r: i for i, r in enumerate(ROLE_ORDER)}
+
+    def key(r: dict[str, Any]) -> tuple[str, int, str]:
+        return ((r.get("topics") or [""])[0], rank.get(str(r.get("role") or "member"), len(rank)), str(r["agent"]).lower())
+
+    tops = sorted((r for r in rows if not r.get("parent")), key=key)
+    subs = sorted((r for r in rows if r.get("parent")), key=lambda r: str(r["agent"]).lower())
+    keys = {r["agent_key"] for r in tops}
+    out: list[dict[str, Any]] = []
+    for t in tops:
+        out.append(t)
+        out.extend(s for s in subs if s["parent"] == t["agent_key"])
+    out.extend(s for s in subs if s["parent"] not in keys)
+    return out
+
+
+def mem_used_gib(m: HostMetrics) -> float:
+    """Used memory without reclaimable slab: total minus headroom minus slab (see `_mem_tag`)."""
+    return max(0.0, m.mem_total_gib - m.mem_headroom_gib - (m.mem_slab_gib or 0.0))
+
+
+def pr_children(prs: dict[int, dict[str, Any] | None]) -> dict[int, list[int]]:
+    """For each watched PR, the watched PRs stacked on it (merging into its head branch), lowest first."""
+    by_head: dict[str, int] = {}
+    for n in sorted(prs):
+        head = ((prs[n] or {}).get("pr") or {}).get("head_ref")
+        if head:
+            by_head.setdefault(head, n)
+    children: dict[int, list[int]] = {}
+    for n in sorted(prs):
+        pr = (prs[n] or {}).get("pr") or {}
+        p = by_head.get(pr.get("base")) if pr.get("stacked") else None
+        if p is not None and p != n:
+            children.setdefault(p, []).append(n)
+    return children
+
+
+def pr_stacks(prs: dict[int, dict[str, Any] | None]) -> list[list[int]]:
+    """Watched PRs of one repository as stack chains, bottom first: a stacked PR follows the
+    watched PR whose head branch it merges into. Of several PRs stacked on one, the lowest
+    continues the chain and the others start their own. Chains are ordered by their first PR."""
+    children = pr_children(prs)
+    has_parent = {k for kids in children.values() for k in kids}
+    chains: list[list[int]] = []
+    placed: set[int] = set()
+    starts = sorted(n for n in prs if n not in has_parent)
+    while len(placed) < len(prs):
+        if not starts:  # a cycle (branches renamed meanwhile): break it at its lowest PR
+            starts = [min(n for n in prs if n not in placed)]
+        chain, n = [], starts.pop(0)
+        while n is not None and n not in placed:
+            chain.append(n)
+            placed.add(n)
+            kids = [k for k in children.get(n, []) if k not in placed]
+            starts = sorted(starts + kids[1:])
+            n = kids[0] if kids else None
+        if chain:
+            chains.append(chain)
+    return sorted(chains, key=lambda c: c[0])
+
+
+def pr_groups(watches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Watched PRs by repository (`label`: without the owner unless that is ambiguous), each as
+    stack chains of `{number, url, state, title, agents}` (for one line of text) and as `trees`
+    (each PR with the PRs stacked on it as `children`). A PR's state comes from its most
+    recently polled watch; `stacked` stays only on a PR whose base is not watched (in a chain:
+    on its first PR)."""
+    latest: dict[tuple[str, int], dict[str, Any]] = {}
+    agents: dict[tuple[str, int], set[str]] = {}
+    for pw in watches:
+        key = (pw["repo"], pw["number"])
+        agents.setdefault(key, set()).add(str(pw.get("agent_disp") or pw.get("agent") or ""))
+        if key not in latest or pw.get("polled_at", 0) > latest[key].get("polled_at", 0):
+            latest[key] = pw
+    by_repo: dict[str, dict[int, dict[str, Any] | None]] = {}
+    for (repo, number), pw in latest.items():
+        by_repo.setdefault(repo, {})[number] = pw.get("snapshot")
+    names = [r.split("/", 1)[1] for r in by_repo]
+    groups: list[dict[str, Any]] = []
+    for repo in sorted(by_repo):
+        short = repo.split("/", 1)[1]
+        chains = []
+        for chain in pr_stacks(by_repo[repo]):
+            items = []
+            for i, n in enumerate(chain):
+                snap = by_repo[repo][n]
+                state = pr_display_state(snap)
+                if state and i > 0:
+                    state = {**state, "stacked": False}
+                items.append({
+                    "number": n,
+                    "url": pr_url(repo, n),
+                    "state": state,
+                    "title": str(((snap or {}).get("pr") or {}).get("title") or ""),
+                    "agents": sorted(a for a in agents[(repo, n)] if a),
+                })
+            chains.append(items)
+        children = pr_children(by_repo[repo])
+        stacked_on = {k for kids in children.values() for k in kids}
+        info = {pr["number"]: pr for chain in chains for pr in chain}
+
+        def tree(n: int, seen: frozenset[int]) -> dict[str, Any]:
+            pr = dict(info[n])
+            if n in stacked_on and pr["state"]:
+                pr["state"] = {**pr["state"], "stacked": False}
+            pr["children"] = [tree(k, seen | {n}) for k in children.get(n, []) if k not in seen]
+            return pr
+
+        roots = sorted(n for n in by_repo[repo] if n not in stacked_on) or sorted(by_repo[repo])[:1]
+        groups.append({"repo": repo, "label": short if names.count(short) == 1 else repo, "chains": chains,
+                       "trees": [tree(n, frozenset()) for n in roots]})
+    return groups
+
+
+def collect(
+    store: LocalStore | RemoteStore,
+    config: DasteamConfig,
+    sampler: HostSampler,
+    *,
+    queue_name: str | None = None,
+    topics: list[str] | None = None,
+    include_all: bool = False,
+    job_limit: int = 50,
+    alert_limit: int = 50,
+    msg_limit: int = 30,
+    tasks: bool = False,
+    bodies: bool = False,
+) -> dict[str, Any]:
+    """One snapshot. Jobs come ranked by CPU, then running shards, then age; messages oldest
+    first; `tasks` adds the open tasks and `bodies` the message bodies (cut at BODY_PREVIEW)."""
+    m = sampler.sample(0.0)
+    now = now_ts()
+    jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=job_limit)
+    roster = store.who(topic=topics[0] if topics and len(topics) == 1 else None, include_all=include_all)
+    alerts = store.list_alerts(open_only=True, limit=alert_limit, topics=topics)
+    msgs = store.recent_messages(topics=topics, limit=msg_limit)
+    slugs = {t.lower() for t in topics} if topics else None
+    watches = [pw for pw in store.list_pr_watches() if slugs is None or pw["topic"] in slugs]
+
+    # Live per-job CPU and memory from the dispatchers' last ticks.
+    job_cpu_cores: dict[str, float] = {}
+    job_mem: dict[str, float] = {}
+    services_gib = 0.0
+    for qn in {str(j.get("queue") or "default") for j in jobs}:
+        try:
+            lt = store.get_queue_meta(qn, "last_tick") or {}
+            for jid, c in (lt.get("job_cpu_cores") or {}).items():
+                job_cpu_cores[str(jid)] = float(c)
+            for jid, g in (lt.get("job_mem_gib") or {}).items():
+                job_mem[str(jid)] = float(g)
+            services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
+        except Exception:
+            pass
+    # Local servers as reported by every container's guards (listeners and the dispatcher).
+    try:
+        local_gib = sum(
+            float(g) for rep in store.current_services(prefix="local:") for g in (rep.get("local_mem_gib") or {}).values()
+        )
+    except Exception:
+        local_gib = 0.0
+
+    ranked: list[tuple[float, int, float, dict[str, Any]]] = []
+    for j in jobs:
+        run_s = [s for s in j["shards"] if s["state"] == "running"]
+        if not run_s:
+            cpu_pct = 0.0
+        elif j["id"] in job_cpu_cores:
+            cpu_pct = 100.0 * job_cpu_cores[j["id"]]
+        else:
+            cpu_pct = 100.0 * sum(
+                float(s.get("cpu_s") or 0.0) / max(1.0, now - float(s.get("started_at") or now)) for s in run_s
+            )
+        # Current memory from the dispatcher's last tick; the recorded peak until it reports.
+        mem = job_mem.get(j["id"], sum(float(s.get("peak_gib") or 0.0) for s in run_s))
+        ranked.append((cpu_pct, len(run_s), float(j["created_at"]), {
+            **{k: v for k, v in j.items() if k != "manifest"},
+            "shards": [{k: s.get(k) for k in SHARD_FIELDS} for s in j["shards"]],
+            "cpu_pct": cpu_pct, "mem_gib": mem, "running": len(run_s),
+            "done": sum(1 for s in j["shards"] if s["state"] == "done"),
+            "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
+        }))
+    ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+    used = mem_used_gib(m)
+    shards_gib = sum(job_mem.values())
+    mem = None
+    if job_mem or services_gib or local_gib:
+        mem = {"shards": shards_gib, "services": services_gib, "local": local_gib,
+               "rest": max(0.0, used - shards_gib - services_gib - local_gib)}
+
+    messages = []
+    for msg in msgs:
+        out = {k: v for k, v in msg.items() if k != "body"}
+        out["headline"] = format_message_headline(msg, config.timezone)
+        out["time"] = fmt_ts(msg.get("created_at"), config.timezone, include_date=False)
+        if bodies:
+            body = str(msg.get("body") or "")
+            out["body"] = body[:BODY_PREVIEW]
+            out["body_cut"] = len(body) > BODY_PREVIEW
+        messages.append(out)
+
+    snap: dict[str, Any] = {
+        "t": now,
+        "host": {**asdict(m), "mem_used_gib": used},
+        "queue": {
+            "name": queue_name,
+            "running": sum(j["running"] for *_, j in ranked),
+            "ready": sum(j["ready"] for *_, j in ranked),
+            "mem": mem,
+        },
+        "jobs": [j for *_, j in ranked],
+        "prs": pr_groups(watches),
+        "roster": [{**r, "stale_min": stale_status_minutes(r, now)} for r in order_roster(roster)],
+        "alerts": alerts,
+        "messages": messages,
+    }
+    if tasks:
+        # Only teams that still have a member who has not retired; a retired team's tasks stay in the store.
+        live = {t for r in roster if r.get("state") not in ("done", "retired") for t in (r.get("topics") or [])}
+        snap["tasks"] = [t for t in store.list_tasks(states=["backlog", "open"]) if t["topic"] in live]
+    return snap
+
+
+def host_metrics(snap: dict[str, Any]) -> HostMetrics:
+    """The snapshot's host metrics as the dataclass the header formatting takes."""
+    fields = {k: v for k, v in snap["host"].items() if k in HostMetrics.__dataclass_fields__}
+    return HostMetrics(**fields)

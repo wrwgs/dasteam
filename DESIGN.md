@@ -88,7 +88,10 @@ dasteam/
 │   │   ├── stop_hook.py         # Unified SQLite-backed Stop hook (Claude, Codex, agy)
 │   │   └── install.py           # Cross-platform skill & Stop-hook installer (`dasteam install`)
 │   └── tui/
-│       └── top.py               # Portable `dasteam top` live dashboard
+│       ├── snapshot.py          # What the dashboard shows, gathered once as JSON-serializable data
+│       ├── top.py               # Portable `dasteam top` terminal view of a snapshot
+│       ├── web.py               # `dasteam top --http`: snapshots pushed to a page over SSE
+│       └── web_page.html        # The single inline page (no external assets)
 ├── skills/
 │   ├── team/
 │   │   ├── SKILL.md             # Slim universal team protocol (2.9 KB)

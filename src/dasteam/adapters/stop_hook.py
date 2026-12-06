@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from typing import Any
 
@@ -56,6 +57,51 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
     return (str(sid).strip() if sid else None), cont
 
 
+# A model id as the CLIs write it in their transcripts (Claude: each reply; Codex: each turn context).
+_MODEL_RE = re.compile(rb'"model"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:/@-]{1,80})"')
+# A model as a hook input names it: an id, or a display label (agy: `modelName`, "Gemini 4 Neon (Medium)").
+_MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@()+-]{0,79}")
+TRANSCRIPT_TAIL = 65536
+
+
+def turn_model(payload: dict[str, Any]) -> str | None:
+    """The model the turn ran on: the hook input's own (`model`; agy: `modelName`, also under
+    `common`), else the newest one named in the end of the transcript. Reads at most
+    TRANSCRIPT_TAIL bytes; None when unknown."""
+    common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
+    for model in (payload.get("model"), payload.get("modelName"), common.get("modelName")):
+        if isinstance(model, str) and _MODEL_NAME_RE.fullmatch(model.strip()):
+            return model.strip()
+    path = payload.get("transcript_path") or payload.get("transcriptPath")
+    return transcript_model(path) if isinstance(path, str) and path else None
+
+
+def subagent_models(store: Any, parent: str, parent_sid: str, transcript: str) -> dict[str, str]:
+    """Models of `parent`'s active Claude sub-agents that changed, read from their own transcripts
+    (`<parent transcript dir>/<session>/subagents/agent-<sub-agent id>.jsonl`)."""
+    base = os.path.join(os.path.dirname(transcript), parent_sid, "subagents")
+    out: dict[str, str] = {}
+    for sub in store.subagent_sessions(parent=parent):
+        if sub.get("cli") != "claude":
+            continue
+        model = transcript_model(os.path.join(base, f"agent-{sub['session_id']}.jsonl"))
+        if model and model != sub.get("model"):
+            out[sub["session_id"]] = model
+    return out
+
+
+def transcript_model(path: str) -> str | None:
+    """The newest model named in the last TRANSCRIPT_TAIL bytes of a transcript, or None."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - TRANSCRIPT_TAIL))
+            found = _MODEL_RE.findall(fh.read())
+    except OSError:
+        return None
+    return found[-1].decode() if found else None
+
+
 def _block_response(cli: str, reason: str) -> dict[str, Any]:
     # agy uses {"decision": "continue"} to keep the turn going; Claude & Codex use {"decision": "block"}
     decision = "continue" if cli == "agy" else "block"
@@ -77,6 +123,13 @@ def evaluate_stop_hook(
 
     store = open_store(config)
     sess = store.get_session(session_id=sid)
+    if not sess and cli == "agy":
+        # An agy sub-agent is a conversation of its own and runs the same hooks; the sub-agents
+        # joined from it are activity, on the model it names. Never gated.
+        subs = store.conversation_sessions(conversation=sid)
+        for sub in subs:
+            store.touch_turn(session_id=sub["session_id"], model=turn_model(payload))
+        return None
     if not sess or sess.get("state") != "active":
         return None
     if sess.get("parent_agent"):
@@ -86,7 +139,12 @@ def evaluate_stop_hook(
     if not topics:
         return None
     # A turn end is activity: it keeps the warm/cold mark and status staleness honest.
-    store.touch_turn(session_id=sid)
+    store.touch_turn(session_id=sid, model=turn_model(payload))
+    transcript = payload.get("transcript_path")
+    if cli == "claude" and isinstance(transcript, str) and transcript:
+        models = subagent_models(store, sess["agent_disp"], sid, transcript)
+        if models:
+            store.set_session_models(models=models)
     # The member's own status, stale while it kept working: asked for once per stop (a turn
     # that continues because of this notice is not asked again).
     stale_min = None if is_continuation else stale_status_minutes(sess, now_ts(), active_now=True)
