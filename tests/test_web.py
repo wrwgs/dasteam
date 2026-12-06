@@ -1,0 +1,168 @@
+"""`dasteam top --http`: the snapshot, the page, live events, and the host check."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import time
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from dasteam.config import load_config
+from dasteam.platform.metrics import HostSampler
+from dasteam.queue.manifest import single_shard_manifest
+from dasteam.store.db import LocalStore
+from dasteam.tui.snapshot import BODY_PREVIEW, collect
+from dasteam.tui.web import LOCAL_HOSTS, TASK_EVENTS, Dashboard, make_handler, parse_listen
+from dasteam.util import UsageError
+
+
+class TestWeb(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\n', encoding="utf-8")
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("t1")
+        self.store.join_session(session_id="a", agent="Priam", topics=["t1"], role="manager")
+        self.long = "x" * (BODY_PREVIEW + 10)
+        self.msg = self.store.send_message(sender="Priam", topic="t1", to=["Priam"], kind="fyi", subject="hello", body=self.long)
+        manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
+        self.store.submit_job(job_id="j1", queue_name="default", who="Priam", team="t1", prio="high", label="build", manifest=manifest)
+        self.dash = Dashboard(self.store, self.cfg, interval_s=0.25)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.dash, LOCAL_HOSTS))
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=self.dash.run, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.dash.stop.set()
+        with self.dash.cond:
+            self.dash.cond.notify_all()
+        self.server.shutdown()
+        self.server.server_close()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def get(self, path: str, host: str = "localhost") -> tuple[int, bytes]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", path, headers={"Host": f"{host}:{self.port}"})
+            r = conn.getresponse()
+            return r.status, r.read()
+        finally:
+            conn.close()
+
+    def test_roster_by_team_role_and_name(self) -> None:
+        from dasteam.tui.snapshot import order_roster
+        rows = [{"agent": a, "agent_key": a.lower(), "role": role, "topics": [t], "parent": p} for a, role, t, p in (
+            ("Zed", "developer", "b", None), ("Hector.fix", "member", "b", "zed"), ("Ann", "developer", "b", None),
+            ("Boss", "manager", "b", None), ("Arch", "architect", "b", None), ("Ops", "member", "a", None),
+            ("Lost.x", "member", "b", "gone"))]
+        self.assertEqual([r["agent"] for r in order_roster(rows)],
+                         ["Ops", "Arch", "Boss", "Ann", "Zed", "Hector.fix", "Lost.x"])
+
+    def test_pr_trees(self) -> None:
+        from dasteam.tui.snapshot import pr_groups
+        def w(n: int, head: str, base: str) -> dict:
+            return {"repo": "o/r", "number": n, "agent": "a", "snapshot": {"pr": {
+                "head": "h", "head_ref": head, "base": base, "stacked": base != "main", "draft": False}}}
+        [g] = pr_groups([w(31, "a", "main"), w(32, "b", "a"), w(36, "f", "a"), w(34, "c", "b"), w(40, "g", "gone")])
+        shape = lambda t: (t["number"], [shape(c) for c in t["children"]])
+        self.assertEqual([shape(t) for t in g["trees"]], [(31, [(32, [(34, [])]), (36, [])]), (40, [])])
+        self.assertTrue(g["trees"][1]["state"]["stacked"])  # its base is not watched
+        self.assertFalse(g["trees"][0]["children"][1]["state"]["stacked"])  # drawn under #31
+
+    def test_page_url_for_a_browser(self) -> None:
+        from dasteam.tui.web import page_url
+        self.assertEqual(page_url("127.0.0.1", 8765), "http://localhost:8765/")
+        self.assertEqual(page_url("0.0.0.0", 80), "http://localhost:80/")
+        self.assertEqual(page_url("10.0.0.5", 9), "http://10.0.0.5:9/")
+
+    def test_ui_settings(self) -> None:
+        from dasteam.tui.web import DEFAULT_UI, ui_settings
+        self.assertEqual(ui_settings({}), (DEFAULT_UI, []))
+        ui, errors = ui_settings({"list_max": 5, "team": "Perf", "pr_links": {"verex": "graphite"}, "theme": "dark",
+                                  "layout": {"top": ["queue", "bogus"], "right": ["team", "queue"], "middle": []}})
+        self.assertEqual((ui["list_max"], ui["team"], ui["pr_links"], ui["theme"]), (5, "perf", {"verex": "graphite"}, "dark"))
+        self.assertEqual(ui["layout"], {"top": ["queue"], "right": ["team"]})  # unknown and repeated sections dropped
+        self.assertEqual(len(errors), 2)  # the unknown section and area
+        ui, errors = ui_settings({"pr_links": "gitlab", "interval": "x"})
+        self.assertEqual((ui["pr_links"], ui["interval"], len(errors)), ("github", 1.0, 2))
+
+    def test_settings_reach_the_page_and_reload(self) -> None:
+        self.dash.next_payload(0, 5.0)
+        self.assertEqual(json.loads(self.get("/api/snapshot")[1])["ui"]["pr_links"], "github")
+        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\npr_links = "graphite"\nlist_max = 3\n', encoding="utf-8")
+        os.utime(self.home / "config.toml", (time.time() + 5, time.time() + 5))
+        version, _ = self.dash.next_payload(self.dash.version, 5.0)
+        version, _ = self.dash.next_payload(version, 5.0)
+        ui = json.loads(self.get("/api/snapshot")[1])["ui"]
+        self.assertEqual((ui["pr_links"], ui["list_max"], ui["errors"]), ("graphite", 3, []))
+
+    def test_listen_spec(self) -> None:
+        self.assertEqual(parse_listen("8765"), ("127.0.0.1", 8765))
+        self.assertEqual(parse_listen("0.0.0.0:80"), ("0.0.0.0", 80))
+        self.assertEqual(parse_listen("[::1]:9"), ("::1", 9))
+        with self.assertRaises(UsageError):
+            parse_listen("host")
+
+    def test_snapshot_is_shared_data(self) -> None:
+        snap = collect(self.store, self.cfg, HostSampler(), tasks=True, bodies=True)
+        json.dumps(snap)  # plain data
+        [job] = snap["jobs"]
+        self.assertEqual((job["id"], job["ready"], job["running"]), ("j1", 1, 0))
+        [msg] = snap["messages"]
+        self.assertEqual((len(msg["body"]), msg["body_cut"]), (BODY_PREVIEW, True))
+        self.assertIn("hello", msg["headline"])
+        self.assertNotIn("body", collect(self.store, self.cfg, HostSampler())["messages"][0])
+
+    def test_page_snapshot_message_and_events(self) -> None:
+        status, page = self.get("/")
+        self.assertEqual(status, 200)
+        self.assertIn(b"<title>dasteam top</title>", page)
+        self.dash.next_payload(0, 5.0)  # the first snapshot is in
+        status, body = self.get("/api/snapshot")
+        self.assertEqual((status, json.loads(body)["jobs"][0]["label"]), (200, "build"))
+        from dasteam.tui.web import page_version
+        self.assertEqual(json.loads(body)["page"], page_version())  # an open page reloads when it changes
+        status, body = self.get(f"/api/message/{self.msg['id']}")
+        self.assertEqual((status, json.loads(body)["body"]), (200, self.long))
+        self.assertEqual(self.get("/api/message/999")[0], 404)
+        task = self.store.add_task(topic="t1", title="fix it", owner="Priam", assigner="Priam", summary="the whole story")
+        for i in range(TASK_EVENTS + 2):
+            self.store.update_task(task_id=task["id"], actor="Priam", summary=f"step {i}")
+        status, body = self.get(f"/api/task/{task['id']}")
+        card = json.loads(body)
+        self.assertEqual((status, card["title"], len(card["events"])), (200, "fix it", TASK_EVENTS))
+        self.assertEqual(card["earlier"], 3)  # created, then TASK_EVENTS + 2 changes
+        self.assertEqual(self.get("/api/task/999")[0], 404)
+        self.assertEqual(self.get("/nope")[0], 404)
+        # A page elsewhere resolving its own name to this address gets nothing.
+        self.assertEqual(self.get("/api/snapshot", host="evil.example")[0], 403)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/api/events", headers={"Host": "127.0.0.1"})
+            r = conn.getresponse()
+            self.assertEqual(r.getheader("Content-Type"), "text/event-stream")
+            events = []
+            while len(events) < 2:  # the current snapshot, then the next refresh
+                line = r.fp.readline()
+                if line.startswith(b"data: "):
+                    events.append(json.loads(line[6:]))
+            self.assertGreater(events[1]["t"], events[0]["t"])
+            self.assertIn("messages", events[0])  # whole first, then only what changed
+            self.assertNotIn("messages", events[1])
+        finally:
+            conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

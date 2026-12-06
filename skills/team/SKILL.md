@@ -42,12 +42,12 @@ Pass --as <Parent>.<name> on every msg command. Keep msg status current at each 
 Wait with one foreground `msg wait --as <Parent>.<name>` or `queue wait <id>`; never poll.
 Name every scratch tree you create starting with <Parent>.<name> (e.g. scratch/<Parent>.<name>-<purpose>).
 When done: one result mail to <Parent> (cc only those who must act), remove the scratch trees you created
-that nothing needs any more (stop any server you started in them first), then `msg retire "<outcome>"` at once;
+that nothing needs any more (stop any server you started in them first), then `msg retire [--keep <tree>,...] "<outcome>"` at once;
 also on failure or a time cap.
 Do not wait for anyone's confirmation to retire.
 ```
 - It never runs `dasteam watch`. A sub-agent that cannot run a blocking shell command at all joins with `--proxy`, so its mail also reaches the parent.
-- Its scratch trees (worktrees, build or scratch directories) are named after it: the directory name starts with `<Parent>.<name>` (a member's with its own name), e.g. `scratch/Hector.parser-fix`, so each tree's owner is known. Before it ends, it removes the ones it no longer needs (what to keep: [restart](references/restart.md)).
+- Its scratch trees (worktrees, build or scratch directories) are named after it: the directory name starts with `<Parent>.<name>` (a member's with its own name), e.g. `scratch/Hector.parser-fix`, so each tree's owner is known. Before it ends, it removes the ones it no longer needs (what to keep: [restart](references/restart.md)). Ending with trees left is held once with the list; a finished sub-agent's trees fall to its parent, who removes them or renames the kept ones to its own name.
 - It goes away when done: the Claude Code stop hook removes it; elsewhere it retires itself. `dasteam monitor` removes a sub-agent with no listener, no running job and no activity for an hour and tells its parent. A parent's `msg leave`/`retire` removes its sub-agents.
 
 ## Roles

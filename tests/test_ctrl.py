@@ -71,14 +71,26 @@ class TestCtrl(unittest.TestCase):
         self.assertEqual((rc, out.split(",")[0].split(" pid")[0]), (0, "dispatcher: stopped"))
         self.assertEqual(self.run_ctrl("status", "dispatcher", "--queue", "q"), (0, "dispatcher: not running\n"))
 
+    def test_web_runs_by_default_unless_disabled(self) -> None:
+        (self.home / "config.toml").write_text("[web]\nenabled = false\n", encoding="utf-8")
+        rc, out = self.run_ctrl("up", "web")
+        self.assertEqual(rc, 1)
+        self.assertIn("enabled = false", out)
+        self.assertEqual(self.run_ctrl("status")[1].count("\n"), 2)  # monitor, dispatcher: no web
+        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\n', encoding="utf-8")
+        rc, out = self.run_ctrl("up", "web")
+        try:
+            self.assertEqual(rc, 0, out)
+            self.assertIn("web: started, pid", out)
+            self.assertIn("web: running", self.run_ctrl("status")[1])
+        finally:
+            self.assertEqual(self.run_ctrl("down", "web")[0], 0)
+
     def test_down_elsewhere_and_monitor_config(self) -> None:
         with mock.patch("dasteam.ctrl.singleton.holder", return_value={"host": "other", "pid": 7}):
             rc, out = self.run_ctrl("down", "monitor")
         self.assertEqual(rc, 1)
         self.assertIn("runs on other; run `dasteam_ctrl down monitor` there", out)
-        rc, out = self.run_ctrl("up", "monitor")
-        self.assertEqual(rc, 1)
-        self.assertIn("[monitor]", out)
         self.assertEqual(self.run_ctrl("up", "bogus")[0], 64)
         (self.home / "config.toml").write_text('[monitor]\nmanager = "Priam"\ntopic = "t"\n', encoding="utf-8")
         self.assertEqual(load_config(home=self.home, allow_unsafe_fs=True).monitor, {"manager": "Priam", "topic": "t"})

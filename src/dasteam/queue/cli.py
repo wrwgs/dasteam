@@ -52,10 +52,30 @@ def _resolve_who(store: Any, explicit: str | None) -> str:
     )
 
 
-def _notify_target(store: Any, args: argparse.Namespace, who: str) -> tuple[str | None, str | None]:
+def _teams_of(store: Any, agent: str) -> list[str]:
+    """The teams of `agent`'s active session; a sub-agent without its own, its parent's."""
+    sess = store.get_session(agent=agent) if agent else None
+    topics = list((sess or {}).get("topics") or [])
+    if not topics and "." in agent:
+        parent = store.get_session(agent=agent.split(".", 1)[0])
+        topics = list((parent or {}).get("topics") or [])
+    return topics
+
+
+def _team(store: Any, args: argparse.Namespace, who: str) -> str:
+    """The job's team: --team, else the submitter's team; `default` for a submitter in none."""
+    if args.team:
+        return args.team
+    teams = _teams_of(store, who)
+    if len(teams) > 1:
+        raise UsageError(f"{who} is in {', '.join(teams)}: pass --team")
+    return teams[0] if teams else "default"
+
+
+def _notify_target(store: Any, args: argparse.Namespace, who: str, team: str) -> tuple[str | None, str | None]:
     """Who gets the job's result as mail, and in which topic. By default the submitter, when it
-    is a joined team member and does not block on the job with --wait; the topic defaults to
-    the recipient's own session topic."""
+    is a joined team member and does not block on the job with --wait; the topic defaults to the
+    job's team when the recipient is in it, else the recipient's one team."""
     if getattr(args, "no_notify", False):
         return None, None
     to = args.notify or (None if args.wait else who)
@@ -64,9 +84,12 @@ def _notify_target(store: Any, args: argparse.Namespace, who: str) -> tuple[str 
     topic = args.notify_topic
     if not topic:
         first = to.split(",")[0].strip()
-        sess = store.get_session(agent=first) if first else None
-        topic = (sess.get("topics") or [None])[0] if sess else None
-        if topic is None and args.notify:
+        teams = _teams_of(store, first)
+        if team in teams or len(teams) == 1:
+            topic = team if team in teams else teams[0]
+        elif teams:
+            raise UsageError(f"{first} is in {', '.join(teams)}: pass --notify-topic")
+        elif args.notify:
             raise UsageError(f"--notify {to}: no session to take the topic from; pass --notify-topic")
     return (to, topic) if topic else (None, None)
 
@@ -154,7 +177,7 @@ def build_parser() -> StrictQueueParser:
     pr.add_argument("target", help="recipe, generator, or node name from queue.toml")
     pr.add_argument("--param", action="append", default=[], help="generator param key=value (repeatable)")
     pr.add_argument("--who", help="submitter identity (auto-detected from session)")
-    pr.add_argument("--team", default="default")
+    pr.add_argument("--team", help="the job's team (default: yours; `default` if you are in none)")
     pr.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
     pr.add_argument("--label", help="override job label")
     pr.add_argument("--wait", action="store_true", help="wait until terminal state")
@@ -167,7 +190,7 @@ def build_parser() -> StrictQueueParser:
     ps = sub.add_parser("submit", help="submit a Job Manifest or single command")
     ps.add_argument("--manifest", "-m", help="manifest JSON/TOML path or '-' for stdin")
     ps.add_argument("--who")
-    ps.add_argument("--team", default="default")
+    ps.add_argument("--team", help="the job's team (default: yours; `default` if you are in none)")
     ps.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
     ps.add_argument("--cores", type=int, default=4)
     ps.add_argument("--cwd", default=".")
@@ -337,13 +360,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                 history_lookup=hist,
             )
             who = _resolve_who(store, args.who)
-            notify_to, notify_topic = _notify_target(store, args, who)
+            team = _team(store, args, who)
+            notify_to, notify_topic = _notify_target(store, args, who, team)
             jid = _new_job_id()
             job = store.submit_job(
                 job_id=jid,
                 queue_name=queue_name,
                 who=who,
-                team=args.team,
+                team=team,
                 prio=args.prio,
                 label=args.label or manifest.get("label") or args.target,
                 manifest=manifest,
@@ -397,13 +421,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                 for w in warns:
                     print(f"note: {w}", file=sys.stderr)
             who = _resolve_who(store, args.who)
-            notify_to, notify_topic = _notify_target(store, args, who)
+            team = _team(store, args, who)
+            notify_to, notify_topic = _notify_target(store, args, who, team)
             jid = _new_job_id()
             job = store.submit_job(
                 job_id=jid,
                 queue_name=queue_name,
                 who=who,
-                team=args.team,
+                team=team,
                 prio=args.prio,
                 label=args.label or manifest.get("label") or jid,
                 manifest=manifest,

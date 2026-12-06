@@ -13,7 +13,7 @@ Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and St
 - `src/dasteam/queue/` — `queue.toml` (`graph.py`), Job Manifest (`manifest.py`), pure 4-stage `scheduler.py`, two-phase `runner.py`, `dispatcher.py`, & CLI.
 - `src/dasteam/daemon/` — optional HTTP+SSE bridge (`server.py`), non-LLM SLA/memory `monitor.py`, zero-token Codex `watch.py`.
 - `src/dasteam/adapters/` — Claude Code, Codex (RFC 6455 WS over Unix socket), and `agy` session detection, Stop hook (`stop_hook.py`), and `install.py`.
-- `src/dasteam/tui/top.py` — portable live dashboard.
+- `src/dasteam/tui/` — `dasteam top`: `snapshot.py` gathers the data once; `top.py` renders it for the terminal, `web.py` + `web_page.html` serve it as a live page (`--http`).
 - `skills/{team,queue}/` — lean generic agent skills (`SKILL.md` + on-demand `references/`).
 
 ## Design Invariants (Do Not Break)

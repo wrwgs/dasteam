@@ -154,7 +154,7 @@ def wait_for_mail(
     max_deb = config.wait_max_debounce_s if max_debounce_s is None else float(max_debounce_s)
     listener_id = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     # The listener also guards the local servers (e.g. a language server) its session started.
-    guard = LocalServerGuard(store, config.queue_config("default"), session_id=session_id)
+    guard = LocalServerGuard(store, config.local, session_id=session_id)
 
     stop_flag = False
     prev_sigterm = signal.getsignal(signal.SIGTERM)
@@ -193,10 +193,11 @@ def wait_for_mail(
                 if now_m - last_hb >= heartbeat_interval_s:
                     _guard_local(guard)
                     if not store.heartbeat_listener(listener_id=listener_id).get("ok"):
-                        # The listener row is gone: its session was removed (a sub-agent
-                        # deregistered), or the row was pruned after a long stall.
-                        sess = store.get_session(session_id=session_id) if session_id else None
-                        if session_id and (sess is None or sess.get("state") != "active"):
+                        # The listener row is gone: its session ended or was removed (a sub-agent
+                        # deregistered), or the row was pruned after a long stall. Only a session
+                        # that is still active gets it back.
+                        sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
+                        if sess is None or sess.get("state") != "active":
                             return 3, {"messages": [], "passive_pending": 0, "deregistered": True}
                         store.register_listener(
                             listener_id=listener_id, agent=agent, topics=topics, mode=mode,

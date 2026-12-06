@@ -447,19 +447,18 @@ class GitHubWatcher:
             fresh_s=3 * self.check_interval_s + 30.0,
         )
 
-    def _recipient(self, agent_disp: str) -> str:
-        """A sub-agent that has gone away is represented by its parent."""
-        if "." in agent_disp and not self.store.get_session(agent=agent_disp):
-            return agent_disp.split(".", 1)[0]
-        return agent_disp
-
-    def _mail(self, w: dict[str, Any], title: str, lines: list[str]) -> dict[str, Any]:
+    def _mail(self, w: dict[str, Any], title: str, lines: list[str]) -> dict[str, Any] | None:
         ref = f"{w['repo']}#{w['number']}"
         body = "\n".join([f"{ref}: {title}".rstrip(": "), pr_url(w["repo"], w["number"]), *lines])
+        # Resolved now: a watcher that has gone is represented (a sub-agent by its parent).
+        to = self.store.route_recipients(topic=w["topic"], agents=[w["agent_disp"]])["to"]
+        if not to:
+            print(f"dasteam monitor: nobody in {w['topic']} receives the mail of {w['agent_disp']}'s watch", file=sys.stderr, flush=True)
+            return None
         return self.store.send_message(
             topic=w["topic"],
             sender=SENDER,
-            to=[self._recipient(w["agent_disp"])],
+            to=to,
             kind="github",
             subject=f"PR {ref} " + "; ".join(lines)[:160],
             body=body,
@@ -471,7 +470,7 @@ class GitHubWatcher:
             snap, etags = fetch_snapshot(self.fetch, w["repo"], w["number"], w["snapshot"], w["etags"])
         except PullRequestNotFound:
             self.store.delete_pr_watch(watch_id=w["id"])
-            return [self._mail(w, "", ["not found or not visible with these credentials; watch removed"])]
+            return [m for m in [self._mail(w, "", ["not found or not visible with these credentials; watch removed"])] if m]
         events, snap, closed = diff_events(w["snapshot"], snap)
         if w["snapshot"] is None and closed:
             events = [f"already {_label(snap['pr'])}; watch removed"]
@@ -484,7 +483,7 @@ class GitHubWatcher:
                 events.append("done: " + ", ".join(f"task #{t}" for t in done))
         # Mail first, then record: a monitor killed in between mails the event again
         # after its restart rather than losing it.
-        sent = [self._mail(w, snap["pr"]["title"], events)] if events else []
+        sent = [m for m in [self._mail(w, snap["pr"]["title"], events)] if m] if events else []
         if closed:
             self.store.delete_pr_watch(watch_id=w["id"])
         else:
@@ -524,6 +523,5 @@ def require_poller(store: LocalStore | RemoteStore) -> None:
         )
     raise ServiceUnavailable(
         "no `dasteam monitor` is polling GitHub pull requests, so a watch would never fire. Start one "
-        "where `gh` is logged in (`dasteam monitor --manager <Name> --topic <topic>`) or ask the "
-        "operator to. No watch was added"
+        "where `gh` is logged in (`dasteam_ctrl up monitor`) or ask the operator to. No watch was added"
     )

@@ -14,12 +14,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import DasteamConfig
-from ..daemon.github import pr_display_state, pr_url
-from ..msg.service import format_message_headline, stale_status_minutes
 from ..platform.metrics import HostMetrics, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, fmt_age, fmt_age_short, now_ts
+from ..util import StoreBusy, fmt_age, fmt_age_short
+from .snapshot import collect, host_metrics, pr_groups
 
 
 # Colour codes and OSC 8 hyperlinks (`ESC ]8;;URL ESC \\ text ESC ]8;; ESC \\`) take no columns.
@@ -230,70 +229,24 @@ SECTION_WEIGHTS = {"jobs": 6, "team": 12, "alerts": 3, "messages": 3}
 PR_LINES_MAX = 3
 
 
-def _pr_stacks(prs: dict[int, dict[str, Any] | None]) -> list[list[int]]:
-    """Watched PRs of one repository as stack chains, bottom first: a stacked PR follows the
-    watched PR whose head branch it merges into. Of several PRs stacked on one, the lowest
-    continues the chain and the others start their own. Chains are ordered by their first PR."""
-    by_head: dict[str, int] = {}
-    for n in sorted(prs):
-        head = ((prs[n] or {}).get("pr") or {}).get("head_ref")
-        if head:
-            by_head.setdefault(head, n)
-    children: dict[int, list[int]] = {}
-    has_parent: set[int] = set()
-    for n in sorted(prs):
-        pr = (prs[n] or {}).get("pr") or {}
-        p = by_head.get(pr.get("base")) if pr.get("stacked") else None
-        if p is not None and p != n:
-            children.setdefault(p, []).append(n)
-            has_parent.add(n)
-    chains: list[list[int]] = []
-    placed: set[int] = set()
-    starts = sorted(n for n in prs if n not in has_parent)
-    while len(placed) < len(prs):
-        if not starts:  # a cycle (branches renamed meanwhile): break it at its lowest PR
-            starts = [min(n for n in prs if n not in placed)]
-        chain, n = [], starts.pop(0)
-        while n is not None and n not in placed:
-            chain.append(n)
-            placed.add(n)
-            kids = [k for k in children.get(n, []) if k not in placed]
-            starts = sorted(starts + kids[1:])
-            n = kids[0] if kids else None
-        if chain:
-            chains.append(chain)
-    return sorted(chains, key=lambda c: c[0])
-
-
 def _pr_watch_lines(watches: list[dict[str, Any]], width: int, st: "Style | None" = None) -> list[str]:
-    """Watched pull requests, one run per repository (`  verex: #31 ← #32 #30`), wrapped
+    """Watched pull requests, one run per repository (`  myrepo: #31 ← #32 #30`), wrapped
     under its label and styled by `st`. A stacked PR follows the PR it merges into (`←`, `<-`
     without glyphs); one that is not (its base is not watched, or it is a second PR stacked on
-    the same one) keeps the mark `↓`. A repository is named without its owner unless that is
-    ambiguous. A PR's state comes from its most recently
-    polled watch."""
+    the same one) keeps the mark `↓`. See `snapshot.pr_groups`."""
+    return _pr_lines_of(pr_groups(watches), width, st)
+
+
+def _pr_lines_of(groups: list[dict[str, Any]], width: int, st: "Style | None" = None) -> list[str]:
     st = st or Style()
-    latest: dict[tuple[str, int], dict[str, Any]] = {}
-    for pw in watches:
-        key = (pw["repo"], pw["number"])
-        if key not in latest or pw.get("polled_at", 0) > latest[key].get("polled_at", 0):
-            latest[key] = pw
-    by_repo: dict[str, dict[int, dict[str, Any] | None]] = {}
-    for (repo, number), pw in latest.items():
-        by_repo.setdefault(repo, {})[number] = pw.get("snapshot")
-    names = [r.split("/", 1)[1] for r in by_repo]
     arrow = " ←" if st.glyphs else " <-"
     out: list[str] = []
-    for repo in sorted(by_repo):
-        short = repo.split("/", 1)[1]
-        label = f"  {short if names.count(short) == 1 else repo}: "
+    for group in groups:
+        label = f"  {group['label']}: "
         line, used = label, len(label)
-        for chain in _pr_stacks(by_repo[repo]):
-            for i, n in enumerate(chain):
-                state = pr_display_state(by_repo[repo][n])
-                if state and i > 0:
-                    state = {**state, "stacked": False}  # the chain shows what it is stacked on
-                tok = st.pr(n, pr_url(repo, n), state) + (arrow if i + 1 < len(chain) else "")
+        for chain in group["chains"]:
+            for i, pr in enumerate(chain):
+                tok = st.pr(pr["number"], pr["url"], pr["state"]) + (arrow if i + 1 < len(chain) else "")
                 if used + _visible_len(tok) > width and used > len(label):
                     out.append(line.rstrip())
                     line, used = " " * len(label), len(label)
@@ -332,21 +285,16 @@ def render_frame(
     w, h = term.columns, term.lines
     # Name columns fit their content, up to a share of the terminal width.
     name_max = max(12, w // 4)
-    m = sampler.sample(0.0)
-    now = now_ts()
+    snap = collect(store, config, sampler, queue_name=queue_name, topics=topics, include_all=include_all,
+                   job_limit=max(50, h), alert_limit=max(50, h), msg_limit=max(8, h))
+    m = host_metrics(snap)
+    now = snap["t"]
     header = _header(m, w)
-
-    # Gather every list first, then size the lists to the terminal height.
-    jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=max(50, h))
-    roster = store.who(topic=topics[0] if topics and len(topics) == 1 else None, include_all=include_all)
-    alerts = store.list_alerts(open_only=True, limit=max(50, h), topics=topics)
-    msgs = store.recent_messages(topics=topics, limit=max(8, h))
+    jobs, roster, alerts, msgs = snap["jobs"], snap["roster"], snap["alerts"], snap["messages"]
 
     # Fixed lines: header, rule, QUEUE title, blank + TEAM title, blank + ALERTS title (if any),
     # blank + MESSAGES title. The frame uses h - 1 lines, leaving the cursor line free.
-    slugs = {t.lower() for t in topics} if topics else None
-    watches = [pw for pw in store.list_pr_watches() if slugs is None or pw["topic"] in slugs]
-    pr_lines = _pr_watch_lines(watches, w, st)
+    pr_lines = _pr_lines_of(snap["prs"], w, st)
     # Blank + title + up to PR_LINES_MAX lines, taken from the queue's rows.
     pr_rows = 2 + min(len(pr_lines), PR_LINES_MAX) if pr_lines else 0
 
@@ -366,79 +314,34 @@ def render_frame(
     lines.append(st.rule(min(w, 120)))
 
     # Queue section
-    running_n = sum(sum(1 for s in j["shards"] if s["state"] == "running") for j in jobs)
-    queued_n = sum(sum(1 for s in j["shards"] if s["state"] == "ready") for j in jobs)
-
-    # Live per-job CPU% (prefer dispatcher EMA in last_tick; fallback to running shards' cpu_s/elapsed)
-    job_cpu_cores: dict[str, float] = {}
-    job_mem: dict[str, float] = {}
-    services_gib = 0.0
-    seen_queues = {str(j.get("queue") or "default") for j in jobs}
-    for qn in seen_queues:
-        try:
-            lt = store.get_queue_meta(qn, "last_tick") or {}
-            for jid, c in (lt.get("job_cpu_cores") or {}).items():
-                job_cpu_cores[str(jid)] = float(c)
-            for jid, g in (lt.get("job_mem_gib") or {}).items():
-                job_mem[str(jid)] = float(g)
-            services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
-
-        except Exception:
-            pass
-    # Local servers as reported by every container's guards (listeners and the dispatcher).
-    try:
-        local_gib = sum(
-            float(g) for rep in store.current_services(prefix="local:") for g in (rep.get("local_mem_gib") or {}).values()
-        )
-    except Exception:
-        local_gib = 0.0
+    q = snap["queue"]
+    mem = q["mem"]
     lines.append(
-        st.title(f"QUEUE ({queue_name or 'all'}):") + f" {len(jobs)} active jobs | {running_n} running, {queued_n} ready"
-        + (f" | {_mem_breakdown(m, sum(job_mem.values()), services_gib, local_gib)}" if job_mem or services_gib or local_gib else "")
+        st.title(f"QUEUE ({queue_name or 'all'}):") + f" {len(jobs)} active jobs | {q['running']} running, {q['ready']} ready"
+        + (f" | {_mem_breakdown(m, mem['shards'], mem['services'], mem['local'])}" if mem else "")
     )
 
-    ranked_jobs: list[tuple[float, int, float, dict[str, Any], list[dict[str, Any]]]] = []
-    for j in jobs:
-        run_s = [s for s in j["shards"] if s["state"] == "running"]
-        if not run_s:
-            cpu_pct = 0.0
-        elif j["id"] in job_cpu_cores:
-            cpu_pct = 100.0 * job_cpu_cores[j["id"]]
-        else:
-            est_cores = sum(
-                float(s.get("cpu_s") or 0.0) / max(1.0, now - float(s.get("started_at") or now))
-                for s in run_s
-            )
-            cpu_pct = 100.0 * est_cores
-        ranked_jobs.append((cpu_pct, len(run_s), float(j["created_at"]), j, run_s))
-
-    ranked_jobs.sort(key=lambda item: (-item[0], -item[1], item[2]))
-    shown_jobs = ranked_jobs[:n_jobs]
+    shown_jobs = jobs[:n_jobs]
     if shown_jobs:
-        who_w = min(name_max, max(len(str(item[3]["who"])) for item in shown_jobs))
+        who_w = min(name_max, max(len(str(j["who"])) for j in shown_jobs))
         # <priority> r<running shards> s<done shards>/<total shards>
-        run_strs = [f"r{len(run_s)}" for _, _, _, _, run_s in shown_jobs]
-        shards_strs = [
-            f"s{sum(1 for s in j['shards'] if s['state'] == 'done')}/{len(j['shards'])}"
-            for _, _, _, j, _ in shown_jobs
-        ]
+        run_strs = [f"r{j['running']}" for j in shown_jobs]
+        shards_strs = [f"s{j['done']}/{len(j['shards'])}" for j in shown_jobs]
         run_w = max(len(s) for s in run_strs)
         shards_w = max(len(s) for s in shards_strs)
-        for (cpu_pct, _, _, j, run_s), run_str, sh_s in zip(shown_jobs, run_strs, shards_strs):
-            # Current memory from the dispatcher's last tick; the recorded peak until it reports.
-            peak = job_mem.get(j["id"], sum(float(s.get("peak_gib") or 0.0) for s in run_s))
+        for j, run_str, sh_s in zip(shown_jobs, run_strs, shards_strs):
             age = fmt_age(now - float(j["created_at"]))
             who_s = _cut(str(j["who"]), who_w)
             lines.append(
-                f"  {cpu_pct:4.0f}% {st.prio(j['prio'])} {run_str:<{run_w}} {sh_s:<{shards_w}} "
-                f"{who_s:<{who_w}} {peak:5.1f}G {age:>5}  {j['label']}"
+                f"  {j['cpu_pct']:4.0f}% {st.prio(j['prio'])} {run_str:<{run_w}} {sh_s:<{shards_w}} "
+                f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {j['label']}"
             )
     if rows["jobs"] and len(jobs) > n_jobs:
         lines.append(f"  ... +{len(jobs) - n_jobs} more active jobs")
 
     # Watched pull requests
     if pr_take:
-        n_prs = len({(pw["repo"], pw["number"]) for pw in watches})
+        n_prs = sum(len(c) for g in snap["prs"] for c in g["chains"])
         lines.append("")
         lines.append(st.title(f"PR WATCHES ({n_prs}):"))
         shown_pr = pr_lines[: pr_take - 2]
@@ -465,7 +368,7 @@ def render_frame(
             agent_s = _cut(name, name_w)
             lines.append(
                 f"  {agent_s:<{name_w}} {fmt_age_short(r['age_s']):>4} {_pad(state_s, state_w)} "
-                f"{_pad(tag, tag_w)}  {st.stale(stale_status_minutes(r, now))}{r['status']}".rstrip()
+                f"{_pad(tag, tag_w)}  {st.stale(r['stale_min'])}{r['status']}".rstrip()
             )
 
     # Open alerts
@@ -480,7 +383,7 @@ def render_frame(
     lines.append("")
     lines.append(st.title(f"RECENT MESSAGES ({len(shown_msgs)}):"))
     for msg in shown_msgs:
-        lines.append("  " + format_message_headline(msg, config.timezone))
+        lines.append("  " + msg["headline"])
 
     clipped = [_cut(ln, w) for ln in lines[: max(10, h - 1)]]
     return "\n".join(clipped)

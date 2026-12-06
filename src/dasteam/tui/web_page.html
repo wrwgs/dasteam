@@ -1,0 +1,681 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dasteam top</title>
+<style>
+:root {
+  color-scheme: light;  /* scrollbars and other browser-drawn parts follow the theme */
+  --bg: #f6f7f9; --panel: #ffffff; --line: #e3e6eb; --text: #1d2330; --muted: #6b7385; --faint: #9aa1b0;
+  --accent: #3563e9; --green: #1f9d55; --red: #d23b3b; --yellow: #b7791f; --cyan: #0e8fa3;
+  --shards: #3563e9; --services: #8b5cf6; --local: #0e8fa3; --rest: #94a3b8; --slab: #cbd5e1; --free: #eef1f5;
+  --hover: #f1f4f9; --chip: #eef1f6; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #0f1218; --panel: #171b23; --line: #262c38; --text: #e3e7ef; --muted: #98a1b3; --faint: #6b7385;
+    --accent: #7aa2ff; --green: #4ade80; --red: #f87171; --yellow: #facc15; --cyan: #22d3ee;
+    --shards: #7aa2ff; --services: #a78bfa; --local: #22d3ee; --rest: #64748b; --slab: #3b4252; --free: #232936;
+    --hover: #1e2430; --chip: #232936;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #0f1218; --panel: #171b23; --line: #262c38; --text: #e3e7ef; --muted: #98a1b3; --faint: #6b7385;
+  --accent: #7aa2ff; --green: #4ade80; --red: #f87171; --yellow: #facc15; --cyan: #22d3ee;
+  --shards: #7aa2ff; --services: #a78bfa; --local: #22d3ee; --rest: #64748b; --slab: #3b4252; --free: #232936;
+  --hover: #1e2430; --chip: #232936;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); }
+body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+a { color: inherit; text-decoration: none; }
+a:hover { text-decoration: underline; }
+.num, .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.muted { color: var(--muted); } .faint { color: var(--faint); }
+.red { color: var(--red); } .green { color: var(--green); } .yellow { color: var(--yellow); } .cyan { color: var(--cyan); }
+
+header { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line);
+  padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
+header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; }
+.live { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+.live.on .dot { background: var(--green); } .live.off .dot { background: var(--red); }
+.metric { display: flex; flex-direction: column; gap: 3px; min-width: 150px; }
+.metric .label { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+.metric .value { font-family: var(--mono); font-size: 13px; }
+.bar { display: flex; height: 7px; border-radius: 4px; overflow: hidden; background: var(--free); min-width: 160px; }
+.bar span { display: block; height: 100%; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 11px; color: var(--muted); }
+.legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+svg.spark { display: block; }
+.pressure { padding: 1px 7px; border-radius: 9px; font-size: 11px; font-weight: 600; }
+.pressure.elevated { background: color-mix(in srgb, var(--yellow) 20%, transparent); color: var(--yellow); }
+.pressure.critical { background: color-mix(in srgb, var(--red) 20%, transparent); color: var(--red); }
+
+.filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 10px 16px 0; }
+.chip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
+  padding: 2px 10px; font: inherit; font-size: 12px; cursor: pointer; }
+.chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+input.search { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
+  padding: 4px 8px; font: inherit; min-width: 180px; }
+.spacer { flex: 1; }
+button.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
+  padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
+
+/* The queue across the top, then two columns. */
+.toprow { padding: 12px 16px 0; }
+main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; padding: 14px 16px 24px; }  /* 60 / 40 */
+main.single { grid-template-columns: minmax(0, 1fr); }
+.col[hidden] { display: none; }
+section.none { display: none; }
+@media (max-width: 980px) { main { grid-template-columns: minmax(0, 1fr); } }
+.col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+section > h2 { margin: 0; padding: 8px 12px; font-size: 12px; font-weight: 650; text-transform: uppercase;
+  letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: baseline; }
+section > h2 .count { font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--faint); }
+section > h2 .extra { margin-left: auto; font-weight: 500; text-transform: none; letter-spacing: 0; font-size: 11px; }
+.body { overflow-x: auto; }
+.empty { padding: 10px 12px; color: var(--faint); }
+table { border-collapse: collapse; width: 100%; }
+td, th { padding: 4px 8px; text-align: left; white-space: nowrap; vertical-align: top; }
+th { font-size: 11px; font-weight: 600; color: var(--faint); }
+tr.row { border-top: 1px solid var(--line); }
+tr.click { cursor: pointer; } tr.click:hover { background: var(--hover); }
+td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 200px; }
+td.r, th.r { text-align: right; }
+.prio { font-size: 11px; font-weight: 600; padding: 0 2px; border-radius: 4px; }
+table.jobs td { padding: 3px 6px; vertical-align: middle; }
+table.jobs tr.job td { padding-bottom: 0; }
+table.jobs td.who { width: 100%; }
+table.jobs tr.joblabel td { padding-top: 0; padding-bottom: 4px; font-size: 11.5px; line-height: 1.3; color: var(--muted); }
+tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
+.shardcell { line-height: 1; }
+.barline { display: flex; align-items: center; gap: 4px; }
+.sbar { display: flex; width: 70px; height: 6px; background: var(--free); border-radius: 3px; overflow: hidden; }
+.sbar .done { background: var(--green); } .sbar .run { background: var(--accent); }
+.pn { font-family: var(--mono); font-size: 10px; color: var(--accent); }
+.shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
+.prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
+.detail td { background: var(--hover); white-space: normal; }
+.shards { font-family: var(--mono); font-size: 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 14px; }
+
+.prs { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; }
+.repo { display: flex; gap: 10px; align-items: flex-start; }
+.repo .name { color: var(--muted); font-size: 12px; min-width: 60px; line-height: 22px; }
+.forest { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: flex-start; }
+/* Horizontal tree: a node's badge, then its children in a column; every child row gets a
+   horizontal stub, and a vertical line joins the stubs from the first child to the last. */
+.hnode { display: flex; align-items: flex-start; }
+.hkids { display: flex; flex-direction: column; gap: 4px; padding-left: 10px; position: relative; }
+.hkids::before { content: ""; position: absolute; left: 0; top: 11px; width: 10px; border-top: 1px solid var(--faint); }
+.hrow { position: relative; padding-left: 12px; }
+.hrow::before { content: ""; position: absolute; left: 0; top: 11px; width: 12px; border-top: 1px solid var(--faint); }
+.hrow::after { content: ""; position: absolute; left: 0; top: -4px; bottom: 0; border-left: 1px solid var(--faint); }
+.hrow:first-child::after { top: 11px; }
+.hrow:last-child::after { bottom: auto; height: 15px; }
+.hrow:first-child:last-child::after { display: none; }
+.pr { display: inline-block; line-height: 20px; font-family: var(--mono); font-weight: 650; padding: 1px 6px; border-radius: 5px; border: 1px solid var(--line); }
+.pr.draft { font-weight: 400; color: var(--muted); border-style: dashed; }
+.pr .ci { margin-left: 3px; }
+
+.state { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.state i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.state.listening i { background: var(--green); } .state.alive i { border: 1.5px solid var(--cyan); }
+.state.silent i { border: 1.5px dashed var(--red); } .state.done i, .state.retired i { background: var(--faint); }
+.sub { padding-left: 18px; }
+.tree { padding: 6px 12px 8px; --branch: var(--faint); }
+.teamnode + .teamnode { margin-top: 6px; }
+.team { font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; padding: 2px 0; }
+.kids { list-style: none; margin: 0; padding: 0 0 0 6px; }
+.kids > li { position: relative; padding-left: 16px; }
+/* Each child: an elbow from the trunk to its first line, and the trunk on to the next sibling. */
+.kids > li::before { content: ""; position: absolute; left: 0; top: 0; width: 11px; height: 12px;
+  border-left: 1px solid var(--branch); border-bottom: 1px solid var(--branch); border-bottom-left-radius: 4px; }
+.kids > li::after { content: ""; position: absolute; left: 0; top: 12px; bottom: 0; border-left: 1px solid var(--branch); }
+.kids > li:last-child::after { display: none; }
+.member { padding: 2px 0 3px; }
+.member .line { display: flex; align-items: center; gap: 6px; min-height: 20px; }
+.member .rolename { font-size: 11px; color: var(--faint); }
+.member .cli { font-family: var(--mono); font-size: 11px; color: var(--faint); }
+.member .age { margin-left: auto; font-size: 11px; }
+.tasklist { padding: 6px 12px 8px; }
+.task { padding: 3px 0 4px; border-top: 1px solid var(--line); }
+.team + .task { border-top: 0; }
+.task .line { display: flex; align-items: baseline; gap: 7px; }
+.task .tstate { font-size: 11px; white-space: nowrap; }
+.task .title { overflow-wrap: anywhere; min-width: 0; }
+.task .age { margin-left: auto; font-size: 11px; padding-left: 8px; white-space: nowrap; }
+.task .akind { font-family: var(--mono); font-size: 12px; color: var(--red); }
+.tasklist .task .akind + .muted { font-size: 12px; }
+.task .status { font-size: 11.5px; line-height: 1.35; color: var(--muted); padding-left: 28px; overflow-wrap: anywhere; }
+.member .status { font-size: 11.5px; line-height: 1.35; color: var(--muted); overflow-wrap: anywhere; }
+.stale { color: var(--yellow); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
+.warm { color: var(--green); } .cold { color: var(--faint); }
+.topic { font-size: 11px; color: var(--muted); }
+
+
+.msg { border-top: 1px solid var(--line); padding: 5px 12px; cursor: pointer; }
+.msg:first-child { border-top: 0; }
+.msg:hover { background: var(--hover); }
+.msg .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.msg .who { font-weight: 600; }
+.msg .kind { font-size: 11px; color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+.msg .kind.alert { color: var(--red); } .msg .kind.task { color: var(--accent); }
+.msg .subj { overflow-wrap: anywhere; }
+.msg pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; margin: 6px 0 2px;
+  padding: 8px; background: var(--hover); border-radius: 6px; max-height: 480px; overflow: auto; }
+.msg.urgent .who::before { content: "!"; color: var(--red); margin-right: 3px; }
+.more { padding: 4px 12px 6px; font-size: 11.5px; }
+.err { color: var(--red); padding: 0 16px; font-size: 12px; }
+/* The hover card: an entry's details, next to it. */
+#card { position: fixed; z-index: 5; display: none; max-width: min(520px, calc(100vw - 32px)); max-height: 60vh; overflow: auto;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
+  box-shadow: 0 6px 24px rgb(0 0 0 / .18); font-size: 12px; }
+#card.on { display: block; }
+[data-card] { cursor: help; } [data-card]:hover { text-decoration: underline dotted; text-underline-offset: 2px; }
+#card .chead { font-weight: 650; margin-bottom: 4px; overflow-wrap: anywhere; }
+#card .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 10px; }
+#card .kv dt { color: var(--faint); } #card .kv dd { margin: 0; overflow-wrap: anywhere; }
+#card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
+#card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
+#card .hist .num { color: var(--faint); margin-right: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>dasteam top</h1>
+  <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
+  <div class="metric"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
+  <div class="metric"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
+  <div class="metric"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
+</header>
+<div class="filters"><span id="chips" style="display:contents"></span>
+  <input class="search" id="search" type="search" placeholder="filter…">
+  <span class="spacer"></span><span class="muted" id="clock"></span>
+  <button class="theme" id="theme" title="light / dark / system">theme</button></div>
+<div class="err" id="err"></div>
+<!-- Areas; `[web] layout` in config.toml places the sections in them (hidden: left out). -->
+<div class="toprow col" id="area-top" hidden></div>
+<main>
+  <div class="col" id="area-left">
+    <section id="sec-team"><h2>Team <span class="count" id="rcount"></span></h2><div id="roster"></div></section>
+    <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span></h2><div id="prs"></div></section>
+    <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span></h2><div id="tasks"></div></section>
+  </div>
+  <div class="col" id="area-right">
+    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span></h2><div class="body" id="jobs"></div></section>
+    <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span></h2><div id="alerts"></div></section>
+    <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span></h2><div id="messages"></div></section>
+  </div>
+</main>
+<div id="area-hidden" hidden></div>
+<div id="card"></div>
+<script>
+"use strict";
+const HIST = 180;
+let LIST_MAX = 20;  // messages shown, after filtering: [web] list_max
+const more = n => n > 0 ? el("div", { class: "more faint", text: `+${n} more` }) : null;
+const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0 };
+const memo = {};
+// Re-render a section only when what it shows changed (keeps text selections and scroll).
+function section(name, data, fn) {
+  const sig = JSON.stringify([data, ui.topic, ui.query, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion]);
+  if (memo[name] === sig) return;
+  memo[name] = sig; fn();
+}
+const hist = { cpu: [], swap: [] };
+let snap = null;
+
+// A browser's own choice of theme and team wins over [web] theme and team.
+let ownTheme = null, ownTopic = false;
+try { ownTheme = localStorage.getItem("dasteam-theme"); if (ownTheme) document.documentElement.dataset.theme = ownTheme; } catch (e) {}
+try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
+
+// Settings from [web] in config.toml, sent with every snapshot.
+let applied = "";
+function applySettings(cfg) {
+  if (!cfg) return;
+  const key = JSON.stringify(cfg);
+  if (key === applied) return;
+  const first = !applied;
+  applied = key;
+  LIST_MAX = cfg.list_max || 20;
+  if (!ownTheme) { if (cfg.theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = cfg.theme; }
+  if (first && !ownTopic && cfg.team) ui.topic = cfg.team;
+  const placed = new Set();
+  for (const area of ["top", "left", "right"]) {
+    const box = document.getElementById("area-" + area);
+    const names = (cfg.layout || {})[area] || [];
+    box.replaceChildren(...names.map(n => { placed.add(n); return document.getElementById("sec-" + n); }));
+    box.hidden = !names.length;
+  }
+  const hidden = document.getElementById("area-hidden");
+  for (const n of ["queue", "prs", "alerts", "tasks", "team", "messages"]) if (!placed.has(n)) hidden.append(document.getElementById("sec-" + n));
+  const left = document.getElementById("area-left"), right = document.getElementById("area-right");
+  document.querySelector("main").classList.toggle("single", left.hidden || right.hidden);
+  setText("err", (cfg.errors || []).join(" · "));
+  for (const k in memo) delete memo[k];  // list sizes and links may have changed
+}
+// [web] pr_links: one choice for all, or per repository (`name` or `owner/name`).
+function linkTo(url) {
+  const links = snap && snap.ui ? snap.ui.pr_links : "github";
+  if (typeof links === "string") return links;
+  const m = url.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\//);
+  if (!m || !links) return "github";
+  return links[(m[1] + "/" + m[2]).toLowerCase()] || links[m[2].toLowerCase()] || "github";
+}
+const graphite = url => url.replace(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/, "https://app.graphite.com/github/pr/$1/$2/$3");
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
+    else if (k === "card") { e.dataset.card = v[0]; e._card = v[1]; e.addEventListener("mouseenter", () => armCard(e)); e.addEventListener("mouseleave", leaveCard); }
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+  }
+  for (const k of kids.flat()) if (k != null) e.append(k.nodeType ? k : document.createTextNode(String(k)));
+  return e;
+}
+function age(s) {
+  s = Math.max(0, s);
+  if (s < 60) return Math.round(s) + "s";
+  if (s < 3600) return Math.round(s / 60) + "m";
+  if (s < 86400) return (s / 3600).toFixed(s < 36000 ? 1 : 0) + "h";
+  return (s / 86400).toFixed(1) + "d";
+}
+const gib = g => (g == null ? "–" : g.toFixed(g < 10 ? 1 : 0) + "G");
+function matches(...texts) {
+  if (!ui.query) return true;
+  const q = ui.query.toLowerCase();
+  return texts.some(t => t && String(t).toLowerCase().includes(q));
+}
+const inTopic = topic => !ui.topic || topic === ui.topic;
+const rosterInTopic = r => !ui.topic || (r.topics || []).includes(ui.topic);
+function replace(id, ...nodes) { document.getElementById(id).replaceChildren(...nodes.flat().filter(n => n != null)); }
+function setText(id, t) { document.getElementById(id).textContent = t; }
+
+// Hover cards. An entry built with `card: [key, fn]` shows fn()'s nodes (or a promise of them)
+// after a short hover; the card stays while the pointer is on it, and follows the entry with the
+// same key when its section is redrawn.
+const card = { box: document.getElementById("card"), anchor: null, key: null, timer: 0, over: false };
+card.box.addEventListener("mouseenter", () => { card.over = true; clearTimeout(card.timer); });
+card.box.addEventListener("mouseleave", () => { card.over = false; leaveCard(); });
+function armCard(e) {
+  clearTimeout(card.timer);
+  card.timer = setTimeout(() => showCard(e), card.box.classList.contains("on") ? 60 : 350);
+}
+function leaveCard() {
+  clearTimeout(card.timer);
+  card.timer = setTimeout(() => { if (!card.over) hideCard(); }, 200);
+}
+function hideCard() { card.box.classList.remove("on"); card.anchor = card.key = null; }
+function showCard(e) {
+  const fresh = card.key !== e.dataset.card;
+  card.anchor = e; card.key = e.dataset.card;
+  fillCard(e._card(), fresh);
+}
+function fillCard(content, place) {
+  const key = card.key;
+  const put = nodes => { if (card.key !== key) return; card.box.replaceChildren(...[nodes].flat(9).filter(n => n != null));
+                         card.box.classList.add("on"); if (place) placeCard(); };
+  if (content && typeof content.then === "function") { if (place) put(el("div", { class: "faint", text: "loading…" })); content.then(put, err => put(el("div", { class: "red", text: String(err) }))); }
+  else put(content);
+}
+function placeCard() {
+  const r = card.anchor.getBoundingClientRect(), b = card.box, gap = 4, vw = window.innerWidth, vh = window.innerHeight;
+  const w = b.offsetWidth, h = b.offsetHeight;
+  const left = Math.max(8, Math.min(r.left, vw - w - 8));
+  const top = r.bottom + gap + h <= vh - 8 || r.top < vh / 2 ? Math.min(r.bottom + gap, vh - h - 8) : Math.max(8, r.top - gap - h);
+  b.style.left = left + "px"; b.style.top = top + "px";
+}
+// After a redraw: the card moves to the entry's new node, or goes when the entry did.
+function followCard() {
+  if (!card.anchor || card.anchor.isConnected) return;
+  const n = [...document.querySelectorAll("[data-card]")].find(x => x.dataset.card === card.key);
+  if (n) { card.anchor = n; fillCard(n._card(), false); } else if (!card.over) hideCard();
+}
+window.addEventListener("scroll", () => { if (!card.over) hideCard(); }, true);
+const kv = rows => el("dl", { class: "kv" }, rows.filter(r => r && r[1] != null && r[1] !== "").flatMap(([k, v]) => [el("dt", { text: k }), el("dd", {}, v)]));
+function when(ts) {
+  if (!ts) return null;
+  const d = new Date(ts * 1000), opt = { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false };
+  let t;
+  try { t = d.toLocaleString(undefined, { ...opt, timeZone: (snap && snap.timezone) || undefined }); } catch (e) { t = d.toLocaleString(undefined, opt); }
+  return snap.t >= ts ? `${t} (${age(snap.t - ts)} ago)` : `${t} (in ${age(ts - snap.t)})`;
+}
+
+function spark(id, values, max, color) {
+  const svg = document.getElementById(id), w = 160, h = 22;
+  if (!values.length) { svg.replaceChildren(); return; }
+  const top = Math.max(max, ...values, 1e-9);
+  const pts = values.map((v, i) => [(i / Math.max(1, HIST - 1)) * w, h - 1 - (v / top) * (h - 2)]);
+  const ns = "http://www.w3.org/2000/svg";
+  const line = document.createElementNS(ns, "polyline");
+  line.setAttribute("points", pts.map(p => p.join(",")).join(" "));
+  line.setAttribute("fill", "none"); line.setAttribute("stroke", color); line.setAttribute("stroke-width", "1.5");
+  svg.replaceChildren(line);
+}
+
+function renderHeader(s) {
+  const h = s.host, css = getComputedStyle(document.documentElement);
+  setText("cpu", `${h.cpu_busy_pct.toFixed(0)}% of ${h.cores_effective}c · runq ${h.runq}`);
+  const used = h.mem_used_gib, slab = h.mem_slab_gib || 0, total = h.mem_total_gib;
+  setText("mem", `${used.toFixed(0)} / ${total.toFixed(0)}G used`);  // slab has its own segment in the bar
+  const q = s.queue.mem;
+  const parts = q
+    ? [["shards", q.shards], ["services", q.services], ["local", q.local], ["rest", q.rest], ["slab", slab]]
+    : [["rest", used], ["slab", slab]];
+  replace("membar", parts.filter(p => p[1] > 0).map(([k, v]) =>
+    el("span", { style: `width:${(100 * v / total).toFixed(2)}%;background:var(--${k})`, title: `${k} ${gib(v)}` })));
+  replace("memlegend", parts.filter(p => p[1] > 0.05).map(([k, v]) =>
+    el("span", {}, el("i", { style: `background:var(--${k})` }), `${k} ${gib(v)}`)),
+    el("span", {}, el("i", { style: "background:var(--free)" }), `free ${gib(h.mem_headroom_gib)}`));
+  replace("swap", `${h.swap_out_mib_s.toFixed(1)} MiB/s `,
+    h.pressure_level !== "normal" ? el("span", { class: "pressure " + h.pressure_level, text: h.pressure_level }) : null);
+  spark("cpuspark", hist.cpu, 100, css.getPropertyValue("--accent"));
+  spark("swapspark", hist.swap, 16, css.getPropertyValue("--red"));
+}
+
+function renderFilters(s) {
+  const topics = new Set();
+  for (const r of s.roster) for (const t of r.topics || []) topics.add(t);
+  for (const m of s.messages) topics.add(m.topic);
+  const chips = [el("button", { class: "chip" + (ui.topic ? "" : " on"), text: "all teams", onclick: () => setTopic(null) })];
+  for (const t of [...topics].sort()) chips.push(el("button", { class: "chip" + (ui.topic === t ? " on" : ""), text: t, onclick: () => setTopic(t) }));
+  replace("chips", chips);
+  setText("clock", s.clock + (s.timezone ? " " + s.timezone : ""));
+}
+document.getElementById("search").addEventListener("input", e => { ui.query = e.target.value.trim(); render(); });
+document.getElementById("theme").addEventListener("click", () => cycleTheme());
+function setTopic(t) { ui.topic = t; ownTopic = true; try { localStorage.setItem("dasteam-topic", t || ""); } catch (e) {} render(); }
+function cycleTheme() {
+  const d = document.documentElement, next = { "": "light", light: "dark", dark: "" }[d.dataset.theme || ""];
+  if (next) d.dataset.theme = next; else delete d.dataset.theme;
+  ownTheme = next || null;
+  try { next ? localStorage.setItem("dasteam-theme", next) : localStorage.removeItem("dasteam-theme"); } catch (e) {}
+  if (snap) renderHeader(snap);
+}
+
+const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"], low: ["▽", "low priority"] };
+// One compact row per job: CPU, memory, age, priority, the shard bar (done | running | rest)
+// with the running count beside it and done/total under it, who, label.
+function renderJobs(s) {
+  const jobs = s.jobs.filter(j => inTopic(j.team) && matches(j.who, j.label, j.id, j.team));
+  replace("qcount", `${jobs.length} job${jobs.length === 1 ? "" : "s"} · `,
+    el("span", { class: "green", title: "shards running", text: `▶${s.queue.running} running` }), " · ",
+    el("span", { class: "yellow", title: "shards ready, waiting for room", text: `◷${s.queue.ready} waiting` }));
+  setText("qextra", "");
+  if (!jobs.length) return replace("jobs", el("div", { class: "empty", text: "no active jobs" }));
+  const rows = [];
+  for (const j of jobs) {
+    const open = ui.openJobs.has(j.id), total = Math.max(1, j.shards.length);
+    const pct = n => (100 * n / total).toFixed(1) + "%";
+    const prio = PRIO[j.prio] || [j.prio, j.prio];
+    const toggle = () => { open ? ui.openJobs.delete(j.id) : ui.openJobs.add(j.id); render(); };
+    const jcard = ["job:" + j.id, () => jobCard(j)];
+    rows.push(el("tr", { class: "row click job", onclick: toggle },
+      el("td", { class: "r num", title: "CPU", text: j.cpu_pct.toFixed(0) + "%" }),
+      el("td", { class: "r num", title: "memory", text: gib(j.mem_gib) }),
+      el("td", { class: "r num faint", title: "age", text: age(s.t - j.created_at) }),
+      el("td", {}, el("span", { class: "prio " + j.prio, title: prio[1], text: prio[0] })),
+      el("td", { class: "shardcell", title: `${j.done} done, ${j.running} running, ${j.ready} ready of ${j.shards.length} shards` },
+        el("div", { class: "barline" },
+          el("span", { class: "sbar" },
+            el("span", { class: "done", style: `width:${pct(j.done)}` }),
+            el("span", { class: "run", style: `width:${pct(j.running)}` })),
+          j.running ? el("span", { class: "pn", text: "p" + j.running }) : null),
+        el("div", { class: "sub", text: `${j.done}/${j.shards.length}` })),
+      el("td", { class: "who", text: j.who })));
+    // The label underneath, small, from the priority column on.
+    rows.push(el("tr", { class: "click joblabel", onclick: toggle }, el("td", { colspan: 3 }),
+      el("td", { colspan: 3, class: "wrap" }, el("span", { card: jcard, text: j.label }))));
+    if (open) {
+      const shards = j.shards.map(sh => el("span", {},
+        el("span", { class: { running: "green", failed: "red", ready: "yellow", done: "faint" }[sh.state] || "", text: sh.state.padEnd(8) }),
+        ` ${sh.shard_id}`, sh.peak_gib ? el("span", { class: "muted", text: ` ${gib(sh.peak_gib)}` }) : null));
+      rows.push(el("tr", { class: "detail" }, el("td", { colspan: 6 },
+        el("div", { class: "muted mono", text: `${j.id} · team ${j.team}` }), el("div", { class: "shards" }, shards))));
+    }
+  }
+  replace("jobs", el("table", { class: "jobs" }, rows));
+}
+
+function jobCard(j) {
+  const by = {};
+  for (const sh of j.shards) by[sh.state] = (by[sh.state] || 0) + 1;
+  const failed = j.shards.filter(sh => sh.state === "failed" || sh.blocked_why);
+  return [el("div", { class: "chead", text: j.label }),
+    kv([["job", j.id], ["by", j.who], ["team", j.team], ["priority", j.prio], ["submitted", when(j.created_at)],
+        ["shards", Object.entries(by).map(([k, n]) => `${n} ${k}`).join(", ")],
+        ["CPU", j.cpu_pct.toFixed(0) + "%"], ["memory", gib(j.mem_gib)]]),
+    failed.length ? el("div", { class: "hist" }, failed.slice(0, 10).map(sh => el("div", {},
+      el("span", { class: "num", text: sh.shard_id }), sh.blocked_why || `exit ${sh.exit_code}`))) : null];
+}
+function prCard(p) {
+  const st = p.state || {};
+  return [el("div", { class: "chead", text: `#${p.number} ${p.title}` }),
+    kv([["state", [st.draft ? "draft" : "ready", st.failed ? "checks failed" : st.passed ? "checks passed" : st.pending ? "checks pending" : null].filter(Boolean).join(", ")],
+        ["stacked", st.stacked ? "on a PR not watched here" : null], ["watched by", p.agents.join(", ")], ["link", p.url]])];
+}
+function prBadge(p) {
+  const st = p.state || {}, ci = st.failed ? ["✗", "red", "a required check failed"] : st.passed ? ["✓", "green", "required checks passed"]
+    : st.pending ? ["…", "yellow", "checks pending"] : null;
+  const href = linkTo(p.url) === "graphite" ? graphite(p.url) : p.url;
+  return el("a", { class: "pr" + (st.draft ? " draft" : ""), href, target: "_blank", rel: "noopener", card: [`pr:${p.url}`, () => prCard(p)] },
+    "#" + p.number, ci ? el("span", { class: "ci " + ci[1], title: ci[2], text: ci[0] }) : null,
+    st.stacked ? el("span", { class: "faint", title: "stacked on a PR not shown here", text: " ↓" }) : null);
+}
+// Each stack as a tree drawn left to right: a PR, then the PRs stacked on it, forks one below the other.
+function prTree(t) {
+  const kids = t.children.length
+    ? el("div", { class: "hkids" }, t.children.map(c => el("div", { class: "hrow" }, prTree(c)))) : null;
+  return el("div", { class: "hnode" }, prBadge(t), kids);
+}
+function treeMatches(t) { return matches(t.title, "#" + t.number, ...t.agents) || t.children.some(treeMatches); }
+function treeSize(t) { return 1 + t.children.reduce((a, c) => a + treeSize(c), 0); }
+function renderPRs(s) {
+  let n = 0;
+  const repos = s.prs.map(g => {
+    const trees = (g.trees || []).filter(treeMatches);
+    n += trees.reduce((a, t) => a + treeSize(t), 0);
+    if (!trees.length) return null;
+    return el("div", { class: "repo" }, el("span", { class: "name", text: g.label }),
+      el("div", { class: "forest" }, trees.map(prTree)));
+  }).filter(Boolean);
+  setText("prcount", n ? String(n) : "");
+  replace("prs", repos.length ? el("div", { class: "prs" }, repos) : el("div", { class: "empty", text: "no watched pull requests" }));
+}
+
+// `claude-fable-5-2` -> `fable`; a label as an id (`Gemini 4 Neon (Medium)` -> `gemini-4-neon-medium`);
+// other ids as they are. The card has the full name.
+const shortModel = m => { const c = m.match(/^claude-([a-z]+)/); return c ? c[1] : m.toLowerCase().replace(/[()]/g, "").trim().replace(/\s+/g, "-"); };
+function memberCard(r) {
+  return [el("div", { class: "chead", text: r.agent }),
+    kv([["role", r.role], ["team", (r.topics || []).join(", ")], ["state", r.state], ["sub-agent of", r.parent],
+        ["cli", r.cli], ["model", r.model], ["prompt cache", r.cache_warm ? "warm" : "cold"], ["host", r.host],
+        ["last turn", when(r.last_turn_at)], ["status set", when(r.status_at)]]),
+    r.status ? el("div", { class: "ctext", text: r.status }) : null];
+}
+function memberEntry(r) {
+  return el("div", { class: "member" },
+    el("div", { class: "line" },
+      el("b", { class: "name", text: r.agent, card: ["member:" + r.agent_key, () => memberCard(r)] }),
+      r.role && r.role !== "member" ? el("span", { class: "rolename", text: r.role }) : null,
+      el("span", { class: "state " + r.state, title: r.state }, el("i")),
+      el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model ? "\n" + r.model : "") },
+        r.cli + (r.model ? "/" + shortModel(r.model) : "")),
+      el("span", { class: "num faint age", title: "last seen", text: age(r.age_s) })),
+    r.status || r.stale_min != null ? el("div", { class: "status" },
+      r.stale_min != null ? el("span", { class: "stale", title: "status older than the work", text: `≥${r.stale_min}m` }) : null,
+      r.status || "") : null);
+}
+// The roster as a tree: team, its members (by role, then name), their sub-agents.
+function renderRoster(s) {
+  const rs = s.roster.filter(r => rosterInTopic(r) && matches(r.agent, r.status, r.role, ...(r.topics || [])));
+  setText("rcount", String(rs.length));
+  if (!rs.length) return replace("roster", el("div", { class: "empty", text: "nobody here" }));
+  const teams = new Map(), nodes = new Map();
+  for (const r of rs) {
+    const node = { r, kids: [] };
+    nodes.set(r.agent_key, node);
+    const parent = r.parent && nodes.get(r.parent);
+    if (parent) { parent.kids.push(node); continue; }  // the snapshot lists sub-agents after their parent
+    const t = (r.topics || [])[0] || "";
+    if (!teams.has(t)) teams.set(t, []);
+    teams.get(t).push(node);
+  }
+  const branch = list => el("ul", { class: "kids" }, list.map(n => el("li", {}, memberEntry(n.r), n.kids.length ? branch(n.kids) : null)));
+  replace("roster", el("div", { class: "tree" }, [...teams].map(([t, list]) =>
+    el("div", { class: "teamnode" }, el("div", { class: "team", text: t || "(no team)" }), branch(list)))));
+}
+
+// Alerts by team (machine-wide ones first): kind, agent and age, the detail small underneath.
+function renderAlerts(s) {
+  const as = s.alerts.filter(a => (!a.topic || inTopic(a.topic)) && matches(a.kind, a.detail, a.agent));
+  setText("acount", as.length ? String(as.length) : "");
+  document.getElementById("sec-alerts").classList.toggle("none", !as.length);  // no alerts: no section
+  if (!as.length) return replace("alerts");
+  const teams = new Map();
+  for (const a of as) { const t = a.topic || ""; if (!teams.has(t)) teams.set(t, []); teams.get(t).push(a); }
+  const order = [...teams.keys()].sort((x, y) => (x === "" ? -1 : y === "" ? 1 : x.localeCompare(y)));
+  replace("alerts", el("div", { class: "tasklist" }, order.map(team => el("div", { class: "teamnode" },
+    ui.topic && team ? null : el("div", { class: "team", text: team || "machine" }),
+    teams.get(team).map(a => el("div", { class: "task" },
+      el("div", { class: "line" },
+        el("span", { class: "akind", text: a.kind, card: ["alert:" + a.id, () => [el("div", { class: "chead", text: a.kind }),
+          kv([["alert", "#" + a.id], ["agent", a.agent], ["team", a.topic || "machine"], ["raised", when(a.created_at)]]),
+          a.detail ? el("div", { class: "ctext", text: a.detail }) : null]] }),
+        a.agent ? el("span", { class: "muted", text: a.agent }) : null,
+        el("span", { class: "num faint age", text: age(s.t - a.created_at) })),
+      el("div", { class: "status", text: a.detail })))))));
+}
+
+// Tasks by state (in progress, blocked, not yet started, backlog), then priority and id; grouped by
+// team, a team placed by its first task. All of them: no cut.
+const TASK_ORDER = ["in_progress", "blocked", "acked", "assigned", "backlog"];
+const PRIO_RANK = { high: 0, medium: 1, low: 2 };
+function renderTasks(s) {
+  const rank = st => { const i = TASK_ORDER.indexOf(st); return i < 0 ? TASK_ORDER.length : i; };
+  const ts = (s.tasks || []).filter(t => inTopic(t.topic) && matches(t.title, t.owner_disp, t.summary, t.state, t.pr))
+    .sort((a, b) => rank(a.state) - rank(b.state) || (PRIO_RANK[a.priority] ?? 1) - (PRIO_RANK[b.priority] ?? 1) || a.id - b.id);
+  setText("tcount", ts.length ? String(ts.length) : "");
+  if (!ts.length) return replace("tasks", el("div", { class: "empty", text: "no open tasks" }));
+  const color = { in_progress: "green", blocked: "red", assigned: "yellow", acked: "cyan", backlog: "faint" };
+  const teams = new Map();
+  for (const t of ts) { if (!teams.has(t.topic)) teams.set(t.topic, []); teams.get(t.topic).push(t); }
+  replace("tasks", el("div", { class: "tasklist" }, [...teams].map(([team, list]) => el("div", { class: "teamnode" },
+    ui.topic ? null : el("div", { class: "team", text: team }),
+    list.map(t => el("div", { class: "task" },
+      el("div", { class: "line" },
+        el("span", { class: "num faint", text: "#" + t.id, card: ["task:" + t.id, () => taskCard(t)] }),
+        el("span", { class: "tstate " + (color[t.state] || ""), text: t.state.replace("_", " ") }),
+        t.priority !== "medium" ? el("span", { class: "prio " + t.priority, title: (PRIO[t.priority] || [, t.priority])[1], text: (PRIO[t.priority] || [t.priority])[0] }) : null,
+        el("span", { class: "title", text: t.title }),
+        el("span", { class: "num faint age", title: "last change", text: age(s.t - t.updated_at) })),
+      el("div", { class: "status" },
+        el("span", { text: t.owner_disp }),
+        t.kind && t.kind !== "task" ? el("span", { class: "faint", text: " · " + t.kind }) : null,
+        t.pr ? el("span", { class: "faint", text: " · " + t.pr }) : null,
+        t.summary ? el("span", { text: " — " + t.summary }) : null)))))));
+}
+
+// A task's card: everything about it, with its recent history (fetched once per change).
+const taskCache = new Map();
+function taskCard(t) {
+  const key = `${t.id}:${t.updated_at}`;
+  if (!taskCache.has(key)) taskCache.set(key, fetch(`api/task/${t.id}`).then(r => r.ok ? r.json() : Promise.reject(new Error("task not found")))
+    .catch(e => { taskCache.delete(key); throw e; }));
+  return taskCache.get(key).then(f => [el("div", { class: "chead", text: `#${f.id} ${f.title}` }),
+    kv([["state", f.state.replace("_", " ")], ["priority", f.priority], ["kind", f.kind !== "task" ? f.kind : null], ["team", f.topic],
+        ["owner", f.owner_disp], ["assigned by", f.assigner_disp], ["PR", f.pr], ["created", when(f.created_at)],
+        ["changed", when(f.updated_at)], ["ack due", f.state === "assigned" ? when(f.ack_due_at) : null]]),
+    f.summary ? el("div", { class: "ctext", text: f.summary }) : null,
+    f.events.length ? el("div", { class: "hist" }, f.earlier ? el("div", { class: "faint", text: `+${f.earlier} earlier` }) : null,
+      f.events.map(ev => el("div", {}, el("span", { class: "num", text: when(ev.at).split(" (")[0] }), el("b", { text: ev.actor }), " " + ev.change))) : null]);
+}
+
+async function loadFull(id) {
+  if (ui.full.has(id)) return;
+  ui.full.set(id, null);
+  try { const r = await fetch(`api/message/${id}`); if (r.ok) ui.full.set(id, await r.json()); } catch (e) { ui.full.delete(id); }
+  ui.fullVersion++;
+  render();
+}
+function renderMessages(s) {
+  const all = s.messages.filter(m => inTopic(m.topic) && matches(m.subject, m.body, m.sender_disp, ...(m.to || []))).reverse();
+  const ms = all.slice(0, LIST_MAX);
+  setText("mcount", String(ms.length));
+  if (!ms.length) return replace("messages", el("div", { class: "empty", text: "no messages" }));
+  replace("messages", ms.map(m => {
+    const open = ui.openMsgs.has(m.id);
+    let body = null;
+    if (open) {
+      const full = ui.full.get(m.id);
+      const text = full ? full.body : (m.body || "") + (m.body_cut ? "\n…" : "");
+      if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
+      const arts = (full && full.artifacts) || [];
+      body = [text && text !== m.subject ? el("pre", { text }) : null,
+        arts.length ? el("div", { class: "muted mono" }, arts.map(a => el("div", { text: `artifact: ${a.resolved_path || a.path} (${a.size_bytes}B)` }))) : null];
+    }
+    const to = m.broadcast ? "*" : (m.to || []).join(", ");
+    return el("div", { class: "msg" + (m.priority !== "normal" ? " urgent" : ""),
+        onclick: e => { if (e.target.closest("pre")) return; open ? ui.openMsgs.delete(m.id) : ui.openMsgs.add(m.id); render(); } },
+      el("div", { class: "head" },
+        el("span", { class: "faint num", text: m.time }),
+        el("span", { class: "who", text: m.sender_disp + (m.origin_topic ? "@" + m.origin_topic : "") }),
+        el("span", { class: "muted", text: "→ " + to + (m.cc && m.cc.length ? "  cc " + m.cc.join(", ") : "") }),
+        el("span", { class: "kind " + m.kind, text: m.kind }),
+        ui.topic ? null : el("span", { class: "topic", text: m.topic }),
+        el("span", { class: "faint num", style: "margin-left:auto", text: "#" + m.id })),
+      el("div", { class: "subj", text: m.subject }), body);
+  }), more(all.length - ms.length));
+}
+
+function render() {
+  if (!snap) return;
+  const s = snap;
+  applySettings(s.ui);
+  renderHeader(s);
+  section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
+  section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
+  section("prs", s.prs, () => renderPRs(s));
+  section("roster", s.roster, () => renderRoster(s));
+  section("alerts", [s.alerts, Math.floor(s.t / 60)], () => renderAlerts(s));
+  section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
+  section("messages", s.messages, () => renderMessages(s));
+  followCard();
+}
+
+let pageVersion = null;
+function accept(s) {
+  // The server's page changed (an update of the checkout): load it, keeping filters (local storage).
+  if (s.page && pageVersion && s.page !== pageVersion) { location.reload(); return; }
+  pageVersion = pageVersion || s.page;
+  snap = s;
+  hist.cpu.push(s.host.cpu_busy_pct); hist.swap.push(s.host.swap_out_mib_s);
+  for (const k in hist) if (hist[k].length > HIST) hist[k].shift();
+  render();
+}
+
+function connect() {
+  const live = document.getElementById("live");
+  const es = new EventSource("api/events");
+  // The first event of a stream is a whole snapshot, later ones only the sections that changed.
+  let first = true;
+  es.onopen = () => { first = true; live.className = "live on"; setText("livetext", "live"); };
+  es.onmessage = e => {
+    try { const part = JSON.parse(e.data); accept(first || !snap ? part : { ...snap, ...part }); first = false;
+          setText("err", ((snap.ui || {}).errors || []).join(" · ")); }
+    catch (err) { setText("err", String(err)); }
+  };
+  es.onerror = () => { live.className = "live off"; setText("livetext", "reconnecting…"); };
+}
+connect();
+</script>
+</body>
+</html>

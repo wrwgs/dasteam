@@ -4,6 +4,7 @@ members, stuck tasks, and the CLI fixes found in the transcript analysis."""
 from __future__ import annotations
 
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -137,6 +138,62 @@ class TestDiscipline(unittest.TestCase):
         self.assertNotIn("0 new mailbox", out.getvalue())
         self.assertNotIn("Agent notification", out.getvalue())
 
+    def test_watcher_stops_when_its_session_ends(self) -> None:
+        polls = []
+
+        def retire_during_first_poll(_s: float) -> None:  # the session retires while its watcher runs
+            if polls:
+                raise AssertionError("kept watching")
+            polls.append(_s)
+            self.store.leave_session(session_id="h-sid", done_status="finished")
+            self.store.send_message(topic="team-t", sender="Priam", to=["Hector"], kind="note", body="please look")
+
+        err = io.StringIO()
+        with redirect_stderr(err), mock.patch("dasteam.daemon.watch.time.sleep", side_effect=retire_during_first_poll), \
+                mock.patch("dasteam.daemon.watch.wake_codex_thread", side_effect=AssertionError("woke a retired session")):
+            rc = run_codex_watcher(self.store, self.cfg, agent="Hector", topics=["team-t"], session_id="h-sid",
+                                   thread_id="t", heartbeat_interval_s=0.0, debounce_s=0.0)
+        self.assertEqual(rc, 0)
+        self.assertIn("has ended; stopping", err.getvalue())
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "codex_wake_failed"], [])
+
+    def test_agy_subagent_turn_records_its_model(self) -> None:
+        self.store.join_session(session_id="conv-p", agent="Poseidon", topics=["team-t"], cli="agy", status="leading")
+        self.store.join_session(session_id="conv-s/fix", agent="Poseidon.fix", topics=[], cli="agy", status="fixing")
+        payload = {"conversationId": "conv-s", "modelName": "Gemini 4 Neon (Medium)"}
+        self.assertIsNone(evaluate_stop_hook("agy", payload, self.cfg))  # a sub-agent is never gated
+        self.assertEqual(self.store.get_session(session_id="conv-s/fix")["model"], "Gemini 4 Neon (Medium)")
+        self.assertIsNone(self.store.get_session(session_id="conv-p")["model"])
+        self.assertEqual(self.store.conversation_sessions(conversation="conv"), [])  # whole ids only
+
+    def test_turn_end_records_the_model(self) -> None:
+        from dasteam.adapters.stop_hook import turn_model
+        transcript = Path(self.tmp.name) / "t.jsonl"
+        # The model that answered, from the newest reply: not a request's (the model asked for,
+        # e.g. a router's alias), not a synthetic reply, however far back it is.
+        lines = [{"type": "assistant", "message": {"model": "claude-opus-5-5"}},
+                 {"type": "assistant", "message": {"model": "ccs-kimi-k3.1-pro"}},
+                 {"type": "assistant", "message": {"model": "<synthetic>"}},
+                 {"type": "api-request", "params": {"model": "claude-router-6363"}, "pad": "x" * 200_000},
+                 {"type": "user"}]
+        transcript.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+        self.assertEqual(turn_model({"transcript_path": str(transcript)}), "ccs-kimi-k3.1-pro")
+        self.assertEqual(turn_model({"model": "claude-router-6363", "transcript_path": str(transcript)}), "ccs-kimi-k3.1-pro")
+        codex = Path(self.tmp.name) / "c.jsonl"
+        codex.write_text(json.dumps({"type": "turn_context", "payload": {"model": "gpt-6.2-astra"}}) + "\n", encoding="utf-8")
+        self.assertEqual(turn_model({"transcript_path": str(codex)}), "gpt-6.2-astra")
+        # Without a transcript reply, the hook input's own.
+        self.assertEqual(turn_model({"model": "gpt-6.2-astra", "transcript_path": str(transcript) + ".missing"}), "gpt-6.2-astra")
+        self.assertIsNone(turn_model({"transcript_path": str(transcript) + ".missing"}))
+        # agy names the model by its label, at the top or under `common`; nothing else is taken.
+        self.assertEqual(turn_model({"modelName": "Gemini 4 Neon (Medium)"}), "Gemini 4 Neon (Medium)")
+        self.assertEqual(turn_model({"common": {"modelName": "auto"}}), "auto")
+        self.assertIsNone(turn_model({"modelName": "bad\nlabel"}))
+        self.store.touch_turn(session_id="h-sid", model="claude-fable-5-2")
+        self.store.touch_turn(session_id="h-sid")  # unknown this time: keeps the last one
+        [hector] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
+        self.assertEqual(hector["model"], "claude-fable-5-2")
+
     # Monitor ----------------------------------------------------------------------------
 
     def monitor(self, **kw: float) -> TeamMonitor:
@@ -203,8 +260,8 @@ class TestDiscipline(unittest.TestCase):
 
     def local_qcfg(self, cap: float = 0.25) -> "object":
         (self.home / "config.toml").write_text(
-            f'[queues.default]\nlocal = ["beam-daemon"]\nlocal_cap_gib = {cap}\nlocal_idle_minutes = 30\n', encoding="utf-8")
-        return load_config(home=self.home, allow_unsafe_fs=True).queue_config("default")
+            f'[local]\nservers = ["beam-daemon"]\ncap_gib = {cap}\nidle_minutes = 30\n', encoding="utf-8")
+        return load_config(home=self.home, allow_unsafe_fs=True).local
 
     @unittest.skipUnless(sys.platform == "linux", "owners are read from /proc/<pid>/environ")
     def test_a_listener_guards_its_own_local_servers(self) -> None:

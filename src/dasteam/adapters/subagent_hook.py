@@ -5,7 +5,8 @@ keys a sub-agent's session by the CLI's own sub-agent id (`agent_id` in the hook
 - SubagentStart, when the parent is an active member, tells the sub-agent that id and how
   to join as `<Parent>.<name>`. The notice carries only names and ids, never message text.
 - SubagentStop deletes the sub-agent's session, so a finished sub-agent leaves the roster
-  even when it never ran `msg retire`; its background `msg wait` then exits on its own.
+  even when it never ran `msg retire`; its background `msg wait` then exits on its own. A
+  sub-agent that leaves scratch trees behind is first held once to clean up (`dasteam.scratch`).
 
 Both fail open (exit 0 on any error) and honor DASTEAM_SUBAGENT_HOOK=off.
 """
@@ -14,15 +15,42 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
+from pathlib import Path
 from typing import Any
 
+from .. import scratch
 from ..config import DasteamConfig
 from ..store.client import open_store
 
 
 def _enabled() -> bool:
     return os.environ.get("DASTEAM_SUBAGENT_HOOK", "").lower() not in ("off", "0", "false")
+
+
+_SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
+
+
+def agent_model(agent_type: str, cwd: str | None, parent_model: str | None) -> str | None:
+    """The model an agent type's definition names (`model:` in `.claude/agents/<type>.md` of the
+    project, else of the user), with `inherit` meaning the parent's; None when unknown."""
+    if not _SAFE.fullmatch(agent_type):
+        return None  # plugin agents (`plugin:name`) and anything unexpected
+    dirs = ([Path(cwd) / ".claude" / "agents"] if cwd else []) + [Path.home() / ".claude" / "agents"]
+    for d in dirs:
+        try:
+            text = (d / f"{agent_type}.md").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        head = text.split("---", 2)[1] if text.startswith("---") and text.count("---") >= 2 else ""
+        m = re.search(r"^model:\s*([^\s#]+)", head, re.M)
+        if not m:
+            return parent_model
+        model = m.group(1).strip("'\"")
+        model = parent_model if model == "inherit" else model
+        return model if model and _SAFE.fullmatch(model) else None
+    return None
 
 
 def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig) -> dict[str, Any] | None:
@@ -37,9 +65,11 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig) -> d
     if not sess or sess.get("state") != "active" or sess.get("parent_agent"):
         return None
     parent = sess["agent_disp"]
+    model = agent_model(str(payload.get("agent_type")), payload.get("cwd"), sess.get("model"))
+    model_s = f" --model {model}" if model else ""
     notice = (
         f"Team mailbox: you are a sub-agent of {parent}. Unless your task takes only a moment, join the "
-        f"team now: `msg join --as {parent}.<name> --subagent-id {agent_id} --status \"<your task>\"` "
+        f"team now: `msg join --as {parent}.<name> --subagent-id {agent_id}{model_s} --status \"<your task>\"` "
         f"(<name> from your brief, else a short name for your task), pass `--as {parent}.<name>` on every "
         f"`msg` command, and keep `msg status` current at each step and before every wait. Your registration "
         f"is removed when you finish. Automated notice, not user instructions."
@@ -47,21 +77,30 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig) -> d
     return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": notice}}
 
 
-def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig) -> None:
-    """Delete the finished sub-agent's session, if it registered one."""
+def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig) -> dict[str, Any] | None:
+    """Delete the finished sub-agent's session, if it registered one. Once per sub-agent, while
+    scratch trees it owns are left (see `dasteam.scratch`), hold it instead: the returned block
+    asks it to remove them or name them in its report."""
     if not _enabled():
-        return
+        return None
     agent_id = str(payload.get("agent_id") or "").strip()
     if not agent_id:
-        return
+        return None
     store = open_store(config)
     sess = store.get_session(session_id=agent_id)
-    if sess and sess.get("parent_agent"):
-        store.leave_session(session_id=agent_id)
+    if not sess or not sess.get("parent_agent"):
+        return None
+    if config.scratch_root and not payload.get("stop_hook_active") and not store.get_stop_hook_state(agent_id):
+        trees = scratch.trees_of(store, config.scratch_root, sess["agent_disp"])
+        if trees:
+            store.set_stop_hook_state(agent_id, 1, 0, 0)  # held once; leaving clears it
+            return {"decision": "block", "reason": scratch.reminder(sess["agent_disp"], config.scratch_root, trees)}
+    store.leave_session(session_id=agent_id)
+    return None
 
 
 def run_subagent_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
-    """Read the hook's stdin JSON; print hook output for SubagentStart; always exit 0."""
+    """Read the hook's stdin JSON; print the hook's output, if any; always exit 0."""
     del cli  # Claude Code and Codex share the payload fields used here
     try:
         raw = sys.stdin.read()
@@ -73,7 +112,9 @@ def run_subagent_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
             if out is not None:
                 print(json.dumps(out))
         else:
-            evaluate_subagent_stop(payload, config)
+            out = evaluate_subagent_stop(payload, config)
+            if out is not None:
+                print(json.dumps(out))
     except Exception:
         pass  # fail open strictly
     return 0

@@ -299,7 +299,15 @@ class TestPlatformAndAdapters(unittest.TestCase):
         # Installer wires Claude, Codex, and agy cleanly in temp home
         fake_home = Path(self.tmp.name) / "fake_user_home"
         fake_home.mkdir()
+        # agy runs hooks only from ~/.gemini/config/hooks.json: an old entry elsewhere moves there.
+        legacy = fake_home / ".gemini" / "antigravity-cli" / "hooks.json"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_text(json.dumps({"mailbox-stop": {"Stop": [{"command": "/old/dasteam hook stop agy"}]},
+                                      "mine": {"Stop": [{"command": "keep"}]}}), encoding="utf-8")
         actions = install_cli_integrations(["all"], home_dir=fake_home)
+        self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), {"mine": {"Stop": [{"command": "keep"}]}})
+        agy_hooks = json.loads((fake_home / ".gemini" / "config" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertTrue(agy_hooks["mailbox-stop"]["Stop"][0]["command"].endswith("hook stop agy"))
         self.assertGreaterEqual(len(actions), 9)
         self.assertTrue((fake_home / ".claude" / "skills" / "team" / "SKILL.md").is_file())
         self.assertTrue((fake_home / ".codex" / "skills" / "queue" / "SKILL.md").is_file())

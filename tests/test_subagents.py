@@ -158,6 +158,37 @@ class TestSubagents(unittest.TestCase):
         self.store.leave_session(session_id="p-sid")
         self.assertIsNone(self.store.get_session(session_id="a-1"))
 
+    def test_subagent_model_from_definition_and_transcript(self) -> None:
+        from dasteam.adapters.stop_hook import subagent_models
+        from dasteam.adapters.subagent_hook import agent_model
+        proj = Path(self.tmp.name) / "proj"
+        agents = proj / ".claude" / "agents"
+        agents.mkdir(parents=True)
+        (agents / "fable-a.md").write_text("---\nname: fable-a\nmodel: fable\n---\nbody", encoding="utf-8")
+        (agents / "inherit-a.md").write_text("---\nname: inherit-a\nmodel: inherit\n---\n", encoding="utf-8")
+        with mock.patch("dasteam.adapters.subagent_hook.Path.home", return_value=Path(self.tmp.name) / "nohome"):
+            self.assertEqual(agent_model("fable-a", str(proj), "claude-opus-5-5"), "fable")
+            self.assertEqual(agent_model("inherit-a", str(proj), "claude-opus-5-5"), "claude-opus-5-5")
+            self.assertIsNone(agent_model("Explore", str(proj), "claude-opus-5-5"))  # no definition
+            self.assertIsNone(agent_model("lean4:golfer", str(proj), "x"))
+            payload = {"session_id": "p-sid", "agent_id": "agent-9", "agent_type": "fable-a", "cwd": str(proj)}
+            ctx = evaluate_subagent_start(payload, self.cfg)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("--subagent-id agent-9 --model fable --status", ctx)
+        rc, _, err = self._msg("join", "--as", "Priam.scout", "--subagent-id", "agent-9", "--model", "fable", "--status", "scouting")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(self.store.get_session(session_id="agent-9")["model"], "fable")
+
+        # The parent's turn end reads the sub-agent's own transcript.
+        transcript = Path(self.tmp.name) / "proj-transcripts" / "p-sid.jsonl"
+        sub_dir = transcript.parent / "p-sid" / "subagents"
+        sub_dir.mkdir(parents=True)
+        (sub_dir / "agent-agent-9.jsonl").write_text('{"type":"assistant","message":{"model":"claude-fable-5-2"}}\n', encoding="utf-8")
+        models = subagent_models(self.store, "Priam", "p-sid", str(transcript))
+        self.assertEqual(models, {"agent-9": "claude-fable-5-2"})
+        self.store.set_session_models(models=models)
+        self.assertEqual(self.store.get_session(session_id="agent-9")["model"], "claude-fable-5-2")
+        self.assertEqual(subagent_models(self.store, "Priam", "p-sid", str(transcript)), {})  # unchanged
+
     def test_hooks_announce_and_remove_subagent(self) -> None:
         payload = {"session_id": "p-sid", "agent_id": "agent-9", "agent_type": "sonnet-a"}
         out = evaluate_subagent_start(payload, self.cfg)

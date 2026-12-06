@@ -1,10 +1,10 @@
-"""Guard for servers agents run outside the queue (e.g. a Lean language server).
+"""Guard for servers agents run outside the queue (e.g. a language server).
 
-The queue config's `local` names their processes (by default for the `default` queue). Every
+`[local] servers` in config.toml names their processes (see `LocalConfig`). Every
 team member's long-lived listener (`msg wait`, `dasteam watch`) guards the servers started from
 its own CLI session or a sub-agent's, in whatever container it runs; the dispatcher guards the
 orphans in its container (servers whose session has no live listener). A guard measures each
-server's process tree, stops one that outgrows `local_cap_gib` or used no CPU for `local_idle_s`
+server's process tree, stops one that outgrows `cap_gib` or used no CPU for `idle_minutes`
 (SIGTERM, then SIGKILL on the next check), tells its owner, and reports the memory under
 `service_status` `local:<host>:<who>` so `dasteam top` can show `local` for every container.
 Its idle timers live in that report, so they survive a listener's re-arm.
@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from ..config import QueueConfig
+from ..config import LocalConfig
 from .metrics import named_process_trees, proc_cpu_seconds, proc_private_gib, process_table
 from ..util import now_ts
 
@@ -49,14 +49,14 @@ class LocalServerGuard:
     def __init__(
         self,
         store: Any,
-        qcfg: QueueConfig,
+        local: LocalConfig,
         *,
         session_id: str | None = None,
         orphans: bool = False,
         sender: str = "dasteam.guard",
     ) -> None:
         self.store = store
-        self.qcfg = qcfg
+        self.local = local
         self.session_id = session_id
         self.orphans = orphans
         self.sender = sender
@@ -67,7 +67,7 @@ class LocalServerGuard:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.qcfg.local) and (self.orphans or bool(self.session_id))
+        return bool(self.local.servers) and (self.orphans or bool(self.session_id))
 
     def _owner(self, pid: int, mine: dict[str, Any] | None) -> tuple[bool, dict[str, Any] | None]:
         """(is this guard's server, its owning session)."""
@@ -97,7 +97,7 @@ class LocalServerGuard:
             prev = next((d for d in self.store.current_services(prefix=self.report_name) if d.get("name") == self.report_name), None)
             self.state = {str(k): list(v) for k, v in ((prev or {}).get("roots") or {}).items()}
         rows = process_table() if table is None else table
-        trees = named_process_trees(set(self.qcfg.local), exclude_pgids=exclude_pgids, table=rows)
+        trees = named_process_trees(set(self.local.servers), exclude_pgids=exclude_pgids, table=rows)
         name_of = {pid: comm for pid, _, _, comm in rows}
         mine = self.store.get_session(session_id=self.session_id) if self.session_id else None
         mem_by_name: dict[str, float] = {}
@@ -120,9 +120,9 @@ class LocalServerGuard:
             if cpu - prev_cpu > CPU_ACTIVE_S:
                 active_at = now
             reason = None
-            if self.qcfg.local_cap_gib > 0 and mem > self.qcfg.local_cap_gib:
-                reason = f"its memory grew to {mem:.1f}G, over the {self.qcfg.local_cap_gib:g}G cap"
-            elif self.qcfg.local_idle_s > 0 and now - active_at >= self.qcfg.local_idle_s:
+            if self.local.cap_gib > 0 and mem > self.local.cap_gib:
+                reason = f"its memory grew to {mem:.1f}G, over the {self.local.cap_gib:g}G cap"
+            elif self.local.idle_s > 0 and now - active_at >= self.local.idle_s:
                 reason = f"it used no CPU for {int((now - active_at) // 60)}m while holding {mem:.1f}G"
             if reason:
                 _signal_all(pids, signal.SIGTERM)
@@ -151,17 +151,20 @@ class LocalServerGuard:
         )
         if owner and topic:
             try:
+                to = self.store.route_recipients(topic=topic, agents=[owner["agent_disp"]])["to"]
+                if not to:
+                    return
                 self.store.send_message(
                     topic=topic,
                     sender=self.sender,
-                    to=[owner["agent_disp"]],
+                    to=to,
                     kind="alert",
                     priority="fyi" if idle else "normal",
                     subject=detail[:160],
                     body=detail + ". Start it again when you need it, and stop it yourself when idle.",
                 )
-            except Exception:
-                pass
+            except Exception as e:
+                print(f"dasteam: could not tell {owner['agent_disp']} that {name} was stopped: {e}", file=sys.stderr, flush=True)
 
 
 def _signal_all(pids: set[int], sig: int) -> None:

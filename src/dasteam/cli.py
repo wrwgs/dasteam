@@ -23,6 +23,8 @@ from .daemon.watch import run_codex_watcher
 from .platform.metrics import HostSampler, recommend_concurrency
 from .store.client import open_store
 from .tui.top import run_top
+from .tui.web import lock_name as web_lock_name
+from .tui.web import serve_dashboard
 from .util import EX_USAGE, UsageError
 
 
@@ -69,8 +71,8 @@ def build_parser() -> StrictMetaParser:
 
     # monitor
     pm = sub.add_parser("monitor", help="non-LLM SLA & host-health monitor")
-    pm.add_argument("--manager", help="manager agent to alert on SLA breach (default: [monitor] manager in config.toml)")
-    pm.add_argument("--topic", help="topic for manager alerts (default: [monitor] topic in config.toml)")
+    pm.add_argument("--manager", help="manager for alerts no team manager receives (default: [monitor] manager in config.toml)")
+    pm.add_argument("--topic", help="topic of --manager (default: [monitor] topic in config.toml)")
     pm.add_argument("--mem-alert-gib", type=float, default=6.0)
     pm.add_argument("--listener-grace", type=float, default=120.0)
     pm.add_argument("--dispatcher-grace", type=float, default=60.0)
@@ -100,8 +102,9 @@ def build_parser() -> StrictMetaParser:
 
     # top
     pt = sub.add_parser("top", help="portable live dashboard (system + queue + team + stream)")
-    pt.add_argument("--interval", type=float, default=5.0)
+    pt.add_argument("--interval", type=float, help="seconds between refreshes (default: 5; with --http [web] interval, or 1)")
     pt.add_argument("--once", action="store_true")
+    pt.add_argument("--http", metavar="[HOST:]PORT", help="serve the dashboard as a live web page instead (default host 127.0.0.1)")
     pt.add_argument("--queue")
     pt.add_argument("--topic", action="append")
     pt.add_argument("--all", action="store_true")
@@ -221,11 +224,15 @@ def run_cli(argv: list[str] | None = None) -> int:
                 except singleton.AlreadyRunning as e:
                     print(f"dasteam monitor: {e}", file=sys.stderr)
                     return 1
+            manager = args.manager or config.monitor.get("manager")
+            fallback_topic = args.topic or config.monitor.get("topic")
+            if bool(manager) != bool(fallback_topic):
+                raise UsageError("the monitor's fallback manager takes both a manager and its topic ([monitor] manager, topic)")
             mon = TeamMonitor(
                 store,
                 config,
-                manager=args.manager or config.monitor.get("manager"),
-                topic=args.topic or config.monitor.get("topic"),
+                manager=manager,
+                topic=fallback_topic,
                 mem_alert_gib=args.mem_alert_gib,
                 listener_grace_s=args.listener_grace,
                 dispatcher_grace_s=args.dispatcher_grace,
@@ -237,11 +244,21 @@ def run_cli(argv: list[str] | None = None) -> int:
             )
             return mon.run(interval_s=args.interval, once=args.once)
 
+        if args.cmd == "top" and args.http:
+            if args.once or args.topic or args.all or args.plain:
+                raise UsageError("--http takes only --interval and --queue (the page filters by team itself)")
+            try:  # one dashboard per container
+                lock = singleton.acquire(config.home / web_lock_name())  # held until exit
+            except singleton.AlreadyRunning as e:
+                print(f"dasteam top --http: {e}", file=sys.stderr)
+                return 1
+            return serve_dashboard(store, config, args.http, queue_name=args.queue, interval_s=args.interval)
+
         if args.cmd == "top":
             return run_top(
                 store,
                 config,
-                interval_s=args.interval,
+                interval_s=args.interval if args.interval is not None else 5.0,
                 once=args.once,
                 queue_name=args.queue,
                 topics=args.topic,

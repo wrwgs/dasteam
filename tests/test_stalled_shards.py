@@ -74,7 +74,7 @@ class TestStalledShards(unittest.TestCase):
         self.assertIn("shard j1/s1 (Dev1: build) has used ~0 CPU for 6m while reserving 6.5G", alert["detail"])
         mail = [m for m in self.store.recent_messages(topics=["perf"]) if m["kind"] == "alert"]
         self.assertEqual(len(mail), 1)
-        self.assertEqual((mail[0]["to"], mail[0]["origin_topic"]), (["Athens"], "team-t"))
+        self.assertEqual((mail[0]["to"], mail[0]["origin_topic"]), (["Athens"], None))  # in the team's own topic
 
         self.tick([])  # it uses CPU again (or ended)
         self.mon.check_once()
@@ -90,7 +90,7 @@ class TestStalledShards(unittest.TestCase):
         self.assertEqual((dead.get("dev1"), dead.get("dev2")), ("perf", "team-t"))
         perf = [m for m in self.store.recent_messages(topics=["perf"]) if m["kind"] == "alert" and "Dev1" in m["body"]]
         own = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert" and "Dev2" in m["body"]]
-        self.assertEqual([(m["to"], m["origin_topic"]) for m in perf], [(["Athens"], "team-t")])
+        self.assertEqual([m["to"] for m in perf], [["Athens"]])
         self.assertEqual([m["to"] for m in own], [["Priam"]])
 
     def test_own_team_and_unknown_teams_go_to_the_monitors_manager(self) -> None:
@@ -99,6 +99,22 @@ class TestStalledShards(unittest.TestCase):
         self.assertEqual(len(self.alerts()), 2)
         mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
         self.assertEqual(sorted(m["to"][0] for m in mail), ["Priam", "Priam"])
+
+    def test_alerts_reach_active_team_managers_else_the_monitors_manager(self) -> None:
+        self.store.create_topic("ops")
+        self.store.join_session(session_id="o", agent="Olaf", topics=["ops"], role="manager")
+        self.store.leave_session(agent="Olaf", done_status="retired")  # a retired manager is not woken
+        self.store.join_session(session_id="d3", agent="Dev3", topics=["ops"])
+        self.tick([self.stalled(400, team="ops", shard="s3"), self.stalled(400, team="nowhere", shard="s4")])
+        self.mon.check_once()
+        alerts = {a["detail"].split()[1]: a["topic"] for a in self.alerts()}
+        self.assertEqual(alerts, {"j1/s3": "ops", "j1/s4": None})  # an unknown team: machine-wide
+        def mail(topic: str) -> list[tuple[str, list[str]]]:
+            return sorted((m["body"].split()[1], m["to"]) for m in self.store.recent_messages(topics=[topic]) if m["kind"] == "alert")
+        self.assertEqual(mail("ops"), [])
+        # ops has no active manager: the monitor's manager; machine-wide: every live team's managers.
+        self.assertEqual(mail("team-t"), [("j1/s3", ["Priam"]), ("j1/s4", ["Priam"])])
+        self.assertEqual(mail("perf"), [("j1/s4", ["Athens"])])
 
     def test_a_dead_dispatchers_report_does_not_count_and_zero_turns_it_off(self) -> None:
         self.store.set_queue_meta("q1", "last_tick", {"t": now_ts() - 600, "stalled": [self.stalled(900)]})

@@ -282,6 +282,16 @@ class TestGitHubWatches(unittest.TestCase):
         self.assertTrue(all(status == 200 for _, status in self.gh.calls), self.gh.calls)
         self.assertTrue(self.store.list_pr_watches()[0]["snapshot"]["pr"]["stacked"])
 
+    def test_retiring_removes_watches_leaving_keeps_them(self) -> None:
+        self.store.join_session(session_id="s-sid", agent="Priam.sub", topics=["team-t"])
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.store.add_pr_watch(repo="o/r", number=8, agent="Priam.sub", topic="team-t")
+        self.store.leave_session(session_id="p-sid")  # a restart keeps them (the sub-agent's mail goes to Priam)
+        self.assertEqual(sorted(w["number"] for w in self.store.list_pr_watches()), [7, 8])
+        self.store.join_session(session_id="p2", agent="Priam", topics=["team-t"])
+        self.store.leave_session(session_id="p2", done_status="finished")
+        self.assertEqual(self.store.list_pr_watches(), [])
+
     def test_claims_poll_each_watch_once_per_interval(self) -> None:
         self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
         self.assertEqual(len(self.store.claim_pr_watches(interval_s=60)), 1)

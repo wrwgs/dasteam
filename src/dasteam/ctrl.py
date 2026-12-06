@@ -1,11 +1,13 @@
-"""`dasteam_ctrl up|down|restart|status [monitor|dispatcher]`: run the team daemons on this host.
+"""`dasteam_ctrl up|down|restart|status [monitor|dispatcher|web]`: run the team daemons on this host.
 
 One monitor serves every team and one dispatcher runs each queue; each holds a lock file in
 `$DASTEAM_HOME` that names its host and pid (`platform/singleton.py`), so a second one, in any
 container sharing that directory, refuses to start. `up` starts the missing daemons here,
 detached, with this shell's environment (shards inherit it) and logs in `$DASTEAM_HOME/logs`;
-`down` stops the ones running here. The monitor takes its manager and topic from `[monitor]`
-in `config.toml`.
+`down` stops the ones running here. There is a dispatcher for each queue configured in
+`config.toml` (`[queues.<name>]`; `default` when none is), or for `--queue`. The web dashboard (`dasteam top --http`) runs on `[web] listen` (default
+DEFAULT_LISTEN) unless `[web] enabled = false`, one per container (its page is reachable only
+from there).
 """
 
 from __future__ import annotations
@@ -22,9 +24,11 @@ from typing import Any
 
 from .config import DasteamConfig, load_config
 from .platform import singleton
+from .tui.web import lock_name, page_url, parse_listen, terminal_link
 from .util import EX_USAGE
 
-DAEMONS = ("monitor", "dispatcher")
+DAEMONS = ("monitor", "dispatcher", "web")
+DEFAULT_LISTEN = "127.0.0.1:8765"
 STOP_WAIT_S = 30.0
 START_WAIT_S = 5.0
 
@@ -35,40 +39,64 @@ def _bin(name: str) -> str:
 
 
 class Ctrl:
-    def __init__(self, config: DasteamConfig, queue: str) -> None:
+    def __init__(self, config: DasteamConfig, queue: str, *, named: bool = False) -> None:
         self.config = config
         self.queue = queue
+        self.named = named  # several dispatchers: say which
         self.host = socket.gethostname()
 
+    def name(self, daemon: str) -> str:
+        return f"dispatcher {self.queue}" if daemon == "dispatcher" and self.named else daemon
+
     def lock_path(self, daemon: str) -> Path:
-        return self.config.home / ("monitor.lock" if daemon == "monitor" else f"dispatcher-{self.queue}.lock")
+        if daemon == "dispatcher":
+            return self.config.home / f"dispatcher-{self.queue}.lock"
+        if daemon == "web":
+            return self.config.home / lock_name()  # one per container: the page is local to it
+        return self.config.home / f"{daemon}.lock"
+
+    def listen(self) -> str | None:
+        """Where the web dashboard listens; None when `[web] enabled = false`."""
+        if self.config.web.get("enabled", True) is False:
+            return None
+        return str(self.config.web.get("listen") or DEFAULT_LISTEN)
 
     def command(self, daemon: str) -> list[str]:
         if daemon == "monitor":
             return [_bin("dasteam"), "monitor"]
+        if daemon == "web":
+            return [_bin("dasteam"), "top", "--http", self.listen() or ""]
         return [_bin("queue"), "--queue", self.queue, "serve"]
 
     def describe(self, daemon: str, h: dict[str, Any]) -> str:
         if not h:
-            return f"{daemon}: running (holder unknown; started by older code)"
-        return f"{daemon}: running, pid {h.get('pid')} on {h.get('host')}{' (here)' if h.get('host') == self.host else ''}"
+            return f"{self.name(daemon)}: running (holder unknown; started by older code)"
+        return f"{self.name(daemon)}: running, pid {h.get('pid')} on {h.get('host')}{' (here)' if h.get('host') == self.host else ''}"
+
+    def print_url(self) -> None:
+        host, port = parse_listen(self.listen() or "")
+        print(f"  {terminal_link(page_url(host, port), sys.stdout)}")
 
     def status(self, daemon: str) -> int:
         h = singleton.holder(self.lock_path(daemon))
-        print(self.describe(daemon, h) if h is not None else f"{daemon}: not running")
+        print(self.describe(daemon, h) if h is not None else f"{self.name(daemon)}: not running")
+        if daemon == "web" and h is not None and self.listen() and h.get("host") in (None, self.host):
+            self.print_url()
         return 0
 
     def up(self, daemon: str) -> int:
         h = singleton.holder(self.lock_path(daemon))
         if h is not None:
             print(self.describe(daemon, h))
+            if daemon == "web" and h.get("host") == self.host:
+                self.print_url()
             return 0
-        if daemon == "monitor" and not (self.config.monitor.get("manager") and self.config.monitor.get("topic")):
-            print("monitor: set `manager` and `topic` under [monitor] in config.toml", file=sys.stderr)
+        if daemon == "web" and not self.listen():
+            print("web: disabled by `enabled = false` under [web] in config.toml", file=sys.stderr)
             return 1
         logs = self.config.logs_dir
         logs.mkdir(parents=True, exist_ok=True)
-        log = logs / ("monitor.log" if daemon == "monitor" else f"dispatcher-{self.queue}.log")
+        log = logs / {"dispatcher": f"dispatcher-{self.queue}.log", "web": f"web-{self.host}.log"}.get(daemon, f"{daemon}.log")
         with log.open("a", encoding="utf-8") as fh:
             fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S %Z')} dasteam_ctrl up on {self.host}\n")
             fh.flush()
@@ -77,25 +105,27 @@ class Ctrl:
         deadline = time.time() + START_WAIT_S
         while time.time() < deadline:
             if proc.poll() is not None:
-                print(f"{daemon}: exited at start (code {proc.returncode}); see {log}", file=sys.stderr)
+                print(f"{self.name(daemon)}: exited at start (code {proc.returncode}); see {log}", file=sys.stderr)
                 return 1
             h = singleton.holder(self.lock_path(daemon))
             if h and h.get("pid") == proc.pid:
-                print(f"{daemon}: started, pid {proc.pid}; log {log}")
+                print(f"{self.name(daemon)}: started, pid {proc.pid}; log {log}")
+                if daemon == "web":
+                    self.print_url()
                 return 0
             time.sleep(0.2)
-        print(f"{daemon}: pid {proc.pid} did not take its lock in {START_WAIT_S:.0f}s; see {log}", file=sys.stderr)
+        print(f"{self.name(daemon)}: pid {proc.pid} did not take its lock in {START_WAIT_S:.0f}s; see {log}", file=sys.stderr)
         return 1
 
     def down(self, daemon: str) -> int:
         path = self.lock_path(daemon)
         h = singleton.holder(path)
         if h is None:
-            print(f"{daemon}: not running")
+            print(f"{self.name(daemon)}: not running")
             return 0
         if not h or h.get("host") != self.host:
             where = f"on {h.get('host')}" if h else "elsewhere (holder unknown)"
-            print(f"{daemon}: runs {where}; run `dasteam_ctrl down {daemon}` there", file=sys.stderr)
+            print(f"{self.name(daemon)}: runs {where}; run `dasteam_ctrl down {daemon}` there", file=sys.stderr)
             return 1
         pid = int(h["pid"])
         try:
@@ -106,17 +136,18 @@ class Ctrl:
         while time.time() < deadline and singleton.holder(path) is not None:
             time.sleep(0.2)
         if singleton.holder(path) is not None:
-            print(f"{daemon}: pid {pid} still running after {STOP_WAIT_S:.0f}s", file=sys.stderr)
+            print(f"{self.name(daemon)}: pid {pid} still running after {STOP_WAIT_S:.0f}s", file=sys.stderr)
             return 1
-        print(f"{daemon}: stopped pid {pid}")
+        print(f"{self.name(daemon)}: stopped pid {pid}")
         return 0
 
 
 def run_cli(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="dasteam_ctrl", description=__doc__.split("\n\n")[0])
     p.add_argument("action", choices=["up", "down", "restart", "status"])
-    p.add_argument("daemons", nargs="*", metavar="monitor|dispatcher", help="default: both")
-    p.add_argument("--queue", default="default", help="the dispatcher's queue (default: default)")
+    p.add_argument("daemons", nargs="*", metavar="monitor|dispatcher|web",
+                   help="default: all three (web unless [web] enabled = false)")
+    p.add_argument("--queue", help="one dispatcher's queue (default: every queue in config.toml, else `default`)")
     p.add_argument("--home", help="DASTEAM_HOME override")
     try:
         args = p.parse_args(argv)
@@ -124,17 +155,20 @@ def run_cli(argv: list[str] | None = None) -> int:
         return EX_USAGE if e.code else 0
     bad = [d for d in args.daemons if d not in DAEMONS]
     if bad:
-        print(f"dasteam_ctrl: unknown daemon {bad[0]!r} (monitor or dispatcher)", file=sys.stderr)
+        print(f"dasteam_ctrl: unknown daemon {bad[0]!r} (monitor, dispatcher or web)", file=sys.stderr)
         return EX_USAGE
-    ctrl = Ctrl(load_config(home=args.home), args.queue)
-    daemons = list(dict.fromkeys(args.daemons)) or list(DAEMONS)
+    config = load_config(home=args.home)
+    queues = [args.queue] if args.queue else sorted(config.queues) or ["default"]
+    ctrls = [Ctrl(config, q, named=len(queues) > 1) for q in queues]
+    daemons = list(dict.fromkeys(args.daemons)) or [d for d in DAEMONS if d != "web" or ctrls[0].listen()]
     rc = 0
     for d in daemons:
-        if args.action == "restart":
-            r = ctrl.down(d)
-            rc = max(rc, r if r else ctrl.up(d))
-        else:
-            rc = max(rc, getattr(ctrl, args.action)(d))
+        for ctrl in ctrls if d == "dispatcher" else ctrls[:1]:
+            if args.action == "restart":
+                r = ctrl.down(d)
+                rc = max(rc, r if r else ctrl.up(d))
+            else:
+                rc = max(rc, getattr(ctrl, args.action)(d))
     return rc
 
 
