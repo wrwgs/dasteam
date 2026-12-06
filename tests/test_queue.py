@@ -458,6 +458,15 @@ class TestSchedulerPolicies(unittest.TestCase):
         )
         self.assertEqual([s.job_id for s in pr2.starts], ["j-excl"])
 
+        # Until an architect approves, it waits even on an empty machine, holding nothing back.
+        pr3 = plan(
+            jobs=[{**j_excl, "approval": "pending"}, _mk_job("j-small", "bob", "medium")], running=[],
+            cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0, accounts=accts,
+            history=hist, cfg=cfg, now=now,
+        )
+        self.assertEqual([s.job_id for s in pr3.starts], ["j-small"])
+        self.assertEqual(pr3.blocked_reasons[("j-excl", "s1")], "approval")
+
 
 class TestLiveDispatcherAndRunner(unittest.TestCase):
     def test_serve_retries_tick_when_store_busy(self) -> None:

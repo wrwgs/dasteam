@@ -17,7 +17,7 @@ from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
-from ..util import EX_USAGE, UsageError, fmt_age, now_ts
+from ..util import EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts
 from .dispatcher import Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, single_shard_manifest, validate_manifest
@@ -92,6 +92,77 @@ def _notify_target(store: Any, args: argparse.Namespace, who: str, team: str) ->
         elif args.notify:
             raise UsageError(f"--notify {to}: no session to take the topic from; pass --notify-topic")
     return (to, topic) if topic else (None, None)
+
+
+EXCLUSIVE_HELP = ("why the job needs the whole machine (exclusive shards wait for an architect's approval; "
+                  "required when the job has exclusive shards)")
+
+
+def _exclusive_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    return [s for s in manifest.get("shards", []) if (s.get("pools") or {}).get("exclusive", 0) > 0]
+
+
+def _approval(store: Any, args: argparse.Namespace, manifest: dict[str, Any], who: str, team: str) -> tuple[str | None, str | None]:
+    """(approval, approved_by) for a new job. An exclusive shard holds the whole machine, which
+    the team's architect signs off: the request needs a reason, and waits for `queue approve`
+    unless the submitter is an architect of the job's team."""
+    if not _exclusive_shards(manifest):
+        if args.exclusive:
+            raise UsageError("--exclusive: the job has no exclusive shard (`pools = { exclusive = 1 }`)")
+        return None, None
+    if not (args.exclusive or "").strip():
+        raise UsageError('exclusive shards hold the whole machine and need an architect\'s approval: '
+                         'say why with --exclusive "<reason>" (A/B comparisons interleaved in one job need no quiet machine)')
+    architects = store.team_architects(topic=team)
+    if who.lower() in {a.lower() for a in architects}:
+        return "approved", who
+    if not architects:
+        raise UsageError(f"exclusive shards need an architect's approval and team {team} has none")
+    return "pending", None
+
+
+def _request_approval(store: Any, queue_name: str, job: dict[str, Any], why: str) -> None:
+    """Ask the team's architects to decide on `job`'s exclusive shards."""
+    team = job["team"]
+    shards = _exclusive_shards(job["manifest"])
+    minutes = sum(float(s.get("expected_s") or 0.0) for s in shards) / 60.0
+    route = store.route_recipients(topic=team, agents=store.team_architects(topic=team))
+    store.send_message(
+        topic=team,
+        sender=f"queue.{queue_name}",
+        to=route["to"],
+        kind="approval",
+        subject=f"[queue] {job['who']} asks for the whole machine: job {job['id']}",
+        body=(
+            f"{job['who']} asks for exclusive use of the machine for job {job['id']} ({job['label']}): "
+            f"{len(shards)} exclusive shard(s), about {minutes:.0f} min in all, during which nothing else runs.\n"
+            f"Why: {flatten_one_line(why)}\n"
+            f"Approve: queue approve {job['id']}\nDeny: queue deny {job['id']} \"<reason>\""
+        ),
+    )
+
+
+def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool) -> int:
+    job = store.get_job(args.job_id)
+    if not job:
+        raise UsageError(f"job {args.job_id!r} not found")
+    me = _resolve_who(store, args.who)
+    if me.lower() not in {a.lower() for a in store.team_architects(topic=job["team"])}:
+        raise UsageError(f"only an architect of team {job['team']} decides on exclusive jobs")
+    store.approve_job(job_id=job["id"], by=me, approve=approve)
+    words = (args.note if approve else " ".join(args.reason)).strip()
+    verdict = "approved" if approve else "denied (the job is cancelled)"
+    route = store.route_recipients(topic=job["team"], agents=[job["notify_to"] or job["who"]])
+    store.send_message(
+        topic=job["notify_topic"] or job["team"],
+        sender=f"queue.{queue_name}",
+        to=route["to"],
+        kind="approval",
+        subject=f"[queue] job {job['id']} {verdict.split(' ')[0]} by {me}",
+        body=f"{me} {verdict} the exclusive shards of job {job['id']} ({job['label']})" + (f": {words}" if words else "."),
+    )
+    print(f"{job['id']} {verdict.split(' ')[0]}")
+    return 0
 
 
 def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
@@ -185,6 +256,7 @@ def build_parser() -> StrictQueueParser:
     pr.add_argument("--no-notify", action="store_true", help="mail the result to no one")
     pr.add_argument("--notify-topic", help="topic for completion notification")
     pr.add_argument("--on-fail-only", action="store_true")
+    pr.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP)
 
     # submit
     ps = sub.add_parser("submit", help="submit a Job Manifest or single command")
@@ -203,7 +275,8 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--no-writes", action="store_true")
     ps.add_argument("--idempotent", action="store_true")
     ps.add_argument("--long", dest="long_reason")
-    ps.add_argument("--pool", action="append", default=[], help="named pool requirement e.g. exclusive=1")
+    ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
+    ps.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP + "; for a single command, its shard is exclusive")
     ps.add_argument("--wait", action="store_true")
     ps.add_argument("--notify", help="agent(s) to mail the result to (default: you, unless --wait)")
     ps.add_argument("--no-notify", action="store_true", help="mail the result to no one")
@@ -247,6 +320,16 @@ def build_parser() -> StrictQueueParser:
     # cancel
     pc = sub.add_parser("cancel", help="request cancellation of job or shard")
     pc.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
+
+    # approve / deny (architects)
+    pa = sub.add_parser("approve", help="architect: let a job's exclusive shards run")
+    pa.add_argument("job_id")
+    pa.add_argument("--note", default="", help="a word for the submitter")
+    pa.add_argument("--who", help="your identity (auto-detected from session)")
+    pdn = sub.add_parser("deny", help="architect: refuse a job's exclusive shards (the job is cancelled)")
+    pdn.add_argument("job_id")
+    pdn.add_argument("reason", nargs="+")
+    pdn.add_argument("--who", help="your identity (auto-detected from session)")
 
     # serve
     psv = sub.add_parser("serve", help="run single-writer queue dispatcher")
@@ -362,6 +445,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             who = _resolve_who(store, args.who)
             team = _team(store, args, who)
             notify_to, notify_topic = _notify_target(store, args, who, team)
+            approval, approved_by = _approval(store, args, manifest, who, team)
             jid = _new_job_id()
             job = store.submit_job(
                 job_id=jid,
@@ -374,7 +458,11 @@ def run_cli(argv: list[str] | None = None) -> int:
                 notify_to=notify_to,
                 notify_topic=notify_topic,
                 notify_on="fail" if args.on_fail_only else "terminal",
+                approval=approval,
+                approved_by=approved_by,
             )
+            if approval == "pending":
+                _request_approval(store, queue_name, job, args.exclusive)
             if args.wait:
                 rc, final = _wait_for_job(store, jid, quiet=args.json)
                 if args.json:
@@ -383,7 +471,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(job, indent=2))
             else:
-                print(f"{jid} ({len(manifest['shards'])} shards)")
+                pend = "; its exclusive shards wait for an architect's approval" if approval == "pending" else ""
+                print(f"{jid} ({len(manifest['shards'])} shards){pend}")
             return 0
 
         if args.cmd == "submit":
@@ -397,6 +486,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if not cmd:
                     raise UsageError("provide --manifest FILE|- or `-- COMMAND...`")
                 pools = {k: int(v) for k, v in _parse_kv_params(args.pool).items()}
+                if args.exclusive:
+                    pools["exclusive"] = 1
                 raw = single_shard_manifest(
                     cmd=cmd,
                     cwd=args.cwd,
@@ -423,6 +514,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             who = _resolve_who(store, args.who)
             team = _team(store, args, who)
             notify_to, notify_topic = _notify_target(store, args, who, team)
+            approval, approved_by = _approval(store, args, manifest, who, team)
             jid = _new_job_id()
             job = store.submit_job(
                 job_id=jid,
@@ -435,7 +527,11 @@ def run_cli(argv: list[str] | None = None) -> int:
                 notify_to=notify_to,
                 notify_topic=notify_topic,
                 notify_on="fail" if args.on_fail_only else "terminal",
+                approval=approval,
+                approved_by=approved_by,
             )
+            if approval == "pending":
+                _request_approval(store, queue_name, job, args.exclusive)
             if args.wait:
                 rc, final = _wait_for_job(store, jid, quiet=args.json)
                 if args.json:
@@ -444,7 +540,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(job, indent=2))
             else:
-                print(f"{jid} ({len(manifest['shards'])} shards)")
+                pend = "; its exclusive shards wait for an architect's approval" if approval == "pending" else ""
+                print(f"{jid} ({len(manifest['shards'])} shards){pend}")
             return 0
 
         if args.cmd == "list":
@@ -526,6 +623,9 @@ def run_cli(argv: list[str] | None = None) -> int:
             res = store.request_cancel(job_id=jid, shard_id=sid)
             print(json.dumps(res) if args.json else f"cancel requested: {args.target}")
             return 0
+
+        if args.cmd in ("approve", "deny"):
+            return _decide(store, queue_name, args, approve=args.cmd == "approve")
 
         if args.cmd == "serve":
             if not isinstance(store, LocalStore):

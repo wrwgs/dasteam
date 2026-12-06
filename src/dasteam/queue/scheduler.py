@@ -5,7 +5,8 @@ Preserves all proven vq2 invariants:
 - Hierarchical weighted fair-share (team -> priority class [6:3:1] -> member) with overrun penalty
 - Starvation aging (every Nth dispatch after aging_s), aged holds, EASY shadow-time backfilling
 - Job-cap draining (higher class waiting stops lower class from starting new shards)
-- Write-set conflict locking + named resource pools (including `exclusive`)
+- Write-set conflict locking + named resource pools (including `exclusive`, whose shards wait for
+  an architect's approval while their job's `approval` is `pending`)
 - Active memory floor victim selection & per-shard runaway cap
 """
 
@@ -433,6 +434,9 @@ def plan(
             if sh["state"] != "ready" or sh["shard_id"] in cancel_shards:
                 continue
             spec = spec_by_id[sh["shard_id"]]
+            if job.get("approval") == "pending" and (spec.get("pools") or {}).get("exclusive", 0) > 0:
+                res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"  # an architect decides
+                continue
             bound, _ = history.shard_bound_gib(spec)
             need_cores = history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
             exp_s = history.expected_s(spec["key_exact"], spec["key_family"], spec["expected_s"])

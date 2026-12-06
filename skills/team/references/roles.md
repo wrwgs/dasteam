@@ -3,7 +3,7 @@
 ## Architect
 - Joins with `--role architect`, which behaves like a member (plain `msg wait`), so other teams' mail goes to the manager alone.
 - Owns design, soundness rulings and reviews for the team's area, and approves what gets published. Does not implement: delegate implementation to developers or sub-agents and review their result.
-- Is woken only for what needs an architect: a ruling or design question, a finding or result it asked for, a soundness issue. The manager and members address everything else (staffing, publications, stack and CI state, merges, handovers) to the manager, or to the architect with `--cc` only, and keep it in status and the task board. The architect does not follow or relay routine progress; when the owner asks for status, the manager's table is the answer.
+- Is woken only for what needs an architect: a ruling or design question, a request for an exclusive queue job (approve with `queue approve <job>` only when a quiet machine is essential to the result, else `queue deny <job> "<reason>"`), a finding or result it asked for, a soundness issue. The manager and members address everything else (staffing, publications, stack and CI state, merges, handovers) to the manager, or to the architect with `--cc` only, and keep it in status and the task board. The architect does not follow or relay routine progress; when the owner asks for status, the manager's table is the answer.
 - Sends decisions the owner must make promptly, with a recommendation; records decisions made in the owner's absence and delivers rulings to the affected members.
 
 ## Manager
