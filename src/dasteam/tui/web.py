@@ -9,6 +9,7 @@ the mailbox through a browser (DNS rebinding).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import socket
@@ -32,7 +33,7 @@ SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
 DEFAULT_UI: dict[str, Any] = {
     "interval": 1.0,         # seconds between snapshots
-    "list_max": 20,          # messages and tasks shown, after the page's filters
+    "list_max": 20,          # messages shown, after the page's filters
     "team": None,            # the team filter a browser starts with (until it picks one)
     "theme": "system",       # light | dark | system, until a browser picks one
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
@@ -66,7 +67,7 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             ui["theme"] = str(web["theme"]).lower()
         else:
             bad("theme", "one of light, dark, system")
-    # `pr_links = "graphite"` for every repository, or `{ verex = "graphite" }` per repository
+    # `pr_links = "graphite"` for every repository, or `{ myrepo = "graphite" }` per repository
     # (`name` or `owner/name`; the others open on GitHub).
     links = web.get("pr_links")
     if isinstance(links, str) and links.lower() in ("github", "graphite"):
@@ -186,6 +187,7 @@ class Dashboard:
             snap["timezone"] = self.config.timezone
             snap["ui"] = {**self.ui, "errors": self.ui_errors}
             snap["clock"] = fmt_ts(snap["t"], self.config.timezone, include_date=False)
+            snap["page"] = page_version()  # an open page reloads itself when this changes
             sections = {k: json.dumps(v, default=str, separators=(",", ":")).encode() for k, v in snap.items()}
             payload = _join(sections)
             self.error = None
@@ -250,6 +252,11 @@ def _join(sections: dict[str, bytes]) -> bytes:
 
 def page() -> bytes:
     return resources.files(__package__).joinpath("web_page.html").read_bytes()
+
+
+def page_version() -> str:
+    """A digest of the page as served now (it is read from the checkout on every request)."""
+    return hashlib.sha256(page()).hexdigest()[:16]
 
 
 def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTTPRequestHandler]:

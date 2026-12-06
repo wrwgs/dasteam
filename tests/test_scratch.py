@@ -1,0 +1,136 @@
+"""Scratch trees: owned by name, held once when a sub-agent ends with some left, named when a
+member retires, and reported to whoever answers for them once their owner has ended."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dasteam import scratch
+from dasteam.adapters.subagent_hook import evaluate_subagent_stop
+from dasteam.config import load_config
+from dasteam.daemon.monitor import TeamMonitor
+from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.queue.manifest import single_shard_manifest
+from dasteam.store.db import LocalStore
+
+
+class TestScratch(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.home, self.root = base / "dasteam", base / "scratch"
+        self.home.mkdir()
+        self.root.mkdir()
+        (self.home / "config.toml").write_text(f'[scratch]\nroot = "{self.root}"\n', encoding="utf-8")
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("t")
+        self.store.join_session(session_id="p", agent="Priam", topics=["t"], role="manager", status="managing")
+        self.store.join_session(session_id="h", agent="Hector", topics=["t"], status="coding")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_"))}
+        self._env = mock.patch.dict(os.environ, env, clear=True)
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def tree(self, *names: str) -> None:
+        for n in names:
+            (self.root / n).mkdir()
+
+    def msg(self, *argv: str) -> tuple[int, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            rc = msg_cli(["--home", str(self.home), *argv])
+        return rc, err.getvalue()
+
+    def test_owner_is_the_longest_fitting_name(self) -> None:
+        names = ["hector", "hector.fix", "hector-2"]
+        self.assertEqual(scratch.owner("Hector-parser", names), "hector")
+        self.assertEqual(scratch.owner("Hector.fix-tests", names), "hector.fix")
+        self.assertEqual(scratch.owner("Hector.fixer", names), "hector")  # a finished sub-agent's
+        self.assertEqual(scratch.owner("Hector-2-build", names), "hector-2")
+        self.assertIsNone(scratch.owner("Hectorine", names))
+
+    def test_a_subagent_is_held_once_while_its_trees_are_left(self) -> None:
+        self.store.join_session(session_id="agent-1", agent="Hector.fix", topics=[], status="fixing")
+        self.tree("Hector.fix-a", "Hector.fix-b", "Hector-own")
+        out = evaluate_subagent_stop({"agent_id": "agent-1"}, self.cfg)
+        self.assertEqual(out["decision"], "block")
+        self.assertIn("Hector.fix-a, Hector.fix-b.", out["reason"])
+        self.assertNotIn("Hector-own", out["reason"])
+        self.assertEqual(self.store.get_session(session_id="agent-1")["state"], "active")
+        # Held once only: the next stop removes it, trees or not.
+        self.assertIsNone(evaluate_subagent_stop({"agent_id": "agent-1"}, self.cfg))
+        self.assertIsNone(self.store.get_session(session_id="agent-1"))
+
+        # A tree a queued job uses is not the sub-agent's to remove.
+        self.store.join_session(session_id="agent-2", agent="Hector.run", topics=[], status="running")
+        self.tree("Hector.run-gate")
+        manifest = single_shard_manifest(cmd=["true"], cwd=self.root / "Hector.run-gate" / "src", no_writes=True)
+        self.store.submit_job(job_id="j1", queue_name="q", who="Hector.run", team="t", prio="medium",
+                              label="gate", manifest=manifest)
+        self.assertIsNone(evaluate_subagent_stop({"agent_id": "agent-2"}, self.cfg))
+
+    def test_retiring_names_the_trees_kept(self) -> None:
+        self.tree("Hector-wip", "Hector-old")
+        rc, err = self.msg("retire", "--as", "Hector", "landed")
+        self.assertEqual(rc, 64)
+        self.assertIn("Hector-old, Hector-wip", err)
+        self.assertEqual(self.msg("status", "--as", "Hector", "[DONE] landed")[0], 64)
+        self.assertEqual(self.msg("retire", "--as", "Hector", "--keep", "Hector-gone", "landed")[0], 64)
+        (self.root / "Hector-old").rmdir()
+        self.assertEqual(self.msg("retire", "--as", "Hector", "--keep", "Hector-wip", "landed")[0], 0)
+        sess = self.store.get_session(session_id="h")
+        self.assertEqual((sess["state"], sess["status"]), ("done", "[DONE] landed (kept: Hector-wip)"))
+
+    def test_monitor_reports_trees_that_outlived_their_owner(self) -> None:
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
+                          task_stuck_s=0, stall_s=0, subagent_idle_s=0, scratch_grace_s=0)
+        self.store.join_session(session_id="agent-1", agent="Hector.fix", topics=[], status="fixing")
+        self.tree("Hector.fix-a", "Hector.gone-b", "Hector-own", "Priam-own", "unowned")
+
+        def alerts() -> dict[str, str]:
+            with contextlib.redirect_stderr(io.StringIO()):
+                mon.check_once()
+            return {a["dedup_key"]: a["detail"] for a in self.store.list_alerts(open_only=True)
+                    if a["kind"] == "scratch_orphans"}
+
+        found = alerts()
+        self.assertEqual(list(found), ["scratch_orphans:hector"])  # only the finished sub-agent's tree
+        self.assertIn("1 scratch trees", found["scratch_orphans:hector"])
+        self.assertIn("Hector.gone-b", found["scratch_orphans:hector"])
+        mail = [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "alert"]
+        self.assertEqual(sorted(mail[-1]["to"]), ["Hector", "Priam"])
+
+        (self.root / "Hector.gone-b").rmdir()
+        self.assertEqual(alerts(), {})  # resolved once removed
+
+        # A retired member's trees: its team's managers are told.
+        self.store.leave_session(session_id="agent-1")
+        self.store.leave_session(session_id="h", done_status="landed")
+        found = alerts()
+        self.assertIn("Hector-own", found["scratch_orphans:hector"])
+        self.assertIn("Hector.fix-a", found["scratch_orphans:hector"])
+        mail = [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "alert"]
+        self.assertEqual(mail[-1]["to"], ["Priam"])
+
+    def test_grace_period(self) -> None:
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
+                          task_stuck_s=0, stall_s=0, subagent_idle_s=0)
+        self.tree("Hector.gone-b")
+        with contextlib.redirect_stderr(io.StringIO()):
+            mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts(open_only=True) if a["kind"] == "scratch_orphans"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

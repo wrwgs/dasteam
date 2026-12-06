@@ -213,6 +213,10 @@ def collect(
         }))
     ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
 
+    # Teams that still have a member who has not left or retired: a finished team's tasks and
+    # alerts stay in the store but are not shown.
+    live = {t for r in roster if r.get("state") not in ("done", "retired") for t in (r.get("topics") or [])}
+
     used = mem_used_gib(m)
     shards_gib = sum(job_mem.values())
     mem = None
@@ -243,12 +247,10 @@ def collect(
         "jobs": [j for *_, j in ranked],
         "prs": pr_groups(watches),
         "roster": [{**r, "stale_min": stale_status_minutes(r, now)} for r in order_roster(roster)],
-        "alerts": alerts,
+        "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
         "messages": messages,
     }
     if tasks:
-        # Only teams that still have a member who has not retired; a retired team's tasks stay in the store.
-        live = {t for r in roster if r.get("state") not in ("done", "retired") for t in (r.get("topics") or [])}
         snap["tasks"] = [t for t in store.list_tasks(states=["backlog", "open"]) if t["topic"] in live]
     return snap
 

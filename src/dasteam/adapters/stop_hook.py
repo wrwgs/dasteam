@@ -57,23 +57,65 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
     return (str(sid).strip() if sid else None), cont
 
 
-# A model id as the CLIs write it in their transcripts (Claude: each reply; Codex: each turn context).
-_MODEL_RE = re.compile(rb'"model"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:/@-]{1,80})"')
-# A model as a hook input names it: an id, or a display label (agy: `modelName`, "Gemini 4 Neon (Medium)").
+# A model as the CLIs name it: an id, or a display label (agy: `modelName`, "Gemini 4 Neon (Medium)").
 _MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@()+-]{0,79}")
-TRANSCRIPT_TAIL = 65536
+TRANSCRIPT_CHUNK = 65536
+TRANSCRIPT_MAX = 1 << 20  # how far back a transcript is read for its newest reply
 
 
 def turn_model(payload: dict[str, Any]) -> str | None:
-    """The model the turn ran on: the hook input's own (`model`; agy: `modelName`, also under
-    `common`), else the newest one named in the end of the transcript. Reads at most
-    TRANSCRIPT_TAIL bytes; None when unknown."""
+    """The model the turn ran on: the one that answered, from the transcript (see
+    `transcript_model`), else the hook input's own (`model`; agy: `modelName`, also under
+    `common`), which may be the model asked for (an alias, e.g. a router's). None when unknown."""
+    path = payload.get("transcript_path") or payload.get("transcriptPath")
+    model = transcript_model(path) if isinstance(path, str) and path else None
+    if model:
+        return model
     common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
     for model in (payload.get("model"), payload.get("modelName"), common.get("modelName")):
         if isinstance(model, str) and _MODEL_NAME_RE.fullmatch(model.strip()):
             return model.strip()
-    path = payload.get("transcript_path") or payload.get("transcriptPath")
-    return transcript_model(path) if isinstance(path, str) and path else None
+    return None
+
+
+def _entry_model(line: bytes) -> str | None:
+    """The model of one transcript entry that records which model answered: a Claude reply
+    (`type: assistant`, `message.model`) or a Codex turn (`type: turn_context`, `payload.model`).
+    Other entries name models too (a request's `params.model` is the model asked for), so they
+    do not count."""
+    if b'"assistant"' not in line and b'"turn_context"' not in line:
+        return None
+    try:
+        d = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    holder = d.get("message") if d.get("type") == "assistant" else d.get("payload") if d.get("type") == "turn_context" else None
+    model = holder.get("model") if isinstance(holder, dict) else None
+    return model if isinstance(model, str) and _MODEL_NAME_RE.fullmatch(model) else None
+
+
+def transcript_model(path: str) -> str | None:
+    """The model of the newest reply in a JSONL transcript (see `_entry_model`), read backwards
+    in chunks, at most TRANSCRIPT_MAX bytes; None when there is none."""
+    try:
+        with open(path, "rb") as fh:
+            end = fh.seek(0, os.SEEK_END)
+            pos, rest = end, b""
+            while pos > 0 and end - pos < TRANSCRIPT_MAX:
+                size = min(TRANSCRIPT_CHUNK, pos)
+                pos -= size
+                fh.seek(pos)
+                lines = (fh.read(size) + rest).split(b"\n")
+                rest = lines.pop(0) if pos > 0 else b""  # maybe cut: completed by the next chunk
+                for line in reversed(lines):
+                    model = _entry_model(line)
+                    if model:
+                        return model
+    except OSError:
+        return None
+    return None
 
 
 def subagent_models(store: Any, parent: str, parent_sid: str, transcript: str) -> dict[str, str]:
@@ -88,18 +130,6 @@ def subagent_models(store: Any, parent: str, parent_sid: str, transcript: str) -
         if model and model != sub.get("model"):
             out[sub["session_id"]] = model
     return out
-
-
-def transcript_model(path: str) -> str | None:
-    """The newest model named in the last TRANSCRIPT_TAIL bytes of a transcript, or None."""
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            fh.seek(max(0, fh.tell() - TRANSCRIPT_TAIL))
-            found = _MODEL_RE.findall(fh.read())
-    except OSError:
-        return None
-    return found[-1].decode() if found else None
 
 
 def _block_response(cli: str, reason: str) -> dict[str, Any]:
@@ -239,3 +269,4 @@ def run_stop_hook_cli(cli: str, config: DasteamConfig) -> int:
     except Exception:
         pass  # fail open strictly
     return 0
+

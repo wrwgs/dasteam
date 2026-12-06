@@ -270,9 +270,36 @@ def _install_codex(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool 
     return actions
 
 
+def _is_agy_stop_hook(h: Any) -> bool:
+    cmd = h.get("command") if isinstance(h, dict) else None
+    return isinstance(cmd, str) and ("dasteam" in cmd or "mailbox-stop-hook" in cmd) and cmd.rstrip().endswith("agy")
+
+
+def _drop_agy_hook(path: Path, *, dry_run: bool = False) -> list[str]:
+    """Remove dasteam's agy Stop hook from `path`, keeping everything else there."""
+    if not path.exists():
+        return []
+    cfg = _load_json(path)
+    group = cfg.get("mailbox-stop")
+    if not isinstance(group, dict) or not any(_is_agy_stop_hook(h) for h in group.get("Stop") or []):
+        return []
+    group["Stop"] = [h for h in group.get("Stop") or [] if not _is_agy_stop_hook(h)]
+    if not group["Stop"]:
+        del group["Stop"]
+    if not group:
+        del cfg["mailbox-stop"]
+    if not dry_run:
+        _write_json_preserving_symlink(path, cfg)
+    return [f"agy Stop hook removed from {path} (agy does not run hooks from there)"]
+
+
 def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
     actions = _link_skills(home / ".gemini" / "config" / "skills", src_skills, dry_run=dry_run)
-    hooks_p = home / ".gemini" / "antigravity-cli" / "hooks.json"
+    # agy runs the hooks of its global customization root (`~/.gemini/config/`). It still lists
+    # those of the older `~/.gemini/antigravity-cli/hooks.json` but never runs them, so the
+    # entry is moved from there.
+    hooks_p = home / ".gemini" / "config" / "hooks.json"
+    actions += _drop_agy_hook(home / ".gemini" / "antigravity-cli" / "hooks.json", dry_run=dry_run)
     cfg = _load_json(hooks_p)
     hook_cmd = f"{bin_cmd} hook stop agy"
     group = cfg.setdefault("mailbox-stop", {})
@@ -286,7 +313,7 @@ def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = 
             if h["command"] == hook_cmd:
                 status = "unchanged"
                 break
-            if ("dasteam" in h["command"] or "mailbox-stop-hook" in h["command"]) and h["command"].rstrip().endswith("agy"):
+            if _is_agy_stop_hook(h):
                 h["command"] = hook_cmd
                 status = "updated"
                 break

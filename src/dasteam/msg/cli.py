@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
+from .. import scratch
 from ..adapters.base import detect_cli_session
 from ..config import DasteamConfig, load_config
 from ..store.client import open_store
@@ -55,6 +56,36 @@ class StrictParser(argparse.ArgumentParser):
         raise SystemExit(EX_USAGE)
 
 
+def _is_done(status: str | None) -> bool:
+    return (status or "").strip().upper().startswith("[DONE]")
+
+
+def _kept_trees(store: Any, config: DasteamConfig, agent: str, keep: list[str]) -> list[str]:
+    """Before `agent` ends: every scratch tree it owns is gone or named in `keep` (see
+    `dasteam.scratch`); returns `keep`. Only the owner knows what still holds work."""
+    root = config.scratch_root
+    if not root:
+        if keep:
+            raise UsageError("--keep needs `[scratch] root` in config.toml")
+        return []
+    trees = scratch.trees_of(store, root, agent)
+    if unknown := [k for k in keep if k not in trees]:
+        raise UsageError(f"--keep {','.join(unknown)}: not a scratch tree of {agent} under {root}")
+    if left := [t for t in trees if t not in keep]:
+        raise UsageError(
+            f"{agent} still owns scratch trees under {root}: {scratch.listing(left)}; remove those you no "
+            f"longer need and name the ones you keep: `msg retire --keep NAME,... \"outcome\"`"
+        )
+    return keep
+
+
+def _one_topic(topics: list[str], what: str) -> str:
+    """The one team an action files into: a member of several names it (--topic)."""
+    if len(topics) > 1:
+        raise UsageError(f"you are in {', '.join(topics)}: name one --topic when {what}")
+    return topics[0]
+
+
 def _local_state_file(config: DasteamConfig) -> Path:
     return config.home / "last_session.json"
 
@@ -86,7 +117,8 @@ def _resolve_identity(
     require_agent: bool = True,
     require_topic: bool = True,
 ) -> tuple[str | None, list[str], str | None, str]:
-    """Resolve (agent, topics, session_id, role) from explicit flags -> session DB -> env -> local fallback."""
+    """Resolve (agent, topics, session_id, role) from explicit flags -> session DB -> env (-> the
+    topics of the same agent's last join on this machine)."""
     ctx = detect_cli_session()
     session_id = getattr(args, "session", None) or ctx.session_id
     sess = store.get_session(session_id=session_id) if session_id else None
@@ -111,14 +143,12 @@ def _resolve_identity(
 
     role = (sess.get("role") if sess else None) or "member"
 
-    if not agent or not topics:
+    if agent and not topics:
+        # The last join on this machine (shared by every container) gives only its own topics:
+        # never another agent's identity, and never a role (that comes with a session).
         loc = _load_local_default(config)
-        if not agent and loc.get("agent"):
-            agent = loc["agent"]
-        if not topics and loc.get("topics"):
+        if str(loc.get("agent") or "").lower() == agent.lower() and loc.get("topics"):
             topics = list(loc["topics"])
-        if not sess and loc.get("role"):
-            role = loc["role"]
 
     if require_agent and not agent:
         raise UsageError("identity unknown; pass --as NAME or run `msg join --as NAME --topic T`")
@@ -237,6 +267,8 @@ def build_parser() -> StrictParser:
     pl.add_argument("--done", help="retire with [DONE] outcome")
     pr = sub.add_parser("retire", help="retire a session with [DONE] status (a sub-agent is removed)")
     pr.add_argument("outcome", nargs="+")
+    for q in (pl, pr):
+        q.add_argument("--keep", help="scratch trees you keep (comma-separated); every other one you own must be gone")
 
     # status (replaces heartbeat)
     pst = sub.add_parser("status", help="update presence status without sending mail")
@@ -493,7 +525,17 @@ def run_cli(argv: list[str] | None = None) -> int:
             )
             if not sid and not agent:
                 raise UsageError("identity unknown; pass --as NAME")
+            if done_s is not None:
+                me = agent or (store.get_session(session_id=sid) or {}).get("agent_disp")
+                if kept := (_kept_trees(store, config, me, _split_csv([args.keep] if args.keep else [])) if me else []):
+                    done_s = f"{done_s} (kept: {', '.join(kept)})"
+            elif args.keep:
+                raise UsageError("--keep goes with retiring (`msg retire` or `msg leave --done`)")
             res = store.leave_session(session_id=sid, agent=None if sid else agent, done_status=done_s)
+            if not res.get("left") and sid and agent:  # a stale session id: the agent's own session
+                res = store.leave_session(agent=agent, done_status=done_s)
+            if not res.get("left"):
+                raise UsageError(f"{agent or sid} has no active session to leave")
             if args.json:
                 _emit_json(res)
             else:
@@ -504,6 +546,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             agent, topics, sid, _ = _resolve_identity(
                 store, config, args, require_agent=True, require_topic=False
             )
+            if _is_done(" ".join(args.text)):
+                _kept_trees(store, config, agent or "", [])
             res = store.update_status(
                 agent=agent or "",
                 status=" ".join(args.text),
@@ -520,12 +564,12 @@ def run_cli(argv: list[str] | None = None) -> int:
             agent, topics, sid, _ = _resolve_identity(
                 store, config, args, require_agent=True, require_topic=True
             )
-            if len(topics) > 1:
-                raise UsageError("specify a single --topic when sending")
-            topic = topics[0]
+            topic = _one_topic(topics, "sending")
             if args.urgent and args.fyi:
                 raise UsageError("cannot combine --urgent and --fyi")
             prio = "urgent" if args.urgent else ("fyi" if args.fyi else "normal")
+            if _is_done(args.status):
+                _kept_trees(store, config, agent or "", [])
             to_list = _split_csv(args.to)
             cc_list = _split_csv(args.cc)
 
@@ -744,7 +788,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     store, config, args, require_agent=True, require_topic=True
                 )
                 res = store.add_task(
-                    topic=topics[0],
+                    topic=_one_topic(topics, "adding a task"),
                     title=args.title,
                     owner=args.to,
                     assigner=agent or "",
@@ -816,7 +860,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 refs = [parse_pr_ref(ref) for ref in args.ref]
                 require_poller(store)
                 for repo, number in refs:
-                    w = store.add_pr_watch(repo=repo, number=number, agent=target, topic=topics[0])
+                    w = store.add_pr_watch(repo=repo, number=number, agent=target, topic=_one_topic(topics, "watching a PR"))
                     if args.json:
                         _emit_json(w)
                     else:

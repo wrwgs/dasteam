@@ -33,6 +33,10 @@ from ..util import (
 from .artifacts import ArtifactStore
 
 SCHEMA_VERSION = 8
+# Alerts about a member being absent or idle: they resolve when the member's session ends.
+ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle")
+# `who` states of a member who is there: listening for mail, or active within `who_stale_s`.
+LIVE_STATES = ("listening", "alive")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -664,10 +668,9 @@ class LocalStore:
         agent: str | None = None,
         done_status: str | None = None,
     ) -> dict[str, Any]:
-        """Leave a session. A sub-agent's session is deleted; a member's sub-agents leave with it.
-        Retiring (`done_status`) also removes the PR watches of the member and its sub-agents (whose
-        mail goes to the member once they are gone): nobody reads it any more. A plain leave keeps
-        them for the session that rejoins (a restart)."""
+        """Leave a session. A sub-agent's session is deleted; a member's ends (see `_finish`):
+        `done_status` retires it (state `done`), else it is left (state `retired`) for a restart.
+        `left` is False when there was no such session to end."""
         ts = now_ts()
         state = "done" if done_status is not None else "retired"
         status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
@@ -681,41 +684,80 @@ class LocalStore:
                 if row["parent_agent"] is not None:
                     self._drop_sessions(conn, "session_id = ?", (session_id,))
                     return {"left": True, "session_id": session_id, "agent": row["agent_disp"], "state": "removed"}
-                self._drop_sessions(conn, "parent_agent = ?", (row["agent"],))
-                conn.execute(
-                    """
-                    UPDATE sessions
-                    SET state = ?, retired_at = ?, heartbeat_at = ?,
-                        status = CASE WHEN ? != '' THEN ? ELSE status END
-                    WHERE session_id = ?
-                    """,
-                    (state, ts, ts, status_str, status_str, session_id),
-                )
-                conn.execute("DELETE FROM listeners WHERE session_id = ?", (session_id,))
-                conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (session_id,))
-                if state == "done":
-                    conn.execute("DELETE FROM pr_watches WHERE agent = ? OR agent LIKE ? || '.%'", (row["agent"], row["agent"]))
+                self._finish(conn, row, state=state, status=status_str, ts=ts)
                 return {"left": True, "session_id": session_id, "agent": row["agent_disp"], "state": state}
             if agent:
                 agent_key, agent_disp = validate_agent(agent)
                 if "." in agent_key:
+                    n = conn.execute("SELECT COUNT(*) FROM sessions WHERE agent = ?", (agent_key,)).fetchone()[0]
                     self._drop_sessions(conn, "agent = ?", (agent_key,))
-                    return {"left": True, "agent": agent_disp, "state": "removed"}
-                self._drop_sessions(conn, "parent_agent = ?", (agent_key,))
-                conn.execute(
-                    """
-                    UPDATE sessions
-                    SET state = ?, retired_at = ?, heartbeat_at = ?,
-                        status = CASE WHEN ? != '' THEN ? ELSE status END
-                    WHERE agent = ? AND state = 'active'
-                    """,
-                    (state, ts, ts, status_str, status_str, agent_key),
-                )
-                conn.execute("DELETE FROM listeners WHERE agent = ?", (agent_key,))
-                if state == "done":
-                    conn.execute("DELETE FROM pr_watches WHERE agent = ? OR agent LIKE ? || '.%'", (agent_key, agent_key))
-                return {"left": True, "agent": agent_disp, "state": state}
+                    return {"left": bool(n), "agent": agent_disp, "state": "removed"}
+                rows = conn.execute(
+                    "SELECT * FROM sessions WHERE agent = ? AND state = 'active'", (agent_key,)
+                ).fetchall()
+                for row in rows:
+                    self._finish(conn, row, state=state, status=status_str, ts=ts)
+                conn.execute("DELETE FROM listeners WHERE agent = ?", (agent_key,))  # also those without a session
+                return {"left": bool(rows), "agent": agent_disp, "state": state}
             raise UsageError("session_id or agent required")
+
+    @staticmethod
+    def _finish(conn: sqlite3.Connection, row: sqlite3.Row, *, state: str, status: str, ts: float) -> None:
+        """End member session `row` (state `done`: retired, or `retired`: left), however it ends
+        (`msg leave`, `msg retire`, a `[DONE]` status): its sub-agents leave with it, its listeners
+        and Stop-hook state go, and its open alerts about being absent or idle resolve. Retiring
+        also removes the PR watches of the member and its sub-agents: nobody reads their mail any
+        more. A plain leave keeps them for the session that rejoins (a restart)."""
+        LocalStore._drop_sessions(conn, "parent_agent = ?", (row["agent"],))
+        conn.execute(
+            """
+            UPDATE sessions
+            SET state = ?, retired_at = ?, heartbeat_at = ?,
+                status = CASE WHEN ? != '' THEN ? ELSE status END,
+                status_at = CASE WHEN ? != '' THEN ? ELSE status_at END
+            WHERE session_id = ?
+            """,
+            (state, ts, ts, status, status, status, ts, row["session_id"]),
+        )
+        conn.execute("DELETE FROM listeners WHERE session_id = ?", (row["session_id"],))
+        conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (row["session_id"],))
+        conn.execute(
+            f"UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND agent = ? "
+            f"AND kind IN ({','.join('?' for _ in ABSENCE_ALERTS)})",
+            (ts, row["agent"], *ABSENCE_ALERTS),
+        )
+        if state == "done":
+            conn.execute("DELETE FROM pr_watches WHERE agent = ? OR agent LIKE ? || '.%'", (row["agent"], row["agent"]))
+
+    def _apply_status(
+        self, conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, status: str, ts: float,
+        touch_turn: bool = True,
+    ) -> tuple[str, int]:
+        """Set the status of session `session_id` (which may revive it: the session itself speaks),
+        else of `agent_key`'s active sessions. A `[DONE] ...` status retires them (`_finish`).
+        Returns the new state and how many sessions it set."""
+        state = "done" if status.upper().startswith("[DONE]") else "active"
+        if session_id:
+            rows = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM sessions WHERE agent = ? AND state = 'active'", (agent_key,)).fetchall()
+        for row in rows:
+            if state == "done" and row["parent_agent"] is None:
+                self._finish(conn, row, state="done", status=status, ts=ts)
+                conn.execute("UPDATE sessions SET last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END WHERE session_id = ?",
+                             (1 if touch_turn else 0, ts, row["session_id"]))
+                continue
+            conn.execute(
+                """
+                UPDATE sessions
+                SET status = ?, status_at = ?, state = ?, heartbeat_at = ?,
+                    last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END,
+                    retired_at = CASE WHEN ? = 'done' THEN ? ELSE NULL END
+                WHERE session_id = ?
+                """,
+                (status, ts, state, ts, 1 if touch_turn else 0, ts, state, ts, row["session_id"]),
+            )
+        return state, len(rows)
 
     @staticmethod
     def _drop_sessions(conn: sqlite3.Connection, where: str, params: tuple[Any, ...]) -> None:
@@ -781,41 +823,20 @@ class LocalStore:
         topic: str | None = None,
         touch_turn: bool = True,
     ) -> dict[str, Any]:
+        """Set a status (see `_apply_status`). An agent without an active session gets a light
+        session row, unless it has ended one: a finished member rejoins (`msg join`) instead."""
         agent_key, agent_disp = validate_agent(agent)
         clean = flatten_one_line(status)
         ts = now_ts()
-        state = "done" if clean.upper().startswith("[DONE]") else "active"
         with self._tx(write=True) as conn:
-            if session_id:
-                cur = conn.execute(
-                    """
-                    UPDATE sessions
-                    SET status = ?, status_at = ?, state = ?, heartbeat_at = ?,
-                        last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END,
-                        retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
-                    WHERE session_id = ?
-                    """,
-                    (clean, ts, state, ts, 1 if touch_turn else 0, ts, state, ts, session_id),
-                )
-                if cur.rowcount > 0:
-                    return {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
-            # Fallback: update latest active session for agent or create lightweight session row
-            row = conn.execute(
-                "SELECT session_id FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC LIMIT 1",
-                (agent_key,),
-            ).fetchone()
-            if row:
-                conn.execute(
-                    """
-                    UPDATE sessions
-                    SET status = ?, status_at = ?, state = ?, heartbeat_at = ?,
-                        last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END,
-                        retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
-                    WHERE session_id = ?
-                    """,
-                    (clean, ts, state, ts, 1 if touch_turn else 0, ts, state, ts, row["session_id"]),
-                )
-            else:
+            state, n = self._apply_status(conn, agent_key=agent_key, session_id=session_id, status=clean, ts=ts,
+                                          touch_turn=touch_turn)
+            if n == 0 and session_id:
+                state, n = self._apply_status(conn, agent_key=agent_key, session_id=None, status=clean, ts=ts,
+                                              touch_turn=touch_turn)
+            if n == 0:
+                if conn.execute("SELECT 1 FROM sessions WHERE agent = ?", (agent_key,)).fetchone():
+                    raise UsageError(f"{agent_disp} has no active session; `msg join` to come back")
                 sid = session_id or f"adhoc-{agent_key}-{uuid.uuid4().hex[:8]}"
                 topics_list = [validate_topic(topic)[0]] if topic else []
                 parent = agent_key.split(".", 1)[0] if "." in agent_key else None
@@ -826,21 +847,8 @@ class LocalStore:
                         host, pid, status, state, last_turn_at, heartbeat_at, retired_at, status_at
                     ) VALUES (?, ?, ?, ?, 'script', 'member', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (
-                        sid,
-                        agent_key,
-                        agent_disp,
-                        parent,
-                        json.dumps(topics_list),
-                        socket.gethostname(),
-                        os.getpid(),
-                        clean,
-                        state,
-                        ts,
-                        ts,
-                        ts if state == "done" else None,
-                        ts,
-                    ),
+                    (sid, agent_key, agent_disp, parent, json.dumps(topics_list), socket.gethostname(), os.getpid(),
+                     clean, state, ts, ts, ts if state == "done" else None, ts),
                 )
             return {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
 
@@ -859,6 +867,56 @@ class LocalStore:
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE agent = ? AND state = 'active'",
                     (ts, ts, agent_key),
                 )
+
+    def route_recipients(self, *, topic: str, agents: list[str], managers: bool = False) -> dict[str, Any]:
+        """Who receives mail for `agents` in team `topic` now (`managers`: also the team's managers).
+
+        A recipient with an active session keeps it (it reads its mail when back); one who is not
+        there (see LIVE_STATES) is also represented: a sub-agent by its parent, a member by the
+        team's managers. A sub-agent that is gone goes to its parent; a member who left (a restart)
+        keeps it and is represented, one who retired goes to the managers; a name that never joined
+        keeps it (like `msg send`). Managers are the live ones, else the active ones. Returns `to`
+        (display names, deduplicated) and `live`: whether any of them is there."""
+        roster = {r["agent_key"]: r for r in self.who(topic=topic, include_all=False)}
+        live = {k for k, r in roster.items() if r["state"] in LIVE_STATES}
+        mgrs = [k for k, r in roster.items() if r.get("role") == "manager" and not r.get("parent")]
+        mgrs = [k for k in mgrs if k in live] or mgrs
+        out: list[str] = []
+
+        def add(key: str) -> None:
+            if key not in out:
+                out.append(key)
+
+        def stand_in(key: str) -> None:
+            parent = roster.get(key, {}).get("parent") or (key.split(".", 1)[0] if "." in key else None)
+            if parent and parent in roster:
+                add(parent)
+                if parent in live:
+                    return
+            for m in mgrs:
+                add(m)
+
+        names = {k: r["agent"] for k, r in roster.items()}
+        for a in agents:
+            key, disp = validate_agent(a)
+            if key in roster:
+                add(key)
+            elif "." not in key:
+                with self._tx(write=False) as conn:
+                    last = conn.execute(
+                        "SELECT state FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC LIMIT 1", (key,)
+                    ).fetchone()
+                if last is None or last["state"] == "retired":
+                    names.setdefault(key, disp)
+                    add(key)
+                    if last is None:
+                        continue  # never joined: nobody to stand in for
+            if key not in live:
+                stand_in(key)
+        if managers:
+            for m in mgrs:
+                add(m)
+        return {"to": [names[k] for k in out], "live": any(k in live for k in out)}
 
     def subagent_sessions(self, *, parent: str) -> list[dict[str, Any]]:
         """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`, `cli`, `model`."""
@@ -882,6 +940,24 @@ class LocalStore:
                 (len(prefix), prefix),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def agent_states(self) -> list[dict[str, Any]]:
+        """Every agent with a session row: `agent` (canonical), `agent_disp`, `parent`, `topics`, `state`:
+        `active` when any of its sessions is, else that of its latest session (`retired` after a
+        leave, `done` after a retire). A finished sub-agent has no row."""
+        rank = {"active": 2}
+        out: dict[str, dict[str, Any]] = {}
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT agent, agent_disp, parent_agent, topics_json, state FROM sessions ORDER BY heartbeat_at"
+            ).fetchall()
+        for r in rows:
+            prev = out.get(r["agent"])
+            if prev and rank.get(prev["state"], 0) > rank.get(r["state"], 0):
+                continue
+            out[r["agent"]] = {"agent": r["agent"], "agent_disp": r["agent_disp"], "parent": r["parent_agent"],
+                               "topics": json.loads(r["topics_json"] or "[]"), "state": r["state"]}
+        return list(out.values())
 
     def set_session_models(self, *, models: dict[str, str]) -> int:
         """Record the model each session (by id) runs on, without counting it as activity."""
@@ -1156,7 +1232,7 @@ class LocalStore:
                         "parent": ag.split(".", 1)[0] if "." in ag else None,
                         "proxy": False,
                         "cli": cli,
-                        "role": "manager" if freshest.get("mode") == "manager" else "member",
+                        "role": "member",  # a role comes with a session (`msg join`), not with a listener
                         "host": freshest["host"],
                         "topics": ltopics,
                         "state": "listening",
@@ -1465,27 +1541,7 @@ class LocalStore:
 
             # Update sender session status + warm cache timestamp
             if status is not None:
-                clean_status = flatten_one_line(status)
-                st_state = "done" if clean_status.upper().startswith("[DONE]") else "active"
-                if session_id:
-                    conn.execute(
-                        """
-                        UPDATE sessions
-                        SET status = ?, status_at = ?, state = ?, heartbeat_at = ?, last_turn_at = ?,
-                            retired_at = CASE WHEN ? = 'done' THEN ? ELSE retired_at END
-                        WHERE session_id = ?
-                        """,
-                        (clean_status, ts, st_state, ts, ts, st_state, ts, session_id),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE sessions
-                        SET status = ?, status_at = ?, state = ?, heartbeat_at = ?, last_turn_at = ?
-                        WHERE agent = ? AND state = 'active'
-                        """,
-                        (clean_status, ts, st_state, ts, ts, sender_key),
-                    )
+                self._apply_status(conn, agent_key=sender_key, session_id=session_id, status=flatten_one_line(status), ts=ts)
             else:
                 if session_id:
                     conn.execute(

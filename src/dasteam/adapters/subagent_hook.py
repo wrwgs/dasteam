@@ -5,7 +5,8 @@ keys a sub-agent's session by the CLI's own sub-agent id (`agent_id` in the hook
 - SubagentStart, when the parent is an active member, tells the sub-agent that id and how
   to join as `<Parent>.<name>`. The notice carries only names and ids, never message text.
 - SubagentStop deletes the sub-agent's session, so a finished sub-agent leaves the roster
-  even when it never ran `msg retire`; its background `msg wait` then exits on its own.
+  even when it never ran `msg retire`; its background `msg wait` then exits on its own. A
+  sub-agent that leaves scratch trees behind is first held once to clean up (`dasteam.scratch`).
 
 Both fail open (exit 0 on any error) and honor DASTEAM_SUBAGENT_HOOK=off.
 """
@@ -19,6 +20,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from .. import scratch
 from ..config import DasteamConfig
 from ..store.client import open_store
 
@@ -75,21 +77,30 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig) -> d
     return {"hookSpecificOutput": {"hookEventName": "SubagentStart", "additionalContext": notice}}
 
 
-def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig) -> None:
-    """Delete the finished sub-agent's session, if it registered one."""
+def evaluate_subagent_stop(payload: dict[str, Any], config: DasteamConfig) -> dict[str, Any] | None:
+    """Delete the finished sub-agent's session, if it registered one. Once per sub-agent, while
+    scratch trees it owns are left (see `dasteam.scratch`), hold it instead: the returned block
+    asks it to remove them or name them in its report."""
     if not _enabled():
-        return
+        return None
     agent_id = str(payload.get("agent_id") or "").strip()
     if not agent_id:
-        return
+        return None
     store = open_store(config)
     sess = store.get_session(session_id=agent_id)
-    if sess and sess.get("parent_agent"):
-        store.leave_session(session_id=agent_id)
+    if not sess or not sess.get("parent_agent"):
+        return None
+    if config.scratch_root and not payload.get("stop_hook_active") and not store.get_stop_hook_state(agent_id):
+        trees = scratch.trees_of(store, config.scratch_root, sess["agent_disp"])
+        if trees:
+            store.set_stop_hook_state(agent_id, 1, 0, 0)  # held once; leaving clears it
+            return {"decision": "block", "reason": scratch.reminder(sess["agent_disp"], config.scratch_root, trees)}
+    store.leave_session(session_id=agent_id)
+    return None
 
 
 def run_subagent_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
-    """Read the hook's stdin JSON; print hook output for SubagentStart; always exit 0."""
+    """Read the hook's stdin JSON; print the hook's output, if any; always exit 0."""
     del cli  # Claude Code and Codex share the payload fields used here
     try:
         raw = sys.stdin.read()
@@ -101,7 +112,9 @@ def run_subagent_hook_cli(event: str, cli: str, config: DasteamConfig) -> int:
             if out is not None:
                 print(json.dumps(out))
         else:
-            evaluate_subagent_stop(payload, config)
+            out = evaluate_subagent_stop(payload, config)
+            if out is not None:
+                print(json.dumps(out))
     except Exception:
         pass  # fail open strictly
     return 0

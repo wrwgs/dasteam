@@ -71,8 +71,8 @@ def build_parser() -> StrictMetaParser:
 
     # monitor
     pm = sub.add_parser("monitor", help="non-LLM SLA & host-health monitor")
-    pm.add_argument("--manager", help="manager agent to alert on SLA breach (default: [monitor] manager in config.toml)")
-    pm.add_argument("--topic", help="topic for manager alerts (default: [monitor] topic in config.toml)")
+    pm.add_argument("--manager", help="manager for alerts no team manager receives (default: [monitor] manager in config.toml)")
+    pm.add_argument("--topic", help="topic of --manager (default: [monitor] topic in config.toml)")
     pm.add_argument("--mem-alert-gib", type=float, default=6.0)
     pm.add_argument("--listener-grace", type=float, default=120.0)
     pm.add_argument("--dispatcher-grace", type=float, default=60.0)
@@ -224,11 +224,15 @@ def run_cli(argv: list[str] | None = None) -> int:
                 except singleton.AlreadyRunning as e:
                     print(f"dasteam monitor: {e}", file=sys.stderr)
                     return 1
+            manager = args.manager or config.monitor.get("manager")
+            fallback_topic = args.topic or config.monitor.get("topic")
+            if bool(manager) != bool(fallback_topic):
+                raise UsageError("the monitor's fallback manager takes both a manager and its topic ([monitor] manager, topic)")
             mon = TeamMonitor(
                 store,
                 config,
-                manager=args.manager or config.monitor.get("manager"),
-                topic=args.topic or config.monitor.get("topic"),
+                manager=manager,
+                topic=fallback_topic,
                 mem_alert_gib=args.mem_alert_gib,
                 listener_grace_s=args.listener_grace,
                 dispatcher_grace_s=args.dispatcher_grace,

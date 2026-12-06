@@ -89,13 +89,14 @@ max_shard_mem_cap_gib = 24.0
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
                                # memory (with what they run) as `services`; accounting only
 
-# Servers agents run outside the queue (e.g. a language server), set for the default queue: `dasteam top`
-# shows them as `local`. The listener of the member whose session started one (the dispatcher for
-# orphans) stops it once its process tree outgrows the cap or it used no CPU for the idle time
-# (SIGTERM, then SIGKILL), and mails that member.
-# local = ["beam-cli", "beam-daemon"]   # lean-beam: the serve process and its daemon
-# local_cap_gib = 10.0
-# local_idle_minutes = 30
+# Servers agents run outside the queue (e.g. a language server) are not a queue's: they have their
+# own top-level table. `dasteam top` shows them as `local`. The listener of the member whose session
+# started one (the dispatcher for orphans) stops it once its process tree outgrows the cap or it used
+# no CPU for the idle time (SIGTERM, then SIGKILL), and mails that member.
+# [local]
+# servers = ["my-lsp", "my-lsp-daemon"]   # process names
+# cap_gib = 10.0
+# idle_minutes = 30
 
 # Or a managed shared service: `queue serve` starts it outside every shard, starts it again when
 # its process is gone (alert `service_restarted`), shows its memory, and no shard owns it.

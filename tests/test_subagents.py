@@ -182,7 +182,7 @@ class TestSubagents(unittest.TestCase):
         transcript = Path(self.tmp.name) / "proj-transcripts" / "p-sid.jsonl"
         sub_dir = transcript.parent / "p-sid" / "subagents"
         sub_dir.mkdir(parents=True)
-        (sub_dir / "agent-agent-9.jsonl").write_text('{"message":{"model":"claude-fable-5-2"}}\n', encoding="utf-8")
+        (sub_dir / "agent-agent-9.jsonl").write_text('{"type":"assistant","message":{"model":"claude-fable-5-2"}}\n', encoding="utf-8")
         models = subagent_models(self.store, "Priam", "p-sid", str(transcript))
         self.assertEqual(models, {"agent-9": "claude-fable-5-2"})
         self.store.set_session_models(models=models)

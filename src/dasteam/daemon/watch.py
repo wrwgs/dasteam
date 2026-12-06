@@ -69,7 +69,7 @@ def run_codex_watcher(
 
     last_hb = time.monotonic()
     last_woken_id = 0
-    guard = LocalServerGuard(store, config.queue_config("default"), session_id=session_id)
+    guard = LocalServerGuard(store, config.local, session_id=session_id)
 
     try:
         while not stop:
@@ -82,7 +82,12 @@ def run_codex_watcher(
                     if not sess or sess.get("state") != "active":
                         print(f"dasteam watch: session of {agent} has ended; stopping", file=sys.stderr, flush=True)
                         return 0
-                    store.heartbeat_listener(listener_id=listener_id)
+                    if not store.heartbeat_listener(listener_id=listener_id).get("ok"):
+                        # The row was pruned after a long stall: the session is active, so come back.
+                        store.register_listener(
+                            listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+                            session_id=session_id, host=socket.gethostname(), pid=os.getpid(),
+                        )
                     _guard_local(guard)
                     last_hb = now_m
 

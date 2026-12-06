@@ -230,7 +230,7 @@ PR_LINES_MAX = 3
 
 
 def _pr_watch_lines(watches: list[dict[str, Any]], width: int, st: "Style | None" = None) -> list[str]:
-    """Watched pull requests, one run per repository (`  verex: #31 ← #32 #30`), wrapped
+    """Watched pull requests, one run per repository (`  myrepo: #31 ← #32 #30`), wrapped
     under its label and styled by `st`. A stacked PR follows the PR it merges into (`←`, `<-`
     without glyphs); one that is not (its base is not watched, or it is a second PR stacked on
     the same one) keeps the mark `↓`. See `snapshot.pr_groups`."""

@@ -6,6 +6,7 @@
 <title>dasteam top</title>
 <style>
 :root {
+  color-scheme: light;  /* scrollbars and other browser-drawn parts follow the theme */
   --bg: #f6f7f9; --panel: #ffffff; --line: #e3e6eb; --text: #1d2330; --muted: #6b7385; --faint: #9aa1b0;
   --accent: #3563e9; --green: #1f9d55; --red: #d23b3b; --yellow: #b7791f; --cyan: #0e8fa3;
   --shards: #3563e9; --services: #8b5cf6; --local: #0e8fa3; --rest: #94a3b8; --slab: #cbd5e1; --free: #eef1f5;
@@ -13,6 +14,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #0f1218; --panel: #171b23; --line: #262c38; --text: #e3e7ef; --muted: #98a1b3; --faint: #6b7385;
     --accent: #7aa2ff; --green: #4ade80; --red: #f87171; --yellow: #facc15; --cyan: #22d3ee;
     --shards: #7aa2ff; --services: #a78bfa; --local: #22d3ee; --rest: #64748b; --slab: #3b4252; --free: #232936;
@@ -20,6 +22,7 @@
   }
 }
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #0f1218; --panel: #171b23; --line: #262c38; --text: #e3e7ef; --muted: #98a1b3; --faint: #6b7385;
   --accent: #7aa2ff; --green: #4ade80; --red: #f87171; --yellow: #facc15; --cyan: #22d3ee;
   --shards: #7aa2ff; --services: #a78bfa; --local: #22d3ee; --rest: #64748b; --slab: #3b4252; --free: #232936;
@@ -173,6 +176,7 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
   background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px;
   box-shadow: 0 6px 24px rgb(0 0 0 / .18); font-size: 12px; }
 #card.on { display: block; }
+[data-card] { cursor: help; } [data-card]:hover { text-decoration: underline dotted; text-underline-offset: 2px; }
 #card .chead { font-weight: 650; margin-bottom: 4px; overflow-wrap: anywhere; }
 #card .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 10px; }
 #card .kv dt { color: var(--faint); } #card .kv dd { margin: 0; overflow-wrap: anywhere; }
@@ -213,7 +217,7 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 <script>
 "use strict";
 const HIST = 180;
-let LIST_MAX = 20;  // messages and tasks shown, after filtering: [web] list_max
+let LIST_MAX = 20;  // messages shown, after filtering: [web] list_max
 const more = n => n > 0 ? el("div", { class: "more faint", text: `+${n} more` }) : null;
 const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0 };
 const memo = {};
@@ -414,7 +418,7 @@ function renderJobs(s) {
     const prio = PRIO[j.prio] || [j.prio, j.prio];
     const toggle = () => { open ? ui.openJobs.delete(j.id) : ui.openJobs.add(j.id); render(); };
     const jcard = ["job:" + j.id, () => jobCard(j)];
-    rows.push(el("tr", { class: "row click job", card: jcard, onclick: toggle },
+    rows.push(el("tr", { class: "row click job", onclick: toggle },
       el("td", { class: "r num", title: "CPU", text: j.cpu_pct.toFixed(0) + "%" }),
       el("td", { class: "r num", title: "memory", text: gib(j.mem_gib) }),
       el("td", { class: "r num faint", title: "age", text: age(s.t - j.created_at) }),
@@ -428,8 +432,8 @@ function renderJobs(s) {
         el("div", { class: "sub", text: `${j.done}/${j.shards.length}` })),
       el("td", { class: "who", text: j.who })));
     // The label underneath, small, from the priority column on.
-    rows.push(el("tr", { class: "click joblabel", card: jcard, onclick: toggle }, el("td", { colspan: 3 }),
-      el("td", { colspan: 3, class: "wrap", text: j.label })));
+    rows.push(el("tr", { class: "click joblabel", onclick: toggle }, el("td", { colspan: 3 }),
+      el("td", { colspan: 3, class: "wrap" }, el("span", { card: jcard, text: j.label }))));
     if (open) {
       const shards = j.shards.map(sh => el("span", {},
         el("span", { class: { running: "green", failed: "red", ready: "yellow", done: "faint" }[sh.state] || "", text: sh.state.padEnd(8) }),
@@ -498,9 +502,9 @@ function memberCard(r) {
     r.status ? el("div", { class: "ctext", text: r.status }) : null];
 }
 function memberEntry(r) {
-  return el("div", { class: "member", card: ["member:" + r.agent_key, () => memberCard(r)] },
+  return el("div", { class: "member" },
     el("div", { class: "line" },
-      el("b", { class: "name", text: r.agent }),
+      el("b", { class: "name", text: r.agent, card: ["member:" + r.agent_key, () => memberCard(r)] }),
       r.role && r.role !== "member" ? el("span", { class: "rolename", text: r.role }) : null,
       el("span", { class: "state " + r.state, title: r.state }, el("i")),
       el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model ? "\n" + r.model : "") },
@@ -541,30 +545,34 @@ function renderAlerts(s) {
   const order = [...teams.keys()].sort((x, y) => (x === "" ? -1 : y === "" ? 1 : x.localeCompare(y)));
   replace("alerts", el("div", { class: "tasklist" }, order.map(team => el("div", { class: "teamnode" },
     ui.topic && team ? null : el("div", { class: "team", text: team || "machine" }),
-    teams.get(team).map(a => el("div", { class: "task", card: ["alert:" + a.id, () => [el("div", { class: "chead", text: a.kind }),
-        kv([["alert", "#" + a.id], ["agent", a.agent], ["team", a.topic || "machine"], ["raised", when(a.created_at)]]),
-        a.detail ? el("div", { class: "ctext", text: a.detail }) : null]] },
+    teams.get(team).map(a => el("div", { class: "task" },
       el("div", { class: "line" },
-        el("span", { class: "akind", text: a.kind }),
+        el("span", { class: "akind", text: a.kind, card: ["alert:" + a.id, () => [el("div", { class: "chead", text: a.kind }),
+          kv([["alert", "#" + a.id], ["agent", a.agent], ["team", a.topic || "machine"], ["raised", when(a.created_at)]]),
+          a.detail ? el("div", { class: "ctext", text: a.detail }) : null]] }),
         a.agent ? el("span", { class: "muted", text: a.agent }) : null,
         el("span", { class: "num faint age", text: age(s.t - a.created_at) })),
       el("div", { class: "status", text: a.detail })))))));
 }
 
-// Tasks by team: one line (id, state, priority, title, age), details small underneath.
+// Tasks by state (in progress, blocked, not yet started, backlog), then priority and id; grouped by
+// team, a team placed by its first task. All of them: no cut.
+const TASK_ORDER = ["in_progress", "blocked", "acked", "assigned", "backlog"];
+const PRIO_RANK = { high: 0, medium: 1, low: 2 };
 function renderTasks(s) {
-  const all = (s.tasks || []).filter(t => inTopic(t.topic) && matches(t.title, t.owner_disp, t.summary, t.state, t.pr));
-  const ts = all.slice(0, LIST_MAX);
-  setText("tcount", all.length ? String(all.length) : "");
+  const rank = st => { const i = TASK_ORDER.indexOf(st); return i < 0 ? TASK_ORDER.length : i; };
+  const ts = (s.tasks || []).filter(t => inTopic(t.topic) && matches(t.title, t.owner_disp, t.summary, t.state, t.pr))
+    .sort((a, b) => rank(a.state) - rank(b.state) || (PRIO_RANK[a.priority] ?? 1) - (PRIO_RANK[b.priority] ?? 1) || a.id - b.id);
+  setText("tcount", ts.length ? String(ts.length) : "");
   if (!ts.length) return replace("tasks", el("div", { class: "empty", text: "no open tasks" }));
   const color = { in_progress: "green", blocked: "red", assigned: "yellow", acked: "cyan", backlog: "faint" };
   const teams = new Map();
   for (const t of ts) { if (!teams.has(t.topic)) teams.set(t.topic, []); teams.get(t.topic).push(t); }
   replace("tasks", el("div", { class: "tasklist" }, [...teams].map(([team, list]) => el("div", { class: "teamnode" },
     ui.topic ? null : el("div", { class: "team", text: team }),
-    list.map(t => el("div", { class: "task", card: ["task:" + t.id, () => taskCard(t)] },
+    list.map(t => el("div", { class: "task" },
       el("div", { class: "line" },
-        el("span", { class: "num faint", text: "#" + t.id }),
+        el("span", { class: "num faint", text: "#" + t.id, card: ["task:" + t.id, () => taskCard(t)] }),
         el("span", { class: "tstate " + (color[t.state] || ""), text: t.state.replace("_", " ") }),
         t.priority !== "medium" ? el("span", { class: "prio " + t.priority, title: (PRIO[t.priority] || [, t.priority])[1], text: (PRIO[t.priority] || [t.priority])[0] }) : null,
         el("span", { class: "title", text: t.title }),
@@ -573,7 +581,7 @@ function renderTasks(s) {
         el("span", { text: t.owner_disp }),
         t.kind && t.kind !== "task" ? el("span", { class: "faint", text: " · " + t.kind }) : null,
         t.pr ? el("span", { class: "faint", text: " · " + t.pr }) : null,
-        t.summary ? el("span", { text: " — " + t.summary }) : null))))), more(all.length - ts.length)));
+        t.summary ? el("span", { text: " — " + t.summary }) : null)))))));
 }
 
 // A task's card: everything about it, with its recent history (fetched once per change).
@@ -643,7 +651,11 @@ function render() {
   followCard();
 }
 
+let pageVersion = null;
 function accept(s) {
+  // The server's page changed (an update of the checkout): load it, keeping filters (local storage).
+  if (s.page && pageVersion && s.page !== pageVersion) { location.reload(); return; }
+  pageVersion = pageVersion || s.page;
   snap = s;
   hist.cpu.push(s.host.cpu_busy_pct); hist.swap.push(s.host.swap_out_mib_s);
   for (const k in hist) if (hist[k].length > HIST) hist[k].shift();

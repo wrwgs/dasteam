@@ -130,6 +130,8 @@ class TestWeb(unittest.TestCase):
         self.dash.next_payload(0, 5.0)  # the first snapshot is in
         status, body = self.get("/api/snapshot")
         self.assertEqual((status, json.loads(body)["jobs"][0]["label"]), (200, "build"))
+        from dasteam.tui.web import page_version
+        self.assertEqual(json.loads(body)["page"], page_version())  # an open page reloads when it changes
         status, body = self.get(f"/api/message/{self.msg['id']}")
         self.assertEqual((status, json.loads(body)["body"]), (200, self.long))
         self.assertEqual(self.get("/api/message/999")[0], 404)

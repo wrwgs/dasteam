@@ -6,11 +6,12 @@ import sys
 import time
 from typing import Any
 
+from .. import scratch
 from ..config import DasteamConfig
 from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, fmt_age, now_ts, validate_topic
+from ..util import StoreBusy, fmt_age, now_ts
 from .github import GitHubWatcher
 
 
@@ -29,9 +30,10 @@ EVENT_ALERT_TTL_MIN: dict[str, float] = {
 class TeamMonitor:
     """Deterministic Python monitor that wakes managers ONLY when an SLA actually trips.
 
-    One monitor serves every team on the mailbox: alerts about a team's members or jobs go to
-    that team's managers (over the team channel when it is not the monitor's own `topic`);
-    machine-wide alerts go to the monitor's `manager`. Alerts deduplicate across monitors, so
+    One monitor serves every team on the mailbox: an alert about a team's members, tasks or jobs
+    goes to that team's active managers (and a task's assigner), in the team's topic; a
+    machine-wide alert goes to the managers of every live team. The monitor's own `manager` (in
+    its `topic`) gets what would otherwise reach nobody. Alerts deduplicate across monitors, so
     an extra monitor does no harm."""
 
     def __init__(
@@ -49,6 +51,7 @@ class TeamMonitor:
         subagent_idle_s: float = 3600.0,
         member_idle_s: float = 1800.0,
         task_stuck_s: float = 4 * 3600.0,
+        scratch_grace_s: float = 1800.0,
     ) -> None:
         self.store = store
         self.config = config
@@ -64,6 +67,8 @@ class TeamMonitor:
         self.subagent_idle_s = float(subagent_idle_s)  # 0: never remove leftover sub-agents
         self.member_idle_s = float(member_idle_s)  # 0: no member_idle alerts
         self.task_stuck_s = float(task_stuck_s)  # 0: no task_stuck alerts
+        self.scratch_grace_s = float(scratch_grace_s)
+        self._orphan_since: dict[str, float] = {}  # scratch tree -> when it was first seen orphaned
         ttl = dict(EVENT_ALERT_TTL_MIN)
         ttl.update({str(k): float(v) for k, v in (config.monitor.get("alert_ttl_minutes") or {}).items()})
         self.alert_ttl_s = {k: v * 60.0 for k, v in ttl.items() if v > 0}  # 0: kept until resolved by hand
@@ -74,58 +79,65 @@ class TeamMonitor:
         kind: str,
         dedup_key: str,
         detail: str,
-        topic: str | None = None,
+        teams: list[str] | None = None,
         agent: str | None = None,
         notify_to: str | None = None,
-        notify_team: str | None = None,
     ) -> dict[str, Any]:
-        alert = self.store.create_alert(
-            kind=kind,
-            dedup_key=dedup_key,
-            detail=detail,
-            topic=topic or self.topic,
-            agent=agent,
-        )
-        # Only wake manager/assigner the first time this alert fires (deduplicated!)
-        if not alert.get("deduplicated"):
-            # Another team's alert goes to that team's managers over the team channel.
-            if notify_team and self.topic and validate_topic(notify_team)[0] != validate_topic(self.topic)[0]:
-                try:
-                    self.store.send_team_message(
-                        topic=self.topic,
-                        sender="dasteam.monitor",
-                        team=notify_team,
-                        kind="alert",
-                        priority="urgent",
-                        subject=f"[monitor:{kind}] {detail[:100]}",
-                        body=detail,
-                    )
-                    return alert
-                except Exception:
-                    pass  # no such team or no manager there: tell our own manager
-            target = notify_to or self.manager
-            tname = topic or self.topic
-            if target and tname:
-                try:
-                    self.store.send_message(
-                        topic=tname,
-                        sender="dasteam.monitor",
-                        to=[target],
-                        kind="alert",
-                        priority="urgent",
-                        subject=f"[monitor:{kind}] {detail[:100]}",
-                        body=detail,
-                    )
-                except Exception:
-                    pass
+        """Record an alert about `teams` (filed under the first; none: machine-wide). The first
+        time it fires, wake each team's managers and `notify_to`, as resolved now (see
+        `route_recipients`); a machine-wide alert, the managers of every active team. When none of
+        them is there, the monitor's own manager; when nobody is, say so on stderr."""
+        teams = list(dict.fromkeys(t for t in (teams or []) if t))
+        alert = self.store.create_alert(kind=kind, dedup_key=dedup_key, detail=detail,
+                                        topic=teams[0] if teams else None, agent=agent)
+        if alert.get("deduplicated"):
+            return alert
+        live = False
+        for team in teams or self._active_teams():
+            route = self.store.route_recipients(topic=team, agents=[notify_to] if notify_to else [], managers=True)
+            if self._send_alert(team, route["to"], kind, detail):
+                live |= route["live"]
+        if not live and self.manager and self.topic:
+            route = self.store.route_recipients(topic=self.topic, agents=[self.manager])
+            if self._send_alert(self.topic, route["to"], kind, detail):
+                live = route["live"]
+        if not live:
+            print(f"dasteam monitor: alert {kind} reached nobody who is there: {detail[:160]}", file=sys.stderr, flush=True)
         return alert
+
+    def _active_teams(self) -> list[str]:
+        """Teams with a member who has not left or retired (a finished team has none)."""
+        return sorted({
+            t for r in self.store.who(topic=None, include_all=False)
+            if r["state"] not in ("done", "retired") for t in (r.get("topics") or [])
+        })
+
+    def _send_alert(self, topic: str, to: list[str], kind: str, detail: str) -> bool:
+        if not to:
+            return False
+        try:
+            self.store.send_message(
+                topic=topic,
+                sender="dasteam.monitor",
+                to=to,
+                kind="alert",
+                priority="urgent",
+                subject=f"[monitor:{kind}] {detail[:100]}",
+                body=detail,
+            )
+            return True
+        except Exception as e:
+            print(f"dasteam monitor: alert {kind} to {', '.join(to)} in {topic} not sent: {e}", file=sys.stderr, flush=True)
+            return False
 
     def check_once(self) -> list[dict[str, Any]]:
         fired: list[dict[str, Any]] = []
         ts = now_ts()
 
-        # 1. Overdue unacked tasks (+ auto-resolve cleared ack_overdue alerts)
-        overdue = self.store.overdue_tasks()
+        # 1. Overdue unacked tasks (+ auto-resolve cleared ack_overdue alerts). A finished team's
+        # leftover tasks alert nobody: the team is gone (its tasks stay in the store).
+        active_teams = set(self._active_teams())
+        overdue = [t for t in self.store.overdue_tasks() if t["topic"] in active_teams]
         overdue_keys = {f"ack_overdue:task:{t['id']}" for t in overdue}
         for task in overdue:
             age_m = int((ts - float(task["created_at"])) / 60.0)
@@ -136,7 +148,7 @@ class TeamMonitor:
                     f"task #{task['id']} ({task['title']}) assigned to {task['owner_disp']} "
                     f"is unacked after {age_m}m"
                 ),
-                topic=task["topic"],
+                teams=[task["topic"]],
                 agent=task["owner"],
                 notify_to=task["assigner_disp"],
             )
@@ -153,9 +165,6 @@ class TeamMonitor:
                 healthy_agents.add(member["agent_key"])
                 continue
             if float(member["age_s"]) >= self.listener_grace_s:
-                topics = member["topics"] or []
-                own = self.topic.lower() if self.topic else None
-                t_notify = own if own in topics else (topics[0] if topics else self.topic)
                 a = self._emit_alert(
                     kind="listener_dead",
                     dedup_key=f"listener_dead:{member['agent_key']}:{int(member['heartbeat_at'])}",
@@ -163,9 +172,8 @@ class TeamMonitor:
                         f"{member['agent']} ({member['cli']} on {member['host']}) has no live listener "
                         f"(last seen {int(member['age_s'])}s ago; status: {member['status']})"
                     ),
-                    topic=t_notify,
+                    teams=member["topics"],  # every team the member is in
                     agent=member["agent_key"],
-                    notify_team=t_notify,
                 )
                 fired.append(a)
 
@@ -223,9 +231,8 @@ class TeamMonitor:
                                 f"(using {sh['mem_gib']:.1f}G); check what it waits on (e.g. a hung build cache "
                                 f"or lock) before restarting anything"
                             ),
-                            topic=team,
+                            teams=[team] if team else [],
                             agent=str(sh["who"]).lower(),
-                            notify_team=team,
                         )
                     )
 
@@ -241,12 +248,16 @@ class TeamMonitor:
                 if float(sub["age_s"]) < self.subagent_idle_s or sub["agent_key"] in active_who:
                     continue
                 self.store.leave_session(agent=sub["agent"])
-                if sub["topics"]:
+                parent = str(sub["agent"]).split(".", 1)[0]
+                parent_row = next((r for r in everyone if r["agent_key"] == parent.lower() and not r.get("parent")), None)
+                topic = ((parent_row or {}).get("topics") or sub["topics"] or [None])[0]
+                to = self.store.route_recipients(topic=topic, agents=[parent])["to"] if topic else []
+                if to:
                     try:
                         self.store.send_message(
-                            topic=sub["topics"][0],
+                            topic=topic,
                             sender="dasteam.monitor",
-                            to=[str(sub["agent"]).split(".", 1)[0]],
+                            to=to,
                             kind="note",
                             priority="fyi",
                             subject=f"removed sub-agent {sub['agent']}: no activity for {int(sub['age_s'] // 60)}m",
@@ -256,8 +267,8 @@ class TeamMonitor:
                                 f"retire as soon as their result is delivered (`msg retire`)."
                             ),
                         )
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        print(f"dasteam monitor: could not tell {parent} about {sub['agent']}: {e}", file=sys.stderr, flush=True)
 
         # 3d. Idle members: no activity, no status change, no running job (their own or a
         # sub-agent's) and no live sub-agent for member_idle_s. Tells their team's managers.
@@ -278,7 +289,6 @@ class TeamMonitor:
                     continue
                 dedup = f"member_idle:{key}:{int(last)}"
                 idle_keys.add(dedup)
-                team = (m["topics"] or [self.topic])[0]
                 fired.append(
                     self._emit_alert(
                         kind="member_idle",
@@ -287,9 +297,8 @@ class TeamMonitor:
                             f"{m['agent']} has been idle for {int((ts - last) // 60)}m: no activity, no status "
                             f"change, no running job and no sub-agent (status: {m['status']})"
                         ),
-                        topic=team,
+                        teams=m["topics"],
                         agent=key,
-                        notify_team=team,
                     )
                 )
 
@@ -297,7 +306,7 @@ class TeamMonitor:
         stuck_keys: set[str] = set()
         if self.task_stuck_s > 0:
             for t in self.store.list_tasks(states=["in_progress"]):
-                if ts - float(t["updated_at"]) < self.task_stuck_s:
+                if t["topic"] not in active_teams or ts - float(t["updated_at"]) < self.task_stuck_s:
                     continue
                 dedup = f"task_stuck:{t['id']}:{int(float(t['updated_at']))}"
                 stuck_keys.add(dedup)
@@ -309,9 +318,40 @@ class TeamMonitor:
                             f"task #{t['id']} ({t['title']}) owned by {t['owner_disp']} has been in progress "
                             f"without an update for {int((ts - float(t['updated_at'])) // 3600)}h"
                         ),
-                        topic=t["topic"],
+                        teams=[t["topic"]],
                         agent=t["owner"],
                         notify_to=t["assigner_disp"],
+                    )
+                )
+
+        # 3f. Scratch trees whose owner ended (a finished sub-agent, a retired member) for
+        # scratch_grace_s: tell the member who answers for them, once per member until none is left.
+        orphan_keys: set[str] = set()
+        if self.config.scratch_root:
+            states = {a["agent"]: a for a in self.store.agent_states()}
+            found = scratch.orphans(self.store, self.config.scratch_root, list(states.values()))
+            seen = {t for trees in found.values() for t in trees}
+            self._orphan_since = {t: self._orphan_since.get(t, ts) for t in seen}
+            for member, trees in sorted(found.items()):
+                due = [t for t in trees if ts - self._orphan_since[t] >= self.scratch_grace_s]
+                if not due:
+                    continue
+                st = states[member]
+                who = st["agent_disp"]
+                dedup = f"scratch_orphans:{member}"
+                orphan_keys.add(dedup)
+                answer = (f"{who} retired leaving them; hand on those still needed by renaming them to a member's name"
+                          if st["state"] == "done" else
+                          f"their sub-agents have finished, so {who} answers for them; rename those kept to {who}-<purpose>")
+                fired.append(
+                    self._emit_alert(
+                        kind="scratch_orphans",
+                        dedup_key=dedup,
+                        detail=(f"{len(due)} scratch trees under {self.config.scratch_root} outlived their owner: "
+                                f"{scratch.listing(due)}. Remove those nobody needs; {answer}."),
+                        teams=st["topics"],
+                        agent=member,
+                        notify_to=who,
                     )
                 )
 
@@ -329,6 +369,8 @@ class TeamMonitor:
             elif akind == "member_idle" and open_a.get("dedup_key") not in idle_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "task_stuck" and open_a.get("dedup_key") not in stuck_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "scratch_orphans" and open_a.get("dedup_key") not in orphan_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind in self.alert_ttl_s and ts - float(open_a["created_at"]) >= self.alert_ttl_s[akind]:
                 self.store.resolve_alert(alert_id=open_a["id"])  # an event, now old

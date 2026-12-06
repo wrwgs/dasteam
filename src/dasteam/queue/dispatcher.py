@@ -80,7 +80,7 @@ class Dispatcher:
         self._service_started_at: dict[str, float] = {}
         # Servers agents run outside the queue whose session has no live listener (orphans);
         # each listener guards its own (see daemon/local_guard.py).
-        self._local_guard = LocalServerGuard(store, self.qcfg, orphans=True, sender=f"queue.{queue_name}")
+        self._local_guard = LocalServerGuard(store, config.local, orphans=True, sender=f"queue.{queue_name}")
         self._service_names: dict[str, set[str]] = {}
         for sname, sspec in self._managed.items():
             cmd = list(sspec.get("cmd") or [])
@@ -333,18 +333,23 @@ class Dispatcher:
             for el in errs:
                 lines.append(f"    {el}")
         try:
+            # Resolved now: a submitter that has gone (a retired sub-agent) is represented.
+            route = self.store.route_recipients(topic=topic, agents=[x.strip() for x in to.split(",") if x.strip()])
+            if not route["to"]:
+                print(f"queue: result of job {job['id']} reaches nobody in {topic}", file=sys.stderr, flush=True)
+                return
             self.store.send_message(
                 topic=topic,
                 sender=f"queue.{self.queue_name}",
-                to=[x.strip() for x in to.split(",") if x.strip()],
+                to=route["to"],
                 kind="queue-result" if final_state == "done" else "queue-fail",
                 priority="urgent" if final_state == "failed" else "normal",
                 subject=f"[queue {final_state}] {job['id']} {job['label']} ({done_n}/{total})",
                 body="\n".join(lines),
                 job_id=job["id"],
             )
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"queue: result of job {job['id']} not delivered: {e}", file=sys.stderr, flush=True)
 
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
@@ -704,7 +709,7 @@ class Dispatcher:
             self.store.update_job_state(job_id=jid, shards=upd)
 
         self.store.set_queue_meta(self.queue_name, "accounts", accounts.to_dict())
-        table = process_table() if (self._service_names or self.qcfg.local) else []
+        table = process_table() if (self._service_names or self._local_guard.enabled) else []
         if not drain:
             self._ensure_services(table, shard_pgids, now)
         if self._local_guard.enabled:
