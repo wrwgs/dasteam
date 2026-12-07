@@ -154,7 +154,7 @@ Agents can wait on a pull request without polling it: `msg pr watch <PR URL>` ma
 - **Check `dasteam top` before interrupting an agent.** Asking an agent for status wakes a large context window. `dasteam top` lets you silently spot the three most common operational issues:
   - *Quiet queue while work is open* — usually a review/approval bottleneck or an unexpected `HOLD`; nudge the manager.
   - *High message churn* — rapid-fire chatter burns tokens fast; tell the manager to tighten addressing.
-  - *A `silent` member or open alert* — check that terminal directly; it usually hit a spend cap, auth refresh, rate limit, or prompt waiting for you.
+  - *A `silent` member or open alert* (silent: no mail listener, no activity for 25 min and no queued or running job) — check that terminal directly; it usually hit a spend cap, auth refresh, rate limit, or prompt waiting for you.
 - **Move personas across CLIs or models freely.** Names belong to roles, not a specific terminal or provider. If a session hits a spend cap, fills its context, or needs a stronger model, tell it to hand over and retire, then open a fresh CLI (Claude, Codex, or `agy`) with the same persona prompt (`"You are Hector..."`).
 - **Change priorities in one place.** Tell the architect or manager rather than contradicting assignments in individual developer windows, so the team doesn't split effort.
 - **Cancel runaway jobs yourself when needed.** If `dasteam top` shows a job hogging memory or stuck, you can inspect (`queue show <id>`) or cancel it directly (`queue cancel <id>`) without waiting for an agent turn.

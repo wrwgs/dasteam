@@ -59,6 +59,19 @@ class TestRouting(unittest.TestCase):
         self.age("p", 3 * self.cfg.who_stale_s)
         self.assertEqual(self.route(managers=True), (["Priam"], False))  # nobody is there
 
+    def test_a_subagent_waiting_on_its_job_stays_in_who(self) -> None:
+        from dasteam.queue.manifest import single_shard_manifest
+        self.store.join_session(session_id="conv/census", agent="Hector.census", topics=[], status="census job")
+        self.age("conv/census", 3 * self.cfg.who_stale_s)
+        names = lambda: {r["agent"]: r["state"] for r in self.store.who(topic="t1")}  # noqa: E731
+        self.assertNotIn("Hector.census", names())  # silent: hidden
+        manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
+        self.store.submit_job(job_id="j1", queue_name="q", who="Hector.census", team="t1", prio="medium",
+                              label="census", manifest=manifest)
+        self.assertEqual(names()["Hector.census"], "alive")  # blocked in `queue wait` on its own job
+        self.store.update_job_state(job_id="j1", state="done")
+        self.assertNotIn("Hector.census", names())
+
     def test_a_done_status_ends_the_session_like_retire(self) -> None:
         self.store.join_session(session_id="h.fix", agent="Hector.fix", topics=[], status="fixing")
         self.store.add_pr_watch(repo="o/r", number=1, agent="Hector", topic="t1")

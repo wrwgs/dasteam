@@ -35,7 +35,8 @@ from .artifacts import ArtifactStore
 SCHEMA_VERSION = 9
 # Alerts about a member being absent or idle: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle")
-# `who` states of a member who is there: listening for mail, or active within `who_stale_s`.
+# `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
+# queue job queued or running (it may be blocked in `queue wait` for as long as the job takes).
 LIVE_STATES = ("listening", "alive")
 
 SCHEMA_SQL = """
@@ -1144,6 +1145,10 @@ class LocalStore:
                 "SELECT * FROM listeners WHERE heartbeat_at >= ?",
                 (ts - self.config.listener_stale_s,),
             ).fetchall()
+            # An agent whose queue job is queued or running is working, though it may be blocked in
+            # `queue wait` with no heartbeat for as long as the job takes.
+            on_job = {r[0] for r in conn.execute(
+                "SELECT DISTINCT LOWER(who) FROM jobs WHERE state IN ('queued', 'running')").fetchall()}
 
         local_host = socket.gethostname()
         live_listeners_by_agent: dict[str, list[dict[str, Any]]] = {}
@@ -1173,7 +1178,7 @@ class LocalStore:
                 eff_state = sd["state"]
             elif listening:
                 eff_state = "listening"
-            elif age <= stale_thresh:
+            elif age <= stale_thresh or ag in on_job:
                 eff_state = "alive"
             else:
                 eff_state = "silent"
