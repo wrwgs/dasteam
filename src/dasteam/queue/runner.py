@@ -13,21 +13,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..platform.containment import (
-    CgroupV2Backend,
-    ContainmentBackend,
-    PosixPgidBackend,
-    apply_process_nice,
-)
+from ..platform.containment import ContainmentBackend, apply_process_nice, backend_for_unit
 from ..platform.metrics import ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
 from .scheduler import TIMEOUT_EXIT
 
 
 def _backend_from_unit(unit: dict[str, Any]) -> ContainmentBackend:
-    if unit.get("backend") == "cgroupv2" and unit.get("cgroup"):
-        return CgroupV2Backend(Path(unit["cgroup"]).parent)
-    return PosixPgidBackend()
+    return backend_for_unit(unit)
 
 
 def _substitute_jobs(cmd: list[str] | str, cores: int) -> list[str]:
@@ -163,14 +156,17 @@ def run_attempt(token_path: str | Path) -> int:
         except Exception:
             pass
 
-        # Reap any detached survivors before finalizing receipt
+        # Reap any detached survivors and inspect OOM events before cleaning up the cgroup
         backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=float(spec.get("reap_grace_s", 10.0)))
+        unit_oom, oom_killed = backend.unit_oom_events(unit)
         backend.cleanup_unit(unit)
 
         receipt = {
             "token": spec["token"],
             "exit_code": exit_code,
             "timed_out": timed_out,
+            "unit_oom": unit_oom,
+            "oom_killed": oom_killed,
             "wall_s": round(wall_s, 3),
             "peak_gib": round(peak_gib, 4),
             "cpu_s": round(cpu_s, 3),

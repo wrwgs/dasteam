@@ -721,7 +721,22 @@ def run_cli(argv: list[str] | None = None) -> int:
                         )
                     )
             elif rc == 3:
-                print(f"msg wait: {agent} is no longer registered; listener stopped", file=sys.stderr)
+                if res.get("orphaned"):
+                    print(f"msg wait: {agent} parent exited or stdout closed; listener stopped", file=sys.stderr)
+                else:
+                    print(f"msg wait: {agent} is no longer registered; listener stopped", file=sys.stderr)
+            elif rc == 4:
+                other = res["listener"]
+                if args.json:
+                    _emit_json({"already_listening": True, "listener": other})
+                else:
+                    since = fmt_ts(other.get("started_at"), tz, include_date=False)
+                    print(
+                        f"msg wait: {agent} already has a live listener (pid {other.get('pid')} on "
+                        f"{other.get('host')}, since {since}); refused duplicate — do not arm another.",
+                        file=sys.stderr,
+                    )
+                return 4
             return rc
 
         if cmd == "unread":

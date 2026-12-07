@@ -271,6 +271,7 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--timeout", type=float)
     ps.add_argument("--mem", type=float, dest="mem_gib", help="expected peak memory in GiB; bounds the historical estimate and is enforced")
     ps.add_argument("--mem-cap", type=float, dest="mem_cap")
+    ps.add_argument("--profile", help="explicit history profile name for resource learning")
     ps.add_argument("--writes", action="append", default=[])
     ps.add_argument("--no-writes", action="store_true")
     ps.add_argument("--idempotent", action="store_true")
@@ -500,6 +501,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     timeout_s=args.timeout,
                     mem_cap_gib=args.mem_cap,
                     mem_gib=args.mem_gib,
+                    profile=args.profile,
                     pools=pools or None,
                     label=args.label,
                 )

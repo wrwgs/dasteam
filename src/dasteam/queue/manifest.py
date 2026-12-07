@@ -27,7 +27,35 @@ BUILD_MARKERS = (
     "Makefile",
 )
 
-TRANSPARENT_WRAPPERS = frozenset({"env", "nice", "ionice", "time", "stdbuf", "timeout"})
+TRANSPARENT_WRAPPERS = frozenset({"env", "exec", "nice", "ionice", "time", "stdbuf", "timeout"})
+SHELL_WRAPPERS = frozenset({"sh", "bash", "zsh", "dash"})
+SHELL_BOILERPLATE = frozenset({
+    "set", "shopt", "export", "unset", "local", "declare", "readonly",
+    "cd", "pushd", "popd", "pwd", "echo", "printf", "mkdir", "rm", "rmdir",
+    "touch", "cp", "mv", "ln", "true", "false", ":", "test", "[",
+    "ulimit", "umask", "trap", "source", ".", "env", "printenv",
+})
+PYTHON_TOOLS = frozenset({"python", "python3", "pypy3"})
+SUBCMD_TOOLS = frozenset({
+    "python", "python3", "pypy3", "node", "deno", "bun", "ruby", "perl",
+    "cargo", "lake", "go", "make", "cmake", "ninja", "npm", "pnpm", "yarn",
+    "uv", "pip", "git", "dotnet", "mvn", "gradle", "bazel", "buck2",
+})
+# Flags that take a following argument token when locating a subcommand/script name.
+_FLAG_WITH_ARG = frozenset({
+    "-C", "-f", "-d", "-p", "-I", "-L", "-W",
+    "--dir", "--file", "--manifest-path", "--package", "--config",
+})
+# Wrapper-specific flags that consume a following argument token.
+_WRAPPER_FLAG_WITH_ARG: dict[str, frozenset[str]] = {
+    "nice": frozenset({"-n", "--adjustment"}),
+    "ionice": frozenset({"-c", "-n", "-p", "--class", "--classdata"}),
+    "timeout": frozenset({"-k", "-s", "--kill-after", "--signal"}),
+    "env": frozenset({"-u", "-C", "--unset", "--chdir"}),
+    "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
+}
+_HEX_RE = re.compile(r"\b[0-9a-fA-F]{7,}\b")
+_NUM_RE = re.compile(r"\b\d+\b")
 
 
 def load_manifest_data(path_or_dash: str) -> tuple[dict[str, Any], Path]:
@@ -98,17 +126,8 @@ def write_sets_overlap(ws_a: list[str], ws_b: list[str]) -> bool:
     return False
 
 
-def normalize_cmd_keys(cmd: list[str] | str, cwd: str) -> tuple[str, str]:
-    """Compute (key_exact, key_family) for History resource learning (portable macOS + Linux temp normalization)."""
-    if isinstance(cmd, str):
-        try:
-            tokens = shlex.split(cmd)
-        except ValueError:
-            tokens = cmd.split()
-    else:
-        tokens = list(cmd)
-
-    # Strip transparent wrappers & env assignments
+def _strip_wrappers(tokens: list[str]) -> list[str]:
+    """Strip leading VAR=val assignments and transparent wrappers (`env`, `exec`, `nice`, `timeout`, ...)."""
     idx = 0
     while idx < len(tokens):
         t = tokens[idx]
@@ -118,27 +137,233 @@ def normalize_cmd_keys(cmd: list[str] | str, cwd: str) -> tuple[str, str]:
         base = os.path.basename(t)
         if base in TRANSPARENT_WRAPPERS:
             idx += 1
-            # skip wrapper flags/args
+            flag_args = _WRAPPER_FLAG_WITH_ARG.get(base, frozenset())
             while idx < len(tokens) and tokens[idx].startswith("-"):
+                ft = tokens[idx]
+                idx += 1
+                if ft == "--":
+                    break
+                if ft in flag_args and idx < len(tokens):
+                    idx += 1
+            # `timeout` takes a duration argument before the wrapped command
+            if base == "timeout" and idx < len(tokens):
                 idx += 1
             continue
         break
-    core = tokens[idx:] or tokens
+    return tokens[idx:] or tokens
 
+
+def _split_shell_statements(script: str) -> list[str]:
+    """Split a shell script into top-level statements on newlines, `;`, `&&`, `||` outside quotes,
+    ignoring `#` comments outside quotes."""
+    stmts: list[str] = []
+    buf: list[str] = []
+    in_sq = False
+    in_dq = False
+    esc = False
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if esc:
+            buf.append(ch)
+            esc = False
+            i += 1
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            buf.append(ch)
+            i += 1
+            continue
+        if not in_sq and not in_dq:
+            # Skip `#` comments to end of line when `#` begins a word
+            if ch == "#" and (not buf or buf[-1].isspace()):
+                while i < n and script[i] != "\n":
+                    i += 1
+                continue
+            if ch in ("\n", ";"):
+                stmts.append("".join(buf).strip())
+                buf.clear()
+                i += 1
+                continue
+            if ch in ("&", "|") and i + 1 < n and script[i + 1] == ch:
+                stmts.append("".join(buf).strip())
+                buf.clear()
+                i += 2
+                continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        stmts.append("".join(buf).strip())
+    return [s for s in stmts if s and not s.startswith("#")]
+
+
+def _first_pipe_stage(stmt: str) -> str:
+    """Return the part of `stmt` before an unquoted `|`."""
+    in_sq = False
+    in_dq = False
+    esc = False
+    for idx, ch in enumerate(stmt):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and not in_sq:
+            esc = True
+            continue
+        if ch == "'" and not in_dq:
+            in_sq = not in_sq
+            continue
+        if ch == '"' and not in_sq:
+            in_dq = not in_dq
+            continue
+        if not in_sq and not in_dq and ch == "|":
+            return stmt[:idx].strip()
+    return stmt.strip()
+
+
+def _unwrap_shell_script(script: str) -> list[str] | None:
+    """Extract the primary substantive command from a shell script, skipping setup boilerplate."""
+    substantive: list[list[str]] = []
+    for stmt in _split_shell_statements(script):
+        head = _first_pipe_stage(stmt)
+        if not head:
+            continue
+        try:
+            toks = shlex.split(head)
+        except ValueError:
+            toks = head.split()
+        if not toks:
+            continue
+        core = _strip_wrappers(toks)
+        if not core:
+            continue
+        first = core[0]
+        if "=" in first and not first.startswith("-"):
+            continue
+        if os.path.basename(first) in SHELL_BOILERPLATE:
+            continue
+        substantive.append(core)
+    return substantive[-1] if substantive else None
+
+
+def _unwrap_command(cmd: list[str] | str) -> list[str]:
+    """Unwrap shell `-c` wrappers (and shell strings) to the underlying command tokens."""
+    if isinstance(cmd, str):
+        # A string command is executed via `bash -c` by runner.py
+        unwrapped = _unwrap_shell_script(cmd)
+        if unwrapped:
+            return unwrapped
+        try:
+            tokens = shlex.split(cmd)
+        except ValueError:
+            tokens = cmd.split()
+        return _strip_wrappers(tokens)
+
+    core = _strip_wrappers(list(cmd))
+    if core and os.path.basename(core[0]) in SHELL_WRAPPERS:
+        i = 1
+        while i < len(core):
+            tok = core[i]
+            if tok == "--":
+                break
+            if tok in ("-o", "+o"):  # shell option taking a following arg (e.g. `bash -o pipefail`)
+                i += 2
+                continue
+            if not tok.startswith(("-", "+")):  # positional script path (e.g. `bash script.sh -c arg`)
+                break
+            if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
+                if i + 1 < len(core):
+                    unwrapped = _unwrap_shell_script(core[i + 1])
+                    if unwrapped:
+                        return unwrapped
+                break
+            i += 1
+    return core
+
+
+def _extract_subcommand(tool: str, toks: list[str]) -> str | None:
+    """For generic interpreters/build drivers, return the script basename or subcommand."""
+    if tool not in SUBCMD_TOOLS or len(toks) < 2:
+        return None
+    i = 1
+    while i < len(toks):
+        t = toks[i]
+        if t in ("-c", "-e"):  # inline code, not a reusable subcommand name
+            return None
+        if tool in PYTHON_TOOLS and t == "-m" and i + 1 < len(toks):
+            return toks[i + 1]
+        if t in _FLAG_WITH_ARG:
+            i += 2
+            continue
+        if t.startswith("-"):
+            i += 1
+            continue
+        sub = os.path.basename(t)
+        # For `lake env <binary> ...`, surface the binary name rather than generic `env`
+        if tool == "lake" and sub == "env" and i + 1 < len(toks):
+            nxt = os.path.basename(toks[i + 1])
+            if nxt and not nxt.startswith("-"):
+                return nxt
+        return sub if sub else None
+    return None
+
+
+def _norm_path_token(tok: str, tmp_re: re.Pattern[str]) -> str:
+    """Normalize a single token: temp paths, workspace prefixes (including `--flag=/abs/path`), hex, numbers."""
+    if tmp_re.fullmatch(tok):
+        t = "<tmp>"
+    elif tok.startswith("/"):
+        t = os.path.basename(tok.rstrip("/")) or tok
+    elif tok.startswith("-") and "=" in tok:
+        flag, val = tok.split("=", 1)
+        if tmp_re.fullmatch(val):
+            t = f"{flag}=<tmp>"
+        elif val.startswith("/"):
+            t = f"{flag}={os.path.basename(val.rstrip('/')) or val}"
+        else:
+            t = tmp_re.sub("<tmp>", tok)
+    else:
+        t = tmp_re.sub("<tmp>", tok)
+    t = _HEX_RE.sub("<hex>", t)
+    t = _NUM_RE.sub("<N>", t)
+    return t
+
+
+def normalize_cmd_keys(
+    cmd: list[str] | str, cwd: str, *, profile: str | None = None
+) -> tuple[str, str]:
+    """Compute (key_exact, key_family) for History resource learning (portable macOS + Linux).
+
+    Unwraps `sh`/`bash -c` boilerplate and normalizes absolute path prefixes, temp paths,
+    hex hashes, and numbers so equivalent commands share history across workspaces.
+    When `profile` is given, both `key_family` (`profile:<name>`) and `key_exact` are scoped
+    to that profile so identical commands under distinct profiles never collide.
+    """
+    core = _unwrap_command(cmd)
     tmp_root = re.escape(tempfile.gettempdir())
     tmp_re = re.compile(rf"({tmp_root}|/private/tmp|/tmp|/var/folders/[^/\s]+/[^/\s]+/T)/[^/\s'\"]+")
-    num_re = re.compile(r"\b\d+\b")
 
-    norm_toks: list[str] = []
-    for tok in core:
-        t = tmp_re.sub("<tmp>", tok)
-        t = num_re.sub("<N>", t)
-        norm_toks.append(t)
+    norm_toks = [_norm_path_token(tok, tmp_re) for tok in core]
 
     pkg = os.path.basename(os.path.normpath(cwd)) or "root"
     tool = os.path.basename(norm_toks[0]) if norm_toks else "cmd"
-    exact = f"{pkg}|{' '.join(norm_toks[:8])}"
-    family = f"{pkg}|{tool}"
+    if profile:
+        exact = f"profile:{profile}|{' '.join(norm_toks[:8])}"
+        family = f"profile:{profile}"
+    else:
+        exact = f"{pkg}|{' '.join(norm_toks[:8])}"
+        sub = _extract_subcommand(tool, norm_toks)
+        family = f"{pkg}|{tool}:{sub}" if sub else f"{pkg}|{tool}"
     return exact, family
 
 
@@ -155,6 +380,7 @@ def single_shard_manifest(
     timeout_s: float | None = None,
     mem_cap_gib: float | None = None,
     mem_gib: float | None = None,
+    profile: str | None = None,
     pools: dict[str, int] | None = None,
     env: dict[str, str] | None = None,
     label: str = "",
@@ -188,6 +414,8 @@ def single_shard_manifest(
         shard["mem_cap_gib"] = float(mem_cap_gib)
     if mem_gib is not None:
         shard["mem_gib"] = float(mem_gib)
+    if profile:
+        shard["profile"] = str(profile)
     if pools:
         shard["pools"] = dict(pools)
     if env:
@@ -243,6 +471,8 @@ def validate_manifest(
     max_cores = cores_budget if cores_budget is not None else max(
         1, int(math.floor(qcfg.target_cpu * (os.cpu_count() or 1)))
     )
+    if qcfg.cpu_limit_cores is not None and qcfg.cpu_limit_cores > 0:
+        max_cores = min(max_cores, max(1, int(math.floor(qcfg.cpu_limit_cores))))
     max_cores = max(1, max_cores)
 
     shards_by_id: dict[str, dict[str, Any]] = {}
@@ -360,11 +590,17 @@ def validate_manifest(
                 raise UsageError(f"shard {sid}: pool {pk!r}={cnt} exceeds queue capacity {qcfg.pools[pk]}")
             pools[str(pk)] = cnt
 
+        profile = merged.get("profile")
+        if profile is not None:
+            if not isinstance(profile, str) or not profile.strip():
+                raise UsageError(f"shard {sid}: 'profile' must be a non-empty string")
+            profile = profile.strip()
+
         shard_env = {str(k): str(v) for k, v in top_env.items()}
         for k, v in (rsh.get("env") or {}).items():
             shard_env[str(k)] = str(v)
 
-        key_exact, key_family = normalize_cmd_keys(cmd, cwd_abs)
+        key_exact, key_family = normalize_cmd_keys(cmd, cwd_abs, profile=profile)
 
         # Enforce long_step_s (>300s) rule against declared AND learned median wall time
         eff_expected = expected_s
@@ -407,6 +643,7 @@ def validate_manifest(
             "timeout_s": timeout_s,
             "mem_cap_gib": mem_cap,
             "mem_gib": mem_decl,
+            "profile": profile,
             "pools": pools,
             "env": shard_env,
             "label": str(merged.get("label") or sid),

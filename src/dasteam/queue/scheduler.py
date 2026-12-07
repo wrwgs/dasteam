@@ -1,13 +1,16 @@
 """Pure, I/O-free scheduling core for `queue` (decomposed 4-stage planner + History + Accounts).
 
-Preserves all proven vq2 invariants:
-- Online measured memory learning; a declared `mem_gib` can only lower the reservation
+Core invariants:
+- Online measured memory distribution learning (typical median + upper tail); a declared `mem_gib`
+  can only lower the reservation
+- Statistical memory admission: expected growth adds linearly, tail variance adds in quadrature
 - Hierarchical weighted fair-share (team -> priority class [6:3:1] -> member) with overrun penalty
-- Starvation aging (every Nth dispatch after aging_s), aged holds, EASY shadow-time backfilling
+- Starvation aging, priority-scoped aged holds (never blocking higher priority), EASY shadow-time
+  backfilling on unclamped deficits, and per-tick start pacing
 - Job-cap draining (higher class waiting stops lower class from starting new shards)
 - Write-set conflict locking + named resource pools (including `exclusive`, whose shards wait for
   an architect's approval while their job's `approval` is `pending`)
-- Active memory floor victim selection & per-shard runaway cap
+- Priority-aware memory pressure victim selection & per-shard runaway cap
 """
 
 from __future__ import annotations
@@ -61,12 +64,21 @@ class History:
             return bound, source
         return float(declared), "declared"
 
+    @staticmethod
+    def _valid_mem_row(r: dict[str, Any]) -> bool:
+        """Keep normal runs, memory kills, and partial runs >= 2s; drop instant non-OOM crashes."""
+        raw_rc = r.get("exit_code")
+        rc = 0 if raw_rc is None else int(raw_rc)
+        if rc in (0, MEMORY_KILL_EXIT):
+            return True
+        return float(r.get("wall_s") or 0.0) >= 2.0
+
     def _recent(self, key_exact: str, key_family: str) -> tuple[list[float], str]:
         """Sorted peaks of the last runs of this command, else of its family (3 or more)."""
-        exact = self._by_exact.get(key_exact, [])[-20:]
+        exact = [r for r in self._by_exact.get(key_exact, []) if self._valid_mem_row(r)][-20:]
         if exact:
             return sorted(float(r["anon_gib"]) for r in exact), f"exact({len(exact)})"
-        fam = self._by_family.get(key_family, [])[-20:]
+        fam = [r for r in self._by_family.get(key_family, []) if self._valid_mem_row(r)][-20:]
         if len(fam) >= 3:
             return sorted(float(r["anon_gib"]) for r in fam), f"family({len(fam)})"
         return [], ""
@@ -89,11 +101,48 @@ class History:
             margin = 1.25 if len(peaks) < 10 else 1.0
             return max(0.5, round(min(p75 * 1.25, peaks[-1] * margin), 3)), source
 
-        if len(self.rows) >= 20:
-            vals = sorted(float(r["anon_gib"]) for r in self.rows[-200:])
+        valid = [r for r in self.rows if self._valid_mem_row(r)][-200:]
+        if len(valid) >= 20:
+            vals = sorted(float(r["anon_gib"]) for r in valid)
             p95 = vals[min(len(vals) - 1, int(math.ceil(0.95 * len(vals))) - 1)]
             return max(2.0, round(p95, 3)), "global-p95"
         return 4.0, "cold-default"
+
+    def mem_profile_gib(self, key_exact: str, key_family: str) -> tuple[float, float, str]:
+        """Return (typical_gib, upper_gib, source_tag) from measured runs for statistical admission.
+
+        `typical_gib` is the median peak; `upper_gib` is the upper bound (`mem_bound_gib`).
+        Cold commands without exact/family history fall back to the recent global (p50, p90)
+        distribution rather than treating every new command as global p95.
+        """
+        peaks, source = self._recent(key_exact, key_family)
+        if peaks:
+            typical = max(0.25, round(float(statistics.median(peaks)), 3))
+            upper, _ = self.mem_bound_gib(key_exact, key_family)
+            return typical, max(typical, upper), source
+
+        valid = [r for r in self.rows if self._valid_mem_row(r)][-200:]
+        if len(valid) >= 20:
+            vals = sorted(float(r["anon_gib"]) for r in valid)
+            p50 = vals[len(vals) // 2]
+            p90 = vals[min(len(vals) - 1, int(math.ceil(0.90 * len(vals))) - 1)]
+            typical = max(1.0, round(p50, 3))
+            upper = max(typical, round(p90, 3))
+            return typical, upper, "global-dist"
+        return 2.0, 4.0, "cold-default"
+
+    def shard_mem_profile_gib(self, spec: dict[str, Any]) -> tuple[float, float, str]:
+        """Return (typical_gib, upper_gib, source_tag) for a shard, honoring declared `mem_gib`
+        when it is lower than a noisy family/cold estimate."""
+        typical, upper, source = self.mem_profile_gib(spec["key_exact"], spec["key_family"])
+        declared = spec.get("mem_gib")
+        if declared is None:
+            return typical, upper, source
+        decl = float(declared)
+        measured = source.startswith(("exact", "family"))
+        if measured and upper <= decl:
+            return typical, upper, source
+        return (min(typical, decl) if measured else decl), decl, "declared"
 
     def expected_s(self, key_exact: str, key_family: str, declared_s: float) -> float:
         exact_ok = [float(r["wall_s"]) for r in self._by_exact.get(key_exact, [])[-20:] if int(r["exit_code"]) == 0]
@@ -235,20 +284,57 @@ def shard_mem_cap_gib(peak_gib: float, override_gib: float | None, cfg: QueueCon
     return max(cfg.max_shard_mem_cap_gib, peak_gib * cfg.shard_cap_margin)
 
 
-def pick_memory_victim(running: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Pick 1 running shard to kill when host memory falls below kill floor.
+def committed_mem_gib(
+    items: list[tuple[float, float, float]],
+    *,
+    pending_factor: float = 1.0,
+    tail_k: float = 1.25,
+) -> tuple[float, float, float]:
+    """Statistical uncommitted memory reservation for a set of shards `(mem_gib, typical_gib, bound_gib)`.
 
-    Largest overshoot over its learned bound first; otherwise lowest priority + newest.
+    Uncommitted expected growth (`typical - mem`) adds linearly scaled by `pending_factor`
+    (peak-to-mean concurrency duty cycle; `1.0` = simultaneous peaks, `< 1.0` under cgroups +
+    graceful preemption); tail uncertainty (`bound - max(mem, typical)`) adds in quadrature,
+    never exceeding the deterministic linear sum so a single shard is never charged more than
+    its own `bound_gib`.
+
+    Returns `(total_committed, typical_pending, tail_pending)`.
+    """
+    pf = max(0.0, pending_factor)
+    tk = max(0.0, tail_k)
+    linear = 0.0
+    typ_sum = 0.0
+    tail_sq = 0.0
+    for mem, typical, bound in items:
+        eff_bound = max(bound, typical)
+        linear += max(0.0, eff_bound - mem)
+        typ_sum += pf * max(0.0, typical - mem)
+        tail = max(0.0, eff_bound - max(mem, typical))
+        tail_sq += tail * tail
+    quad = typ_sum + tk * math.sqrt(tail_sq)
+    total = min(linear, quad)
+    return total, typ_sum, max(0.0, total - typ_sum)
+
+
+def pick_memory_victim(running: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Pick 1 running shard to preempt/kill when host or queue memory falls below the floor.
+
+    Severe overshooters (`mem > bound + max(1.0, 0.5 * bound)`) go first; otherwise lowest
+    priority, preferring `idempotent` shards (which can be re-queued cleanly) and newest
+    (least sunk work).
     """
     if not running:
         return None
 
-    def _key(r: dict[str, Any]) -> tuple[int, float, int, float]:
-        overshoot = float(r.get("mem_gib", 0.0)) - float(r.get("bound_gib", 0.0))
-        has_over = 1 if overshoot > 0.25 else 0
+    def _key(r: dict[str, Any]) -> tuple[int, float, int, int, float]:
+        mem = float(r.get("mem_gib", 0.0))
+        bound = float(r.get("bound_gib", 0.0))
+        overshoot = mem - bound
+        severe = 1 if overshoot > max(1.0, 0.5 * bound) else 0
         prio_rank = PRIO_RANK.get(str(r.get("prio", "medium")), 1)  # higher number = lower prio
+        idemp = 1 if r.get("idempotent") else 0
         started_at = float(r.get("started_at", 0.0))
-        return (has_over, overshoot if has_over else 0.0, prio_rank, started_at)
+        return (severe, overshoot if severe else 0.0, prio_rank, idemp, started_at)
 
     return max(running, key=_key)
 
@@ -271,9 +357,25 @@ class RunningShardView:
     counted_cores: float
     started_at: float
     expected_s: float
+    timeout_s: float | None = None
+    typical_gib: float | None = None
+    idempotent: bool = False
+
+    @property
+    def eff_typical_gib(self) -> float:
+        if self.typical_gib is None:
+            return self.bound_gib
+        return min(self.typical_gib, self.bound_gib)
 
     def remaining_s(self, now: float) -> float:
-        return max(5.0, self.expected_s - max(0.0, now - self.started_at))
+        """The time it is expected to run still. One already past its expected time is taken to
+        run as long again as it has so far (a shard that overran its history says little about
+        when it ends), and never past its timeout."""
+        elapsed = max(0.0, now - self.started_at)
+        total = self.expected_s if elapsed < self.expected_s else 2.0 * elapsed
+        if self.timeout_s:
+            total = min(total, float(self.timeout_s))
+        return max(5.0, total - elapsed)
 
 
 @dataclass
@@ -289,6 +391,7 @@ class CandidateShard:
     need_cores: float
     expected_s: float
     peak_gib: float = 0.0
+    typical_gib: float = 0.0
 
 
 @dataclass
@@ -296,9 +399,13 @@ class PlanResult:
     starts: list[CandidateShard] = field(default_factory=list)
     blocked_reasons: dict[tuple[str, str], str] = field(default_factory=dict)
     aged_hold_for: tuple[str, str] | None = None
+    shadow_s: float | None = None  # under an aged hold: when the held shard is expected to fit
     cpu_budget: float = 0.0
     cpu_used: float = 0.0
     mem_room_gib: float = 0.0
+    mem_room_raw_gib: float = 0.0
+    committed_typ_gib: float = 0.0
+    committed_tail_gib: float = 0.0
 
 
 def _pool_conflict(
@@ -323,7 +430,8 @@ def _check_admission(
     cand: CandidateShard,
     *,
     cpu_avail: float,
-    mem_room_gib: float,
+    avail_room_gib: float,
+    active_mem_items: list[tuple[float, float, float]],
     active_writes: list[list[str]],
     running_pools: dict[str, int],
     total_running_count: int,
@@ -336,10 +444,19 @@ def _check_admission(
         for ws in active_writes:
             if write_sets_overlap(cand.spec["writes"], ws):
                 return "writes"
-    if cand.bound_gib > mem_room_gib and total_running_count > 0:
-        return "mem"
-    if cand.bound_gib > mem_room_gib and mem_room_gib < 1.0:
-        return "mem"
+    new_committed, _, _ = committed_mem_gib(
+        [*active_mem_items, (0.0, cand.typical_gib, cand.bound_gib)],
+        pending_factor=cfg.mem_pending_factor,
+        tail_k=cfg.mem_tail_k,
+    )
+    if new_committed > avail_room_gib:
+        if total_running_count > 0:
+            return "mem"
+        cur_committed, _, _ = committed_mem_gib(
+            active_mem_items, pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
+        )
+        if (avail_room_gib - cur_committed) < 1.0:
+            return "mem"
     if cand.need_cores > cpu_avail and total_running_count > 0:
         return "cpu"
     return None
@@ -350,7 +467,8 @@ def _fits_beside(
     held: CandidateShard,
     *,
     cpu_avail: float,
-    mem_room_gib: float,
+    avail_room_gib: float,
+    active_mem_items: list[tuple[float, float, float]],
     running_pools: dict[str, int],
     total_running_count: int,
     cfg: QueueConfig,
@@ -359,11 +477,55 @@ def _fits_beside(
     pools_after = dict(running_pools)
     for name, need in (cand.spec.get("pools") or {}).items():
         pools_after[name] = pools_after.get(name, 0) + need
+    both_committed, _, _ = committed_mem_gib(
+        [
+            *active_mem_items,
+            (0.0, cand.typical_gib, cand.bound_gib),
+            (0.0, held.typical_gib, held.bound_gib),
+        ],
+        pending_factor=cfg.mem_pending_factor,
+        tail_k=cfg.mem_tail_k,
+    )
     return (
         cand.need_cores + held.need_cores <= cpu_avail
-        and cand.bound_gib + held.bound_gib <= mem_room_gib
+        and both_committed <= avail_room_gib
         and _pool_conflict(held.spec.get("pools") or {}, pools_after, total_running_count + 1, cfg) is None
     )
+
+
+def _shadow_time(
+    held: CandidateShard,
+    running: list[RunningShardView],
+    now: float,
+    *,
+    cpu_avail_raw: float,
+    avail_room_gib: float,
+    cfg: QueueConfig,
+) -> float:
+    """EASY shadow time: how long until enough running shards have ended for `held` to start,
+    using unclamped CPU/memory deficits and the same statistical commitment model as admission."""
+    if not running:
+        return 30.0
+    pending = sorted(running, key=lambda r: r.remaining_s(now))
+    held_writes = held.spec.get("writes") or []
+    cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
+    for i, r in enumerate(pending):
+        rem_items = [(p.mem_gib, p.eff_typical_gib, p.bound_gib) for p in pending[i:]]
+        need_committed, _, _ = committed_mem_gib(
+            [*rem_items, (0.0, held.typical_gib, held.bound_gib)],
+            pending_factor=cfg.mem_pending_factor,
+            tail_k=cfg.mem_tail_k,
+        )
+        if (
+            held.need_cores <= cpu
+            and need_committed <= room
+            and not any(held_writes and write_sets_overlap(p.writes, held_writes) for p in pending[i:])
+        ):
+            break
+        t = r.remaining_s(now)
+        cpu += r.counted_cores
+        room += r.mem_gib
+    return t
 
 
 def _at_job_cap(running_jobs: set[str], cfg: QueueConfig) -> bool:
@@ -406,17 +568,41 @@ def plan(
     cfg: QueueConfig,
     now: float,
     hold_allow: set[str] | None = None,
+    queue_mem_room_gib: float | None = None,
 ) -> PlanResult:
-    """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons."""
+    """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
+    `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any."""
     cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
+    if cfg.cpu_limit_cores is not None and cfg.cpu_limit_cores > 0:
+        cpu_budget = min(cpu_budget, float(cfg.cpu_limit_cores))
     cpu_used = sum(r.counted_cores for r in running)
-    cpu_avail = max(0.0, cpu_budget - cpu_used)
+    cpu_avail_raw = cpu_budget - cpu_used
+    cpu_avail = max(0.0, cpu_avail_raw)
 
-    # Reserve memory: account for unallocated headroom of running shards (bound - current_mem)
-    pending_claim = sum(max(0.0, r.bound_gib - r.mem_gib) for r in running)
-    mem_room = max(0.0, mem_headroom_gib - cfg.mem_reserve_gib - pending_claim)
+    # Available memory room (unclamped, may be negative): tighter of host headroom - reserve
+    # and the queue's cgroup memory headroom - cgroup cushion.
+    host_avail = mem_headroom_gib - cfg.mem_reserve_gib
+    if queue_mem_room_gib is not None:
+        avail_room = min(host_avail, queue_mem_room_gib - cfg.mem_cgroup_reserve_gib)
+    else:
+        avail_room = host_avail
 
-    res = PlanResult(cpu_budget=round(cpu_budget, 2), cpu_used=round(cpu_used, 2), mem_room_gib=round(mem_room, 2))
+    active_mem_items: list[tuple[float, float, float]] = [
+        (r.mem_gib, r.eff_typical_gib, r.bound_gib) for r in running
+    ]
+    committed, typ_pend, tail_pend = committed_mem_gib(
+        active_mem_items, pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
+    )
+    mem_room_raw = avail_room - committed
+
+    res = PlanResult(
+        cpu_budget=round(cpu_budget, 2),
+        cpu_used=round(cpu_used, 2),
+        mem_room_gib=round(max(0.0, mem_room_raw), 2),
+        mem_room_raw_gib=round(mem_room_raw, 2),
+        committed_typ_gib=round(typ_pend, 2),
+        committed_tail_gib=round(tail_pend, 2),
+    )
 
     # Build ready candidate list
     candidates: list[CandidateShard] = []
@@ -437,7 +623,7 @@ def plan(
             if job.get("approval") == "pending" and (spec.get("pools") or {}).get("exclusive", 0) > 0:
                 res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"  # an architect decides
                 continue
-            bound, _ = history.shard_bound_gib(spec)
+            typical, bound, _ = history.shard_mem_profile_gib(spec)
             need_cores = history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
             exp_s = history.expected_s(spec["key_exact"], spec["key_family"], spec["expected_s"])
             candidates.append(
@@ -450,6 +636,7 @@ def plan(
                     spec=spec,
                     ready_at=float(sh.get("ready_at") or job["created_at"]),
                     bound_gib=bound,
+                    typical_gib=typical,
                     peak_gib=history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0],
                     need_cores=need_cores,
                     expected_s=exp_s,
@@ -475,10 +662,10 @@ def plan(
     provisional: dict[str, float] = {}
 
     def _commit(c: CandidateShard) -> None:
-        nonlocal cpu_avail, mem_room, running_count
+        nonlocal cpu_avail, running_count
         res.starts.append(c)
         cpu_avail = max(0.0, cpu_avail - c.need_cores)
-        mem_room = max(0.0, mem_room - c.bound_gib)
+        active_mem_items.append((0.0, c.typical_gib, c.bound_gib))
         if c.spec.get("writes"):
             active_writes.append(c.spec["writes"])
         for pk, pv in (c.spec.get("pools") or {}).items():
@@ -492,21 +679,22 @@ def plan(
         provisional[f"c:{c_key}"] = provisional.get(f"c:{c_key}", 0.0) + 5.0
         provisional[f"m:{m_key}"] = provisional.get(f"m:{m_key}", 0.0) + 5.0
 
-    # Stage 2: Starvation aging + aged hold & EASY backfill shadow time
+    # Stage 2: Starvation aging + priority-scoped aged hold & EASY backfill shadow time.
+    # High priority may establish a hold after `aging_s`; medium after `2 * aging_s` (and
+    # only blocking medium/low, never high); low never holds.
     aged = sorted(
         [c for c in pool_cands if (now - c.ready_at) >= cfg.aging_s],
-        key=lambda c: c.ready_at,
+        key=lambda c: (PRIO_RANK[c.prio], c.ready_at),
     )
     held: CandidateShard | None = None
     shadow_time = 0.0
     if aged:
-        # A low-priority shard never holds others back: it takes the aged turn only when no
-        # other shard has aged, and a blocked one just waits for room.
-        oldest = next((c for c in aged if c.prio != "low"), aged[0])
+        oldest = aged[0]
         why = _check_admission(
             oldest,
             cpu_avail=cpu_avail,
-            mem_room_gib=mem_room,
+            avail_room_gib=avail_room,
+            active_mem_items=active_mem_items,
             active_writes=active_writes,
             running_pools=running_pools,
             total_running_count=running_count,
@@ -515,16 +703,46 @@ def plan(
         if why is None and (accounts.aged_dispatches % max(1, cfg.aging_every) == 0 or len(running) == 0):
             _commit(oldest)
             pool_cands = [c for c in pool_cands if (c.job_id, c.shard_id) != (oldest.job_id, oldest.shard_id)]
-        elif why in ("cpu", "mem", "writes") and oldest.prio != "low":
-            # Establish an aged hold + EASY shadow time (earliest time current running finishes enough to fit)
-            res.aged_hold_for = (oldest.job_id, oldest.shard_id)
-            held = oldest
-            rem_times = sorted(r.remaining_s(now) for r in running)
-            shadow_time = rem_times[0] if rem_times else 30.0
+        else:
+            # Find highest-priority aged shard eligible to hold (high >= aging_s, medium >= 2*aging_s)
+            # that is actually blocked on cpu/mem/writes (a pool-blocked shard must not mask others).
+            for holder in aged:
+                if not (
+                    holder.prio == "high"
+                    or (holder.prio == "medium" and (now - holder.ready_at) >= 2.0 * cfg.aging_s)
+                ):
+                    continue
+                h_why = why if holder is oldest else _check_admission(
+                    holder,
+                    cpu_avail=cpu_avail,
+                    avail_room_gib=avail_room,
+                    active_mem_items=active_mem_items,
+                    active_writes=active_writes,
+                    running_pools=running_pools,
+                    total_running_count=running_count,
+                    cfg=cfg,
+                )
+                if h_why in ("cpu", "mem", "writes"):
+                    res.aged_hold_for = (holder.job_id, holder.shard_id)
+                    held = holder
+                    shadow_time = _shadow_time(
+                        holder,
+                        running,
+                        now,
+                        cpu_avail_raw=cpu_avail_raw,
+                        avail_room_gib=avail_room,
+                        cfg=cfg,
+                    )
+                    res.shadow_s = round(shadow_time, 1)
+                    break
 
-    # Stage 3 & 4: Fair-share picking + EASY backfill + wait attribution
+    # Stage 3 & 4: Fair-share picking + priority-scoped EASY backfill + start pacing + wait attribution
     remaining = list(pool_cands)
     while remaining:
+        if cfg.max_starts_per_tick > 0 and len(res.starts) >= cfg.max_starts_per_tick:
+            for c in remaining:
+                res.blocked_reasons.setdefault((c.job_id, c.shard_id), "pace")
+            break
         # Re-rank by fair-share deficit (lower usage/weight ratio first, then priority, then ready_at)
         remaining.sort(
             key=lambda c: (
@@ -540,9 +758,13 @@ def plan(
             if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:
                 res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
                 continue
-            # EASY backfill: under an aged hold, a shard starts only if it cannot delay the held one: it
-            # writes nothing the held shard writes, and it ends before shadow_time or leaves room for it.
-            if held is not None and (c.job_id, c.shard_id) != res.aged_hold_for:
+            # Priority-scoped EASY backfill: an aged hold only blocks same-or-lower priority
+            # shards (never higher priority), and only when they would delay the held shard.
+            if (
+                held is not None
+                and (c.job_id, c.shard_id) != res.aged_hold_for
+                and PRIO_RANK[c.prio] >= PRIO_RANK[held.prio]
+            ):
                 held_writes = held.spec.get("writes") or []
                 if held_writes and write_sets_overlap(c.spec.get("writes") or [], held_writes):
                     res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
@@ -551,7 +773,8 @@ def plan(
                     c,
                     held,
                     cpu_avail=cpu_avail,
-                    mem_room_gib=mem_room,
+                    avail_room_gib=avail_room,
+                    active_mem_items=active_mem_items,
                     running_pools=running_pools,
                     total_running_count=running_count,
                     cfg=cfg,
@@ -561,7 +784,8 @@ def plan(
             why = _check_admission(
                 c,
                 cpu_avail=cpu_avail,
-                mem_room_gib=mem_room,
+                avail_room_gib=avail_room,
+                active_mem_items=active_mem_items,
                 active_writes=active_writes,
                 running_pools=running_pools,
                 total_running_count=running_count,

@@ -51,9 +51,10 @@ Alerts about a condition (a dead listener, a stalled shard) resolve when it clea
 root = "~/work/scratch"
 ```
 A sub-agent that finishes with trees left is held once and asked to remove them or name the ones it keeps in its report; a member retires only after removing its trees or naming the kept ones (`msg retire --keep A,B "outcome"`). Trees whose owner has ended for half an hour are reported to the member who answers for them (the finished sub-agent's parent; a retired member's team managers). Nothing is deleted automatically, and a tree a queued or running job uses is left alone.
+**CPU and memory limits (Linux).** With cgroup v2 writable (a container needs writable cgroups), run `bin/dasteam-cgroup-setup` after each boot or container start (it asks for sudo only when there is something to set up), then `dasteam_ctrl restart dispatcher`. Each shard then runs in its own cgroup: the kernel enforces its memory cap, without swap, and `[queues.<q>] mem_limit_gib` caps the queue's shards together, and under contention it gets CPU by the cores it declared, however many threads it starts. Agents' own processes are weighted 4:1 above the shards, so the queue fills CPU they leave idle and gives it back when they need it. Without it (macOS, read-only cgroups, `DASTEAM_CGROUP=off`) the queue uses process groups, as before.
 A dispatcher cannot see shards another container started: it refuses to start while such shards run. Move it by draining the old one (`queue serve --drain` there) first.
 
-**Web dashboard.** `dasteam_ctrl up` runs it (`dasteam top --http 127.0.0.1:8765` by hand): the dashboard as a live web page, pushed to the browser every second: expandable jobs and messages (full bodies, artifacts), stacked PRs with CI marks linking to GitHub, open tasks, CPU and swap sparklines, a memory bar split into shards, services, local servers and the rest, and filters by team and text. It is read-only, listens on localhost unless given a host, and answers only requests addressed to a local name. Each container may run one (the page is reachable only from where it listens). Its settings, all optional:
+**Web dashboard.** `dasteam_ctrl up` runs it (`dasteam top --http 127.0.0.1:8765` by hand): the dashboard as a live web page, pushed to the browser every second: expandable jobs and messages (full bodies, artifacts), stacked PRs with CI marks linking to GitHub, open tasks, CPU and swap sparklines, a memory bar split into shards, services, local servers and the rest, and filters by team and text. With `[web] as` set, a **Mail** button opens a panel to write to a team's managers and read their replies (mail to that name); a reply goes to whoever wrote the message. It listens on localhost unless given a host, answers only requests addressed to a local name, and accepts mail only from its own page. Each container may run one (the page is reachable only from where it listens). Its settings, all optional:
 ```toml
 [web]
 # enabled = false           # `dasteam_ctrl up` then leaves it out
@@ -64,6 +65,7 @@ A dispatcher cannot see shards another container started: it refuses to start wh
 # theme = "system"          # light | dark | system (until a browser picks one)
 # pr_links = "graphite"     # where PR badges open: github (default) | graphite, or per repository:
 # pr_links = { myrepo = "graphite" }
+# as = "Ada"               # your name for mail from the page (one no agent uses); unset: no Mail button
 # layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # left 60%, right 40%; also `top`; omit a section to hide it
 ```
 `dasteam_ctrl status web` prints the page's link again.

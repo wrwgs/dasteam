@@ -30,6 +30,23 @@ class QueueConfig:
     target_cpu: float = 1.00
     mem_reserve_gib: float = 8.0
     mem_kill_gib: float = 4.0
+    # The kernel's memory limit for all the queue's shards together, where cgroups are set up
+    # (`dasteam-cgroup-setup`); admission keeps within it. None: no limit.
+    mem_limit_gib: float | None = None
+    # Hard kernel CPU core limit for all the queue's shards together (`cpu.max` in cgroup v2);
+    # admission also caps cpu_budget to it so bursty threads cannot starve the host. None: no limit.
+    cpu_limit_cores: float | None = None
+    # Cushion kept below `mem_limit_gib` (also sets cgroup `memory.high = mem_limit_gib - cushion`).
+    mem_cgroup_reserve_gib: float = 2.0
+    # Multiplier on uncommitted expected growth (`typical - mem`) in statistical admission
+    # (1.0 = assume simultaneous peaks; < 1.0 under cgroup containment + graceful preemption).
+    mem_pending_factor: float = 1.0
+    # Multiplier on the quadrature tail term in statistical memory admission (0 = typical only).
+    mem_tail_k: float = 1.25
+    # Cap on new shards launched in a single dispatcher tick (0 = unlimited; staggers startup spikes).
+    max_starts_per_tick: int = 4
+    # Maximum times an idempotent shard is re-queued after aggregate memory pressure preemption.
+    max_preemptions: int = 3
     job_cap: int | None = None  # None: admission alone limits the running jobs
     max_shard_mem_cap_gib: float = 24.0
     shard_cap_margin: float = 1.25
@@ -167,6 +184,11 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "target_cpu",
         "mem_reserve_gib",
         "mem_kill_gib",
+        "mem_cgroup_reserve_gib",
+        "mem_pending_factor",
+        "mem_tail_k",
+        "max_starts_per_tick",
+        "max_preemptions",
         "max_shard_mem_cap_gib",
         "shard_cap_margin",
         "long_step_s",
@@ -181,6 +203,10 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
             setattr(qc, k, type(getattr(qc, k))(raw[k]))
     if "job_cap" in raw:
         qc.job_cap = int(raw["job_cap"])
+    if "mem_limit_gib" in raw:
+        qc.mem_limit_gib = float(raw["mem_limit_gib"]) if raw["mem_limit_gib"] else None
+    if "cpu_limit_cores" in raw:
+        qc.cpu_limit_cores = float(raw["cpu_limit_cores"]) if raw["cpu_limit_cores"] else None
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):
         qc.class_weights = {str(k): float(v) for k, v in raw["class_weights"].items()}
     if "nice_by_prio" in raw and isinstance(raw["nice_by_prio"], dict):

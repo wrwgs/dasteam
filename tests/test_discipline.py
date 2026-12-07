@@ -26,6 +26,7 @@ from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import EX_USAGE, now_ts
+os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
 class TestDiscipline(unittest.TestCase):

@@ -144,6 +144,21 @@ def pr_groups(watches: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return groups
 
 
+def shape_messages(msgs: list[dict[str, Any]], config: DasteamConfig, *, bodies: bool) -> list[dict[str, Any]]:
+    """Messages as the dashboard shows them: a headline and local time, the body cut at BODY_PREVIEW."""
+    out_list = []
+    for msg in msgs:
+        out = {k: v for k, v in msg.items() if k != "body"}
+        out["headline"] = format_message_headline(msg, config.timezone)
+        out["time"] = fmt_ts(msg.get("created_at"), config.timezone, include_date=False)
+        if bodies:
+            body = str(msg.get("body") or "")
+            out["body"] = body[:BODY_PREVIEW]
+            out["body_cut"] = len(body) > BODY_PREVIEW
+        out_list.append(out)
+    return out_list
+
+
 def collect(
     store: LocalStore | RemoteStore,
     config: DasteamConfig,
@@ -157,9 +172,11 @@ def collect(
     msg_limit: int = 30,
     tasks: bool = False,
     bodies: bool = False,
+    mail_as: str | None = None,
 ) -> dict[str, Any]:
     """One snapshot. Jobs come ranked by CPU, then running shards, then age; messages oldest
-    first; `tasks` adds the open tasks and `bodies` the message bodies (cut at BODY_PREVIEW)."""
+    first; `tasks` adds the open tasks and `bodies` the message bodies (cut at BODY_PREVIEW);
+    `mail_as` adds `mail`: the messages that name sent or received, in any team."""
     m = sampler.sample(0.0)
     now = now_ts()
     jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=job_limit)
@@ -224,17 +241,6 @@ def collect(
         mem = {"shards": shards_gib, "services": services_gib, "local": local_gib,
                "rest": max(0.0, used - shards_gib - services_gib - local_gib)}
 
-    messages = []
-    for msg in msgs:
-        out = {k: v for k, v in msg.items() if k != "body"}
-        out["headline"] = format_message_headline(msg, config.timezone)
-        out["time"] = fmt_ts(msg.get("created_at"), config.timezone, include_date=False)
-        if bodies:
-            body = str(msg.get("body") or "")
-            out["body"] = body[:BODY_PREVIEW]
-            out["body_cut"] = len(body) > BODY_PREVIEW
-        messages.append(out)
-
     snap: dict[str, Any] = {
         "t": now,
         "host": {**asdict(m), "mem_used_gib": used},
@@ -248,8 +254,11 @@ def collect(
         "prs": pr_groups(watches),
         "roster": [{**r, "stale_min": stale_status_minutes(r, now)} for r in order_roster(roster)],
         "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
-        "messages": messages,
+        "messages": shape_messages(msgs, config, bodies=bodies),
     }
+    if mail_as:
+        snap["mail"] = {"as": mail_as, "messages": shape_messages(store.mail_of(agent=mail_as, limit=msg_limit),
+                                                                  config, bodies=True)}
     if tasks:
         snap["tasks"] = [t for t in store.list_tasks(states=["backlog", "open"]) if t["topic"] in live]
     return snap

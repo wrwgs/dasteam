@@ -17,6 +17,7 @@ from dasteam.platform import singleton
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import LocalStore
+os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
 class TestSingleton(unittest.TestCase):

@@ -244,6 +244,31 @@ def _linux_meminfo() -> dict[str, float]:
     return out
 
 
+def linux_mem_breakdown() -> dict[str, float] | None:
+    """Detailed host memory breakdown (GiB) from /proc/meminfo on Linux, or None elsewhere."""
+    if sys.platform != "linux":
+        return None
+    mi = _linux_meminfo()
+    if not mi:
+        return None
+    out: dict[str, float] = {}
+    if "AnonPages" in mi:
+        out["anon"] = round(mi["AnonPages"], 2)
+    if "Active(file)" in mi and "Inactive(file)" in mi:
+        out["file"] = round(mi["Active(file)"] + mi["Inactive(file)"], 2)
+    if "Mapped" in mi:
+        out["mapped"] = round(mi["Mapped"], 2)
+    if "SReclaimable" in mi:
+        out["slab_recl"] = round(mi["SReclaimable"], 2)
+    if "SUnreclaim" in mi:
+        out["slab_unrecl"] = round(mi["SUnreclaim"], 2)
+    if "PageTables" in mi:
+        out["pagetables"] = round(mi["PageTables"], 2)
+    if "SwapTotal" in mi and "SwapFree" in mi:
+        out["swap_used"] = round(max(0.0, mi["SwapTotal"] - mi["SwapFree"]), 2)
+    return out or None
+
+
 def _linux_pswpout_bytes() -> float:
     page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
     try:
@@ -559,8 +584,43 @@ def proc_private_gib(pid: int) -> float:
     return 0.0
 
 
+def _linux_proc_table() -> list[tuple[int, int, int, str]] | None:
+    """Zero-fork `(pid, ppid, pgid, comm)` scan from `/proc/<pid>/stat` on Linux, or None."""
+    proc = Path("/proc")
+    if sys.platform != "linux" or not proc.is_dir():
+        return None
+    rows: list[tuple[int, int, int, str]] = []
+    try:
+        entries = list(proc.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        name = entry.name
+        if not name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        lp = raw.find("(")
+        rp = raw.rfind(")")
+        if lp < 0 or rp <= lp:
+            continue
+        comm = raw[lp + 1 : rp]
+        rest = raw[rp + 2 :].split()
+        if len(rest) >= 3:
+            try:
+                rows.append((int(name), int(rest[1]), int(rest[2]), comm))
+            except ValueError:
+                continue
+    return rows
+
+
 def process_table() -> list[tuple[int, int, int, str]]:
-    """(pid, ppid, pgid, command name) of every visible process, via portable `ps`."""
+    """(pid, ppid, pgid, command name) of every visible process (zero-fork /proc on Linux, `ps` elsewhere)."""
+    linux_rows = _linux_proc_table()
+    if linux_rows is not None:
+        return linux_rows
     try:
         out = subprocess.check_output(["ps", "-axo", "pid=,ppid=,pgid=,comm="], text=True, stderr=subprocess.DEVNULL, timeout=10)
     except (OSError, subprocess.SubprocessError):

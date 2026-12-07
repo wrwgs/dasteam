@@ -183,6 +183,55 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 #card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
 #card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
 #card .hist .num { color: var(--faint); margin-right: 6px; }
+/* Mail to the team ([web] as): a button in the header opens the panel. */
+.mailbtn { margin-left: auto; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
+  padding: 4px 10px; font: inherit; font-size: 12.5px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.mailbtn:hover, .mailbtn.on { border-color: var(--accent); }
+.mailbtn[hidden] { display: none; }
+.mailbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
+.mailbtn .badge:empty { display: none; }
+#mail { position: fixed; z-index: 4; top: 64px; right: 16px; width: min(820px, calc(100vw - 32px)); height: calc(100vh - 80px);
+  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 32px rgb(0 0 0 / .22); }
+#mail[hidden] { display: none; }
+#mail .mhead { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+#mail .mhead select { font: inherit; color: var(--text); background: var(--chip); border: 1px solid var(--line); border-radius: 6px; padding: 1px 4px; }
+#mail .mhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 0 4px; }
+#maillist { overflow: auto; flex: 1; min-height: 80px; padding: 6px 0; }
+#maillist .m { padding: 5px 12px; }
+#maillist .m.mine { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+#maillist .m .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; }
+#maillist .m .who { font-weight: 600; }
+#maillist .m .text { margin-top: 2px; }
+#maillist .m .act { margin-left: auto; border: 0; background: none; color: var(--accent); font: inherit; font-size: 11.5px; cursor: pointer; padding: 0; }
+#mail .reply { padding: 4px 12px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); display: flex; gap: 6px; }
+#mail .reply[hidden] { display: none; }
+#mail .reply button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 4px; }
+#mail form { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); align-items: flex-end; }
+#mail textarea { flex: 1; min-height: 56px; max-height: 40vh; resize: vertical; font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+#mail form button { border: 0; background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 14px; font: inherit; font-weight: 600; cursor: pointer; }
+#mail form button:disabled { opacity: .5; cursor: default; }
+/* Message bodies as Markdown (agents write it); built as elements, never as HTML. */
+.md { overflow-wrap: anywhere; line-height: 1.45; }
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md p, .md li { white-space: pre-wrap; }
+.md p { margin: 4px 0; }
+.md .h { font-weight: 650; margin: 10px 0 4px; } .md .h1 { font-size: 1.2em; } .md .h2 { font-size: 1.1em; } .md .h3 { font-size: 1.02em; }
+.md ul, .md ol { margin: 4px 0; padding-left: 22px; } .md li { margin: 1px 0; }
+.md code { font-family: var(--mono); font-size: .92em; background: var(--chip); border-radius: 4px; padding: 0 4px; }
+.md pre { font-family: var(--mono); font-size: 12px; background: var(--hover); border-radius: 6px; padding: 8px; margin: 6px 0;
+  white-space: pre; overflow: auto; max-height: 480px; }
+.md pre code { background: none; padding: 0; font-size: inherit; }
+.md blockquote { margin: 4px 0; padding-left: 10px; border-left: 3px solid var(--line); color: var(--muted); }
+.md table { border-collapse: collapse; margin: 6px 0; font-size: 12px; display: block; overflow: auto; max-width: 100%; }
+.md th, .md td { border: 1px solid var(--line); padding: 2px 8px; text-align: left; vertical-align: top; }
+.md th { background: var(--hover); font-weight: 600; }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
+.md a { color: var(--accent); }
+.msg .md { margin: 6px 0 2px; padding: 8px; background: var(--hover); border-radius: 6px; max-height: 480px; overflow: auto; cursor: auto; }
+#mailnote { padding: 0 12px 8px; font-size: 11.5px; color: var(--muted); }
+#mailnote.bad { color: var(--red); }
 </style>
 </head>
 <body>
@@ -192,7 +241,16 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
   <div class="metric"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
   <div class="metric"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
   <div class="metric"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
+  <button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
 </header>
+<aside id="mail" hidden aria-label="mail to the team">
+  <div class="mhead"><span>as <b id="mailas"></b> to</span><select id="mailto" title="recipient"></select><span>of</span><select id="mailteam" title="team"></select>
+    <button class="x" id="mailclose" title="close (Esc)">×</button></div>
+  <div id="maillist"></div>
+  <div class="reply" id="mailreply" hidden><span id="mailreplytext"></span><button id="mailreplyx" title="cancel the reply">×</button></div>
+  <form id="mailform"><textarea id="maildraft" placeholder="Message (⌘/Ctrl+Enter sends)"></textarea><button id="mailsend">Send</button></form>
+  <div id="mailnote"></div>
+</aside>
 <div class="filters"><span id="chips" style="display:contents"></span>
   <input class="search" id="search" type="search" placeholder="filter…">
   <span class="spacer"></span><span class="muted" id="clock"></span>
@@ -599,6 +657,84 @@ function taskCard(t) {
       f.events.map(ev => el("div", {}, el("span", { class: "num", text: when(ev.at).split(" (")[0] }), el("b", { text: ev.actor }), " " + ev.change))) : null]);
 }
 
+// Markdown, the common subset agents write: headings, paragraphs (line breaks kept), lists,
+// code blocks and spans, quotes, tables, rules, emphasis, links. Returns elements, so a message
+// body never becomes markup.
+const MD_LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+const MD_RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const MD_START = /^(\s*```|#{1,6}\s|\s*>|\s*([-*+]|\d+[.)])\s+|\s*(---|\*\*\*|___)\s*$)/;
+const mdCells = line => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+function md(text) {
+  const lines = String(text).replace(/\r\n?/g, "\n").split("\n"), out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    let m;
+    if ((m = line.match(/^\s*(```+|~~~+)/))) {
+      const fence = m[1], code = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith(fence); i++) code.push(lines[i]);
+      i++;
+      out.push(el("pre", {}, el("code", { text: code.join("\n") })));
+    } else if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) {
+      out.push(el("div", { class: "h h" + Math.min(m[1].length, 3) }, mdInline(m[2]))); i++;
+    } else if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) {
+      out.push(el("hr")); i++;
+    } else if (/^\s*>/.test(line)) {
+      const q = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) q.push(lines[i].replace(/^\s*>\s?/, ""));
+      out.push(el("blockquote", {}, md(q.join("\n"))));
+    } else if (line.includes("|") && i + 1 < lines.length && MD_RULE.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+      const head = mdCells(line), rows = [];
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) rows.push(mdCells(lines[i]));
+      out.push(el("table", {}, el("thead", {}, el("tr", {}, head.map(c => el("th", {}, mdInline(c))))),
+        el("tbody", {}, rows.map(r => el("tr", {}, head.map((_, k) => el("td", {}, mdInline(r[k] || ""))))))));
+    } else if (MD_LIST.test(line)) {
+      const items = [];
+      for (; i < lines.length; i++) {
+        const l = lines[i], lm = l.match(MD_LIST);
+        if (lm) items.push({ indent: lm[1].length, ordered: /\d/.test(lm[2]), text: lm[3] });
+        else if (l.trim() && /^\s+/.test(l) && items.length) items[items.length - 1].text += "\n" + l.trim();
+        else break;
+      }
+      for (let k = 0; k < items.length;) { const l = mdList(items, k); out.push(l.node); k = l.end; }
+    } else {
+      const para = [];
+      for (; i < lines.length && lines[i].trim() && !(para.length && MD_START.test(lines[i])); i++) para.push(lines[i]);
+      out.push(el("p", {}, mdInline(para.join("\n"))));
+    }
+  }
+  return out;
+}
+// Items at indent >= the first one's form a list (until the kind changes); deeper ones nest under the item before them.
+function mdList(items, start) {
+  const base = items[start].indent, list = el(items[start].ordered ? "ol" : "ul");
+  let i = start, last = null;
+  while (i < items.length && items[i].indent >= base) {
+    if (items[i].indent === base && items[i].ordered !== items[start].ordered) break;  // a new list
+    if (items[i].indent > base && last) { const sub = mdList(items, i); last.append(sub.node); i = sub.end; continue; }
+    last = el("li", {}, mdInline(items[i].text)); list.append(last); i++;
+  }
+  return { node: list, end: i };
+}
+const MD_INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]+?)\*\*|__(?=\S)([\s\S]+?)__|\*(?=[^\s*])([^*]+?)\*|(?<![\w])_(?=\S)([^_]+?)_(?![\w])|~~(?=\S)([\s\S]+?)~~|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/g;
+function mdInline(text) {
+  const out = [];
+  let at = 0;
+  for (const m of text.matchAll(MD_INLINE)) {
+    if (m.index > at) out.push(text.slice(at, m.index));
+    if (m[1]) out.push(el("code", { text: m[2] }));
+    else if (m[3] || m[4]) out.push(el("strong", {}, mdInline(m[3] || m[4])));
+    else if (m[5] || m[6]) out.push(el("em", {}, mdInline(m[5] || m[6])));
+    else if (m[7]) out.push(el("s", {}, mdInline(m[7])));
+    else if (m[8]) out.push(el("a", { href: m[9], target: "_blank", rel: "noopener noreferrer" }, mdInline(m[8])));
+    else out.push(el("a", { href: m[10], target: "_blank", rel: "noopener noreferrer", text: m[10] }));
+    at = m.index + m[0].length;
+  }
+  if (at < text.length) out.push(text.slice(at));
+  return out;
+}
+
 async function loadFull(id) {
   if (ui.full.has(id)) return;
   ui.full.set(id, null);
@@ -619,12 +755,12 @@ function renderMessages(s) {
       const text = full ? full.body : (m.body || "") + (m.body_cut ? "\n…" : "");
       if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
       const arts = (full && full.artifacts) || [];
-      body = [text && text !== m.subject ? el("pre", { text }) : null,
+      body = [text && text !== m.subject ? el("div", { class: "md" }, md(text)) : null,
         arts.length ? el("div", { class: "muted mono" }, arts.map(a => el("div", { text: `artifact: ${a.resolved_path || a.path} (${a.size_bytes}B)` }))) : null];
     }
     const to = m.broadcast ? "*" : (m.to || []).join(", ");
     return el("div", { class: "msg" + (m.priority !== "normal" ? " urgent" : ""),
-        onclick: e => { if (e.target.closest("pre")) return; open ? ui.openMsgs.delete(m.id) : ui.openMsgs.add(m.id); render(); } },
+        onclick: e => { if (e.target.closest(".md")) return; open ? ui.openMsgs.delete(m.id) : ui.openMsgs.add(m.id); render(); } },
       el("div", { class: "head" },
         el("span", { class: "faint num", text: m.time }),
         el("span", { class: "who", text: m.sender_disp + (m.origin_topic ? "@" + m.origin_topic : "") }),
@@ -635,6 +771,106 @@ function renderMessages(s) {
       el("div", { class: "subj", text: m.subject }), body);
   }), more(all.length - ms.length));
 }
+
+// Mail to the team: shown when [web] as names the person at the page. A message goes to the
+// managers of the chosen team, or, as a reply, to whoever wrote the message replied to.
+const mail = { open: false, team: null, to: "", replyTo: null, seen: null, sending: false };  // to "": the managers
+try { mail.open = sessionStorage.getItem("dasteam-mail-open") === "1"; } catch (e) {}
+try { const v = localStorage.getItem("dasteam-mail-seen"); if (v) mail.seen = +v; } catch (e) {}
+try { document.getElementById("maildraft").value = localStorage.getItem("dasteam-mail-draft") || ""; } catch (e) {}
+const mailTeams = s => {
+  const teams = new Set();
+  for (const r of s.roster) if (!r.parent) for (const t of r.topics || []) teams.add(t);
+  for (const m of s.mail.messages) teams.add(m.topic);
+  return [...teams].sort();
+};
+const incoming = s => s.mail.messages.filter(m => m.sender_disp.toLowerCase() !== s.mail.as.toLowerCase());
+function setMailOpen(open) {
+  mail.open = open;
+  try { sessionStorage.setItem("dasteam-mail-open", open ? "1" : ""); } catch (e) {}
+  memo.mail = null; render();
+  if (open) document.getElementById("maildraft").focus();
+}
+function markSeen(s) {
+  const last = Math.max(0, ...incoming(s).map(m => m.id));
+  if (mail.seen === null || (mail.open && last > mail.seen)) {
+    mail.seen = last;
+    try { localStorage.setItem("dasteam-mail-seen", String(last)); } catch (e) {}
+  }
+}
+function setReply(m) {
+  mail.replyTo = m;
+  document.getElementById("mailto").disabled = !!m;
+  document.getElementById("mailreply").hidden = !m;
+  if (m) setText("mailreplytext", `↩ reply to ${m.sender_disp} on #${m.id}`);
+  document.getElementById("maildraft").focus();
+}
+function renderMail(s) {
+  const btn = document.getElementById("mailbtn"), box = document.getElementById("mail");
+  btn.hidden = !s.mail;
+  if (!s.mail) { box.hidden = true; return; }
+  markSeen(s);
+  const unseen = incoming(s).filter(m => m.id > mail.seen).length;
+  setText("mailbadge", unseen ? String(unseen) : "");
+  btn.classList.toggle("on", mail.open);
+  box.hidden = !mail.open;
+  if (!mail.open) return;
+  box.style.top = (document.querySelector("header").getBoundingClientRect().bottom + 8) + "px";
+  setText("mailas", s.mail.as);
+  const teams = mailTeams(s);
+  if (!teams.includes(mail.team)) mail.team = teams.includes(ui.topic) ? ui.topic : (s.mail.messages.at(-1) || {}).topic || teams[0] || null;
+  replace("mailteam", teams.map(t => el("option", { value: t, text: t, selected: t === mail.team })));
+  const members = s.roster.filter(r => (r.topics || []).includes(mail.team) || (r.parent && s.roster.some(p => p.agent_key === r.parent && (p.topics || []).includes(mail.team))))
+    .map(r => r.agent).filter(a => a.toLowerCase() !== s.mail.as.toLowerCase());
+  if (mail.to && !members.includes(mail.to)) mail.to = "";
+  replace("mailto", el("option", { value: "", text: "managers", selected: !mail.to }),
+    members.map(a => el("option", { value: a, text: a, selected: a === mail.to })));
+  const list = document.getElementById("maillist");
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const ms = s.mail.messages.filter(m => m.topic === mail.team || m.origin_topic === mail.team);
+  if (!ms.length) replace("maillist", el("div", { class: "empty", text: "no mail with this team yet" }));
+  else replace("maillist", ms.map(m => {
+    const mine = m.sender_disp.toLowerCase() === s.mail.as.toLowerCase();
+    const full = ui.full.get(m.id);
+    if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
+    const text = full ? full.body : (m.body || m.subject) + (m.body_cut ? "\n…" : "");
+    return el("div", { class: "m" + (mine ? " mine" : "") },
+      el("div", { class: "head" },
+        el("span", { class: "faint num", text: m.time }),
+        el("span", { class: "who", text: mine ? "you" : m.sender_disp }),
+        el("span", { class: "muted", text: "→ " + (m.to || []).join(", ") }),
+        mine ? null : el("button", { class: "act", text: "reply", onclick: () => setReply(m) })),
+      el("div", { class: "text md" }, md(text)));
+  }));
+  if (atEnd || memo.mailTeam !== mail.team) list.scrollTop = list.scrollHeight;
+  memo.mailTeam = mail.team;
+}
+async function sendMail() {
+  const draft = document.getElementById("maildraft"), note = document.getElementById("mailnote");
+  const text = draft.value.trim();
+  if (!text || mail.sending || !snap || !snap.token) return;
+  mail.sending = true; document.getElementById("mailsend").disabled = true;
+  const req = mail.replyTo ? { text, reply_to: mail.replyTo.id } : { text, team: mail.team, to: mail.to || null };
+  try {
+    const r = await fetch("api/send", { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
+                                        body: JSON.stringify(req) });
+    const res = await r.json();
+    if (!r.ok) throw new Error(res.error || r.statusText);
+    draft.value = ""; try { localStorage.removeItem("dasteam-mail-draft"); } catch (e) {}
+    setReply(null);
+    note.className = ""; note.textContent = `sent #${res.id} to ${res.to.join(", ")}`;
+  } catch (e) { note.className = "bad"; note.textContent = String(e.message || e); }
+  mail.sending = false; document.getElementById("mailsend").disabled = false;
+}
+document.getElementById("mailbtn").addEventListener("click", () => setMailOpen(!mail.open));
+document.getElementById("mailclose").addEventListener("click", () => setMailOpen(false));
+document.getElementById("mailreplyx").addEventListener("click", () => setReply(null));
+document.getElementById("mailteam").addEventListener("change", e => { mail.team = e.target.value; mail.to = ""; setReply(null); memo.mail = null; render(); });
+document.getElementById("mailto").addEventListener("change", e => { mail.to = e.target.value; });
+document.getElementById("mailform").addEventListener("submit", e => { e.preventDefault(); sendMail(); });
+document.getElementById("maildraft").addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendMail(); } });
+document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && mail.open) setMailOpen(false); });
 
 function render() {
   if (!snap) return;
@@ -648,6 +884,7 @@ function render() {
   section("alerts", [s.alerts, Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
+  section("mail", [s.mail, mail.open, mail.team, mail.seen], () => renderMail(s));
   followCard();
 }
 

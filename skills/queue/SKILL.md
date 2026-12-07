@@ -22,6 +22,7 @@ Route every non-trivial build, test suite, benchmark, or verification run throug
   ```bash
   queue submit --manifest <file|-> [--notify <Name> --on-fail-only]
   ```
+- **Split work as finely as it naturally divides:** the queue balances by starting shards, never by growing one. Give independent items (fixtures, modules, seeds, sweep points) a shard each, with `after` only for real dependencies, not one shard running its own worker pool or loop: a fixed pool cannot spread over an idle machine and keeps its cores when the machine is busy. Stop where a shard would do mere seconds of work or repeat a costly setup; group such items a few per shard.
 - **Wait without polling:** a job's result is mailed to its submitter (`--who`, by default your joined name), so a team member simply keeps its `msg wait` listener. To block on one job, run one `queue wait <id>` (or submit with `--wait`):
   - **Claude Code:** run it in the background; you get one notification when it ends (a foreground wait is moved to the background after a few minutes anyway).
   - **Codex / agy:** one blocking `queue wait <id>` in the shell.
@@ -43,7 +44,7 @@ Route every non-trivial build, test suite, benchmark, or verification run throug
 ```
 - **Low priority never holds others:** a `--prio low` shard that does not fit just waits for room.
 - **Name the submitter:** a job without one is rejected. Pass `--who <Name>` unless the shell is a joined `msg` session (or sets `QUEUE_WHO` / `DASTEAM_AS`).
-- **Memory:** learned from measured private footprint. If you know a shard needs less than history suggests, declare it (`--mem <GiB>`, manifest `mem_gib`): admission reserves the lower of the two. Growing past it is allowed; only when the host runs short is the furthest overshooter killed (or at the 24 GiB ceiling). Do not declare what you have not measured.
+- **Memory:** learned from measured private footprint (shell wrappers are unwrapped automatically; set `"profile": "<name>"` or `--profile` to group custom commands). If you know a shard needs less than history suggests, declare it (`--mem <GiB>`, manifest `mem_gib`): admission uses the lower of the two. Growing past it is allowed; under host/queue pressure an `idempotent` shard is re-queued cleanly instead of failing, while per-shard runaway caps (24 GiB) always fail. Do not declare memory you have not measured.
 - Exclusive shards (`"pools": {"exclusive": 1}`) stop the whole machine, so they are rare: wall time is seldom the goal, and A/B comparisons interleaved in one job need no quiet machine. One needs a reason (`--exclusive "<why>"` on `queue run`/`submit`) and waits (`wait=approval`) until an architect of the job's team runs `queue approve <job>` (or `queue deny <job> "<reason>"`, which cancels it). Never place the queue on `HOLD` without owner approval.
 
 ## 2. Work outside `queue` (portable macOS + Linux)
