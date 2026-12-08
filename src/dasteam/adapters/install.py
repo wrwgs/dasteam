@@ -15,13 +15,15 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
 from pathlib import Path
 from typing import Any
 
-from ..util import atomic_write_text
+from ..util import UsageError, atomic_write_text
+from .base import SUPPORTED_CLIS
 
 LAUNCHERS: dict[str, tuple[str, str]] = {
     "dasteam": ("dasteam.cli", "main"),
@@ -183,14 +185,19 @@ def _link_skills(target_skills_dir: Path, src_skills: Path, *, dry_run: bool = F
     return actions
 
 
-def _load_json(path: Path) -> dict[str, Any]:
+def _load_json(path: Path, *, strict: bool = False) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
         obj = json.loads(path.read_text(encoding="utf-8"))
-        return obj if isinstance(obj, dict) else {}
-    except Exception:
-        return {}
+        if isinstance(obj, dict):
+            return obj
+    except (OSError, ValueError) as e:
+        if strict:
+            raise UsageError(f"cannot read hook configuration {path}: {e}") from e
+    if strict:
+        raise UsageError(f"hook configuration {path} must be a JSON object")
+    return {}
 
 
 def _write_json_preserving_symlink(path: Path, data: dict[str, Any]) -> None:
@@ -270,6 +277,20 @@ def _install_codex(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool 
     return actions
 
 
+def _install_grok(grok_home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
+    hooks_p = grok_home / "hooks" / "dasteam.json"
+    cfg = _load_json(hooks_p, strict=True)
+    hooks = cfg.setdefault("hooks", {})
+    if not isinstance(hooks, dict) or not isinstance(stop_list := hooks.setdefault("Stop", []), list):
+        raise UsageError(f"hook configuration {hooks_p} requires a hooks object and a Stop list")
+    status = _upsert_stop_hook(stop_list, cli="grok", hook_cmd=f"{bin_cmd} hook stop grok")
+    actions = _link_skills(grok_home / "skills", src_skills, dry_run=dry_run)
+    if status != "unchanged" and not dry_run:
+        _write_json_preserving_symlink(hooks_p, cfg)
+    actions.append(f"grok Stop hook {status} in {hooks_p}")
+    return actions
+
+
 def _is_agy_stop_hook(h: Any) -> bool:
     cmd = h.get("command") if isinstance(h, dict) else None
     return isinstance(cmd, str) and ("dasteam" in cmd or "mailbox-stop-hook" in cmd) and cmd.rstrip().endswith("agy")
@@ -327,11 +348,11 @@ def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = 
 
 def _resolve_dasteam_bin(prefix: Path | None) -> str:
     if prefix is not None:
-        return str((prefix / "bin" / "dasteam").resolve())
+        return shlex.quote(str((prefix / "bin" / "dasteam").resolve()))
     found = shutil.which("dasteam")
     if found:
-        return found
-    return f"{sys.executable} -m dasteam.cli"
+        return shlex.quote(found)
+    return f"{shlex.quote(sys.executable)} -m dasteam.cli"
 
 
 def install_cli_integrations(
@@ -366,7 +387,7 @@ def install_cli_integrations(
         actions.extend(_link_bins(Path(bin_dir), active_prefix / "bin", dry_run=dry_run))
 
     bin_cmd = _resolve_dasteam_bin(active_prefix)
-    expanded = ["claude", "codex", "agy"] if "all" in targets else targets
+    expanded = SUPPORTED_CLIS if "all" in targets else targets
     for t in expanded:
         if t == "claude":
             actions.extend(_install_claude(home, bin_cmd, src_skills, dry_run=dry_run))
@@ -374,4 +395,8 @@ def install_cli_integrations(
             actions.extend(_install_codex(home, bin_cmd, src_skills, dry_run=dry_run))
         elif t == "agy":
             actions.extend(_install_agy(home, bin_cmd, src_skills, dry_run=dry_run))
+        elif t == "grok":
+            grok_home = os.environ.get("GROK_HOME") if home_dir is None else None
+            root = Path(grok_home).expanduser() if grok_home else home / ".grok"
+            actions.extend(_install_grok(root, bin_cmd, src_skills, dry_run=dry_run))
     return actions

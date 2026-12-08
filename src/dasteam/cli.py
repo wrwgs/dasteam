@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import NoReturn
 
-from .adapters.base import detect_cli_session
+from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import wake_codex_thread
 from .adapters.install import install_cli_integrations
 from .adapters.stop_hook import run_stop_hook_cli
@@ -90,7 +90,7 @@ def build_parser() -> StrictMetaParser:
     ph = sub.add_parser("hook", help="CLI hook handlers")
     ph_sub = ph.add_subparsers(dest="hook_cmd", required=True)
     phs = ph_sub.add_parser("stop", help="Stop hook handler")
-    phs.add_argument("cli", choices=("claude", "codex", "agy"))
+    phs.add_argument("cli", choices=SUPPORTED_CLIS)
     for ev in ("subagent-start", "subagent-stop"):
         phx = ph_sub.add_parser(ev, help=f"{ev} hook handler (sub-agent registration)")
         phx.add_argument("cli", choices=("claude", "codex"))
@@ -127,7 +127,7 @@ def build_parser() -> StrictMetaParser:
     pin.add_argument("--prefix", help="shared installation point (<prefix>/{bin,lib,skills}; or $DASTEAM_PREFIX)")
     pin.add_argument("--bin-dir", help="directory to symlink dasteam/msg/queue into (e.g. ~/.local/bin)")
     pin.add_argument("--editable", action="store_true", help="symlink <prefix> to this repo checkout instead of copying")
-    pin.add_argument("--cli", action="append", choices=("claude", "codex", "agy", "all", "none"), default=[])
+    pin.add_argument("--cli", action="append", choices=(*SUPPORTED_CLIS, "all", "none"), default=[])
     pin.add_argument("--dry-run", action="store_true")
 
     return p
@@ -136,16 +136,23 @@ def build_parser() -> StrictMetaParser:
 def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd == "hook":
+        # Grok can import Claude's hook files. Let Grok's own dasteam hook handle its turns.
+        if args.cli != "grok" and os.environ.get("GROK_HOOK_EVENT"):
+            return 0
+        try:
+            config = load_config(home=args.home, url=args.url)
+        except Exception:
+            return 0  # hooks also fail open when configuration cannot be loaded
+        if args.hook_cmd == "stop":
+            return run_stop_hook_cli(args.cli, config)
+        return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
+
     config = load_config(home=args.home, url=args.url)
 
     try:
         if args.cmd == "daemon":
             return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
-
-        if args.cmd == "hook" and args.hook_cmd == "stop":
-            return run_stop_hook_cli(args.cli, config)
-        if args.cmd == "hook" and args.hook_cmd in ("subagent-start", "subagent-stop"):
-            return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
 
         if args.cmd == "load":
             m = HostSampler().sample(args.sample)

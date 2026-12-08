@@ -1,4 +1,4 @@
-"""Unified, cross-platform Stop hook for Claude Code, Codex, and Antigravity (agy).
+"""Unified, cross-platform Stop hook for Claude Code, Codex, Antigravity, and Grok Build.
 
 Single SQLite/HTTP query (<40 ms), zero `/proc` scraping, identical on macOS and Linux.
 Preserves all v1 safety invariants:
@@ -28,7 +28,7 @@ CHAIN_STALE_S = 600.0
 
 
 def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | None, bool]:
-    """Parse CLI-specific Stop hook stdin JSON (handles Claude, Codex, and nested camelCase agy)."""
+    """Parse the session identifier and whether the hook already continued the turn."""
     if cli == "agy":
         common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
         sid = (
@@ -47,12 +47,12 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
         )
         return (str(sid).strip() if sid else None), cont
 
-    # claude & codex
-    sid = (
-        payload.get("session_id")
-        or payload.get("sessionId")
-        or (os.environ.get("CODEX_SESSION_ID") if cli == "codex" else os.environ.get("CLAUDE_CODE_SESSION_ID"))
-    )
+    session_env = {
+        "claude": "CLAUDE_CODE_SESSION_ID",
+        "codex": "CODEX_SESSION_ID",
+        "grok": "GROK_SESSION_ID",
+    }
+    sid = payload.get("session_id") or payload.get("sessionId") or os.environ.get(session_env[cli])
     cont = bool(payload.get("stop_hook_active") or payload.get("stopHookActive") or False)
     return (str(sid).strip() if sid else None), cont
 
@@ -133,7 +133,7 @@ def subagent_models(store: Any, parent: str, parent_sid: str, transcript: str) -
 
 
 def _block_response(cli: str, reason: str) -> dict[str, Any]:
-    # agy uses {"decision": "continue"} to keep the turn going; Claude & Codex use {"decision": "block"}
+    # agy uses "continue" to keep the turn going. The other CLIs use "block".
     decision = "continue" if cli == "agy" else "block"
     return {"decision": decision, "reason": reason}
 
@@ -145,6 +145,10 @@ def evaluate_stop_hook(
 ) -> dict[str, Any] | None:
     """Return block JSON dict to continue the turn, or None to allow stop."""
     if os.environ.get("DASTEAM_STOP_HOOK", "").lower() in ("off", "0", "false"):
+        return None
+
+    # Grok runs an additional, observe-only Stop when the session closes.
+    if cli == "grok" and payload.get("reason") != "end_turn":
         return None
 
     sid, is_continuation = _extract_payload_fields(cli, payload)
@@ -161,6 +165,8 @@ def evaluate_stop_hook(
             store.touch_turn(session_id=sub["session_id"], model=turn_model(payload))
         return None
     if not sess or sess.get("state") != "active":
+        return None
+    if cli == "grok" and sess.get("cli") != cli:
         return None
     if sess.get("parent_agent"):
         return None  # sub-agents are never stop-hook gated
@@ -248,6 +254,8 @@ def evaluate_stop_hook(
     if not has_listener:
         if cli == "codex":
             parts.append("no active watcher — start `dasteam watch --cli codex` in background")
+        elif cli == "grok":
+            parts.append("no active listener — run `msg wait` with the Shell tool's `block_until_ms` set to 0")
         else:
             parts.append("no active listener — arm background `msg wait`")
     if status_part:

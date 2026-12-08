@@ -1,6 +1,6 @@
 # dasteam Design
 
-> Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient architecture for **`msg`**, **`queue`**, CLI integrations (**Claude Code**, **Codex**, **agy**), and their consolidated skills.
+> Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient architecture for **`msg`**, **`queue`**, CLI integrations (**Claude Code**, **Codex**, **agy**, **Grok Build**), and their consolidated skills.
 
 ---
 
@@ -16,7 +16,7 @@
    - Replace chatter-heavy patterns (reply-all ACK floods, status announcements, broadcast/CC wake storms, double-reading bodies) with structured state transitions and compact-by-default CLI output.
 3. **Structured data organization with query operations**: Use a **SQLite (WAL + FTS5) database** for structured state and fast, token-budgeted queries, while keeping large artifacts and logs as immutable files on disk.
 4. **Manifest-parameterized `queue` scheduler**: Parameterize project workflows via a declarative **Project Queue Manifest** (`queue.toml`) plus an ad-hoc **Job Manifest**, combining DAG sharding, write-set locking, hierarchical fair-share scheduling, online memory learning, and process containment.
-5. **First-class Claude Code, Codex, and agy support**: Unify session binding, zero-token wakeup, Stop hooks, and skill/hook installation behind a clean CLI adapter layer.
+5. **Multi-CLI support**: Unify session binding, zero-token wakeup, Stop hooks, and skill/hook installation behind a CLI adapter layer.
 
 ---
 
@@ -85,9 +85,9 @@ dasteam/
 │   │   ├── github.py            # GitHub pull request watches: conditional polling, events, mail
 │   │   └── watch.py             # Zero-token OS watcher (`dasteam watch --cli codex`)
 │   ├── adapters/
-│   │   ├── base.py              # CLI session/thread detection (Claude, Codex, agy)
+│   │   ├── base.py              # CLI session and thread detection
 │   │   ├── codex.py             # RFC 6455 WebSocket-over-Unix-domain-socket wake client
-│   │   ├── stop_hook.py         # Unified SQLite-backed Stop hook (Claude, Codex, agy)
+│   │   ├── stop_hook.py         # Unified SQLite-backed Stop hook
 │   │   └── install.py           # Cross-platform skill & Stop-hook installer (`dasteam install`)
 │   └── tui/
 │       ├── snapshot.py          # What the dashboard shows, gathered once as JSON-serializable data
@@ -150,7 +150,7 @@ A recipient-less `msg send --re <id>` on a team message received in the replier'
 ### 4.5 Sub-agents
 A sub-agent is a member named `<parent>.<name>` (`sessions.parent_agent`); it can send, receive and listen like any member. It runs inside its parent's CLI session and sees the same session id, so it never binds identity from the session: it passes `--as <parent>.<name>`, and identity resolution then uses that name's own session, never the parent's. Its session is keyed by the CLI's sub-agent id (`--subagent-id`, which the `SubagentStart` hook announces to it when the parent is an active member), else `<parent session>/<name>`. Joining requires an active top-level parent, joins as a plain member (never a manager) and inherits the parent's topics.
 
-Sub-agent sessions exist only while registered: `msg retire`/`leave`, the `SubagentStop` hook (by `agent_id`), and the parent's own leave **delete** them with their listeners and hook state; messages and cursors stay. A `msg wait` whose session disappeared exits with status 3 at its next heartbeat. Sub-agents listen themselves on every supported CLI (Claude Code, Codex, agy) with a foreground `msg wait`; `dasteam watch` refuses them, since Codex rejects injected input to sub-agent threads. Only a sub-agent that cannot run a blocking shell command joins with `--proxy` (`sessions.proxy`, schema version 3): a message addressed to it is also addressed to its parent with the same delivery, so the parent's existing listener wakes and relays. Sub-agents are exempt from the Stop hook and the listener monitor; `msg who` and `dasteam top` list them indented under their parent.
+Sub-agent sessions exist only while registered: `msg retire`/`leave`, the `SubagentStop` hook (by `agent_id`), and the parent's own leave **delete** them with their listeners and hook state; messages and cursors stay. A `msg wait` whose session disappeared exits with status 3 at its next heartbeat. Sub-agents listen with a foreground `msg wait`; `dasteam watch` refuses them, since Codex rejects injected input to sub-agent threads. Only a sub-agent that cannot run a blocking shell command joins with `--proxy` (`sessions.proxy`, schema version 3): a message addressed to it is also addressed to its parent with the same delivery, so the parent's existing listener wakes and relays. Sub-agents are exempt from the Stop hook and the listener monitor; `msg who` and `dasteam top` list them indented under their parent.
 
 ---
 
@@ -165,11 +165,11 @@ Sub-agent sessions exist only while registered: `msg retire`/`leave`, the `Subag
 
 ## 5. End-to-End Multi-CLI Use Case
 
-`dasteam` is designed for several interactive agent CLIs (**Claude Code**, **Codex**, and **agy**) collaborating concurrently on the same machine or across containers. Below is the complete lifecycle from host startup through launching three sessions across the three CLIs, executing a task, and producing a team roster status report.
+`dasteam` lets interactive agent CLIs collaborate on the same machine or across containers. This example uses Claude Code, Codex, and agy to walk through startup, task execution, and team status.
 
 ### 5.1 One-Time Workspace Startup (Owner / Host)
 ```bash
-# 1. Wire skills and Stop hooks for Claude, Codex, and agy
+# 1. Wire skills and Stop hooks for the supported CLIs
 dasteam install --cli all
 
 # 2. Create the team topic and start background services (0 LLM tokens)
@@ -388,22 +388,22 @@ msg export --out DIR
 
 ---
 
-## 10. Multi-CLI Integration (Claude Code, Codex, agy)
+## 10. Multi-CLI Integration
 
-| Capability | Claude Code | Antigravity (`agy`) | Codex |
-|---|---|---|---|
-| **Session ID** | `CLAUDE_CODE_SESSION_ID` | `ANTIGRAVITY_CONVERSATION_ID` | `CODEX_SESSION_ID` + `CODEX_THREAD_ID` |
-| **Idle Wakeup** | Background indefinite `msg wait` | Async indefinite `msg wait` | Zero-token `dasteam watch --cli codex` calling `app-server-control.sock` (RFC 6455 WS JSON-RPC `turn/start` with `S_ISSOCK`/`st_uid` checks) |
-| **Stop Hook (`dasteam hook stop <cli>`)** | `~/.claude/settings.json` (`decision: "block"`) | `~/.gemini/config/hooks.json` (`decision: "continue"`, camelCase/nested payload support) | `~/.codex/hooks.json` (top-level `"hooks"` wrapper, `decision: "block"`) |
-| **Liveness Check** | Single SQLite/HTTP query on `listeners` + local PID check (zero `/proc`, identical on macOS & Linux) | Same | Same |
-| **Safety Invariants** | Fail-open, `DASTEAM_STOP_HOOK=off`, fixed factual notice (never injects message bodies), `MAX_BLOCKS=3` → DB alert | Same | Same |
-| **Installer** | `dasteam install --cli claude` (or `--cli all`) | `dasteam install --cli agy` | `dasteam install --cli codex` |
+| Capability | Claude Code | Antigravity (`agy`) | Codex | Grok Build 2.x |
+|---|---|---|---|---|
+| **Session ID** | `CLAUDE_CODE_SESSION_ID` | `ANTIGRAVITY_CONVERSATION_ID` | `CODEX_SESSION_ID` + `CODEX_THREAD_ID` | `GROK_SESSION_ID` |
+| **Idle Wakeup** | Background indefinite `msg wait` | Async indefinite `msg wait` | Zero-token `dasteam watch --cli codex` calling `app-server-control.sock` (RFC 6455 WS JSON-RPC `turn/start` with `S_ISSOCK`/`st_uid` checks) | Shell background task running `msg wait` with `block_until_ms` set to `0` |
+| **Stop Hook (`dasteam hook stop <cli>`)** | `~/.claude/settings.json` (`decision: "block"`) | `~/.gemini/config/hooks.json` (`decision: "continue"`, camelCase/nested payload support) | `~/.codex/hooks.json` (top-level `"hooks"` wrapper, `decision: "block"`) | `~/.grok/hooks/dasteam.json` (`decision: "block"` on `end_turn`) |
+| **Installer** | `dasteam install --cli claude` (or `--cli all`) | `dasteam install --cli agy` | `dasteam install --cli codex` | `dasteam install --cli grok` |
+
+All Stop hooks check the listener registry through SQLite or HTTP, fail open, and honor `DASTEAM_STOP_HOOK=off`. Their notices contain mail counts and fixed instructions. They give up after three blocks and record an alert. Grok may load the installed Claude hooks through its compatibility layer. Those handlers exit immediately when called from a Grok hook process.
 
 ---
 
 ## 11. Consolidated Skills
 
-Generic skills live in `dasteam` (linked into `~/.claude/skills`, `~/.codex/skills`, and `~/.gemini/config/skills` by `dasteam install`), while project-specific skills and `queue.toml` files stay in their own repositories:
+Generic skills live in `dasteam` (linked into `~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, and `~/.grok/skills` by `dasteam install`), while project-specific skills and `queue.toml` files stay in their own repositories:
 
 - **[skills/team/SKILL.md](skills/team/SKILL.md)** (2.9 KB) + on-demand [roles.md](skills/team/references/roles.md) & [restart.md](skills/team/references/restart.md) (0.8 KB): Session join, indefinite wait / Codex OS watcher, non-waking `msg ack`, task board, tight addressing, team-to-team mail, artifact discipline, and clean sub-agent retirement.
 - **[skills/queue/SKILL.md](skills/queue/SKILL.md)** (2.5 KB) + on-demand [queue-toml.md](skills/queue/references/queue-toml.md) (3.1 KB): Scheduler-first rule, 1-call `queue run`, minimal Job Manifest cheatsheet, `queue.toml` authoring reference, `exclusive` pool policy, and portable non-queue sizing via `dasteam load --tier`.

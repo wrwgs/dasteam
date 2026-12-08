@@ -1,6 +1,6 @@
 # dasteam
 
-Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient multi-agent coordination mailbox (`msg`), manifest-parameterized DAG job queue (`queue`), and CLI integration toolkit for **Claude Code**, **Codex**, and **Antigravity (`agy`)**.
+Cross-platform (**macOS** + **Linux**, **native** + **container**), token-efficient multi-agent coordination mailbox (`msg`), manifest-parameterized DAG job queue (`queue`), and CLI integration toolkit for **Claude Code**, **Codex**, **Antigravity (`agy`)**, and **Grok Build 2.x**.
 
 Example of the DasTeam web dashboard:
 
@@ -8,7 +8,7 @@ Example of the DasTeam web dashboard:
 
 ## Architecture
 
-- **Plain CLI sessions, not a framework.** Team members are ordinary Claude Code, Codex and Antigravity sessions that you start and prompt as usual. Each keeps its own login, model, permissions and tools; `dasteam` only adds message passing between them, so you can mix CLIs and move a persona to another CLI or model at any time.
+- **Plain CLI sessions, not a framework.** Team members are ordinary Claude Code, Codex, Antigravity, and Grok Build sessions that you start and prompt as usual. Each keeps its own login, model, permissions and tools; `dasteam` only adds message passing between them, so you can mix CLIs and move a persona to another CLI or model at any time.
 - **Built for heavy compute.** The target is long, CPU- and memory-hungry work such as Lean or Rust builds and test suites. Agents run these through a shared job queue that admits work by measured CPU and memory, shares the machine fairly between members and teams, and kills runaways before the host runs out of memory.
 - **No tokens while idle.** A waiting session costs nothing: listeners block outside the model and wake a session only for mail that needs it. Acknowledgements, status updates and FYIs never wake anyone.
 - **No infrastructure.** Python standard library and one SQLite file; no daemon, server or account. It runs on macOS and Linux, natively or in containers, and you watch everything in a live web dashboard (or `dasteam top` in a terminal).
@@ -24,7 +24,9 @@ git clone https://github.com/wrwgs/dasteam.git ~/dasteam
 ~/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
 ```
 
-This puts `dasteam`, `msg`, and `queue` on your `PATH` (`~/.local/bin`) and installs the `team` and `queue` skills plus Stop hooks for Claude Code, Codex, and `agy` (use `--cli claude` etc. to pick one). State lives in `~/.local/share/dasteam/` — no daemon needed.
+This puts `dasteam`, `msg`, and `queue` on your `PATH` (`~/.local/bin`) and installs the `team` and `queue` skills plus Stop hooks for all four CLIs. Use `--cli grok` to install the Grok Build integration on its own. State lives in `~/.local/share/dasteam/` — no daemon needed.
+
+Grok Build 2.x is the unified CLI. To migrate an existing Cursor CLI, follow the [Grok Build upgrade guide](https://docs.grok.com/build/whats-new). The dasteam installer uses `$GROK_HOME` when set and `~/.grok` by default.
 
 ## Running a Team
 
@@ -81,6 +83,9 @@ claude "You are Hermes and the manager on the team on topic perf-sprint."
 
 # Terminal 3 (Antigravity — Developer)
 agy "You are Hector and a developer on the team on topic perf-sprint."
+
+# Terminal 4 (Grok Build — Reviewer)
+grok "You are Iris and a reviewer on the team on topic perf-sprint."
 ```
 Following the installed `team` skill, each agent automatically binds its session and arms a zero-idle-token listener (`dasteam watch --cli codex` for Priam; background `msg wait --manager` for Hermes; async `msg wait` for Hector). You can now assign work through Priam or Hermes — Hector silently confirms via `msg ack`, runs builds/tests via `queue run`, and sends patches for review without waking cold sessions on FYI updates.
 
@@ -157,12 +162,12 @@ Agents can wait on a pull request without polling it: `msg pr watch <PR URL>` ma
   - *Quiet queue while work is open* — usually a review/approval bottleneck or an unexpected `HOLD`; nudge the manager.
   - *High message churn* — rapid-fire chatter burns tokens fast; tell the manager to tighten addressing.
   - *A `silent` member or open alert* (silent: no mail listener, no activity for 25 min and no queued or running job) — check that terminal directly; it usually hit a spend cap, auth refresh, rate limit, or prompt waiting for you.
-- **Move personas across CLIs or models freely.** Names belong to roles, not a specific terminal or provider. If a session hits a spend cap, fills its context, or needs a stronger model, tell it to hand over and retire, then open a fresh CLI (Claude, Codex, or `agy`) with the same persona prompt (`"You are Hector..."`).
+- **Move personas across CLIs or models freely.** Names belong to roles, not a specific terminal or provider. If a session hits a spend cap, fills its context, or needs a stronger model, tell it to hand over and retire, then open a fresh session with the same persona prompt (`"You are Hector..."`).
 - **Change priorities in one place.** Tell the architect or manager rather than contradicting assignments in individual developer windows, so the team doesn't split effort.
 - **Cancel runaway jobs yourself when needed.** If `dasteam top` shows a job hogging memory or stuck, you can inspect (`queue show <id>`) or cancel it directly (`queue cancel <id>`) without waiting for an agent turn.
 - **Ask for verbatim quotes when something matters.** When reviewing a surprising result, soundness issue, regression, or vanished test failure, ask the manager to show the exact error or message ID rather than a summary.
 - **Coordinate clean stops before reboots or container rebuilds.** Tell the manager to pause and collect handovers before shutting down terminals or draining the queue (`queue serve --drain`) so unlanded patches aren't left stranded in scratch trees.
-- **Assign stronger models to judgment, cheaper models to volume.** At launch time, give the architect/reviewer terminals your strongest reasoning models and developers/operators faster coding models; you can mix Claude Code, Codex, and `agy` freely in the same topic.
+- **Assign stronger models to judgment, cheaper models to volume.** At launch time, give the architect/reviewer terminals your strongest reasoning models and developers/operators faster coding models. You can mix all four CLIs in the same topic.
 
 ## How Agents Use It
 
@@ -190,7 +195,7 @@ queue submit --manifest - --notify Alice --on-fail-only < job.json
 ```
 
 ### Wake mechanisms
-Each CLI arms a zero-idle-token listener per the `team` skill: `dasteam watch --cli codex --as <name> --topic <topic>` for Codex, background `msg wait` for Claude Code and `agy`, plus the installed Stop hooks.
+Each CLI arms a zero-idle-token listener per the `team` skill. Codex uses `dasteam watch --cli codex --as <name> --topic <topic>`. Claude Code, `agy`, and Grok Build run `msg wait` in their background command tools. In Grok Build, run it in the Shell tool with `block_until_ms: 0` and read the output file named by the tool when the task completes.
 
 ## Advanced Setups
 
