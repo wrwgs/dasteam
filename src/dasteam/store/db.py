@@ -32,9 +32,9 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 # Alerts about a member being absent or idle: they resolve when the member's session ends.
-ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle")
+ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
 # queue job queued or running (it may be blocked in `queue wait` for as long as the job takes).
 LIVE_STATES = ("listening", "alive")
@@ -237,7 +237,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     retired_at      REAL,
     proxy           INTEGER NOT NULL DEFAULT 0,
     status_at       REAL,
-    model           TEXT
+    model           TEXT,
+    wait_deliveries INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
 
@@ -418,7 +419,9 @@ class LocalStore:
         state `backlog`) and the `task_events` history table; version 7 renames the role
         `lead` to `architect`; version 8 adds `sessions.model` (the model a session last ran on,
         recorded at each turn end); version 9 adds `jobs.approval` and `jobs.approved_by` (a job
-        with exclusive shards waits for an architect's approval). Processes from before it name their insert columns and read
+        with exclusive shards waits for an architect's approval); version 10 adds
+        `sessions.wait_deliveries` (consecutive background `msg wait` deliveries without subsequent
+        turn activity, cleared on real agent actions). Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -444,6 +447,8 @@ class LocalStore:
                 conn.execute("UPDATE sessions SET status_at = ? WHERE status != ''", (now_ts(),))
             if "model" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN model TEXT")
+            if "wait_deliveries" not in scols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN wait_deliveries INTEGER NOT NULL DEFAULT 0")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -616,7 +621,8 @@ class LocalStore:
                     heartbeat_at = excluded.heartbeat_at,
                     retired_at = NULL,
                     proxy = excluded.proxy,
-                    model = COALESCE(excluded.model, sessions.model)
+                    model = COALESCE(excluded.model, sessions.model),
+                    wait_deliveries = 0
                 """,
                 (
                     session_id,
@@ -721,7 +727,7 @@ class LocalStore:
         conn.execute(
             """
             UPDATE sessions
-            SET state = ?, retired_at = ?, heartbeat_at = ?,
+            SET state = ?, retired_at = ?, heartbeat_at = ?, wait_deliveries = 0,
                 status = CASE WHEN ? != '' THEN ? ELSE status END,
                 status_at = CASE WHEN ? != '' THEN ? ELSE status_at END
             WHERE session_id = ?
@@ -759,7 +765,7 @@ class LocalStore:
             conn.execute(
                 """
                 UPDATE sessions
-                SET status = ?, status_at = ?, state = ?, heartbeat_at = ?,
+                SET status = ?, status_at = ?, state = ?, heartbeat_at = ?, wait_deliveries = 0,
                     last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END,
                     retired_at = CASE WHEN ? = 'done' THEN ? ELSE NULL END
                 WHERE session_id = ?
@@ -867,13 +873,13 @@ class LocalStore:
         with self._tx(write=True) as conn:
             if session_id:
                 conn.execute(
-                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model) WHERE session_id = ?",
+                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model), wait_deliveries = 0 WHERE session_id = ?",
                     (ts, ts, model, session_id),
                 )
             elif agent:
                 agent_key, _ = validate_agent(agent)
                 conn.execute(
-                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE agent = ? AND state = 'active'",
+                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
                     (ts, ts, agent_key),
                 )
 
@@ -1208,6 +1214,7 @@ class LocalStore:
                 "age_s": round(age, 1),
                 "heartbeat_at": sd["heartbeat_at"],
                 "last_turn_at": sd["last_turn_at"],
+                "wait_deliveries": int(sd.get("wait_deliveries") or 0),
                 "cache_warm": (ts - sd["last_turn_at"]) <= self.config.cache_warm_s,
             }
 
@@ -1255,6 +1262,7 @@ class LocalStore:
                         "age_s": round(age, 1),
                         "heartbeat_at": freshest["heartbeat_at"],
                         "last_turn_at": last_t,
+                        "wait_deliveries": 0,
                         "cache_warm": (ts - last_t) <= self.config.cache_warm_s,
                     }
 
@@ -1558,8 +1566,13 @@ class LocalStore:
             else:
                 if session_id:
                     conn.execute(
-                        "UPDATE sessions SET heartbeat_at = ?, last_turn_at = ? WHERE session_id = ?",
+                        "UPDATE sessions SET heartbeat_at = ?, last_turn_at = ?, wait_deliveries = 0 WHERE session_id = ?",
                         (ts, ts, session_id),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE sessions SET wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
+                        (sender_key,),
                     )
 
             return self._hydrate_messages(conn, [msg_id])[0]
@@ -1650,8 +1663,13 @@ class LocalStore:
                     )
             if session_id:
                 conn.execute(
-                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE session_id = ?",
+                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, wait_deliveries = 0 WHERE session_id = ?",
                     (ts, ts, session_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE sessions SET wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
+                    (agent_key,),
                 )
             return {
                 "message_id": message_id,
@@ -1812,6 +1830,7 @@ class LocalStore:
         fyi_only: bool = False,
         include_fyi: bool = False,
         mark_read: bool = True,
+        from_listener: bool = False,
     ) -> dict[str, Any]:
         agent_key, _ = validate_agent(agent)
         canon = [validate_topic(t)[0] for t in topics]
@@ -1859,10 +1878,41 @@ class LocalStore:
                             """,
                             (agent_key, slug, seq, ts),
                         )
-                if session_id and deliver_ids:
+                if deliver_ids:
+                    if from_listener:
+                        # Background `msg wait` wrote mail to stdout/output file, but the agent has
+                        # not yet proven it read or acted on it: do NOT bump `last_turn_at`, and
+                        # count consecutive unacted deliveries so monitor can spot a stuck loop.
+                        if session_id:
+                            conn.execute(
+                                "UPDATE sessions SET heartbeat_at = ?, wait_deliveries = wait_deliveries + 1 WHERE session_id = ?",
+                                (ts, session_id),
+                            )
+                        else:
+                            conn.execute(
+                                """
+                                UPDATE sessions SET heartbeat_at = ?, wait_deliveries = wait_deliveries + 1
+                                WHERE session_id = (
+                                    SELECT session_id FROM sessions WHERE agent = ? AND state = 'active'
+                                    ORDER BY heartbeat_at DESC LIMIT 1
+                                )
+                                """,
+                                (ts, agent_key),
+                            )
+                    elif session_id:
+                        conn.execute(
+                            "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, wait_deliveries = 0 WHERE session_id = ?",
+                            (ts, ts, session_id),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE sessions SET wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
+                            (agent_key,),
+                        )
+                elif not from_listener and session_id:
                     conn.execute(
-                        "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ? WHERE session_id = ?",
-                        (ts, ts, session_id),
+                        "UPDATE sessions SET wait_deliveries = 0 WHERE session_id = ?",
+                        (session_id,),
                     )
 
             remaining_passive = 0 if (fyi_only or include_fyi) else len(res["passive_ids"])
@@ -2184,6 +2234,11 @@ class LocalStore:
                     [*new.values(), int(task_id)],
                 )
                 self._task_event(conn, int(task_id), actor_disp, "; ".join(changes))
+                if actor:
+                    conn.execute(
+                        "UPDATE sessions SET wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
+                        (validate_agent(actor)[0],),
+                    )
             if new.get("state", old["state"]) != "assigned":
                 conn.execute(
                     "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",

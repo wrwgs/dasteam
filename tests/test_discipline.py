@@ -226,6 +226,69 @@ class TestDiscipline(unittest.TestCase):
         self.monitor().check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
 
+    def test_wait_delivery_does_not_clear_idle_and_flags_unresponsive_loop(self) -> None:
+        from dasteam.msg.service import wait_for_mail
+
+        # Make Hector idle (1h old) so member_idle fires first.
+        self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600 WHERE session_id = 'h-sid'")
+        before_turn = self.store.get_session(session_id="h-sid")["last_turn_at"]
+        self.monitor().check_once()
+        self.assertEqual({a["agent"] for a in self.store.list_alerts() if a["kind"] == "member_idle"}, {"hector"})
+
+        # A background `msg wait` delivery must NOT bump last_turn_at or resolve member_idle.
+        self.store.send_message(topic="team-t", sender="Priam", to=["Hector"], kind="note", body="ping 1")
+        rc, batch = wait_for_mail(
+            self.store, self.cfg, agent="Hector", topics=["team-t"], session_id="h-sid",
+            timeout_s=2.0, debounce_s=0.0, poll_interval_s=0.05,
+        )
+        self.assertEqual((rc, len(batch["messages"])), (0, 1))
+        sess = self.store.get_session(session_id="h-sid")
+        self.assertEqual(sess["last_turn_at"], before_turn)
+        self.assertEqual(sess["wait_deliveries"], 1)
+        self.monitor().check_once()
+        self.assertEqual({a["agent"] for a in self.store.list_alerts() if a["kind"] == "member_idle"}, {"hector"})
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_unresponsive"], [])
+
+        # Two more consecutive `msg wait` deliveries without any turn end / reply / ack / status -> member_unresponsive.
+        for n in (2, 3):
+            self.store.send_message(topic="team-t", sender="Priam", to=["Hector"], kind="note", body=f"ping {n}")
+            rc, batch = wait_for_mail(
+                self.store, self.cfg, agent="Hector", topics=["team-t"], session_id="h-sid",
+                timeout_s=2.0, debounce_s=0.0, poll_interval_s=0.05,
+            )
+            self.assertEqual((rc, len(batch["messages"])), (0, 1))
+        self.assertEqual(self.store.get_session(session_id="h-sid")["wait_deliveries"], 3)
+        self.monitor().check_once()
+        unresp = [a for a in self.store.list_alerts() if a["kind"] == "member_unresponsive"]
+        self.assertEqual([a["agent"] for a in unresp], ["hector"])
+        self.assertIn("3 mailbox deliveries via `msg wait`", unresp[0]["detail"])
+
+        # A 4th delivery deduplicates (no duplicate open alert) while keeping the condition active.
+        self.store.send_message(topic="team-t", sender="Priam", to=["Hector"], kind="note", body="ping 4")
+        rc, _ = wait_for_mail(
+            self.store, self.cfg, agent="Hector", topics=["team-t"], session_id="h-sid",
+            timeout_s=2.0, debounce_s=0.0, poll_interval_s=0.05,
+        )
+        self.assertEqual(rc, 0)
+        self.monitor().check_once()
+        self.assertEqual(len([a for a in self.store.list_alerts() if a["kind"] == "member_unresponsive"]), 1)
+
+        # Real turn completion (Stop hook -> touch_turn) clears wait_deliveries and auto-resolves both alerts.
+        self.store.touch_turn(session_id="h-sid")
+        self.assertEqual(self.store.get_session(session_id="h-sid")["wait_deliveries"], 0)
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] in ("member_idle", "member_unresponsive")], [])
+
+        # Interactive `msg check` (from_listener=False) still advances last_turn_at and clears wait_deliveries.
+        self.store.send_message(topic="team-t", sender="Priam", to=["Hector"], kind="note", body="ping 5")
+        wait_for_mail(
+            self.store, self.cfg, agent="Hector", topics=["team-t"], session_id="h-sid",
+            timeout_s=2.0, debounce_s=0.0, poll_interval_s=0.05,
+        )
+        self.assertEqual(self.store.get_session(session_id="h-sid")["wait_deliveries"], 1)
+        self.store.check_inbox(agent="Hector", topics=["team-t"], session_id="h-sid", mark_read=True)
+        self.assertEqual(self.store.get_session(session_id="h-sid")["wait_deliveries"], 0)
+
     def test_member_with_a_running_job_or_live_subagent_is_not_idle(self) -> None:
         self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")
         manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
