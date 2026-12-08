@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import re
@@ -18,12 +19,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from dasteam.adapters.base import CliSessionContext, detect_cli_session
 from dasteam.adapters.codex import WS_MAGIC, wake_codex_thread
 from dasteam.adapters.install import install_cli_integrations
 from dasteam.adapters.stop_hook import evaluate_stop_hook
+from dasteam.cli import run_cli as run_meta_cli
 from dasteam.config import load_config
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.daemon.watch import run_codex_watcher
+from dasteam.msg.cli import run_cli as run_msg_cli
 from dasteam.platform.metrics import HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
 from dasteam.store.db import LocalStore
 from dasteam.queue.manifest import single_shard_manifest
@@ -230,6 +234,33 @@ class TestPlatformAndAdapters(unittest.TestCase):
         # Kill switch disables hook
         with mock.patch.dict(os.environ, {"DASTEAM_STOP_HOOK": "off"}):
             self.assertIsNone(evaluate_stop_hook("codex", {"session_id": "cx-1"}, self.cfg))
+
+    def test_grok_session_and_stop_hook(self) -> None:
+        with mock.patch.dict(os.environ, {"GROK_SESSION_ID": "gr-1", "CODEX_THREAD_ID": "outer"}, clear=True):
+            self.assertEqual(detect_cli_session(), CliSessionContext("grok", "gr-1", None))
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(run_msg_cli(["--home", str(self.home), "join", "--as", "Grok", "-t", "team-t"]), 0)
+            self.assertEqual(self.store.get_session(session_id="gr-1")["cli"], "grok")
+            payload = {"sessionId": "gr-1", "reason": "end_turn", "stopHookActive": False}
+            response = evaluate_stop_hook("grok", payload, self.cfg)
+            self.assertEqual(response["decision"], "block")
+            self.assertIn("block_until_ms", response["reason"])
+            self.assertIsNone(evaluate_stop_hook("grok", {**payload, "reason": "shutdown"}, self.cfg))
+            self.assertEqual(self.store.get_stop_hook_state("gr-1")["blocks"], 1)
+            self.store.register_listener(listener_id="gr-listen", agent="Grok", topics=["team-t"], session_id="gr-1")
+            self.assertIsNone(evaluate_stop_hook("grok", {**payload, "stopHookActive": True}, self.cfg))
+            self.store.send_message(topic="team-t", sender="Peer", to=["Grok"], kind="request", body="private body")
+            response = evaluate_stop_hook("grok", payload, self.cfg)
+            self.assertIn("run `msg check`", response["reason"])
+            self.assertNotIn("private body", response["reason"])
+
+        # Grok imports Claude settings. A second handler must not consume the same Stop.
+        hook_payload = json.dumps({"session_id": "gr-1", "reason": "end_turn"})
+        with mock.patch.dict(os.environ, {"GROK_HOOK_EVENT": "stop"}, clear=True):
+            with mock.patch("sys.stdin", io.StringIO(hook_payload)), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                self.assertEqual(run_meta_cli(["--home", str(self.home), "hook", "stop", "claude"]), 0)
+                self.assertEqual(out.getvalue(), "")
+        self.assertEqual(self.store.get_stop_hook_state("gr-1")["blocks"], 1)
 
     def test_codex_uds_wake_and_zero_token_watcher(self) -> None:
         sock_p = Path(self.tmp.name) / "codex.sock"
@@ -554,6 +585,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
 
         # 2. Verify launchers execute cleanly with empty PYTHONPATH
         clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        clean_env.pop("GROK_HOME", None)
         for tool in ("dasteam", "msg", "queue"):
             proc = subprocess.run(
                 [str(shared_prefix / "bin" / tool), "--help"],
@@ -611,6 +643,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
         container_bin = container_home / ".local" / "bin"
         clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         clean_env["HOME"] = str(container_home)
+        clean_env.pop("GROK_HOME", None)
 
         proc = subprocess.run(
             [str(repo_root / "bin" / "dasteam"), "install", "--bin-dir", str(container_bin), "--cli", "all"],
@@ -630,9 +663,35 @@ class TestPlatformAndAdapters(unittest.TestCase):
             (container_home / ".codex" / "skills" / "queue").resolve(),
             (repo_root / "skills" / "queue").resolve(),
         )
+        self.assertEqual(
+            (container_home / ".grok" / "skills" / "team").resolve(),
+            (repo_root / "skills" / "team").resolve(),
+        )
         # Running linked binary directly works without PYTHONPATH
         proc2 = subprocess.run([str(container_bin / "msg"), "--help"], env=clean_env, capture_output=True, text=True)
         self.assertEqual(proc2.returncode, 0, proc2.stderr)
+
+    def test_grok_install_with_custom_home_and_shared_hook(self) -> None:
+        grok_home = Path(self.tmp.name) / "grok-config"
+        hooks = grok_home / "hooks"
+        hooks.mkdir(parents=True)
+        config_path = Path(self.tmp.name) / "shared.json"
+        existing = {"hooks": {"Stop": [{"hooks": [{"command": "other-hook", "type": "command"}]}]}}
+        config_path.write_text(json.dumps(existing), encoding="utf-8")
+        (hooks / "dasteam.json").symlink_to(config_path)
+        with mock.patch.dict(os.environ, {"GROK_HOME": str(grok_home)}, clear=True):
+            self.assertIn("Stop hook added", install_cli_integrations(["grok"], dry_run=True)[-1])
+            self.assertEqual(json.loads(config_path.read_text(encoding="utf-8")), existing)
+            self.assertFalse((grok_home / "skills").exists())
+            install_cli_integrations(["grok"])
+            self.assertIn("Stop hook unchanged", install_cli_integrations(["grok"])[-1])
+        self.assertTrue((hooks / "dasteam.json").is_symlink())
+        stop_hooks = json.loads(config_path.read_text(encoding="utf-8"))["hooks"]["Stop"]
+        self.assertEqual(stop_hooks[:1], existing["hooks"]["Stop"])
+        self.assertEqual(len(stop_hooks), 2)
+        self.assertTrue(stop_hooks[1]["hooks"][0]["command"].endswith(" hook stop grok"))
+        for name in ("team", "queue"):
+            self.assertTrue((grok_home / "skills" / name / "SKILL.md").is_file())
 
 
 if __name__ == "__main__":

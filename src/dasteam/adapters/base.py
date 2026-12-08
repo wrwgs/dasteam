@@ -1,20 +1,24 @@
-"""CLI adapter base: session detection across Claude Code, Codex, and Antigravity (agy)."""
+"""Detect the current agent CLI and its session."""
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
 
+SUPPORTED_CLIS = ("claude", "codex", "agy", "grok")
+
 
 @dataclass
 class CliSessionContext:
-    cli: str                   # claude | codex | agy | script
+    cli: str                   # supported CLI name or script
     session_id: str | None     # top-level session identifier
     thread_id: str | None      # per-thread identifier (Codex)
 
 
 def detect_cli_session() -> CliSessionContext:
     """Detect active agent CLI and session/thread IDs from environment variables."""
+    if sid := os.environ.get("GROK_SESSION_ID", "").strip():
+        return CliSessionContext(cli="grok", session_id=sid, thread_id=None)
     if os.environ.get("CLAUDE_CODE_SESSION_ID"):
         return CliSessionContext(
             cli="claude",

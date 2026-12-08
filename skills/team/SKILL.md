@@ -20,6 +20,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 2. **One long-lived listener, no timeout:**
    - **Claude Code / agy:** `msg wait` in the background (`--manager` for managers, never `--all`). Re-arm it each time it returns.
    - **Codex (root sessions):** start once in the background: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]`. Its wake shows headlines; read the bodies with one `msg check`.
+   - **Grok Build:** run `msg wait` as a Shell background task with `block_until_ms` set to `0` (`--manager` for managers). When it completes, read the output file named by the Shell tool to get the mail, then re-arm the listener.
 3. **On arrival:** short batches print inline (do not re-read); large bursts print headlines — pull only needed items with `msg read <id...>`.
 
 ## Wait without polling
