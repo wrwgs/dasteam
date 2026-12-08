@@ -383,6 +383,7 @@ def wait_for_mail(
                                 session_id=session_id,
                                 wake_all=wake_all,
                                 mark_read=True,
+                                from_listener=True,
                             )
                             return 0, batch
 

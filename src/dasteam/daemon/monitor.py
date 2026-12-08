@@ -50,6 +50,7 @@ class TeamMonitor:
         stall_s: float = 300.0,
         subagent_idle_s: float = 3600.0,
         member_idle_s: float = 1800.0,
+        unresponsive_deliveries: int = 3,
         task_stuck_s: float = 4 * 3600.0,
         scratch_grace_s: float = 1800.0,
     ) -> None:
@@ -66,6 +67,7 @@ class TeamMonitor:
         self.stall_s = float(stall_s)  # 0: no stalled-shard alerts
         self.subagent_idle_s = float(subagent_idle_s)  # 0: never remove leftover sub-agents
         self.member_idle_s = float(member_idle_s)  # 0: no member_idle alerts
+        self.unresponsive_deliveries = int(unresponsive_deliveries)  # 0: no member_unresponsive alerts
         self.task_stuck_s = float(task_stuck_s)  # 0: no task_stuck alerts
         self.scratch_grace_s = float(scratch_grace_s)
         self._orphan_since: dict[str, float] = {}  # scratch tree -> when it was first seen orphaned
@@ -302,6 +304,34 @@ class TeamMonitor:
                     )
                 )
 
+        # 3d2. Unresponsive members: repeated background `msg wait` deliveries with no turn end,
+        # reply, ack, check, or status update (e.g. a session stuck in a runaway tool loop).
+        unresp_keys: set[str] = set()
+        if self.unresponsive_deliveries > 0:
+            for m in everyone:
+                if m.get("parent") or m["state"] in ("done", "retired"):
+                    continue
+                wd = int(m.get("wait_deliveries") or 0)
+                if wd < self.unresponsive_deliveries:
+                    continue
+                key = m["agent_key"]
+                last = max(float(m.get("last_turn_at") or 0.0), float(m.get("status_at") or 0.0))
+                dedup = f"member_unresponsive:{key}:{int(last)}"
+                unresp_keys.add(dedup)
+                fired.append(
+                    self._emit_alert(
+                        kind="member_unresponsive",
+                        dedup_key=dedup,
+                        detail=(
+                            f"{m['agent']} received {wd} mailbox deliveries via `msg wait` without any "
+                            f"turn end, reply, ack, check, or status change for {fmt_age(max(0.0, ts - last))} "
+                            f"(status: {m['status']}); session may be stuck in a loop"
+                        ),
+                        teams=m["topics"],
+                        agent=key,
+                    )
+                )
+
         # 3e. Tasks in progress without any change for task_stuck_s: tell the assigner.
         stuck_keys: set[str] = set()
         if self.task_stuck_s > 0:
@@ -367,6 +397,8 @@ class TeamMonitor:
             elif akind == "shard_stalled" and open_a.get("dedup_key") not in stalled_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "member_idle" and open_a.get("dedup_key") not in idle_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "member_unresponsive" and open_a.get("dedup_key") not in unresp_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "task_stuck" and open_a.get("dedup_key") not in stuck_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
