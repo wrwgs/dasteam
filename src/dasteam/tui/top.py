@@ -270,6 +270,37 @@ def _allocate_rows(demand: dict[str, int], weights: dict[str, int], budget: int)
     return alloc
 
 
+def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
+    parts: list[str] = []
+    for wk in workers:
+        name = str(wk.get("name") or "")
+        run_n = int(wk.get("running") or 0)
+        cu = float(wk.get("cpu_used") or 0.0)
+        cb = float(wk.get("cpu_budget") or 0.0)
+        ma = wk.get("mem_avail_gib")
+        mr = wk.get("avail_room_gib")
+        mem_s = ""
+        if ma is not None:
+            mem_s = f" {float(ma):.1f}G" + (f"({float(mr):.0f}G)" if mr is not None else "")
+        bp = f" [{wk['backpressure']}]" if wk.get("backpressure") else ""
+        parts.append(f"{st.paint('@' + name, 'cyan')} {run_n}r {cu:.1f}/{cb:.1f}c{mem_s}{bp}")
+    return "  workers: " + " | ".join(parts)
+
+
+def _job_worker_tag(job: dict[str, Any], st: Style) -> str:
+    jw = job.get("workers") or {}
+    if not jw:
+        return ""
+    local_r = int(job.get("local_running") or 0)
+    if len(jw) == 1 and local_r == 0:
+        wname = next(iter(jw))
+        return st.paint(f"@{wname}", "cyan") + " "
+    bits = [f"@{w}x{n}" if n > 1 else f"@{w}" for w, n in sorted(jw.items())]
+    if local_r > 0:
+        bits.append(f"loc×{local_r}" if st.glyphs else f"locx{local_r}")
+    return st.paint("[" + "+".join(bits) + "]", "cyan") + " "
+
+
 def render_frame(
     store: LocalStore | RemoteStore,
     config: DasteamConfig,
@@ -298,7 +329,10 @@ def render_frame(
     # Blank + title + up to PR_LINES_MAX lines, taken from the queue's rows.
     pr_rows = 2 + min(len(pr_lines), PR_LINES_MAX) if pr_lines else 0
 
-    fixed = len(header) + 1 + 1 + 2 + (2 if alerts else 0) + 2
+    q = snap["queue"]
+    workers = q.get("workers") or []
+    worker_rows = 1 if workers else 0
+    fixed = len(header) + 1 + 1 + worker_rows + 2 + (2 if alerts else 0) + 2
     rows = _allocate_rows(
         {"jobs": len(jobs) + pr_rows, "team": len(roster), "alerts": len(alerts), "messages": len(msgs)},
         SECTION_WEIGHTS,
@@ -314,12 +348,13 @@ def render_frame(
     lines.append(st.rule(min(w, 120)))
 
     # Queue section
-    q = snap["queue"]
     mem = q["mem"]
     lines.append(
         st.title(f"QUEUE ({queue_name or 'all'}):") + f" {len(jobs)} active jobs | {q['running']} running, {q['ready']} ready"
         + (f" | {_mem_breakdown(m, mem['shards'], mem['services'], mem['local'])}" if mem else "")
     )
+    if workers:
+        lines.append(_format_workers_line(workers, st))
 
     shown_jobs = jobs[:n_jobs]
     if shown_jobs:
@@ -332,9 +367,10 @@ def render_frame(
         for j, run_str, sh_s in zip(shown_jobs, run_strs, shards_strs):
             age = fmt_age(now - float(j["created_at"]))
             who_s = _cut(str(j["who"]), who_w)
+            wtag = _job_worker_tag(j, st)
             lines.append(
                 f"  {j['cpu_pct']:4.0f}% {st.prio(j['prio'])} {run_str:<{run_w}} {sh_s:<{shards_w}} "
-                f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {j['label']}"
+                f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {wtag}{j['label']}"
             )
     if rows["jobs"] and len(jobs) > n_jobs:
         lines.append(f"  ... +{len(jobs) - n_jobs} more active jobs")

@@ -193,6 +193,93 @@ class TestStoreAndMsg(unittest.TestCase):
         # Listener cleanly unregistered on exit
         self.assertEqual(len(self.store.active_listeners(agent="Worker")), 0)
 
+    def test_one_listener_per_session(self) -> None:
+        import io
+        import json
+        import os
+        import socket
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest import mock
+
+        from dasteam.msg.cli import run_cli
+        from dasteam.msg.service import _stdout_pipe_closed
+        from dasteam.platform.metrics import process_table
+
+        self.store.create_topic("one")
+        self.store.create_topic("two")
+        self.store.join_session(session_id="s-1", agent="Worker", topics=["one"])
+        # A listener already runs for the session (this live process stands in for it).
+        self.store.register_listener(listener_id="first", agent="Worker", topics=["one"], mode="direct",
+                                     session_id="s-1", host=socket.gethostname(), pid=os.getpid())
+        started = time.monotonic()
+        rc, res = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id="s-1",
+                                timeout_s=5.0, poll_interval_s=0.05)
+        self.assertEqual((rc, res["listener"]["listener_id"]), (4, "first"))  # leaves at once
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual([l["listener_id"] for l in self.store.active_listeners(session_id="s-1")], ["first"])
+
+        # A session-less `--as` wait also sees the live session listener and exits 4 (stderr in text mode, JSON with --json).
+        rc_nosid, res_nosid = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id=None,
+                                            timeout_s=5.0, poll_interval_s=0.05)
+        self.assertEqual((rc_nosid, res_nosid["listener"]["listener_id"]), (4, "first"))
+        err_buf = io.StringIO()
+        with redirect_stderr(err_buf):
+            cli_rc_txt = run_cli(["--home", str(self.cfg.home), "--as", "Worker", "--topic", "one", "wait", "--timeout", "5"])
+        self.assertEqual(cli_rc_txt, 4)
+        self.assertIn("already has a live listener", err_buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli_rc = run_cli(["--home", str(self.cfg.home), "--as", "Worker", "--topic", "one", "--json", "wait", "--timeout", "5"])
+        self.assertEqual(cli_rc, 4)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["already_listening"])
+        self.assertEqual(parsed["listener"]["listener_id"], "first")
+
+        # Escalating mode (`direct` -> `manager`) or adding a topic supersedes the narrower listener
+        # cleanly instead of leaving two listeners racing.
+        rc_sup, _ = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one", "two"], mode="manager",
+                                  session_id="s-1", timeout_s=0.2, poll_interval_s=0.05)
+        self.assertEqual(rc_sup, 2)
+        self.assertEqual(self.store.active_listeners(agent="Worker"), [])  # narrower superseded, new unregistered on exit
+
+        # Orphan detection: reparented process exits 3 immediately without consuming mail;
+        # closed stdout pipe is also detected.
+        with mock.patch("dasteam.msg.service.os.getppid", side_effect=[12345, 1]):
+            rc_orp, res_orp = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id="s-1",
+                                            timeout_s=5.0, poll_interval_s=0.05)
+        self.assertEqual((rc_orp, res_orp.get("orphaned")), (3, True))
+
+        r_fd, w_fd = os.pipe()
+        try:
+            with os.fdopen(w_fd, "w") as w_f:
+                with mock.patch("dasteam.msg.service.sys.stdout", w_f):
+                    self.assertFalse(_stdout_pipe_closed())
+                    os.close(r_fd)
+                    r_fd = -1
+                    self.assertTrue(_stdout_pipe_closed())
+        finally:
+            if r_fd >= 0:
+                os.close(r_fd)
+
+        # Idle DB/WAL stat short-circuit skips redundant unread() reads while still waking on new mail.
+        unread_calls = 0
+        orig_unread = self.store.unread
+
+        def _counting_unread(*a, **kw):
+            nonlocal unread_calls
+            unread_calls += 1
+            return orig_unread(*a, **kw)
+
+        with mock.patch.object(self.store, "unread", side_effect=_counting_unread):
+            rc_idle, _ = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id="s-1",
+                                       timeout_s=0.85, poll_interval_s=0.3, heartbeat_interval_s=20.0)
+        self.assertEqual(rc_idle, 2)
+        self.assertEqual(unread_calls, 1)  # probed once, then skipped unchanged polls until timeout
+
+        # Zero-fork Linux /proc process_table finds this process cleanly.
+        pids = {p for p, _, _, _ in process_table()}
+        self.assertIn(os.getpid(), pids)
+
     def test_readonly_sql_blocks_mutations(self) -> None:
         self.store.create_topic("ro-test")
         rows = self.store.query_sql("SELECT name FROM topics")

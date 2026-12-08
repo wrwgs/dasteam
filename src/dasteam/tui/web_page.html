@@ -2,7 +2,15 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="dasteam">
+<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#0f1218" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="icon.svg">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>dasteam top</title>
 <style>
 :root {
@@ -38,7 +46,8 @@ a:hover { text-decoration: underline; }
 .red { color: var(--red); } .green { color: var(--green); } .yellow { color: var(--yellow); } .cyan { color: var(--cyan); }
 
 header { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line);
-  padding: 10px 16px; display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
+  padding: calc(10px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 10px max(16px, env(safe-area-inset-left, 0px));
+  display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
 header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; }
 .live { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
@@ -75,7 +84,7 @@ section.none { display: none; }
 .col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
 section > h2 { margin: 0; padding: 8px 12px; font-size: 12px; font-weight: 650; text-transform: uppercase;
-  letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); display: flex; gap: 8px; align-items: baseline; }
+  letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
 section > h2 .count { font-weight: 500; text-transform: none; letter-spacing: 0; color: var(--faint); }
 section > h2 .extra { margin-left: auto; font-weight: 500; text-transform: none; letter-spacing: 0; font-size: 11px; }
 .body { overflow-x: auto; }
@@ -88,16 +97,24 @@ tr.click { cursor: pointer; } tr.click:hover { background: var(--hover); }
 td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 200px; }
 td.r, th.r { text-align: right; }
 .prio { font-size: 11px; font-weight: 600; padding: 0 2px; border-radius: 4px; }
-table.jobs td { padding: 3px 6px; vertical-align: middle; }
+table.jobs { table-layout: auto; }
+table.jobs td { padding: 3px 5px; vertical-align: middle; }
 table.jobs tr.job td { padding-bottom: 0; }
-table.jobs td.who { width: 100%; }
+table.jobs td.who { width: 100%; white-space: normal; overflow-wrap: anywhere; }
+table.jobs td.wrap { min-width: 0; }
 table.jobs tr.joblabel td { padding-top: 0; padding-bottom: 4px; font-size: 11.5px; line-height: 1.3; color: var(--muted); }
 tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 .shardcell { line-height: 1; }
 .barline { display: flex; align-items: center; gap: 4px; }
-.sbar { display: flex; width: 70px; height: 6px; background: var(--free); border-radius: 3px; overflow: hidden; }
+.sbar { display: flex; width: 54px; height: 6px; background: var(--free); border-radius: 3px; overflow: hidden; }
 .sbar .done { background: var(--green); } .sbar .run { background: var(--accent); }
 .pn { font-family: var(--mono); font-size: 10px; color: var(--accent); }
+.wtag { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 5px; vertical-align: baseline; white-space: nowrap; }
+.workersbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--hover) 55%, transparent); }
+.workersbar[hidden] { display: none; }
+.wchip { display: inline-flex; gap: 5px; align-items: baseline; font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--chip); border-radius: 5px; padding: 1px 6px; }
+.wchip .wn { color: var(--accent); font-weight: 600; }
+.wchip .wbp { color: var(--yellow); }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .detail td { background: var(--hover); white-space: normal; }
@@ -183,35 +200,323 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 #card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
 #card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
 #card .hist .num { color: var(--faint); margin-right: 6px; }
+/* Mail to the team ([web] as): a button in the header opens the panel. */
+.hactions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.mailbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
+  padding: 4px 10px; font: inherit; font-size: 12.5px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.mailbtn:hover, .mailbtn.on { border-color: var(--accent); }
+.mailbtn[hidden] { display: none; }
+.mailbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
+.mailbtn .badge:empty { display: none; }
+.filterbtn, .queuebtn, .mobbar, .fhead, .sheet-close, #backdrop { display: none; }
+.filterbtn .fbadge:empty, .mobpill .pilln:empty { display: none; }
+#mail { position: fixed; z-index: 4; top: 64px; right: 16px; width: min(820px, calc(100vw - 32px)); height: calc(100vh - 80px);
+  display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 32px rgb(0 0 0 / .22); }
+#mail[hidden] { display: none; }
+#mail .mhead { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+#mail .mhead select { font: inherit; color: var(--text); background: var(--chip); border: 1px solid var(--line); border-radius: 6px; padding: 1px 4px; }
+#mail .mhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 16px; cursor: pointer; padding: 0 4px; }
+#maillist { overflow: auto; flex: 1; min-height: 80px; padding: 6px 0; }
+#maillist .m { padding: 5px 12px; }
+#maillist .m.mine { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+#maillist .m .head { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; font-size: 12px; }
+#maillist .m .who { font-weight: 600; }
+#maillist .m .text { margin-top: 2px; }
+#maillist .m .act { margin-left: auto; border: 0; background: none; color: var(--accent); font: inherit; font-size: 11.5px; cursor: pointer; padding: 0; }
+#mail .reply { padding: 4px 12px; font-size: 12px; color: var(--muted); border-top: 1px solid var(--line); display: flex; gap: 6px; }
+#mail .reply[hidden] { display: none; }
+#mail .reply button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 0 4px; }
+#mail form { display: flex; gap: 8px; padding: 8px 12px; border-top: 1px solid var(--line); align-items: flex-end; }
+#mail textarea { flex: 1; min-height: 56px; max-height: 40vh; resize: vertical; font: inherit; color: var(--text); background: var(--bg);
+  border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+#mail form button { border: 0; background: var(--accent); color: #fff; border-radius: 6px; padding: 6px 14px; font: inherit; font-weight: 600; cursor: pointer; }
+#mail form button:disabled { opacity: .5; cursor: default; }
+#mail form button.mic { background: var(--chip); color: var(--text); border: 1px solid var(--line); padding: 6px 9px; display: inline-flex; align-items: center; justify-content: center; }
+#mail form button.mic[hidden] { display: none; }
+#mail form button.mic:hover { border-color: var(--accent); }
+#mail form button.mic.rec { background: var(--red); border-color: var(--red); color: #fff; animation: micpulse 1.2s ease-in-out infinite; }
+@keyframes micpulse { 0%, 100% { opacity: 1; } 50% { opacity: .65; } }
+/* Message bodies as Markdown (agents write it); built as elements, never as HTML. */
+.md { overflow-wrap: anywhere; line-height: 1.45; }
+.md > :first-child { margin-top: 0; } .md > :last-child { margin-bottom: 0; }
+.md p, .md li { white-space: pre-wrap; }
+.md p { margin: 4px 0; }
+.md .h { font-weight: 650; margin: 10px 0 4px; } .md .h1 { font-size: 1.2em; } .md .h2 { font-size: 1.1em; } .md .h3 { font-size: 1.02em; }
+.md ul, .md ol { margin: 4px 0; padding-left: 22px; } .md li { margin: 1px 0; }
+.md code { font-family: var(--mono); font-size: .92em; background: var(--chip); border-radius: 4px; padding: 0 4px; }
+.md pre { font-family: var(--mono); font-size: 12px; background: var(--hover); border-radius: 6px; padding: 8px; margin: 6px 0;
+  white-space: pre; overflow: auto; max-height: 480px; }
+.md pre code { background: none; padding: 0; font-size: inherit; }
+.md blockquote { margin: 4px 0; padding-left: 10px; border-left: 3px solid var(--line); color: var(--muted); }
+.md table { border-collapse: collapse; margin: 6px 0; font-size: 12px; display: block; overflow: auto; max-width: 100%; }
+.md th, .md td { border: 1px solid var(--line); padding: 2px 8px; text-align: left; vertical-align: top; }
+.md th { background: var(--hover); font-weight: 600; }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
+.md a { color: var(--accent); }
+.msg .md { margin: 6px 0 2px; padding: 8px; background: var(--hover); border-radius: 6px; max-height: 480px; overflow: auto; cursor: auto; }
+#mailnote { padding: 0 12px 8px; font-size: 11.5px; color: var(--muted); }
+#mailnote.bad { color: var(--red); }
+/* Mobile & iOS PWA layout (iPhone / narrow portrait iPad). */
+@media (max-width: 760px) {
+  html, body { overflow-x: clip; }
+  body { font-size: 16px; line-height: 1.45; }
+  body[data-popup]:not([data-popup=""]) { overflow: hidden; }
+  #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .45); }
+
+  /* Header: brand + Filter/Mail buttons, then CPU + Queue popup button, then Memory + Swap. */
+  header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
+    gap: 10px 12px; align-items: center; }
+  header h1 { order: 1; font-size: 19px; }
+  .live { order: 2; font-size: 13px; gap: 5px; }
+  .dot { width: 9px; height: 9px; }
+  .hactions { order: 3; gap: 8px; }
+  .filterbtn { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 6px 12px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px;
+    font: inherit; font-size: 15px; font-weight: 550; cursor: pointer; }
+  .filterbtn.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
+  .filterbtn .fbadge { background: var(--accent); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 12px; font-weight: 650; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mailbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
+  .mailbtn .badge { font-size: 12px; padding: 1px 7px; }
+
+  .metric { min-width: 0; gap: 3px; }
+  .metric-cpu { order: 4; flex: 1 1 52%; }
+  .queuebtn { order: 5; display: flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    flex: 0 1 auto; min-width: 120px; min-height: 48px; padding: 6px 12px; text-align: left;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px;
+    font: inherit; cursor: pointer; }
+  .queuebtn[hidden] { display: none; }
+  .queuebtn.on, .queuebtn:active { border-color: var(--accent); }
+  .queuebtn .label { font-size: 11.5px; color: var(--accent); text-transform: uppercase; letter-spacing: .5px; font-weight: 650; }
+  .queuebtn .value { font-family: var(--mono); font-size: 15px; white-space: nowrap; }
+  .metric-mem { order: 6; flex: 1 1 100%; }
+  .metric-swap { order: 7; flex: 1 1 100%; flex-direction: row; align-items: baseline; gap: 8px; }
+  .metric .label { font-size: 11.5px; }
+  .metric .value { font-size: 15px; }
+  .bar { min-width: 0; width: 100%; height: 9px; border-radius: 5px; }
+  .legend { font-size: 12.5px; gap: 4px 10px; }
+  .legend i { width: 9px; height: 9px; }
+  .pressure { font-size: 12.5px; padding: 2px 8px; }
+  svg.spark { display: none; }
+
+  /* Filter popup (reuses `.filters` cleanly on mobile). */
+  .filters { display: none; }
+  body[data-popup="filter"] .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 8px;
+    position: fixed; z-index: 4; left: 10px; right: 10px; top: calc(12px + env(safe-area-inset-top, 0px));
+    max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px)); overflow-y: auto;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px;
+    box-shadow: 0 12px 36px rgb(0 0 0 / .28); }
+  .fhead { display: flex; flex: 1 1 100%; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+  .fhead .ftitle { font-size: 15px; font-weight: 650; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
+  .fhead .fclear { margin-left: auto; border: 1px solid var(--line); background: var(--chip); color: var(--text);
+    border-radius: 8px; padding: 5px 12px; font: inherit; font-size: 14px; cursor: pointer; }
+  .fhead .fclear[hidden] { display: none; }
+  .fhead .sheet-close { margin-left: 4px; }
+  .fhead .fclear[hidden] + .sheet-close { margin-left: auto; }
+  .sheet-close { display: inline-flex; align-items: center; justify-content: center; margin-left: auto;
+    min-width: 36px; min-height: 36px; border: 0; background: none; color: var(--muted);
+    font-size: 24px; line-height: 1; cursor: pointer; padding: 0 6px; border-radius: 8px; }
+  .chip { min-height: 38px; padding: 6px 14px; border-radius: 19px; font-size: 15px; }
+  input.search { flex: 1 1 100%; font-size: 16px; min-width: 0; padding: 10px 12px; border-radius: 8px; }
+  .filters .spacer { display: none; }
+  .filters #clock { font-size: 13.5px; margin-right: auto; }
+  button.theme { min-height: 38px; padding: 6px 14px; font-size: 14.5px; border-radius: 8px; }
+
+  /* Quick-tap bar for Alerts / PRs / Tasks / Messages popups. */
+  .mobbar { display: flex; flex-wrap: wrap; gap: 8px;
+    padding: 10px max(10px, env(safe-area-inset-right, 0px)) 0 max(10px, env(safe-area-inset-left, 0px)); }
+  .mobpill { flex: 1 1 auto; min-height: 44px; padding: 8px 12px; display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px;
+    font: inherit; font-size: 15px; font-weight: 550; cursor: pointer; }
+  .mobpill[hidden] { display: none; }
+  .mobpill.on, .mobpill:active { border-color: var(--accent); color: var(--accent); }
+  .mobpill .pilln { font-family: var(--mono); font-size: 13.5px; color: var(--muted); background: var(--chip); border-radius: 8px; padding: 1px 7px; }
+  .mobpill.alert { border-color: color-mix(in srgb, var(--red) 45%, var(--line)); color: var(--red); background: color-mix(in srgb, var(--red) 8%, var(--panel)); }
+  .mobpill.alert .pilln { background: var(--red); color: #fff; font-weight: 650; }
+
+  /* Mobile main screen: show only the Team roster; every other section opens as a bottom sheet on tap. */
+  .layout { display: flex; flex-direction: column; gap: 12px;
+    padding: 10px max(10px, env(safe-area-inset-right, 0px)) calc(28px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px)); }
+  .layout > #area-top, .layout > main, #area-left, #area-right { display: contents; }
+  #area-top[hidden], #area-left[hidden], #area-right[hidden] { display: none; }
+
+  section { border-radius: 12px; }
+  section > h2 { font-size: 13.5px; padding: 12px 14px; gap: 4px 10px; align-items: center; }
+  section > h2 .count { font-size: 13.5px; }
+  section > h2 .extra { font-size: 13px; }
+  .empty { padding: 16px 14px; font-size: 15px; }
+  .err { padding: 6px 12px 0; font-size: 14px; }
+
+  /* Popup sheets (Queue, PRs, Tasks, Messages, Alerts). */
+  #sec-queue, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts { display: none; }
+  body[data-popup="queue"] #sec-queue,
+  body[data-popup="prs"] #sec-prs,
+  body[data-popup="tasks"] #sec-tasks,
+  body[data-popup="messages"] #sec-messages,
+  body[data-popup="alerts"] #sec-alerts {
+    display: flex; flex-direction: column; position: fixed; z-index: 4;
+    left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
+    border-radius: 16px 16px 0 0; border-bottom: 0; margin: 0; overflow: hidden;
+    box-shadow: 0 -8px 32px rgb(0 0 0 / .28); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  #sec-queue > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2 { flex: 0 0 auto; }
+  #sec-queue > h2 .extra { margin-left: 0; }
+  #sec-queue .workersbar { flex: 0 0 auto; padding: 10px 14px; gap: 8px; }
+  #sec-queue > .body, #sec-prs > #prs, #sec-tasks > #tasks, #sec-messages > #messages, #sec-alerts > #alerts {
+    flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
+  .wchip { font-size: 13.5px; padding: 5px 9px; line-height: 1.35; white-space: normal; }
+  .wtag { font-size: 12.5px; padding: 1px 6px; margin-left: 6px; }
+  table.jobs, table.jobs tbody { display: block; width: 100%; }
+  table.jobs td { padding: 0; }
+  table.jobs tr.job { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center;
+    gap: 6px 10px; padding: 12px 14px 4px; }
+  table.jobs tr.job:first-child { border-top: 0; }
+  table.jobs tr.job td:nth-child(4) { grid-row: 1; grid-column: 1; }
+  table.jobs tr.job td.who { grid-row: 1; grid-column: 2 / 4; width: auto; font-size: 16px; font-weight: 600; }
+  table.jobs tr.job td:nth-child(3) { grid-row: 1; grid-column: 4; font-size: 14px; }
+  table.jobs tr.job td.shardcell { grid-row: 2; grid-column: 1 / 3; display: flex; align-items: center; gap: 8px; }
+  table.jobs tr.job td:nth-child(1) { grid-row: 2; grid-column: 3; font-size: 14px; }
+  table.jobs tr.job td:nth-child(2) { grid-row: 2; grid-column: 4; font-size: 14px; }
+  .prio { font-size: 14px; }
+  .sbar { width: 76px; height: 8px; border-radius: 4px; }
+  .pn { font-size: 13.5px; }
+  .shardcell .sub { padding-left: 0; margin-top: 0; font-size: 13.5px; color: var(--muted); }
+  table.jobs tr.joblabel { display: block; padding: 2px 14px 12px; }
+  table.jobs tr.joblabel td:first-child { display: none; }
+  table.jobs tr.joblabel td.wrap { display: block; font-size: 15px; line-height: 1.4; }
+  table.jobs tr.detail { display: block; }
+  table.jobs tr.detail td { display: block; padding: 10px 14px 12px; font-size: 14px; }
+  .shards { grid-template-columns: 1fr; gap: 6px; font-size: 14px; margin-top: 6px; }
+
+  /* Pull requests: stacked by repo with big tappable badges. */
+  .prs { padding: 12px 14px; gap: 14px; }
+  .repo { flex-direction: column; gap: 8px; }
+  .repo .name { font-size: 13.5px; font-weight: 650; text-transform: uppercase; letter-spacing: .4px; min-width: 0; line-height: 1.3; }
+  .forest { gap: 10px 14px; overflow-x: auto; max-width: 100%; padding-bottom: 2px; }
+  .pr { font-size: 16px; line-height: 28px; padding: 4px 11px; border-radius: 7px; }
+  .hkids { gap: 8px; padding-left: 10px; }
+  .hkids::before { top: 19px; }
+  .hrow::before { top: 19px; }
+  .hrow::after { top: -8px; }
+  .hrow:first-child::after { top: 19px; }
+  .hrow:last-child::after { height: 27px; }
+
+  /* Team roster: large legible names and status lines. */
+  .tree { padding: 10px 14px 12px; }
+  .teamnode + .teamnode { margin-top: 12px; }
+  .team { font-size: 13px; padding: 4px 0 6px; }
+  .kids { padding-left: 4px; }
+  .kids > li { padding-left: 16px; }
+  .kids > li::before { height: 18px; }
+  .kids > li::after { top: 18px; }
+  .member { padding: 7px 0 9px; }
+  .member .line { flex-wrap: wrap; gap: 4px 8px; min-height: 26px; }
+  .member .name { font-size: 16.5px; }
+  .member .rolename, .member .cli, .member .age { font-size: 13.5px; }
+  .state i { width: 10px; height: 10px; }
+  .member .status { font-size: 15px; line-height: 1.45; margin-top: 4px; }
+  .stale { font-size: 13.5px; }
+
+  /* Tasks & Alerts: card-style rows with full-width title and status. */
+  .tasklist { padding: 8px 14px 12px; }
+  .task { padding: 10px 0; }
+  .task .line { flex-wrap: wrap; gap: 4px 8px; }
+  .task .num { font-size: 14px; }
+  .task .tstate { font-size: 14px; font-weight: 600; }
+  .task .age { font-size: 13.5px; padding-left: 0; }
+  .task .title { flex: 1 1 100%; order: 10; font-size: 16px; font-weight: 550; line-height: 1.4; margin-top: 2px; }
+  .task .akind { font-size: 15px; font-weight: 650; }
+  .tasklist .task .akind + .muted { font-size: 14.5px; }
+  .task .status { font-size: 15px; line-height: 1.45; padding-left: 0; margin-top: 4px; }
+
+  /* Messages: generous tap targets and readable Markdown. */
+  .msg { padding: 12px 14px; }
+  .msg .head { gap: 4px 8px; font-size: 14px; }
+  .msg .who { font-size: 15.5px; }
+  .msg .kind { font-size: 12.5px; padding: 1px 6px; }
+  .topic { font-size: 13px; }
+  .msg .subj { font-size: 16px; line-height: 1.4; margin-top: 4px; }
+  .msg .md { font-size: 15.5px; line-height: 1.5; padding: 10px 12px; margin-top: 8px; }
+  .md pre, .msg pre { font-size: 13px; }
+  .md table { font-size: 13.5px; }
+  .more { padding: 10px 14px; font-size: 14.5px; }
+
+  /* Mail full-screen panel & tap cards. */
+  #mail { top: 0; right: 0; left: 0; bottom: 0; width: 100%; height: 100dvh; border-radius: 0; border: 0;
+    padding-top: env(safe-area-inset-top, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+  #mail .mhead { font-size: 15px; padding: 10px 14px; gap: 8px; }
+  #mail .mhead .x { font-size: 24px; min-width: 36px; min-height: 36px; padding: 0 6px; }
+  #maillist .m { padding: 10px 14px; }
+  #maillist .m .head { font-size: 14px; }
+  #maillist .m .who { font-size: 15.5px; }
+  #maillist .m .act { font-size: 14px; padding: 2px 6px; }
+  #maillist .m .text { font-size: 15.5px; margin-top: 4px; }
+  #mail .reply { padding: 8px 14px; font-size: 14px; }
+  #mail form { padding: 10px 12px; gap: 8px; }
+  #mail textarea, #mail .mhead select { font-size: 16px; }
+  #mail form button { min-height: 44px; padding: 8px 16px; font-size: 15.5px; }
+  #mail form button.mic { min-width: 44px; padding: 8px 10px; }
+  #mailnote { padding: 0 14px 10px; font-size: 13.5px; }
+  #card { max-width: calc(100vw - 20px); max-height: 60dvh; font-size: 15px; line-height: 1.45; padding: 12px 14px; border-radius: 12px; }
+  #card .chead { font-size: 16px; margin-bottom: 6px; }
+  #card .kv { gap: 4px 12px; }
+  #card .hist { font-size: 13.5px; }
+}
+@media (hover: none) {
+  [data-card] { cursor: pointer; }
+}
 </style>
 </head>
 <body>
 <header>
   <h1>dasteam top</h1>
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
-  <div class="metric"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
-  <div class="metric"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
-  <div class="metric"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
+  <div class="metric metric-cpu"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
+  <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
+  <div class="metric metric-mem"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
+  <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
+  <div class="hactions">
+    <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter team or search">Filter <span class="fbadge" id="filterbadge"></span></button>
+    <button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
+  </div>
 </header>
-<div class="filters"><span id="chips" style="display:contents"></span>
+<div id="backdrop"></div>
+<nav class="mobbar" id="mobbar" aria-label="sections">
+  <button type="button" class="mobpill alert" id="alertsbtn" data-open-popup="alerts" hidden>Alerts <span class="pilln" id="alertsbtn-n"></span></button>
+  <button type="button" class="mobpill" id="prsbtn" data-open-popup="prs">PRs <span class="pilln" id="prsbtn-n"></span></button>
+  <button type="button" class="mobpill" id="tasksbtn" data-open-popup="tasks">Tasks <span class="pilln" id="tasksbtn-n"></span></button>
+  <button type="button" class="mobpill" id="msgsbtn" data-open-popup="messages">Messages <span class="pilln" id="msgsbtn-n"></span></button>
+</nav>
+<aside id="mail" hidden aria-label="mail to the team">
+  <div class="mhead"><span>as <b id="mailas"></b> to</span><select id="mailto" title="recipient"></select><span>of</span><select id="mailteam" title="team"></select>
+    <button class="x" id="mailclose" title="close (Esc)">×</button></div>
+  <div id="maillist"></div>
+  <div class="reply" id="mailreply" hidden><span id="mailreplytext"></span><button id="mailreplyx" title="cancel the reply">×</button></div>
+  <form id="mailform"><textarea id="maildraft" placeholder="Message (⌘/Ctrl+Enter sends)"></textarea><button type="button" id="mailmic" class="mic" hidden title="Dictate message" aria-label="Dictate message" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button type="submit" id="mailsend">Send</button></form>
+  <div id="mailnote"></div>
+</aside>
+<div class="filters" id="filters">
+  <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="fclear" id="filterclear" hidden>clear</button><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
+  <span id="chips" style="display:contents"></span>
   <input class="search" id="search" type="search" placeholder="filter…">
   <span class="spacer"></span><span class="muted" id="clock"></span>
   <button class="theme" id="theme" title="light / dark / system">theme</button></div>
 <div class="err" id="err"></div>
 <!-- Areas; `[web] layout` in config.toml places the sections in them (hidden: left out). -->
+<div class="layout">
 <div class="toprow col" id="area-top" hidden></div>
 <main>
   <div class="col" id="area-left">
     <section id="sec-team"><h2>Team <span class="count" id="rcount"></span></h2><div id="roster"></div></section>
-    <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span></h2><div id="prs"></div></section>
-    <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span></h2><div id="tasks"></div></section>
+    <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="prs"></div></section>
+    <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="tasks"></div></section>
   </div>
   <div class="col" id="area-right">
-    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span></h2><div class="body" id="jobs"></div></section>
-    <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span></h2><div id="alerts"></div></section>
-    <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span></h2><div id="messages"></div></section>
+    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></section>
+    <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="alerts"></div></section>
+    <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="messages"></div></section>
   </div>
 </main>
+</div>
 <div id="area-hidden" hidden></div>
 <div id="card"></div>
 <script>
@@ -237,6 +542,7 @@ try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopi
 
 // Settings from [web] in config.toml, sent with every snapshot.
 let applied = "";
+let layoutHas = new Set(["queue", "prs", "alerts", "tasks", "team", "messages"]);
 function applySettings(cfg) {
   if (!cfg) return;
   const key = JSON.stringify(cfg);
@@ -253,10 +559,17 @@ function applySettings(cfg) {
     box.replaceChildren(...names.map(n => { placed.add(n); return document.getElementById("sec-" + n); }));
     box.hidden = !names.length;
   }
+  layoutHas = placed;
   const hidden = document.getElementById("area-hidden");
   for (const n of ["queue", "prs", "alerts", "tasks", "team", "messages"]) if (!placed.has(n)) hidden.append(document.getElementById("sec-" + n));
   const left = document.getElementById("area-left"), right = document.getElementById("area-right");
   document.querySelector("main").classList.toggle("single", left.hidden || right.hidden);
+  document.getElementById("queuebtn").hidden = !placed.has("queue");
+  document.getElementById("prsbtn").hidden = !placed.has("prs");
+  document.getElementById("tasksbtn").hidden = !placed.has("tasks");
+  document.getElementById("msgsbtn").hidden = !placed.has("messages");
+  if (!placed.has("alerts")) document.getElementById("alertsbtn").hidden = true;
+  if (activePopup && activePopup !== "filter" && !placed.has(activePopup)) setPopup(null);
   setText("err", (cfg.errors || []).join(" · "));
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
 }
@@ -275,7 +588,19 @@ function el(tag, attrs, ...kids) {
   for (const [k, v] of Object.entries(attrs || {})) {
     if (v == null || v === false) continue;
     if (k === "class") e.className = v; else if (k === "text") e.textContent = v;
-    else if (k === "card") { e.dataset.card = v[0]; e._card = v[1]; e.addEventListener("mouseenter", () => armCard(e)); e.addEventListener("mouseleave", leaveCard); }
+    else if (k === "card") {
+      e.dataset.card = v[0]; e._card = v[1];
+      e.addEventListener("mouseenter", () => { if (!isTouch) armCard(e); });
+      e.addEventListener("mouseleave", () => { if (!isTouch) leaveCard(); });
+      if (tag !== "a") {
+        e.addEventListener("click", ev => {
+          if (!isTouch) return;
+          ev.stopPropagation();
+          if (card.box.classList.contains("on") && card.key === e.dataset.card) hideCard();
+          else showCard(e);
+        });
+      }
+    }
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
   }
   for (const k of kids.flat()) if (k != null) e.append(k.nodeType ? k : document.createTextNode(String(k)));
@@ -299,12 +624,16 @@ const rosterInTopic = r => !ui.topic || (r.topics || []).includes(ui.topic);
 function replace(id, ...nodes) { document.getElementById(id).replaceChildren(...nodes.flat().filter(n => n != null)); }
 function setText(id, t) { document.getElementById(id).textContent = t; }
 
-// Hover cards. An entry built with `card: [key, fn]` shows fn()'s nodes (or a promise of them)
-// after a short hover; the card stays while the pointer is on it, and follows the entry with the
-// same key when its section is redrawn.
+// Hover cards (desktop) / tap cards (touch). An entry built with `card: [key, fn]` shows fn()'s
+// nodes (or a promise of them); the card follows the entry with the same key on redraws.
+let isTouch = window.matchMedia && window.matchMedia("(hover: none)").matches;
+window.addEventListener("touchstart", () => { isTouch = true; }, { passive: true, once: true });
 const card = { box: document.getElementById("card"), anchor: null, key: null, timer: 0, over: false };
 card.box.addEventListener("mouseenter", () => { card.over = true; clearTimeout(card.timer); });
 card.box.addEventListener("mouseleave", () => { card.over = false; leaveCard(); });
+document.addEventListener("click", ev => {
+  if (card.box.classList.contains("on") && !card.box.contains(ev.target) && !(ev.target.closest && ev.target.closest("[data-card]"))) hideCard();
+});
 function armCard(e) {
   clearTimeout(card.timer);
   card.timer = setTimeout(() => showCard(e), card.box.classList.contains("on") ? 60 : 350);
@@ -389,7 +718,32 @@ function renderFilters(s) {
   for (const t of [...topics].sort()) chips.push(el("button", { class: "chip" + (ui.topic === t ? " on" : ""), text: t, onclick: () => setTopic(t) }));
   replace("chips", chips);
   setText("clock", s.clock + (s.timezone ? " " + s.timezone : ""));
+  const active = Boolean(ui.topic || ui.query);
+  document.getElementById("filterbtn").classList.toggle("on", active || activePopup === "filter");
+  setText("filterbadge", ui.topic ? ui.topic : (ui.query ? "1" : ""));
+  document.getElementById("filterclear").hidden = !active;
 }
+let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | null
+function setPopup(kind) {
+  activePopup = kind;
+  document.body.dataset.popup = kind || "";
+  document.getElementById("backdrop").classList.toggle("on", Boolean(kind));
+  for (const b of document.querySelectorAll("[data-open-popup]")) {
+    const k = b.dataset.openPopup;
+    b.classList.toggle("on", k === "filter" ? (Boolean(ui.topic || ui.query) || kind === "filter") : kind === k);
+  }
+  if (kind && mail.open) setMailOpen(false);
+}
+for (const b of document.querySelectorAll("[data-open-popup]")) {
+  b.addEventListener("click", () => { const k = b.dataset.openPopup; setPopup(activePopup === k ? null : k); });
+}
+for (const b of document.querySelectorAll(".sheet-close")) {
+  b.addEventListener("click", () => setPopup(null));
+}
+document.getElementById("filterclear").addEventListener("click", () => {
+  ui.query = ""; document.getElementById("search").value = ""; setTopic(null);
+});
+document.getElementById("backdrop").addEventListener("click", () => setPopup(null));
 document.getElementById("search").addEventListener("input", e => { ui.query = e.target.value.trim(); render(); });
 document.getElementById("theme").addEventListener("click", () => cycleTheme());
 function setTopic(t) { ui.topic = t; ownTopic = true; try { localStorage.setItem("dasteam-topic", t || ""); } catch (e) {} render(); }
@@ -404,12 +758,46 @@ function cycleTheme() {
 const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"], low: ["▽", "low priority"] };
 // One compact row per job: CPU, memory, age, priority, the shard bar (done | running | rest)
 // with the running count beside it and done/total under it, who, label.
+function jobWorkerBadge(j) {
+  const entries = Object.entries(j.workers || {});
+  if (!entries.length) return null;
+  const loc = j.local_running || 0;
+  const text = (entries.length === 1 && loc === 0)
+    ? `@${entries[0][0]}`
+    : entries.map(([w, n]) => n > 1 ? `@${w}×${n}` : `@${w}`).concat(loc ? [`loc×${loc}`] : []).join("+");
+  const title = entries.map(([w, n]) => `${n} shard${n === 1 ? "" : "s"} on ${w}`).concat(loc ? [`${loc} local`] : []).join(", ");
+  return el("span", { class: "wtag", title, text });
+}
+
 function renderJobs(s) {
-  const jobs = s.jobs.filter(j => inTopic(j.team) && matches(j.who, j.label, j.id, j.team));
+  const jobs = s.jobs.filter(j => inTopic(j.team) && matches(j.who, j.label, j.id, j.team, ...Object.keys(j.workers || {}).map(w => "@" + w)));
   replace("qcount", `${jobs.length} job${jobs.length === 1 ? "" : "s"} · `,
     el("span", { class: "green", title: "shards running", text: `▶${s.queue.running} running` }), " · ",
     el("span", { class: "yellow", title: "shards ready, waiting for room", text: `◷${s.queue.ready} waiting` }));
+  if (s.queue.running || s.queue.ready || jobs.length) {
+    replace("qbtnval",
+      el("span", { class: "green", text: `▶${s.queue.running}` }),
+      s.queue.ready ? [" · ", el("span", { class: "yellow", text: `◷${s.queue.ready}` })] : null,
+      !s.queue.running && !s.queue.ready ? el("span", { class: "muted", text: ` (${jobs.length})` }) : null);
+  } else {
+    replace("qbtnval", el("span", { class: "muted", text: "idle" }));
+  }
   setText("qextra", "");
+  const workers = s.queue.workers || [];
+  const qworkers = document.getElementById("qworkers");
+  qworkers.hidden = !workers.length;
+  if (workers.length) {
+    replace("qworkers", ...workers.map(w => {
+      const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
+      const tip = `worker ${w.name} (${w.containment || "remote"}, accepts ${(w.accepts || ["task"]).join(",")})` + (w.backpressure ? ` · backpressure: ${w.backpressure}` : "");
+      return el("span", { class: "wchip", title: tip },
+        el("span", { class: "wn", text: "@" + w.name }),
+        `${w.running || 0}r · ${(w.cpu_used || 0).toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
+        w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
+    }));
+  } else {
+    replace("qworkers");
+  }
   if (!jobs.length) return replace("jobs", el("div", { class: "empty", text: "no active jobs" }));
   const rows = [];
   for (const j of jobs) {
@@ -430,14 +818,16 @@ function renderJobs(s) {
             el("span", { class: "run", style: `width:${pct(j.running)}` })),
           j.running ? el("span", { class: "pn", text: "p" + j.running }) : null),
         el("div", { class: "sub", text: `${j.done}/${j.shards.length}` })),
-      el("td", { class: "who", text: j.who })));
+      el("td", { class: "who" }, j.who, jobWorkerBadge(j))));
     // The label underneath, small, from the priority column on.
     rows.push(el("tr", { class: "click joblabel", onclick: toggle }, el("td", { colspan: 3 }),
       el("td", { colspan: 3, class: "wrap" }, el("span", { card: jcard, text: j.label }))));
     if (open) {
       const shards = j.shards.map(sh => el("span", {},
         el("span", { class: { running: "green", failed: "red", ready: "yellow", done: "faint" }[sh.state] || "", text: sh.state.padEnd(8) }),
-        ` ${sh.shard_id}`, sh.peak_gib ? el("span", { class: "muted", text: ` ${gib(sh.peak_gib)}` }) : null));
+        ` ${sh.shard_id}`,
+        sh.worker ? el("span", { class: "wtag", text: "@" + sh.worker }) : null,
+        sh.peak_gib ? el("span", { class: "muted", text: ` ${gib(sh.peak_gib)}` }) : null));
       rows.push(el("tr", { class: "detail" }, el("td", { colspan: 6 },
         el("div", { class: "muted mono", text: `${j.id} · team ${j.team}` }), el("div", { class: "shards" }, shards))));
     }
@@ -449,18 +839,22 @@ function jobCard(j) {
   const by = {};
   for (const sh of j.shards) by[sh.state] = (by[sh.state] || 0) + 1;
   const failed = j.shards.filter(sh => sh.state === "failed" || sh.blocked_why);
+  const wEntries = Object.entries(j.workers || {});
+  const wStr = wEntries.length ? wEntries.map(([w, n]) => `@${w} (${n})`).concat(j.local_running ? [`local (${j.local_running})`] : []).join(", ") : null;
   return [el("div", { class: "chead", text: j.label }),
     kv([["job", j.id], ["by", j.who], ["team", j.team], ["priority", j.prio], ["submitted", when(j.created_at)],
         ["shards", Object.entries(by).map(([k, n]) => `${n} ${k}`).join(", ")],
+        ["workers", wStr],
         ["CPU", j.cpu_pct.toFixed(0) + "%"], ["memory", gib(j.mem_gib)]]),
     failed.length ? el("div", { class: "hist" }, failed.slice(0, 10).map(sh => el("div", {},
       el("span", { class: "num", text: sh.shard_id }), sh.blocked_why || `exit ${sh.exit_code}`))) : null];
 }
 function prCard(p) {
   const st = p.state || {};
+  const href = linkTo(p.url) === "graphite" ? graphite(p.url) : p.url;
   return [el("div", { class: "chead", text: `#${p.number} ${p.title}` }),
     kv([["state", [st.draft ? "draft" : "ready", st.failed ? "checks failed" : st.passed ? "checks passed" : st.pending ? "checks pending" : null].filter(Boolean).join(", ")],
-        ["stacked", st.stacked ? "on a PR not watched here" : null], ["watched by", p.agents.join(", ")], ["link", p.url]])];
+        ["stacked", st.stacked ? "on a PR not watched here" : null], ["watched by", p.agents.join(", ")], ["link", href]])];
 }
 function prBadge(p) {
   const st = p.state || {}, ci = st.failed ? ["✗", "red", "a required check failed"] : st.passed ? ["✓", "green", "required checks passed"]
@@ -488,6 +882,7 @@ function renderPRs(s) {
       el("div", { class: "forest" }, trees.map(prTree)));
   }).filter(Boolean);
   setText("prcount", n ? String(n) : "");
+  setText("prsbtn-n", n ? String(n) : "");
   replace("prs", repos.length ? el("div", { class: "prs" }, repos) : el("div", { class: "empty", text: "no watched pull requests" }));
 }
 
@@ -538,6 +933,9 @@ function renderRoster(s) {
 function renderAlerts(s) {
   const as = s.alerts.filter(a => (!a.topic || inTopic(a.topic)) && matches(a.kind, a.detail, a.agent));
   setText("acount", as.length ? String(as.length) : "");
+  setText("alertsbtn-n", as.length ? String(as.length) : "");
+  document.getElementById("alertsbtn").hidden = !as.length || !layoutHas.has("alerts");
+  if (!as.length && activePopup === "alerts") setPopup(null);
   document.getElementById("sec-alerts").classList.toggle("none", !as.length);  // no alerts: no section
   if (!as.length) return replace("alerts");
   const teams = new Map();
@@ -564,6 +962,7 @@ function renderTasks(s) {
   const ts = (s.tasks || []).filter(t => inTopic(t.topic) && matches(t.title, t.owner_disp, t.summary, t.state, t.pr))
     .sort((a, b) => rank(a.state) - rank(b.state) || (PRIO_RANK[a.priority] ?? 1) - (PRIO_RANK[b.priority] ?? 1) || a.id - b.id);
   setText("tcount", ts.length ? String(ts.length) : "");
+  setText("tasksbtn-n", ts.length ? String(ts.length) : "");
   if (!ts.length) return replace("tasks", el("div", { class: "empty", text: "no open tasks" }));
   const color = { in_progress: "green", blocked: "red", assigned: "yellow", acked: "cyan", backlog: "faint" };
   const teams = new Map();
@@ -599,6 +998,84 @@ function taskCard(t) {
       f.events.map(ev => el("div", {}, el("span", { class: "num", text: when(ev.at).split(" (")[0] }), el("b", { text: ev.actor }), " " + ev.change))) : null]);
 }
 
+// Markdown, the common subset agents write: headings, paragraphs (line breaks kept), lists,
+// code blocks and spans, quotes, tables, rules, emphasis, links. Returns elements, so a message
+// body never becomes markup.
+const MD_LIST = /^(\s*)([-*+]|\d+[.)])\s+(.*)$/;
+const MD_RULE = /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/;
+const MD_START = /^(\s*```|#{1,6}\s|\s*>|\s*([-*+]|\d+[.)])\s+|\s*(---|\*\*\*|___)\s*$)/;
+const mdCells = line => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(c => c.trim());
+function md(text) {
+  const lines = String(text).replace(/\r\n?/g, "\n").split("\n"), out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    let m;
+    if ((m = line.match(/^\s*(```+|~~~+)/))) {
+      const fence = m[1], code = [];
+      for (i++; i < lines.length && !lines[i].trim().startsWith(fence); i++) code.push(lines[i]);
+      i++;
+      out.push(el("pre", {}, el("code", { text: code.join("\n") })));
+    } else if ((m = line.match(/^(#{1,6})\s+(.*?)\s*#*\s*$/))) {
+      out.push(el("div", { class: "h h" + Math.min(m[1].length, 3) }, mdInline(m[2]))); i++;
+    } else if (/^\s*(---|\*\*\*|___)\s*$/.test(line)) {
+      out.push(el("hr")); i++;
+    } else if (/^\s*>/.test(line)) {
+      const q = [];
+      for (; i < lines.length && /^\s*>/.test(lines[i]); i++) q.push(lines[i].replace(/^\s*>\s?/, ""));
+      out.push(el("blockquote", {}, md(q.join("\n"))));
+    } else if (line.includes("|") && i + 1 < lines.length && MD_RULE.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+      const head = mdCells(line), rows = [];
+      for (i += 2; i < lines.length && lines[i].includes("|") && lines[i].trim(); i++) rows.push(mdCells(lines[i]));
+      out.push(el("table", {}, el("thead", {}, el("tr", {}, head.map(c => el("th", {}, mdInline(c))))),
+        el("tbody", {}, rows.map(r => el("tr", {}, head.map((_, k) => el("td", {}, mdInline(r[k] || ""))))))));
+    } else if (MD_LIST.test(line)) {
+      const items = [];
+      for (; i < lines.length; i++) {
+        const l = lines[i], lm = l.match(MD_LIST);
+        if (lm) items.push({ indent: lm[1].length, ordered: /\d/.test(lm[2]), text: lm[3] });
+        else if (l.trim() && /^\s+/.test(l) && items.length) items[items.length - 1].text += "\n" + l.trim();
+        else break;
+      }
+      for (let k = 0; k < items.length;) { const l = mdList(items, k); out.push(l.node); k = l.end; }
+    } else {
+      const para = [];
+      for (; i < lines.length && lines[i].trim() && !(para.length && MD_START.test(lines[i])); i++) para.push(lines[i]);
+      out.push(el("p", {}, mdInline(para.join("\n"))));
+    }
+  }
+  return out;
+}
+// Items at indent >= the first one's form a list (until the kind changes); deeper ones nest under the item before them.
+function mdList(items, start) {
+  const base = items[start].indent, list = el(items[start].ordered ? "ol" : "ul");
+  let i = start, last = null;
+  while (i < items.length && items[i].indent >= base) {
+    if (items[i].indent === base && items[i].ordered !== items[start].ordered) break;  // a new list
+    if (items[i].indent > base && last) { const sub = mdList(items, i); last.append(sub.node); i = sub.end; continue; }
+    last = el("li", {}, mdInline(items[i].text)); list.append(last); i++;
+  }
+  return { node: list, end: i };
+}
+const MD_INLINE = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|\*\*(?=\S)([\s\S]+?)\*\*|__(?=\S)([\s\S]+?)__|\*(?=[^\s*])([^*]+?)\*|(?<![\w])_(?=\S)([^_]+?)_(?![\w])|~~(?=\S)([\s\S]+?)~~|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>()]*[^\s<>().,;:!?'"])/g;
+function mdInline(text) {
+  const out = [];
+  let at = 0;
+  for (const m of text.matchAll(MD_INLINE)) {
+    if (m.index > at) out.push(text.slice(at, m.index));
+    if (m[1]) out.push(el("code", { text: m[2] }));
+    else if (m[3] || m[4]) out.push(el("strong", {}, mdInline(m[3] || m[4])));
+    else if (m[5] || m[6]) out.push(el("em", {}, mdInline(m[5] || m[6])));
+    else if (m[7]) out.push(el("s", {}, mdInline(m[7])));
+    else if (m[8]) out.push(el("a", { href: m[9], target: "_blank", rel: "noopener noreferrer" }, mdInline(m[8])));
+    else out.push(el("a", { href: m[10], target: "_blank", rel: "noopener noreferrer", text: m[10] }));
+    at = m.index + m[0].length;
+  }
+  if (at < text.length) out.push(text.slice(at));
+  return out;
+}
+
 async function loadFull(id) {
   if (ui.full.has(id)) return;
   ui.full.set(id, null);
@@ -610,6 +1087,7 @@ function renderMessages(s) {
   const all = s.messages.filter(m => inTopic(m.topic) && matches(m.subject, m.body, m.sender_disp, ...(m.to || []))).reverse();
   const ms = all.slice(0, LIST_MAX);
   setText("mcount", String(ms.length));
+  setText("msgsbtn-n", ms.length ? String(ms.length) : "");
   if (!ms.length) return replace("messages", el("div", { class: "empty", text: "no messages" }));
   replace("messages", ms.map(m => {
     const open = ui.openMsgs.has(m.id);
@@ -619,12 +1097,12 @@ function renderMessages(s) {
       const text = full ? full.body : (m.body || "") + (m.body_cut ? "\n…" : "");
       if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
       const arts = (full && full.artifacts) || [];
-      body = [text && text !== m.subject ? el("pre", { text }) : null,
+      body = [text && text !== m.subject ? el("div", { class: "md" }, md(text)) : null,
         arts.length ? el("div", { class: "muted mono" }, arts.map(a => el("div", { text: `artifact: ${a.resolved_path || a.path} (${a.size_bytes}B)` }))) : null];
     }
     const to = m.broadcast ? "*" : (m.to || []).join(", ");
     return el("div", { class: "msg" + (m.priority !== "normal" ? " urgent" : ""),
-        onclick: e => { if (e.target.closest("pre")) return; open ? ui.openMsgs.delete(m.id) : ui.openMsgs.add(m.id); render(); } },
+        onclick: e => { if (e.target.closest(".md")) return; open ? ui.openMsgs.delete(m.id) : ui.openMsgs.add(m.id); render(); } },
       el("div", { class: "head" },
         el("span", { class: "faint num", text: m.time }),
         el("span", { class: "who", text: m.sender_disp + (m.origin_topic ? "@" + m.origin_topic : "") }),
@@ -635,6 +1113,181 @@ function renderMessages(s) {
       el("div", { class: "subj", text: m.subject }), body);
   }), more(all.length - ms.length));
 }
+
+// Mail to the team: shown when [web] as names the person at the page. A message goes to the
+// managers of the chosen team, or, as a reply, to whoever wrote the message replied to.
+const mail = { open: false, team: null, to: "", replyTo: null, seen: null, sending: false };  // to "": the managers
+try { mail.open = sessionStorage.getItem("dasteam-mail-open") === "1"; } catch (e) {}
+try { const v = localStorage.getItem("dasteam-mail-seen"); if (v) mail.seen = +v; } catch (e) {}
+try { document.getElementById("maildraft").value = localStorage.getItem("dasteam-mail-draft") || ""; } catch (e) {}
+const mailTeams = s => {
+  const teams = new Set();
+  for (const r of s.roster) if (!r.parent) for (const t of r.topics || []) teams.add(t);
+  for (const m of s.mail.messages) teams.add(m.topic);
+  return [...teams].sort();
+};
+const incoming = s => s.mail.messages.filter(m => m.sender_disp.toLowerCase() !== s.mail.as.toLowerCase());
+function setMailOpen(open) {
+  if (open && activePopup) setPopup(null);
+  if (!open) stopDictation();
+  mail.open = open;
+  try { sessionStorage.setItem("dasteam-mail-open", open ? "1" : ""); } catch (e) {}
+  memo.mail = null; render();
+  if (open && !isTouch) document.getElementById("maildraft").focus();
+}
+function markSeen(s) {
+  const last = Math.max(0, ...incoming(s).map(m => m.id));
+  if (mail.seen === null || (mail.open && last > mail.seen)) {
+    mail.seen = last;
+    try { localStorage.setItem("dasteam-mail-seen", String(last)); } catch (e) {}
+  }
+}
+function setReply(m) {
+  mail.replyTo = m;
+  document.getElementById("mailto").disabled = !!m;
+  document.getElementById("mailreply").hidden = !m;
+  if (m) setText("mailreplytext", `↩ reply to ${m.sender_disp} on #${m.id}`);
+  document.getElementById("maildraft").focus();
+}
+function renderMail(s) {
+  const btn = document.getElementById("mailbtn"), box = document.getElementById("mail");
+  btn.hidden = !s.mail;
+  if (!s.mail) { box.hidden = true; return; }
+  markSeen(s);
+  const unseen = incoming(s).filter(m => m.id > mail.seen).length;
+  setText("mailbadge", unseen ? String(unseen) : "");
+  btn.classList.toggle("on", mail.open);
+  box.hidden = !mail.open;
+  if (!mail.open) return;
+  box.style.top = window.innerWidth <= 760 ? "" : (document.querySelector("header").getBoundingClientRect().bottom + 8) + "px";
+  setText("mailas", s.mail.as);
+  const teams = mailTeams(s);
+  if (!teams.includes(mail.team)) mail.team = teams.includes(ui.topic) ? ui.topic : (s.mail.messages.at(-1) || {}).topic || teams[0] || null;
+  replace("mailteam", teams.map(t => el("option", { value: t, text: t, selected: t === mail.team })));
+  const members = s.roster.filter(r => (r.topics || []).includes(mail.team) || (r.parent && s.roster.some(p => p.agent_key === r.parent && (p.topics || []).includes(mail.team))))
+    .map(r => r.agent).filter(a => a.toLowerCase() !== s.mail.as.toLowerCase());
+  if (mail.to && !members.includes(mail.to)) mail.to = "";
+  replace("mailto", el("option", { value: "", text: "managers", selected: !mail.to }),
+    members.map(a => el("option", { value: a, text: a, selected: a === mail.to })));
+  const list = document.getElementById("maillist");
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  const ms = s.mail.messages.filter(m => m.topic === mail.team || m.origin_topic === mail.team);
+  if (!ms.length) replace("maillist", el("div", { class: "empty", text: "no mail with this team yet" }));
+  else replace("maillist", ms.map(m => {
+    const mine = m.sender_disp.toLowerCase() === s.mail.as.toLowerCase();
+    const full = ui.full.get(m.id);
+    if (m.body_cut && !ui.full.has(m.id)) loadFull(m.id);
+    const text = full ? full.body : (m.body || m.subject) + (m.body_cut ? "\n…" : "");
+    return el("div", { class: "m" + (mine ? " mine" : "") },
+      el("div", { class: "head" },
+        el("span", { class: "faint num", text: m.time }),
+        el("span", { class: "who", text: mine ? "you" : m.sender_disp }),
+        el("span", { class: "muted", text: "→ " + (m.to || []).join(", ") }),
+        mine ? null : el("button", { class: "act", text: "reply", onclick: () => setReply(m) })),
+      el("div", { class: "text md" }, md(text)));
+  }));
+  if (atEnd || memo.mailTeam !== mail.team) list.scrollTop = list.scrollHeight;
+  memo.mailTeam = mail.team;
+}
+// Browser SpeechRecognition dictation into `#maildraft` (works on iOS/iPadOS/macOS Safari & Chrome over HTTPS/localhost).
+const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+const micBtn = document.getElementById("mailmic");
+const dict = { rec: null, active: false, base: "", finalText: "" };
+if (SpeechRec && micBtn) micBtn.hidden = false;
+function setMicUI(on) {
+  dict.active = on;
+  if (!micBtn) return;
+  micBtn.classList.toggle("rec", on);
+  micBtn.setAttribute("aria-pressed", on ? "true" : "false");
+  micBtn.title = on ? "Stop dictation" : "Dictate message";
+}
+function stopDictation() {
+  if (dict.rec) { try { dict.rec.stop(); } catch (e) {} dict.rec = null; }
+  setMicUI(false);
+}
+function toggleDictation() {
+  if (!SpeechRec) return;
+  const draft = document.getElementById("maildraft"), note = document.getElementById("mailnote");
+  if (dict.active) {
+    stopDictation();
+    if (note.textContent === "listening…") note.textContent = "";
+    return;
+  }
+  const rec = new SpeechRec();
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.lang = navigator.language || "en-US";
+  dict.rec = rec;
+  dict.base = draft.value;
+  dict.finalText = "";
+  const sep = dict.base && !/\s$/.test(dict.base) ? " " : "";
+  setMicUI(true);
+  note.className = ""; note.textContent = "listening…";
+  rec.onresult = ev => {
+    let fin = "", interim = "";
+    for (let i = 0; i < ev.results.length; i++) {
+      const t = ev.results[i][0].transcript;
+      if (ev.results[i].isFinal) fin += t;
+      else interim += t;
+    }
+    dict.finalText = fin;
+    const spoken = (fin + interim).trimStart();
+    draft.value = dict.base + (spoken ? sep + spoken : "");
+    draft.scrollTop = draft.scrollHeight;
+    try { localStorage.setItem("dasteam-mail-draft", draft.value); } catch (e) {}
+  };
+  rec.onerror = ev => {
+    if (ev.error !== "aborted" && ev.error !== "no-speech") {
+      note.className = "bad";
+      note.textContent = ev.error === "not-allowed" ? "microphone permission denied" : `dictation error: ${ev.error}`;
+    }
+    dict.rec = null; setMicUI(false);
+  };
+  rec.onend = () => {
+    if (dict.rec === rec) {
+      dict.rec = null; setMicUI(false);
+      if (note.textContent === "listening…") note.textContent = "";
+    }
+  };
+  try { rec.start(); } catch (e) {
+    note.className = "bad"; note.textContent = String(e.message || e);
+    dict.rec = null; setMicUI(false);
+  }
+}
+if (micBtn) micBtn.addEventListener("click", toggleDictation);
+
+async function sendMail() {
+  stopDictation();
+  const draft = document.getElementById("maildraft"), note = document.getElementById("mailnote");
+  const text = draft.value.trim();
+  if (!text || mail.sending || !snap || !snap.token) return;
+  mail.sending = true; document.getElementById("mailsend").disabled = true;
+  const req = mail.replyTo ? { text, reply_to: mail.replyTo.id } : { text, team: mail.team, to: mail.to || null };
+  try {
+    const r = await fetch("api/send", { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
+                                        body: JSON.stringify(req) });
+    const res = await r.json();
+    if (!r.ok) throw new Error(res.error || r.statusText);
+    draft.value = ""; try { localStorage.removeItem("dasteam-mail-draft"); } catch (e) {}
+    setReply(null);
+    note.className = ""; note.textContent = `sent #${res.id} to ${res.to.join(", ")}`;
+  } catch (e) { note.className = "bad"; note.textContent = String(e.message || e); }
+  mail.sending = false; document.getElementById("mailsend").disabled = false;
+}
+document.getElementById("mailbtn").addEventListener("click", () => setMailOpen(!mail.open));
+document.getElementById("mailclose").addEventListener("click", () => setMailOpen(false));
+document.getElementById("mailreplyx").addEventListener("click", () => setReply(null));
+document.getElementById("mailteam").addEventListener("change", e => { mail.team = e.target.value; mail.to = ""; setReply(null); memo.mail = null; render(); });
+document.getElementById("mailto").addEventListener("change", e => { mail.to = e.target.value; });
+document.getElementById("mailform").addEventListener("submit", e => { e.preventDefault(); sendMail(); });
+document.getElementById("maildraft").addEventListener("keydown", e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); sendMail(); } });
+document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") {
+    if (mail.open) setMailOpen(false);
+    else if (activePopup) setPopup(null);
+  }
+});
 
 function render() {
   if (!snap) return;
@@ -648,6 +1301,7 @@ function render() {
   section("alerts", [s.alerts, Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
+  section("mail", [s.mail, mail.open, mail.team, mail.seen], () => renderMail(s));
   followCard();
 }
 
@@ -662,9 +1316,12 @@ function accept(s) {
   render();
 }
 
+let activeES = null;
 function connect() {
+  if (activeES) { try { activeES.close(); } catch (e) {} activeES = null; }
   const live = document.getElementById("live");
   const es = new EventSource("api/events");
+  activeES = es;
   // The first event of a stream is a whole snapshot, later ones only the sections that changed.
   let first = true;
   es.onopen = () => { first = true; live.className = "live on"; setText("livetext", "live"); };
@@ -675,6 +1332,11 @@ function connect() {
   };
   es.onerror = () => { live.className = "live off"; setText("livetext", "reconnecting…"); };
 }
+// iOS Safari suspends EventSource when backgrounded; reconnect immediately on foreground resume.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") connect();
+});
+window.addEventListener("pageshow", ev => { if (ev.persisted) connect(); });
 connect();
 </script>
 </body>

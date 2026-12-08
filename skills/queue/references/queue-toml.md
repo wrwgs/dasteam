@@ -66,7 +66,7 @@ generator = "e2e"
 
 ## Rules & Contracts
 - **`${VAR}` interpolation**: works inside strings, arrays, and tables under `[defaults]`, `[nodes]`, and `[generators]`; unset variables fail fast at compile time.
-- **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after`, `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`), `inputs`, `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s; it does not lift the queue's 1800s ceiling per shard, which kills), `pools` (e.g. `{ gpu = 1 }`; `{ exclusive = 1 }` stops the machine and needs an architect's approval), `mem_cap_gib`, `env`, `label`.
+- **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after`, `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`), `inputs`, `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s; it does not lift the queue's 1800s ceiling per shard, which kills), `pools` (e.g. `{ gpu = 1 }`; `{ exclusive = 1 }` stops the machine and needs an architect's approval), `profile` (optional history profile name for resource learning), `mem_cap_gib`, `env`, `label`.
 - **Write-set safety**: two nodes whose `outputs` overlap must have a transitive `after` edge; concurrent overlapping writes are rejected at compile time.
 - **Memory**: never declare RAM guesses; `queue` learns private-memory bounds automatically from measured runs.
 - **Generator contract**: `queue` runs `cmd` in `cwd_base`, passing each `--param k=v` as both CLI flags `--<k> <v>` and env var `QUEUE_PARAM_<K>=<v>`. The script prints JSON to stdout as `{"shards": [...]}` (or a bare JSON list `[...]`). Generated shards with no `after` automatically depend on the generator's `after` nodes.
@@ -85,6 +85,15 @@ target_cpu = 1.00              # CPU budget as a fraction of the cores
 mem_reserve_gib = 8.0          # kept free at admission
 mem_kill_gib = 4.0             # headroom below this: the queue kills one of its shards
 max_shard_mem_cap_gib = 24.0
+# mem_limit_gib = 65           # kernel limit for all shards together (cgroups set up, `dasteam-cgroup-setup`);
+                               # admission keeps within it; shards never swap; sets memory.high cushion
+# cpu_limit_cores = 20.0       # hard kernel CPU quota (`cpu.max`) for all shards together; caps cpu_budget too
+# mem_cgroup_reserve_gib = 2.0 # cushion below mem_limit_gib for memory.high and admission
+# mem_pending_factor = 1.0     # uncommitted typical-growth multiplier (<1.0 under cgroup preemption)
+# mem_tail_k = 1.25            # quadrature tail multiplier in statistical memory admission
+# max_starts_per_tick = 4      # stagger cap on new shards launched per tick (0 = unlimited)
+# max_preemptions = 3          # re-queue budget for idempotent shards evicted under memory pressure
+# remote_dir = "/shared/.dasteam-remote" # shared dir for remote `queue worker` logs & QUEUE_OUT (outside DASTEAM_HOME)
 # job_cap = 8                  # unset: admission alone limits the running jobs
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
                                # memory (with what they run) as `services`; accounting only

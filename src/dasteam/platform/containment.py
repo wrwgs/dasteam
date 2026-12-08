@@ -1,4 +1,8 @@
-"""Cross-platform process containment & reaping: Linux cgroup v2 or POSIX process-group."""
+"""Cross-platform process containment & reaping: Linux cgroup v2 or POSIX process-group.
+
+cgroup v2 is used only where it is set up for dasteam and usable by this user, and the POSIX
+backend otherwise (see `CgroupV2Backend.detect`); `DASTEAM_CGROUP=off` forces the latter.
+"""
 
 from __future__ import annotations
 
@@ -12,6 +16,10 @@ from pathlib import Path
 from typing import Any
 
 from .metrics import GIB, named_tree_pids, proc_cpu_seconds, proc_private_gib
+
+CGROUP_MOUNT = Path("/sys/fs/cgroup")
+DELEGATED = "dasteam"  # <mount>/dasteam: `ctl` holds the dispatchers (and services), `work/<queue>` a cgroup per shard
+CONTROLLERS = ("cpu", "memory", "pids")
 
 try:
     import psutil  # type: ignore
@@ -35,7 +43,9 @@ class ContainmentBackend:
     # backend neither counts nor kills it (or what it runs) as the shard's.
     shared_services: frozenset[str] = frozenset()
 
-    def create_unit(self, token: str, *, mem_cap_gib: float | None = None) -> dict[str, Any]:
+    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
+        """A unit for one shard attempt: `mem_cap_gib` caps its memory and `cores` (what it
+        declared) sets its share of the CPU when the machine is contended, where the backend can."""
         raise NotImplementedError
 
     def attach_current_process(self, unit: dict[str, Any]) -> None:
@@ -57,45 +67,279 @@ class ContainmentBackend:
     def cleanup_unit(self, unit: dict[str, Any]) -> None:
         pass
 
+    def protected_cpu_s(self) -> float | None:
+        """CPU seconds used so far by the processes the kernel prefers to the queue's shards
+        (cgroups weighted above the queue's), or None where nothing protects them: the queue
+        then leaves CPU for whatever runs beside it."""
+        return None
+
+    def queue_mem_room_gib(self) -> float | None:
+        """Memory left under the kernel's limit for all the queue's shards together, or None
+        where there is no such limit."""
+        return None
+
+    def queue_mem_priv_gib(self) -> float | None:
+        """Current private memory of all this queue's shards from cgroup accounting, or None."""
+        return None
+
+    def queue_mem_pressure(self) -> dict[str, float] | None:
+        """Cgroup v2 memory PSI (`some10`, `full10` percentages), or None where unavailable."""
+        return None
+
+    def queue_reclaim_stats(self) -> dict[str, int] | None:
+        """Cumulative cgroup reclaim/thrash counters (`pgscan_direct`, `refault_file`, `high`, `max`), or None."""
+        return None
+
+    def queue_cpu_throttled_s(self) -> float | None:
+        """Cumulative CPU seconds throttled by `cpu.max` on this queue's cgroup, or None."""
+        return None
+
+    def unit_oom_events(self, unit: dict[str, Any]) -> tuple[bool, bool]:
+        """Return `(unit_oom, oom_killed)` read from cgroup `memory.events` before cleanup:
+        `unit_oom` is True if this unit's own `memory.max` fired (`oom > 0`); `oom_killed` is
+        True if any process in the unit was OOM-killed (`oom_kill > 0` or `oom_group_kill > 0`)."""
+        return (False, False)
+
+    def unit_oom_killed(self, unit: dict[str, Any]) -> bool:
+        """True if the kernel OOM-killed processes in `unit` (read before `cleanup_unit`)."""
+        return self.unit_oom_events(unit)[1]
+
+    def cgroup_mem_breakdown(self) -> dict[str, float] | None:
+        """Private memory (GiB) of `init`, `ctl`, and `work/<queue>` cgroups, or None."""
+        return None
+
 
 class CgroupV2Backend(ContainmentBackend):
-    """Linux cgroup v2 per-attempt containment (exact memory, kernel OOM cap, zero-escape kill)."""
+    """Linux cgroup v2 per-attempt containment: exact memory, a kernel memory cap, a CPU share by
+    declared cores (`cpu.weight`: a shard may use idle cores, and under contention gets CPU in
+    proportion to what it declared), and a kill that nothing escapes.
+
+    It needs the cgroup `<mount>/dasteam` delegated to this user, with the cpu, memory and pids
+    controllers, and permission to move this process into it (`detect`). Each queue's shards
+    share `dasteam/work/<queue>`, which holds the queue's memory limit; no shard swaps."""
 
     name = "cgroupv2"
 
     def __init__(self, root: Path) -> None:
-        self.root = root
+        self.root = root  # <mount>/dasteam/work/<queue>: the shards' cgroups
+        self.top = next((p for p in (root, *root.parents) if p.name == DELEGATED), root.parent)
+        self.services = self.top / "ctl"  # where shared services started by a shard are moved
+        self.mem_limit_gib: float | None = None
+        self.cpu_limit_cores: float | None = None
+
+    def protected_cpu_s(self) -> float | None:
+        """The usage of `dasteam`'s sibling cgroups weighted above it (`init`, with the agents,
+        after `dasteam-cgroup-setup`): under contention the kernel gives them their CPU first,
+        so the queue need not hold CPU back for them."""
+        top = self.top
+        try:
+            own = int((top / "cpu.weight").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        total, any_protected = 0.0, False
+        for sib in top.parent.iterdir():
+            if sib == top or not (sib / "cpu.weight").is_file():
+                continue
+            try:
+                if int((sib / "cpu.weight").read_text(encoding="utf-8")) <= own:
+                    continue
+                for ln in (sib / "cpu.stat").read_text(encoding="utf-8").splitlines():
+                    if ln.startswith("usage_usec "):
+                        total += int(ln.split()[1]) / 1_000_000.0
+                        any_protected = True
+            except (OSError, ValueError):
+                continue
+        return total if any_protected else None
 
     @classmethod
-    def detect(cls) -> CgroupV2Backend | None:
-        if sys.platform != "linux":
+    def detect(
+        cls,
+        mount: Path = CGROUP_MOUNT,
+        *,
+        queue: str = "default",
+        mem_limit_gib: float | None = None,
+        mem_high_margin_gib: float = 2.0,
+        cpu_limit_cores: float | None = None,
+    ) -> CgroupV2Backend | None:
+        """The backend for `queue` when `mount/dasteam` is set up and usable here, else None.
+        Moves this process (a dispatcher) into `dasteam/ctl`: its shards' cgroups go under
+        `dasteam/work/<queue>`, and a process can move them there only from inside `dasteam`.
+        `mem_limit_gib` caps the queue's shards together (None: no cap), without swap."""
+        if sys.platform != "linux" or os.environ.get("DASTEAM_CGROUP", "").lower() in ("off", "0", "false"):
             return None
-        cg_base = Path("/sys/fs/cgroup")
-        if not (cg_base / "cgroup.controllers").is_file():
-            return None
-        # Find current process's cgroup path
-        rel = ""
+        top = mount / DELEGATED
+        ctl, work = top / "ctl", top / "work"
         try:
-            for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
-                parts = line.split(":", 2)
-                if len(parts) == 3 and parts[0] == "0":
-                    rel = parts[2].lstrip("/")
-                    break
-        except OSError:
-            return None
-        parent = cg_base / rel if rel else cg_base
-        work_root = parent / "dasteam-work"
-        try:
-            work_root.mkdir(exist_ok=True)
-            probe = work_root / f".probe-{os.getpid()}"
+            if not (mount / "cgroup.controllers").is_file() or not top.is_dir():
+                return None
+            ctl.mkdir(exist_ok=True)
+            work.mkdir(exist_ok=True)
+            if not set(CONTROLLERS) <= set((work / "cgroup.controllers").read_text(encoding="utf-8").split()):
+                return None  # not delegated with the controllers: no caps or shares possible
+            qdir = work / "".join(c if c.isalnum() or c in "-_." else "_" for c in queue)
+            for d in (work, qdir):
+                d.mkdir(exist_ok=True)
+                enabled = set((d / "cgroup.subtree_control").read_text(encoding="utf-8").split())
+                if not set(CONTROLLERS) <= enabled:
+                    (d / "cgroup.subtree_control").write_text(" ".join(f"+{c}" for c in CONTROLLERS), encoding="utf-8")
+            if not _own_cgroup(mount).is_relative_to(top):
+                (ctl / "cgroup.procs").write_text(str(os.getpid()), encoding="utf-8")
+            probe = qdir / f".probe-{os.getpid()}"
             probe.mkdir(exist_ok=True)
-            probe.rmdir()
-            # Verify memory controller can be delegated if possible
-            return cls(work_root)
+            try:
+                usable = (probe / "cpu.weight").is_file() and (probe / "memory.max").is_file()
+            finally:
+                probe.rmdir()
+            if not usable:
+                return None
+            backend = cls(qdir)
+            backend.set_mem_limit(mem_limit_gib, high_margin_gib=mem_high_margin_gib)
+            backend.set_cpu_limit(cpu_limit_cores)
+            return backend
         except OSError:
             return None
 
-    def create_unit(self, token: str, *, mem_cap_gib: float | None = None) -> dict[str, Any]:
+    def set_mem_limit(self, gib: float | None, *, high_margin_gib: float = 2.0) -> None:
+        """Cap the memory of all this queue's shards together (None: no cap), without swap.
+        Also sets `memory.high` (`gib - min(high_margin_gib, 2.0)`) as a clean-cache reclaim
+        cushion close to `memory.max` (keeping wider `high_margin_gib` for admission headroom)."""
+        (self.root / "memory.max").write_text(str(int(gib * GIB)) if gib else "max", encoding="utf-8")
+        try:
+            eff_margin = min(float(high_margin_gib), 2.0)
+            if gib and eff_margin > 0 and gib > eff_margin:
+                (self.root / "memory.high").write_text(str(int((gib - eff_margin) * GIB)), encoding="utf-8")
+            else:
+                (self.root / "memory.high").write_text("max", encoding="utf-8")
+        except OSError:
+            pass
+        _no_swap(self.root)
+        self.mem_limit_gib = gib
+
+    def set_cpu_limit(self, cores: float | None) -> None:
+        """Hard kernel CPU quota for all this queue's shards together (`cpu.max`, 100ms period; None: unlimited)."""
+        period = 100_000
+        try:
+            if cores and cores > 0:
+                quota = max(1000, int(round(float(cores) * period)))
+                (self.root / "cpu.max").write_text(f"{quota} {period}", encoding="utf-8")
+                self.cpu_limit_cores = float(cores)
+            else:
+                (self.root / "cpu.max").write_text(f"max {period}", encoding="utf-8")
+                self.cpu_limit_cores = None
+        except OSError:
+            self.cpu_limit_cores = None
+
+    def queue_mem_priv_gib(self) -> float | None:
+        try:
+            return _private_gib(self.root)
+        except (OSError, ValueError):
+            return None
+
+    def queue_mem_room_gib(self) -> float | None:
+        """Room under `mem_limit_gib` against working-set memory (`anon + shmem + file_mapped + swap`).
+        Mapped binaries/libraries/data files cannot be evicted without refault thrashing."""
+        if not self.mem_limit_gib:
+            return None
+        try:
+            ws = _working_set_gib(self.root)
+        except (OSError, ValueError):
+            return None
+        return max(0.0, self.mem_limit_gib - ws)
+
+    def queue_reclaim_stats(self) -> dict[str, int] | None:
+        out: dict[str, int] = {}
+        try:
+            for ln in (self.root / "memory.stat").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if len(parts) >= 2:
+                    if parts[0] == "pgscan_direct":
+                        out["pgscan_direct"] = int(parts[1])
+                    elif parts[0] == "workingset_refault_file":
+                        out["refault_file"] = int(parts[1])
+        except (OSError, ValueError):
+            pass
+        try:
+            for ln in (self.root / "memory.events").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0] in ("high", "max"):
+                    out[parts[0]] = int(parts[1])
+        except (OSError, ValueError):
+            pass
+        return out or None
+
+    def queue_cpu_throttled_s(self) -> float | None:
+        try:
+            for ln in (self.root / "cpu.stat").read_text(encoding="utf-8").splitlines():
+                if ln.startswith("throttled_usec "):
+                    return int(ln.split()[1]) / 1_000_000.0
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def queue_mem_pressure(self) -> dict[str, float] | None:
+        """Parse cgroup v2 `memory.pressure` for 10s PSI averages (`some10`, `full10`) and
+        cumulative stall microseconds (`full_total`)."""
+        try:
+            text = (self.root / "memory.pressure").read_text(encoding="utf-8")
+        except OSError:
+            return None
+        out: dict[str, float] = {}
+        for ln in text.splitlines():
+            parts = ln.split()
+            if not parts or parts[0] not in ("some", "full"):
+                continue
+            for tok in parts[1:]:
+                if tok.startswith("avg10="):
+                    try:
+                        out[f"{parts[0]}10"] = round(float(tok.split("=", 1)[1]), 2)
+                    except ValueError:
+                        pass
+                elif parts[0] == "full" and tok.startswith("total="):
+                    try:
+                        out["full_total"] = float(tok.split("=", 1)[1])
+                    except ValueError:
+                        pass
+        return out or None
+
+    def unit_oom_events(self, unit: dict[str, Any]) -> tuple[bool, bool]:
+        cg = unit.get("cgroup")
+        if not cg:
+            return (False, False)
+        try:
+            text = (Path(cg) / "memory.events").read_text(encoding="utf-8")
+        except OSError:
+            return (False, False)
+        unit_oom = False
+        oom_killed = False
+        for ln in text.splitlines():
+            parts = ln.split()
+            if len(parts) < 2:
+                continue
+            try:
+                val = int(parts[1])
+            except ValueError:
+                continue
+            if parts[0] == "oom" and val > 0:
+                unit_oom = True
+            elif parts[0] in ("oom_kill", "oom_group_kill") and val > 0:
+                oom_killed = True
+        return (unit_oom, oom_killed)
+
+    def cgroup_mem_breakdown(self) -> dict[str, float] | None:
+        out: dict[str, float] = {}
+        for key, path in (
+            ("init_priv", self.top.parent / "init"),
+            ("ctl_priv", self.services),
+            ("work_priv", self.root),
+        ):
+            try:
+                if (path / "memory.stat").is_file():
+                    out[key] = round(_private_gib(path), 2)
+            except (OSError, ValueError):
+                pass
+        return out or None
+
+    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
         safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in token)
         cg = self.root / f"att-{safe}"
         cg.mkdir(parents=True, exist_ok=True)
@@ -103,6 +347,12 @@ class CgroupV2Backend(ContainmentBackend):
             try:
                 (cg / "memory.max").write_text(str(int(mem_cap_gib * GIB)), encoding="utf-8")
                 (cg / "memory.oom.group").write_text("1", encoding="utf-8")
+            except OSError:
+                pass
+        _no_swap(cg)
+        if cores is not None and cores > 0:
+            try:  # the default weight, 100, is one core's share
+                (cg / "cpu.weight").write_text(str(max(1, min(10000, round(100 * cores)))), encoding="utf-8")
             except OSError:
                 pass
         return {"backend": self.name, "token": token, "cgroup": str(cg)}
@@ -116,18 +366,31 @@ class CgroupV2Backend(ContainmentBackend):
         except OSError:
             pass
 
+    def _pids(self, cg: Path) -> list[int]:
+        try:
+            return [int(ln) for ln in (cg / "cgroup.procs").read_text(encoding="utf-8").split() if ln.isdigit()]
+        except OSError:
+            return []
+
+    def _release_shared_services(self, cg: Path, pids: list[int], pgid: int | None) -> list[int]:
+        """Move shared services (see ContainmentBackend.shared_services) the shard started out of
+        its cgroup, into `ctl`, so its end neither counts nor kills them; the shard's own clients
+        of the same name stay (they run in its process group)."""
+        if not self.shared_services or not pids:
+            return pids
+        shared = named_tree_pids(set(self.shared_services), exclude_pgids={pgid} if pgid else set()) & set(pids)
+        for p in shared:
+            try:
+                (self.services / "cgroup.procs").write_text(str(p), encoding="utf-8")
+            except OSError:
+                pass
+        return [p for p in pids if p not in shared] if shared else pids
+
     def unit_stats(self, unit: dict[str, Any], *, pid: int | None = None, pgid: int | None = None) -> UnitStats:
         cg = Path(unit["cgroup"])
-        pids: list[int] = []
+        pids = self._release_shared_services(cg, self._pids(cg), pgid)
         try:
-            for ln in (cg / "cgroup.procs").read_text(encoding="utf-8").splitlines():
-                if ln.strip().isdigit():
-                    pids.append(int(ln.strip()))
-        except OSError:
-            pass
-        mem_gib = 0.0
-        try:
-            mem_gib = int((cg / "memory.current").read_text(encoding="utf-8").strip()) / GIB
+            mem_gib = _private_gib(cg)
         except (OSError, ValueError):
             mem_gib = sum(proc_private_gib(p) for p in pids)
         cpu_s = 0.0
@@ -149,7 +412,7 @@ class CgroupV2Backend(ContainmentBackend):
         grace_s: float = 10.0,
     ) -> None:
         cg = Path(unit["cgroup"])
-        stats = self.unit_stats(unit)
+        stats = self.unit_stats(unit, pid=pid, pgid=pgid)
         for p in stats.pids:
             try:
                 os.kill(p, signal.SIGTERM)
@@ -187,7 +450,7 @@ class PosixPgidBackend(ContainmentBackend):
 
     name = "posix"
 
-    def create_unit(self, token: str, *, mem_cap_gib: float | None = None) -> dict[str, Any]:
+    def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
         return {"backend": self.name, "token": token, "mem_cap_gib": mem_cap_gib}
 
     def _descendants(self, root_pid: int | None, pgid: int | None, token: str | None) -> list[int]:
@@ -307,9 +570,70 @@ class PosixPgidBackend(ContainmentBackend):
                 pass
 
 
-def select_containment_backend(*, prefer_cgroup: bool = True) -> ContainmentBackend:
+def _private_gib(cg: Path) -> float:
+    """A cgroup's private memory, as the POSIX backend measures a process tree's: anonymous and
+    shared memory and swap, not the page cache that `memory.current` also counts."""
+    stat = dict(ln.split()[:2] for ln in (cg / "memory.stat").read_text(encoding="utf-8").splitlines() if " " in ln)
+    swap = cg / "memory.swap.current"
+    swap_b = int(swap.read_text(encoding="utf-8").strip()) if swap.is_file() else 0
+    return (int(stat.get("anon", 0)) + int(stat.get("shmem", 0)) + swap_b) / GIB
+
+
+def _working_set_gib(cg: Path) -> float:
+    """A queue cgroup's non-evictable working set: private memory plus `file_mapped` (executables,
+    shared libraries, and memory-mapped data files whose eviction triggers refault thrashing)."""
+    stat = dict(ln.split()[:2] for ln in (cg / "memory.stat").read_text(encoding="utf-8").splitlines() if " " in ln)
+    swap = cg / "memory.swap.current"
+    swap_b = int(swap.read_text(encoding="utf-8").strip()) if swap.is_file() else 0
+    return (int(stat.get("anon", 0)) + int(stat.get("shmem", 0)) + int(stat.get("file_mapped", 0)) + swap_b) / GIB
+
+
+def _no_swap(cg: Path) -> None:
+    """No swap for the cgroup: at its memory limit it is stopped, not slowed to a crawl."""
+    try:
+        (cg / "memory.swap.max").write_text("0", encoding="utf-8")
+    except OSError:
+        pass  # no swap accounting: nothing to bar
+
+
+def _own_cgroup(mount: Path) -> Path:
+    """This process's cgroup directory (cgroup v2: the `0::` line, relative to the mount)."""
+    for line in Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0":
+            return mount / parts[2].lstrip("/")
+    return mount
+
+
+def backend_for_unit(unit: dict[str, Any], current: ContainmentBackend | None = None) -> ContainmentBackend:
+    """The backend that handles `unit`: the one that made it (`current` when it did). A shard
+    started before a dispatcher switched backends stays with the one it started under."""
+    if current is not None and unit.get("backend", "posix") == current.name:
+        return current
+    if unit.get("backend") == "cgroupv2" and unit.get("cgroup"):
+        backend: ContainmentBackend = CgroupV2Backend(Path(unit["cgroup"]).parent)
+    else:
+        backend = PosixPgidBackend()
+    if current is not None:
+        backend.shared_services = current.shared_services
+    return backend
+
+
+def select_containment_backend(
+    *,
+    prefer_cgroup: bool = True,
+    queue: str = "default",
+    mem_limit_gib: float | None = None,
+    mem_high_margin_gib: float = 2.0,
+    cpu_limit_cores: float | None = None,
+) -> ContainmentBackend:
     if prefer_cgroup:
-        cg = CgroupV2Backend.detect()
+        cg = CgroupV2Backend.detect(
+            queue=queue,
+            mem_limit_gib=mem_limit_gib,
+            mem_high_margin_gib=mem_high_margin_gib,
+            cpu_limit_cores=cpu_limit_cores,
+        )
         if cg is not None:
             return cg
     return PosixPgidBackend()

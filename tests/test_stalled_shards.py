@@ -19,6 +19,7 @@ from dasteam.tui.top import _mem_breakdown
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import LocalStore
 from dasteam.util import now_ts
+os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
 class TestStalledShards(unittest.TestCase):

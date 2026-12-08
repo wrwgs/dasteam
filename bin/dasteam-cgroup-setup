@@ -1,0 +1,75 @@
+#!/bin/sh
+# Set up cgroup v2 for the dasteam queue on Linux (a host, or a container with writable cgroups):
+#
+#   dasteam-cgroup-setup            # as the user who runs the dispatcher
+#
+# Moves every process of the cgroup root into `init` (a cgroup with processes cannot hand
+# controllers to child cgroups), enables the cpu, memory and pids controllers, weights the
+# agents (init) 4:1 above the queue's shards for CPU, and delegates `dasteam` to the user, with
+# permission to move their own processes there. A dispatcher started afterwards finds it, moves
+# itself into `dasteam/ctl` and runs each shard in a cgroup under `dasteam/work`; without it the
+# queue runs as before, with process groups.
+#
+# It changes nothing, and asks for no password, where there is nothing to do: not Linux, no
+# writable cgroup v2, or already set up. Otherwise it runs itself again with sudo. Needed again
+# after a container restart (the layout does not survive one); restart the dispatcher afterwards
+# (`dasteam_ctrl restart dispatcher`).
+set -eu
+
+cg=/sys/fs/cgroup
+controllers="cpu memory pids"
+agents_weight=400
+queue_weight=100
+
+skip() { echo "dasteam-cgroup-setup: $*; the queue uses process groups" >&2; exit 1; }
+
+[ "$(uname -s)" = Linux ] || skip "not Linux"
+[ -f "$cg/cgroup.controllers" ] || skip "no cgroup v2 at $cg"
+for c in $controllers; do
+  grep -qw "$c" "$cg/cgroup.controllers" || skip "the $c controller is not available in $cg"
+done
+opts=$(awk -v m="$cg" '$2 == m { print $4 }' /proc/mounts)
+case ",$opts," in *,ro,*) skip "$cg is mounted read-only (a container needs writable cgroups)" ;; esac
+
+if [ "$(id -u)" -ne 0 ]; then
+  # Already set up for this user: nothing to do.
+  if [ -O "$cg/dasteam" ] && [ -O "$cg/cgroup.procs" ] \
+     && [ "$(cat "$cg/init/cpu.weight" 2>/dev/null)" = "$agents_weight" ] \
+     && [ "$(cat "$cg/dasteam/cpu.weight" 2>/dev/null)" = "$queue_weight" ]; then
+    echo "cgroup v2 already set up for dasteam: $cg/dasteam"
+    exit 0
+  fi
+  exec sudo "$0" "$(id -un)"
+fi
+
+# As root (run again through sudo above, or by root for USER).
+user=${1:-${SUDO_USER:-}}
+[ -n "$user" ] || { echo "usage (as root): dasteam-cgroup-setup USER" >&2; exit 64; }
+
+# Every process of the root into init; processes keep starting, so repeat until none is left
+# (cgroup files report size 0, so test their content, not their size).
+mkdir -p "$cg/init"
+tries=0
+while [ -n "$(cat "$cg/cgroup.procs")" ] && [ "$tries" -lt 20 ]; do
+  while read -r pid; do
+    echo "$pid" > "$cg/init/cgroup.procs" 2>/dev/null || true
+  done < "$cg/cgroup.procs"
+  tries=$((tries + 1))
+done
+if [ -n "$(cat "$cg/cgroup.procs")" ]; then
+  echo "processes remain in the root cgroup: $(tr '\n' ' ' < "$cg/cgroup.procs")" >&2
+  exit 1
+fi
+
+plus=$(for c in $controllers; do printf '+%s ' "$c"; done)
+echo "$plus" > "$cg/cgroup.subtree_control"
+mkdir -p "$cg/dasteam"
+echo "$plus" > "$cg/dasteam/cgroup.subtree_control"
+# Under contention the agents (init) get CPU first and the shards share the rest; the dispatcher
+# then admits shards into CPU the agents use, which they take back when they need it.
+echo "$agents_weight" > "$cg/init/cpu.weight"
+echo "$queue_weight" > "$cg/dasteam/cpu.weight"
+chown "$user" "$cg/dasteam" "$cg/dasteam/cgroup.procs" "$cg/dasteam/cgroup.subtree_control" "$cg/dasteam/cgroup.threads"
+# Moving a process from init into dasteam needs write access to their common parent's list.
+chown "$user" "$cg/cgroup.procs"
+echo "cgroup v2 set up for dasteam: $cg/dasteam (delegated to $user; controllers: $controllers)"

@@ -42,9 +42,7 @@ class TestWeb(unittest.TestCase):
         threading.Thread(target=self.dash.run, daemon=True).start()
 
     def tearDown(self) -> None:
-        self.dash.stop.set()
-        with self.dash.cond:
-            self.dash.cond.notify_all()
+        self.dash.close()
         self.server.shutdown()
         self.server.server_close()
         self.store.close()
@@ -95,6 +93,9 @@ class TestWeb(unittest.TestCase):
         self.assertEqual(len(errors), 2)  # the unknown section and area
         ui, errors = ui_settings({"pr_links": "gitlab", "interval": "x"})
         self.assertEqual((ui["pr_links"], ui["interval"], len(errors)), ("github", 1.0, 2))
+        self.assertEqual(ui_settings({"as": "Wolf"})[0]["as"], "Wolf")
+        self.assertEqual(ui_settings({"as": "Wolf.web"})[0]["as"], None)  # not a sub-agent's name
+        self.assertEqual(ui_settings({"as": "no spaces"})[0]["as"], None)
 
     def test_settings_reach_the_page_and_reload(self) -> None:
         self.dash.next_payload(0, 5.0)
@@ -162,6 +163,96 @@ class TestWeb(unittest.TestCase):
             self.assertNotIn("messages", events[1])
         finally:
             conn.close()
+
+    def post(self, body: dict, token: str | None, origin: str | None = None) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Host": f"localhost:{self.port}", "Content-Type": "application/json"}
+        if token is not None:
+            headers["X-Dasteam-Token"] = token
+        if origin is not None:
+            headers["Origin"] = origin
+        try:
+            conn.request("POST", "/api/send", body=json.dumps(body), headers=headers)
+            r = conn.getresponse()
+            return r.status, json.loads(r.read() or b"{}")
+        finally:
+            conn.close()
+
+    def test_mail_from_the_page(self) -> None:
+        self.dash.next_payload(0, 5.0)
+        snap = json.loads(self.get("/api/snapshot")[1])
+        self.assertNotIn("token", snap)  # no [web] as: no mail dialog
+        self.assertEqual(self.post({"team": "t1", "text": "hi"}, token=self.dash.token)[0], 400)
+        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\nas = "Wolf"\n', encoding="utf-8")
+        os.utime(self.home / "config.toml", (time.time() + 5, time.time() + 5))
+        version, _ = self.dash.next_payload(self.dash.version, 5.0)
+        self.dash.next_payload(version, 5.0)
+        snap = json.loads(self.get("/api/snapshot")[1])
+        token = snap["token"]
+        self.assertEqual(snap["mail"], {"as": "Wolf", "messages": []})
+        # Another site cannot send: it has no token, and its Origin is not this server.
+        self.assertEqual(self.post({"team": "t1", "text": "hi"}, token=None)[0], 403)
+        self.assertEqual(self.post({"team": "t1", "text": "hi"}, token=token, origin="https://evil.example")[0], 403)
+        status, sent = self.post({"team": "t1", "text": "How is it going?\nDetails."}, token=token,
+                                 origin=f"http://localhost:{self.port}")
+        self.assertEqual((status, sent["topic"], sent["to"]), (200, "t1", ["Priam"]))  # the team's manager
+        [m] = self.store.read_messages([sent["id"]])
+        self.assertEqual((m["sender_disp"], m["subject"], m["body"]), ("Wolf", "How is it going?", "How is it going?\nDetails."))
+        answer = self.store.send_message(sender="Priam", topic="t1", to=["Wolf"], kind="note", body="fine", reply_to=m["id"])
+        self.dash.next_payload(self.dash.version, 5.0)
+        mail = json.loads(self.get("/api/snapshot")[1])["mail"]["messages"]
+        self.assertEqual([x["id"] for x in mail], [m["id"], answer["id"]])  # both ways, oldest first
+        status, sent = self.post({"text": "thanks", "reply_to": answer["id"]}, token=token)
+        self.assertEqual((status, sent["to"]), (200, ["Priam"]))  # a reply goes to who wrote
+        self.assertEqual(self.store.read_messages([sent["id"]])[0]["reply_to"], answer["id"])
+        self.assertEqual(self.post({"text": "again", "reply_to": m["id"]}, token=token)[0], 400)  # own message
+        self.store.join_session(session_id="h", agent="Hector", topics=["t1"])
+        status, sent = self.post({"team": "t1", "to": "Hector", "text": "a question"}, token=token)
+        self.assertEqual((status, sent["to"]), (200, ["Hector"]))  # a chosen member
+        self.store.create_topic("t2")
+        status, err = self.post({"team": "t2", "text": "anyone?"}, token=token)
+        self.assertEqual((status, err["error"]), (400, "team t2 has no manager"))
+        self.assertEqual(self.post({"team": "t1", "text": "  "}, token=token)[0], 400)
+
+    def test_pwa_assets_and_allowed_hosts(self) -> None:
+        self.dash.next_payload(0, 5.0)
+        st, body = self.get("/manifest.webmanifest")
+        self.assertEqual(st, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["display"], "standalone")
+
+        st, svg = self.get("/icon.svg")
+        self.assertEqual(st, 200)
+        self.assertIn(b"<svg", svg)
+
+        st, png = self.get("/apple-touch-icon.png")
+        self.assertEqual(st, 200)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Unlisted Tailscale host is rejected until [web] allowed_hosts allows it
+        self.assertEqual(self.get("/api/snapshot", host="mac1.tail99.ts.net")[0], 403)
+        (self.home / "config.toml").write_text(
+            '[web]\nlisten = "127.0.0.1:0"\nas = "Wolf"\nallowed_hosts = ["*.ts.net", "box.local"]\n',
+            encoding="utf-8",
+        )
+        os.utime(self.home / "config.toml", (time.time() + 10, time.time() + 10))
+        version, _ = self.dash.next_payload(self.dash.version, 5.0)
+        self.dash.next_payload(version, 5.0)
+
+        self.assertEqual(self.get("/api/snapshot", host="mac1.tail99.ts.net")[0], 200)
+        self.assertEqual(self.get("/api/snapshot", host="box.local")[0], 200)
+        self.assertEqual(self.get("/api/snapshot", host="ts.net")[0], 403)  # wildcard requires subdomain
+        self.assertEqual(self.get("/api/snapshot", host="evil.example")[0], 403)
+
+        # POST /api/send accepts Origin from an allowed Tailscale hostname
+        snap = json.loads(self.get("/api/snapshot")[1])
+        st, sent = self.post(
+            {"team": "t1", "text": "sent from iphone"},
+            token=snap["token"],
+            origin="https://mac1.tail99.ts.net",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sent["topic"], "t1")
 
 
 if __name__ == "__main__":

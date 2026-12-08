@@ -17,13 +17,14 @@ from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import cli as queue_cli
-from dasteam.queue.manifest import single_shard_manifest, validate_manifest
+from dasteam.queue.manifest import normalize_cmd_keys, single_shard_manifest, validate_manifest
 from dasteam.queue.scheduler import (
     MEMORY_KILL_EXIT,
     TIMEOUT_EXIT,
     Accounts,
     History,
     RunningShardView,
+    committed_mem_gib,
     extract_error_lines,
     pick_memory_victim,
     plan,
@@ -31,6 +32,7 @@ from dasteam.queue.scheduler import (
 )
 from dasteam.store.db import LocalStore
 from dasteam.util import StoreBusy, UsageError, now_ts
+os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
 def _pid_alive(pid: int) -> bool:
@@ -182,6 +184,69 @@ generator = "tests"
         )
         self.assertEqual([s["id"] for s in m_e2e["shards"]], ["a", "b", "run-smoke-1"])
         self.assertEqual(m_e2e["shards"][2]["after"], ["b"])
+
+    def test_normalize_cmd_keys_unwraps_shells_and_profile(self) -> None:
+        script_a = (
+            "set -e\n"
+            "export REPO_ROOT=/tmp/scratch/AgentA/repo\n"
+            "cd \"$REPO_ROOT\"\n"
+            "mkdir -p /tmp/scratch/AgentA/out\n"
+            "python3 /tmp/scratch/AgentA/_meta/runner.py suite-a mod_foo /tmp/scratch/AgentA/out/mod_foo"
+        )
+        script_b = (
+            "set -euo pipefail\n"
+            "export REPO_ROOT=/var/work/AgentB/repo\n"
+            "cd /var/work/AgentB/repo\n"
+            "python3 /var/work/AgentB/_meta/runner.py suite-a mod_foo /var/work/AgentB/out/mod_foo"
+        )
+        ex_a, fam_a = normalize_cmd_keys(["bash", "--norc", "--noprofile", "-c", script_a], "/a/myrepo")
+        ex_b, fam_b = normalize_cmd_keys(["bash", "-ec", script_b], "/b/myrepo")
+        self.assertEqual(ex_a, ex_b)
+        self.assertEqual(fam_a, "myrepo|python3:runner.py")
+        self.assertEqual(fam_a, fam_b)
+
+        # Shell-wrapped build gets its own family distinct from scripts
+        _, fam_build = normalize_cmd_keys(["bash", "-lc", "cd sub && cargo build --release"], "/a/myrepo")
+        _, fam_test = normalize_cmd_keys("cd sub && cargo test --workspace", "/a/myrepo")
+        self.assertEqual(fam_build, "myrepo|cargo:build")
+        self.assertEqual(fam_test, "myrepo|cargo:test")
+
+        # Explicit profile overrides heuristic family, scopes key_exact, and inherits from defaults
+        ex_p1, fam_p1 = normalize_cmd_keys(["bash", "-c", script_a], "/a/myrepo", profile="heavy-verify")
+        ex_p2, fam_p2 = normalize_cmd_keys(["bash", "-c", script_a], "/a/myrepo", profile="light-smoke")
+        self.assertEqual((fam_p1, fam_p2), ("profile:heavy-verify", "profile:light-smoke"))
+        self.assertNotEqual(ex_p1, ex_p2)  # distinct profiles never collide on key_exact
+
+        # Edge cases: script flags not mistaken for `bash -c`, quoted pipes, apostrophes in comments,
+        # wrapper flags (`timeout -s KILL 30`, `nice -n 10`, `exec`), attached `--flag=/abs/path`, python-only `-m`
+        ex_sh, fam_sh = normalize_cmd_keys(["bash", "scripts/run.sh", "-c", "release"], "/a/myrepo")
+        self.assertEqual(fam_sh, "myrepo|bash")
+        self.assertIn("run.sh", ex_sh)
+
+        ex_pipe, fam_pipe = normalize_cmd_keys(["bash", "-c", "# don't fail\npytest -m slow -k \"foo|bar\" --out=/tmp/a/x.json"], "/a/myrepo")
+        self.assertEqual(fam_pipe, "myrepo|pytest")  # `-m slow` not treated as python module
+        self.assertIn("foo|bar", ex_pipe)
+        self.assertIn("--out=x.json", ex_pipe)
+
+        ex_wrap, fam_wrap = normalize_cmd_keys(["timeout", "-s", "KILL", "30", "nice", "-n", "10", "exec", "python3", "-m", "my.mod"], "/a/myrepo")
+        self.assertEqual(fam_wrap, "myrepo|python3:my.mod")
+        self.assertTrue(ex_wrap.startswith("myrepo|python3 -m my.mod"))
+        norm, _ = validate_manifest(
+            {
+                "version": 2,
+                "workspace": str(self.ws),
+                "defaults": {"profile": "suite-a"},
+                "shards": [{"id": "s1", "cmd": ["true"]}],
+            },
+            check_paths=True,
+        )
+        self.assertEqual(norm["shards"][0]["profile"], "suite-a")
+        self.assertEqual(norm["shards"][0]["key_family"], "profile:suite-a")
+        with self.assertRaises(UsageError):
+            validate_manifest(
+                {"version": 2, "workspace": str(self.ws), "shards": [{"id": "s1", "cmd": ["true"], "profile": "   "}]},
+                check_paths=True,
+            )
 
     def test_verex_example_queue_toml_validates(self) -> None:
         example = Path(__file__).resolve().parents[1] / "examples" / "verex-queue.toml"
@@ -357,12 +422,13 @@ class TestSchedulerPolicies(unittest.TestCase):
 
     def test_aged_hold_blocks_only_what_would_delay_the_held_shard(self) -> None:
         now = now_ts()
-        # A shard far past its estimate writes /a; the oldest waiting shard needs /a too.
+        # A shard far past its estimate writes /a, with its timeout 100 s away; the oldest waiting
+        # shard needs /a too.
         running = [
             RunningShardView(
                 job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
                 writes=["/a"], pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=1.0,
-                started_at=now - 1800, expected_s=60.0,
+                started_at=now - 1800, expected_s=60.0, timeout_s=1900.0,
             )
         ]
 
@@ -402,6 +468,231 @@ class TestSchedulerPolicies(unittest.TestCase):
         )
         self.assertEqual(starts, [])
         self.assertEqual(why["other"], "aged-hold")
+
+    def test_overrunning_shards_do_not_stall_the_queue_behind_an_aged_hold(self) -> None:
+        now = now_ts()
+        # Two shards far past their estimates hold most of the memory, with no timeout; the oldest
+        # waiting shard needs more memory than is left.
+        running = [
+            RunningShardView(
+                job_id=f"r{i}", shard_id="s1", who="bob", team="default", prio="medium",
+                writes=[], pools={}, bound_gib=20.0, mem_gib=20.0, counted_cores=2.0,
+                started_at=now - 900, expected_s=150.0,
+            )
+            for i in (1, 2)
+        ]
+        self.assertEqual(running[0].remaining_s(now), 900.0)  # as long again as it has run
+        hist = History([
+            {"key_exact": "k|big", "key_family": "k|cmd", "anon_gib": 30.0, "mean_cores": 4.0, "wall_s": 60.0, "exit_code": 0},
+        ])
+
+        def _mk_job(jid: str, expected_s: float, age: float) -> dict:
+            return {
+                "id": jid, "who": jid, "team": "default", "prio": "medium", "state": "queued",
+                "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
+                "manifest": {"shards": [{
+                    "id": "s1", "cores": 1, "expected_s": expected_s, "writes": [], "pools": {},
+                    "key_exact": f"k|{jid}", "key_family": f"k|{jid}",
+                }]},
+                "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - age}],
+            }
+
+        pr = plan(
+            jobs=[_mk_job("big", 60.0, 1000), _mk_job("short", 120.0, 20), _mk_job("long", 5000.0, 20)],
+            running=running, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=30.0,
+            accounts=Accounts(), history=hist, cfg=QueueConfig(), now=now,
+        )
+        self.assertEqual(pr.aged_hold_for, ("big", "s1"))
+        self.assertEqual([s.job_id for s in pr.starts], ["short"])  # it ends long before memory frees
+        self.assertEqual({k[0]: v for k, v in pr.blocked_reasons.items()}, {"big": "mem", "long": "aged-hold"})
+
+    def test_admission_keeps_within_the_queues_memory_limit(self) -> None:
+        now = now_ts()
+        hist = History([
+            {"key_exact": "k|big", "key_family": "k|big", "anon_gib": 8.0, "mean_cores": 1.0, "wall_s": 60.0, "exit_code": 0},
+        ])
+        job = {
+            "id": "big", "who": "a", "team": "default", "prio": "medium", "state": "queued",
+            "created_at": now, "cancel_requested": False, "cancel_shards": [],
+            "manifest": {"shards": [{"id": "s1", "cores": 1, "expected_s": 60.0, "writes": [], "pools": {},
+                                     "key_exact": "k|big", "key_family": "k|big"}]},
+            "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now}],
+        }
+        running = [RunningShardView(job_id="r", shard_id="s1", who="b", team="default", prio="medium", writes=[],
+                                    pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=1.0, started_at=now, expected_s=60.0)]
+        def starts(room: float | None) -> list[str]:
+            pr = plan(jobs=[job], running=running, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=60.0,
+                      accounts=Accounts(), history=hist, cfg=QueueConfig(), now=now, queue_mem_room_gib=room)
+            return [s.job_id for s in pr.starts]
+        self.assertEqual(starts(None), ["big"])  # the host has room
+        self.assertEqual(starts(5.0), [])  # but not under the queue's limit
+        self.assertEqual(starts(30.0), ["big"])
+
+        # cpu_limit_cores caps plan().cpu_budget below target_cpu * cores_effective
+        pr_cpu = plan(
+            jobs=[job], running=[], cores_effective=30.0, outside_busy_cores=0.0, mem_headroom_gib=60.0,
+            accounts=Accounts(), history=hist, cfg=QueueConfig(target_cpu=0.85, cpu_limit_cores=20.0), now=now,
+        )
+        self.assertEqual(pr_cpu.cpu_budget, 20.0)
+
+    def test_statistical_admission_and_instant_crash_filtering(self) -> None:
+        now = now_ts()
+        # Instant non-OOM crashes (<2s, rc=1) do not dilute memory profile, while rc=3 mem kills do.
+        rows = [
+            {"key_exact": "k|a", "key_family": "k|f", "anon_gib": g, "mean_cores": 1.0, "wall_s": 30.0, "exit_code": 0}
+            for g in [4.0, 5.0, 5.0, 6.0, 6.0, 6.0, 8.0, 10.0, 10.0, 12.0]
+        ] + [
+            {"key_exact": "k|a", "key_family": "k|f", "anon_gib": 0.05, "mean_cores": 0.1, "wall_s": 0.2, "exit_code": 1}
+            for _ in range(10)
+        ]
+        h = History(rows)
+        typ, bound, src = h.mem_profile_gib("k|a", "k|f")
+        self.assertTrue(src.startswith("exact(10)"))
+        self.assertEqual(typ, 6.0)
+        self.assertEqual(bound, 12.0)  # p75=10.0 * 1.25 capped by max=12.0
+
+        # Single shard commitment never exceeds its own bound_gib even when tail_k > 1
+        c1, _, _ = committed_mem_gib([(0.0, 6.0, 12.0)], tail_k=1.25)
+        self.assertEqual(c1, 12.0)
+        # Multiple shards multiplex their tail in quadrature (< deterministic linear sum 72 GiB)
+        c6, typ6, tail6 = committed_mem_gib([(0.0, 6.0, 12.0)] * 6, tail_k=1.25)
+        self.assertEqual(typ6, 36.0)
+        self.assertLess(c6, 60.0)
+        self.assertGreater(c6, 48.0)
+
+        # Peak-to-mean duty cycle (`pending_factor < 1.0`) discounts uncommitted typical growth
+        c6_pf, typ6_pf, _ = committed_mem_gib([(0.0, 6.0, 12.0)] * 6, pending_factor=0.5, tail_k=0.5)
+        self.assertEqual(typ6_pf, 18.0)
+        self.assertLess(c6_pf, 26.0)
+
+        # Statistical admission admits a 4th shard where linear sum-of-bounds (4 * 12 = 48G) would block
+        running = [
+            RunningShardView(
+                job_id=f"r{i}", shard_id="s1", who="bob", team="default", prio="medium",
+                writes=[], pools={}, bound_gib=12.0, typical_gib=6.0, mem_gib=1.0,
+                counted_cores=1.0, started_at=now - 10, expected_s=60.0,
+            )
+            for i in range(3)
+        ]
+        job = {
+            "id": "j4", "who": "alice", "team": "default", "prio": "medium", "state": "queued",
+            "created_at": now, "cancel_requested": False, "cancel_shards": [],
+            "manifest": {"shards": [{
+                "id": "s1", "cores": 1, "expected_s": 60.0, "writes": [], "pools": {},
+                "key_exact": "k|a", "key_family": "k|f",
+            }]},
+            "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now}],
+        }
+        # Host headroom 44G - reserve 4G = 40G avail_room; 3 running + 1 new needs ~36G committed (< 40G)
+        pr = plan(
+            jobs=[job], running=running, cores_effective=16.0, outside_busy_cores=0.0,
+            mem_headroom_gib=44.0, accounts=Accounts(), history=h,
+            cfg=QueueConfig(mem_reserve_gib=4.0, mem_tail_k=1.25), now=now,
+        )
+        self.assertEqual([s.job_id for s in pr.starts], ["j4"])
+
+    def test_aged_hold_priority_scoping_unclamped_shadow_and_pacing(self) -> None:
+        now = now_ts()
+
+        def _mk_job(jid: str, prio: str, cores: int, age: float, expected_s: float = 600.0) -> dict:
+            return {
+                "id": jid, "who": jid, "team": "default", "prio": prio, "state": "queued",
+                "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
+                "manifest": {"shards": [{
+                    "id": "s1", "cores": cores, "expected_s": expected_s, "writes": [], "pools": {},
+                    "key_exact": f"k|{jid}", "key_family": f"k|{jid}",
+                }]},
+                "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - age}],
+            }
+
+        running = [
+            RunningShardView(
+                job_id="r1", shard_id="s1", who="bob", team="default", prio="medium",
+                writes=[], pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=8.0,
+                started_at=now - 10, expected_s=60.0,
+            )
+        ]
+        # A medium shard aged 200s (< 2 * aging_s=360s) does NOT hold; aged 400s DOES hold medium/low,
+        # but NEVER blocks a high-priority shard.
+        med_200 = _mk_job("med", "medium", 15, age=200)
+        med_400 = _mk_job("med", "medium", 15, age=400)
+        high_new = _mk_job("hi", "high", 2, age=5)
+        med_new = _mk_job("m2", "medium", 2, age=5)
+
+        pr1 = plan(
+            jobs=[med_200, med_new], running=running, cores_effective=16.0, outside_busy_cores=0.0,
+            mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now,
+        )
+        self.assertIsNone(pr1.aged_hold_for)
+        self.assertEqual([s.job_id for s in pr1.starts], ["m2"])
+
+        pr2 = plan(
+            jobs=[med_400, high_new, med_new], running=running, cores_effective=16.0, outside_busy_cores=0.0,
+            mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now,
+        )
+        self.assertEqual(pr2.aged_hold_for, ("med", "s1"))
+        self.assertEqual([s.job_id for s in pr2.starts], ["hi"])  # high bypasses medium hold
+        self.assertEqual(pr2.blocked_reasons[("m2", "s1")], "aged-hold")
+
+        # Unclamped shadow_time: when pending_claim exceeds avail_room (true room is negative),
+        # shadow_time must wait for BOTH running shards (not stop after the first).
+        oversub_running = [
+            RunningShardView(
+                job_id="r1", shard_id="s1", who="b", team="default", prio="medium",
+                writes=[], pools={}, bound_gib=15.0, typical_gib=15.0, mem_gib=1.0,
+                counted_cores=1.0, started_at=now - 10, expected_s=40.0,  # remaining 30s
+            ),
+            RunningShardView(
+                job_id="r2", shard_id="s1", who="b", team="default", prio="medium",
+                writes=[], pools={}, bound_gib=15.0, typical_gib=15.0, mem_gib=1.0,
+                counted_cores=1.0, started_at=now - 10, expected_s=210.0,  # remaining 200s
+            ),
+        ]
+        # avail_room = 20 - 8 = 12G; committed(r1,r2) = 28G (raw room = -16G).
+        # Held shard needs 10G. After r1 ends (t=30s): room=13G, committed(r2,held)=24G > 13G.
+        # Only after r2 ends (t=200s): room=14G >= 10G -> shadow_s == 200.0 (not 30.0!).
+        hist_big = History([
+            {"key_exact": "k|held", "key_family": "k|held", "anon_gib": 8.0, "mean_cores": 1.0, "wall_s": 60.0, "exit_code": 0},
+        ])
+        pr3 = plan(
+            jobs=[_mk_job("held", "high", 1, age=300)], running=oversub_running, cores_effective=16.0,
+            outside_busy_cores=0.0, mem_headroom_gib=20.0, accounts=Accounts(), history=hist_big,
+            cfg=QueueConfig(mem_reserve_gib=8.0), now=now,
+        )
+        self.assertEqual(pr3.aged_hold_for, ("held", "s1"))
+        self.assertEqual(pr3.shadow_s, 200.0)
+        self.assertLess(pr3.mem_room_raw_gib, 0.0)
+
+        # Start pacing: max_starts_per_tick limits launches per tick and marks unblocked remainders `pace`
+        # without overwriting real blockers (e.g., `pool:exclusive` or `writes`).
+        many = [_mk_job(f"j{i}", "medium", 1, age=10, expected_s=30.0) for i in range(6)]
+        excl_blocked = {
+            "id": "jexcl", "who": "jexcl", "team": "default", "prio": "high", "state": "queued",
+            "created_at": now - 10, "cancel_requested": False, "cancel_shards": [],
+            "manifest": {"shards": [{
+                "id": "s1", "cores": 1, "expected_s": 30.0, "writes": [], "pools": {"exclusive": 1},
+                "key_exact": "k|jexcl", "key_family": "k|jexcl",
+            }]},
+            "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - 10}],
+        }
+        pr4 = plan(
+            jobs=[*many, excl_blocked], running=[running[0]], cores_effective=32.0, outside_busy_cores=0.0,
+            mem_headroom_gib=128.0, accounts=Accounts(), history=History([]),
+            cfg=QueueConfig(max_starts_per_tick=4), now=now,
+        )
+        self.assertEqual(len(pr4.starts), 4)
+        self.assertEqual(pr4.blocked_reasons[("jexcl", "s1")], "pool:exclusive")  # not clobbered by pace
+        self.assertEqual(list(pr4.blocked_reasons.values()).count("pace"), 2)
+
+    def test_priority_aware_victim_selection_prefers_idempotent_and_low_prio(self) -> None:
+        # Without severe overshoot: lowest priority first, then idempotent, then newest
+        v = pick_memory_victim([
+            {"job_id": "hi", "shard_id": "s", "prio": "high", "mem_gib": 4.4, "bound_gib": 4.0, "started_at": 200, "idempotent": True},
+            {"job_id": "med_old", "shard_id": "s", "prio": "medium", "mem_gib": 3.0, "bound_gib": 4.0, "started_at": 50, "idempotent": True},
+            {"job_id": "med_new_nonidemp", "shard_id": "s", "prio": "medium", "mem_gib": 3.0, "bound_gib": 4.0, "started_at": 150, "idempotent": False},
+            {"job_id": "med_new_idemp", "shard_id": "s", "prio": "medium", "mem_gib": 3.0, "bound_gib": 4.0, "started_at": 120, "idempotent": True},
+        ])
+        self.assertEqual(v["job_id"], "med_new_idemp")
 
     def test_fair_share_exclusive_pool_and_jobcap_draining(self) -> None:
         cfg = QueueConfig(job_cap=2, target_cpu=1.0, mem_reserve_gib=4.0, pools={"exclusive": 1})
@@ -535,6 +826,12 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             finally:
                 disp._release_lock()
             self.assertEqual(store.get_job("job-ceiling")["shards"][0]["exit_code"], TIMEOUT_EXIT)
+            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+            [start] = [e for e in events if e["ev"] == "start"]
+            [end] = [e for e in events if e["ev"] == "end"]
+            self.assertEqual((start["job"], start["who"], start["backend"]), ("job-ceiling", "Alice", "posix"))
+            self.assertEqual((end["state"], end["exit"]), ("failed", TIMEOUT_EXIT))
+            self.assertTrue(all(e["t"] > 0 for e in events) and any(e["ev"] == "tick" for e in events))
 
     def test_admission_does_not_count_reclaimable_slab(self) -> None:
         # 48 GiB "available", 32 GiB of it reclaimable slab: headroom is 16 GiB. With a
@@ -570,6 +867,8 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 disp._release_lock()
             self.assertEqual((tick["started"], tick["mem_room_gib"], tick["mem_slab_gib"]), (0, 0.5, 32.0))
             self.assertEqual(store.get_job("job-slab")["shards"][0]["blocked_why"], "mem")
+            [ev] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+            self.assertEqual((ev["ev"], ev["waits"], ev["mem_room_gib"], ev["headroom_gib"]), ("tick", {"mem": 1}, 0.5, 16.0))
 
     def test_memory_kill_floor_does_not_count_reclaimable_slab(self) -> None:
         # A running shard; then 48 GiB "available" of which 46 GiB is reclaimable slab: headroom
@@ -629,6 +928,209 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             kills = [a for a in store.list_alerts(open_only=True) if a["kind"] == "mem_kill"]
             self.assertEqual(len(kills), 1)
             self.assertIn("headroom 2.0G < 4.0G", kills[0]["detail"])
+
+    def test_idempotent_shard_requeued_on_memory_pressure(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=3.0, mem_kill_gib=2.0, max_preemptions=1)
+            cfg.queues["testq"] = qcfg
+            store = LocalStore(cfg)
+            m, _ = validate_manifest(
+                {"version": 2, "workspace": str(ws), "shards": [
+                    {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                     "cores": 1, "idempotent": True}
+                ]},
+                queue_cfg=qcfg,
+            )
+            store.submit_job(
+                job_id="job-preempt", queue_name="testq", who="Alice", team="default", prio="medium",
+                label="preempt", manifest=m,
+            )
+            orig_ready_at = store.get_job("job-preempt")["shards"][0]["ready_at"]
+            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+            squeezed = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 1.5, 76.5, 0.0, 0.0, 0.0, "high", "b1", False)
+            current = [ample]
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: current[0])  # type: ignore[assignment]
+            disp._acquire_lock()
+            try:
+                import time
+
+                # 1st launch -> preempted -> re-queued cleanly (preserving ready_at, no mem_kill alert)
+                for _ in range(50):
+                    t = disp.tick()
+                    if t["started"] == 0 and t["running_shards"] == 1:
+                        break
+                    time.sleep(0.1)
+                current[0] = squeezed
+                t_preempt = disp.tick()
+                self.assertEqual(t_preempt["started"], 0)
+                sh = store.get_job("job-preempt")["shards"][0]
+                self.assertEqual(sh["state"], "ready")
+                self.assertEqual(sh["ready_at"], orig_ready_at)
+                self.assertEqual(sh["blocked_why"], "preempted")
+                # Truncated early-ramp preemption must NOT poison shard_history downward
+                self.assertEqual(store.load_shard_history(queue_name="testq"), [])
+                self.assertEqual([a for a in store.list_alerts(open_only=True) if a["kind"] == "mem_kill"], [])
+
+                # 2nd launch (after memory recovers) -> preempted again (exceeds max_preemptions=1) -> fails
+                current[0] = ample
+                for _ in range(50):
+                    t = disp.tick()
+                    if t["started"] == 0 and t["running_shards"] == 1:
+                        break
+                    time.sleep(0.1)
+                current[0] = squeezed
+                disp.tick()
+            finally:
+                disp._release_lock()
+            sh2 = store.get_job("job-preempt")["shards"][0]
+            self.assertEqual((sh2["state"], sh2["exit_code"]), ("failed", MEMORY_KILL_EXIT))
+            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+            self.assertTrue(any(e["ev"] == "preempt" and e["requeued"] is True for e in events))
+            self.assertTrue(any(e["ev"] == "kill" and e["reason"] == "host_floor" for e in events))
+            self.assertTrue(any(e["ev"] == "tick" and "committed_typ_gib" in e for e in events))
+
+    def test_cgroup_floor_hysteresis_and_psi_decay_no_double_evict(self) -> None:
+        from dasteam.platform.containment import PosixPgidBackend
+
+        class FakeCgroupContainment(PosixPgidBackend):
+            def __init__(self) -> None:
+                self.room: float | None = 20.0
+                self.psi: dict[str, float] | None = {"some10": 0.0, "full10": 0.0, "full_total": 100.0}
+
+            def queue_mem_room_gib(self) -> float | None:
+                return self.room
+
+            def queue_mem_pressure(self) -> dict[str, float] | None:
+                return dict(self.psi) if self.psi is not None else None
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            # Default mem_kill_gib=4.0 > mem_cgroup_reserve_gib=2.0: cgroup kill floor must still
+            # be strictly below mem_cgroup_reserve_gib (1.0G), so room=1.5G does NOT evict!
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=3.0, mem_kill_gib=4.0, mem_cgroup_reserve_gib=2.0)
+            cfg.queues["testq"] = qcfg
+            store = LocalStore(cfg)
+            m, _ = validate_manifest(
+                {"version": 2, "workspace": str(ws), "shards": [
+                    {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                     "cores": 1, "idempotent": True},
+                    {"id": "s2", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                     "cores": 1, "idempotent": True},
+                ]},
+                queue_cfg=qcfg,
+            )
+            store.submit_job(job_id="job-cg", queue_name="testq", who="Alice", team="default", prio="medium", label="cg", manifest=m)
+            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+            fake_cg = FakeCgroupContainment()
+            disp = Dispatcher(store, cfg, queue_name="testq", containment=fake_cg)
+            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: ample)  # type: ignore[assignment]
+            disp._acquire_lock()
+            try:
+                import time
+
+                for _ in range(50):
+                    t = disp.tick()
+                    if t["started"] == 0 and t["running_shards"] == 2:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(t["running_shards"], 2)
+
+                # Room = 1.5G (< mem_kill_gib 4.0G, but > cg_kill_floor 1.0G): must NOT evict!
+                fake_cg.room = 1.5
+                t_mid = disp.tick()
+                self.assertEqual(t_mid["running_shards"], 2)
+
+                # PSI spike with growing full_total near cgroup limit evicts 1 shard; next tick with
+                # decaying avg10 (still >= 10%) and unchanged full_total must NOT evict the 2nd shard!
+                fake_cg.psi = {"some10": 25.0, "full10": 18.0, "full_total": 500.0}
+                t_psi1 = disp.tick()
+                self.assertEqual(t_psi1["running_shards"], 1)
+                fake_cg.psi = {"some10": 15.0, "full10": 12.0, "full_total": 500.0}
+                t_psi2 = disp.tick()
+                self.assertEqual(t_psi2["running_shards"], 1)
+
+                # Room = 0.5G (< cg_kill_floor 1.0G): evicts the remaining shard cleanly
+                fake_cg.room = 0.5
+                t_floor = disp.tick()
+                self.assertEqual(t_floor["running_shards"], 0)
+            finally:
+                disp._release_lock()
+            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+            preempt_reasons = [e["reason"] for e in events if e["ev"] == "preempt"]
+            self.assertEqual(preempt_reasons, ["cgroup_psi", "cgroup_floor"])
+
+    def test_backpressure_pauses_admission_and_thread_hints_injected(self) -> None:
+        from dasteam.platform.containment import PosixPgidBackend
+
+        class FakePressureContainment(PosixPgidBackend):
+            def __init__(self) -> None:
+                self.throttled_s = 0.0
+                self.reclaim = {"pgscan_direct": 0, "refault_file": 0}
+
+            def queue_cpu_throttled_s(self) -> float | None:
+                return self.throttled_s
+
+            def queue_reclaim_stats(self) -> dict[str, int] | None:
+                return dict(self.reclaim)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            cfg.queues["testq"] = qcfg
+            store = LocalStore(cfg)
+            m, _ = validate_manifest(
+                {"version": 2, "workspace": str(ws), "shards": [
+                    {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "pass"],
+                     "cores": 3, "env": {"RAYON_NUM_THREADS": "7"}}
+                ]},
+                queue_cfg=qcfg,
+            )
+            store.submit_job(job_id="job-bp", queue_name="testq", who="Alice", team="default", prio="medium", label="bp", manifest=m)
+            swapping = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 10.0, 1.0, 12.0, "normal", "b1", False)
+            calm = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 10.0, 1.0, 0.0, "normal", "b1", False)
+            cur = [swapping]
+            fake = FakePressureContainment()
+            disp = Dispatcher(store, cfg, queue_name="testq", containment=fake)
+            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: cur[0])  # type: ignore[assignment]
+            disp._acquire_lock()
+            try:
+                import time
+
+                # 1. Active swap-out pauses admission with blocked_why = "swap_out"
+                t1 = disp.tick()
+                self.assertEqual(t1["started"], 0)
+                self.assertEqual(store.get_job("job-bp")["shards"][0]["blocked_why"], "swap_out")
+
+                # 2. Active cgroup CPU throttling pauses admission with blocked_why = "cpu_throttled"
+                cur[0] = calm
+                time.sleep(0.05)
+                fake.throttled_s = 10.0  # >> 0.5 core-equivalents throttled
+                t2 = disp.tick()
+                self.assertEqual(t2["started"], 0)
+                self.assertEqual(store.get_job("job-bp")["shards"][0]["blocked_why"], "cpu_throttled")
+
+                # 3. Once pressure clears, shard launches with default thread-count hints (preserving explicit override)
+                time.sleep(0.05)
+                t3 = disp.tick()
+                self.assertEqual(t3["started"], 1)
+                tok = json.loads(disp._attempt_paths("job-bp", "s1", 1)[0].read_text(encoding="utf-8"))
+                self.assertEqual(tok["env"]["CARGO_BUILD_JOBS"], "3")
+                self.assertEqual(tok["env"]["OMP_NUM_THREADS"], "3")
+                self.assertEqual(tok["env"]["TOKIO_WORKER_THREADS"], "3")
+                self.assertEqual(tok["env"]["RAYON_NUM_THREADS"], "7")  # explicit override preserved
+            finally:
+                disp._release_lock()
 
     def test_end_to_end_dag_timeout_and_msg_notify(self) -> None:
         with tempfile.TemporaryDirectory() as td:

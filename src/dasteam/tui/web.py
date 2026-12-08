@@ -1,10 +1,11 @@
 """`dasteam top --http [HOST:]PORT`: the dashboard as a web page, pushed live.
 
 One thread gathers a snapshot (`snapshot.collect`) every interval; each open page receives it
-over Server-Sent Events. The page itself is a single inline HTML file (`web_page.html`), and the
-server is read-only. It listens on localhost unless told otherwise, and answers only requests
-naming a local host (or the host it was told to listen on), so a web page elsewhere cannot read
-the mailbox through a browser (DNS rebinding).
+over Server-Sent Events. The page itself is a single inline HTML file (`web_page.html`). It listens
+on localhost unless told otherwise, and answers only requests naming a local host (or the host it
+was told to listen on), so a web page elsewhere cannot read the mailbox through a browser (DNS
+rebinding). Its one write, mail from the person at the page (`[web] as`), also needs this server's
+token, which only the page itself can read, so another site cannot send it either (CSRF).
 """
 
 from __future__ import annotations
@@ -12,10 +13,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import secrets
 import socket
+import struct
 import sys
 import threading
 import time
+import zlib
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from typing import Any
@@ -24,10 +29,11 @@ from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError, fmt_ts
+from ..util import StoreBusy, UsageError, fmt_ts, validate_agent
 from .snapshot import collect
 
 PING_S = 15.0
+SEND_MAX = 65536  # bytes of mail the page may send at once
 TASK_EVENTS = 20  # a task card shows this much of its history
 SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
@@ -38,6 +44,8 @@ DEFAULT_UI: dict[str, Any] = {
     "theme": "system",       # light | dark | system, until a browser picks one
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
     "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "alerts", "messages"]},
+    "as": None,              # the name the person at the page mails the team as; None: no mail dialog
+    "allowed_hosts": [],     # extra Host/Origin names allowed (e.g. ["*.ts.net"] for Tailscale)
 }
 
 
@@ -76,6 +84,16 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         ui["pr_links"] = {str(k).lower(): str(v).lower() for k, v in links.items()}
     elif links is not None:
         bad("pr_links", "github, graphite, or a table of repository = github | graphite")
+    if web.get("as"):
+        try:
+            _, name = validate_agent(str(web["as"]))
+        except UsageError as e:
+            bad("as", str(e))
+        else:
+            if "." in name:
+                bad("as", "a member name, not a sub-agent's (no '.')")
+            else:
+                ui["as"] = name
     if "layout" in web:
         raw = web["layout"]
         if not isinstance(raw, dict) or not all(isinstance(v, list) for v in raw.values()):
@@ -95,6 +113,12 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                         seen.add(name)
                         layout[area].append(name)
             ui["layout"] = layout
+    if "allowed_hosts" in web:
+        raw_h = web["allowed_hosts"]
+        if isinstance(raw_h, list) and all(isinstance(x, str) and x.strip() for x in raw_h):
+            ui["allowed_hosts"] = [x.strip().lower() for x in raw_h]
+        else:
+            bad("allowed_hosts", "a list of hostnames or '*.suffix' patterns")
     return ui, errors
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -155,6 +179,8 @@ class Dashboard:
         self.sections: dict[str, bytes] = {}  # the payload's top-level values, serialized
         self.error: str | None = None
         self.stop = threading.Event()
+        self.wake = threading.Event()  # refresh now (mail was sent), or stop
+        self.token = secrets.token_urlsafe(24)  # the page's proof for writes; see the module doc
 
     def _config_mtime(self) -> float | None:
         try:
@@ -183,11 +209,14 @@ class Dashboard:
         self.reload_settings()
         try:
             snap = collect(self.store, self.config, self.sampler, queue_name=self.queue_name, job_limit=500,
-                           alert_limit=200, msg_limit=self.msg_limit, tasks=True, bodies=True)
+                           alert_limit=200, msg_limit=self.msg_limit, tasks=True, bodies=True,
+                           mail_as=self.ui["as"])
             snap["timezone"] = self.config.timezone
             snap["ui"] = {**self.ui, "errors": self.ui_errors}
             snap["clock"] = fmt_ts(snap["t"], self.config.timezone, include_date=False)
             snap["page"] = page_version()  # an open page reloads itself when this changes
+            if self.ui["as"]:
+                snap["token"] = self.token
             sections = {k: json.dumps(v, default=str, separators=(",", ":")).encode() for k, v in snap.items()}
             payload = _join(sections)
             self.error = None
@@ -209,7 +238,15 @@ class Dashboard:
             except Exception as e:  # never let one bad snapshot end the page
                 self.error = f"{type(e).__name__}: {e}"
                 print(f"dasteam top --http: {self.error}", file=sys.stderr, flush=True)
-            self.stop.wait(max(0.0, self.interval_s - (time.monotonic() - started)))
+            self.wake.wait(max(0.0, self.interval_s - (time.monotonic() - started)))
+            self.wake.clear()
+
+    def close(self) -> None:
+        """End `run()` and every event stream."""
+        self.stop.set()
+        self.wake.set()
+        with self.cond:
+            self.cond.notify_all()
 
     def next_payload(self, after: int, timeout: float) -> tuple[int, bytes | None]:
         """The first payload newer than version `after`, or None after `timeout` seconds."""
@@ -241,6 +278,39 @@ class Dashboard:
         events = t.get("events") or []
         return {**t, "events": events[-TASK_EVENTS:], "earlier": max(0, len(events) - TASK_EVENTS)}
 
+    def send(self, *, team: str, text: str, to: str | None = None, reply_to: int | None = None) -> dict[str, Any]:
+        """Mail from the person at the page (`[web] as`): to member `to` of `team` (default: its
+        managers), or, as a reply, to the sender of message `reply_to` in its team. All are routed
+        like `msg send` (a member who is not there is represented)."""
+        sender = self.ui["as"]
+        if not sender:
+            raise UsageError('sending is off: set [web] as = "<your name>" in config.toml')
+        text = text.strip()
+        if not text:
+            raise UsageError("nothing to send")
+        if len(text.encode()) > SEND_MAX:
+            raise UsageError(f"message too long (at most {SEND_MAX // 1024} KiB)")
+        if reply_to is not None:
+            rows = self.store.read_messages([reply_to])
+            if not rows:
+                raise UsageError(f"no message #{reply_to}")
+            parent = rows[0]
+            if validate_agent(parent["sender"])[0] == validate_agent(sender)[0]:
+                raise UsageError("reply to a message you received")
+            team = parent["topic"]
+            to = self.store.route_recipients(topic=team, agents=[parent["sender_disp"]])["to"]
+        elif to:
+            to = self.store.route_recipients(topic=team, agents=[to])["to"]
+        else:
+            to = self.store.route_recipients(topic=team, agents=[], managers=True)["to"]
+            if not to:
+                raise UsageError(f"team {team} has no manager")
+        first = text.splitlines()[0].strip()
+        msg = self.store.send_message(topic=team, sender=sender, to=list(to), kind="note", reply_to=reply_to,
+                                      subject=first if len(first) <= 100 else first[:99] + "…", body=text)
+        self.wake.set()
+        return {"id": msg["id"], "topic": msg["topic"], "to": msg.get("to") or to}
+
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]
 
@@ -259,6 +329,76 @@ def page_version() -> str:
     return hashlib.sha256(page()).hexdigest()[:16]
 
 
+_MANIFEST = json.dumps({
+    "name": "dasteam top",
+    "short_name": "dasteam",
+    "start_url": "/",
+    "display": "standalone",
+    "background_color": "#0f1218",
+    "theme_color": "#0f1218",
+    "icons": [
+        {"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
+        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
+    ],
+}).encode()
+
+_ICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">'
+    b'<rect width="180" height="180" rx="38" fill="#171b23"/>'
+    b'<rect x="26" y="42" width="128" height="22" rx="11" fill="#3563e9"/>'
+    b'<rect x="26" y="79" width="94" height="22" rx="11" fill="#4ade80"/>'
+    b'<rect x="26" y="116" width="62" height="22" rx="11" fill="#22d3ee"/>'
+    b'</svg>'
+)
+
+
+@lru_cache(maxsize=1)
+def _apple_touch_icon_png() -> bytes:
+    """Crisp 180x180 PNG touch icon for iOS Add to Home Screen (stdlib-only, no Pillow)."""
+    w = h = 180
+    bg = (23, 27, 35, 255)
+    bars = [
+        (42, 64, 26, 154, (53, 99, 233, 255)),
+        (79, 101, 26, 120, (74, 222, 128, 255)),
+        (116, 138, 26, 88, (34, 211, 238, 255)),
+    ]
+    rows = bytearray()
+    for y in range(h):
+        rows.append(0)  # PNG filter type None
+        hit = None
+        for y0, y1, x0, x1, col in bars:
+            if y0 <= y < y1:
+                hit = (x0, x1, col)
+                break
+        if hit is None:
+            rows.extend(bytes(bg) * w)
+        else:
+            x0, x1, col = hit
+            rows.extend(bytes(bg) * x0)
+            rows.extend(bytes(col) * (x1 - x0))
+            rows.extend(bytes(bg) * (w - x1))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+
+
+def _host_matches(name: str, allowed: frozenset[str], patterns: list[str]) -> bool:
+    low = name.lower()
+    if low in allowed:
+        return True
+    for pat in patterns:
+        if pat.startswith("*."):
+            suffix = pat[1:]  # ".ts.net"
+            if len(low) > len(suffix) and low.endswith(suffix):
+                return True
+        elif low == pat:
+            return True
+    return False
+
+
 def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "dasteam-top"
@@ -268,9 +408,13 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             pass
 
         def _host_ok(self) -> bool:
-            host = (self.headers.get("Host") or "").strip()
+            return self._name_ok((self.headers.get("Host") or "").strip())
+
+        @staticmethod
+        def _name_ok(host: str) -> bool:
+            """Whether `host` (`name`, `name:port`, `[v6]:port`) names this server."""
             name = host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0] if ":" in host else host
-            return name.lower() in allowed_hosts
+            return _host_matches(name, allowed_hosts, list(dash.ui.get("allowed_hosts") or ()))
 
         def _send(self, code: int, body: bytes, ctype: str) -> None:
             self.send_response(code)
@@ -292,6 +436,12 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             try:
                 if path in ("/", "/index.html"):
                     self._send(200, page(), "text/html; charset=utf-8")
+                elif path == "/manifest.webmanifest":
+                    self._send(200, _MANIFEST, "application/manifest+json; charset=utf-8")
+                elif path == "/icon.svg":
+                    self._send(200, _ICON_SVG, "image/svg+xml")
+                elif path == "/apple-touch-icon.png":
+                    self._send(200, _apple_touch_icon_png(), "image/png")
                 elif path == "/api/snapshot":
                     with dash.cond:
                         body = dash.payload
@@ -308,6 +458,37 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     self._json(dash.thread(int(m.group(1))))
                 else:
                     self._send(404, b"not found\n", "text/plain")
+            except StoreBusy as e:
+                self._json({"error": f"store busy: {e}"}, 503)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_POST(self) -> None:  # noqa: N802 (http.server API)
+            # The page sends its own Origin; a request from another site would carry that site's.
+            origin = self.headers.get("Origin")
+            origin_host = re.sub(r"^[a-z]+://", "", origin or "").split("/", 1)[0]
+            if not self._host_ok() or (origin is not None and not self._name_ok(origin_host)):
+                self._json({"error": "forbidden host"}, 403)
+                return
+            if not secrets.compare_digest(self.headers.get("X-Dasteam-Token") or "", dash.token):
+                self._json({"error": "stale page: reload it"}, 403)
+                return
+            if self.path.split("?", 1)[0] != "/api/send":
+                self._json({"error": "not found"}, 404)
+                return
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if not 0 < size <= 2 * SEND_MAX:
+                    raise UsageError("message too long" if size else "empty request")
+                req = json.loads(self.rfile.read(size))
+                if not isinstance(req, dict):
+                    raise UsageError("expected a JSON object")
+                reply_to = req.get("reply_to")
+                self._json(dash.send(team=str(req.get("team") or ""), text=str(req.get("text") or ""),
+                                     to=str(req["to"]) if req.get("to") else None,
+                                     reply_to=int(reply_to) if reply_to is not None else None))
+            except (UsageError, ValueError) as e:
+                self._json({"error": str(e)}, 400)
             except StoreBusy as e:
                 self._json({"error": f"store busy: {e}"}, 503)
             except (BrokenPipeError, ConnectionResetError):
@@ -360,8 +541,6 @@ def serve_dashboard(
     except KeyboardInterrupt:
         pass
     finally:
-        dash.stop.set()
-        with dash.cond:
-            dash.cond.notify_all()
+        dash.close()
         server.server_close()
     return 0

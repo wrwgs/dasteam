@@ -6,7 +6,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 # Team Mailbox (`msg`)
 
 ## Every turn
-1. **Listener first:** on every wake, re-arm your listener if it ended (below) before anything else.
+1. **Listener:** arm `msg wait` once per session and re-arm **only** when a `msg wait` command itself returns with mail (never defensively on other wakes, never while one is already running — the Stop hook tells you if it is ever missing).
 2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`: it records your plan and wakes no one. Never mail an acknowledgement (`msg send` refuses one). Mail only when a reader must act or a result is due.
 3. **Status:** `msg status "doing X"` / `"waiting on Y"` whenever your work changes: start or finish a task, job or sub-agent, before every wait (job, review, reply), and before ending a turn. Your chat reply is not read by the team; your status is. A status goes stale once you have worked 10 minutes past it (`msg who` and `dasteam top` mark it `[>= NNm]`; your own `msg` commands and the Stop hook remind you). A true "waiting on X" does not go stale while you wait: never refresh it with a timer, a loop or `schedule`.
 4. **Task board:** do assigned work under a task id. Move its state as it changes (`msg task update <id> --state in_progress|blocked|done`), link its PR (`--pr <PR URL>`), and turn a request you receive by mail into a task (`msg task add`). File bugs you will not fix now in the backlog: `msg task add --kind bug --title "..."` (no `--to`).

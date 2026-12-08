@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import re
+import select
 import signal
 import socket
+import stat
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -130,6 +133,94 @@ def _guard_local(guard: LocalServerGuard) -> None:
         pass
 
 
+_MODE_RANK = {"direct": 0, "manager": 1, "all": 2}
+
+
+def _stdout_pipe_closed() -> bool:
+    """True when stdout is a pipe (FIFO) whose read end is closed so no caller can read output."""
+    if not hasattr(select, "poll"):
+        return False
+    try:
+        fd = sys.stdout.fileno()
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+        poller = select.poll()
+        poller.register(fd, 0)
+        events = poller.poll(0)
+        return bool(events and (events[0][1] & (select.POLLERR | select.POLLHUP | select.POLLNVAL)))
+    except Exception:
+        return False
+
+
+def _is_orphaned(init_ppid: int) -> bool:
+    """True when the parent that launched `msg wait` died (reparented) or closed its stdout pipe."""
+    if init_ppid > 1 and os.getppid() != init_ppid:
+        return True
+    return _stdout_pipe_closed()
+
+
+def _db_wal_stamp(store: Any) -> tuple[int, int, int, int] | None:
+    """Stat signature of SQLite DB + WAL files for `LocalStore` (None for `RemoteStore`)."""
+    if not isinstance(store, LocalStore):
+        return None
+    db = store.db_path
+    wal = db.with_name(db.name + "-wal")
+    try:
+        ds = db.stat()
+        d_m, d_s = ds.st_mtime_ns, ds.st_size
+    except OSError:
+        return None
+    try:
+        ws = wal.stat()
+        w_m, w_s = ws.st_mtime_ns, ws.st_size
+    except OSError:
+        w_m, w_s = 0, 0
+    return (d_m, d_s, w_m, w_s)
+
+
+def _classify_peer_listeners(
+    live: list[dict[str, Any]],
+    *,
+    listener_id: str,
+    session_id: str | None,
+    mode: str,
+    topics: list[str],
+    allow_newer_covering: bool = False,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Classify other live listeners of this session/agent.
+
+    Returns `(covering_listener, narrower_listeners)`:
+    - `covering_listener`: the oldest live listener that already covers `mode` and `topics`
+      (strictly older than `listener_id`, or any covering listener when `allow_newer_covering=True`).
+    - `narrower_listeners`: live listeners strictly narrower than `(mode, topics)` to supersede.
+    """
+    same_sess = [l for l in live if l.get("session_id") in (session_id, None, "")] if session_id else live
+    mine = next((float(l.get("started_at") or 0.0) for l in same_sess if l["listener_id"] == listener_id), float("inf"))
+    my_rank = _MODE_RANK.get(mode, 0)
+    my_topics = set(topics)
+
+    covering: list[dict[str, Any]] = []
+    narrower: list[dict[str, Any]] = []
+    for l in same_sess:
+        if l["listener_id"] == listener_id:
+            continue
+        l_rank = _MODE_RANK.get(str(l.get("mode") or "direct"), 0)
+        l_topics = set(l.get("topics") or [])
+        covers_me = l_rank >= my_rank and my_topics <= l_topics
+        if covers_me:
+            if allow_newer_covering or (float(l.get("started_at") or 0.0), l["listener_id"]) < (mine, listener_id):
+                covering.append(l)
+        elif my_rank >= l_rank and l_topics <= my_topics:
+            narrower.append(l)
+
+    oldest = (
+        min(covering, key=lambda l: (float(l.get("started_at") or 0.0), l["listener_id"]))
+        if covering
+        else None
+    )
+    return oldest, narrower
+
+
 def wait_for_mail(
     store: LocalStore | RemoteStore,
     config: DasteamConfig,
@@ -143,16 +234,21 @@ def wait_for_mail(
     debounce_s: float | None = None,
     max_debounce_s: float | None = None,
     heartbeat_interval_s: float = 20.0,
-    poll_interval_s: float = 0.5,
+    guard_interval_s: float = 60.0,
+    poll_interval_s: float = 1.0,
 ) -> tuple[int, dict[str, Any]]:
     """Wait indefinitely (or until timeout_s) for actionable mail with in-process heartbeats and burst coalescing.
 
     Returns (exit_code, result_dict): exit 0 on mail arrival, 2 on timeout, 3 once the session
-    was removed (a deregistered sub-agent), 130 on signal.
+    was removed (a deregistered sub-agent) or the listener was orphaned, 4 at once when the
+    session already has a covering live listener (`result["listener"]`: that one), 130 on signal.
     """
     deb = config.wait_debounce_s if debounce_s is None else float(debounce_s)
     max_deb = config.wait_max_debounce_s if max_debounce_s is None else float(max_debounce_s)
-    listener_id = f"{socket.gethostname()}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    my_host = socket.gethostname()
+    my_pid = os.getpid()
+    init_ppid = os.getppid()
+    listener_id = f"{my_host}-{my_pid}-{uuid.uuid4().hex[:8]}"
     # The listener also guards the local servers (e.g. a language server) its session started.
     guard = LocalServerGuard(store, config.local, session_id=session_id)
 
@@ -176,67 +272,122 @@ def wait_for_mail(
         topics=topics,
         mode=mode,
         session_id=session_id,
-        host=socket.gethostname(),
-        pid=os.getpid(),
+        host=my_host,
+        pid=my_pid,
     )
 
     start_mono = time.monotonic()
     last_hb = start_mono
+    last_guard = start_mono
     first_seen_at: float | None = None
     last_seen_count = 0
     last_change_at: float | None = None
+    last_db_stamp: tuple[int, int, int, int] | None = None
 
     try:
+        # One listener per session (also matching session-less `--as` listeners for the same agent):
+        # keep an older covering listener; supersede narrower listeners (e.g., direct -> manager/all).
+        covering, narrower = _classify_peer_listeners(
+            store.active_listeners(agent=agent),
+            listener_id=listener_id,
+            session_id=session_id,
+            mode=mode,
+            topics=topics,
+        )
+        if covering is not None:
+            return 4, {"messages": [], "passive_pending": 0, "listener": covering}
+        for l in narrower:
+            if l.get("host") == my_host and l.get("pid") and int(l["pid"]) != my_pid:
+                try:
+                    os.kill(int(l["pid"]), signal.SIGTERM)
+                except OSError:
+                    pass
+            try:
+                store.unregister_listener(listener_id=l["listener_id"])
+            except Exception:
+                pass
+
         while not stop_flag:
             try:
+                if _is_orphaned(init_ppid):
+                    return 3, {"messages": [], "passive_pending": 0, "orphaned": True}
+
                 now_m = time.monotonic()
-                if now_m - last_hb >= heartbeat_interval_s:
+                force_probe = False
+                if now_m - last_guard >= guard_interval_s:
                     _guard_local(guard)
+                    last_guard = now_m
+                if now_m - last_hb >= heartbeat_interval_s:
+                    force_probe = True
                     if not store.heartbeat_listener(listener_id=listener_id).get("ok"):
-                        # The listener row is gone: its session ended or was removed (a sub-agent
-                        # deregistered), or the row was pruned after a long stall. Only a session
-                        # that is still active gets it back.
+                        # Row is gone: session ended/removed, or we were superseded by a broader
+                        # listener. Do not resurrect if inactive or already covered.
                         sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
                         if sess is None or sess.get("state") != "active":
                             return 3, {"messages": [], "passive_pending": 0, "deregistered": True}
+                        sup, _ = _classify_peer_listeners(
+                            store.active_listeners(agent=agent),
+                            listener_id=listener_id,
+                            session_id=session_id,
+                            mode=mode,
+                            topics=topics,
+                            allow_newer_covering=True,
+                        )
+                        if sup is not None:
+                            return 4, {"messages": [], "passive_pending": 0, "listener": sup}
                         store.register_listener(
                             listener_id=listener_id, agent=agent, topics=topics, mode=mode,
-                            session_id=session_id, host=socket.gethostname(), pid=os.getpid(),
+                            session_id=session_id, host=my_host, pid=my_pid,
                         )
                     last_hb = now_m
 
-                probe = store.unread(
-                    agent=agent,
-                    topics=topics,
-                    mode=mode,
-                    session_id=session_id,
-                    wake_all=wake_all,
+                # Skip redundant SQLite reads while idle and neither DB nor WAL file changed
+                # (always probe on first pass, during debounce, on heartbeat, or tight test polls).
+                cur_stamp = _db_wal_stamp(store)
+                should_probe = (
+                    force_probe
+                    or first_seen_at is not None
+                    or last_db_stamp is None
+                    or cur_stamp is None
+                    or cur_stamp != last_db_stamp
+                    or poll_interval_s < 0.25
                 )
-                cnt = int(probe.get("actionable_count", 0))
-                if cnt > 0:
-                    if first_seen_at is None:
-                        first_seen_at = now_m
-                        last_seen_count = cnt
-                        last_change_at = now_m
-                    elif cnt > last_seen_count:
-                        last_seen_count = cnt
-                        last_change_at = now_m
+                probe_passive = 0
+                if should_probe:
+                    probe = store.unread(
+                        agent=agent,
+                        topics=topics,
+                        mode=mode,
+                        session_id=session_id,
+                        wake_all=wake_all,
+                    )
+                    last_db_stamp = _db_wal_stamp(store)
+                    probe_passive = int(probe.get("passive_count", 0))
+                    cnt = int(probe.get("actionable_count", 0))
+                    if cnt > 0:
+                        if first_seen_at is None:
+                            first_seen_at = now_m
+                            last_seen_count = cnt
+                            last_change_at = now_m
+                        elif cnt > last_seen_count:
+                            last_seen_count = cnt
+                            last_change_at = now_m
 
-                    settled = deb <= 0 or (now_m - (last_change_at or now_m)) >= deb
-                    capped = (now_m - first_seen_at) >= max_deb
-                    if settled or capped:
-                        batch = store.check_inbox(
-                            agent=agent,
-                            topics=topics,
-                            mode=mode,
-                            session_id=session_id,
-                            wake_all=wake_all,
-                            mark_read=True,
-                        )
-                        return 0, batch
+                        settled = deb <= 0 or (now_m - (last_change_at or now_m)) >= deb
+                        capped = (now_m - first_seen_at) >= max_deb
+                        if settled or capped:
+                            batch = store.check_inbox(
+                                agent=agent,
+                                topics=topics,
+                                mode=mode,
+                                session_id=session_id,
+                                wake_all=wake_all,
+                                mark_read=True,
+                            )
+                            return 0, batch
 
                 if timeout_s > 0 and (now_m - start_mono) >= timeout_s:
-                    return 2, {"messages": [], "passive_pending": int(probe.get("passive_count", 0))}
+                    return 2, {"messages": [], "passive_pending": probe_passive}
 
                 sleep_for = poll_interval_s
                 if first_seen_at is not None and deb > 0:
@@ -244,7 +395,7 @@ def wait_for_mail(
                 elif timeout_s > 0:
                     rem = timeout_s - (now_m - start_mono)
                     if rem <= 0:
-                        return 2, {"messages": [], "passive_pending": int(probe.get("passive_count", 0))}
+                        return 2, {"messages": [], "passive_pending": probe_passive}
                     sleep_for = min(sleep_for, rem)
 
                 if isinstance(store, RemoteStore) and first_seen_at is None:

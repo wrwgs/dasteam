@@ -19,8 +19,14 @@ from ..util import fmt_ts, now_ts
 
 # Message bodies longer than this are cut in a snapshot; the web view fetches the rest.
 # A job is shown without its manifest, and its shards with these fields only.
-SHARD_FIELDS = ("shard_id", "state", "attempts", "exit_code", "peak_gib", "cpu_s", "started_at", "ended_at", "blocked_why")
+SHARD_FIELDS = ("shard_id", "state", "attempts", "exit_code", "peak_gib", "cpu_s", "started_at", "ended_at", "blocked_why", "attempt_host")
+REMOTE_HOST_PREFIX = "worker:"
 BODY_PREVIEW = 600
+
+
+def _shard_worker(sh: dict[str, Any]) -> str | None:
+    host = str(sh.get("attempt_host") or "")
+    return host[len(REMOTE_HOST_PREFIX) :] if host.startswith(REMOTE_HOST_PREFIX) else None
 
 
 # Roster order within a team: by role, then by name (a stable list, not by last activity).
@@ -144,6 +150,21 @@ def pr_groups(watches: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return groups
 
 
+def shape_messages(msgs: list[dict[str, Any]], config: DasteamConfig, *, bodies: bool) -> list[dict[str, Any]]:
+    """Messages as the dashboard shows them: a headline and local time, the body cut at BODY_PREVIEW."""
+    out_list = []
+    for msg in msgs:
+        out = {k: v for k, v in msg.items() if k != "body"}
+        out["headline"] = format_message_headline(msg, config.timezone)
+        out["time"] = fmt_ts(msg.get("created_at"), config.timezone, include_date=False)
+        if bodies:
+            body = str(msg.get("body") or "")
+            out["body"] = body[:BODY_PREVIEW]
+            out["body_cut"] = len(body) > BODY_PREVIEW
+        out_list.append(out)
+    return out_list
+
+
 def collect(
     store: LocalStore | RemoteStore,
     config: DasteamConfig,
@@ -157,9 +178,11 @@ def collect(
     msg_limit: int = 30,
     tasks: bool = False,
     bodies: bool = False,
+    mail_as: str | None = None,
 ) -> dict[str, Any]:
     """One snapshot. Jobs come ranked by CPU, then running shards, then age; messages oldest
-    first; `tasks` adds the open tasks and `bodies` the message bodies (cut at BODY_PREVIEW)."""
+    first; `tasks` adds the open tasks and `bodies` the message bodies (cut at BODY_PREVIEW);
+    `mail_as` adds `mail`: the messages that name sent or received, in any team."""
     m = sampler.sample(0.0)
     now = now_ts()
     jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=job_limit)
@@ -169,18 +192,27 @@ def collect(
     slugs = {t.lower() for t in topics} if topics else None
     watches = [pw for pw in store.list_pr_watches() if slugs is None or pw["topic"] in slugs]
 
-    # Live per-job CPU and memory from the dispatchers' last ticks.
+    # Live per-job CPU, memory, and remote worker capacity from the dispatchers' last ticks.
     job_cpu_cores: dict[str, float] = {}
     job_mem: dict[str, float] = {}
     services_gib = 0.0
-    for qn in {str(j.get("queue") or "default") for j in jobs}:
+    local_shards_gib: float | None = None
+    workers: list[dict[str, Any]] = []
+    qnames = {str(j.get("queue") or "default") for j in jobs}
+    qnames.add(queue_name or "default")
+    for qn in sorted(qnames):
         try:
-            lt = store.get_queue_meta(qn, "last_tick") or {}
+            lt = store.get_queue_meta(queue_name=qn, key="last_tick") or {}
             for jid, c in (lt.get("job_cpu_cores") or {}).items():
                 job_cpu_cores[str(jid)] = float(c)
             for jid, g in (lt.get("job_mem_gib") or {}).items():
                 job_mem[str(jid)] = float(g)
+            if "local_shards_mem_gib" in lt:
+                local_shards_gib = (local_shards_gib or 0.0) + float(lt["local_shards_mem_gib"])
             services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
+            for wname, wst in sorted((lt.get("workers") or {}).items()):
+                if isinstance(wst, dict):
+                    workers.append({"name": str(wname), "queue": qn, **wst})
         except Exception:
             pass
     # Local servers as reported by every container's guards (listeners and the dispatcher).
@@ -204,10 +236,20 @@ def collect(
             )
         # Current memory from the dispatcher's last tick; the recorded peak until it reports.
         mem = job_mem.get(j["id"], sum(float(s.get("peak_gib") or 0.0) for s in run_s))
+        j_workers: dict[str, int] = {}
+        local_run = 0
+        for s in run_s:
+            wn = _shard_worker(s)
+            if wn:
+                j_workers[wn] = j_workers.get(wn, 0) + 1
+            else:
+                local_run += 1
         ranked.append((cpu_pct, len(run_s), float(j["created_at"]), {
             **{k: v for k, v in j.items() if k != "manifest"},
-            "shards": [{k: s.get(k) for k in SHARD_FIELDS} for s in j["shards"]],
+            "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s)} for s in j["shards"]],
             "cpu_pct": cpu_pct, "mem_gib": mem, "running": len(run_s),
+            "local_running": local_run,
+            "workers": j_workers,
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
         }))
@@ -218,22 +260,11 @@ def collect(
     live = {t for r in roster if r.get("state") not in ("done", "retired") for t in (r.get("topics") or [])}
 
     used = mem_used_gib(m)
-    shards_gib = sum(job_mem.values())
+    shards_gib = local_shards_gib if local_shards_gib is not None else sum(job_mem.values())
     mem = None
-    if job_mem or services_gib or local_gib:
+    if job_mem or services_gib or local_gib or local_shards_gib:
         mem = {"shards": shards_gib, "services": services_gib, "local": local_gib,
                "rest": max(0.0, used - shards_gib - services_gib - local_gib)}
-
-    messages = []
-    for msg in msgs:
-        out = {k: v for k, v in msg.items() if k != "body"}
-        out["headline"] = format_message_headline(msg, config.timezone)
-        out["time"] = fmt_ts(msg.get("created_at"), config.timezone, include_date=False)
-        if bodies:
-            body = str(msg.get("body") or "")
-            out["body"] = body[:BODY_PREVIEW]
-            out["body_cut"] = len(body) > BODY_PREVIEW
-        messages.append(out)
 
     snap: dict[str, Any] = {
         "t": now,
@@ -243,13 +274,17 @@ def collect(
             "running": sum(j["running"] for *_, j in ranked),
             "ready": sum(j["ready"] for *_, j in ranked),
             "mem": mem,
+            "workers": workers,
         },
         "jobs": [j for *_, j in ranked],
         "prs": pr_groups(watches),
         "roster": [{**r, "stale_min": stale_status_minutes(r, now)} for r in order_roster(roster)],
         "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
-        "messages": messages,
+        "messages": shape_messages(msgs, config, bodies=bodies),
     }
+    if mail_as:
+        snap["mail"] = {"as": mail_as, "messages": shape_messages(store.mail_of(agent=mail_as, limit=msg_limit),
+                                                                  config, bodies=True)}
     if tasks:
         snap["tasks"] = [t for t in store.list_tasks(states=["backlog", "open"]) if t["topic"] in live]
     return snap

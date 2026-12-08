@@ -47,6 +47,7 @@ def build_parser() -> StrictMetaParser:
     pd.add_argument("--host", default="127.0.0.1")
     pd.add_argument("--port", type=int, default=7742)
     pd.add_argument("--unix", help="listen on Unix domain socket instead of TCP")
+    pd.add_argument("--token", help="optional shared bearer token (or set DASTEAM_TOKEN / daemon_token)")
 
     # watch (zero-token OS watcher, e.g. Codex)
     pw = sub.add_parser("watch", help="zero-token OS background watcher (e.g. Codex root wake)")
@@ -139,7 +140,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     try:
         if args.cmd == "daemon":
-            return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix)
+            return serve_daemon(config, host=args.host, port=args.port, unix_socket=args.unix, token=args.token)
 
         if args.cmd == "hook" and args.hook_cmd == "stop":
             return run_stop_hook_cli(args.cli, config)

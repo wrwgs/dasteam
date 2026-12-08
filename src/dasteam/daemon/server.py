@@ -6,6 +6,7 @@ without ever placing SQLite on virtiofs/NFS.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import queue
@@ -52,6 +53,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "get_thread",
     "search_messages",
     "recent_messages",
+    "mail_of",
     "digest",
     "add_task",
     "update_task",
@@ -83,6 +85,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "load_shard_history",
     "set_queue_meta",
     "get_queue_meta",
+    "list_queue_meta",
     "delete_queue_meta",
     "query_sql",
     "latest_event_id",
@@ -97,6 +100,7 @@ NOTIFY_METHODS = frozenset({
     "submit_job",
     "update_job_state",
     "request_cancel",
+    "set_queue_meta",
     "create_alert",
 })
 
@@ -131,12 +135,22 @@ class _UnixThreadingHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStr
     allow_reuse_address = True
 
 
-def _make_handler(store: LocalStore, broker: EventBroker) -> type[BaseHTTPRequestHandler]:
+def _make_handler(
+    store: LocalStore, broker: EventBroker, *, token: str | None = None
+) -> type[BaseHTTPRequestHandler]:
+    expected_auth = f"Bearer {token}" if token else None
+
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             pass  # quiet by default
+
+        def _authorized(self) -> bool:
+            if not expected_auth:
+                return True
+            got = self.headers.get("Authorization") or ""
+            return hmac.compare_digest(got, expected_auth)
 
         def _send_json(self, status: int, body: dict[str, Any]) -> None:
             raw = json.dumps(body, default=str).encode("utf-8")
@@ -151,6 +165,9 @@ def _make_handler(store: LocalStore, broker: EventBroker) -> type[BaseHTTPReques
                 self._send_json(200, {"ok": True, "t": now_ts()})
                 return
             if self.path == "/events":
+                if not self._authorized():
+                    self._send_json(401, {"error": "unauthorized"})
+                    return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -180,6 +197,9 @@ def _make_handler(store: LocalStore, broker: EventBroker) -> type[BaseHTTPReques
             if self.path != "/rpc":
                 self._send_json(404, {"error": "not found"})
                 return
+            if not self._authorized():
+                self._send_json(401, {"error": "unauthorized"})
+                return
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length) if length > 0 else b"{}"
             try:
@@ -192,7 +212,10 @@ def _make_handler(store: LocalStore, broker: EventBroker) -> type[BaseHTTPReques
                 fn = getattr(store, method)
                 result = fn(**params)
                 if method in NOTIFY_METHODS:
-                    broker.publish({"method": method, "t": now_ts()})
+                    ev: dict[str, Any] = {"method": method, "t": now_ts()}
+                    if method == "set_queue_meta" and "key" in params:
+                        ev["key"] = params["key"]
+                    broker.publish(ev)
                 self._send_json(200, {"result": result})
             except UsageError as e:
                 self._send_json(400, {"error": str(e), "error_type": "usage"})
@@ -210,11 +233,13 @@ def start_daemon(
     host: str = "127.0.0.1",
     port: int = 7742,
     unix_socket: str | Path | None = None,
+    token: str | None = None,
 ) -> tuple[Any, EventBroker]:
     """Create & return a running-ready (server, broker) tuple (for CLI or background tests)."""
     store = LocalStore(config)
     broker = EventBroker()
-    handler = _make_handler(store, broker)
+    eff_token = token if token is not None else config.daemon_token
+    handler = _make_handler(store, broker, token=eff_token)
     if unix_socket:
         sp = Path(unix_socket).expanduser()
         sp.parent.mkdir(parents=True, exist_ok=True)
@@ -234,8 +259,9 @@ def serve_daemon(
     host: str = "127.0.0.1",
     port: int = 7742,
     unix_socket: str | Path | None = None,
+    token: str | None = None,
 ) -> int:
-    srv, _ = start_daemon(config, host=host, port=port, unix_socket=unix_socket)
+    srv, _ = start_daemon(config, host=host, port=port, unix_socket=unix_socket, token=token)
     target = f"unix://{unix_socket}" if unix_socket else f"http://{host}:{port}"
     print(f"dasteam daemon listening on {target} (db={config.db_path})", flush=True)
 

@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS idx_messages_topic_seq ON messages(topic, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);
+CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender, created_at);
 
 CREATE TABLE IF NOT EXISTS message_recipients (
     message_id  INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
@@ -1965,6 +1966,19 @@ class LocalStore:
             # Oldest first by time (hydration orders by topic and seq).
             return sorted(msgs, key=lambda m: (m["created_at"], m["id"]))
 
+    def mail_of(self, *, agent: str, limit: int = 50) -> list[dict[str, Any]]:
+        """The latest `limit` messages `agent` sent or was addressed (to or cc) in any team, oldest first."""
+        key, _ = validate_agent(agent)
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT id FROM (SELECT id, created_at FROM messages WHERE sender = ? "
+                "UNION SELECT m.id, m.created_at FROM message_recipients r JOIN messages m ON m.id = r.message_id "
+                "WHERE r.recipient = ?) ORDER BY created_at DESC, id DESC LIMIT ?",
+                (key, key, max(1, min(int(limit), 500))),
+            ).fetchall()
+            msgs = self._hydrate_messages(conn, [r["id"] for r in rows])
+            return sorted(msgs, key=lambda m: (m["created_at"], m["id"]))
+
     def digest(self, *, topic: str, since_s: float = 3600.0, limit: int = 30) -> list[dict[str, Any]]:
         """Compact 1-row-per-thread summary for rapid catchup with minimal tokens.
 
@@ -2744,6 +2758,25 @@ class LocalStore:
             conn.execute(
                 "DELETE FROM queue_meta WHERE queue_name = ? AND key = ?", (queue_name, key)
             )
+
+    def list_queue_meta(self, queue_name: str, prefix: str = "") -> list[dict[str, Any]]:
+        with self._tx(write=False) as conn:
+            if prefix:
+                upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+                rows = conn.execute(
+                    "SELECT key, value_json, updated_at FROM queue_meta "
+                    "WHERE queue_name = ? AND key >= ? AND key < ? ORDER BY key",
+                    (queue_name, prefix, upper),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT key, value_json, updated_at FROM queue_meta WHERE queue_name = ? ORDER BY key",
+                    (queue_name,),
+                ).fetchall()
+            return [
+                {"key": r["key"], "value": json.loads(r["value_json"]), "updated_at": float(r["updated_at"])}
+                for r in rows
+            ]
 
     # ------------------------------------------------------------------
     # Read-only SQL escape hatch
