@@ -1067,6 +1067,71 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             preempt_reasons = [e["reason"] for e in events if e["ev"] == "preempt"]
             self.assertEqual(preempt_reasons, ["cgroup_psi", "cgroup_floor"])
 
+    def test_backpressure_pauses_admission_and_thread_hints_injected(self) -> None:
+        from dasteam.platform.containment import PosixPgidBackend
+
+        class FakePressureContainment(PosixPgidBackend):
+            def __init__(self) -> None:
+                self.throttled_s = 0.0
+                self.reclaim = {"pgscan_direct": 0, "refault_file": 0}
+
+            def queue_cpu_throttled_s(self) -> float | None:
+                return self.throttled_s
+
+            def queue_reclaim_stats(self) -> dict[str, int] | None:
+                return dict(self.reclaim)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            cfg.queues["testq"] = qcfg
+            store = LocalStore(cfg)
+            m, _ = validate_manifest(
+                {"version": 2, "workspace": str(ws), "shards": [
+                    {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "pass"],
+                     "cores": 3, "env": {"RAYON_NUM_THREADS": "7"}}
+                ]},
+                queue_cfg=qcfg,
+            )
+            store.submit_job(job_id="job-bp", queue_name="testq", who="Alice", team="default", prio="medium", label="bp", manifest=m)
+            swapping = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 10.0, 1.0, 12.0, "normal", "b1", False)
+            calm = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 10.0, 1.0, 0.0, "normal", "b1", False)
+            cur = [swapping]
+            fake = FakePressureContainment()
+            disp = Dispatcher(store, cfg, queue_name="testq", containment=fake)
+            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: cur[0])  # type: ignore[assignment]
+            disp._acquire_lock()
+            try:
+                import time
+
+                # 1. Active swap-out pauses admission with blocked_why = "swap_out"
+                t1 = disp.tick()
+                self.assertEqual(t1["started"], 0)
+                self.assertEqual(store.get_job("job-bp")["shards"][0]["blocked_why"], "swap_out")
+
+                # 2. Active cgroup CPU throttling pauses admission with blocked_why = "cpu_throttled"
+                cur[0] = calm
+                time.sleep(0.05)
+                fake.throttled_s = 10.0  # >> 0.5 core-equivalents throttled
+                t2 = disp.tick()
+                self.assertEqual(t2["started"], 0)
+                self.assertEqual(store.get_job("job-bp")["shards"][0]["blocked_why"], "cpu_throttled")
+
+                # 3. Once pressure clears, shard launches with default thread-count hints (preserving explicit override)
+                time.sleep(0.05)
+                t3 = disp.tick()
+                self.assertEqual(t3["started"], 1)
+                tok = json.loads(disp._attempt_paths("job-bp", "s1", 1)[0].read_text(encoding="utf-8"))
+                self.assertEqual(tok["env"]["CARGO_BUILD_JOBS"], "3")
+                self.assertEqual(tok["env"]["OMP_NUM_THREADS"], "3")
+                self.assertEqual(tok["env"]["TOKIO_WORKER_THREADS"], "3")
+                self.assertEqual(tok["env"]["RAYON_NUM_THREADS"], "7")  # explicit override preserved
+            finally:
+                disp._release_lock()
+
     def test_end_to_end_dag_timeout_and_msg_notify(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             home = Path(td) / "home"

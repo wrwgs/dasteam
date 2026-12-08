@@ -15,9 +15,12 @@ import json
 import re
 import secrets
 import socket
+import struct
 import sys
 import threading
 import time
+import zlib
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from typing import Any
@@ -42,6 +45,7 @@ DEFAULT_UI: dict[str, Any] = {
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
     "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "alerts", "messages"]},
     "as": None,              # the name the person at the page mails the team as; None: no mail dialog
+    "allowed_hosts": [],     # extra Host/Origin names allowed (e.g. ["*.ts.net"] for Tailscale)
 }
 
 
@@ -109,6 +113,12 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                         seen.add(name)
                         layout[area].append(name)
             ui["layout"] = layout
+    if "allowed_hosts" in web:
+        raw_h = web["allowed_hosts"]
+        if isinstance(raw_h, list) and all(isinstance(x, str) and x.strip() for x in raw_h):
+            ui["allowed_hosts"] = [x.strip().lower() for x in raw_h]
+        else:
+            bad("allowed_hosts", "a list of hostnames or '*.suffix' patterns")
     return ui, errors
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -319,6 +329,76 @@ def page_version() -> str:
     return hashlib.sha256(page()).hexdigest()[:16]
 
 
+_MANIFEST = json.dumps({
+    "name": "dasteam top",
+    "short_name": "dasteam",
+    "start_url": "/",
+    "display": "standalone",
+    "background_color": "#0f1218",
+    "theme_color": "#0f1218",
+    "icons": [
+        {"src": "/apple-touch-icon.png", "sizes": "180x180", "type": "image/png"},
+        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
+    ],
+}).encode()
+
+_ICON_SVG = (
+    b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 180">'
+    b'<rect width="180" height="180" rx="38" fill="#171b23"/>'
+    b'<rect x="26" y="42" width="128" height="22" rx="11" fill="#3563e9"/>'
+    b'<rect x="26" y="79" width="94" height="22" rx="11" fill="#4ade80"/>'
+    b'<rect x="26" y="116" width="62" height="22" rx="11" fill="#22d3ee"/>'
+    b'</svg>'
+)
+
+
+@lru_cache(maxsize=1)
+def _apple_touch_icon_png() -> bytes:
+    """Crisp 180x180 PNG touch icon for iOS Add to Home Screen (stdlib-only, no Pillow)."""
+    w = h = 180
+    bg = (23, 27, 35, 255)
+    bars = [
+        (42, 64, 26, 154, (53, 99, 233, 255)),
+        (79, 101, 26, 120, (74, 222, 128, 255)),
+        (116, 138, 26, 88, (34, 211, 238, 255)),
+    ]
+    rows = bytearray()
+    for y in range(h):
+        rows.append(0)  # PNG filter type None
+        hit = None
+        for y0, y1, x0, x1, col in bars:
+            if y0 <= y < y1:
+                hit = (x0, x1, col)
+                break
+        if hit is None:
+            rows.extend(bytes(bg) * w)
+        else:
+            x0, x1, col = hit
+            rows.extend(bytes(bg) * x0)
+            rows.extend(bytes(col) * (x1 - x0))
+            rows.extend(bytes(bg) * (w - x1))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 9)) + chunk(b"IEND", b"")
+
+
+def _host_matches(name: str, allowed: frozenset[str], patterns: list[str]) -> bool:
+    low = name.lower()
+    if low in allowed:
+        return True
+    for pat in patterns:
+        if pat.startswith("*."):
+            suffix = pat[1:]  # ".ts.net"
+            if len(low) > len(suffix) and low.endswith(suffix):
+                return True
+        elif low == pat:
+            return True
+    return False
+
+
 def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "dasteam-top"
@@ -334,7 +414,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
         def _name_ok(host: str) -> bool:
             """Whether `host` (`name`, `name:port`, `[v6]:port`) names this server."""
             name = host[1:].split("]", 1)[0] if host.startswith("[") else host.rsplit(":", 1)[0] if ":" in host else host
-            return name.lower() in allowed_hosts
+            return _host_matches(name, allowed_hosts, list(dash.ui.get("allowed_hosts") or ()))
 
         def _send(self, code: int, body: bytes, ctype: str) -> None:
             self.send_response(code)
@@ -356,6 +436,12 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             try:
                 if path in ("/", "/index.html"):
                     self._send(200, page(), "text/html; charset=utf-8")
+                elif path == "/manifest.webmanifest":
+                    self._send(200, _MANIFEST, "application/manifest+json; charset=utf-8")
+                elif path == "/icon.svg":
+                    self._send(200, _ICON_SVG, "image/svg+xml")
+                elif path == "/apple-touch-icon.png":
+                    self._send(200, _apple_touch_icon_png(), "image/png")
                 elif path == "/api/snapshot":
                     with dash.cond:
                         body = dash.payload

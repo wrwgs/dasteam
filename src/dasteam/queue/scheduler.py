@@ -360,6 +360,7 @@ class RunningShardView:
     timeout_s: float | None = None
     typical_gib: float | None = None
     idempotent: bool = False
+    worker: str | None = None
 
     @property
     def eff_typical_gib(self) -> float:
@@ -392,6 +393,23 @@ class CandidateShard:
     expected_s: float
     peak_gib: float = 0.0
     typical_gib: float = 0.0
+    worker: str | None = None
+
+
+@dataclass
+class WorkerView:
+    """Capacity snapshot of one execution host (local dispatcher or a remote `queue worker`)."""
+
+    name: str
+    accepts: frozenset[str] = frozenset({"task"})
+    allow_exclusive: bool = False
+    is_local: bool = False
+    cpu_budget: float = 1.0
+    cpu_used: float = 0.0
+    avail_room_gib: float = 0.0
+    running: list[RunningShardView] = field(default_factory=list)
+    backpressure: str | None = None
+    max_starts: int | None = None  # None => inherit cfg.max_starts_per_tick; 0 => unlimited
 
 
 @dataclass
@@ -436,6 +454,7 @@ def _check_admission(
     running_pools: dict[str, int],
     total_running_count: int,
     cfg: QueueConfig,
+    worker_running_count: int | None = None,
 ) -> str | None:
     pool_why = _pool_conflict(cand.spec.get("pools") or {}, running_pools, total_running_count, cfg)
     if pool_why:
@@ -444,20 +463,21 @@ def _check_admission(
         for ws in active_writes:
             if write_sets_overlap(cand.spec["writes"], ws):
                 return "writes"
+    w_count = total_running_count if worker_running_count is None else worker_running_count
     new_committed, _, _ = committed_mem_gib(
         [*active_mem_items, (0.0, cand.typical_gib, cand.bound_gib)],
         pending_factor=cfg.mem_pending_factor,
         tail_k=cfg.mem_tail_k,
     )
     if new_committed > avail_room_gib:
-        if total_running_count > 0:
+        if w_count > 0:
             return "mem"
         cur_committed, _, _ = committed_mem_gib(
             active_mem_items, pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
         )
         if (avail_room_gib - cur_committed) < 1.0:
             return "mem"
-    if cand.need_cores > cpu_avail and total_running_count > 0:
+    if cand.need_cores > cpu_avail and w_count > 0:
         return "cpu"
     return None
 
@@ -556,6 +576,48 @@ def _stage1_jobcap_filter(
     return admissible, blocked
 
 
+@dataclass
+class _WorkerState:
+    name: str | None
+    accepts: frozenset[str]
+    accepts_any: bool
+    allow_exclusive: bool
+    is_local: bool
+    cpu_budget: float
+    cpu_avail_raw: float
+    cpu_avail: float
+    avail_room_gib: float
+    active_mem_items: list[tuple[float, float, float]]
+    running: list[RunningShardView]
+    running_count: int
+    backpressure: str | None
+    max_starts: int
+    starts: int = 0
+
+    def eligible(self, cand: CandidateShard) -> bool:
+        if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
+            return False
+        if self.accepts_any:
+            return True
+        kind = str(cand.spec.get("kind") or "task")
+        return kind in self.accepts
+
+
+def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueConfig) -> tuple[float, float, int]:
+    """Higher score = better host to place `cand` (balances proportional CPU & RAM slack)."""
+    cpu_after = max(0.0, ws.cpu_avail - cand.need_cores)
+    cpu_ratio = cpu_after / max(1.0, ws.cpu_budget)
+    new_comm, _, _ = committed_mem_gib(
+        [*ws.active_mem_items, (0.0, cand.typical_gib, cand.bound_gib)],
+        pending_factor=cfg.mem_pending_factor,
+        tail_k=cfg.mem_tail_k,
+    )
+    mem_after = max(0.0, ws.avail_room_gib - new_comm)
+    mem_ratio = mem_after / max(1.0, ws.avail_room_gib)
+    # On exact ties, slightly prefer remote workers so the local host keeps headroom for builds & agents.
+    return (round(min(cpu_ratio, mem_ratio), 6), round(cpu_ratio + mem_ratio, 6), 0 if ws.is_local else 1)
+
+
 def plan(
     *,
     jobs: list[dict[str, Any]],
@@ -569,35 +631,80 @@ def plan(
     now: float,
     hold_allow: set[str] | None = None,
     queue_mem_room_gib: float | None = None,
+    workers: list[WorkerView] | None = None,
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
-    `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any."""
-    cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
-    if cfg.cpu_limit_cores is not None and cfg.cpu_limit_cores > 0:
-        cpu_budget = min(cpu_budget, float(cfg.cpu_limit_cores))
-    cpu_used = sum(r.counted_cores for r in running)
-    cpu_avail_raw = cpu_budget - cpu_used
-    cpu_avail = max(0.0, cpu_avail_raw)
-
-    # Available memory room (unclamped, may be negative): tighter of host headroom - reserve
-    # and the queue's cgroup memory headroom - cgroup cushion.
-    host_avail = mem_headroom_gib - cfg.mem_reserve_gib
-    if queue_mem_room_gib is not None:
-        avail_room = min(host_avail, queue_mem_room_gib - cfg.mem_cgroup_reserve_gib)
+    `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any.
+    `workers`: optional per-worker capacity views (local + remote `queue worker`s); when omitted,
+    plans against the single local host described by the scalar arguments."""
+    worker_states: list[_WorkerState] = []
+    if workers is None:
+        cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
+        if cfg.cpu_limit_cores is not None and cfg.cpu_limit_cores > 0:
+            cpu_budget = min(cpu_budget, float(cfg.cpu_limit_cores))
+        cpu_used = sum(r.counted_cores for r in running)
+        cpu_avail_raw = cpu_budget - cpu_used
+        host_avail = mem_headroom_gib - cfg.mem_reserve_gib
+        avail_room = (
+            min(host_avail, queue_mem_room_gib - cfg.mem_cgroup_reserve_gib)
+            if queue_mem_room_gib is not None
+            else host_avail
+        )
+        worker_states.append(
+            _WorkerState(
+                name=None,
+                accepts=frozenset(),
+                accepts_any=True,
+                allow_exclusive=True,
+                is_local=True,
+                cpu_budget=cpu_budget,
+                cpu_avail_raw=cpu_avail_raw,
+                cpu_avail=max(0.0, cpu_avail_raw),
+                avail_room_gib=avail_room,
+                active_mem_items=[(r.mem_gib, r.eff_typical_gib, r.bound_gib) for r in running],
+                running=list(running),
+                running_count=len(running),
+                backpressure=None,
+                max_starts=cfg.max_starts_per_tick,
+            )
+        )
+        primary = worker_states[0]
     else:
-        avail_room = host_avail
+        for w in workers:
+            c_avail_raw = float(w.cpu_budget) - float(w.cpu_used)
+            worker_states.append(
+                _WorkerState(
+                    name=w.name,
+                    accepts=frozenset(w.accepts),
+                    accepts_any=False,
+                    allow_exclusive=bool(w.allow_exclusive),
+                    is_local=bool(w.is_local),
+                    cpu_budget=max(1.0, float(w.cpu_budget)),
+                    cpu_avail_raw=c_avail_raw,
+                    cpu_avail=max(0.0, c_avail_raw),
+                    avail_room_gib=float(w.avail_room_gib),
+                    active_mem_items=[(r.mem_gib, r.eff_typical_gib, r.bound_gib) for r in w.running],
+                    running=list(w.running),
+                    running_count=len(w.running),
+                    backpressure=w.backpressure,
+                    max_starts=w.max_starts if w.max_starts is not None else cfg.max_starts_per_tick,
+                )
+            )
+        primary = next((w for w in worker_states if w.is_local), worker_states[0] if worker_states else None)
 
-    active_mem_items: list[tuple[float, float, float]] = [
-        (r.mem_gib, r.eff_typical_gib, r.bound_gib) for r in running
-    ]
-    committed, typ_pend, tail_pend = committed_mem_gib(
-        active_mem_items, pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
-    )
-    mem_room_raw = avail_room - committed
+    if primary is not None:
+        committed, typ_pend, tail_pend = committed_mem_gib(
+            primary.active_mem_items, pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
+        )
+        mem_room_raw = primary.avail_room_gib - committed
+        p_cpu_budget = primary.cpu_budget
+        p_cpu_used = primary.cpu_budget - primary.cpu_avail_raw
+    else:
+        typ_pend = tail_pend = mem_room_raw = p_cpu_budget = p_cpu_used = 0.0
 
     res = PlanResult(
-        cpu_budget=round(cpu_budget, 2),
-        cpu_used=round(cpu_used, 2),
+        cpu_budget=round(p_cpu_budget, 2),
+        cpu_used=round(p_cpu_used, 2),
         mem_room_gib=round(max(0.0, mem_room_raw), 2),
         mem_room_raw_gib=round(mem_room_raw, 2),
         committed_typ_gib=round(typ_pend, 2),
@@ -646,11 +753,11 @@ def plan(
     if not candidates:
         return res
 
-    # Stage 1: Job-cap & class draining
+    # Stage 1: Job-cap & class draining (global)
     pool_cands, stage1_blocked = _stage1_jobcap_filter(candidates, running, cfg)
     res.blocked_reasons.update(stage1_blocked)
 
-    # Track mutable resources as we commit starts in this tick
+    # Track mutable global resources as we commit starts in this tick
     active_writes = [r.writes for r in running if r.writes]
     running_pools: dict[str, int] = {}
     for r in running:
@@ -661,11 +768,86 @@ def plan(
     totals = accounts.totals(now)
     provisional: dict[str, float] = {}
 
-    def _commit(c: CandidateShard) -> None:
-        nonlocal cpu_avail, running_count
+    def _pick_worker(
+        cand: CandidateShard,
+        *,
+        held_cand: CandidateShard | None = None,
+        held_shadow: float = 0.0,
+    ) -> tuple[_WorkerState | None, str | None]:
+        """Choose the best eligible worker that can admit `cand`, or return `(None, block_why)`."""
+        pool_why = _pool_conflict(cand.spec.get("pools") or {}, running_pools, running_count, cfg)
+        if pool_why:
+            return None, pool_why
+        if cand.spec.get("writes"):
+            for ws in active_writes:
+                if write_sets_overlap(cand.spec["writes"], ws):
+                    return None, "writes"
+
+        elig = [w for w in worker_states if w.eligible(cand)]
+        if not elig:
+            return None, "no-worker"
+
+        admitting: list[_WorkerState] = []
+        reasons: list[str] = []
+        for w in elig:
+            if w.backpressure is not None:
+                reasons.append(w.backpressure)
+                continue
+            if w.max_starts > 0 and w.starts >= w.max_starts:
+                reasons.append("pace")
+                continue
+            # Priority-scoped EASY backfill check only applies on workers also eligible for `held_cand`.
+            if (
+                held_cand is not None
+                and (cand.job_id, cand.shard_id) != (held_cand.job_id, held_cand.shard_id)
+                and PRIO_RANK[cand.prio] >= PRIO_RANK[held_cand.prio]
+                and w.eligible(held_cand)
+                and cand.expected_s > held_shadow
+                and not _fits_beside(
+                    cand,
+                    held_cand,
+                    cpu_avail=w.cpu_avail,
+                    avail_room_gib=w.avail_room_gib,
+                    active_mem_items=w.active_mem_items,
+                    running_pools=running_pools,
+                    total_running_count=running_count,
+                    cfg=cfg,
+                )
+            ):
+                reasons.append("aged-hold")
+                continue
+            why = _check_admission(
+                cand,
+                cpu_avail=w.cpu_avail,
+                avail_room_gib=w.avail_room_gib,
+                active_mem_items=w.active_mem_items,
+                active_writes=active_writes,
+                running_pools=running_pools,
+                total_running_count=running_count,
+                worker_running_count=w.running_count,
+                cfg=cfg,
+            )
+            if why is None:
+                admitting.append(w)
+            else:
+                reasons.append(why)
+
+        if admitting:
+            best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, cfg))
+            return best, None
+        for pref in ("aged-hold", "mem", "cpu", "pace"):
+            if pref in reasons:
+                return None, pref
+        return None, (reasons[0] if reasons else "no-worker")
+
+    def _commit(c: CandidateShard, w: _WorkerState) -> None:
+        nonlocal running_count
+        c.worker = w.name
         res.starts.append(c)
-        cpu_avail = max(0.0, cpu_avail - c.need_cores)
-        active_mem_items.append((0.0, c.typical_gib, c.bound_gib))
+        w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
+        w.active_mem_items.append((0.0, c.typical_gib, c.bound_gib))
+        w.running_count += 1
+        w.starts += 1
         if c.spec.get("writes"):
             active_writes.append(c.spec["writes"])
         for pk, pv in (c.spec.get("pools") or {}).items():
@@ -679,6 +861,30 @@ def plan(
         provisional[f"c:{c_key}"] = provisional.get(f"c:{c_key}", 0.0) + 5.0
         provisional[f"m:{m_key}"] = provisional.get(f"m:{m_key}", 0.0) + 5.0
 
+    def _shadow_time_multi(holder: CandidateShard) -> float:
+        held_writes = holder.spec.get("writes") or []
+        writes_t = max(
+            (r.remaining_s(now) for r in running if held_writes and write_sets_overlap(r.writes, held_writes)),
+            default=0.0,
+        )
+        elig = [w for w in worker_states if w.eligible(holder)]
+        if not elig:
+            return max(30.0, writes_t)
+        return min(
+            max(
+                writes_t,
+                _shadow_time(
+                    holder,
+                    w.running,
+                    now,
+                    cpu_avail_raw=w.cpu_avail_raw,
+                    avail_room_gib=w.avail_room_gib,
+                    cfg=cfg,
+                ),
+            )
+            for w in elig
+        )
+
     # Stage 2: Starvation aging + priority-scoped aged hold & EASY backfill shadow time.
     # High priority may establish a hold after `aging_s`; medium after `2 * aging_s` (and
     # only blocking medium/low, never high); low never holds.
@@ -690,18 +896,9 @@ def plan(
     shadow_time = 0.0
     if aged:
         oldest = aged[0]
-        why = _check_admission(
-            oldest,
-            cpu_avail=cpu_avail,
-            avail_room_gib=avail_room,
-            active_mem_items=active_mem_items,
-            active_writes=active_writes,
-            running_pools=running_pools,
-            total_running_count=running_count,
-            cfg=cfg,
-        )
-        if why is None and (accounts.aged_dispatches % max(1, cfg.aging_every) == 0 or len(running) == 0):
-            _commit(oldest)
+        w_old, why = _pick_worker(oldest)
+        if w_old is not None and (accounts.aged_dispatches % max(1, cfg.aging_every) == 0 or len(running) == 0):
+            _commit(oldest, w_old)
             pool_cands = [c for c in pool_cands if (c.job_id, c.shard_id) != (oldest.job_id, oldest.shard_id)]
         else:
             # Find highest-priority aged shard eligible to hold (high >= aging_s, medium >= 2*aging_s)
@@ -712,37 +909,20 @@ def plan(
                     or (holder.prio == "medium" and (now - holder.ready_at) >= 2.0 * cfg.aging_s)
                 ):
                     continue
-                h_why = why if holder is oldest else _check_admission(
-                    holder,
-                    cpu_avail=cpu_avail,
-                    avail_room_gib=avail_room,
-                    active_mem_items=active_mem_items,
-                    active_writes=active_writes,
-                    running_pools=running_pools,
-                    total_running_count=running_count,
-                    cfg=cfg,
-                )
+                if holder is oldest:
+                    h_why = why
+                else:
+                    _, h_why = _pick_worker(holder)
                 if h_why in ("cpu", "mem", "writes"):
                     res.aged_hold_for = (holder.job_id, holder.shard_id)
                     held = holder
-                    shadow_time = _shadow_time(
-                        holder,
-                        running,
-                        now,
-                        cpu_avail_raw=cpu_avail_raw,
-                        avail_room_gib=avail_room,
-                        cfg=cfg,
-                    )
+                    shadow_time = _shadow_time_multi(holder)
                     res.shadow_s = round(shadow_time, 1)
                     break
 
     # Stage 3 & 4: Fair-share picking + priority-scoped EASY backfill + start pacing + wait attribution
     remaining = list(pool_cands)
     while remaining:
-        if cfg.max_starts_per_tick > 0 and len(res.starts) >= cfg.max_starts_per_tick:
-            for c in remaining:
-                res.blocked_reasons.setdefault((c.job_id, c.shard_id), "pace")
-            break
         # Re-rank by fair-share deficit (lower usage/weight ratio first, then priority, then ready_at)
         remaining.sort(
             key=lambda c: (
@@ -753,13 +933,12 @@ def plan(
                 c.ready_at,
             )
         )
-        picked: CandidateShard | None = None
+        picked: tuple[CandidateShard, _WorkerState] | None = None
         for c in remaining:
             if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:
                 res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
                 continue
-            # Priority-scoped EASY backfill: an aged hold only blocks same-or-lower priority
-            # shards (never higher priority), and only when they would delay the held shard.
+            # Global writes conflict with an aged hold blocks same-or-lower priority across all workers.
             if (
                 held is not None
                 and (c.job_id, c.shard_id) != res.aged_hold_for
@@ -769,37 +948,20 @@ def plan(
                 if held_writes and write_sets_overlap(c.spec.get("writes") or [], held_writes):
                     res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
                     continue
-                if c.expected_s > shadow_time and not _fits_beside(
-                    c,
-                    held,
-                    cpu_avail=cpu_avail,
-                    avail_room_gib=avail_room,
-                    active_mem_items=active_mem_items,
-                    running_pools=running_pools,
-                    total_running_count=running_count,
-                    cfg=cfg,
-                ):
-                    res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold"
-                    continue
-            why = _check_admission(
-                c,
-                cpu_avail=cpu_avail,
-                avail_room_gib=avail_room,
-                active_mem_items=active_mem_items,
-                active_writes=active_writes,
-                running_pools=running_pools,
-                total_running_count=running_count,
-                cfg=cfg,
-            )
-            if why is None:
-                picked = c
+            chosen, why = _pick_worker(c, held_cand=held, held_shadow=shadow_time)
+            if chosen is not None:
+                res.blocked_reasons.pop((c.job_id, c.shard_id), None)
+                picked = (c, chosen)
                 break
-            res.blocked_reasons[(c.job_id, c.shard_id)] = why
+            if why == "pace":
+                res.blocked_reasons.setdefault((c.job_id, c.shard_id), "pace")
+            else:
+                res.blocked_reasons[(c.job_id, c.shard_id)] = why or "no-worker"
 
         if picked is None:
             break
-        _commit(picked)
-        remaining = [c for c in remaining if (c.job_id, c.shard_id) != (picked.job_id, picked.shard_id)]
+        _commit(picked[0], picked[1])
+        remaining = [c for c in remaining if (c.job_id, c.shard_id) != (picked[0].job_id, picked[0].shard_id)]
 
     return res
 

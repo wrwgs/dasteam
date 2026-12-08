@@ -214,6 +214,46 @@ class TestWeb(unittest.TestCase):
         self.assertEqual((status, err["error"]), (400, "team t2 has no manager"))
         self.assertEqual(self.post({"team": "t1", "text": "  "}, token=token)[0], 400)
 
+    def test_pwa_assets_and_allowed_hosts(self) -> None:
+        self.dash.next_payload(0, 5.0)
+        st, body = self.get("/manifest.webmanifest")
+        self.assertEqual(st, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["display"], "standalone")
+
+        st, svg = self.get("/icon.svg")
+        self.assertEqual(st, 200)
+        self.assertIn(b"<svg", svg)
+
+        st, png = self.get("/apple-touch-icon.png")
+        self.assertEqual(st, 200)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        # Unlisted Tailscale host is rejected until [web] allowed_hosts allows it
+        self.assertEqual(self.get("/api/snapshot", host="mac1.tail99.ts.net")[0], 403)
+        (self.home / "config.toml").write_text(
+            '[web]\nlisten = "127.0.0.1:0"\nas = "Wolf"\nallowed_hosts = ["*.ts.net", "box.local"]\n',
+            encoding="utf-8",
+        )
+        os.utime(self.home / "config.toml", (time.time() + 10, time.time() + 10))
+        version, _ = self.dash.next_payload(self.dash.version, 5.0)
+        self.dash.next_payload(version, 5.0)
+
+        self.assertEqual(self.get("/api/snapshot", host="mac1.tail99.ts.net")[0], 200)
+        self.assertEqual(self.get("/api/snapshot", host="box.local")[0], 200)
+        self.assertEqual(self.get("/api/snapshot", host="ts.net")[0], 403)  # wildcard requires subdomain
+        self.assertEqual(self.get("/api/snapshot", host="evil.example")[0], 403)
+
+        # POST /api/send accepts Origin from an allowed Tailscale hostname
+        snap = json.loads(self.get("/api/snapshot")[1])
+        st, sent = self.post(
+            {"team": "t1", "text": "sent from iphone"},
+            token=snap["token"],
+            origin="https://mac1.tail99.ts.net",
+        )
+        self.assertEqual(st, 200)
+        self.assertEqual(sent["topic"], "t1")
+
 
 if __name__ == "__main__":
     unittest.main()

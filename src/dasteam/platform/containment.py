@@ -86,6 +86,14 @@ class ContainmentBackend:
         """Cgroup v2 memory PSI (`some10`, `full10` percentages), or None where unavailable."""
         return None
 
+    def queue_reclaim_stats(self) -> dict[str, int] | None:
+        """Cumulative cgroup reclaim/thrash counters (`pgscan_direct`, `refault_file`, `high`, `max`), or None."""
+        return None
+
+    def queue_cpu_throttled_s(self) -> float | None:
+        """Cumulative CPU seconds throttled by `cpu.max` on this queue's cgroup, or None."""
+        return None
+
     def unit_oom_events(self, unit: dict[str, Any]) -> tuple[bool, bool]:
         """Return `(unit_oom, oom_killed)` read from cgroup `memory.events` before cleanup:
         `unit_oom` is True if this unit's own `memory.max` fired (`oom > 0`); `oom_killed` is
@@ -193,11 +201,13 @@ class CgroupV2Backend(ContainmentBackend):
 
     def set_mem_limit(self, gib: float | None, *, high_margin_gib: float = 2.0) -> None:
         """Cap the memory of all this queue's shards together (None: no cap), without swap.
-        Also sets `memory.high` (`gib - high_margin_gib`) as a soft reclaim/throttle cushion."""
+        Also sets `memory.high` (`gib - min(high_margin_gib, 2.0)`) as a clean-cache reclaim
+        cushion close to `memory.max` (keeping wider `high_margin_gib` for admission headroom)."""
         (self.root / "memory.max").write_text(str(int(gib * GIB)) if gib else "max", encoding="utf-8")
         try:
-            if gib and high_margin_gib > 0 and gib > high_margin_gib:
-                (self.root / "memory.high").write_text(str(int((gib - high_margin_gib) * GIB)), encoding="utf-8")
+            eff_margin = min(float(high_margin_gib), 2.0)
+            if gib and eff_margin > 0 and gib > eff_margin:
+                (self.root / "memory.high").write_text(str(int((gib - eff_margin) * GIB)), encoding="utf-8")
             else:
                 (self.root / "memory.high").write_text("max", encoding="utf-8")
         except OSError:
@@ -226,12 +236,45 @@ class CgroupV2Backend(ContainmentBackend):
             return None
 
     def queue_mem_room_gib(self) -> float | None:
+        """Room under `mem_limit_gib` against working-set memory (`anon + shmem + file_mapped + swap`).
+        Mapped binaries/libraries/data files cannot be evicted without refault thrashing."""
         if not self.mem_limit_gib:
             return None
-        priv = self.queue_mem_priv_gib()
-        if priv is None:
+        try:
+            ws = _working_set_gib(self.root)
+        except (OSError, ValueError):
             return None
-        return max(0.0, self.mem_limit_gib - priv)
+        return max(0.0, self.mem_limit_gib - ws)
+
+    def queue_reclaim_stats(self) -> dict[str, int] | None:
+        out: dict[str, int] = {}
+        try:
+            for ln in (self.root / "memory.stat").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if len(parts) >= 2:
+                    if parts[0] == "pgscan_direct":
+                        out["pgscan_direct"] = int(parts[1])
+                    elif parts[0] == "workingset_refault_file":
+                        out["refault_file"] = int(parts[1])
+        except (OSError, ValueError):
+            pass
+        try:
+            for ln in (self.root / "memory.events").read_text(encoding="utf-8").splitlines():
+                parts = ln.split()
+                if len(parts) >= 2 and parts[0] in ("high", "max"):
+                    out[parts[0]] = int(parts[1])
+        except (OSError, ValueError):
+            pass
+        return out or None
+
+    def queue_cpu_throttled_s(self) -> float | None:
+        try:
+            for ln in (self.root / "cpu.stat").read_text(encoding="utf-8").splitlines():
+                if ln.startswith("throttled_usec "):
+                    return int(ln.split()[1]) / 1_000_000.0
+        except (OSError, ValueError):
+            pass
+        return None
 
     def queue_mem_pressure(self) -> dict[str, float] | None:
         """Parse cgroup v2 `memory.pressure` for 10s PSI averages (`some10`, `full10`) and
@@ -534,6 +577,15 @@ def _private_gib(cg: Path) -> float:
     swap = cg / "memory.swap.current"
     swap_b = int(swap.read_text(encoding="utf-8").strip()) if swap.is_file() else 0
     return (int(stat.get("anon", 0)) + int(stat.get("shmem", 0)) + swap_b) / GIB
+
+
+def _working_set_gib(cg: Path) -> float:
+    """A queue cgroup's non-evictable working set: private memory plus `file_mapped` (executables,
+    shared libraries, and memory-mapped data files whose eviction triggers refault thrashing)."""
+    stat = dict(ln.split()[:2] for ln in (cg / "memory.stat").read_text(encoding="utf-8").splitlines() if " " in ln)
+    swap = cg / "memory.swap.current"
+    swap_b = int(swap.read_text(encoding="utf-8").strip()) if swap.is_file() else 0
+    return (int(stat.get("anon", 0)) + int(stat.get("shmem", 0)) + int(stat.get("file_mapped", 0)) + swap_b) / GIB
 
 
 def _no_swap(cg: Path) -> None:

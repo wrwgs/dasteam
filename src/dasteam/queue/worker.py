@@ -1,0 +1,792 @@
+"""Headless remote queue worker (`queue worker`) for multi-host execution.
+
+Connects to the authoritative dispatcher's store (typically over `DASTEAM_URL` HTTP/SSE
+against `dasteam daemon`), publishes local host + cgroup capacity & running-unit telemetry
+to `worker:<name>:state`, and executes declarative `run` / `kill` / `ack_receipts`
+instructions from `worker:<name>:cmd`.
+
+The dispatcher remains the single scheduler and SQLite writer; workers never mutate
+job/shard tables directly.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from ..config import DasteamConfig, QueueConfig
+from ..platform import singleton
+from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
+from ..platform.metrics import HostSampler, boot_id
+from ..store.client import RemoteStore
+from ..store.db import LocalStore
+from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
+from .scheduler import MEMORY_KILL_EXIT
+
+WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+WORKER_STALE_S = 30.0
+MAX_LOG_TAIL_BYTES = 16384
+
+
+def validate_worker_name(name: str) -> str:
+    clean = (name or "").strip()
+    if not clean or not WORKER_NAME_RE.match(clean):
+        raise UsageError(f"invalid worker name {name!r}: use 1-64 chars of [A-Za-z0-9._-]")
+    return clean
+
+
+def worker_state_key(name: str) -> str:
+    return f"worker:{name}:state"
+
+
+def worker_cmd_key(name: str) -> str:
+    return f"worker:{name}:cmd"
+
+
+def _read_log_tail(path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> str:
+    if not path.is_file():
+        return ""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > max_bytes:
+                fh.seek(size - max_bytes)
+            raw = fh.read(max_bytes)
+        return raw.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+class QueueWorker:
+    """Remote shard execution daemon driven by a dispatcher's `worker:<name>:cmd` state."""
+
+    def __init__(
+        self,
+        store: LocalStore | RemoteStore,
+        config: DasteamConfig,
+        *,
+        name: str | None = None,
+        queue_name: str = "default",
+        accepts: set[str] | frozenset[str] | list[str] | None = None,
+        qcfg_override: QueueConfig | None = None,
+        containment: ContainmentBackend | None = None,
+        work_home: Path | None = None,
+        stop_shards_on_exit: bool = False,
+    ) -> None:
+        self.store = store
+        self.config = config
+        self.name = validate_worker_name(name or socket.gethostname())
+        self.queue_name = queue_name
+        self.accepts = sorted({str(a).strip() for a in (accepts or {"task"}) if str(a).strip()})
+        if not self.accepts:
+            raise UsageError("worker must accept at least one shard kind (e.g. task)")
+        self.qcfg: QueueConfig = qcfg_override or config.queue_config(queue_name)
+        self.containment = containment or select_containment_backend(
+            queue=f"{queue_name}-w-{self.name}",
+            mem_limit_gib=self.qcfg.mem_limit_gib,
+            mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
+            cpu_limit_cores=self.qcfg.cpu_limit_cores,
+        )
+        self.work_home = (work_home or config.home).expanduser()
+        self.attempts_dir = self.work_home / "worker-attempts" / queue_name / self.name
+        self.attempts_dir.mkdir(parents=True, exist_ok=True)
+        self.stop_shards_on_exit = stop_shards_on_exit
+
+        self.sampler = HostSampler()
+        self._lock_fh: Any = None
+        self._runner_procs: list[subprocess.Popen[Any]] = []
+        # token -> runtime metadata
+        self._units: dict[str, dict[str, Any]] = {}
+        # token -> unacknowledged receipt dict
+        self._receipts: dict[str, dict[str, Any]] = {}
+        # token -> attempt control files to clean up once dispatcher acks the receipt
+        self._receipt_files: dict[str, list[Path]] = {}
+        # tokens we already handled (killed or acked) so stale cmd entries never re-launch
+        self._done_tokens: set[str] = set()
+        self._dead_since: dict[str, float] = {}
+        self._cpu_prev: dict[str, tuple[float, float, dict[int, float] | None]] = {}
+        self._cpu_ema: dict[str, float] = {}
+        self._prev_psi_full_total: float | None = None
+        self._last_psi_evict_t: float = 0.0
+        self._prev_throttled: tuple[float, float] | None = None
+        self._prev_reclaim: tuple[float, dict[str, int]] | None = None
+        self._cg_thrash_streak = 0
+        self._last_thrash_evict_t: float = 0.0
+        self._protected_prev: tuple[float, float] | None = None
+        self._stop = False
+        self._wake = threading.Event()
+        self._sse_thread: threading.Thread | None = None
+
+    def _acquire_lock(self) -> None:
+        lock_p = self.work_home / f"worker-{self.queue_name}-{self.name}.lock"
+        try:
+            self._lock_fh = singleton.acquire(lock_p)
+        except singleton.AlreadyRunning as e:
+            raise RuntimeError(f"worker {self.name!r} for queue {self.queue_name!r} is already running: {e}") from e
+
+    def _release_lock(self) -> None:
+        for p in self._runner_procs:
+            if p.poll() is None:
+                try:
+                    p.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    pass
+        self._runner_procs.clear()
+        try:
+            singleton.release(self._lock_fh)
+        except Exception:
+            pass
+        self._lock_fh = None
+
+    def _protected_busy_cores(self, now: float) -> float:
+        used = self.containment.protected_cpu_s()
+        if used is None:
+            self._protected_prev = None
+            return 0.0
+        prev, self._protected_prev = self._protected_prev, (now, used)
+        if prev is None or now <= prev[0]:
+            return 0.0
+        return max(0.0, (used - prev[1]) / (now - prev[0]))
+
+    def _cpu_throttled_cores(self, now: float) -> float:
+        used = self.containment.queue_cpu_throttled_s()
+        if used is None:
+            self._prev_throttled = None
+            return 0.0
+        prev, self._prev_throttled = self._prev_throttled, (now, used)
+        if prev is None or now <= prev[0]:
+            return 0.0
+        return max(0.0, (used - prev[1]) / (now - prev[0]))
+
+    def _reclaim_rates(self, now: float) -> tuple[float, float]:
+        cur = self.containment.queue_reclaim_stats()
+        if cur is None:
+            self._prev_reclaim = None
+            return (0.0, 0.0)
+        prev, self._prev_reclaim = self._prev_reclaim, (now, cur)
+        if prev is None or now <= prev[0]:
+            return (0.0, 0.0)
+        dt = now - prev[0]
+        page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+        mib = 1024.0 * 1024.0
+        d_refault = max(0, cur.get("refault_file", 0) - prev[1].get("refault_file", 0))
+        d_scan = max(0, cur.get("pgscan_direct", 0) - prev[1].get("pgscan_direct", 0))
+        return ((d_refault * page_sz) / mib / dt, (d_scan * page_sz) / mib / dt)
+
+    def _local_attempt_paths(
+        self, job_id: str, shard_id: str, attempt_n: int, token: str
+    ) -> tuple[Path, Path, Path, Path, Path, Path]:
+        safe_sh = "".join(c if c.isalnum() or c in "-_." else "_" for c in shard_id)
+        safe_tok = "".join(c if c.isalnum() or c in "-_." else "_" for c in token)[-12:]
+        base = self.attempts_dir / job_id
+        token_p = base / f"{safe_sh}.{attempt_n}.{safe_tok}.token.json"
+        claim_p = base / f"{safe_sh}.{attempt_n}.{safe_tok}.claim.json"
+        receipt_p = base / f"{safe_sh}.{attempt_n}.{safe_tok}.receipt.json"
+        wreceipt_p = base / f"{safe_sh}.{attempt_n}.{safe_tok}.wreceipt.json"
+        log_p = base / f"{safe_sh}.{attempt_n}.{safe_tok}.log"
+        out_dir = base / f"{safe_sh}.{attempt_n}.{safe_tok}.out"
+        return token_p, claim_p, receipt_p, wreceipt_p, log_p, out_dir
+
+    @staticmethod
+    def _unlink_quiet(paths: list[Path]) -> None:
+        for p in paths:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _spawn_attempt(self, spec: dict[str, Any], now: float) -> None:
+        token = str(spec["token"])
+        job_id = str(spec["job_id"])
+        shard_id = str(spec["shard_id"])
+        attempt_n = int(spec.get("attempt", 1))
+        cwd = str(spec.get("cwd") or os.getcwd())
+        cap_gib = float(spec.get("cap_gib", self.qcfg.max_shard_mem_cap_gib))
+        shared_io = bool(spec.get("shared_io", False))
+        unset_env = [str(k) for k in (spec.get("unset_env") or [])]
+
+        token_p, claim_p, receipt_p, wreceipt_p, local_log_p, local_out_dir = self._local_attempt_paths(
+            job_id, shard_id, attempt_n, token
+        )
+        if not Path(cwd).is_dir():
+            self._receipts[token] = {
+                "token": token,
+                "exit_code": 127,
+                "timed_out": False,
+                "unit_oom": False,
+                "oom_killed": False,
+                "wall_s": 0.01,
+                "peak_gib": 0.0,
+                "cpu_s": 0.0,
+                "ended_at": now,
+                "log_tail": f"queue worker {self.name}: working directory not found on worker: {cwd}\n",
+            }
+            self._done_tokens.add(token)
+            return
+
+        if shared_io and spec.get("log_path") and spec.get("out_dir"):
+            log_p = Path(str(spec["log_path"]))
+            out_dir = Path(str(spec["out_dir"]))
+        else:
+            log_p = local_log_p
+            out_dir = local_out_dir
+
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            log_p.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            self._receipts[token] = {
+                "token": token,
+                "exit_code": 127,
+                "timed_out": False,
+                "unit_oom": False,
+                "oom_killed": False,
+                "wall_s": 0.01,
+                "peak_gib": 0.0,
+                "cpu_s": 0.0,
+                "ended_at": now,
+                "log_tail": f"queue worker {self.name}: cannot create log/out dir: {e}\n",
+            }
+            self._done_tokens.add(token)
+            return
+
+        unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=float(spec.get("cores", 1)))
+        shard_env = dict(spec.get("env") or {})
+        shard_env["QUEUE_OUT"] = str(out_dir)
+        shard_env["VQ_OUT"] = str(out_dir)
+        shard_env["QUEUE_WORKER"] = self.name
+
+        token_payload = {
+            "token": token,
+            "job_id": job_id,
+            "shard_id": shard_id,
+            "attempt": attempt_n,
+            "cmd": spec["cmd"],
+            "cwd": cwd,
+            "cores": int(spec.get("cores", 1)),
+            "nice": int(spec.get("nice", 12)),
+            "timeout_s": spec.get("timeout_s"),
+            "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
+            "cap_gib": cap_gib,
+            "shared_io": shared_io,
+            "started_at": now,
+            "env": shard_env,
+            "claim_path": str(claim_p),
+            "receipt_path": str(receipt_p),
+            "wreceipt_path": str(wreceipt_p),
+            "log_path": str(log_p),
+            "unit": unit,
+        }
+        atomic_write_text(token_p, json.dumps(token_payload))
+
+        spawn_env = dict(os.environ)
+        for k in unset_env:
+            spawn_env.pop(k, None)
+        pkg_src = str(Path(__file__).resolve().parents[2])
+        existing_pp = spawn_env.get("PYTHONPATH", "")
+        pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
+        if pkg_src not in pp_parts:
+            spawn_env["PYTHONPATH"] = os.pathsep.join([pkg_src, *pp_parts]) if pp_parts else pkg_src
+
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=spawn_env,
+            start_new_session=True,
+            close_fds=True,
+        )
+        self._runner_procs.append(proc)
+        self._units[token] = {
+            "token": token,
+            "job_id": job_id,
+            "shard_id": shard_id,
+            "attempt": attempt_n,
+            "cores": float(spec.get("cores", 1)),
+            "cap_gib": cap_gib,
+            "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
+            "shared_io": shared_io,
+            "unit": unit,
+            "token_path": str(token_p),
+            "claim_path": str(claim_p),
+            "receipt_path": str(receipt_p),
+            "wreceipt_path": str(wreceipt_p),
+            "log_path": str(log_p),
+            "started_at": now,
+            "pid": None,
+            "pgid": None,
+        }
+
+    def _kill_unit_entry(self, entry: dict[str, Any], *, grace_s: float | None = None) -> None:
+        unit = entry["unit"]
+        pid = entry.get("pid")
+        pgid = entry.get("pgid")
+        if (not pid or not pgid) and Path(entry["claim_path"]).is_file():
+            try:
+                cd = json.loads(Path(entry["claim_path"]).read_text(encoding="utf-8"))
+                pid = cd.get("child_pid")
+                pgid = cd.get("pgid")
+            except Exception:
+                pass
+        be = backend_for_unit(unit, self.containment)
+        be.kill_unit(unit, pid=pid, pgid=pgid, grace_s=grace_s if grace_s is not None else float(entry.get("reap_grace_s", 5.0)))
+        be.cleanup_unit(unit)
+
+    def _rehydrate_existing(self) -> None:
+        """Reload any in-flight attempts on restart so running shards survive worker restarts."""
+        if not self.attempts_dir.is_dir():
+            return
+        for tok_p in sorted(self.attempts_dir.glob("*/*.token.json")):
+            try:
+                data = json.loads(tok_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            token = str(data.get("token") or "")
+            if not token or token in self._units or token in self._receipts:
+                continue
+            claim_p = Path(str(data.get("claim_path") or ""))
+            receipt_p = Path(str(data.get("receipt_path") or ""))
+            wreceipt_p = Path(str(data.get("wreceipt_path") or tok_p.with_name(tok_p.name.replace(".token.json", ".wreceipt.json"))))
+            log_p = Path(str(data.get("log_path") or ""))
+            shared_io = bool(data.get("shared_io", False))
+            cap_gib = float(data.get("cap_gib", self.qcfg.max_shard_mem_cap_gib))
+            started_at = float(data.get("started_at", now_ts()))
+            unit = data.get("unit") or {"backend": "posix", "token": token}
+            ctrl_files = [tok_p, claim_p, receipt_p, wreceipt_p]
+
+            # Prefer worker-synthesized cap_killed receipt over runner receipt
+            src_receipt = wreceipt_p if wreceipt_p.is_file() else (receipt_p if receipt_p.is_file() else None)
+            if src_receipt is not None:
+                try:
+                    if time.time() - src_receipt.stat().st_mtime > 3600.0:
+                        self._unlink_quiet(ctrl_files)
+                        continue
+                    rec = json.loads(src_receipt.read_text(encoding="utf-8"))
+                    if not shared_io and "log_tail" not in rec:
+                        rec["log_tail"] = _read_log_tail(log_p)
+                    self._receipts[token] = rec
+                    self._receipt_files[token] = ctrl_files
+                    self._done_tokens.add(token)
+                except Exception:
+                    continue
+                continue
+
+            pid = pgid = None
+            if claim_p.is_file():
+                try:
+                    cd = json.loads(claim_p.read_text(encoding="utf-8"))
+                    pid = cd.get("child_pid")
+                    pgid = cd.get("pgid")
+                except Exception:
+                    pass
+            st = backend_for_unit(unit, self.containment).unit_stats(unit, pid=pid, pgid=pgid)
+            recent_claim = claim_p.is_file() and (time.time() - claim_p.stat().st_mtime) < 60.0
+            if st.alive or recent_claim:
+                self._units[token] = {
+                    "token": token,
+                    "job_id": str(data.get("job_id") or ""),
+                    "shard_id": str(data.get("shard_id") or ""),
+                    "attempt": int(data.get("attempt", 1)),
+                    "cores": float(data.get("cores", 1)),
+                    "cap_gib": cap_gib,
+                    "reap_grace_s": float(data.get("reap_grace_s", self.qcfg.reap_grace_s)),
+                    "shared_io": shared_io,
+                    "unit": unit,
+                    "token_path": str(tok_p),
+                    "claim_path": str(claim_p),
+                    "receipt_path": str(receipt_p),
+                    "wreceipt_path": str(wreceipt_p),
+                    "log_path": str(log_p),
+                    "started_at": started_at,
+                    "pid": pid,
+                    "pgid": pgid,
+                }
+            elif claim_p.is_file():
+                # Old dead claim without receipt: prevent re-spawn on stale cmd
+                self._done_tokens.add(token)
+                self._unlink_quiet(ctrl_files)
+
+    def tick(self) -> dict[str, Any]:
+        """Run one worker reconciliation & heartbeat tick and publish `worker:<name>:state`."""
+        self._runner_procs = [p for p in self._runner_procs if p.poll() is None]
+        now = now_ts()
+        metrics = self.sampler.sample(0.0)
+        throttled_cores = self._cpu_throttled_cores(now)
+        refault_mib_s, scan_mib_s = self._reclaim_rates(now)
+
+        # 1. Read declarative command from dispatcher
+        cmd = self.store.get_queue_meta(queue_name=self.queue_name, key=worker_cmd_key(self.name)) or {}
+        seen_cmd_t = float(cmd.get("t") or 0.0)
+        ack_tokens = set(cmd.get("ack_receipts") or [])
+        for tok in ack_tokens:
+            self._receipts.pop(tok, None)
+            self._unlink_quiet(self._receipt_files.pop(tok, []))
+            self._done_tokens.add(tok)
+
+        kill_tokens = set(cmd.get("kill") or [])
+        for tok in kill_tokens:
+            self._done_tokens.add(tok)
+            entry = self._units.pop(tok, None)
+            if entry is not None:
+                self._kill_unit_entry(entry, grace_s=5.0)
+                self._unlink_quiet([
+                    Path(entry["token_path"]),
+                    Path(entry["claim_path"]),
+                    Path(entry["receipt_path"]),
+                    Path(entry["wreceipt_path"]),
+                ])
+                self._cpu_prev.pop(tok, None)
+                self._cpu_ema.pop(tok, None)
+                self._dead_since.pop(tok, None)
+            # Drop any pending receipt for a token explicitly killed by dispatcher
+            self._receipts.pop(tok, None)
+            self._unlink_quiet(self._receipt_files.pop(tok, []))
+
+        # 2. Reconcile running units: claims, receipts, runaway caps, live telemetry
+        units_pub: dict[str, dict[str, Any]] = {}
+        queue_busy_cores = 0.0
+        for tok in list(self._units.keys()):
+            entry = self._units[tok]
+            claim_p = Path(entry["claim_path"])
+            receipt_p = Path(entry["receipt_path"])
+            log_p = Path(entry["log_path"])
+            unit = entry["unit"]
+
+            if (not entry.get("pid") or not entry.get("pgid")) and claim_p.is_file():
+                try:
+                    cd = json.loads(claim_p.read_text(encoding="utf-8"))
+                    entry["pid"] = cd.get("child_pid")
+                    entry["pgid"] = cd.get("pgid")
+                except Exception:
+                    pass
+
+            pid = entry.get("pid")
+            pgid = entry.get("pgid")
+            be = backend_for_unit(unit, self.containment)
+
+            if receipt_p.is_file():
+                try:
+                    rec = json.loads(receipt_p.read_text(encoding="utf-8"))
+                except Exception:
+                    rec = {"token": tok, "exit_code": 1, "wall_s": 1.0, "peak_gib": 0.0, "cpu_s": 0.0}
+                be.kill_unit(unit, pid=pid, pgid=pgid, grace_s=float(entry.get("reap_grace_s", 5.0)))
+                be.cleanup_unit(unit)
+                if not entry.get("shared_io"):
+                    rec["log_tail"] = _read_log_tail(log_p)
+                self._receipts[tok] = rec
+                self._receipt_files[tok] = [
+                    Path(entry["token_path"]),
+                    claim_p,
+                    receipt_p,
+                    Path(entry["wreceipt_path"]),
+                ]
+                self._done_tokens.add(tok)
+                self._units.pop(tok, None)
+                self._cpu_prev.pop(tok, None)
+                self._cpu_ema.pop(tok, None)
+                self._dead_since.pop(tok, None)
+                continue
+
+            st = be.unit_stats(unit, pid=pid, pgid=pgid)
+            if not st.alive:
+                dead_t = self._dead_since.setdefault(tok, now)
+                if (now - dead_t) >= 15.0:
+                    # Runner disappeared without ever flushing receipt_p; clean up unit to avoid leaking cgroups
+                    be.cleanup_unit(unit)
+                    self._unlink_quiet([
+                        Path(entry["token_path"]),
+                        claim_p,
+                        receipt_p,
+                        Path(entry["wreceipt_path"]),
+                    ])
+                    self._done_tokens.add(tok)
+                    self._units.pop(tok, None)
+                    self._cpu_prev.pop(tok, None)
+                    self._cpu_ema.pop(tok, None)
+                    self._dead_since.pop(tok, None)
+                    continue
+            else:
+                self._dead_since.pop(tok, None)
+
+            cap_gib = float(entry.get("cap_gib", self.qcfg.max_shard_mem_cap_gib))
+            if st.alive and st.mem_gib > cap_gib:
+                self._kill_unit_entry(entry, grace_s=5.0)
+                wall_s = max(1.0, now - float(entry.get("started_at") or now))
+                rec = {
+                    "token": tok,
+                    "exit_code": MEMORY_KILL_EXIT,
+                    "timed_out": False,
+                    "unit_oom": True,
+                    "oom_killed": True,
+                    "cap_killed": True,
+                    "wall_s": round(wall_s, 3),
+                    "peak_gib": round(st.mem_gib, 4),
+                    "cpu_s": round(st.cpu_s, 3),
+                    "ended_at": now,
+                }
+                if not entry.get("shared_io"):
+                    rec["log_tail"] = _read_log_tail(log_p)
+                wreceipt_p = Path(entry["wreceipt_path"])
+                try:
+                    atomic_write_text(wreceipt_p, json.dumps(rec))
+                except OSError:
+                    pass
+                self._receipts[tok] = rec
+                self._receipt_files[tok] = [
+                    Path(entry["token_path"]),
+                    claim_p,
+                    receipt_p,
+                    wreceipt_p,
+                ]
+                self._done_tokens.add(tok)
+                self._units.pop(tok, None)
+                self._cpu_prev.pop(tok, None)
+                self._cpu_ema.pop(tok, None)
+                self._dead_since.pop(tok, None)
+                continue
+
+            # Update per-unit CPU EMA
+            prev = self._cpu_prev.get(tok)
+            if prev is not None and now > prev[0]:
+                prev_t, prev_total, prev_pids = prev
+                if st.pid_cpu_s is not None and prev_pids is not None:
+                    delta_cpu = sum(max(0.0, c - prev_pids.get(p, 0.0)) for p, c in st.pid_cpu_s.items())
+                else:
+                    delta_cpu = max(0.0, st.cpu_s - prev_total)
+                inst_cores = delta_cpu / (now - prev_t)
+                ema = 0.5 * inst_cores + 0.5 * self._cpu_ema.get(tok, inst_cores)
+            else:
+                ema = float(entry.get("cores", 1.0))
+            self._cpu_prev[tok] = (now, st.cpu_s, st.pid_cpu_s)
+            self._cpu_ema[tok] = ema
+            if st.alive:
+                queue_busy_cores += ema
+
+            units_pub[tok] = {
+                "job_id": entry["job_id"],
+                "shard_id": entry["shard_id"],
+                "attempt": entry["attempt"],
+                "alive": bool(st.alive),
+                "mem_gib": round(st.mem_gib, 4),
+                "cpu_s": round(st.cpu_s, 3),
+                "ema_cores": round(ema, 3),
+                "pid": pid,
+                "pgid": pgid,
+            }
+
+        # 3. Spawn any newly assigned tokens in cmd["run"]
+        run_map = cmd.get("run") or {}
+        if isinstance(run_map, dict):
+            for tok, spec in run_map.items():
+                if tok in self._units or tok in self._receipts or tok in self._done_tokens or tok in kill_tokens:
+                    continue
+                if not isinstance(spec, dict):
+                    continue
+                self._spawn_attempt(spec, now)
+                if tok in self._units:
+                    e = self._units[tok]
+                    units_pub[tok] = {
+                        "job_id": e["job_id"],
+                        "shard_id": e["shard_id"],
+                        "attempt": e["attempt"],
+                        "alive": True,
+                        "mem_gib": 0.0,
+                        "cpu_s": 0.0,
+                        "ema_cores": float(e.get("cores", 1.0)),
+                        "pid": e.get("pid"),
+                        "pgid": e.get("pgid"),
+                    }
+
+        # 4. Compute worker host/cgroup capacity, backpressure, and memory pressure signal
+        total_busy_cores = (metrics.cpu_busy_pct / 100.0) * metrics.cores_effective
+        protected_busy = self._protected_busy_cores(now)
+        outside_busy = max(0.0, total_busy_cores - queue_busy_cores - protected_busy)
+        cpu_budget = max(1.0, self.qcfg.target_cpu * metrics.cores_effective - outside_busy)
+        if self.qcfg.cpu_limit_cores is not None and self.qcfg.cpu_limit_cores > 0:
+            cpu_budget = min(cpu_budget, float(self.qcfg.cpu_limit_cores))
+
+        headroom = float(metrics.mem_headroom_gib or 0.0)
+        queue_mem_room = self.containment.queue_mem_room_gib()
+        queue_priv = self.containment.queue_mem_priv_gib()
+        if queue_priv is None:
+            queue_priv = sum(float(u["mem_gib"]) for u in units_pub.values())
+        host_avail = headroom - self.qcfg.mem_reserve_gib
+        avail_room = (
+            min(host_avail, queue_mem_room - self.qcfg.mem_cgroup_reserve_gib)
+            if queue_mem_room is not None
+            else host_avail
+        )
+
+        mem_psi = self.containment.queue_mem_pressure()
+        cg_kill_floor = min(self.qcfg.mem_kill_gib, 2.0, self.qcfg.mem_cgroup_reserve_gib * 0.5)
+        psi_growing = False
+        if mem_psi is not None:
+            full_total = mem_psi.get("full_total")
+            if full_total is None:
+                psi_growing = True
+            else:
+                psi_growing = self._prev_psi_full_total is not None and full_total > self._prev_psi_full_total
+                self._prev_psi_full_total = full_total
+        else:
+            self._prev_psi_full_total = None
+
+        if refault_mib_s >= 40.0 or scan_mib_s >= 100.0:
+            self._cg_thrash_streak += 1
+        else:
+            self._cg_thrash_streak = 0
+
+        pressure_reason: str | None = None
+        pressure_detail: str | None = None
+        if headroom < self.qcfg.mem_kill_gib:
+            pressure_reason = "host_floor"
+            pressure_detail = f"worker {self.name} headroom {headroom:.1f}G < {self.qcfg.mem_kill_gib:.1f}G (avail {metrics.mem_avail_gib:.1f}G)"
+        elif queue_mem_room is not None and cg_kill_floor > 0.0 and queue_mem_room < cg_kill_floor:
+            pressure_reason = "cgroup_floor"
+            pressure_detail = f"worker {self.name} cgroup room {queue_mem_room:.1f}G < {cg_kill_floor:.1f}G"
+        elif self._cg_thrash_streak >= 2 and (now - self._last_thrash_evict_t) >= 10.0:
+            pressure_reason = "cgroup_thrash"
+            pressure_detail = f"worker {self.name} cgroup reclaim thrash (refault {refault_mib_s:.1f} MiB/s, scan {scan_mib_s:.1f} MiB/s)"
+            self._last_thrash_evict_t = now
+            self._cg_thrash_streak = 0
+        elif (
+            mem_psi is not None
+            and psi_growing
+            and mem_psi.get("full10", 0.0) >= 10.0
+            and (now - self._last_psi_evict_t) >= 10.0
+            and (
+                headroom < self.qcfg.mem_reserve_gib
+                or (queue_mem_room is not None and queue_mem_room < self.qcfg.mem_cgroup_reserve_gib + 2.0)
+            )
+        ):
+            pressure_reason = "cgroup_psi"
+            pressure_detail = f"worker {self.name} cgroup memory PSI full10={mem_psi.get('full10', 0.0):.1f}%"
+            self._last_psi_evict_t = now
+
+        backpressure: str | None = None
+        if metrics.swap_out_mib_s >= 4.0:
+            backpressure = "swap_out"
+        elif refault_mib_s >= 10.0 or scan_mib_s >= 50.0:
+            backpressure = "reclaim"
+        elif throttled_cores >= 0.5:
+            backpressure = "cpu_throttled"
+
+        # Bound _done_tokens memory growth
+        if len(self._done_tokens) > 2000:
+            active_cmd_tokens = set(run_map.keys()) if isinstance(run_map, dict) else set()
+            self._done_tokens = self._done_tokens & (active_cmd_tokens | kill_tokens | set(self._receipts.keys()))
+
+        state: dict[str, Any] = {
+            "name": self.name,
+            "host": socket.gethostname(),
+            "boot": boot_id(),
+            "pid": os.getpid(),
+            "t": now,
+            "seen_cmd_t": seen_cmd_t,
+            "accepts": self.accepts,
+            "containment": self.containment.name,
+            "cores_effective": round(metrics.cores_effective, 2),
+            "cpu_budget": round(cpu_budget, 2),
+            "outside_busy_cores": round(outside_busy, 2),
+            "queue_busy_cores": round(queue_busy_cores, 2),
+            "throttled_cores": round(throttled_cores, 2),
+            "mem_avail_gib": round(metrics.mem_avail_gib, 2),
+            "mem_headroom_gib": round(headroom, 2),
+            "queue_mem_room_gib": None if queue_mem_room is None else round(queue_mem_room, 2),
+            "queue_priv_gib": round(queue_priv, 2),
+            "avail_room_gib": round(avail_room, 2),
+            "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
+            "refault_mib_s": round(refault_mib_s, 2),
+            "scan_mib_s": round(scan_mib_s, 2),
+            "backpressure": backpressure,
+            "pressure_reason": pressure_reason,
+            "pressure_detail": pressure_detail,
+            "max_starts_per_tick": self.qcfg.max_starts_per_tick,
+            "units": units_pub,
+            "receipts": dict(self._receipts),
+        }
+        self.store.set_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name), value=state)
+        return state
+
+    def _start_sse_watcher(self) -> None:
+        if not isinstance(self.store, RemoteStore):
+            return
+        cmd_k = worker_cmd_key(self.name)
+
+        def _loop() -> None:
+            while not self._stop:
+                try:
+                    for ev in self.store.stream_events(timeout=20.0):  # type: ignore[union-attr]
+                        if self._stop:
+                            return
+                        if ev.get("method") == "set_queue_meta" and ev.get("key") in (None, cmd_k):
+                            self._wake.set()
+                except Exception:
+                    pass
+                if not self._stop:
+                    self._wake.wait(timeout=2.0)
+
+        self._sse_thread = threading.Thread(target=_loop, name=f"worker-sse-{self.name}", daemon=True)
+        self._sse_thread.start()
+
+    def serve(self, *, interval_s: float = 2.0, once: bool = False) -> int:
+        self._acquire_lock()
+        self._rehydrate_existing()
+        if not once:
+            self._start_sse_watcher()
+
+        def _on_sig(_s: int, _f: Any) -> None:
+            self._stop = True
+            self._wake.set()
+
+        prev_term = signal.getsignal(signal.SIGTERM)
+        prev_int = signal.getsignal(signal.SIGINT)
+        try:
+            signal.signal(signal.SIGTERM, _on_sig)
+            signal.signal(signal.SIGINT, _on_sig)
+        except ValueError:
+            pass
+
+        try:
+            while not self._stop:
+                try:
+                    self.tick()
+                except (StoreBusy, RuntimeError, OSError) as e:
+                    if once:
+                        raise
+                    print(f"queue worker {self.name}: transient store error, retrying: {e}", file=sys.stderr, flush=True)
+                if once:
+                    return 0
+                self._wake.wait(timeout=max(0.25, interval_s))
+                self._wake.clear()
+            return 0
+        finally:
+            self._stop = True
+            self._wake.set()
+            try:
+                signal.signal(signal.SIGTERM, prev_term)
+                signal.signal(signal.SIGINT, prev_int)
+            except ValueError:
+                pass
+            if self.stop_shards_on_exit:
+                for entry in list(self._units.values()):
+                    try:
+                        self._kill_unit_entry(entry, grace_s=3.0)
+                    except Exception:
+                        pass
+                self._units.clear()
+            if not self._units and not self._receipts:
+                try:
+                    self.store.delete_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name))
+                except Exception:
+                    pass
+            self._release_lock()

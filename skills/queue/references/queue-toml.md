@@ -93,6 +93,7 @@ max_shard_mem_cap_gib = 24.0
 # mem_tail_k = 1.25            # quadrature tail multiplier in statistical memory admission
 # max_starts_per_tick = 4      # stagger cap on new shards launched per tick (0 = unlimited)
 # max_preemptions = 3          # re-queue budget for idempotent shards evicted under memory pressure
+# remote_dir = "/shared/.dasteam-remote" # shared dir for remote `queue worker` logs & QUEUE_OUT (outside DASTEAM_HOME)
 # job_cap = 8                  # unset: admission alone limits the running jobs
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
                                # memory (with what they run) as `services`; accounting only

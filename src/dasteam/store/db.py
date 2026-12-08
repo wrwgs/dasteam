@@ -2759,6 +2759,25 @@ class LocalStore:
                 "DELETE FROM queue_meta WHERE queue_name = ? AND key = ?", (queue_name, key)
             )
 
+    def list_queue_meta(self, queue_name: str, prefix: str = "") -> list[dict[str, Any]]:
+        with self._tx(write=False) as conn:
+            if prefix:
+                upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
+                rows = conn.execute(
+                    "SELECT key, value_json, updated_at FROM queue_meta "
+                    "WHERE queue_name = ? AND key >= ? AND key < ? ORDER BY key",
+                    (queue_name, prefix, upper),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT key, value_json, updated_at FROM queue_meta WHERE queue_name = ? ORDER BY key",
+                    (queue_name,),
+                ).fetchall()
+            return [
+                {"key": r["key"], "value": json.loads(r["value_json"]), "updated_at": float(r["updated_at"])}
+                for r in rows
+            ]
+
     # ------------------------------------------------------------------
     # Read-only SQL escape hatch
     # ------------------------------------------------------------------

@@ -12,16 +12,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
+from dataclasses import replace
+
 from ..adapters.base import detect_cli_session
 from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts
-from .dispatcher import Dispatcher
+from .dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, single_shard_manifest, validate_manifest
 from .scheduler import MEMORY_KILL_EXIT, History, extract_error_lines
+from .worker import WORKER_STALE_S, QueueWorker
 
 
 class StrictQueueParser(argparse.ArgumentParser):
@@ -234,6 +237,7 @@ def _add_global_options(p: argparse.ArgumentParser, *, suppress: bool = False) -
     p.add_argument("--file", "-f", dest="queue_file", help="path to queue.toml", **kw)
     p.add_argument("--home", help="override DASTEAM_HOME", **kw)
     p.add_argument("--url", help="override DASTEAM_URL", **kw)
+    p.add_argument("--token", help="override DASTEAM_TOKEN for daemon RPC auth", **kw)
     p.add_argument("--json", action="store_true", help="JSON output", **kw)
 
 
@@ -339,6 +343,23 @@ def build_parser() -> StrictQueueParser:
     psv.add_argument("--drain", action="store_true", help="admit nothing; exit once the running shards are done")
     psv.add_argument("--take-over", action="store_true", help="count shards still running on another host as lost")
 
+    # worker / workers
+    pwk = sub.add_parser("worker", help="run headless remote queue worker (connects via DASTEAM_URL)")
+    pwk.add_argument("--name", help="worker name (default: hostname)")
+    pwk.add_argument("--accepts", default="task", help="comma-separated shard kinds to accept (default: task)")
+    pwk.add_argument("--target-cpu", type=float, dest="target_cpu", help="override target CPU utilization fraction")
+    pwk.add_argument("--cpu-limit", type=float, dest="cpu_limit", help="override cgroup CPU core ceiling")
+    pwk.add_argument("--mem-limit", type=float, dest="mem_limit", help="override cgroup memory ceiling in GiB")
+    pwk.add_argument("--mem-reserve", type=float, dest="mem_reserve", help="override host memory reserve in GiB")
+    pwk.add_argument("--mem-cgroup-reserve", type=float, dest="mem_cgroup_reserve", help="override cgroup memory cushion in GiB")
+    pwk.add_argument("--mem-kill", type=float, dest="mem_kill", help="override host memory kill floor in GiB")
+    pwk.add_argument("--max-starts", type=int, dest="max_starts", help="override max starts per tick")
+    pwk.add_argument("--interval", type=float, default=2.0, help="heartbeat interval in seconds (default: 2.0)")
+    pwk.add_argument("--once", action="store_true", help="run one worker tick and exit")
+    pwk.add_argument("--stop-shards", action="store_true", help="kill running shards on worker exit")
+
+    sub.add_parser("workers", help="list registered remote workers for this queue")
+
     # hold / resume
     ph = sub.add_parser("hold", help="hold queue admission (requires --reason)")
     ph.add_argument("--reason", required=True)
@@ -371,7 +392,7 @@ def _load_graph_if_any(args: argparse.Namespace) -> QueueGraph | None:
 def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = load_config(home=args.home, url=args.url)
+    config = load_config(home=args.home, url=args.url, token=args.token)
     store = open_store(config)
 
     try:
@@ -561,10 +582,12 @@ def run_cli(argv: list[str] | None = None) -> int:
                 hold_s = " [HOLD]" if tick.get("hold") else ""
                 slab = tick.get("mem_slab_gib")
                 slab_s = f" slab {slab:.1f}G" if slab is not None else ""
+                workers_map = tick.get("workers") or {}
+                w_s = f" | workers={len(workers_map)}" if workers_map else ""
                 print(
                     f"queue={queue_name}{hold_s} | running={tick.get('running_shards', 0)} "
                     f"| cpu {tick.get('cpu_used', 0):.1f}/{tick.get('cpu_budget', 0):.1f} "
-                    f"| mem {tick.get('mem_avail_gib', 0):.1f}G avail{slab_s} ({tick.get('mem_room_gib', 0):.1f}G room)"
+                    f"| mem {tick.get('mem_avail_gib', 0):.1f}G avail{slab_s} ({tick.get('mem_room_gib', 0):.1f}G room){w_s}"
                 )
             if not jobs:
                 print("(queue idle)")
@@ -575,7 +598,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                     for sh in j["shards"]:
                         why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
                         mem = f" {sh['peak_gib']:.1f}G" if sh.get("peak_gib") else ""
-                        print(f"    {sh['shard_id']:<18} {sh['state']:<9}{mem}{why}")
+                        ah = str(sh.get("attempt_host") or "")
+                        loc = f" @{ah[len(REMOTE_HOST_PREFIX):]}" if ah.startswith(REMOTE_HOST_PREFIX) else ""
+                        print(f"    {sh['shard_id']:<18} {sh['state']:<9}{mem}{loc}{why}")
             return 0
 
         if args.cmd == "show":
@@ -638,6 +663,85 @@ def run_cli(argv: list[str] | None = None) -> int:
             except RuntimeError as e:  # another dispatcher, or shards running on another host
                 print(f"queue serve: {e}", file=sys.stderr)
                 return 1
+
+        if args.cmd == "worker":
+            accepts = [x.strip() for x in (args.accepts or "").split(",") if x.strip()]
+            wcfg = replace(qcfg)
+            if args.target_cpu is not None:
+                wcfg.target_cpu = float(args.target_cpu)
+            if args.cpu_limit is not None:
+                wcfg.cpu_limit_cores = float(args.cpu_limit) if args.cpu_limit > 0 else None
+            if args.mem_limit is not None:
+                wcfg.mem_limit_gib = float(args.mem_limit) if args.mem_limit > 0 else None
+            if args.mem_reserve is not None:
+                wcfg.mem_reserve_gib = float(args.mem_reserve)
+            if args.mem_cgroup_reserve is not None:
+                wcfg.mem_cgroup_reserve_gib = float(args.mem_cgroup_reserve)
+            if args.mem_kill is not None:
+                wcfg.mem_kill_gib = float(args.mem_kill)
+            if args.max_starts is not None:
+                wcfg.max_starts_per_tick = int(args.max_starts)
+            wk = QueueWorker(
+                store,
+                config,
+                name=args.name,
+                queue_name=queue_name,
+                accepts=accepts,
+                qcfg_override=wcfg,
+                stop_shards_on_exit=bool(args.stop_shards),
+            )
+            try:
+                return wk.serve(interval_s=args.interval, once=args.once)
+            except RuntimeError as e:
+                print(f"queue worker: {e}", file=sys.stderr)
+                return 1
+
+        if args.cmd == "workers":
+            now = now_ts()
+            rows = store.list_queue_meta(queue_name=queue_name, prefix="worker:")
+            items: list[dict[str, Any]] = []
+            for row in rows:
+                k = str(row.get("key") or "")
+                val = row.get("value")
+                parts = k.split(":")
+                if len(parts) != 3 or parts[2] != "state" or not isinstance(val, dict):
+                    continue
+                updated_at = float(row.get("updated_at") or val.get("t") or 0.0)
+                age_s = max(0.0, now - updated_at)
+                online = age_s <= WORKER_STALE_S
+                items.append({
+                    "name": parts[1],
+                    "online": online,
+                    "age_s": round(age_s, 1),
+                    "host": val.get("host"),
+                    "accepts": val.get("accepts") or ["task"],
+                    "containment": val.get("containment"),
+                    "running": len(val.get("units") or {}),
+                    "cpu_budget": val.get("cpu_budget"),
+                    "queue_busy_cores": val.get("queue_busy_cores"),
+                    "mem_avail_gib": val.get("mem_avail_gib"),
+                    "avail_room_gib": val.get("avail_room_gib"),
+                    "backpressure": val.get("backpressure"),
+                    "pressure_reason": val.get("pressure_reason"),
+                })
+            if args.json:
+                print(json.dumps({"queue": queue_name, "workers": items}, indent=2))
+                return 0
+            if not items:
+                print(f"(no remote workers registered for queue {queue_name})")
+                return 0
+            for it in items:
+                st = "online" if it["online"] else f"stale({fmt_age(it['age_s'])})"
+                acc = ",".join(it["accepts"])
+                bp = f" [{it['backpressure']}]" if it.get("backpressure") else ""
+                pr = f" [PRESSURE:{it['pressure_reason']}]" if it.get("pressure_reason") else ""
+                print(
+                    f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
+                    f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
+                    f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
+                    f"({it.get('containment') or '-'}){bp}{pr}"
+                )
+            return 0
 
         if args.cmd == "hold":
             meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "at": now_ts()}

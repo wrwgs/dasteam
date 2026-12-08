@@ -47,6 +47,9 @@ class QueueConfig:
     max_starts_per_tick: int = 4
     # Maximum times an idempotent shard is re-queued after aggregate memory pressure preemption.
     max_preemptions: int = 3
+    # Optional shared directory path mounted at the same path on dispatcher + remote workers
+    # (e.g. over Thunderbolt NFSv4) for remote shard logs and $QUEUE_OUT.
+    remote_dir: str | None = None
     job_cap: int | None = None  # None: admission alone limits the running jobs
     max_shard_mem_cap_gib: float = 24.0
     shard_cap_margin: float = 1.25
@@ -112,6 +115,7 @@ def _scratch_root(raw: Any) -> Path | None:
 class DasteamConfig:
     home: Path
     url: str | None = None
+    daemon_token: str | None = None
     artifacts_dir: Path | None = None
     timezone: str | None = None
     cache_warm_s: float = 240.0
@@ -207,6 +211,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.mem_limit_gib = float(raw["mem_limit_gib"]) if raw["mem_limit_gib"] else None
     if "cpu_limit_cores" in raw:
         qc.cpu_limit_cores = float(raw["cpu_limit_cores"]) if raw["cpu_limit_cores"] else None
+    if "remote_dir" in raw:
+        qc.remote_dir = str(raw["remote_dir"]).strip() or None
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):
         qc.class_weights = {str(k): float(v) for k, v in raw["class_weights"].items()}
     if "nice_by_prio" in raw and isinstance(raw["nice_by_prio"], dict):
@@ -228,22 +234,30 @@ def load_config(
     *,
     home: str | Path | None = None,
     url: str | None = None,
+    token: str | None = None,
     allow_unsafe_fs: bool | None = None,
 ) -> DasteamConfig:
-    resolved_home = Path(home).expanduser() if home else default_home()
-
-    # Load user config (~/.config/dasteam/config.toml), then home-level config.toml
+    # Load user config (~/.config/dasteam/config.toml) first so a `home = ...` setting there
+    # takes effect before reading `<home>/config.toml` (e.g. under non-login `docker exec`).
     user_cfg_path = Path(
         os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
     ).expanduser() / "dasteam" / "config.toml"
     raw = _load_toml(user_cfg_path)
+
+    if home is not None:
+        resolved_home = Path(home).expanduser()
+    elif os.environ.get("DASTEAM_HOME"):
+        resolved_home = Path(os.environ["DASTEAM_HOME"]).expanduser()
+    elif "home" in raw:
+        resolved_home = Path(str(raw["home"])).expanduser()
+    else:
+        resolved_home = default_home()
+
     home_raw = _load_toml(resolved_home / "config.toml")
     merged = {**raw, **home_raw}
 
-    if home is None and "home" in merged and not os.environ.get("DASTEAM_HOME"):
-        resolved_home = Path(str(merged["home"])).expanduser()
-
     resolved_url = url or os.environ.get("DASTEAM_URL") or merged.get("url")
+    resolved_token = token or os.environ.get("DASTEAM_TOKEN") or merged.get("daemon_token")
     art_env = os.environ.get("DASTEAM_ARTIFACTS_DIR") or merged.get("artifacts_dir")
     art_dir = Path(str(art_env)).expanduser() if art_env else None
 
@@ -267,6 +281,7 @@ def load_config(
     return DasteamConfig(
         home=resolved_home,
         url=str(resolved_url) if resolved_url else None,
+        daemon_token=str(resolved_token) if resolved_token else None,
         artifacts_dir=art_dir,
         timezone=os.environ.get("DASTEAM_TZ") or merged.get("timezone"),
         cache_warm_s=float(merged.get("cache_warm_s", 240.0)),

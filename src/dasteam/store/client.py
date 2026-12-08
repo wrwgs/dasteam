@@ -44,6 +44,13 @@ class RemoteStore:
             return http.client.HTTPSConnection(host, port, timeout=timeout), base
         return http.client.HTTPConnection(host, port, timeout=timeout), base
 
+    def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        hdrs = dict(extra or {})
+        tok = self.config.daemon_token
+        if tok:
+            hdrs["Authorization"] = f"Bearer {tok}"
+        return hdrs
+
     def _call(self, method: str, **params: Any) -> Any:
         conn, base = self._make_conn(timeout=30.0)
         payload = json.dumps({"method": method, "params": params}).encode("utf-8")
@@ -52,7 +59,7 @@ class RemoteStore:
                 "POST",
                 f"{base}/rpc",
                 body=payload,
-                headers={"Content-Type": "application/json"},
+                headers=self._auth_headers({"Content-Type": "application/json"}),
             )
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
@@ -64,6 +71,8 @@ class RemoteStore:
             if resp.status >= 400:
                 raise RuntimeError(data.get("error", f"daemon RPC error {resp.status}"))
             return data.get("result")
+        except (http.client.HTTPException, json.JSONDecodeError) as e:
+            raise RuntimeError(f"daemon RPC transport error: {e}") from e
         finally:
             conn.close()
 
@@ -71,7 +80,7 @@ class RemoteStore:
         """Yield SSE event dicts from `GET /events` until timeout or disconnect."""
         conn, base = self._make_conn(timeout=timeout)
         try:
-            conn.request("GET", f"{base}/events", headers={"Accept": "text/event-stream"})
+            conn.request("GET", f"{base}/events", headers=self._auth_headers({"Accept": "text/event-stream"}))
             resp = conn.getresponse()
             if resp.status != 200:
                 return

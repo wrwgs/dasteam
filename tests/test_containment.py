@@ -96,6 +96,19 @@ class TestContainment(unittest.TestCase):
         backend.set_mem_limit(55.0, high_margin_gib=2.0)
         self.assertEqual((qdir / "memory.max").read_text(), str(int(55 * GIB)))
         self.assertEqual((qdir / "memory.high").read_text(), str(int(53 * GIB)))
+        # Wide admission margin (e.g. 6 GiB) keeps memory.high within 2 GiB of memory.max so cache does not thrash
+        backend.set_mem_limit(48.0, high_margin_gib=6.0)
+        self.assertEqual((qdir / "memory.high").read_text(), str(int(46 * GIB)))
+        # Working-set room counts `anon + shmem + file_mapped`, ignoring unmapped clean `file`
+        (qdir / "memory.stat").write_text(
+            f"anon {int(20 * GIB)}\nfile {int(15 * GIB)}\nfile_mapped {int(5 * GIB)}\n"
+            f"pgscan_direct 12345\nworkingset_refault_file 6789\n"
+        )
+        (qdir / "memory.events").write_text("high 10\nmax 2\n")
+        (qdir / "cpu.stat").write_text("usage_usec 100\nthrottled_usec 2500000\n")
+        self.assertEqual(backend.queue_mem_room_gib(), 23.0)  # 48 - (20 anon + 5 file_mapped)
+        self.assertEqual(backend.queue_reclaim_stats(), {"pgscan_direct": 12345, "refault_file": 6789, "high": 10, "max": 2})
+        self.assertEqual(backend.queue_cpu_throttled_s(), 2.5)
         backend.set_mem_limit(None)
         self.assertEqual(((qdir / "memory.max").read_text(), (qdir / "memory.high").read_text()), ("max", "max"))
 
