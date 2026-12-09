@@ -243,6 +243,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
 
+-- A removed CLI can still have an in-flight mailbox call. Keep only its ID so
+-- the call cannot fall back to the new owner's registration or shared cursors.
+CREATE TABLE IF NOT EXISTS replaced_sessions (session_id TEXT PRIMARY KEY);
+
 CREATE TABLE IF NOT EXISTS listeners (
     listener_id     TEXT PRIMARY KEY,
     session_id      TEXT REFERENCES sessions(session_id) ON DELETE SET NULL,
@@ -596,6 +600,20 @@ class LocalStore:
                     f"session {session_id} is already registered as {existing['agent_disp']}; run `msg leave` first"
                 )
 
+            # The write transaction transfers ownership before any other join or
+            # listener can observe it. Keep name-owned work and mail cursors.
+            old = conn.execute(
+                "SELECT session_id FROM sessions WHERE agent = ? AND state = 'active' AND session_id != ?",
+                (agent_key, session_id),
+            ).fetchall()
+            for row in old:
+                sid = (row["session_id"],)
+                conn.execute("INSERT OR IGNORE INTO replaced_sessions VALUES (?)", sid)
+                conn.execute("DELETE FROM listeners WHERE session_id = ?", sid)
+                conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", sid)
+                conn.execute("DELETE FROM sessions WHERE session_id = ?", sid)
+            conn.execute("DELETE FROM replaced_sessions WHERE session_id = ?", (session_id,))
+
             merged_topics = list(canon_topics)
             if existing and existing["agent"] == agent_key and existing["state"] == "active":
                 for prev in json.loads(existing["topics_json"] or "[]"):
@@ -696,6 +714,7 @@ class LocalStore:
         state = "done" if done_status is not None else "retired"
         status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             if session_id:
                 row = conn.execute(
                     "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
@@ -815,7 +834,14 @@ class LocalStore:
                 out.append((row["parent_agent"], row["agent_disp"]))
         return out
 
-    def get_session(self, session_id: str | None = None, *, agent: str | None = None) -> dict[str, Any] | None:
+    @staticmethod
+    def _check_replaced(conn: sqlite3.Connection, session_id: str | None) -> None:
+        if session_id and conn.execute(
+            "SELECT 1 FROM replaced_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone():
+            raise UsageError("this session was replaced by a new join under the same name")
+
+    def get_session(self, session_id: str | None = None, *, agent: str | None = None, reject_replaced: bool = False) -> dict[str, Any] | None:
         """A session by id, or the freshest active session of `agent`."""
         with self._tx(write=False) as conn:
             if session_id:
@@ -830,6 +856,8 @@ class LocalStore:
             else:
                 raise UsageError("session_id or agent required")
             if not row:
+                if reject_replaced:
+                    self._check_replaced(conn, session_id)
                 return None
             d = dict(row)
             d["topics"] = json.loads(d["topics_json"] or "[]")
@@ -850,6 +878,7 @@ class LocalStore:
         clean = flatten_one_line(status)
         ts = now_ts()
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             state, n = self._apply_status(conn, agent_key=agent_key, session_id=session_id, status=clean, ts=ts,
                                           touch_turn=touch_turn)
             if n == 0 and session_id:
@@ -1005,6 +1034,7 @@ class LocalStore:
         pid_val = pid if pid is not None else os.getpid()
         ts = now_ts()
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             # Refuse to arm listener for a [DONE] session
             if session_id:
                 srow = conn.execute(
@@ -1475,6 +1505,7 @@ class LocalStore:
 
         ts = now_ts()
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             trow = conn.execute("SELECT 1 FROM topics WHERE name = ?", (topic_slug,)).fetchone()
             if not trow:
                 if create_topic:
@@ -1640,6 +1671,7 @@ class LocalStore:
         clean_note = flatten_one_line(note) if note else ""
         ts = now_ts()
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             mrow = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
             if not mrow:
                 raise UsageError(f"message #{message_id} not found")
@@ -1700,6 +1732,7 @@ class LocalStore:
         wake_all: bool = False,
     ) -> dict[str, Any]:
         """Split unread messages into actionable (wakes agent) vs passive (fyi/cc/cold-deferred)."""
+        self._check_replaced(conn, session_id)
         ts = now_ts()
         cache_warm = True
         if session_id:

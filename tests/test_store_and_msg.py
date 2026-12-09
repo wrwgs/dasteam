@@ -121,8 +121,11 @@ class TestStoreAndMsg(unittest.TestCase):
 
     def test_roster_after_restart_ignores_previous_listener_heartbeats(self) -> None:
         self.store.create_topic("work")
-        for sid in ("first", "replacement"):
-            self.store.join_session(session_id=sid, agent="Alice", topics=["work"], status=sid)
+        # Simulate duplicate active rows from a database created before takeovers.
+        for sid, agent in (("first", "Alice"), ("replacement", "Other")):
+            self.store.join_session(session_id=sid, agent=agent, topics=["work"], status=sid)
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE sessions SET agent = 'alice', agent_disp = 'Alice' WHERE session_id = 'replacement'")
         self.store.register_listener(listener_id="old", session_id="first", agent="Alice", topics=["work"])
         self.store.heartbeat_listener(listener_id="old")
         for legacy in (False, True):
@@ -135,6 +138,33 @@ class TestStoreAndMsg(unittest.TestCase):
                 self.assertFalse(row["listening"])
         self.store.join_session(session_id="first", agent="Alice", topics=["work"], status="explicitly rejoined")
         self.assertEqual(self.store.who()[0]["status"], "explicitly rejoined")
+
+    def test_join_transfers_name_and_mailbox(self) -> None:
+        self.store.create_topic("work")
+        self.store.join_session(session_id="old", agent="Alice", topics=["work"])
+        self.store.register_listener(listener_id="watch", session_id="old", agent="Alice", topics=["work"])
+        self.store.set_stop_hook_state("old", 1, 0, 1)
+        self.store.join_session(session_id="helper", agent="Alice.helper", topics=[])
+        self.store.send_message(topic="work", sender="Bob", to=["Alice"], kind="note", body="pending")
+        self.store.join_session(session_id="new", agent="ALICE", topics=["work"], status="new status")
+        self.assertIsNone(self.store.get_session("old"))
+        self.assertIsNone(self.store.get_stop_hook_state("old"))
+        self.assertFalse(self.store.heartbeat_listener("watch")["ok"])
+        self.assertEqual(self.store.get_session("helper")["state"], "active")
+        with self.assertRaisesRegex(UsageError, "replaced"):
+            self.store.update_status(agent="Alice", session_id="old", status="late")
+        with self.assertRaisesRegex(UsageError, "replaced"):
+            self.store.register_listener(listener_id="late", session_id="old", agent="Alice", topics=["work"])
+        with self.assertRaisesRegex(UsageError, "replaced"):
+            self.store.check_inbox(agent="Alice", topics=["work"], session_id="old")
+        with self.assertRaisesRegex(UsageError, "replaced"):
+            self.store.leave_session(session_id="old")
+        self.assertEqual(self.store.get_session("new")["status"], "new status")
+        batch = self.store.check_inbox(agent="Alice", topics=["work"], session_id="new")
+        self.assertEqual([m["body"] for m in batch["messages"]], ["pending"])
+        self.store.register_listener(listener_id="new-watch", session_id="new", agent="Alice", topics=["work"])
+        self.store.join_session(session_id="new", agent="Alice", topics=["work"])
+        self.assertTrue(self.store.heartbeat_listener("new-watch")["ok"])
 
     def test_cold_context_deferral_and_dual_cursors(self) -> None:
         self.store.create_topic("t1")

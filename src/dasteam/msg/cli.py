@@ -123,7 +123,7 @@ def _resolve_identity(
     topics of the same agent's last join on this machine)."""
     ctx = detect_cli_session()
     session_id = getattr(args, "session", None) or ctx.session_id
-    sess = store.get_session(session_id=session_id) if session_id else None
+    sess = store.get_session(session_id=session_id, reject_replaced=True) if session_id else None
 
     agent = getattr(args, "agent", None) or os.environ.get("DASTEAM_AS")
     if not agent and sess:
