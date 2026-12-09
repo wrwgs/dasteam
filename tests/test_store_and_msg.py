@@ -119,6 +119,23 @@ class TestStoreAndMsg(unittest.TestCase):
         roster = self.store.who(topic="sprint-1", include_all=True)
         self.assertTrue(any(r["agent_key"] == "aeneas" and r["state"] == "listening" for r in roster))
 
+    def test_roster_after_restart_ignores_previous_listener_heartbeats(self) -> None:
+        self.store.create_topic("work")
+        for sid in ("first", "replacement"):
+            self.store.join_session(session_id=sid, agent="Alice", topics=["work"], status=sid)
+        self.store.register_listener(listener_id="old", session_id="first", agent="Alice", topics=["work"])
+        self.store.heartbeat_listener(listener_id="old")
+        for legacy in (False, True):
+            if legacy:
+                with self.store._tx(write=True) as conn:
+                    conn.execute("UPDATE sessions SET joined_at = NULL")
+            for filters in ({}, {"name": "Alice"}, {"topic": "work", "include_all": True}):
+                [row] = self.store.who(**filters)
+                self.assertEqual(row["status"], "replacement")
+                self.assertFalse(row["listening"])
+        self.store.join_session(session_id="first", agent="Alice", topics=["work"], status="explicitly rejoined")
+        self.assertEqual(self.store.who()[0]["status"], "explicitly rejoined")
+
     def test_cold_context_deferral_and_dual_cursors(self) -> None:
         self.store.create_topic("t1")
         self.store.join_session(session_id="s-mgr", agent="Lead", topics=["t1"], role="manager")

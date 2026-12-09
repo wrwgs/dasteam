@@ -235,8 +235,15 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
         [m] = self.store.read_messages([sent["id"]])
         self.assertEqual((m["sender_disp"], m["subject"], m["body"]), ("Wolf", "How is it going?", "How is it going?\nDetails."))
         answer = self.store.send_message(sender="Priam", topic="t1", to=["Wolf"], kind="note", body="fine", reply_to=m["id"])
-        self.dash.next_payload(self.dash.version, 5.0)
-        mail = json.loads(self.get("/api/snapshot")[1])["mail"]["messages"]
+        # A refresh already in progress when the reply was sent can publish first.
+        deadline = time.monotonic() + 5
+        version = self.dash.version
+        while True:
+            mail = json.loads(self.get("/api/snapshot")[1])["mail"]["messages"]
+            remaining = deadline - time.monotonic()
+            if any(x["id"] == answer["id"] for x in mail) or remaining <= 0:
+                break
+            version, _ = self.dash.next_payload(version, remaining)
         self.assertEqual([x["id"] for x in mail], [m["id"], answer["id"]])  # both ways, oldest first
         status, sent = self.post({"text": "thanks", "reply_to": answer["id"]}, token=token)
         self.assertEqual((status, sent["to"]), (200, ["Priam"]))  # a reply goes to who wrote

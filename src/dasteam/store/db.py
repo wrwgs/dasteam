@@ -32,7 +32,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 # Alerts about a member being absent or idle: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -236,6 +236,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     heartbeat_at    REAL NOT NULL,
     retired_at      REAL,
     proxy           INTEGER NOT NULL DEFAULT 0,
+    joined_at       REAL,
     status_at       REAL,
     model           TEXT,
     wait_deliveries INTEGER NOT NULL DEFAULT 0
@@ -421,7 +422,8 @@ class LocalStore:
         recorded at each turn end); version 9 adds `jobs.approval` and `jobs.approved_by` (a job
         with exclusive shards waits for an architect's approval); version 10 adds
         `sessions.wait_deliveries` (consecutive background `msg wait` deliveries without subsequent
-        turn activity, cleared on real agent actions). Processes from before it name their insert columns and read
+        turn activity, cleared on real agent actions); version 11 adds the explicit join time
+        so listener heartbeats cannot change which session represents a restarted agent. Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -433,6 +435,8 @@ class LocalStore:
             if "origin_topic" not in cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN origin_topic TEXT REFERENCES topics(name)")
             scols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "joined_at" not in scols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN joined_at REAL")
             if "proxy" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0")
             tcols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
@@ -602,9 +606,10 @@ class LocalStore:
                 """
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
-                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?)
+                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model, joined_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
+                    joined_at = excluded.joined_at,
                     agent = excluded.agent,
                     agent_disp = excluded.agent_disp,
                     parent_agent = excluded.parent_agent,
@@ -641,6 +646,7 @@ class LocalStore:
                     1 if proxy else 0,
                     ts if status else None,
                     model,
+                    ts,
                 ),
             )
 
@@ -1138,15 +1144,18 @@ class LocalStore:
         topic_slug = validate_topic(topic)[0] if topic else None
         name_key = validate_agent(name)[0] if name else None
 
+        # One row represents each name. A listener can keep heartbeating an old
+        # session after a restart. Rank active sessions by registration, using
+        # insertion order for databases that predate joined_at. For a name with
+        # only ended sessions retain the existing most-recent activity order.
+        order = ("ORDER BY (state = 'active') DESC, "
+                 "CASE WHEN state = 'active' THEN joined_at ELSE heartbeat_at END DESC, rowid DESC")
         with self._tx(write=False) as conn:
             if name_key:
-                srows = conn.execute(
-                    "SELECT * FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC", (name_key,)
-                ).fetchall()
+                srows = conn.execute(f"SELECT * FROM sessions WHERE agent = ? {order}", (name_key,)).fetchall()
             else:
                 srows = conn.execute(
-                    "SELECT * FROM sessions WHERE heartbeat_at >= ? OR state = 'active' ORDER BY heartbeat_at DESC",
-                    (min_ts,),
+                    f"SELECT * FROM sessions WHERE heartbeat_at >= ? OR state = 'active' {order}", (min_ts,)
                 ).fetchall()
             lrows = conn.execute(
                 "SELECT * FROM listeners WHERE heartbeat_at >= ?",
@@ -1174,8 +1183,9 @@ class LocalStore:
                 continue
             ag = sd["agent"]
             if ag in by_agent:
-                continue  # keep freshest session per agent
-            listeners = live_listeners_by_agent.get(ag, [])
+                continue  # already selected the representative session
+            listeners = [l for l in live_listeners_by_agent.get(ag, [])
+                         if l["session_id"] in (None, sd["session_id"])]
             if topic_slug:
                 listening = any(topic_slug in l["topics"] for l in listeners)
             else:
