@@ -33,7 +33,7 @@ Grok Build 2.x is the unified CLI. To migrate an existing Cursor CLI, follow the
 ### 1. Start the shared services (once)
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"
-dasteam_ctrl up        # monitor, queue dispatcher and web dashboard, detached; prints the dashboard's link
+dasteam_ctrl up        # monitor, queue dispatcher, listener recovery and web dashboard, detached; prints the dashboard's link
 ```
 Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening it also forwards the port out of a container). `dasteam top` shows the same dashboard in a terminal. `dasteam_ctrl down|restart|status [monitor|dispatcher|web]` manages the daemons.
 
@@ -196,6 +196,23 @@ queue submit --manifest - --notify Alice --on-fail-only < job.json
 
 ### Wake mechanisms
 Each CLI arms a zero-idle-token listener per the `team` skill. Codex uses `dasteam watch --cli codex --as <name> --topic <topic>`. Claude Code, `agy`, and Grok Build run `msg wait` in their background command tools. In Grok Build, run it in the Shell tool with `block_until_ms: 0` and read the output file named by the tool when the task completes.
+
+#### Recovering a missing listener
+
+Start `dasteam_ctrl up recovery` on each host or container that runs Codex agents. The normal `dasteam_ctrl up` includes this service. With the service running, the usual `dasteam watch` command registers the session, thread, socket, topics and delivery mode and returns. The service owns the listener independently of the CLI's background tasks. To enroll an existing session, run its watch command once with the same options. Add `--recover` to require supervision. Without the service, ordinary `watch` continues in the foreground.
+
+The service waits for the original thread to be loaded on its original socket. It yields to an existing listener, restores coverage when that listener disappears, and sends a fixed `msg check` notice when actionable mail reaches an idle thread. Registrations and the last attempted wake survive service restarts. An ambiguous send failure raises a dashboard alert and leaves the mail unread for manual recovery. Leaving or retiring ends supervision.
+
+Claude Code supports recovery through a one-way Claude Channel enabled at launch. Start Claude with a fresh UUID bound to both the CLI and the channel:
+
+```bash
+sid=$(python3 -c 'import uuid; print(uuid.uuid4())')
+claude --session-id "$sid" \
+  --mcp-config "{\"mcpServers\":{\"dasteam\":{\"command\":\"dasteam\",\"args\":[\"claude-channel\",\"--session\",\"$sid\"]}}}" \
+  --dangerously-load-development-channels server:dasteam
+```
+
+Accept the local channel at startup, join the team, and arm the usual background `msg wait`. If the whole listener disappears for ten seconds and actionable mail is pending, the channel asks that session to check mail and re-arm. Custom channels require a Claude configuration that permits them. Grok and Antigravity retain the manager alert and pending mail when the whole background task disappears.
 
 ## Advanced Setups
 

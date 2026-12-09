@@ -15,6 +15,7 @@ from .adapters.install import install_cli_integrations
 from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
+from .daemon import recovery
 from .daemon.github import GitHubWatcher
 from .daemon.monitor import TeamMonitor
 from .platform import singleton
@@ -62,6 +63,11 @@ def build_parser() -> StrictMetaParser:
     pw.add_argument("--debounce", type=float, default=2.0)
     pw.add_argument("--dry-run", action="store_true")
     pw.add_argument("--once", action="store_true")
+
+    pw.add_argument("--recover", action="store_true", help="require the independent recovery service")
+    sub.add_parser("recovery", help="supervise registered Codex watchers on this host")
+    pc = sub.add_parser("claude-channel", help="serve a session-bound Claude mailbox recovery channel over stdio")
+    pc.add_argument("--session", required=True, help="same UUID as claude --session-id")
 
     # wake-codex (direct diagnostic / manual wake)
     pwc = sub.add_parser("wake-codex", help="send one wake turn to a Codex thread via Unix socket")
@@ -204,12 +210,32 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         store = open_store(config)
 
+        if args.cmd == "recovery":
+            try:
+                lock = singleton.acquire(recovery.lock_path(config))
+            except singleton.AlreadyRunning as e:
+                raise UsageError(str(e)) from e
+            try:
+                recovery.Recovery(store, config).run()
+            finally:
+                singleton.release(lock)
+            return 0
+        if args.cmd == "claude-channel":
+            from .adapters.claude_channel import run_channel
+            return run_channel(store, config, args.session)
         if args.cmd == "watch":
             ctx = detect_cli_session()
             sid = args.session or ctx.session_id
             tid = args.thread or ctx.thread_id or sid
             if not sid or not tid:
                 raise UsageError("--session and --thread required (or run inside Codex session)")
+            if args.recover and (args.once or args.dry_run):
+                raise UsageError("--recover is for a persistent watcher")
+            if not (args.once or args.dry_run) and (args.recover or singleton.holder(recovery.lock_path(config))):
+                recovery.register(store, config, args.agent, args.topic, sid, tid,
+                                  Path(args.socket) if args.socket else None, args.manager, args.wake_all, args.debounce)
+                print("watch registered with this host's recovery service")
+                return 0
             return run_codex_watcher(
                 store,
                 config,

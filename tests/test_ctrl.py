@@ -77,7 +77,7 @@ class TestCtrl(unittest.TestCase):
         rc, out = self.run_ctrl("up", "web")
         self.assertEqual(rc, 1)
         self.assertIn("enabled = false", out)
-        self.assertEqual(self.run_ctrl("status")[1].count("\n"), 2)  # monitor, dispatcher: no web
+        self.assertEqual(self.run_ctrl("status")[1].count("\n"), 3)  # monitor, dispatcher, recovery: no web
         (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\n', encoding="utf-8")
         rc, out = self.run_ctrl("up", "web")
         try:

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import socket
 import sys
 from pathlib import Path
 from typing import Any, NoReturn
@@ -502,6 +503,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 agent=agent,
                 topics=topics,
                 cli=ctx.cli,
+                host=socket.gethostname(),
                 role=args.role,
                 thread_id=ctx.thread_id,
                 pid=os.getpid(),

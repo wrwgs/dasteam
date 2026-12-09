@@ -1,4 +1,4 @@
-"""`dasteam_ctrl up|down|restart|status [monitor|dispatcher|web]`: run the team daemons on this host.
+"""`dasteam_ctrl up|down|restart|status [monitor|dispatcher|web|recovery]`: run the team daemons on this host.
 
 One monitor serves every team and one dispatcher runs each queue; each holds a lock file in
 `$DASTEAM_HOME` that names its host and pid (`platform/singleton.py`), so a second one, in any
@@ -23,11 +23,12 @@ from pathlib import Path
 from typing import Any
 
 from .config import DasteamConfig, load_config
+from .daemon.recovery import lock_path as recovery_lock
 from .platform import singleton
 from .tui.web import lock_name, page_url, parse_listen, terminal_link
 from .util import EX_USAGE
 
-DAEMONS = ("monitor", "dispatcher", "web")
+DAEMONS = ("monitor", "dispatcher", "web", "recovery")
 DEFAULT_LISTEN = "127.0.0.1:8765"
 STOP_WAIT_S = 30.0
 START_WAIT_S = 5.0
@@ -49,6 +50,8 @@ class Ctrl:
         return f"dispatcher {self.queue}" if daemon == "dispatcher" and self.named else daemon
 
     def lock_path(self, daemon: str) -> Path:
+        if daemon == "recovery":
+            return recovery_lock(self.config)
         if daemon == "dispatcher":
             return self.config.home / f"dispatcher-{self.queue}.lock"
         if daemon == "web":
@@ -62,6 +65,8 @@ class Ctrl:
         return str(self.config.web.get("listen") or DEFAULT_LISTEN)
 
     def command(self, daemon: str) -> list[str]:
+        if daemon == "recovery":
+            return [_bin("dasteam"), "--home", str(self.config.home), "recovery"]
         if daemon == "monitor":
             return [_bin("dasteam"), "monitor"]
         if daemon == "web":
@@ -96,7 +101,7 @@ class Ctrl:
             return 1
         logs = self.config.logs_dir
         logs.mkdir(parents=True, exist_ok=True)
-        log = logs / {"dispatcher": f"dispatcher-{self.queue}.log", "web": f"web-{self.host}.log"}.get(daemon, f"{daemon}.log")
+        log = logs / {"dispatcher": f"dispatcher-{self.queue}.log", "web": f"web-{self.host}.log", "recovery": f"recovery-{self.host}.log"}.get(daemon, f"{daemon}.log")
         with log.open("a", encoding="utf-8") as fh:
             fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S %Z')} dasteam_ctrl up on {self.host}\n")
             fh.flush()
@@ -145,8 +150,8 @@ class Ctrl:
 def run_cli(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="dasteam_ctrl", description=__doc__.split("\n\n")[0])
     p.add_argument("action", choices=["up", "down", "restart", "status"])
-    p.add_argument("daemons", nargs="*", metavar="monitor|dispatcher|web",
-                   help="default: all three (web unless [web] enabled = false)")
+    p.add_argument("daemons", nargs="*", metavar="monitor|dispatcher|web|recovery",
+                   help="default: all daemons (web unless [web] enabled = false)")
     p.add_argument("--queue", help="one dispatcher's queue (default: every queue in config.toml, else `default`)")
     p.add_argument("--home", help="DASTEAM_HOME override")
     try:
@@ -155,7 +160,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         return EX_USAGE if e.code else 0
     bad = [d for d in args.daemons if d not in DAEMONS]
     if bad:
-        print(f"dasteam_ctrl: unknown daemon {bad[0]!r} (monitor, dispatcher or web)", file=sys.stderr)
+        print(f"dasteam_ctrl: unknown daemon {bad[0]!r} (monitor, dispatcher, web or recovery)", file=sys.stderr)
         return EX_USAGE
     config = load_config(home=args.home)
     queues = [args.queue] if args.queue else sorted(config.queues) or ["default"]
