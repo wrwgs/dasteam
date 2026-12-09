@@ -151,6 +151,8 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
     def test_snapshot_is_shared_data(self) -> None:
         snap = collect(self.store, self.cfg, HostSampler(), tasks=True, bodies=True)
         json.dumps(snap)  # plain data
+        self.assertGreater(snap["host"]["disk_total_bytes"], 0)
+        self.assertTrue(snap["host"]["disk_summary"].endswith(" free"))
         [job] = snap["jobs"]
         self.assertEqual((job["id"], job["ready"], job["running"]), ("j1", 1, 0))
         [msg] = snap["messages"]
@@ -162,6 +164,7 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
         status, page = self.get("/")
         self.assertEqual(status, 200)
         self.assertIn(b"<title>dasteam top</title>", page)
+        self.assertLess(page.index(b'id="disk"'), page.index(b'id="swap"'))
         self.dash.next_payload(0, 5.0)  # the first snapshot is in
         status, body = self.get("/api/snapshot")
         self.assertEqual((status, json.loads(body)["jobs"][0]["label"]), (200, "build"))
@@ -235,8 +238,15 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
         [m] = self.store.read_messages([sent["id"]])
         self.assertEqual((m["sender_disp"], m["subject"], m["body"]), ("Wolf", "How is it going?", "How is it going?\nDetails."))
         answer = self.store.send_message(sender="Priam", topic="t1", to=["Wolf"], kind="note", body="fine", reply_to=m["id"])
-        self.dash.next_payload(self.dash.version, 5.0)
-        mail = json.loads(self.get("/api/snapshot")[1])["mail"]["messages"]
+        # A refresh already in progress when the reply was sent can publish first.
+        deadline = time.monotonic() + 5
+        version = self.dash.version
+        while True:
+            mail = json.loads(self.get("/api/snapshot")[1])["mail"]["messages"]
+            remaining = deadline - time.monotonic()
+            if any(x["id"] == answer["id"] for x in mail) or remaining <= 0:
+                break
+            version, _ = self.dash.next_payload(version, remaining)
         self.assertEqual([x["id"] for x in mail], [m["id"], answer["id"]])  # both ways, oldest first
         status, sent = self.post({"text": "thanks", "reply_to": answer["id"]}, token=token)
         self.assertEqual((status, sent["to"]), (200, ["Priam"]))  # a reply goes to who wrote

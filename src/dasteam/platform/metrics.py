@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -28,6 +29,29 @@ TIER_FLOORS: dict[str, tuple[float, float, int]] = {
     "medium": (45.0, 10.0, 10),
     "low": (65.0, 16.0, 19),
 }
+
+
+@dataclass(frozen=True)
+class DiskSpace:
+    free: int
+    total: int
+
+    @classmethod
+    def sample(cls, path: Path) -> DiskSpace | None:
+        """Space available to the current user on the filesystem containing path."""
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError:
+            return None
+        return cls(usage.free, usage.total) if usage.total > 0 else None
+
+    def summary(self) -> str:
+        def size(n: int) -> str:
+            if n >= 1024 ** 4:
+                return f"{round(n / 1024 ** 4, 1):g}t"
+            return f"{n / GIB:.0f}g"
+
+        return f"{size(self.free)}/{size(self.total)} free"
 
 
 @dataclass

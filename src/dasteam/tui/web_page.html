@@ -295,7 +295,8 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
   .queuebtn .label { font-size: 11.5px; color: var(--accent); text-transform: uppercase; letter-spacing: .5px; font-weight: 650; }
   .queuebtn .value { font-family: var(--mono); font-size: 15px; white-space: nowrap; }
   .metric-mem { order: 6; flex: 1 1 100%; }
-  .metric-swap { order: 7; flex: 1 1 100%; flex-direction: row; align-items: baseline; gap: 8px; }
+  .metric-disk { order: 7; }
+  .metric-swap { order: 8; flex: 1 1 100%; flex-direction: row; align-items: baseline; gap: 8px; }
   .metric .label { font-size: 11.5px; }
   .metric .value { font-size: 15px; }
   .bar { min-width: 0; width: 100%; height: 9px; border-radius: 5px; }
@@ -479,6 +480,7 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
   <div class="metric metric-cpu"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
   <div class="metric metric-mem"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
+  <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
     <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter team or search">Filter <span class="fbadge" id="filterbadge"></span></button>
@@ -710,6 +712,7 @@ function renderHeader(s) {
   replace("memlegend", parts.filter(p => p[1] > 0.05).map(([k, v]) =>
     el("span", {}, el("i", { style: `background:var(--${k})` }), `${k} ${gib(v)}`)),
     el("span", {}, el("i", { style: "background:var(--free)" }), `free ${gib(h.mem_headroom_gib)}`));
+  setText("disk", h.disk_summary || "–");
   replace("swap", `${h.swap_out_mib_s.toFixed(1)} MiB/s `,
     h.pressure_level !== "normal" ? el("span", { class: "pressure " + h.pressure_level, text: h.pressure_level }) : null);
   spark("cpuspark", hist.cpu, 100, css.getPropertyValue("--accent"));

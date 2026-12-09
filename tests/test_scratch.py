@@ -93,6 +93,7 @@ class TestScratch(unittest.TestCase):
         self.assertEqual((sess["state"], sess["status"]), ("done", "[DONE] landed (kept: Hector-wip)"))
 
     def test_monitor_reports_trees_that_outlived_their_owner(self) -> None:
+        self.cfg.monitor["disk_alert_gib"] = 0
         mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
                           task_stuck_s=0, stall_s=0, subagent_idle_s=0, scratch_grace_s=0)
         self.store.join_session(session_id="agent-1", agent="Hector.fix", topics=[], status="fixing")

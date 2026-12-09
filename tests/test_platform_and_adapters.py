@@ -29,7 +29,7 @@ from dasteam.config import load_config
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.daemon.watch import run_codex_watcher
 from dasteam.msg.cli import run_cli as run_msg_cli
-from dasteam.platform.metrics import HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
+from dasteam.platform.metrics import DiskSpace, HostMetrics, HostSampler, linux_memory, recommend_concurrency, ru_maxrss_gib
 from dasteam.store.db import LocalStore
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.tui.top import SECTION_WEIGHTS, Style, _pr_watch_lines, _allocate_rows, _cut, _mem_tag, _visible_len, render_frame
@@ -138,6 +138,33 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.store.set_queue_meta("q1", "dispatcher_lease", {"pid": 1, "host": "h", "t": now_ts()})
         mon.check_once()  # fresh lease resolves
         self.assertEqual(dispatcher_alerts(), [])
+
+    def test_free_disk_header_and_manager_alert(self) -> None:
+        gib = 1024 ** 3
+        self.store.join_session(session_id="m", agent="Manager", topics=["team-t"], role="manager")
+        mon = TeamMonitor(self.store, self.cfg)
+        self.assertEqual(mon.disk_alert_gib, 150)
+        self.cfg.monitor["disk_alert_gib"] = 160
+        mon = TeamMonitor(self.store, self.cfg)
+        with mock.patch.object(DiskSpace, "sample", return_value=DiskSpace(512 * gib, 2048 * gib)) as sample:
+            frame = render_frame(self.store, self.cfg, HostSampler())
+            self.assertLess(frame.index("DISK 512g/2t free"), frame.index("SWAP"))
+            sample.assert_called_once_with(self.home)
+            sample.return_value = DiskSpace(160 * gib - 1, 2048 * gib)
+            mon.check_once()
+            mon.check_once()
+            sample.return_value = None  # unavailable reading cannot resolve a low-space alert
+            mon.check_once()
+            [alert] = [a for a in self.store.list_alerts() if a["kind"] == "host_low_disk"]
+            [mail] = [m for m in self.store.recent_messages() if "host_low_disk" in m["subject"]]
+            self.assertEqual((mail["to"], mail["priority"]), (["Manager"], "urgent"))
+            self.assertIn(str(self.home), alert["detail"])
+            sample.return_value = DiskSpace(160 * gib, 2048 * gib)
+            mon.check_once()
+            self.assertFalse(any(a["kind"] == "host_low_disk" for a in self.store.list_alerts()))
+            sample.return_value = DiskSpace(0, 2048 * gib)
+            mon.check_once()
+            self.assertEqual(len([m for m in self.store.recent_messages() if "host_low_disk" in m["subject"]]), 2)
 
     def test_low_memory_alert_does_not_count_reclaimable_slab(self) -> None:
         # 48 GiB "available", 47.6 GiB of it reclaimable slab: headroom 0.4 GiB < 6 GiB alerts.
@@ -330,6 +357,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
             conn.execute("UPDATE tasks SET ack_due_at = created_at - 10 WHERE id = ?", (t["id"],))
             conn.execute("UPDATE sessions SET heartbeat_at = heartbeat_at - 300 WHERE session_id = 's-dev'")
 
+        self.cfg.monitor["disk_alert_gib"] = 0
         mon = TeamMonitor(self.store, self.cfg, manager="Lead", topic="team-t", mem_alert_gib=0.0, listener_grace_s=60.0)
         fired = mon.check_once()
         kinds = {a["kind"] for a in fired}
@@ -548,13 +576,14 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.assertIn("PR WATCHES (3):", everyone)
         self.assertLessEqual(len(frame), 35)
 
-    def test_top_header_fits_width_without_dropping_fields(self) -> None:
+    @mock.patch.object(DiskSpace, "sample", return_value=DiskSpace(512 * 1024 ** 3, 2 * 1024 ** 4))
+    def test_top_header_fits_width_without_dropping_fields(self, _sample) -> None:
         # Wide values: every header field must survive, each line within the terminal width.
         m = HostMetrics(128, 128.0, 100.0, 0.0, 1024, 1024.0, 512.5, 511.5, 64.0, 32.0, 123.4, "critical", "b1", True,
                         mem_free_gib=100.4, mem_cache_gib=200.0, mem_slab_gib=320.0, mem_headroom_gib=192.5)
         fields = ["dasteam top [container]", "CPU 100% busy (128c, runq=1024)", "MEM 512+320/1024G",
-                  "SWAP 123.4 MiB/s [critical]"]
-        for width, n_header in ((140, 1), (110, 1), (100, 2), (60, 2), (40, 4)):
+                  "DISK 512g/2t free", "SWAP 123.4 MiB/s [critical]"]
+        for width, n_header in ((140, 1), (110, 2), (100, 2), (60, 3), (40, 4)):
             with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((width, 40))):
                 frame = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: m),
                                      topics=["team-t"])
@@ -566,18 +595,18 @@ class TestPlatformAndAdapters(unittest.TestCase):
             self.assertTrue(all(len(ln) <= width for ln in lines), width)
         # Normal pressure shows no tag; without a slab counter memory is used/total.
         quiet = replace(m, pressure_level="normal", mem_slab_gib=None, mem_headroom_gib=512.5)
-        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((110, 40))):
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((140, 40))):
             header = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: quiet),
                                   topics=["team-t"]).splitlines()[0]
-        self.assertTrue(header.endswith("| MEM 512/1024G | SWAP 123.4 MiB/s"), header)
-        # This VM's shape under pressure fits 110 columns on one line.
+        self.assertTrue(header.endswith("| MEM 512/1024G | DISK 512g/2t free | SWAP 123.4 MiB/s"), header)
+        # This VM's shape under pressure fits 140 columns on one line.
         vm = HostMetrics(30, 30.0, 87.0, 13.0, 18, 78.5, 48.0, 30.5, 8.0, 1.0, 16.5, "critical", "b1", True,
                          mem_free_gib=0.4, mem_cache_gib=9.0, mem_slab_gib=32.0, mem_headroom_gib=16.0)
-        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((110, 40))):
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((140, 40))):
             header = render_frame(self.store, self.cfg, SimpleNamespace(sample=lambda interval_s=0.0: vm),
                                   topics=["team-t"]).splitlines()[0]
         self.assertEqual(
-            header, "dasteam top [container] | CPU 87% busy (30c, runq=18) | MEM 30+32/78G | SWAP 16.5 MiB/s [critical]"
+            header, "dasteam top [container] | CPU 87% busy (30c, runq=18) | MEM 30+32/78G | DISK 512g/2t free | SWAP 16.5 MiB/s [critical]"
         )
 
     def test_top_memory_figures_add_up_to_total_minus_headroom(self) -> None:

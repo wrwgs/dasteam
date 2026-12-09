@@ -33,7 +33,7 @@ Grok Build 2.x is the unified CLI. To migrate an existing Cursor CLI, follow the
 ### 1. Start the shared services (once)
 ```bash
 msg topic create perf-sprint --desc "Solver performance sprint"
-dasteam_ctrl up        # monitor, queue dispatcher and web dashboard, detached; prints the dashboard's link
+dasteam_ctrl up        # monitor, queue dispatcher, listener recovery and web dashboard, detached; prints the dashboard's link
 ```
 Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening it also forwards the port out of a container). `dasteam top` shows the same dashboard in a terminal. `dasteam_ctrl down|restart|status [monitor|dispatcher|web]` manages the daemons.
 
@@ -42,9 +42,12 @@ Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening 
 [monitor]
 # manager = "Hermes"   # gets alerts that would reach nobody who is there
 # topic = "ops"        # its team
+# disk_alert_gib = 150 # minimum free GiB on the filesystem containing DASTEAM_HOME; 0 disables the alert
 # Event alerts (swap_thrash, host_low_mem, mem_kill, ...) are resolved once this old; 0 keeps one.
 # alert_ttl_minutes = { swap_thrash = 5, mem_kill = 30 }
 ```
+The dashboard shows free and total space on the filesystem containing `DASTEAM_HOME` before swap out. Below the disk limit, the monitor alerts active team managers once and resolves the alert when free space returns to the limit.
+
 Use **Clear** on an alert in the web dashboard to resolve it. The monitor also resolves alerts when their conditions clear and can raise them again while those conditions persist.
 
 **Scratch trees.** Agents name each scratch tree (checkout, build or evidence directory) after themselves: the name is the owner's, or starts with it and `-` or `.` (`Hector-parser`, a sub-agent's `Hector.fix-tests`). Name the directory they live in, and dasteam keeps them from piling up:
@@ -147,13 +150,15 @@ To you, this means one rule: ask your own team's manager to pass things on ("ask
 - `dasteam top`'s QUEUE line splits the used memory into the queue's running shards, its services (a shared compile server with the compilers it runs), declared servers agents run outside the queue (`local`, e.g. language servers; each agent's listener stops its own server once it passes its memory cap or stays idle) and the rest (agents, editors, everything else).
 - `dasteam top --topic <topic>` shows one team's members (each marked by role: `★` architect, `◆` manager, `·` developer, `◇` reviewer, `▫` operator; no mark for a plain member), messages and alerts next to the whole queue; `dasteam alerts --topic <topic>` lists its alerts. Machine-wide alerts (memory, queue) show for every team.
 
-## GitHub Pull Requests (optional)
+## GitHub pull requests and workflow runs (optional)
 
 Agents can wait on a pull request without polling it: `msg pr watch <PR URL>` mails the agent when the PR is merged, closed, reopened, marked ready or draft, pushed, gets a merge conflict or a review (including bots such as Cursor Bugbot), or when a check fails (marked required or optional) or all required checks pass. A merged or closed PR ends the watch.
 
 - **Setup:** run `dasteam monitor` where `gh` is logged in (`gh auth login`) or `GH_TOKEN` is set. The monitor checks this once at start and warns if there is no token; log in and restart it. One monitor serves every team on the same state directory, polling each watched PR every 30 seconds with conditional requests that do not count against GitHub's rate limit.
 - **Without it:** `msg pr watch` is refused with the reason, and agents check their PRs themselves at their natural steps.
 - `msg pr list --all` shows every watch and when it was last polled. `dasteam top` lists the watched PRs under the queue: bold numbers for ready PRs, grey ones with `ᵈ` for drafts, a green `✓` when all required checks passed, a red `✗` when one failed, a yellow `…` while they are pending, `↓` when stacked on another PR; each number links to its PR.
+
+For a specific GitHub Actions run, use `msg run watch <run URL>` or `msg run watch owner/repo#RUN_ID`. This works for manually dispatched runs on a branch. The monitor mails the conclusion, branch, commit and run link when the run completes, even if it finished before the first check. The watch then ends. Use `msg run list` to inspect subscriptions and `msg run unwatch <run URL>` to cancel one. The monitor needs read access to Actions in the repository.
 
 ## Operating Tips
 
@@ -196,6 +201,23 @@ queue submit --manifest - --notify Alice --on-fail-only < job.json
 
 ### Wake mechanisms
 Each CLI arms a zero-idle-token listener per the `team` skill. Codex uses `dasteam watch --cli codex --as <name> --topic <topic>`. Claude Code, `agy`, and Grok Build run `msg wait` in their background command tools. In Grok Build, run it in the Shell tool with `block_until_ms: 0` and read the output file named by the tool when the task completes.
+
+#### Recovering a missing listener
+
+Start `dasteam_ctrl up recovery` on each host or container that runs Codex agents. The normal `dasteam_ctrl up` includes this service. With the service running, the usual `dasteam watch` command registers the session, thread, socket, topics and delivery mode and returns. The service owns the listener independently of the CLI's background tasks. To enroll an existing session, run its watch command once with the same options. Add `--recover` to require supervision. Without the service, ordinary `watch` continues in the foreground.
+
+The service waits for the original thread to be loaded on its original socket. It yields to an existing listener, restores coverage when that listener disappears, and sends a fixed `msg check` notice when actionable mail reaches an idle thread. Registrations and the last attempted wake survive service restarts. An ambiguous send failure raises a dashboard alert and leaves the mail unread for manual recovery. Leaving or retiring ends supervision.
+
+Claude Code supports recovery through a one-way Claude Channel enabled at launch. Start Claude with a fresh UUID bound to both the CLI and the channel:
+
+```bash
+sid=$(python3 -c 'import uuid; print(uuid.uuid4())')
+claude --session-id "$sid" \
+  --mcp-config "{\"mcpServers\":{\"dasteam\":{\"command\":\"dasteam\",\"args\":[\"claude-channel\",\"--session\",\"$sid\"]}}}" \
+  --dangerously-load-development-channels server:dasteam
+```
+
+Accept the local channel at startup, join the team, and arm the usual background `msg wait`. If the whole listener disappears for ten seconds and actionable mail is pending, the channel asks that session to check mail and re-arm. Custom channels require a Claude configuration that permits them. Grok and Antigravity retain the manager alert and pending mail when the whole background task disappears.
 
 ## Advanced Setups
 

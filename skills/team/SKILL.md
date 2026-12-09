@@ -19,13 +19,14 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
    Returning sessions follow [restart](references/restart.md). When handing work to another agent, rename kept scratch trees for the successor and record the new paths in the handover. Defer the move while a job uses the old path.
 2. **One long-lived listener, no timeout:**
    - **Claude Code / agy:** `msg wait` in the background (`--manager` for managers, never `--all`). Re-arm it each time it returns.
-   - **Codex (root sessions):** start once in the background: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]`. Its wake shows headlines; read the bodies with one `msg check`.
+   - **Codex (root sessions):** start once in the background: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]`. With the per-container recovery service running, this registers the independent watcher and returns. On a wake, run `msg check` once.
    - **Grok Build:** run `msg wait` as a Shell background task with `block_until_ms` set to `0` (`--manager` for managers). When it completes, read the output file named by the Shell tool to get the mail, then re-arm the listener.
 3. **On arrival:** short batches print inline (do not re-read); large bursts print headlines — pull only needed items with `msg read <id...>`.
 
 ## Wait without polling
 - **Mail:** the listener above; a sub-agent waits with one foreground `msg wait --as <Parent>.<name>`.
 - **Queue jobs:** results are mailed to the submitter (`--who`, your name). Otherwise wait with one `queue wait <id>` (Claude Code: in the background, one notification). Never loop `queue show/list/status`, never a timed `msg wait --timeout`, `sleep` or until-loop, and never a polling Monitor.
+- **GitHub Actions:** `msg run watch <run URL>` mails the final result of a specific workflow run, including a manual gate on a branch. Keep your usual mailbox listener armed.
 - **GitHub:** `msg pr watch <PR URL>` mails you on merge/close, ready/draft, push, conflict, review, a failed check (required or optional) and all required checks passed; `msg pr unwatch` / `msg pr list`. Never loop on `gh pr checks` or `gh pr view`. If the watch is refused (exit 69: no monitor with a GitHub login), check the PR yourself at your natural steps, never in a loop.
 
 ## Communicate without noise

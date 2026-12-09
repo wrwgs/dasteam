@@ -14,6 +14,7 @@ import socket
 import stat
 import struct
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 
 from .. import __version__
@@ -120,6 +121,8 @@ def wake_codex_thread(
     socket_path: Path | None = None,
     check_only: bool = False,
     timeout_s: float = 10.0,
+    only_idle: bool = False,
+    before_start: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Verify thread ownership and inject a compact agent-notification wake turn via Codex UDS."""
     sp = (socket_path or default_codex_socket()).expanduser()
@@ -149,8 +152,14 @@ def wake_codex_thread(
         returned_id = (tinfo.get("thread") or {}).get("id") or tinfo.get("id")
         if returned_id != thread_id:
             raise RuntimeError(f"codex thread/read mismatch: expected {thread_id}, got {returned_id}")
+        thread_status = (tinfo.get("thread") or {}).get("status")
+        status = thread_status.get("type") if isinstance(thread_status, dict) else None
         if check_only:
-            return {"ok": True, "thread_id": thread_id, "checked": True}
+            return {"ok": True, "thread_id": thread_id, "checked": True, "status": status}
+        if only_idle and status != "idle":
+            return {"ok": False, "thread_id": thread_id, "status": status}
+        if before_start and not before_start():
+            return {"ok": False, "thread_id": thread_id, "status": status}
         res = _rpc_call(
             sock,
             3,

@@ -16,6 +16,7 @@ Check the paths in the handover. Adopt any tree handed to you that still carries
    ```bash
    msg join --as <Name> --topic <topic> --role <role>
    ```
+   Joining with the same name transfers the mailbox to this session and removes the previous active registration and its listeners. Pending mail, tasks, and sub-agents follow the name.
 2. Pull context in 1–2 compact queries instead of scanning old files:
    ```bash
    msg task list --owner <Name>

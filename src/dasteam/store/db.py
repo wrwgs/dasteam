@@ -32,7 +32,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 # Alerts about a member being absent or idle: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -236,11 +236,16 @@ CREATE TABLE IF NOT EXISTS sessions (
     heartbeat_at    REAL NOT NULL,
     retired_at      REAL,
     proxy           INTEGER NOT NULL DEFAULT 0,
+    joined_at       REAL,
     status_at       REAL,
     model           TEXT,
     wait_deliveries INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
+
+-- A removed CLI can still have an in-flight mailbox call. Keep only its ID so
+-- the call cannot fall back to the new owner's registration or shared cursors.
+CREATE TABLE IF NOT EXISTS replaced_sessions (session_id TEXT PRIMARY KEY);
 
 CREATE TABLE IF NOT EXISTS listeners (
     listener_id     TEXT PRIMARY KEY,
@@ -275,9 +280,21 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_open ON alerts(resolved_at, created_at);
 
--- GitHub pull requests a member watches (`msg pr watch`); `dasteam monitor` polls them and
--- mails changes. `snapshot_json` is NULL until the first poll, which records without mailing.
-CREATE TABLE IF NOT EXISTS pr_watches (
+-- Background services report here what they can do (e.g. `github:<host>:<pid>`, a monitor
+-- polling pull requests and whether it has credentials), so commands can refuse work no
+-- service would carry out. A report is current until `fresh_until`.
+CREATE TABLE IF NOT EXISTS service_status (
+    name        TEXT PRIMARY KEY,
+    data_json   TEXT NOT NULL,
+    updated_at  REAL NOT NULL,
+    fresh_until REAL NOT NULL
+);
+"""
+
+# Separate namespaces let existing PR-only monitors continue to read shared databases.
+for _watch_table_name in ("pr_watches", "run_watches"):
+    SCHEMA_SQL += f"""
+CREATE TABLE IF NOT EXISTS {_watch_table_name} (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     repo          TEXT NOT NULL,
     number        INTEGER NOT NULL,
@@ -287,18 +304,8 @@ CREATE TABLE IF NOT EXISTS pr_watches (
     created_at    REAL NOT NULL,
     polled_at     REAL NOT NULL DEFAULT 0,
     snapshot_json TEXT,
-    etags_json    TEXT NOT NULL DEFAULT '{}',
+    etags_json    TEXT NOT NULL DEFAULT '{{}}',
     UNIQUE(repo, number, agent)
-);
-
--- Background services report here what they can do (e.g. `github:<host>:<pid>`, a monitor
--- polling pull requests and whether it has credentials), so commands can refuse work no
--- service would carry out. A report is current until `fresh_until`.
-CREATE TABLE IF NOT EXISTS service_status (
-    name        TEXT PRIMARY KEY,
-    data_json   TEXT NOT NULL,
-    updated_at  REAL NOT NULL,
-    fresh_until REAL NOT NULL
 );
 """
 
@@ -421,7 +428,8 @@ class LocalStore:
         recorded at each turn end); version 9 adds `jobs.approval` and `jobs.approved_by` (a job
         with exclusive shards waits for an architect's approval); version 10 adds
         `sessions.wait_deliveries` (consecutive background `msg wait` deliveries without subsequent
-        turn activity, cleared on real agent actions). Processes from before it name their insert columns and read
+        turn activity, cleared on real agent actions); version 11 adds the explicit join time
+        so listener heartbeats cannot change which session represents a restarted agent. Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -433,6 +441,8 @@ class LocalStore:
             if "origin_topic" not in cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN origin_topic TEXT REFERENCES topics(name)")
             scols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "joined_at" not in scols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN joined_at REAL")
             if "proxy" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN proxy INTEGER NOT NULL DEFAULT 0")
             tcols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
@@ -592,6 +602,20 @@ class LocalStore:
                     f"session {session_id} is already registered as {existing['agent_disp']}; run `msg leave` first"
                 )
 
+            # The write transaction transfers ownership before any other join or
+            # listener can observe it. Keep name-owned work and mail cursors.
+            old = conn.execute(
+                "SELECT session_id FROM sessions WHERE agent = ? AND state = 'active' AND session_id != ?",
+                (agent_key, session_id),
+            ).fetchall()
+            for row in old:
+                sid = (row["session_id"],)
+                conn.execute("INSERT OR IGNORE INTO replaced_sessions VALUES (?)", sid)
+                conn.execute("DELETE FROM listeners WHERE session_id = ?", sid)
+                conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", sid)
+                conn.execute("DELETE FROM sessions WHERE session_id = ?", sid)
+            conn.execute("DELETE FROM replaced_sessions WHERE session_id = ?", (session_id,))
+
             merged_topics = list(canon_topics)
             if existing and existing["agent"] == agent_key and existing["state"] == "active":
                 for prev in json.loads(existing["topics_json"] or "[]"):
@@ -602,9 +626,10 @@ class LocalStore:
                 """
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
-                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?)
+                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model, joined_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
+                    joined_at = excluded.joined_at,
                     agent = excluded.agent,
                     agent_disp = excluded.agent_disp,
                     parent_agent = excluded.parent_agent,
@@ -641,6 +666,7 @@ class LocalStore:
                     1 if proxy else 0,
                     ts if status else None,
                     model,
+                    ts,
                 ),
             )
 
@@ -690,6 +716,7 @@ class LocalStore:
         state = "done" if done_status is not None else "retired"
         status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             if session_id:
                 row = conn.execute(
                     "SELECT * FROM sessions WHERE session_id = ?", (session_id,)
@@ -742,7 +769,8 @@ class LocalStore:
             (ts, row["agent"], *ABSENCE_ALERTS),
         )
         if state == "done":
-            conn.execute("DELETE FROM pr_watches WHERE agent = ? OR agent LIKE ? || '.%'", (row["agent"], row["agent"]))
+            for table in ("pr_watches", "run_watches"):
+                conn.execute(f"DELETE FROM {table} WHERE agent = ? OR agent LIKE ? || '.%'", (row["agent"], row["agent"]))
 
     def _apply_status(
         self, conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, status: str, ts: float,
@@ -809,7 +837,14 @@ class LocalStore:
                 out.append((row["parent_agent"], row["agent_disp"]))
         return out
 
-    def get_session(self, session_id: str | None = None, *, agent: str | None = None) -> dict[str, Any] | None:
+    @staticmethod
+    def _check_replaced(conn: sqlite3.Connection, session_id: str | None) -> None:
+        if session_id and conn.execute(
+            "SELECT 1 FROM replaced_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone():
+            raise UsageError("this session was replaced by a new join under the same name")
+
+    def get_session(self, session_id: str | None = None, *, agent: str | None = None, reject_replaced: bool = False) -> dict[str, Any] | None:
         """A session by id, or the freshest active session of `agent`."""
         with self._tx(write=False) as conn:
             if session_id:
@@ -824,6 +859,8 @@ class LocalStore:
             else:
                 raise UsageError("session_id or agent required")
             if not row:
+                if reject_replaced:
+                    self._check_replaced(conn, session_id)
                 return None
             d = dict(row)
             d["topics"] = json.loads(d["topics_json"] or "[]")
@@ -844,6 +881,7 @@ class LocalStore:
         clean = flatten_one_line(status)
         ts = now_ts()
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             state, n = self._apply_status(conn, agent_key=agent_key, session_id=session_id, status=clean, ts=ts,
                                           touch_turn=touch_turn)
             if n == 0 and session_id:
@@ -999,6 +1037,7 @@ class LocalStore:
         pid_val = pid if pid is not None else os.getpid()
         ts = now_ts()
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             # Refuse to arm listener for a [DONE] session
             if session_id:
                 srow = conn.execute(
@@ -1138,15 +1177,18 @@ class LocalStore:
         topic_slug = validate_topic(topic)[0] if topic else None
         name_key = validate_agent(name)[0] if name else None
 
+        # One row represents each name. A listener can keep heartbeating an old
+        # session after a restart. Rank active sessions by registration, using
+        # insertion order for databases that predate joined_at. For a name with
+        # only ended sessions retain the existing most-recent activity order.
+        order = ("ORDER BY (state = 'active') DESC, "
+                 "CASE WHEN state = 'active' THEN joined_at ELSE heartbeat_at END DESC, rowid DESC")
         with self._tx(write=False) as conn:
             if name_key:
-                srows = conn.execute(
-                    "SELECT * FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC", (name_key,)
-                ).fetchall()
+                srows = conn.execute(f"SELECT * FROM sessions WHERE agent = ? {order}", (name_key,)).fetchall()
             else:
                 srows = conn.execute(
-                    "SELECT * FROM sessions WHERE heartbeat_at >= ? OR state = 'active' ORDER BY heartbeat_at DESC",
-                    (min_ts,),
+                    f"SELECT * FROM sessions WHERE heartbeat_at >= ? OR state = 'active' {order}", (min_ts,)
                 ).fetchall()
             lrows = conn.execute(
                 "SELECT * FROM listeners WHERE heartbeat_at >= ?",
@@ -1174,8 +1216,9 @@ class LocalStore:
                 continue
             ag = sd["agent"]
             if ag in by_agent:
-                continue  # keep freshest session per agent
-            listeners = live_listeners_by_agent.get(ag, [])
+                continue  # already selected the representative session
+            listeners = [l for l in live_listeners_by_agent.get(ag, [])
+                         if l["session_id"] in (None, sd["session_id"])]
             if topic_slug:
                 listening = any(topic_slug in l["topics"] for l in listeners)
             else:
@@ -1300,6 +1343,7 @@ class LocalStore:
         session_id: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
         create_topic: bool = False,
+        run_watch_id: int | None = None,
     ) -> dict[str, Any]:
         to_list = [validate_agent(r) for r in (to or []) if r and r != "*"]
         if any(r == "*" for r in (to or [])):
@@ -1324,6 +1368,7 @@ class LocalStore:
             session_id=session_id,
             attachments=attachments,
             create_topic=create_topic,
+            run_watch_id=run_watch_id,
         )
 
     def send_team_message(
@@ -1432,6 +1477,7 @@ class LocalStore:
         create_topic: bool,
         team: str = "",
         team_route: bool = False,
+        run_watch_id: int | None = None,
     ) -> dict[str, Any]:
         topic_slug, _ = validate_topic(topic)
         sender_key, sender_disp = validate_agent(sender)
@@ -1465,6 +1511,12 @@ class LocalStore:
 
         ts = now_ts()
         with self._tx(write=True) as conn:
+            # Finish the subscription and deliver its result in one transaction.
+            if run_watch_id is not None and not conn.execute(
+                "DELETE FROM run_watches WHERE id = ? AND topic = ?", (run_watch_id, topic_slug)
+            ).rowcount:
+                return {}  # unwatched, moved to another topic or already delivered
+            self._check_replaced(conn, session_id)
             trow = conn.execute("SELECT 1 FROM topics WHERE name = ?", (topic_slug,)).fetchone()
             if not trow:
                 if create_topic:
@@ -1630,6 +1682,7 @@ class LocalStore:
         clean_note = flatten_one_line(note) if note else ""
         ts = now_ts()
         with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
             mrow = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
             if not mrow:
                 raise UsageError(f"message #{message_id} not found")
@@ -1690,6 +1743,7 @@ class LocalStore:
         wake_all: bool = False,
     ) -> dict[str, Any]:
         """Split unread messages into actionable (wakes agent) vs passive (fyi/cc/cold-deferred)."""
+        self._check_replaced(conn, session_id)
         ts = now_ts()
         cache_warm = True
         if session_id:
@@ -2405,19 +2459,28 @@ class LocalStore:
         d["etags"] = json.loads(d.pop("etags_json") or "{}")
         return d
 
-    def add_pr_watch(self, *, repo: str, number: int, agent: str, topic: str) -> dict[str, Any]:
+    @staticmethod
+    def _watch_table(kind: str) -> str:
+        if kind == "pr":
+            return "pr_watches"
+        if kind == "run":
+            return "run_watches"
+        raise UsageError(f"unknown GitHub watch kind {kind!r}")
+
+    def add_github_watch(self, *, kind: str = "pr", repo: str, number: int, agent: str, topic: str) -> dict[str, Any]:
         """Watch `repo#number` for `agent`, mailing it in `topic`. Re-adding keeps what was seen."""
+        table = self._watch_table(kind)
         agent_key, agent_disp = validate_agent(agent)
         slug, _ = validate_topic(topic)
         repo_key = validate_repo(repo)
         if int(number) <= 0:
-            raise UsageError(f"invalid pull request number {number!r}")
+            raise UsageError(f"invalid GitHub watch number {number!r}")
         with self._tx(write=True) as conn:
             if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
                 raise UsageError(f"unknown topic {topic!r}")
             conn.execute(
-                """
-                INSERT INTO pr_watches(repo, number, agent, agent_disp, topic, created_at)
+                f"""
+                INSERT INTO {table}(repo, number, agent, agent_disp, topic, created_at)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(repo, number, agent) DO UPDATE SET
                     agent_disp = excluded.agent_disp, topic = excluded.topic
@@ -2425,23 +2488,25 @@ class LocalStore:
                 (repo_key, int(number), agent_key, agent_disp, slug, now_ts()),
             )
             row = conn.execute(
-                "SELECT * FROM pr_watches WHERE repo = ? AND number = ? AND agent = ?",
+                f"SELECT * FROM {table} WHERE repo = ? AND number = ? AND agent = ?",
                 (repo_key, int(number), agent_key),
             ).fetchone()
             return self._watch_dict(row)
 
-    def remove_pr_watch(self, *, repo: str, number: int, agent: str | None = None) -> int:
+    def remove_github_watch(self, *, kind: str = "pr", repo: str, number: int, agent: str | None = None) -> int:
         """Stop watching `repo#number` for `agent`, or for everyone without one; returns the count."""
+        table = self._watch_table(kind)
         repo_key = validate_repo(repo)
-        sql, params = "DELETE FROM pr_watches WHERE repo = ? AND number = ?", [repo_key, int(number)]
+        sql, params = f"DELETE FROM {table} WHERE repo = ? AND number = ?", [repo_key, int(number)]
         if agent:
             sql += " AND agent = ?"
             params.append(validate_agent(agent)[0])
         with self._tx(write=True) as conn:
             return conn.execute(sql, params).rowcount
 
-    def list_pr_watches(self, *, agent: str | None = None) -> list[dict[str, Any]]:
-        sql, params = "SELECT * FROM pr_watches", []
+    def list_github_watches(self, *, kind: str = "pr", agent: str | None = None) -> list[dict[str, Any]]:
+        table = self._watch_table(kind)
+        sql, params = f"SELECT * FROM {table}", []
         if agent:
             sql += " WHERE agent = ?"
             params.append(validate_agent(agent)[0])
@@ -2449,32 +2514,43 @@ class LocalStore:
             rows = conn.execute(sql + " ORDER BY repo, number, agent", params).fetchall()
             return [self._watch_dict(r) for r in rows]
 
-    def claim_pr_watches(self, *, interval_s: float, limit: int = 100) -> list[dict[str, Any]]:
+    def claim_github_watches(self, *, kind: str = "pr", interval_s: float, limit: int = 100) -> list[dict[str, Any]]:
         """Watches not polled for `interval_s`, marked polled now in the same transaction, so
         concurrent monitors never poll the same watch twice in one interval."""
+        table = self._watch_table(kind)
         ts = now_ts()
         with self._tx(write=True) as conn:
             rows = conn.execute(
-                "SELECT * FROM pr_watches WHERE polled_at <= ? ORDER BY polled_at LIMIT ?",
+                f"SELECT * FROM {table} WHERE polled_at <= ? ORDER BY polled_at LIMIT ?",
                 (ts - float(interval_s), int(limit)),
             ).fetchall()
             conn.executemany(
-                "UPDATE pr_watches SET polled_at = ? WHERE id = ?", [(ts, r["id"]) for r in rows]
+                f"UPDATE {table} SET polled_at = ? WHERE id = ?", [(ts, r["id"]) for r in rows]
             )
             return [self._watch_dict(r) for r in rows]
 
-    def save_pr_watch(self, *, watch_id: int, snapshot: dict[str, Any], etags: dict[str, str]) -> bool:
+    def save_github_watch(self, *, kind: str = "pr", watch_id: int, snapshot: dict[str, Any], etags: dict[str, str]) -> bool:
         """Record what a poll saw; False if the watch was removed meanwhile."""
+        table = self._watch_table(kind)
         with self._tx(write=True) as conn:
             cur = conn.execute(
-                "UPDATE pr_watches SET snapshot_json = ?, etags_json = ? WHERE id = ?",
+                f"UPDATE {table} SET snapshot_json = ?, etags_json = ? WHERE id = ?",
                 (json.dumps(snapshot, sort_keys=True), json.dumps(etags, sort_keys=True), int(watch_id)),
             )
             return cur.rowcount > 0
 
-    def delete_pr_watch(self, *, watch_id: int) -> bool:
+    def delete_github_watch(self, *, kind: str = "pr", watch_id: int) -> bool:
+        table = self._watch_table(kind)
         with self._tx(write=True) as conn:
-            return conn.execute("DELETE FROM pr_watches WHERE id = ?", (int(watch_id),)).rowcount > 0
+            return conn.execute(f"DELETE FROM {table} WHERE id = ?", (int(watch_id),)).rowcount > 0
+
+    # Preserve the PR-only RPCs used by existing clients.
+    add_pr_watch = add_github_watch
+    remove_pr_watch = remove_github_watch
+    list_pr_watches = list_github_watches
+    claim_pr_watches = claim_github_watches
+    save_pr_watch = save_github_watch
+    delete_pr_watch = delete_github_watch
 
     def report_service(self, *, name: str, data: dict[str, Any], fresh_s: float) -> None:
         """Record a background service's state, current for `fresh_s`; drops reports a day stale."""
