@@ -2,10 +2,14 @@
 
 ## Before restarting, retiring or terminating (sub-agents too)
 1. Update open tasks (`msg task update <id> --state in_progress|blocked|done --summary "..."`).
-2. Send one concise handover note (`msg send --to <Manager> --kind handover --status "restarting"`) listing unlanded commits/patches and next steps.
-3. Stop the background servers you started (language servers and the like); a server can keep memory and a tree in use.
-4. Remove the scratch trees (worktrees, build or scratch directories) you created and no longer need. Every scratch tree's directory name starts with its owner's name (a sub-agent's `<Parent>.<name>`), so you find yours by name. Keep a tree with uncommitted or unlanded work and one a running queue job uses, and name each kept tree in the handover note (when retiring, also `msg retire --keep <tree>,...`: retiring refuses while you own trees you neither removed nor kept). Never remove another agent's tree; a finished sub-agent's trees are its parent's.
-5. Run `msg leave` (or `msg retire "outcome"` if permanently done).
+2. Stop the background servers you started. Remove your scratch trees that nobody needs. Preserve uncommitted or unlanded work, evidence someone needs, and paths used by queued or running jobs.
+3. If the same persona will resume, keep its paths and run `msg leave`. If responsibility passes to a different agent, name the successor for each kept tree. Transfer ownership by renaming the directory under the scratch root to `<Successor>-<purpose>` (for example, `Hector-fix` becomes `Priam-fix`). For a linked Git worktree use `git worktree move <old-path> <new-path>`. For an ordinary directory use `mv` to an unused destination. Update references to the old path. Leave a path in place while a queued job, running job, or other process needs it; the successor takes care of the move once it is free.
+4. Send one handover note to the manager and the successor listing each kept tree's owner, current path, unlanded work, and next action. If a successor has yet to be chosen, the manager assigns one and tracks the transfer.
+5. When permanently done, run `msg retire "outcome"`. Use `--keep <tree>,...` for any remaining trees the retirement check asks you to account for. This records them in the outcome; ownership still follows the directory name.
+
+## Taking over from another agent
+
+Check the paths in the handover. Adopt any tree handed to you that still carries the old name as soon as its users release it. A parent does the same for a finished sub-agent's kept trees. The monitor clears the orphan alert once all the reported trees have been adopted or removed.
 
 ## Resuming in a fresh session
 1. Re-read the team skill and your project skill: rules change, and the skills hold the current ones. Then re-join with your existing name and role (`--from-now` if caught up):

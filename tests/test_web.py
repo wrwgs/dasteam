@@ -5,6 +5,8 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shutil
+import subprocess
 import time
 import tempfile
 import threading
@@ -76,6 +78,38 @@ class TestWeb(unittest.TestCase):
         self.assertEqual([shape(t) for t in g["trees"]], [(31, [(32, [(34, [])]), (36, [])]), (40, [])])
         self.assertTrue(g["trees"][1]["state"]["stacked"])  # its base is not watched
         self.assertFalse(g["trees"][0]["children"][1]["state"]["stacked"])  # drawn under #31
+
+    def test_pr_links_in_chains_and_trees(self) -> None:
+        from dasteam.tui.snapshot import pr_groups
+
+        watch = {"repo": "acme/tools", "number": 7}
+        for preference, expected in [
+            ("graphite", "https://app.graphite.com/github/pr/acme/tools/7"),
+            ({"Tools": "graphite"}, "https://app.graphite.com/github/pr/acme/tools/7"),
+            ({"tools": "graphite", "acme/tools": "github"}, "https://github.com/acme/tools/pull/7"),
+        ]:
+            with self.subTest(preference=preference):
+                [group] = pr_groups([watch], preference)
+                self.assertEqual(group["chains"][0][0]["url"], expected)
+                self.assertEqual(group["trees"][0]["url"], expected)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_markdown_pr_link_destinations(self) -> None:
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const snap = {ui: {pr_links: {tools: "graphite"}}};
+const el = (tag, attrs) => attrs;
+const render = eval(page.match(/^function prHref\(.*?^}/ms)[0] + "\n" +
+                    page.match(/^const MD_INLINE = .*?^}/ms)[0] + "\nmdInline");
+const url = "https://github.com/acme/Tools/pull/7";
+for (const text of [url, "[review](" + url + "/)"])
+  assert.equal(render(text)[0].href, "https://app.graphite.com/github/pr/acme/Tools/7");
+for (const other of [url + "/files", url.replace("Tools", "other")])
+  assert.equal(render(other)[0].href, other);
+"""
+        subprocess.run(["node", "-e", script, str(page)], check=True)
 
     def test_page_url_for_a_browser(self) -> None:
         from dasteam.tui.web import page_url
@@ -164,7 +198,8 @@ class TestWeb(unittest.TestCase):
         finally:
             conn.close()
 
-    def post(self, body: dict, token: str | None, origin: str | None = None) -> tuple[int, dict]:
+    def post(self, body: dict, token: str | None, origin: str | None = None, *,
+             path: str = "/api/send") -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         headers = {"Host": f"localhost:{self.port}", "Content-Type": "application/json"}
         if token is not None:
@@ -172,8 +207,9 @@ class TestWeb(unittest.TestCase):
         if origin is not None:
             headers["Origin"] = origin
         try:
-            conn.request("POST", "/api/send", body=json.dumps(body), headers=headers)
+            conn.request("POST", path, body=json.dumps(body), headers=headers)
             r = conn.getresponse()
+            self.assertEqual(r.getheader("Connection"), "close")
             return r.status, json.loads(r.read() or b"{}")
         finally:
             conn.close()
@@ -181,8 +217,8 @@ class TestWeb(unittest.TestCase):
     def test_mail_from_the_page(self) -> None:
         self.dash.next_payload(0, 5.0)
         snap = json.loads(self.get("/api/snapshot")[1])
-        self.assertNotIn("token", snap)  # no [web] as: no mail dialog
-        self.assertEqual(self.post({"team": "t1", "text": "hi"}, token=self.dash.token)[0], 400)
+        self.assertFalse(snap.get("mail"))  # no [web] as: no mail dialog
+        self.assertEqual(self.post({"team": "t1", "text": "hi"}, token=snap["token"])[0], 400)
         (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\nas = "Wolf"\n', encoding="utf-8")
         os.utime(self.home / "config.toml", (time.time() + 5, time.time() + 5))
         version, _ = self.dash.next_payload(self.dash.version, 5.0)
@@ -213,6 +249,28 @@ class TestWeb(unittest.TestCase):
         status, err = self.post({"team": "t2", "text": "anyone?"}, token=token)
         self.assertEqual((status, err["error"]), (400, "team t2 has no manager"))
         self.assertEqual(self.post({"team": "t1", "text": "  "}, token=token)[0], 400)
+
+    def test_clear_alert_from_the_page(self) -> None:
+        alert = self.store.create_alert(kind="host_low_mem", detail="low memory")
+        other = self.store.create_alert(kind="listener_dead", detail="missing listener", topic="t1")
+        self.dash.next_payload(0, 5.0)
+        snap = json.loads(self.get("/api/snapshot")[1])
+        self.assertFalse(snap.get("mail"))
+        self.assertTrue(snap["can_clear_alerts"])
+        path = "/api/alerts/resolve"
+        request = {"id": alert["id"]}
+        token = snap["token"]
+        self.assertEqual(self.post(request, None, path=path)[0], 403)
+        self.assertEqual(self.post(request, token, origin="https://evil.example", path=path)[0], 403)
+        for invalid in (True, -1, str(alert["id"]), 2**63):
+            self.assertEqual(self.post({"id": invalid}, token, path=path)[0], 400)
+        self.assertEqual({a["id"] for a in self.store.list_alerts()}, {alert["id"], other["id"]})
+
+        status, result = self.post(request, token, origin=f"http://localhost:{self.port}", path=path)
+        self.assertEqual((status, result), (200, {"resolved": True, "id": alert["id"]}))
+        self.assertEqual([a["id"] for a in self.store.list_alerts()], [other["id"]])
+        history = {a["id"]: a for a in self.store.list_alerts(open_only=False)}
+        self.assertIsNotNone(history[alert["id"]]["resolved_at"])
 
     def test_pwa_assets_and_allowed_hosts(self) -> None:
         self.dash.next_payload(0, 5.0)

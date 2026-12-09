@@ -9,11 +9,12 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import struct
 import tempfile
 import threading
 import unittest
-from dataclasses import replace
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -234,6 +235,31 @@ class TestPlatformAndAdapters(unittest.TestCase):
         # Kill switch disables hook
         with mock.patch.dict(os.environ, {"DASTEAM_STOP_HOOK": "off"}):
             self.assertIsNone(evaluate_stop_hook("codex", {"session_id": "cx-1"}, self.cfg))
+
+    def test_grok_models_at_join_and_turn_end(self) -> None:
+        def set_model(conversation, model):
+            path = self.home / "agent-host" / "sessions" / conversation / "session.sqlite"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)")
+                db.execute("INSERT OR REPLACE INTO ItemTable VALUES (?, ?)",
+                           ("agentHost:turnModel", json.dumps({"modelId": model})))
+                db.commit()
+
+        for sid, agent, stored_sid, model in [
+            ("root", "Probe", "root", "grok-4.7"),
+            ("child", "Probe.Child", "child/child", "claude-sonnet-5-5-high"),
+        ]:
+            with self.subTest(agent=agent), mock.patch.dict(os.environ, {
+                "GROK_HOME": str(self.home), "GROK_SESSION_ID": sid,
+            }, clear=True), mock.patch("sys.stdout", new_callable=io.StringIO):
+                set_model(sid, model)
+                self.assertEqual(run_msg_cli(["--home", str(self.home), "join", "--as", agent,
+                                              "-t", "team-t", "--status", "testing"]), 0)
+                self.assertEqual(self.store.get_session(stored_sid)["model"], model)
+                set_model(sid, "grok-4.7-medium")
+                evaluate_stop_hook("grok", {"sessionId": sid, "reason": "end_turn"}, self.cfg)
+                self.assertEqual(self.store.get_session(stored_sid)["model"], "grok-4.7-medium")
 
     def test_grok_session_and_stop_hook(self) -> None:
         with mock.patch.dict(os.environ, {"GROK_SESSION_ID": "gr-1", "CODEX_THREAD_ID": "outer"}, clear=True):

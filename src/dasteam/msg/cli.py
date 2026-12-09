@@ -12,6 +12,7 @@ from typing import Any, NoReturn
 
 from .. import scratch
 from ..adapters.base import detect_cli_session
+from ..adapters.grok import session_model as grok_session_model
 from ..config import DasteamConfig, load_config
 from ..store.client import open_store
 from ..store.db import LocalStore
@@ -490,6 +491,12 @@ def run_cli(argv: list[str] | None = None) -> int:
                 )
             else:
                 sid = args.session or ctx.session_id or f"local-{os.getpid()}"
+            model = args.model or None
+            if ctx.cli == "grok" and not model:
+                conversation = sid
+                if is_sub and not args.session and not args.subagent_id and ctx.session_id and not host_sess:
+                    conversation = ctx.session_id
+                model = grok_session_model(conversation)
             res = store.join_session(
                 session_id=sid,
                 agent=agent,
@@ -502,7 +509,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 from_now=args.from_now,
                 create_topics=args.create,
                 proxy=args.proxy,
-                model=args.model or None,
+                model=model,
             )
             if not is_sub:
                 _save_local_default(config, res["agent_disp"], res["topics"], args.role)

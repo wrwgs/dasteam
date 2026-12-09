@@ -16,7 +16,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
    ```bash
    msg join --as <Name> --topic <topic> --role architect|manager|developer|reviewer|operator [--from-now]
    ```
-   Returning sessions follow [restart](references/restart.md).
+   Returning sessions follow [restart](references/restart.md). When handing work to another agent, rename kept scratch trees for the successor and record the new paths in the handover. Defer the move while a job uses the old path.
 2. **One long-lived listener, no timeout:**
    - **Claude Code / agy:** `msg wait` in the background (`--manager` for managers, never `--all`). Re-arm it each time it returns.
    - **Codex (root sessions):** start once in the background: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]`. Its wake shows headlines; read the bodies with one `msg check`.

@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
 from typing import Any
 
+from .base import MODEL_NAME_RE
+from .grok import session_model as grok_session_model
 from ..config import DasteamConfig
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
@@ -57,25 +58,23 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
     return (str(sid).strip() if sid else None), cont
 
 
-# A model as the CLIs name it: an id, or a display label (agy: `modelName`, "Gemini 4 Neon (Medium)").
-_MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@()+-]{0,79}")
 TRANSCRIPT_CHUNK = 65536
 TRANSCRIPT_MAX = 1 << 20  # how far back a transcript is read for its newest reply
 
 
-def turn_model(payload: dict[str, Any]) -> str | None:
+def turn_model(payload: dict[str, Any], *, grok_session_id: str | None = None) -> str | None:
     """The model the turn ran on: the one that answered, from the transcript (see
     `transcript_model`), else the hook input's own (`model`; agy: `modelName`, also under
-    `common`), which may be the model asked for (an alias, e.g. a router's). None when unknown."""
+    `common`), which may be an alias. Grok can also report its selection through local session metadata."""
     path = payload.get("transcript_path") or payload.get("transcriptPath")
     model = transcript_model(path) if isinstance(path, str) and path else None
     if model:
         return model
     common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
     for model in (payload.get("model"), payload.get("modelName"), common.get("modelName")):
-        if isinstance(model, str) and _MODEL_NAME_RE.fullmatch(model.strip()):
+        if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model.strip()):
             return model.strip()
-    return None
+    return grok_session_model(grok_session_id) if grok_session_id else None
 
 
 def _entry_model(line: bytes) -> str | None:
@@ -93,7 +92,7 @@ def _entry_model(line: bytes) -> str | None:
         return None
     holder = d.get("message") if d.get("type") == "assistant" else d.get("payload") if d.get("type") == "turn_context" else None
     model = holder.get("model") if isinstance(holder, dict) else None
-    return model if isinstance(model, str) and _MODEL_NAME_RE.fullmatch(model) else None
+    return model if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model) else None
 
 
 def transcript_model(path: str) -> str | None:
@@ -155,27 +154,32 @@ def evaluate_stop_hook(
     if not sid:
         return None
 
+    grok_sid = sid if cli == "grok" else None
     store = open_store(config)
     sess = store.get_session(session_id=sid)
-    if not sess and cli == "agy":
-        # An agy sub-agent is a conversation of its own and runs the same hooks; the sub-agents
-        # joined from it are activity, on the model it names. Never gated.
-        subs = store.conversation_sessions(conversation=sid)
-        for sub in subs:
-            store.touch_turn(session_id=sub["session_id"], model=turn_model(payload))
+    if not sess and cli in ("agy", "grok"):
+        # These CLIs run sub-agents in their own conversations.
+        subs = [sub for sub in store.conversation_sessions(conversation=sid) if sub.get("cli") == cli]
+        if subs:
+            model = turn_model(payload, grok_session_id=grok_sid)
+            for sub in subs:
+                store.touch_turn(session_id=sub["session_id"], model=model)
         return None
     if not sess or sess.get("state") != "active":
         return None
     if cli == "grok" and sess.get("cli") != cli:
         return None
     if sess.get("parent_agent"):
+        if cli == "grok":
+            store.touch_turn(session_id=sid, model=turn_model(payload, grok_session_id=sid))
         return None  # sub-agents are never stop-hook gated
 
     topics: list[str] = list(sess.get("topics") or [])
     if not topics:
         return None
     # A turn end is activity: it keeps the warm/cold mark and status staleness honest.
-    store.touch_turn(session_id=sid, model=turn_model(payload))
+    model = turn_model(payload, grok_session_id=grok_sid)
+    store.touch_turn(session_id=sid, model=model)
     transcript = payload.get("transcript_path")
     if cli == "claude" and isinstance(transcript, str) and transcript:
         models = subagent_models(store, sess["agent_disp"], sid, transcript)
