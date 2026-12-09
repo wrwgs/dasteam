@@ -357,6 +357,51 @@ class TestGitHubWatches(unittest.TestCase):
             with mock.patch.dict("os.environ", {"GH_TOKEN": "t"}):
                 self.assertIsNone(GitHubClient().credentials_error())
 
+    def test_workflow_run_watch_delivers_completion_once(self) -> None:
+        url = "https://github.com/O/R/actions/runs/48349553192"
+        run_id = 48349553192
+        # A still-running older PR-only monitor cannot accept this watch.
+        self.store.report_service(name="github:old", data={"credentials": True}, fresh_s=60)
+        self.assertEqual(self.run_msg("run", "watch", url)[0], EX_UNAVAILABLE)
+        self.poll()
+        self.assertEqual(self.run_msg("run", "watch", url)[0], 0)
+        self.assertIn(str(run_id), self.run_msg("run", "list")[1])
+        self.assertEqual(self.store.list_pr_watches(), [])
+        [watch] = self.store.list_github_watches(kind="run")
+        completed = {"id": run_id, "status": "completed", "conclusion": "cancelled", "name": "Full gate",
+                     "head_branch": "main", "head_sha": "abcd1234" * 5}
+        get = mock.Mock(side_effect=[
+            (200, "pending", {"id": run_id, "status": "in_progress"}), (304, "pending", None),
+            GitHubError("temporarily unavailable", 503), (200, "finished", completed),
+        ])
+        self.watcher.fetch = get
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.poll(), [])
+        get.assert_called_with(f"/repos/o/r/actions/runs/{run_id}", "pending")
+        sent, errors = self.watcher.poll_once()
+        self.assertTrue(errors)
+        self.assertEqual(sent, [])
+        [subject] = self.poll()
+        self.assertIn("cancelled (main @ abcd1234)", subject)
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(self.store.list_github_watches(kind="run"), [])
+        self.watcher.fetch = mock.Mock(return_value=(200, "finished", completed))
+        self.assertEqual(self.watcher._poll_run(watch), [])  # a stale claim cannot deliver twice
+        self.assertEqual(self.run_msg("run", "watch", url)[0], 0)
+        self.assertEqual(self.poll(), [subject])  # already complete on first check
+        inbox = self.store.check_inbox(agent="Priam", topics=["team-t"])
+        self.assertEqual(len(inbox["messages"]), 2)
+        self.assertIn(url.lower(), inbox["messages"][0]["body"])
+
+    def test_run_watch_unwatch_and_missing_run(self) -> None:
+        self.poll()
+        self.assertEqual(self.run_msg("run", "watch", "https://github.com/o/r/pull/8")[0], 64)
+        self.assertEqual(self.run_msg("run", "watch", "o/r#8", "o/r#9")[0], 0)
+        self.assertEqual(self.run_msg("run", "unwatch", "o/r#9")[0], 0)
+        self.watcher.fetch = mock.Mock(side_effect=GitHubError("not found", 404))
+        self.assertEqual(self.poll(), ["run 8 not found or inaccessible"])
+        self.assertEqual(self.store.list_github_watches(kind="run"), [])
+
     def test_cli_watch_list_unwatch(self) -> None:
         run = self.run_msg
         self.store.report_service(name="github:h:1", data={"host": "h", "pid": 1, "credentials": True}, fresh_s=60)

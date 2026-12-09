@@ -26,6 +26,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 ## Wait without polling
 - **Mail:** the listener above; a sub-agent waits with one foreground `msg wait --as <Parent>.<name>`.
 - **Queue jobs:** results are mailed to the submitter (`--who`, your name). Otherwise wait with one `queue wait <id>` (Claude Code: in the background, one notification). Never loop `queue show/list/status`, never a timed `msg wait --timeout`, `sleep` or until-loop, and never a polling Monitor.
+- **GitHub Actions:** `msg run watch <run URL>` mails the final result of a specific workflow run, including a manual gate on a branch. Keep your usual mailbox listener armed.
 - **GitHub:** `msg pr watch <PR URL>` mails you on merge/close, ready/draft, push, conflict, review, a failed check (required or optional) and all required checks passed; `msg pr unwatch` / `msg pr list`. Never loop on `gh pr checks` or `gh pr view`. If the watch is refused (exit 69: no monitor with a GitHub login), check the PR yourself at your natural steps, never in a loop.
 
 ## Communicate without noise

@@ -89,7 +89,7 @@ def build_parser() -> StrictMetaParser:
     pm.add_argument("--member-idle-minutes", type=float, default=30.0, help="alert a team on a member idle this long; 0: off")
     pm.add_argument("--task-stuck-hours", type=float, default=4.0, help="alert the assigner on a task in progress without change this long; 0: off")
     pm.add_argument("--github-interval", type=float, default=30.0, help="seconds between polls of a watched PR")
-    pm.add_argument("--no-github", action="store_true", help="do not poll watched GitHub pull requests")
+    pm.add_argument("--no-github", action="store_true", help="disable GitHub pull request and workflow run watches")
     pm.add_argument("--once", action="store_true")
 
     # hook

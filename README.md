@@ -150,13 +150,15 @@ To you, this means one rule: ask your own team's manager to pass things on ("ask
 - `dasteam top`'s QUEUE line splits the used memory into the queue's running shards, its services (a shared compile server with the compilers it runs), declared servers agents run outside the queue (`local`, e.g. language servers; each agent's listener stops its own server once it passes its memory cap or stays idle) and the rest (agents, editors, everything else).
 - `dasteam top --topic <topic>` shows one team's members (each marked by role: `★` architect, `◆` manager, `·` developer, `◇` reviewer, `▫` operator; no mark for a plain member), messages and alerts next to the whole queue; `dasteam alerts --topic <topic>` lists its alerts. Machine-wide alerts (memory, queue) show for every team.
 
-## GitHub Pull Requests (optional)
+## GitHub pull requests and workflow runs (optional)
 
 Agents can wait on a pull request without polling it: `msg pr watch <PR URL>` mails the agent when the PR is merged, closed, reopened, marked ready or draft, pushed, gets a merge conflict or a review (including bots such as Cursor Bugbot), or when a check fails (marked required or optional) or all required checks pass. A merged or closed PR ends the watch.
 
 - **Setup:** run `dasteam monitor` where `gh` is logged in (`gh auth login`) or `GH_TOKEN` is set. The monitor checks this once at start and warns if there is no token; log in and restart it. One monitor serves every team on the same state directory, polling each watched PR every 30 seconds with conditional requests that do not count against GitHub's rate limit.
 - **Without it:** `msg pr watch` is refused with the reason, and agents check their PRs themselves at their natural steps.
 - `msg pr list --all` shows every watch and when it was last polled. `dasteam top` lists the watched PRs under the queue: bold numbers for ready PRs, grey ones with `ᵈ` for drafts, a green `✓` when all required checks passed, a red `✗` when one failed, a yellow `…` while they are pending, `↓` when stacked on another PR; each number links to its PR.
+
+For a specific GitHub Actions run, use `msg run watch <run URL>` or `msg run watch owner/repo#RUN_ID`. This works for manually dispatched runs on a branch. The monitor mails the conclusion, branch, commit and run link when the run completes, even if it finished before the first check. The watch then ends. Use `msg run list` to inspect subscriptions and `msg run unwatch <run URL>` to cancel one. The monitor needs read access to Actions in the repository.
 
 ## Operating Tips
 

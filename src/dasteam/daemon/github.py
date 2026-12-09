@@ -1,4 +1,6 @@
-"""GitHub pull request watches: mail a member when a watched PR changes, without LLM polling.
+"""GitHub watches mail members on pull request changes and workflow run completion.
+
+`msg run watch` delivers the terminal conclusion even on the first poll.
 
 `msg pr watch` registers a pull request; `dasteam monitor` polls the registered ones with
 conditional requests (an unchanged answer is a free `304`) and mails the watching member
@@ -73,6 +75,16 @@ def parse_pr_ref(ref: str) -> tuple[str, int]:
     if not m:
         raise UsageError(f"not a GitHub pull request: {ref!r} (use its URL or owner/name#N)")
     return validate_repo(m.group(1)), int(m.group(2))
+
+
+def parse_run_ref(ref: str) -> tuple[str, int]:
+    """Accept an Actions run URL or owner/repo#RUN_ID."""
+    ref = ref.strip()
+    match = re.fullmatch(r"https?://github\.com/([^/\s]+/[^/\s]+)/actions/runs/(\d+)/?(?:[?#].*)?", ref)
+    match = match or _PR_SHORT_RE.fullmatch(ref)
+    if not match or len(match[2]) > 19 or not 0 < int(match[2]) <= 2**63 - 1:
+        raise UsageError("use a GitHub Actions run URL or owner/repo#RUN_ID")
+    return validate_repo(match[1]), int(match[2])
 
 
 def pr_url(repo: str, number: int) -> str:
@@ -427,8 +439,8 @@ class GitHubWatcher:
     def warn_if_unusable(self) -> None:
         if self.credentials_error:
             print(
-                f"dasteam monitor: WARNING: {self.credentials_error}; this monitor does not poll pull "
-                f"request watches (`msg pr watch` is refused) until it is restarted with credentials",
+                f"dasteam monitor: WARNING: {self.credentials_error}; restart with credentials "
+                "to poll GitHub pull requests and workflow runs",
                 file=sys.stderr,
                 flush=True,
             )
@@ -441,6 +453,7 @@ class GitHubWatcher:
                 "host": socket.gethostname(),
                 "pid": os.getpid(),
                 "credentials": self.credentials_error is None,
+                "run_watches": True,
                 "error": self.credentials_error,
                 "interval_s": self.interval_s,
             },
@@ -490,6 +503,33 @@ class GitHubWatcher:
             self.store.save_pr_watch(watch_id=w["id"], snapshot=snap, etags=etags)
         return sent
 
+    def _poll_run(self, w: dict[str, Any]) -> list[dict[str, Any]]:
+        repo, run_id = w["repo"], w["number"]
+        url = f"https://github.com/{repo}/actions/runs/{run_id}"
+        try:
+            status, etag, run = self.fetch(f"/repos/{repo}/actions/runs/{run_id}", w["etags"].get("run"))
+        except GitHubError as e:
+            if e.code != 404:
+                raise
+            result = f"run {run_id} not found or inaccessible"
+        else:
+            if status == 304:
+                return []
+            if run["id"] != run_id:
+                raise GitHubError(f"unexpected workflow run ID for {url}")
+            if run["status"] != "completed" or not run.get("conclusion"):
+                self.store.save_github_watch(kind="run", watch_id=w["id"], snapshot={"status": run["status"]},
+                                             etags={"run": etag} if etag else {})
+                return []
+            result = (f"{run.get('name') or 'Workflow'} run {run_id}: {run['conclusion']} "
+                      f"({run.get('head_branch') or 'detached'} @ {run['head_sha'][:8]})")
+        to = self.store.route_recipients(topic=w["topic"], agents=[w["agent_disp"]])["to"]
+        if not to:
+            raise GitHubError(f"no recipient for {w['agent_disp']} in {w['topic']}")
+        mail = self.store.send_message(topic=w["topic"], sender=SENDER, to=to, kind="github",
+                                       subject=result, body=f"{result}\n{url}", run_watch_id=w["id"])
+        return [mail] if mail else []
+
     def poll_once(self) -> tuple[list[dict[str, Any]], list[str]]:
         """(messages sent, errors). Errors leave the watch to the next interval."""
         sent: list[dict[str, Any]] = []
@@ -500,19 +540,24 @@ class GitHubWatcher:
         # A watch due within half a monitor check counts as due now; otherwise timing jitter
         # would often push it to the next check and double the interval.
         due_s = max(0.0, self.interval_s - self.check_interval_s / 2)
-        for w in self.store.claim_pr_watches(interval_s=due_s):
-            try:
-                sent.extend(self._poll_watch(w))
-            except StoreBusy:
-                raise
-            except Exception as e:  # one watch's trouble must not stop the others
-                errors.append(f"{w['repo']}#{w['number']}: {type(e).__name__}: {e}")
+        for kind, poll in (("pr", self._poll_watch), ("run", self._poll_run)):
+            for w in self.store.claim_github_watches(kind=kind, interval_s=due_s):
+                try:
+                    sent.extend(poll(w))
+                except StoreBusy:
+                    raise
+                except Exception as e:  # one watch's trouble must not stop the others
+                    errors.append(f"{w['repo']}#{w['number']}: {type(e).__name__}: {e}")
         return sent, errors
 
 
-def require_poller(store: LocalStore | RemoteStore) -> None:
+def require_poller(store: LocalStore | RemoteStore, *, kind: str = "pr") -> None:
     """Raise ServiceUnavailable unless a running `dasteam monitor` can poll GitHub."""
     services = store.current_services(prefix="github:")
+    if kind == "run" and not any(svc.get("run_watches") for svc in services):
+        raise ServiceUnavailable("no monitor supports GitHub Actions run watches; start or restart the updated monitor. No watch was added")
+    if kind == "run":
+        services = [svc for svc in services if svc.get("run_watches")]
     if any(svc.get("credentials") for svc in services):
         return
     if services:

@@ -30,7 +30,7 @@ from ..util import (
     now_ts,
     parse_duration,
 )
-from ..daemon.github import parse_pr_ref, require_poller
+from ..daemon.github import parse_pr_ref, parse_run_ref, require_poller
 from .service import (
     export_topic_markdown,
     format_delivery_batch,
@@ -375,18 +375,21 @@ def build_parser() -> StrictParser:
     ptks = ptk_sub.add_parser("show", help="a task with its history")
     ptks.add_argument("task_id", type=int)
 
-    # pr (GitHub pull request watches, polled by `dasteam monitor`)
-    ppr = sub.add_parser("pr", help="mail on GitHub pull request changes (no polling by you)")
-    ppr_sub = ppr.add_subparsers(dest="pr_cmd", required=True)
-    pprw = ppr_sub.add_parser("watch", help="mail on state, push, conflict, CI result and reviews")
-    pprw.add_argument("ref", nargs="+", help="pull request URL or owner/name#N")
-    pprw.add_argument("--notify", help="member to mail (default: you)")
-    ppru = ppr_sub.add_parser("unwatch", help="stop watching")
-    ppru.add_argument("ref", nargs="+", help="pull request URL or owner/name#N")
-    ppru.add_argument("--notify", help="member whose watch to remove (default: you)")
-    ppru.add_argument("--everyone", action="store_true", help="remove every member's watch of it")
-    pprl = ppr_sub.add_parser("list", help="list watches")
-    pprl.add_argument("--all", action="store_true", help="every member's watches, not only yours")
+    for command, description, ref_help in (
+        ("pr", "mail on GitHub pull request changes", "pull request URL or owner/repo#N"),
+        ("run", "mail on GitHub Actions workflow run completion", "Actions run URL or owner/repo#RUN_ID"),
+    ):
+        group = sub.add_parser(command, help=description)
+        actions = group.add_subparsers(dest="watch_cmd", required=True)
+        watch = actions.add_parser("watch", help=description)
+        watch.add_argument("ref", nargs="+", help=ref_help)
+        watch.add_argument("--notify", help="member to mail (default: you)")
+        unwatch = actions.add_parser("unwatch", help="stop watching")
+        unwatch.add_argument("ref", nargs="+", help=ref_help)
+        unwatch.add_argument("--notify", help="member whose watch to remove (default: you)")
+        unwatch.add_argument("--everyone", action="store_true", help="remove every member's watch of it")
+        listing = actions.add_parser("list", help="list watches")
+        listing.add_argument("--all", action="store_true", help="every member's watches, not only yours")
 
     # who
     pwh = sub.add_parser("who", help="active team roster & listener status")
@@ -877,35 +880,37 @@ def run_cli(argv: list[str] | None = None) -> int:
                         print(f"  {fmt_ts(e['at'], config.timezone)} {e['actor']}: {e['change']}")
                 return 0
 
-        if cmd == "pr":
-            if args.pr_cmd == "watch":
+        if cmd in ("pr", "run"):
+            parse_ref = parse_pr_ref if cmd == "pr" else parse_run_ref
+            if args.watch_cmd == "watch":
                 agent, topics, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=True)
                 target = args.notify or agent or ""
-                refs = [parse_pr_ref(ref) for ref in args.ref]
-                require_poller(store)
+                refs = [parse_ref(ref) for ref in args.ref]
+                require_poller(store, kind=cmd)
                 for repo, number in refs:
-                    w = store.add_pr_watch(repo=repo, number=number, agent=target, topic=_one_topic(topics, "watching a PR"))
+                    w = store.add_github_watch(kind=cmd, repo=repo, number=number, agent=target, topic=_one_topic(topics, f"msg {cmd} watch"))
                     if args.json:
                         _emit_json(w)
                     else:
-                        print(f"watching {w['repo']}#{w['number']} for {w['agent_disp']} in {w['topic']}")
+                        ref = f"{repo}#{number}" if cmd == "pr" else f"https://github.com/{repo}/actions/runs/{number}"
+                        print(f"watching {ref} for {w['agent_disp']} in {w['topic']}")
                 return 0
-            if args.pr_cmd == "unwatch":
+            if args.watch_cmd == "unwatch":
                 agent = None
                 if not args.everyone:
                     agent, _, _, _ = _resolve_identity(store, config, args, require_agent=not args.notify, require_topic=False)
                     agent = args.notify or agent
                 n = 0
                 for ref in args.ref:
-                    repo, number = parse_pr_ref(ref)
-                    n += store.remove_pr_watch(repo=repo, number=number, agent=agent)
+                    repo, number = parse_ref(ref)
+                    n += store.remove_github_watch(kind=cmd, repo=repo, number=number, agent=agent)
                 print(json.dumps({"removed": n}) if args.json else f"removed {n} watch(es)")
                 return 0
-            if args.pr_cmd == "list":
+            if args.watch_cmd == "list":
                 agent = None
                 if not args.all:
                     agent, _, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=False)
-                rows = store.list_pr_watches(agent=agent)
+                rows = store.list_github_watches(kind=cmd, agent=agent)
                 if args.json:
                     _emit_json(rows)
                 else:
