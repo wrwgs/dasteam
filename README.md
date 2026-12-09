@@ -45,7 +45,7 @@ Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening 
 # Event alerts (swap_thrash, host_low_mem, mem_kill, ...) are resolved once this old; 0 keeps one.
 # alert_ttl_minutes = { swap_thrash = 5, mem_kill = 30 }
 ```
-Alerts about a condition (a dead listener, a stalled shard) resolve when it clears.
+Use **Clear** on an alert in the web dashboard to resolve it. The monitor also resolves alerts when their conditions clear and can raise them again while those conditions persist.
 
 **Scratch trees.** Agents name each scratch tree (checkout, build or evidence directory) after themselves: the name is the owner's, or starts with it and `-` or `.` (`Hector-parser`, a sub-agent's `Hector.fix-tests`). Name the directory they live in, and dasteam keeps them from piling up:
 ```toml
@@ -65,7 +65,7 @@ A dispatcher cannot see shards another container started: it refuses to start wh
 # list_max = 20             # messages shown
 # team = "perf-sprint"      # the team a browser starts with (until it picks one)
 # theme = "system"          # light | dark | system (until a browser picks one)
-# pr_links = "graphite"     # where PR badges open: github (default) | graphite, or per repository:
+# pr_links = "graphite"     # where dashboard and terminal PR links open: github (default) | graphite, or per repository:
 # pr_links = { myrepo = "graphite" }
 # as = "Ada"               # your name for mail from the page (one no agent uses); unset: no Mail button
 # layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # left 60%, right 40%; also `top`; omit a section to hide it

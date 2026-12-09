@@ -169,6 +169,11 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 .task .akind { font-family: var(--mono); font-size: 12px; color: var(--red); }
 .tasklist .task .akind + .muted { font-size: 12px; }
 .task .status { font-size: 11.5px; line-height: 1.35; color: var(--muted); padding-left: 28px; overflow-wrap: anywhere; }
+.alert-clear { flex: none; border: 1px solid var(--line); border-radius: 5px; padding: 3px 7px;
+  font: inherit; font-size: 12px; color: var(--muted); background: var(--panel); cursor: pointer; }
+.alert-clear:hover:not(:disabled) { color: var(--text); background: var(--hover); }
+.alert-clear:disabled { opacity: .6; cursor: progress; }
+.task .alert-error { color: var(--red); }
 .member .status { font-size: 11.5px; line-height: 1.35; color: var(--muted); overflow-wrap: anywhere; }
 .stale { color: var(--yellow); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
 .warm { color: var(--green); } .cold { color: var(--faint); }
@@ -426,6 +431,7 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
   .task .title { flex: 1 1 100%; order: 10; font-size: 16px; font-weight: 550; line-height: 1.4; margin-top: 2px; }
   .task .akind { font-size: 15px; font-weight: 650; }
   .tasklist .task .akind + .muted { font-size: 14.5px; }
+  .alert-clear { min-height: 44px; padding: 5px 12px; font-size: 14px; }
   .task .status { font-size: 15px; line-height: 1.45; padding-left: 0; margin-top: 4px; }
 
   /* Messages: generous tap targets and readable Markdown. */
@@ -574,14 +580,14 @@ function applySettings(cfg) {
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
 }
 // [web] pr_links: one choice for all, or per repository (`name` or `owner/name`).
-function linkTo(url) {
-  const links = snap && snap.ui ? snap.ui.pr_links : "github";
-  if (typeof links === "string") return links;
-  const m = url.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\//);
-  if (!m || !links) return "github";
-  return links[(m[1] + "/" + m[2]).toLowerCase()] || links[m[2].toLowerCase()] || "github";
+function prHref(url) {
+  const m = url.match(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)\/?$/);
+  if (!m) return url;
+  const links = snap?.ui?.pr_links || "github";
+  const [, owner, repo, number] = m;
+  const provider = typeof links === "string" ? links : links[(owner + "/" + repo).toLowerCase()] || links[repo.toLowerCase()];
+  return provider === "graphite" ? `https://app.graphite.com/github/pr/${owner}/${repo}/${number}` : url;
 }
-const graphite = url => url.replace(/^https:\/\/github\.com\/([^/]+)\/([^/]+)\/pull\/(\d+)$/, "https://app.graphite.com/github/pr/$1/$2/$3");
 
 function el(tag, attrs, ...kids) {
   const e = document.createElement(tag);
@@ -851,7 +857,7 @@ function jobCard(j) {
 }
 function prCard(p) {
   const st = p.state || {};
-  const href = linkTo(p.url) === "graphite" ? graphite(p.url) : p.url;
+  const href = prHref(p.url);
   return [el("div", { class: "chead", text: `#${p.number} ${p.title}` }),
     kv([["state", [st.draft ? "draft" : "ready", st.failed ? "checks failed" : st.passed ? "checks passed" : st.pending ? "checks pending" : null].filter(Boolean).join(", ")],
         ["stacked", st.stacked ? "on a PR not watched here" : null], ["watched by", p.agents.join(", ")], ["link", href]])];
@@ -859,7 +865,7 @@ function prCard(p) {
 function prBadge(p) {
   const st = p.state || {}, ci = st.failed ? ["✗", "red", "a required check failed"] : st.passed ? ["✓", "green", "required checks passed"]
     : st.pending ? ["…", "yellow", "checks pending"] : null;
-  const href = linkTo(p.url) === "graphite" ? graphite(p.url) : p.url;
+  const href = prHref(p.url);
   return el("a", { class: "pr" + (st.draft ? " draft" : ""), href, target: "_blank", rel: "noopener", card: [`pr:${p.url}`, () => prCard(p)] },
     "#" + p.number, ci ? el("span", { class: "ci " + ci[1], title: ci[2], text: ci[0] }) : null,
     st.stacked ? el("span", { class: "faint", title: "stacked on a PR not shown here", text: " ↓" }) : null);
@@ -929,8 +935,31 @@ function renderRoster(s) {
     el("div", { class: "teamnode" }, el("div", { class: "team", text: t || "(no team)" }), branch(list)))));
 }
 
-// Alerts by team (machine-wide ones first): kind, agent and age, the detail small underneath.
+const alertClears = new Map();
+async function clearAlert(id) {
+  if (!snap?.token || alertClears.get(id)?.pending) return;
+  alertClears.set(id, { pending: true });
+  renderAlerts(snap);
+  try {
+    const r = await fetch("api/alerts/resolve", {
+      method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
+      body: JSON.stringify({ id })
+    });
+    const res = await r.json().catch(() => null);
+    if (!r.ok || !res?.resolved) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+  } catch (e) {
+    alertClears.set(id, { error: `Could not clear alert. ${e.message || e}` });
+    renderAlerts(snap);
+  }
+  // The next snapshot removes the cleared row and updates both alert counts.
+}
+
+// Alerts by team (machine-wide ones first).
 function renderAlerts(s) {
+  if (alertClears.size) {
+    const active = new Set(s.alerts.map(a => a.id));
+    for (const id of alertClears.keys()) if (!active.has(id)) alertClears.delete(id);
+  }
   const as = s.alerts.filter(a => (!a.topic || inTopic(a.topic)) && matches(a.kind, a.detail, a.agent));
   setText("acount", as.length ? String(as.length) : "");
   setText("alertsbtn-n", as.length ? String(as.length) : "");
@@ -943,14 +972,21 @@ function renderAlerts(s) {
   const order = [...teams.keys()].sort((x, y) => (x === "" ? -1 : y === "" ? 1 : x.localeCompare(y)));
   replace("alerts", el("div", { class: "tasklist" }, order.map(team => el("div", { class: "teamnode" },
     ui.topic && team ? null : el("div", { class: "team", text: team || "machine" }),
-    teams.get(team).map(a => el("div", { class: "task" },
-      el("div", { class: "line" },
-        el("span", { class: "akind", text: a.kind, card: ["alert:" + a.id, () => [el("div", { class: "chead", text: a.kind }),
-          kv([["alert", "#" + a.id], ["agent", a.agent], ["team", a.topic || "machine"], ["raised", when(a.created_at)]]),
-          a.detail ? el("div", { class: "ctext", text: a.detail }) : null]] }),
-        a.agent ? el("span", { class: "muted", text: a.agent }) : null,
-        el("span", { class: "num faint age", text: age(s.t - a.created_at) })),
-      el("div", { class: "status", text: a.detail })))))));
+    teams.get(team).map(a => {
+      const action = alertClears.get(a.id);
+      return el("div", { class: "task" },
+        el("div", { class: "line" },
+          el("span", { class: "akind", text: a.kind, card: ["alert:" + a.id, () => [el("div", { class: "chead", text: a.kind }),
+            kv([["alert", "#" + a.id], ["agent", a.agent], ["team", a.topic || "machine"], ["raised", when(a.created_at)]]),
+            a.detail ? el("div", { class: "ctext", text: a.detail }) : null]] }),
+          a.agent ? el("span", { class: "muted", text: a.agent }) : null,
+          el("span", { class: "num faint age", text: age(s.t - a.created_at) }),
+          s.can_clear_alerts && s.token ? el("button", { type: "button", class: "alert-clear", disabled: action?.pending,
+            "aria-label": `Clear ${a.kind} alert #${a.id}`, text: action?.pending ? "Clearing…" : "Clear",
+            onclick: () => clearAlert(a.id) }) : null),
+        el("div", { class: "status", text: a.detail }),
+        action?.error ? el("div", { class: "status alert-error", role: "alert", text: action.error }) : null);
+    })))));
 }
 
 // Tasks by state (in progress, blocked, not yet started, backlog), then priority and id; grouped by
@@ -1068,8 +1104,8 @@ function mdInline(text) {
     else if (m[3] || m[4]) out.push(el("strong", {}, mdInline(m[3] || m[4])));
     else if (m[5] || m[6]) out.push(el("em", {}, mdInline(m[5] || m[6])));
     else if (m[7]) out.push(el("s", {}, mdInline(m[7])));
-    else if (m[8]) out.push(el("a", { href: m[9], target: "_blank", rel: "noopener noreferrer" }, mdInline(m[8])));
-    else out.push(el("a", { href: m[10], target: "_blank", rel: "noopener noreferrer", text: m[10] }));
+    else if (m[8]) out.push(el("a", { href: prHref(m[9]), target: "_blank", rel: "noopener noreferrer" }, mdInline(m[8])));
+    else out.push(el("a", { href: prHref(m[10]), target: "_blank", rel: "noopener noreferrer", text: m[10] }));
     at = m.index + m[0].length;
   }
   if (at < text.length) out.push(text.slice(at));
@@ -1298,7 +1334,7 @@ function render() {
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("prs", s.prs, () => renderPRs(s));
   section("roster", s.roster, () => renderRoster(s));
-  section("alerts", [s.alerts, Math.floor(s.t / 60)], () => renderAlerts(s));
+  section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
   section("mail", [s.mail, mail.open, mail.team, mail.seen], () => renderMail(s));

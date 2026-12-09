@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 
+MODEL_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@()+-]{0,79}")
 SUPPORTED_CLIS = ("claude", "codex", "agy", "grok")
 
 

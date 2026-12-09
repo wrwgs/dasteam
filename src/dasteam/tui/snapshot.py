@@ -97,7 +97,16 @@ def pr_stacks(prs: dict[int, dict[str, Any] | None]) -> list[list[int]]:
     return sorted(chains, key=lambda c: c[0])
 
 
-def pr_groups(watches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def parse_pr_links(value: Any) -> str | dict[str, str] | None:
+    providers = ("github", "graphite")
+    if isinstance(value, str) and value.lower() in providers:
+        return value.lower()
+    if isinstance(value, dict) and all(isinstance(v, str) and v.lower() in providers for v in value.values()):
+        return {k.lower(): v.lower() for k, v in value.items()}
+    return None
+
+
+def pr_groups(watches: list[dict[str, Any]], pr_links: str | dict[str, str] = "github") -> list[dict[str, Any]]:
     """Watched PRs by repository (`label`: without the owner unless that is ambiguous), each as
     stack chains of `{number, url, state, title, agents}` (for one line of text) and as `trees`
     (each PR with the PRs stacked on it as `children`). A PR's state comes from its most
@@ -115,8 +124,11 @@ def pr_groups(watches: list[dict[str, Any]]) -> list[dict[str, Any]]:
         by_repo.setdefault(repo, {})[number] = pw.get("snapshot")
     names = [r.split("/", 1)[1] for r in by_repo]
     groups: list[dict[str, Any]] = []
+    pr_links = parse_pr_links(pr_links) or "github"
     for repo in sorted(by_repo):
         short = repo.split("/", 1)[1]
+        provider = pr_links.get(repo.lower(), pr_links.get(short.lower())) if isinstance(pr_links, dict) else pr_links
+        use_graphite = provider == "graphite"
         chains = []
         for chain in pr_stacks(by_repo[repo]):
             items = []
@@ -127,7 +139,7 @@ def pr_groups(watches: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     state = {**state, "stacked": False}
                 items.append({
                     "number": n,
-                    "url": pr_url(repo, n),
+                    "url": f"https://app.graphite.com/github/pr/{repo}/{n}" if use_graphite else pr_url(repo, n),
                     "state": state,
                     "title": str(((snap or {}).get("pr") or {}).get("title") or ""),
                     "agents": sorted(a for a in agents[(repo, n)] if a),
@@ -277,7 +289,7 @@ def collect(
             "workers": workers,
         },
         "jobs": [j for *_, j in ranked],
-        "prs": pr_groups(watches),
+        "prs": pr_groups(watches, config.web.get("pr_links", "github")),
         "roster": [{**r, "stale_min": stale_status_minutes(r, now)} for r in order_roster(roster)],
         "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
         "messages": shape_messages(msgs, config, bodies=bodies),

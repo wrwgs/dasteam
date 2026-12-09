@@ -4,8 +4,8 @@ One thread gathers a snapshot (`snapshot.collect`) every interval; each open pag
 over Server-Sent Events. The page itself is a single inline HTML file (`web_page.html`). It listens
 on localhost unless told otherwise, and answers only requests naming a local host (or the host it
 was told to listen on), so a web page elsewhere cannot read the mailbox through a browser (DNS
-rebinding). Its one write, mail from the person at the page (`[web] as`), also needs this server's
-token, which only the page itself can read, so another site cannot send it either (CSRF).
+rebinding). Writing from the page requires the server's token, which only the page itself can
+read, so another site cannot send mail or clear alerts (CSRF).
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, fmt_ts, validate_agent
-from .snapshot import collect
+from .snapshot import collect, parse_pr_links
 
 PING_S = 15.0
 SEND_MAX = 65536  # bytes of mail the page may send at once
@@ -78,10 +78,9 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     # `pr_links = "graphite"` for every repository, or `{ myrepo = "graphite" }` per repository
     # (`name` or `owner/name`; the others open on GitHub).
     links = web.get("pr_links")
-    if isinstance(links, str) and links.lower() in ("github", "graphite"):
-        ui["pr_links"] = links.lower()
-    elif isinstance(links, dict) and all(str(v).lower() in ("github", "graphite") for v in links.values()):
-        ui["pr_links"] = {str(k).lower(): str(v).lower() for k, v in links.items()}
+    parsed_links = parse_pr_links(links)
+    if parsed_links is not None:
+        ui["pr_links"] = parsed_links
     elif links is not None:
         bad("pr_links", "github, graphite, or a table of repository = github | graphite")
     if web.get("as"):
@@ -179,7 +178,7 @@ class Dashboard:
         self.sections: dict[str, bytes] = {}  # the payload's top-level values, serialized
         self.error: str | None = None
         self.stop = threading.Event()
-        self.wake = threading.Event()  # refresh now (mail was sent), or stop
+        self.wake = threading.Event()  # refresh after a write, or stop
         self.token = secrets.token_urlsafe(24)  # the page's proof for writes; see the module doc
 
     def _config_mtime(self) -> float | None:
@@ -199,6 +198,7 @@ class Dashboard:
         except Exception as e:  # a half-written file: keep the settings in use
             self.ui_errors = [f"config.toml: {e}"]
             return
+        self.config.web = web
         self.ui, self.ui_errors = ui_settings(web)
         for err in self.ui_errors:
             print(f"dasteam top --http: {err}", file=sys.stderr, flush=True)
@@ -215,8 +215,8 @@ class Dashboard:
             snap["ui"] = {**self.ui, "errors": self.ui_errors}
             snap["clock"] = fmt_ts(snap["t"], self.config.timezone, include_date=False)
             snap["page"] = page_version()  # an open page reloads itself when this changes
-            if self.ui["as"]:
-                snap["token"] = self.token
+            snap["token"] = self.token
+            snap["can_clear_alerts"] = True
             sections = {k: json.dumps(v, default=str, separators=(",", ":")).encode() for k, v in snap.items()}
             payload = _join(sections)
             self.error = None
@@ -277,6 +277,11 @@ class Dashboard:
             return None
         events = t.get("events") or []
         return {**t, "events": events[-TASK_EVENTS:], "earlier": max(0, len(events) - TASK_EVENTS)}
+
+    def resolve_alert(self, alert_id: int) -> dict[str, Any]:
+        result = self.store.resolve_alert(alert_id=alert_id)
+        self.wake.set()
+        return result
 
     def send(self, *, team: str, text: str, to: str | None = None, reply_to: int | None = None) -> dict[str, Any]:
         """Mail from the person at the page (`[web] as`): to member `to` of `team` (default: its
@@ -422,6 +427,8 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
@@ -464,6 +471,8 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 pass
 
         def do_POST(self) -> None:  # noqa: N802 (http.server API)
+            # Rejected writes can leave a body unread, so use one request per connection.
+            self.close_connection = True
             # The page sends its own Origin; a request from another site would carry that site's.
             origin = self.headers.get("Origin")
             origin_host = re.sub(r"^[a-z]+://", "", origin or "").split("/", 1)[0]
@@ -473,7 +482,8 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             if not secrets.compare_digest(self.headers.get("X-Dasteam-Token") or "", dash.token):
                 self._json({"error": "stale page: reload it"}, 403)
                 return
-            if self.path.split("?", 1)[0] != "/api/send":
+            path = self.path.split("?", 1)[0]
+            if path not in ("/api/send", "/api/alerts/resolve"):
                 self._json({"error": "not found"}, 404)
                 return
             try:
@@ -483,6 +493,12 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 req = json.loads(self.rfile.read(size))
                 if not isinstance(req, dict):
                     raise UsageError("expected a JSON object")
+                if path == "/api/alerts/resolve":
+                    alert_id = req.get("id")
+                    if type(alert_id) is not int or not 0 < alert_id < 2**63:
+                        raise UsageError("invalid alert ID")
+                    self._json(dash.resolve_alert(alert_id))
+                    return
                 reply_to = req.get("reply_to")
                 self._json(dash.send(team=str(req.get("team") or ""), text=str(req.get("text") or ""),
                                      to=str(req["to"]) if req.get("to") else None,
