@@ -125,6 +125,7 @@ class CgroupV2Backend(ContainmentBackend):
         self.top = next((p for p in (root, *root.parents) if p.name == DELEGATED), root.parent)
         self.services = self.top / "ctl"  # where shared services started by a shard are moved
         self.mem_limit_gib: float | None = None
+        self.mem_high_margin_gib = 2.0
         self.cpu_limit_cores: float | None = None
 
     def protected_cpu_s(self) -> float | None:
@@ -214,6 +215,7 @@ class CgroupV2Backend(ContainmentBackend):
             pass
         _no_swap(self.root)
         self.mem_limit_gib = gib
+        self.mem_high_margin_gib = high_margin_gib
 
     def set_cpu_limit(self, cores: float | None) -> None:
         """Hard kernel CPU quota for all this queue's shards together (`cpu.max`, 100ms period; None: unlimited)."""
@@ -241,10 +243,16 @@ class CgroupV2Backend(ContainmentBackend):
         if not self.mem_limit_gib:
             return None
         try:
+            raw = (self.root / "memory.max").read_text(encoding="utf-8").strip()
+            limit = self.mem_limit_gib
+            if raw == "max" or int(raw) > int(limit * GIB):
+                self.set_mem_limit(limit, high_margin_gib=self.mem_high_margin_gib)
+            else:
+                limit = int(raw) / GIB
             ws = _working_set_gib(self.root)
         except (OSError, ValueError):
             return None
-        return max(0.0, self.mem_limit_gib - ws)
+        return max(0.0, limit - ws)
 
     def queue_reclaim_stats(self) -> dict[str, int] | None:
         out: dict[str, int] = {}

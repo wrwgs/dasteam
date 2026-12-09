@@ -710,7 +710,7 @@ class QueueWorker:
             "backpressure": backpressure,
             "pressure_reason": pressure_reason,
             "pressure_detail": pressure_detail,
-            "max_starts_per_tick": self.qcfg.max_starts_per_tick,
+            "max_starts_per_tick": self.qcfg.start_limit(queue_mem_room),
             "units": units_pub,
             "receipts": dict(self._receipts),
         }

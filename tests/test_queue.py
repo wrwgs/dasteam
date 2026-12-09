@@ -681,6 +681,12 @@ class TestSchedulerPolicies(unittest.TestCase):
             cfg=QueueConfig(max_starts_per_tick=4), now=now,
         )
         self.assertEqual(len(pr4.starts), 4)
+        for room, expected in ((None, 4), (100.0, 6), (0.0, 0)):
+            with self.subTest(queue_room=room):
+                automatic = plan(jobs=many, running=[], cores_effective=32, outside_busy_cores=0,
+                                 mem_headroom_gib=128, queue_mem_room_gib=room, accounts=Accounts(),
+                                 history=History([]), cfg=QueueConfig(), now=now)
+                self.assertEqual(len(automatic.starts), expected)
         self.assertEqual(pr4.blocked_reasons[("jexcl", "s1")], "pool:exclusive")  # not clobbered by pace
         self.assertEqual(list(pr4.blocked_reasons.values()).count("pace"), 2)
 

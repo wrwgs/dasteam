@@ -43,8 +43,8 @@ class QueueConfig:
     mem_pending_factor: float = 1.0
     # Multiplier on the quadrature tail term in statistical memory admission (0 = typical only).
     mem_tail_k: float = 1.25
-    # Cap on new shards launched in a single dispatcher tick (0 = unlimited; staggers startup spikes).
-    max_starts_per_tick: int = 4
+    # An explicit cap overrides automatic cgroup-aware pacing (0 = unlimited).
+    max_starts_per_tick: int | None = None
     # Maximum times an idempotent shard is re-queued after aggregate memory pressure preemption.
     max_preemptions: int = 3
     # Optional shared directory path mounted at the same path on dispatcher + remote workers
@@ -75,6 +75,11 @@ class QueueConfig:
     # outside every shard and starts it again whenever its process is gone.
     services: list[str] = field(default_factory=list)
     managed_services: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def start_limit(self, queue_mem_room_gib: float | None = None) -> int:
+        if self.max_starts_per_tick is not None:
+            return self.max_starts_per_tick
+        return 4 if queue_mem_room_gib is None else 0
 
     def shard_timeout_s(self, declared: float | None) -> float:
         """The wall-clock limit of a shard: its declared timeout, never above the ceiling."""
@@ -191,7 +196,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "mem_cgroup_reserve_gib",
         "mem_pending_factor",
         "mem_tail_k",
-        "max_starts_per_tick",
         "max_preemptions",
         "max_shard_mem_cap_gib",
         "shard_cap_margin",
@@ -205,6 +209,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     ):
         if k in raw:
             setattr(qc, k, type(getattr(qc, k))(raw[k]))
+    if "max_starts_per_tick" in raw:
+        qc.max_starts_per_tick = int(raw["max_starts_per_tick"])
     if "job_cap" in raw:
         qc.job_cap = int(raw["job_cap"])
     if "mem_limit_gib" in raw:
