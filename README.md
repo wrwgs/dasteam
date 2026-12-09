@@ -42,9 +42,12 @@ Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening 
 [monitor]
 # manager = "Hermes"   # gets alerts that would reach nobody who is there
 # topic = "ops"        # its team
+# disk_alert_gib = 150 # minimum free GiB on the filesystem containing DASTEAM_HOME; 0 disables the alert
 # Event alerts (swap_thrash, host_low_mem, mem_kill, ...) are resolved once this old; 0 keeps one.
 # alert_ttl_minutes = { swap_thrash = 5, mem_kill = 30 }
 ```
+The dashboard shows free and total space on the filesystem containing `DASTEAM_HOME` before swap out. Below the disk limit, the monitor alerts active team managers once and resolves the alert when free space returns to the limit.
+
 Use **Clear** on an alert in the web dashboard to resolve it. The monitor also resolves alerts when their conditions clear and can raise them again while those conditions persist.
 
 **Scratch trees.** Agents name each scratch tree (checkout, build or evidence directory) after themselves: the name is the owner's, or starts with it and `-` or `.` (`Hector-parser`, a sub-agent's `Hector.fix-tests`). Name the directory they live in, and dasteam keeps them from piling up:

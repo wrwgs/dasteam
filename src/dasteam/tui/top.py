@@ -89,7 +89,7 @@ def _mem_breakdown(m: HostMetrics, shards_gib: float, services_gib: float, local
     return f"mem: shards {shards_gib:.1f}G, services {services_gib:.1f}G{local_s}, rest {rest:.0f}G"
 
 
-def _header(m: HostMetrics, width: int) -> list[str]:
+def _header(m: HostMetrics, width: int, disk_summary: str | None) -> list[str]:
     """Host header packed to `width`; the pressure tag appears only when it is not normal."""
     env_tag = "container" if m.is_container else sys.platform
     pressure = "" if m.pressure_level == "normal" else f" [{m.pressure_level}]"
@@ -98,6 +98,7 @@ def _header(m: HostMetrics, width: int) -> list[str]:
             f"dasteam top [{env_tag}]",
             f"CPU {m.cpu_busy_pct:.0f}% busy ({m.cores_effective:g}c, runq={m.runq})",
             _mem_tag(m),
+            f"DISK {disk_summary or '–'}",
             f"SWAP {m.swap_out_mib_s:.1f} MiB/s{pressure}",
         ],
         width,
@@ -320,7 +321,7 @@ def render_frame(
                    job_limit=max(50, h), alert_limit=max(50, h), msg_limit=max(8, h))
     m = host_metrics(snap)
     now = snap["t"]
-    header = _header(m, w)
+    header = _header(m, w, snap["host"]["disk_summary"])
     jobs, roster, alerts, msgs = snap["jobs"], snap["roster"], snap["alerts"], snap["messages"]
 
     # Fixed lines: header, rule, QUEUE title, blank + TEAM title, blank + ALERTS title (if any),

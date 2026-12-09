@@ -299,6 +299,7 @@ class TestGitHubWatches(unittest.TestCase):
 
     def test_monitor_raises_and_resolves_one_alert_when_github_is_unreachable(self) -> None:
         self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.cfg.monitor["disk_alert_gib"] = 0
         mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=self.watcher)
         self.gh.fail = GitHubError("no GitHub credentials")
         mon.check_once()

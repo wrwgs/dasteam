@@ -122,7 +122,7 @@ class TestEventAlertsExpire(unittest.TestCase):
         from dasteam.daemon.monitor import TeamMonitor
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
-            (home / "config.toml").write_text("[monitor.alert_ttl_minutes]\nmem_kill = 0\nnote = 5\n", encoding="utf-8")
+            (home / "config.toml").write_text("[monitor]\ndisk_alert_gib = 0\n[monitor.alert_ttl_minutes]\nmem_kill = 0\nnote = 5\n", encoding="utf-8")
             cfg = load_config(home=home, allow_unsafe_fs=True)
             store = LocalStore(cfg)
             try:

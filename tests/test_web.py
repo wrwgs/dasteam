@@ -151,6 +151,8 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
     def test_snapshot_is_shared_data(self) -> None:
         snap = collect(self.store, self.cfg, HostSampler(), tasks=True, bodies=True)
         json.dumps(snap)  # plain data
+        self.assertGreater(snap["host"]["disk_total_bytes"], 0)
+        self.assertTrue(snap["host"]["disk_summary"].endswith(" free"))
         [job] = snap["jobs"]
         self.assertEqual((job["id"], job["ready"], job["running"]), ("j1", 1, 0))
         [msg] = snap["messages"]
@@ -162,6 +164,7 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
         status, page = self.get("/")
         self.assertEqual(status, 200)
         self.assertIn(b"<title>dasteam top</title>", page)
+        self.assertLess(page.index(b'id="disk"'), page.index(b'id="swap"'))
         self.dash.next_payload(0, 5.0)  # the first snapshot is in
         status, body = self.get("/api/snapshot")
         self.assertEqual((status, json.loads(body)["jobs"][0]["label"]), (200, "build"))

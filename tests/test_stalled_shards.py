@@ -34,6 +34,7 @@ class TestStalledShards(unittest.TestCase):
         self.store.join_session(session_id="a", agent="Athens", topics=["perf"], role="manager")
         manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
         self.store.submit_job(job_id="j1", queue_name="q1", who="Dev1", team="perf", prio="medium", label="build", manifest=manifest)
+        self.cfg.monitor["disk_alert_gib"] = 0
         self.mon = TeamMonitor(self.store, self.cfg, manager="Priam", topic="team-t", mem_alert_gib=0.0)
 
     def tearDown(self) -> None:

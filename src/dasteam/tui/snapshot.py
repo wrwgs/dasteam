@@ -12,7 +12,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..daemon.github import pr_display_state, pr_url
 from ..msg.service import format_message_headline, stale_status_minutes
-from ..platform.metrics import HostMetrics, HostSampler
+from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import fmt_ts, now_ts
@@ -278,9 +278,12 @@ def collect(
         mem = {"shards": shards_gib, "services": services_gib, "local": local_gib,
                "rest": max(0.0, used - shards_gib - services_gib - local_gib)}
 
+    disk = DiskSpace.sample(config.home)
     snap: dict[str, Any] = {
         "t": now,
-        "host": {**asdict(m), "mem_used_gib": used},
+        "host": {**asdict(m), "mem_used_gib": used,
+                 "disk_free_bytes": disk.free if disk else None, "disk_total_bytes": disk.total if disk else None,
+                 "disk_summary": disk.summary() if disk else None},
         "queue": {
             "name": queue_name,
             "running": sum(j["running"] for *_, j in ranked),

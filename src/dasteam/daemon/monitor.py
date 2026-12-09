@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
+import math
 import sys
 import time
 from typing import Any
 
 from .. import scratch
 from ..config import DasteamConfig
-from ..platform.metrics import HostSampler
+from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, fmt_age, now_ts
+from ..util import StoreBusy, UsageError, fmt_age, now_ts
 from .github import GitHubWatcher
 
 
@@ -59,6 +60,12 @@ class TeamMonitor:
         self.manager = manager
         self.topic = topic
         self.mem_alert_gib = float(mem_alert_gib)
+        try:
+            self.disk_alert_gib = float(config.monitor.get("disk_alert_gib", 150))
+            if not math.isfinite(self.disk_alert_gib) or self.disk_alert_gib < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise UsageError("[monitor] disk_alert_gib must be a nonnegative number") from None
         self.listener_grace_s = float(listener_grace_s)
         self.dispatcher_grace_s = float(dispatcher_grace_s)
         self.sampler = HostSampler()
@@ -385,6 +392,13 @@ class TeamMonitor:
                     )
                 )
 
+        disk = DiskSpace.sample(self.config.home)
+        if disk and disk.free < self.disk_alert_gib * GIB:
+            fired.append(self._emit_alert(
+                kind="host_low_disk", dedup_key="host_low_disk",
+                detail=f"Low disk space on {self.config.home}: {disk.summary()} (alert below {self.disk_alert_gib:g} GiB).",
+            ))
+
         # Auto-resolve alerts whose underlying condition has cleared
         for open_a in self.store.list_alerts(open_only=True, limit=200):
             akind = open_a.get("kind")
@@ -404,6 +418,9 @@ class TeamMonitor:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "scratch_orphans" and open_a.get("dedup_key") not in orphan_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "host_low_disk":
+                if self.disk_alert_gib == 0 or (disk and disk.free >= self.disk_alert_gib * GIB):
+                    self.store.resolve_alert(alert_id=open_a["id"])
             elif akind in self.alert_ttl_s and ts - float(open_a["created_at"]) >= self.alert_ttl_s[akind]:
                 self.store.resolve_alert(alert_id=open_a["id"])  # an event, now old
 

@@ -198,6 +198,7 @@ class TestDiscipline(unittest.TestCase):
     # Monitor ----------------------------------------------------------------------------
 
     def monitor(self, **kw: float) -> TeamMonitor:
+        self.cfg.monitor["disk_alert_gib"] = 0
         return TeamMonitor(self.store, self.cfg, manager="Priam", topic="team-t", mem_alert_gib=0.0,
                            listener_grace_s=1e9, **kw)
 
