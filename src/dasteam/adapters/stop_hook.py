@@ -13,8 +13,12 @@ Preserves all v1 safety invariants:
 from __future__ import annotations
 
 import json
+import mmap
 import os
+import re
 import sys
+import time
+from pathlib import Path
 from typing import Any
 
 from .base import MODEL_NAME_RE
@@ -58,8 +62,10 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
     return (str(sid).strip() if sid else None), cont
 
 
-TRANSCRIPT_CHUNK = 65536
-TRANSCRIPT_MAX = 1 << 20  # how far back a transcript is read for its newest reply
+# An entry that may record which model answered (see `_entry_model`), and the first window of
+# the backwards search (doubling after each window without one).
+_ENTRY_RE = re.compile(rb'"type"\s*:\s*"(?:assistant|turn_context)"')
+TRANSCRIPT_WINDOW = 1 << 20
 
 
 def turn_model(payload: dict[str, Any], *, grok_session_id: str | None = None) -> str | None:
@@ -96,36 +102,69 @@ def _entry_model(line: bytes) -> str | None:
 
 
 def transcript_model(path: str) -> str | None:
-    """The model of the newest reply in a JSONL transcript (see `_entry_model`), read backwards
-    in chunks, at most TRANSCRIPT_MAX bytes; None when there is none."""
+    """The model of the newest reply in a JSONL transcript (see `_entry_model`); None when there
+    is none. Codex records its model only where a turn starts, which in a long turn can be far
+    back, so the file is searched backwards, memory-mapped, in line-aligned windows that double
+    in size: the cost follows how far back the newest reply is, not the file's size."""
     try:
         with open(path, "rb") as fh:
-            end = fh.seek(0, os.SEEK_END)
-            pos, rest = end, b""
-            while pos > 0 and end - pos < TRANSCRIPT_MAX:
-                size = min(TRANSCRIPT_CHUNK, pos)
-                pos -= size
-                fh.seek(pos)
-                lines = (fh.read(size) + rest).split(b"\n")
-                rest = lines.pop(0) if pos > 0 else b""  # maybe cut: completed by the next chunk
-                for line in reversed(lines):
-                    model = _entry_model(line)
-                    if model:
-                        return model
-    except OSError:
+            if os.fstat(fh.fileno()).st_size == 0:
+                return None
+            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                hi, size = len(mm), TRANSCRIPT_WINDOW
+                while hi > 0:
+                    lo = mm.rfind(b"\n", 0, max(0, hi - size)) + 1  # a line start, below hi
+                    parsed = -1
+                    for m in reversed(list(_ENTRY_RE.finditer(mm, lo, hi))):
+                        nl = mm.rfind(b"\n", lo, m.start())
+                        start = nl + 1 if nl >= 0 else lo
+                        if start == parsed:
+                            continue  # another match in a line already read
+                        parsed = start
+                        stop = mm.find(b"\n", m.end(), hi)
+                        model = _entry_model(mm[start:stop if stop >= 0 else hi])
+                        if model:
+                            return model
+                    hi, size = lo, size * 2
+    except (OSError, ValueError):
         return None
     return None
 
 
-def subagent_models(store: Any, parent: str, parent_sid: str, transcript: str) -> dict[str, str]:
-    """Models of `parent`'s active Claude sub-agents that changed, read from their own transcripts
-    (`<parent transcript dir>/<session>/subagents/agent-<sub-agent id>.jsonl`)."""
-    base = os.path.join(os.path.dirname(transcript), parent_sid, "subagents")
+_THREAD_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
+
+
+def _codex_rollout(transcript: str, sub: dict[str, Any]) -> str | None:
+    """A Codex sub-agent's own rollout: `<sessions>/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl`,
+    beside the parent's (`transcript`), in the directory of the day its thread started (UTC): the
+    day it joined, or the one before when it joined just after midnight."""
+    tid, joined = str(sub.get("session_id") or ""), sub.get("joined_at")
+    parents = Path(transcript).parents
+    if not _THREAD_ID_RE.fullmatch(tid) or not isinstance(joined, (int, float)) or len(parents) < 4:
+        return None
+    sessions = parents[3]
+    for ts in (joined, joined - 86400):
+        day = sessions / time.strftime("%Y/%m/%d", time.gmtime(ts))
+        hits = sorted(day.glob(f"rollout-*-{tid}.jsonl")) if day.is_dir() else []
+        if hits:
+            return str(hits[-1])
+    return None
+
+
+def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcript: str) -> dict[str, str]:
+    """Models of `parent`'s active sub-agents of this CLI that changed, read from their own
+    transcripts: Claude's `<parent transcript dir>/<session>/subagents/agent-<sub-agent id>.jsonl`,
+    Codex's own rollout (`_codex_rollout`)."""
     out: dict[str, str] = {}
     for sub in store.subagent_sessions(parent=parent):
-        if sub.get("cli") != "claude":
+        if sub.get("cli") != cli:
             continue
-        model = transcript_model(os.path.join(base, f"agent-{sub['session_id']}.jsonl"))
+        if cli == "claude":
+            path: str | None = os.path.join(os.path.dirname(transcript), parent_sid, "subagents",
+                                            f"agent-{sub['session_id']}.jsonl")
+        else:
+            path = _codex_rollout(transcript, sub)
+        model = transcript_model(path) if path else None
         if model and model != sub.get("model"):
             out[sub["session_id"]] = model
     return out
@@ -181,8 +220,8 @@ def evaluate_stop_hook(
     model = turn_model(payload, grok_session_id=grok_sid)
     store.touch_turn(session_id=sid, model=model)
     transcript = payload.get("transcript_path")
-    if cli == "claude" and isinstance(transcript, str) and transcript:
-        models = subagent_models(store, sess["agent_disp"], sid, transcript)
+    if cli in ("claude", "codex") and isinstance(transcript, str) and transcript:
+        models = subagent_models(store, cli, sess["agent_disp"], sid, transcript)
         if models:
             store.set_session_models(models=models)
     # The member's own status, stale while it kept working: asked for once per stop (a turn

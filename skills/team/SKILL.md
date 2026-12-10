@@ -41,9 +41,9 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 - **Look things up yourself:** `msg who`, `msg task list`, `msg search`, `msg thread <id>`, `msg digest`.
 
 ## Sub-agents
-Any sub-agent whose task takes more than a moment is a team member named `<Parent>.<name>`; on Claude Code and Codex a start notice gives it its `--subagent-id`. Put this in every brief:
+Any sub-agent whose task takes more than a moment is a team member named `<Parent>.<name>`. On Claude Code and Codex its start notice gives it a `--subagent-id`, which its join must carry (without it the join is refused); write no other join command into a brief. Put this in every brief:
 ```
-You are <Parent>.<name>. Join: msg join --as <Parent>.<name> --status "<task>" [--subagent-id <id from the start notice>].
+You are <Parent>.<name>. Join: msg join --as <Parent>.<name> --status "<task>", adding --subagent-id <id> from your "Team mailbox" start notice when you have one.
 Pass --as <Parent>.<name> on every msg command. Keep msg status current at each step and before every wait.
 Wait with one foreground `msg wait --as <Parent>.<name>` or `queue wait <id>`; never poll.
 Name every scratch tree you create starting with <Parent>.<name> (e.g. scratch/<Parent>.<name>-<purpose>).

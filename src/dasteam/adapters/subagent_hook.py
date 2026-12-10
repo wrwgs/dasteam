@@ -25,6 +25,17 @@ from ..config import DasteamConfig
 from ..store.client import open_store
 
 
+# The CLIs whose SubagentStart notice gives a sub-agent its id and whose SubagentStop removes the
+# registration keyed by it. Their sub-agents join with that id (`msg join --subagent-id`).
+SUBAGENT_HOOK_CLIS = ("claude", "codex")
+
+
+def keyed_by_subagent_id(session: dict[str, Any]) -> bool:
+    """Whether a sub-agent registration is keyed by its CLI's sub-agent id, so SubagentStop
+    removes it when the sub-agent ends (a join without the id is keyed `<session>/<name>`)."""
+    return session.get("cli") in SUBAGENT_HOOK_CLIS and "/" not in str(session.get("session_id") or "")
+
+
 def _enabled() -> bool:
     return os.environ.get("DASTEAM_SUBAGENT_HOOK", "").lower() not in ("off", "0", "false")
 

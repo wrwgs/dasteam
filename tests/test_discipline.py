@@ -205,15 +205,21 @@ class TestDiscipline(unittest.TestCase):
     def test_leftover_subagents_are_removed_unless_working(self) -> None:
         for name in ("Hector.done", "Hector.queued", "Hector.listening"):
             self.store.join_session(session_id=f"s-{name}", agent=name, topics=[], status="x")
+        # Keyed by its Claude or Codex sub-agent id, a quiet sub-agent stays: SubagentStop removes
+        # it when it ends. Joined under its parent's session instead, it is removed like the rest.
+        self.store.join_session(session_id="agent-77", agent="Hector.quiet", topics=[], status="x", cli="claude")
+        self.store.join_session(session_id="h-sid/proxied", agent="Hector.proxied", topics=[], status="x", cli="claude")
         self.sql("UPDATE sessions SET heartbeat_at = heartbeat_at - 7200 WHERE parent_agent IS NOT NULL")
         self.store.register_listener(listener_id="l2", agent="Hector.listening", topics=["team-t"], session_id="s-Hector.listening", pid=1)
         manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
         self.store.submit_job(job_id="j1", queue_name="q", who="Hector.queued", team="team-t", prio="low", label="x", manifest=manifest)
         self.monitor().check_once()
         left = {r["agent"] for r in self.store.who(topic=None, include_all=True) if r.get("parent")}
-        self.assertEqual(left, {"Hector.queued", "Hector.listening"})
+        self.assertEqual(left, {"Hector.queued", "Hector.listening", "Hector.quiet"})
         note = [m for m in self.store.recent_messages(topics=["team-t"]) if "removed sub-agent" in (m["subject"] or "")]
-        self.assertEqual([(m["to"], m["priority"]) for m in note], [(["Hector"], "fyi")])
+        self.assertEqual(sorted((m["subject"].split()[2].rstrip(":"), m["priority"]) for m in note),
+                         [("Hector.done", "fyi"), ("Hector.proxied", "fyi")])
+        self.assertTrue(all(m["to"] == ["Hector"] for m in note))
 
     def test_idle_member_alert_goes_to_the_team_and_resolves(self) -> None:
         self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")

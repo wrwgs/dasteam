@@ -14,6 +14,7 @@ from typing import Any, NoReturn
 from .. import scratch
 from ..adapters.base import detect_cli_session
 from ..adapters.grok import session_model as grok_session_model
+from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..config import DasteamConfig, load_config
 from ..store.client import open_store
 from ..store.db import LocalStore
@@ -489,6 +490,13 @@ def run_cli(argv: list[str] | None = None) -> int:
                     raise UsageError(
                         f"a sub-agent joins with its task: add --status \"<what you are doing>\" "
                         f"(and keep it current with `msg status --as {agent}`)"
+                    )
+                if ctx.cli in SUBAGENT_HOOK_CLIS and not args.subagent_id and not args.session:
+                    # Keyed by that id, the registration carries the sub-agent's model and leaves
+                    # when the sub-agent ends; without it, neither.
+                    raise UsageError(
+                        f"on {ctx.cli} a sub-agent joins with its id: add --subagent-id <id> from its "
+                        f"\"Team mailbox\" start notice (a parent registering it: the id its launch returned)"
                     )
                 sid = args.session or args.subagent_id or (
                     f"{ctx.session_id or f'local-{os.getpid()}'}/{agent.split('.', 1)[1].lower()}"

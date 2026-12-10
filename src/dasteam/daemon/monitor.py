@@ -8,6 +8,7 @@ import time
 from typing import Any
 
 from .. import scratch
+from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..config import DasteamConfig
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..store.client import RemoteStore
@@ -284,13 +285,16 @@ class TeamMonitor:
                     )
 
         # 3c. Leftover sub-agents: registered, no listener, no running job and no activity for
-        # subagent_idle_s. A finished sub-agent that never retired (Codex and Antigravity have
-        # no stop hook for sub-agents) is removed and its parent told, without waking it.
+        # subagent_idle_s. A finished sub-agent that never retired is removed and its parent told,
+        # without waking it. Not one keyed by its CLI's sub-agent id: SubagentStop removes that
+        # when it ends, and until then it may be working quietly (a long build, a long turn).
         everyone = self.store.who(topic=None, include_all=True)
         active_who = {str(j["who"]).lower() for j in self.store.list_jobs(active_only=True, limit=500)}
         if self.subagent_idle_s > 0:
             for sub in everyone:
                 if not sub.get("parent") or sub["state"] in ("done", "retired") or sub["listening"]:
+                    continue
+                if keyed_by_subagent_id(sub):
                     continue
                 if float(sub["age_s"]) < self.subagent_idle_s or sub["agent_key"] in active_who:
                     continue
