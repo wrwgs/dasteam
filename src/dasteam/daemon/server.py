@@ -81,6 +81,8 @@ ALLOWED_RPC_METHODS = frozenset({
     "report_service",
     "current_services",
     "resolve_alert",
+    "dismiss_alert",
+    "claim_alert_escalation",
     "submit_job",
     "get_job",
     "list_jobs",

@@ -110,7 +110,7 @@ class TestScratch(unittest.TestCase):
         self.assertIn("1 scratch trees", found["scratch_orphans:hector"])
         self.assertIn("Hector.gone-b", found["scratch_orphans:hector"])
         mail = [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "alert"]
-        self.assertEqual(sorted(mail[-1]["to"]), ["Hector", "Priam"])
+        self.assertEqual(mail[-1]["to"], ["Hector"])  # the member who answers for them, not the managers
 
         (self.root / "Hector.gone-b").rmdir()
         self.assertEqual(alerts(), {})  # resolved once removed

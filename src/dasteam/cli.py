@@ -123,10 +123,10 @@ def build_parser() -> StrictMetaParser:
     psq.add_argument("--limit", type=int, default=100)
 
     # alerts
-    pal = sub.add_parser("alerts", help="list or resolve open alerts")
+    pal = sub.add_parser("alerts", help="list or dismiss open alerts")
     pal.add_argument("--all", action="store_true")
     pal.add_argument("--topic", action="append", help="only this team's alerts and machine-wide ones (repeatable)")
-    pal.add_argument("--resolve", type=int, help="resolve alert ID")
+    pal.add_argument("--resolve", type=int, help="dismiss alert ID (hidden until its condition clears)")
 
     # install
     pin = sub.add_parser("install", help="install tools, skills & Stop hooks (supports shared --prefix)")
@@ -307,15 +307,16 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "alerts":
             if args.resolve is not None:
-                res = store.resolve_alert(alert_id=args.resolve)
-                print(json.dumps(res) if args.json else f"resolved alert #{args.resolve}")
+                res = store.dismiss_alert(alert_id=args.resolve)
+                print(json.dumps(res) if args.json else f"dismissed alert #{args.resolve}")
                 return 0
-            rows = store.list_alerts(open_only=not args.all, topics=args.topic)
+            rows = store.list_alerts(open_only=not args.all, topics=args.topic, include_dismissed=args.all)
             if args.json:
                 print(json.dumps(rows, indent=2))
             else:
                 for a in rows:
                     st = "open" if a["resolved_at"] is None else "resolved"
+                    st = f"{st}, dismissed" if a.get("dismissed_at") is not None else st
                     print(f"#{a['id']} [{st} {a['kind']}] {a['detail']}")
             return 0
 

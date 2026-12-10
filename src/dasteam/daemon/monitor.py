@@ -78,6 +78,12 @@ class TeamMonitor:
         self.task_stuck_s = float(task_stuck_s)  # 0: no task_stuck alerts
         self.scratch_grace_s = float(scratch_grace_s)
         self._orphan_since: dict[str, float] = {}  # scratch tree -> when it was first seen orphaned
+        try:
+            self.escalate_s = float(config.monitor.get("escalate_minutes", 30)) * 60.0
+            if not math.isfinite(self.escalate_s) or self.escalate_s < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise UsageError("[monitor] escalate_minutes must be a nonnegative number") from None
         ttl = dict(EVENT_ALERT_TTL_MIN)
         ttl.update({str(k): float(v) for k, v in (config.monitor.get("alert_ttl_minutes") or {}).items()})
         self.alert_ttl_s = {k: v * 60.0 for k, v in ttl.items() if v > 0}  # 0: kept until resolved by hand
@@ -90,29 +96,60 @@ class TeamMonitor:
         detail: str,
         teams: list[str] | None = None,
         agent: str | None = None,
-        notify_to: str | None = None,
+        owner: str | None = None,
     ) -> dict[str, Any]:
         """Record an alert about `teams` (filed under the first; none: machine-wide). The first
-        time it fires, wake each team's managers and `notify_to`, as resolved now (see
+        time it fires, wake its `owner` (else each team's managers), as resolved now (see
         `route_recipients`); a machine-wide alert, the managers of every active team. When none of
         them is there, the monitor's own manager; when nobody is, say so on stderr."""
         teams = list(dict.fromkeys(t for t in (teams or []) if t))
         alert = self.store.create_alert(kind=kind, dedup_key=dedup_key, detail=detail,
-                                        topic=teams[0] if teams else None, agent=agent)
+                                        topic=teams[0] if teams else None, agent=agent, owner=owner)
         if alert.get("deduplicated"):
             return alert
+        self._notify(kind, detail, teams, owner=owner)
+        return alert
+
+    def _notify(self, kind: str, detail: str, teams: list[str], *, owner: str | None = None,
+                subject_kind: str | None = None) -> None:
+        """Mail an alert to its `owner` in each team (or the owner's stand-in, see
+        `route_recipients`), else to each team's managers; without teams, the managers of every
+        active team; when none of them is there, the monitor's own manager."""
         live = False
+        label = subject_kind or kind
+        owner = owner if teams else None  # a machine-wide alert has no team to find its owner in
         for team in teams or self._active_teams():
-            route = self.store.route_recipients(topic=team, agents=[notify_to] if notify_to else [], managers=True)
-            if self._send_alert(team, route["to"], kind, detail):
+            route = self.store.route_recipients(topic=team, agents=[owner] if owner else [], managers=not owner)
+            if self._send_alert(team, route["to"], label, detail):
                 live |= route["live"]
         if not live and self.manager and self.topic:
             route = self.store.route_recipients(topic=self.topic, agents=[self.manager])
-            if self._send_alert(self.topic, route["to"], kind, detail):
+            if self._send_alert(self.topic, route["to"], label, detail):
                 live = route["live"]
         if not live:
             print(f"dasteam monitor: alert {kind} reached nobody who is there: {detail[:160]}", file=sys.stderr, flush=True)
-        return alert
+
+    def _escalate(self, ts: float) -> None:
+        """Mail the team's managers about each alert that is still open and not dismissed after
+        `escalate_s` (whether it went to its owner or to them first), then after twice as long each
+        time. Events that expire are left out."""
+        if self.escalate_s <= 0:
+            return
+        for a in self.store.list_alerts(open_only=True, include_dismissed=False, limit=200):
+            if a["kind"] in self.alert_ttl_s:
+                continue
+            n = int(a.get("escalations") or 0)
+            since = float(a.get("escalated_at") or a["created_at"])
+            if ts - since < self.escalate_s * 2 ** n:
+                continue
+            if not self.store.claim_alert_escalation(alert_id=a["id"], escalations=n):
+                continue
+            detail = (
+                f"still unresolved after {fmt_age(ts - float(a['created_at']))} (reminder {n + 1}): {a['detail']} "
+                f"-- dismiss it on the dashboard or with `dasteam alerts --resolve {a['id']}` once handled"
+            )
+            self._notify(a["kind"], detail, [a["topic"]] if a.get("topic") else [],
+                         subject_kind=f"{a['kind']} escalated")
 
     def _active_teams(self) -> list[str]:
         """Teams with a member who has not left or retired (a finished team has none)."""
@@ -159,7 +196,7 @@ class TeamMonitor:
                 ),
                 teams=[task["topic"]],
                 agent=task["owner"],
-                notify_to=task["assigner_disp"],
+                owner=task["assigner_disp"],
             )
             fired.append(a)
 
@@ -242,6 +279,7 @@ class TeamMonitor:
                             ),
                             teams=[team] if team else [],
                             agent=str(sh["who"]).lower(),
+                            owner=str(sh["who"]),
                         )
                     )
 
@@ -357,7 +395,7 @@ class TeamMonitor:
                         ),
                         teams=[t["topic"]],
                         agent=t["owner"],
-                        notify_to=t["assigner_disp"],
+                        owner=t["assigner_disp"],
                     )
                 )
 
@@ -388,7 +426,7 @@ class TeamMonitor:
                                 f"{scratch.listing(due)}. Remove those nobody needs; {answer}."),
                         teams=st["topics"],
                         agent=member,
-                        notify_to=who,
+                        owner=who,
                     )
                 )
 
@@ -468,6 +506,8 @@ class TeamMonitor:
                     if open_a.get("kind") == "github_unavailable":
                         self.store.resolve_alert(alert_id=open_a["id"])
 
+        # 6. Remind the managers of alerts nobody has resolved or dismissed.
+        self._escalate(ts)
         return fired
 
     def run(self, *, interval_s: float = 30.0, once: bool = False) -> int:

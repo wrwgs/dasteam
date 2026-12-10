@@ -18,7 +18,7 @@ from dasteam.queue.dispatcher import STALL_CORES, track_idle
 from dasteam.tui.top import _mem_breakdown
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import LocalStore
-from dasteam.util import now_ts
+from dasteam.util import UsageError, now_ts
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -64,6 +64,7 @@ class TestStalledShards(unittest.TestCase):
         self.assertNotIn(k, idle)
 
     def test_alert_goes_to_the_jobs_team_and_resolves(self) -> None:
+        self.store.join_session(session_id="d1", agent="Dev1", topics=["perf"])
         self.tick([self.stalled(120)])
         self.mon.check_once()
         self.assertEqual(self.alerts(), [])  # idle, but not for 5 minutes yet
@@ -76,11 +77,100 @@ class TestStalledShards(unittest.TestCase):
         self.assertIn("shard j1/s1 (Dev1: build) has used ~0 CPU for 6m while reserving 6.5G", alert["detail"])
         mail = [m for m in self.store.recent_messages(topics=["perf"]) if m["kind"] == "alert"]
         self.assertEqual(len(mail), 1)
-        self.assertEqual((mail[0]["to"], mail[0]["origin_topic"]), (["Athens"], None))  # in the team's own topic
+        self.assertEqual((mail[0]["to"], mail[0]["origin_topic"]), (["Dev1"], None))  # its owner, in the team's own topic
 
         self.tick([])  # it uses CPU again (or ended)
         self.mon.check_once()
         self.assertEqual(self.alerts(), [])
+
+    def test_dismissed_alert_stays_quiet_until_the_stall_ends(self) -> None:
+        def mail() -> int:
+            return len([m for m in self.store.recent_messages(topics=["perf"]) if m["kind"] == "alert"])
+
+        stall = self.stalled(400)
+        self.tick([stall])
+        self.mon.check_once()
+        [alert] = self.alerts()
+        self.store.dismiss_alert(alert["id"])
+        for _ in range(2):  # the stall persists: no new alert, no new mail
+            self.tick([stall])
+            self.mon.check_once()
+        self.assertEqual([a["id"] for a in self.alerts()], [alert["id"]])
+        self.assertEqual(self.store.list_alerts(include_dismissed=False), [])
+        self.assertEqual(mail(), 1)
+
+        self.tick([])  # the stall ends: the dismissed alert resolves
+        self.mon.check_once()
+        self.assertEqual(self.alerts(), [])
+        self.tick([self.stalled(400)])  # a new stall alerts again
+        self.mon.check_once()
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(mail(), 2)
+
+    def test_unresolved_alert_escalates_with_backoff_until_dismissed(self) -> None:
+        def backdate(alert_id: int, column: str, minutes: float) -> None:
+            with self.store._tx(write=True) as conn:
+                conn.execute(f"UPDATE alerts SET {column} = {column} - ? WHERE id = ?", (minutes * 60.0, alert_id))
+
+        def escalations() -> list[dict]:
+            return [m for m in self.store.recent_messages(topics=["perf"]) if "escalated" in m["subject"]]
+
+        stall = self.stalled(400)
+        self.tick([stall])
+        self.mon.check_once()
+        [alert] = self.alerts()
+        event = self.store.create_alert(kind="mem_kill", detail="killed a shard")  # expires instead
+        backdate(event["id"], "created_at", 29)
+        self.mon.check_once()
+        self.assertEqual(escalations(), [])  # not 30 minutes yet
+
+        backdate(alert["id"], "created_at", 31)
+        self.tick([stall])
+        self.mon.check_once()
+        self.mon.check_once()
+        [first] = escalations()
+        self.assertEqual((first["to"], first["priority"]), (["Athens"], "urgent"))
+        self.assertIn("reminder 1", first["body"])
+        self.assertIn(f"dasteam alerts --resolve {alert['id']}", first["body"])
+
+        backdate(alert["id"], "escalated_at", 59)  # the next one is due after 60 minutes
+        self.tick([stall])
+        self.mon.check_once()
+        self.assertEqual(len(escalations()), 1)
+        backdate(alert["id"], "escalated_at", 2)
+        self.tick([stall])
+        self.mon.check_once()
+        self.assertEqual(len(escalations()), 2)
+        self.assertFalse(self.store.claim_alert_escalation(alert_id=alert["id"], escalations=1))  # already counted
+
+        self.store.dismiss_alert(alert["id"])
+        backdate(alert["id"], "escalated_at", 600)
+        self.tick([stall])
+        self.mon.check_once()
+        self.assertEqual(len(escalations()), 2)
+
+    def test_escalation_can_be_turned_off(self) -> None:
+        self.cfg.monitor["escalate_minutes"] = 0
+        mon = TeamMonitor(self.store, self.cfg, manager="Priam", topic="team-t", mem_alert_gib=0.0)
+        stall = self.stalled(400)
+        self.tick([stall])
+        mon.check_once()
+        [alert] = self.alerts()
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE alerts SET created_at = created_at - 86400 WHERE id = ?", (alert["id"],))
+        self.tick([stall])
+        mon.check_once()
+        self.assertFalse([m for m in self.store.recent_messages(topics=["perf"]) if "escalated" in m["subject"]])
+        self.cfg.monitor["escalate_minutes"] = "soon"
+        with self.assertRaises(UsageError):
+            TeamMonitor(self.store, self.cfg)
+
+    def test_dismissing_an_event_alert_resolves_it(self) -> None:
+        event = self.store.create_alert(kind="mem_kill", detail="killed a shard")
+        self.assertEqual(self.store.dismiss_alert(event["id"]), {"dismissed": True, "id": event["id"]})
+        [row] = self.store.list_alerts(open_only=False)
+        self.assertIsNotNone(row["resolved_at"])
+        self.assertIsNotNone(row["dismissed_at"])
 
     def test_dead_listeners_of_every_team_reach_their_own_managers(self) -> None:
         self.store.join_session(session_id="d1", agent="Dev1", topics=["perf"])
@@ -100,7 +190,8 @@ class TestStalledShards(unittest.TestCase):
         self.mon.check_once()
         self.assertEqual(len(self.alerts()), 2)
         mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
-        self.assertEqual(sorted(m["to"][0] for m in mail), ["Priam", "Priam"])
+        # s1: its owner (who never joined, so nobody is there) and then the monitor's manager; s2: machine-wide.
+        self.assertEqual(sorted(m["to"][0] for m in mail), ["Dev1", "Priam", "Priam"])
 
     def test_alerts_reach_active_team_managers_else_the_monitors_manager(self) -> None:
         self.store.create_topic("ops")
@@ -113,8 +204,8 @@ class TestStalledShards(unittest.TestCase):
         self.assertEqual(alerts, {"j1/s3": "ops", "j1/s4": None})  # an unknown team: machine-wide
         def mail(topic: str) -> list[tuple[str, list[str]]]:
             return sorted((m["body"].split()[1], m["to"]) for m in self.store.recent_messages(topics=[topic]) if m["kind"] == "alert")
-        self.assertEqual(mail("ops"), [])
-        # ops has no active manager: the monitor's manager; machine-wide: every live team's managers.
+        self.assertEqual(mail("ops"), [("j1/s3", ["Dev1"])])  # its owner, who is not there
+        # so the monitor's manager; machine-wide: every live team's managers.
         self.assertEqual(mail("team-t"), [("j1/s3", ["Priam"]), ("j1/s4", ["Priam"])])
         self.assertEqual(mail("perf"), [("j1/s4", ["Athens"])])
 

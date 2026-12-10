@@ -18,8 +18,13 @@
 - **Other teams' mail** arrives as direct mail in your own topic, shown `Sender@origin-team`. Answer with `msg send --re <id> ...` or hand it to the right member. Keep at least one manager joined while the team runs.
 - **Owner rulings go into the skills:** when the owner rules on how the team works (models, PR flow, checks, roles), add it with its date to the project skill's rulings (for Verex: the table in its `SKILL.md`), then mail the change. A ruling that exists only in mail is lost to the next session.
 
+## Monitoring: the queue (manager, owner ruling 2026-12-10)
+The manager watches the queue; the architect does not. No polling loop: look at your natural steps (each time the listener returns, before a push, before a status).
+- **Queue** (`queue list`, `queue show <job>`): a `high` job without the architect's yes and a reason in its title; a job at the wrong class (pre-push smoke and tests are `medium`; censuses and bisects are `low`); a job stuck on `wait=cpu` behind such a job; shards killed with rc 137 (job id and host to the owner, through the architect); anything of full-gate size submitted locally. Take it up with the submitter directly; go to the architect only when `high` or an exclusive shard needs the architect's yes or a rule is disputed. Approval of `high` and of exclusive shards stays with the architect.
+- **Alerts** are handled by the monitor and by each member for its own alerts (see "Alerts (every member)" in the team skill, owner 2026-12-10): the manager does not proactively watch or sweep them; it acts on an alert escalated to it (unresolved in due time) and on the liveness alerts under "Liveness" below.
+
 ## Liveness without polling turns
-- One monitor serves all teams on the mailbox, and one dispatcher runs the queue; each team's alerts reach its own managers. The owner runs both with `dasteam_ctrl`: do not start, stop or restart them; `dasteam_ctrl status` shows where they run. Do **not** run periodic LLM liveness loops. The monitor also polls `msg pr watch` pull requests; it needs a GitHub login where it runs, checked once at start.
+- One monitor serves all teams on the mailbox, and one dispatcher runs the queue; an alert goes to the member it concerns (else the team's managers) and is escalated to the team's managers when nobody resolves or dismisses it. The owner runs both with `dasteam_ctrl`: do not start, stop or restart them; `dasteam_ctrl status` shows where they run. Do **not** run periodic LLM liveness loops. The monitor also polls `msg pr watch` pull requests; it needs a GitHub login where it runs, checked once at start.
 - React when `dasteam monitor` wakes you:
   - `ack_overdue`, `task_stuck` (a task in progress without change for 4 hours, sent to its assigner): chase the owner or reassign.
   - `listener_dead`, `stop_hook_giveup`: get the member to re-arm its listener.
