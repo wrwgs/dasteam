@@ -32,7 +32,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 # Alerts about a member being absent or idle: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -276,7 +276,11 @@ CREATE TABLE IF NOT EXISTS alerts (
     dedup_key   TEXT,
     detail      TEXT NOT NULL,
     resolved_at REAL,
-    created_at  REAL NOT NULL
+    created_at  REAL NOT NULL,
+    dismissed_at REAL,
+    escalated_at REAL,
+    escalations INTEGER NOT NULL DEFAULT 0,
+    owner       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_open ON alerts(resolved_at, created_at);
 
@@ -459,6 +463,14 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN model TEXT")
             if "wait_deliveries" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN wait_deliveries INTEGER NOT NULL DEFAULT 0")
+            acols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()}
+            if "dismissed_at" not in acols:
+                conn.execute("ALTER TABLE alerts ADD COLUMN dismissed_at REAL")
+            if "escalated_at" not in acols:
+                conn.execute("ALTER TABLE alerts ADD COLUMN escalated_at REAL")
+                conn.execute("ALTER TABLE alerts ADD COLUMN escalations INTEGER NOT NULL DEFAULT 0")
+            if "owner" not in acols:
+                conn.execute("ALTER TABLE alerts ADD COLUMN owner TEXT")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -2428,7 +2440,10 @@ class LocalStore:
         topic: str | None = None,
         agent: str | None = None,
         dedup_key: str | None = None,
+        owner: str | None = None,
     ) -> dict[str, Any]:
+        """Record an alert unless one with `dedup_key` is open. `owner`: the member who answers
+        for it first (display name); escalation goes to the team's managers."""
         ts = now_ts()
         with self._tx(write=True) as conn:
             if dedup_key:
@@ -2441,8 +2456,8 @@ class LocalStore:
                     d["deduplicated"] = True
                     return d
             cur = conn.execute(
-                "INSERT INTO alerts(topic, agent, kind, dedup_key, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (topic, agent, kind, dedup_key, flatten_one_line(detail, 500), ts),
+                "INSERT INTO alerts(topic, agent, kind, dedup_key, detail, created_at, owner) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (topic, agent, kind, dedup_key, flatten_one_line(detail, 500), ts, owner),
             )
             row = dict(conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone())
             row["deduplicated"] = False
@@ -2582,13 +2597,21 @@ class LocalStore:
         return out
 
     def list_alerts(
-        self, *, open_only: bool = True, limit: int = 50, topics: list[str] | None = None
+        self,
+        *,
+        open_only: bool = True,
+        limit: int = 50,
+        topics: list[str] | None = None,
+        include_dismissed: bool = True,
     ) -> list[dict[str, Any]]:
-        """Newest alerts first. With `topics`, those teams' alerts and the machine-wide ones (no topic)."""
+        """Newest alerts first. With `topics`, those teams' alerts and the machine-wide ones (no topic).
+        Without `include_dismissed`, leave out the open alerts a person has dismissed."""
         conds: list[str] = []
         params: list[Any] = []
         if open_only:
             conds.append("resolved_at IS NULL")
+        if not include_dismissed:
+            conds.append("dismissed_at IS NULL")
         if topics:
             slugs = [validate_topic(t)[0] for t in topics]
             conds.append(f"(topic IS NULL OR topic IN ({','.join('?' * len(slugs))}))")
@@ -2605,6 +2628,32 @@ class LocalStore:
         with self._tx(write=True) as conn:
             conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (ts, int(alert_id)))
             return {"resolved": True, "id": int(alert_id)}
+
+    def dismiss_alert(self, alert_id: int) -> dict[str, Any]:
+        """A person clears an alert. One with a dedup key stays open but hidden, so that it is not
+        raised again while its condition holds; its creator resolves it once the condition clears,
+        and a later recurrence (a new key or a resolved one) alerts again. One without a key only
+        reports an event, so it resolves now."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "UPDATE alerts SET dismissed_at = COALESCE(dismissed_at, ?), "
+                "resolved_at = CASE WHEN dedup_key IS NULL THEN COALESCE(resolved_at, ?) ELSE resolved_at END "
+                "WHERE id = ?",
+                (ts, ts, int(alert_id)),
+            )
+            return {"dismissed": True, "id": int(alert_id)}
+
+    def claim_alert_escalation(self, alert_id: int, escalations: int) -> bool:
+        """Count one more escalation of an open, undismissed alert that has had `escalations`
+        so far. False when it resolved, was dismissed or another monitor escalated it first."""
+        with self._tx(write=True) as conn:
+            cur = conn.execute(
+                "UPDATE alerts SET escalations = escalations + 1, escalated_at = ? "
+                "WHERE id = ? AND escalations = ? AND resolved_at IS NULL AND dismissed_at IS NULL",
+                (now_ts(), int(alert_id), int(escalations)),
+            )
+            return cur.rowcount == 1
 
     # ------------------------------------------------------------------
     # Queue Tables

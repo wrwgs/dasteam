@@ -949,7 +949,7 @@ async function clearAlert(id) {
       body: JSON.stringify({ id })
     });
     const res = await r.json().catch(() => null);
-    if (!r.ok || !res?.resolved) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+    if (!r.ok || !res?.dismissed) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
   } catch (e) {
     alertClears.set(id, { error: `Could not clear alert. ${e.message || e}` });
     renderAlerts(snap);

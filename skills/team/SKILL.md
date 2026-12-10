@@ -11,6 +11,10 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 3. **Status:** `msg status "doing X"` / `"waiting on Y"` whenever your work changes: start or finish a task, job or sub-agent, before every wait (job, review, reply), and before ending a turn. Your chat reply is not read by the team; your status is. A status goes stale once you have worked 10 minutes past it (`msg who` and `dasteam top` mark it `[>= NNm]`; your own `msg` commands and the Stop hook remind you). A true "waiting on X" does not go stale while you wait: never refresh it with a timer, a loop or `schedule`.
 4. **Task board:** do assigned work under a task id. Move its state as it changes (`msg task update <id> --state in_progress|blocked|done`), link its PR (`--pr <PR URL>`), and turn a request you receive by mail into a task (`msg task add`). File bugs you will not fix now in the backlog: `msg task add --kind bug --title "..."` (no `--to`).
 
+## Alerts (every member)
+- The monitor sends an alert (`dasteam alerts`, `monitor:*` mails) to the member it concerns. Each member reacts to its own alerts and resolves them: find the cause in the evidence (log tails, shard counts, the task's real state), fix it or restate the task, answer with `msg ack <alert-id> "addressed: <what was done>"`, and clear the alert with `dasteam alerts --resolve <id>` once the cause is gone. A sub-agent's alerts are its parent's until the sub-agent finishes.
+- An alert not resolved in due time is escalated to the manager. The manager does not sweep alerts proactively; it acts on what is escalated to it, and on the liveness alerts listed under "Liveness" in [roles](references/roles.md).
+
 ## Join & listen
 1. **Join once per session** with your role (`--from-now` if joining late):
    ```bash

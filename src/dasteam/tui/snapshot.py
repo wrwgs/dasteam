@@ -199,7 +199,7 @@ def collect(
     now = now_ts()
     jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=job_limit)
     roster = store.who(topic=topics[0] if topics and len(topics) == 1 else None, include_all=include_all)
-    alerts = store.list_alerts(open_only=True, limit=alert_limit, topics=topics)
+    alerts = store.list_alerts(open_only=True, limit=alert_limit, topics=topics, include_dismissed=False)
     msgs = store.recent_messages(topics=topics, limit=msg_limit)
     slugs = {t.lower() for t in topics} if topics else None
     watches = [pw for pw in store.list_pr_watches() if slugs is None or pw["topic"] in slugs]

@@ -277,10 +277,18 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
         self.assertEqual({a["id"] for a in self.store.list_alerts()}, {alert["id"], other["id"]})
 
         status, result = self.post(request, token, origin=f"http://localhost:{self.port}", path=path)
-        self.assertEqual((status, result), (200, {"resolved": True, "id": alert["id"]}))
+        self.assertEqual((status, result), (200, {"dismissed": True, "id": alert["id"]}))
         self.assertEqual([a["id"] for a in self.store.list_alerts()], [other["id"]])
         history = {a["id"]: a for a in self.store.list_alerts(open_only=False)}
         self.assertIsNotNone(history[alert["id"]]["resolved_at"])
+        keyed = self.store.create_alert(kind="shard_stalled", detail="stalled", dedup_key="shard_stalled:j:s:1")
+        version, _ = self.dash.next_payload(0, 5.0)
+        self.assertEqual(self.post({"id": keyed["id"]}, token, origin=f"http://localhost:{self.port}", path=path)[0], 200)
+        deadline = time.monotonic() + 10.0  # a refresh begun before the dismissal may still show it
+        while keyed["id"] in {a["id"] for a in json.loads(self.get("/api/snapshot")[1])["alerts"]}:
+            self.assertLess(time.monotonic(), deadline, "the dismissed alert stays on the page")
+            version, _ = self.dash.next_payload(version, 5.0)
+        self.assertIn(keyed["id"], {a["id"] for a in self.store.list_alerts()})  # hidden, though still open
 
     def test_pwa_assets_and_allowed_hosts(self) -> None:
         self.dash.next_payload(0, 5.0)

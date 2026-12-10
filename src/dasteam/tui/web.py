@@ -278,8 +278,8 @@ class Dashboard:
         events = t.get("events") or []
         return {**t, "events": events[-TASK_EVENTS:], "earlier": max(0, len(events) - TASK_EVENTS)}
 
-    def resolve_alert(self, alert_id: int) -> dict[str, Any]:
-        result = self.store.resolve_alert(alert_id=alert_id)
+    def dismiss_alert(self, alert_id: int) -> dict[str, Any]:
+        result = self.store.dismiss_alert(alert_id=alert_id)
         self.wake.set()
         return result
 
@@ -497,7 +497,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     alert_id = req.get("id")
                     if type(alert_id) is not int or not 0 < alert_id < 2**63:
                         raise UsageError("invalid alert ID")
-                    self._json(dash.resolve_alert(alert_id))
+                    self._json(dash.dismiss_alert(alert_id))
                     return
                 reply_to = req.get("reply_to")
                 self._json(dash.send(team=str(req.get("team") or ""), text=str(req.get("text") or ""),
