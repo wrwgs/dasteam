@@ -32,6 +32,25 @@ class TestStoreAndMsg(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def test_an_explicit_home_is_not_redirected_by_the_ambient_url(self) -> None:
+        # A command given --home must use that store even where DASTEAM_URL points at a
+        # daemon (a remote worker's environment); only an explicit url, or the home's own
+        # config, makes the named home remote.
+        from unittest import mock
+
+        with mock.patch.dict("os.environ", {"DASTEAM_URL": "http://127.0.0.1:9"}):
+            self.assertIsNone(load_config(home=self.home).url)
+            self.assertEqual(load_config(home=self.home, url="http://h:1").url, "http://h:1")
+            self.assertEqual(load_config().url, "http://127.0.0.1:9")
+            (self.home / "config.toml").write_text('url = "http://own:2"\n', encoding="utf-8")
+            self.assertEqual(load_config(home=self.home).url, "http://own:2")
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                (self.home / "config.toml").unlink()
+                rc = msg_cli(["--home", str(self.home), "topic", "create", "local-only"])
+            self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn("local-only", [t["name"] for t in self.store.list_topics()])
+
     def test_anchor_keeps_wal_across_connection_churn(self) -> None:
         # Closing the last connection to a WAL database checkpoints and deletes the
         # WAL under an exclusive lock; the store's anchor connection prevents that.

@@ -44,6 +44,8 @@ class TestCtrl(unittest.TestCase):
         self.home.mkdir()
         self.env = mock.patch.dict(os.environ, {"DASTEAM_HOME": str(self.home), "DASTEAM_ALLOW_UNSAFE_FS": "1"})
         self.env.start()
+        for var in ("DASTEAM_URL", "DASTEAM_TOKEN"):  # the store is this home, not an ambient daemon
+            os.environ.pop(var, None)
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
 
     def tearDown(self) -> None:

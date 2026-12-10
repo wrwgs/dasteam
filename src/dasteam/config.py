@@ -262,7 +262,13 @@ def load_config(
     home_raw = _load_toml(resolved_home / "config.toml")
     merged = {**raw, **home_raw}
 
-    resolved_url = url or os.environ.get("DASTEAM_URL") or merged.get("url")
+    # An explicit home names a store: only an explicit url or that home's own config
+    # makes it remote. The ambient endpoint (DASTEAM_URL, the user config) applies only
+    # to a home that was not named, so a command given a home never reaches another store.
+    if home is not None:
+        resolved_url = url or home_raw.get("url")
+    else:
+        resolved_url = url or os.environ.get("DASTEAM_URL") or merged.get("url")
     resolved_token = token or os.environ.get("DASTEAM_TOKEN") or merged.get("daemon_token")
     art_env = os.environ.get("DASTEAM_ARTIFACTS_DIR") or merged.get("artifacts_dir")
     art_dir = Path(str(art_env)).expanduser() if art_env else None
