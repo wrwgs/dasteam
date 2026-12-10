@@ -131,7 +131,8 @@ class QueueGraph:
     ) -> tuple[dict[str, Any], list[str]]:
         """Compile a recipe, generator, or static node name into a validated Job Manifest."""
         env_map = self.resolve_env(env_overrides)
-        full_env = {**os.environ, **env_map}
+        # QUEUE_TOML_DIR: this file's directory, so a recipe can name scripts kept beside it.
+        full_env = {**os.environ, "QUEUE_TOML_DIR": str(self.path.parent), **env_map}
         cwd_base_raw = self.defaults.get("cwd_base") or str(self.path.parent)
         workspace = str(_interpolate(cwd_base_raw, full_env))
 
