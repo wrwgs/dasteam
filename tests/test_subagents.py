@@ -93,9 +93,12 @@ class TestSubagents(unittest.TestCase):
         self.assertIsNone(self.store.get_session(session_id="agent-7"))
         self.assertEqual(self.store.get_session(session_id="p-sid")["state"], "active")
 
-        # Without a CLI sub-agent id the session is keyed under the parent's session.
-        self.assertEqual(self._msg("--as", "Priam.helper", "join", "--status", "helping")[0], 0)
-        self.assertEqual(self.store.get_session(session_id="p-sid/helper")["agent_disp"], "Priam.helper")
+        # On Claude Code (and Codex) a sub-agent joins with the id of its start notice: keyed by
+        # it, its registration carries its model and leaves when it ends.
+        rc, _, err = self._msg("--as", "Priam.helper", "join", "--status", "helping")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("add --subagent-id <id>", err)
+        self.assertIsNone(self.store.get_session(session_id="p-sid/helper"))
 
         # A sub-agent must be named after the member whose session it runs in.
         rc, _, err = self._msg("--as", "Hector.sub", "join", "--status", "x")
@@ -110,7 +113,7 @@ class TestSubagents(unittest.TestCase):
         self.assertEqual(self.store.who(topic="team-t", include_all=True, name="Priam.mute"), [])
 
     def test_status_goes_stale_only_while_its_member_keeps_working(self) -> None:
-        self.assertEqual(self._msg("--as", "Priam.slow", "join", "--status", "probing")[0], 0)
+        self.assertEqual(self._msg("--as", "Priam.slow", "join", "--subagent-id", "agent-slow", "--status", "probing")[0], 0)
         row = next(r for r in self.store.who(topic="team-t") if r["agent"] == "Priam.slow")
         t0 = row["status_at"]
         # Idle since the status (waiting): never stale, however old.
@@ -183,11 +186,54 @@ class TestSubagents(unittest.TestCase):
         sub_dir = transcript.parent / "p-sid" / "subagents"
         sub_dir.mkdir(parents=True)
         (sub_dir / "agent-agent-9.jsonl").write_text('{"type":"assistant","message":{"model":"claude-fable-5-2"}}\n', encoding="utf-8")
-        models = subagent_models(self.store, "Priam", "p-sid", str(transcript))
+        models = subagent_models(self.store, "claude", "Priam", "p-sid", str(transcript))
         self.assertEqual(models, {"agent-9": "claude-fable-5-2"})
         self.store.set_session_models(models=models)
         self.assertEqual(self.store.get_session(session_id="agent-9")["model"], "claude-fable-5-2")
-        self.assertEqual(subagent_models(self.store, "Priam", "p-sid", str(transcript)), {})  # unchanged
+        self.assertEqual(subagent_models(self.store, "claude", "Priam", "p-sid", str(transcript)), {})  # unchanged
+
+    def test_codex_subagent_model_from_its_rollout(self) -> None:
+        # A Codex sub-agent is its own thread with its own rollout, beside the parent's, in the
+        # directory of the day the thread started; its turn contexts name its model.
+        import time as _time
+
+        from dasteam.adapters.stop_hook import subagent_models
+        sessions = Path(self.tmp.name) / "codex" / "sessions"
+        today = sessions / "2026" / "12" / "10"
+        today.mkdir(parents=True)
+        transcript = today / "rollout-2026-12-10T15-11-00-0000aaaa-0000-0000-0000-000000000001.jsonl"
+        transcript.write_text('{"type":"turn_context","payload":{"model":"gpt-6.2-astra"}}\n', encoding="utf-8")
+        tid_a, tid_b = "0000aaaa-0000-0000-0000-00000000000a", "0000aaaa-0000-0000-0000-00000000000b"
+        for tid in (tid_a, tid_b):
+            self.store.join_session(session_id=tid, agent=f"Priam.{tid[-1]}", topics=[], cli="codex")
+        joined = {s["session_id"]: s["joined_at"] for s in self.store.subagent_sessions(parent="Priam")}
+        day_a = sessions / _time.strftime("%Y/%m/%d", _time.gmtime(joined[tid_a]))
+        day_b = sessions / _time.strftime("%Y/%m/%d", _time.gmtime(joined[tid_b] - 86400))  # started before midnight
+        for day, tid, model in ((day_a, tid_a, "gpt-6.2-sol"), (day_b, tid_b, "gpt-6.2-luna")):
+            day.mkdir(parents=True, exist_ok=True)
+            (day / f"rollout-2026-12-10T15-15-29-{tid}.jsonl").write_text(
+                '{"type":"session_meta","payload":{"model_provider":"openai"}}\n'
+                f'{{"type":"turn_context","payload":{{"model":"{model}"}}}}\n'
+                '{"type":"response_item","payload":{"params":{"model":"not-this"}}}\n', encoding="utf-8")
+        models = subagent_models(self.store, "codex", "Priam", "p-sid", str(transcript))
+        self.assertEqual(models, {tid_a: "gpt-6.2-sol", tid_b: "gpt-6.2-luna"})
+        self.assertEqual(subagent_models(self.store, "claude", "Priam", "p-sid", str(transcript)), {})
+
+    def test_transcript_model_finds_a_turn_start_far_back(self) -> None:
+        # A long Codex turn names its model once, where it started: the search goes back as
+        # far as it must, past entries that only mention the markers, and the newest wins.
+        from dasteam.adapters import stop_hook
+        path = Path(self.tmp.name) / "rollout.jsonl"
+        filler = '{"type":"response_item","payload":{"role":"assistant","content":[{"type":"output_text"}]}}\n'
+        decoy = '{"type":"user","message":{"content":"{\\"type\\": \\"assistant\\"}"},"x":{"type": "assistant"}}\n'
+        path.write_text('{"type":"turn_context","payload":{"model":"gpt-old"}}\n'
+                        '{"type": "turn_context", "payload": {"model": "gpt-6.2-sol"}}\n'
+                        + filler * 15000 + decoy * 3 + filler * 50, encoding="utf-8")  # 1.4 MB after it
+        self.assertEqual(stop_hook.transcript_model(str(path)), "gpt-6.2-sol")
+        path.write_text(filler * 10, encoding="utf-8")
+        self.assertIsNone(stop_hook.transcript_model(str(path)))
+        path.write_text("", encoding="utf-8")
+        self.assertIsNone(stop_hook.transcript_model(str(path)))
 
     def test_hooks_announce_and_remove_subagent(self) -> None:
         payload = {"session_id": "p-sid", "agent_id": "agent-9", "agent_type": "sonnet-a"}

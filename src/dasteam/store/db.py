@@ -984,11 +984,12 @@ class LocalStore:
         return {"to": [names[k] for k in out], "live": any(k in live for k in out)}
 
     def subagent_sessions(self, *, parent: str) -> list[dict[str, Any]]:
-        """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`, `cli`, `model`."""
+        """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`,
+        `cli`, `model`, `joined_at`."""
         parent_key, _ = validate_agent(parent)
         with self._tx(write=False) as conn:
             rows = conn.execute(
-                "SELECT session_id, agent_disp AS agent, cli, model FROM sessions "
+                "SELECT session_id, agent_disp AS agent, cli, model, joined_at FROM sessions "
                 "WHERE parent_agent = ? AND state = 'active'",
                 (parent_key,),
             ).fetchall()
@@ -1255,6 +1256,7 @@ class LocalStore:
             by_agent[ag] = {
                 "agent": sd["agent_disp"],
                 "agent_key": ag,
+                "session_id": sd["session_id"],
                 "parent": sd["parent_agent"],
                 "proxy": bool(sd.get("proxy")),
                 "cli": sd["cli"],
