@@ -665,7 +665,7 @@ def plan(
                 running=list(running),
                 running_count=len(running),
                 backpressure=None,
-                max_starts=cfg.max_starts_per_tick,
+                max_starts=cfg.start_limit(queue_mem_room_gib),
             )
         )
         primary = worker_states[0]
@@ -687,7 +687,7 @@ def plan(
                     running=list(w.running),
                     running_count=len(w.running),
                     backpressure=w.backpressure,
-                    max_starts=w.max_starts if w.max_starts is not None else cfg.max_starts_per_tick,
+                    max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
                 )
             )
         primary = next((w for w in worker_states if w.is_local), worker_states[0] if worker_states else None)

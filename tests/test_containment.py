@@ -81,6 +81,11 @@ class TestContainment(unittest.TestCase):
                          (str(int(65 * GIB)), "0"))
         (qdir / "memory.stat").write_text(f"anon {int(20 * GIB)}\nfile {int(30 * GIB)}\n")
         self.assertEqual(backend.queue_mem_room_gib(), 45.0)  # page cache does not count
+        (qdir / "memory.max").write_text("max")
+        self.assertEqual(backend.queue_mem_room_gib(), 45.0)
+        self.assertEqual((qdir / "memory.max").read_text(), str(int(65 * GIB)))
+        (qdir / "memory.max").write_text(str(int(30 * GIB)))
+        self.assertEqual(backend.queue_mem_room_gib(), 10.0)
         unit = backend.create_unit("j-s-1", mem_cap_gib=4.0, cores=1)
         self.assertEqual((Path(unit["cgroup"]) / "memory.swap.max").read_text(), "0")
         backend.set_mem_limit(None)

@@ -1581,7 +1581,7 @@ class Dispatcher:
                 avail_room_gib=local_avail_room,
                 running=local_running,
                 backpressure=backpressure or ("preempted" if local_preempted else None),
-                max_starts=self.qcfg.max_starts_per_tick,
+                max_starts=self.qcfg.start_limit(queue_mem_room),
             )
         ]
         for wname, wstate in sorted(online_workers.items()):
@@ -1599,7 +1599,7 @@ class Dispatcher:
                     avail_room_gib=float(wstate.get("avail_room_gib") or 0.0),
                     running=w_running,
                     backpressure=w_bp,
-                    max_starts=int(w_ms) if w_ms is not None else self.qcfg.max_starts_per_tick,
+                    max_starts=int(w_ms) if w_ms is not None else self.qcfg.start_limit(),
                 )
             )
 
