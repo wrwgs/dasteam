@@ -65,13 +65,18 @@ class Ctrl:
         return str(self.config.web.get("listen") or DEFAULT_LISTEN)
 
     def command(self, daemon: str) -> list[str]:
+        # Every daemon gets the store this ctrl resolved (its home, and its endpoint when
+        # remote), so the child cannot resolve another one from the environment.
+        home = ["--home", str(self.config.home)]
+        if self.config.url:
+            home += ["--url", self.config.url]
         if daemon == "recovery":
-            return [_bin("dasteam"), "--home", str(self.config.home), "recovery"]
+            return [_bin("dasteam"), *home, "recovery"]
         if daemon == "monitor":
-            return [_bin("dasteam"), "monitor"]
+            return [_bin("dasteam"), *home, "monitor"]
         if daemon == "web":
-            return [_bin("dasteam"), "top", "--http", self.listen() or ""]
-        return [_bin("queue"), "--queue", self.queue, "serve"]
+            return [_bin("dasteam"), *home, "top", "--http", self.listen() or ""]
+        return [_bin("queue"), *home, "--queue", self.queue, "serve"]
 
     def describe(self, daemon: str, h: dict[str, Any]) -> str:
         if not h:
