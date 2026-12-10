@@ -153,7 +153,7 @@ cores = 2
 
 [generators.tests]
 after = ["b"]
-cmd = ["{sys.executable}", "${{SAMPLE_ROOT}}/gen.py"]
+cmd = ["{sys.executable}", "${{QUEUE_TOML_DIR}}/gen.py"]  # the script beside this file
 params = ["suite"]
 
 [recipes.all]
