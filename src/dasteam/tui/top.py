@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..config import DasteamConfig
+from ..msg.service import capacity_tag
 from ..platform.metrics import HostMetrics, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
@@ -405,7 +406,7 @@ def render_frame(
             agent_s = _cut(name, name_w)
             lines.append(
                 f"  {agent_s:<{name_w}} {fmt_age_short(r['age_s']):>4} {_pad(state_s, state_w)} "
-                f"{_pad(tag, tag_w)}  {st.stale(r['stale_min'])}{r['status']}".rstrip()
+                f"{_pad(tag, tag_w)}  {st.stale(r['stale_min'])}{capacity_tag(r)}{r['status']}".rstrip()
             )
 
     # Open alerts

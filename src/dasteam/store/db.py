@@ -32,9 +32,9 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 12
-# Alerts about a member being absent or idle: they resolve when the member's session ends.
-ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive")
+SCHEMA_VERSION = 13
+# Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
+ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
 # queue job queued or running (it may be blocked in `queue wait` for as long as the job takes).
 LIVE_STATES = ("listening", "alive")
@@ -239,7 +239,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     joined_at       REAL,
     status_at       REAL,
     model           TEXT,
-    wait_deliveries INTEGER NOT NULL DEFAULT 0
+    wait_deliveries INTEGER NOT NULL DEFAULT 0,
+    -- Spare capacity: how much more work the member says it could take (`msg status --free`),
+    -- and a manager's answer that there is none for now (`msg standby`) at that capacity.
+    free_slots      INTEGER NOT NULL DEFAULT 0,
+    free_at         REAL,
+    standby_free    INTEGER,
+    standby_at      REAL,
+    standby_by      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
 
@@ -463,6 +470,12 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN model TEXT")
             if "wait_deliveries" not in scols:
                 conn.execute("ALTER TABLE sessions ADD COLUMN wait_deliveries INTEGER NOT NULL DEFAULT 0")
+            if "free_slots" not in scols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN free_slots INTEGER NOT NULL DEFAULT 0")
+                conn.execute("ALTER TABLE sessions ADD COLUMN free_at REAL")
+                conn.execute("ALTER TABLE sessions ADD COLUMN standby_free INTEGER")
+                conn.execute("ALTER TABLE sessions ADD COLUMN standby_at REAL")
+                conn.execute("ALTER TABLE sessions ADD COLUMN standby_by TEXT")
             acols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()}
             if "dismissed_at" not in acols:
                 conn.execute("ALTER TABLE alerts ADD COLUMN dismissed_at REAL")
@@ -886,17 +899,27 @@ class LocalStore:
         session_id: str | None = None,
         topic: str | None = None,
         touch_turn: bool = True,
+        free: int | None = None,
     ) -> dict[str, Any]:
         """Set a status (see `_apply_status`). An agent without an active session gets a light
-        session row, unless it has ended one: a finished member rejoins (`msg join`) instead."""
+        session row, unless it has ended one: a finished member rejoins (`msg join`) instead.
+        `free`: how much more work the member could take now (see `_apply_free`)."""
         agent_key, agent_disp = validate_agent(agent)
         clean = flatten_one_line(status)
+        if free is not None:
+            free = int(free)
+            if free < 0:
+                raise UsageError("--free is how much more work you could take: 0 or more")
+            if "." in agent_key:
+                raise UsageError(f"a sub-agent's spare capacity is its parent's to declare ({agent_key.split('.', 1)[0]})")
         ts = now_ts()
         with self._tx(write=True) as conn:
             self._check_replaced(conn, session_id)
             state, n = self._apply_status(conn, agent_key=agent_key, session_id=session_id, status=clean, ts=ts,
                                           touch_turn=touch_turn)
+            applied_sid = session_id
             if n == 0 and session_id:
+                applied_sid = None
                 state, n = self._apply_status(conn, agent_key=agent_key, session_id=None, status=clean, ts=ts,
                                               touch_turn=touch_turn)
             if n == 0:
@@ -915,7 +938,76 @@ class LocalStore:
                     (sid, agent_key, agent_disp, parent, json.dumps(topics_list), socket.gethostname(), os.getpid(),
                      clean, state, ts, ts, ts if state == "done" else None, ts),
                 )
-            return {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
+                applied_sid = sid
+            res: dict[str, Any] = {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
+            if free is not None and state == "active":
+                res["free"] = free
+                res["standby"] = self._apply_free(conn, agent_key=agent_key, session_id=applied_sid, free=free, ts=ts)
+            return res
+
+    @staticmethod
+    def _apply_free(conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, free: int, ts: float) -> bool:
+        """Record that the member could take `free` more work items now. A manager's standby
+        (`set_standby`) holds while the member has no more capacity than when it was given; it
+        ends when the member has more, or none. Returns whether the member is still on standby."""
+        where, params = ("session_id = ?", (session_id,)) if session_id else ("agent = ? AND state = 'active'", (agent_key,))
+        conn.execute(
+            f"""
+            UPDATE sessions
+            SET free_slots = ?, free_at = ?,
+                standby_at = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_at END,
+                standby_by = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_by END,
+                standby_free = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_free END
+            WHERE parent_agent IS NULL AND {where}
+            """,
+            (free, ts, free, free, free, free, free, free, *params),
+        )
+        row = conn.execute(f"SELECT MAX(standby_at IS NOT NULL) FROM sessions WHERE parent_agent IS NULL AND {where}",
+                           params).fetchone()
+        return bool(row and row[0])
+
+    @staticmethod
+    def _reset_capacity(conn: sqlite3.Connection, agent_key: str, ts: float) -> None:
+        """Work was assigned to `agent_key`: its declared spare capacity and any standby end; it
+        declares what is left once it has taken the work on. Its capacity alert resolves."""
+        conn.execute(
+            "UPDATE sessions SET free_slots = 0, free_at = ?, standby_free = NULL, standby_at = NULL, standby_by = NULL "
+            "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
+            (ts, agent_key),
+        )
+        conn.execute(
+            "UPDATE alerts SET resolved_at = ? WHERE kind = 'member_capacity' AND agent = ? AND resolved_at IS NULL",
+            (ts, agent_key),
+        )
+
+    def set_standby(self, *, agent: str, by: str) -> dict[str, Any]:
+        """A manager (`by`) has no work for member `agent` now: it stands by at its declared
+        spare capacity. Its `member_capacity` and `member_idle` alerts resolve, and neither is
+        raised again until the member declares more capacity or none (`_apply_free`), or is
+        assigned work (`_reset_capacity`)."""
+        agent_key, agent_disp = validate_agent(agent)
+        _, by_disp = validate_agent(by)
+        if "." in agent_key:
+            raise UsageError(f"{agent_disp} is a sub-agent: its parent ({agent_key.split('.', 1)[0]}) stands by")
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            n = conn.execute(
+                "UPDATE sessions SET standby_free = free_slots, standby_at = ?, standby_by = ? "
+                "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
+                (ts, by_disp, agent_key),
+            ).rowcount
+            if not n:
+                raise UsageError(f"{agent_disp} has no active session")
+            row = conn.execute(
+                "SELECT MAX(free_slots) FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
+                (agent_key,),
+            ).fetchone()
+            conn.execute(
+                "UPDATE alerts SET resolved_at = ? WHERE kind IN ('member_capacity', 'member_idle') AND agent = ? "
+                "AND resolved_at IS NULL",
+                (ts, agent_key),
+            )
+        return {"agent": agent_disp, "free": int(row[0] or 0), "standby_at": ts, "standby_by": by_disp}
 
     def touch_turn(self, *, session_id: str | None = None, agent: str | None = None, model: str | None = None) -> None:
         """A turn ended: activity now; `model` is the one the session ran it on, when known."""
@@ -1273,6 +1365,10 @@ class LocalStore:
                 "last_turn_at": sd["last_turn_at"],
                 "wait_deliveries": int(sd.get("wait_deliveries") or 0),
                 "cache_warm": (ts - sd["last_turn_at"]) <= self.config.cache_warm_s,
+                "free": int(sd.get("free_slots") or 0),
+                "free_at": sd.get("free_at"),
+                "standby": sd.get("standby_at") is not None,
+                "standby_by": sd.get("standby_by"),
             }
 
         # Include agents with a live listener (e.g. `dasteam watch` started before `msg join`)
@@ -1321,6 +1417,10 @@ class LocalStore:
                         "last_turn_at": last_t,
                         "wait_deliveries": 0,
                         "cache_warm": (ts - last_t) <= self.config.cache_warm_s,
+                        "free": 0,
+                        "free_at": None,
+                        "standby": False,
+                        "standby_by": None,
                     }
 
         # Freshest first, each member followed by its sub-agents.
@@ -2223,6 +2323,8 @@ class LocalStore:
                 + (f", PR {pr}" if pr else ""),
             )
             task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            if owner_key and owner_key != assigner_key:
+                self._reset_capacity(conn, owner_key, ts)
 
         if notify and owner_key and owner_key != assigner_key:
             task["message_id"] = self._notify_owner(task, assigner_disp)
@@ -2313,8 +2415,10 @@ class LocalStore:
                     (ts, f"ack_overdue:task:{int(task_id)}"),
                 )
             task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
+            actor_key = validate_agent(actor)[0] if actor else None
+            if "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key:
+                self._reset_capacity(conn, new["owner"], ts)
         # Mail an owner who has just been given the task, unless they took it themselves.
-        actor_key = validate_agent(actor)[0] if actor else None
         if notify and "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key:
             task["message_id"] = self._notify_owner(task, actor_disp if actor else task["assigner_disp"])
         return task

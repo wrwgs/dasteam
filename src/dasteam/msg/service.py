@@ -44,9 +44,19 @@ def stale_status_minutes(row: dict[str, Any], now: float, *, active_now: bool = 
     return int((now - float(set_at)) // 60)
 
 
+def capacity_tag(row: dict[str, Any]) -> str:
+    """A roster row's spare capacity: `[free N]`, `[standby]` (a manager has no work for it now,
+    see `set_standby`), `[free N, standby]`, or nothing."""
+    free = int(row.get("free") or 0)
+    if row.get("standby"):
+        return f"[free {free}, standby] " if free else "[standby] "
+    return f"[free {free}] " if free else ""
+
+
 def format_status(row: dict[str, Any], now: float) -> str:
-    """A roster row's status line, marked `[>= NNm]` once it is stale (see STALE_STATUS_S)."""
-    status = str(row.get("status") or "")
+    """A roster row's status line, marked `[>= NNm]` once it is stale (see STALE_STATUS_S) and
+    led by its spare capacity (`capacity_tag`)."""
+    status = capacity_tag(row) + str(row.get("status") or "")
     mins = stale_status_minutes(row, now)
     return status if mins is None else f"[>= {mins}m] {status}"
 

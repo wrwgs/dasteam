@@ -233,6 +233,73 @@ class TestDiscipline(unittest.TestCase):
         self.monitor().check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
 
+    def capacity_alerts(self) -> list[dict]:
+        return [a for a in self.store.list_alerts() if a["kind"] == "member_capacity"]
+
+    def test_spare_capacity_alerts_the_managers_until_one_answers(self) -> None:
+        rc, out, _ = self.msg("status", "--free", "2", "two sub-agent slots unused")
+        self.assertEqual((rc, out.strip()), (0, "status Hector: [free 2] two sub-agent slots unused"))
+        self.monitor().check_once()
+        [alert] = self.capacity_alerts()
+        self.assertEqual(alert["agent"], "hector")
+        mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
+        self.assertEqual([m["to"] for m in mail], [["Priam"]])
+        self.assertIn("Hector could take 2 more work items", mail[0]["body"])
+        # The same capacity again is the same alert: no new mail.
+        self.msg("status", "--free", "2", "still two")
+        self.monitor().check_once()
+        self.assertEqual(len([m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]), 1)
+
+        # The manager has no work: the member stands by, told so, and the alert resolves.
+        rc, out, _ = self.msg("standby", "Hector", "nothing", "until", "the", "gate", session="p-sid")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.capacity_alerts(), [])
+        told = self.store.check_inbox(agent="Hector", topics=["team-t"])["messages"]
+        self.assertEqual([m["subject"] for m in told], ["Stand by: no work for your spare capacity now"])
+        self.monitor().check_once()
+        self.assertEqual(self.capacity_alerts(), [])
+        [row] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
+        self.assertEqual((row["free"], row["standby"], row["standby_by"]), (2, True, "Priam"))
+        _, out, _ = self.msg("who", session="p-sid")
+        self.assertIn("[free 2, standby] still two", out)
+
+        # Less capacity keeps the standby; more than when it was given ends it.
+        self.assertIn("[free 1, standing by]", self.msg("status", "--free", "1", "one busy")[1])
+        self.monitor().check_once()
+        self.assertEqual(self.capacity_alerts(), [])
+        self.msg("status", "--free", "3", "three now")
+        self.monitor().check_once()
+        self.assertEqual([a["dedup_key"] for a in self.capacity_alerts()], ["member_capacity:hector:3"])
+
+        # Assigning work answers it too: the member declares what is left once it has taken it on.
+        self.store.add_task(topic="team-t", title="port the walker", owner="Hector", assigner="Priam")
+        self.assertEqual(self.capacity_alerts(), [])
+        self.monitor().check_once()
+        self.assertEqual(self.capacity_alerts(), [])
+        [row] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
+        self.assertEqual((row["free"], row["standby"]), (0, False))
+
+    def test_standby_is_the_managers_and_silences_the_idle_alert(self) -> None:
+        rc, _, err = self.msg("standby", "Priam")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("only a manager puts a member on standby", err)
+        self.store.join_session(session_id="hs-sid", agent="Hector.scout", topics=["team-t"], status="scouting")
+        rc, _, err = self.msg("--as", "Hector.scout", "status", "--free", "1", "idle")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("a sub-agent's spare capacity is its parent's to declare (hector)", err)
+        self.store.leave_session(session_id="hs-sid")
+
+        # An idle member told to stand by is not flagged idle; new work ends the standby.
+        self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")
+        self.monitor().check_once()
+        self.assertEqual({a["agent"] for a in self.store.list_alerts() if a["kind"] == "member_idle"}, {"hector"})
+        self.assertEqual(self.msg("standby", "Hector", session="p-sid")[0], 0)
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
+        self.store.add_task(topic="team-t", title="next", owner="Hector", assigner="Priam")
+        self.assertFalse(next(r for r in self.store.who(topic="team-t") if r["agent"] == "Hector")["standby"])
+
     def test_wait_delivery_does_not_clear_idle_and_flags_unresponsive_loop(self) -> None:
         from dasteam.msg.service import wait_for_mail
 
