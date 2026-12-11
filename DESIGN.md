@@ -271,7 +271,9 @@ Hermes               2s  listening [claude/warm]  managing perf-sprint backlog
 # queue list
 queue=myproj | running=1 | cpu 6.4/21.6 | mem 58.2G avail slab 3.1G (43.1G room)
 1202-050211-a91c  running   medium Hector         3/4 (R=1)    2m  myproj:e2e
+1202-050340-77b0  queued    medium Priam          0/2 (R=0)    1m  myproj:bench ▤ wait=mem
 ```
+A job whose ready shards wait shows what for (`shards.blocked_why`) as a glyph (`queue/blocked.py`), before the words in `queue list`, before the label in `dasteam top` (`[wait=...]` without glyphs) and on the web page, where hovering spells it out: `◔` CPU busy or throttled, `▤` memory short or reclaim, `✎` a write lock, `⊘` a pool, `⇠` room held for an older job, `⇡` a higher class waits, `≡` the job cap, `⋯` start pacing, `?` the architect's approval, `↯` preempted.
 From those ~10 lines of structured output, Hermes gives the owner a concise status report:
 > **Team Roster & Status (`perf-sprint`)**
 > - **Priam** *(Architect · Codex · listening)* — Reviewing Hector's cycle-leak patch (`#14`, SHA-256 verified) while drafting the map-scaling benchmark plan (`task #5`, medium).

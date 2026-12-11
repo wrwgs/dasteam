@@ -461,6 +461,30 @@ class TestPlatformAndAdapters(unittest.TestCase):
         for letter, name in (("A", "Priam"), ("M", "Hermes"), ("D", "Hector"), ("-", "Max")):
             self.assertRegex(plain, rf"\n  {letter} {name} ")
 
+    def test_what_ready_shards_wait_for_is_a_glyph(self) -> None:
+        from dasteam.queue import blocked
+        from dasteam.queue.cli import _format_job_oneline
+        self.assertEqual(blocked.describe("pool:gpu"), ("⊘", "pool gpu"))
+        self.assertEqual(blocked.describe("brand-new"), ("·", "brand-new"))
+        self.assertEqual(blocked.glyphs(["cpu", "cpu_throttled", "mem"]), "◔▤")
+        self.store.join_session(session_id="s1", agent="Ann", topics=["team-t"])
+        manifest = single_shard_manifest(cmd=["true"], cwd=Path(self.tmp.name))
+        self.store.submit_job(job_id="j1", queue_name="default", who="Ann", team="team-t", prio="medium",
+                              label="the gate", manifest=manifest)
+        conn = sqlite3.connect(self.cfg.db_path)
+        conn.execute("UPDATE shards SET state = 'ready', blocked_why = 'mem' WHERE job_id = 'j1'")
+        conn.commit()
+        conn.close()
+        [job] = self.store.list_jobs(active_only=True)
+        self.assertTrue(_format_job_oneline(job).endswith("the gate ▤ wait=mem"))
+        m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        sampler = SimpleNamespace(sample=lambda interval_s=0.0: m)
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((100, 40))):
+            glyph = render_frame(self.store, self.cfg, sampler, topics=["team-t"], style=Style(glyphs=True))
+            plain = render_frame(self.store, self.cfg, sampler, topics=["team-t"])
+        self.assertIn("▤ the gate", glyph)
+        self.assertIn("[wait=mem] the gate", plain)
+
     def test_top_glyphs_and_colour(self) -> None:
         self.store.join_session(session_id="s1", agent="Ann", topics=["team-t"], cli="claude")
         self.store.register_listener(listener_id="l1", agent="Ann", topics=["team-t"], session_id="s1", pid=os.getpid())
