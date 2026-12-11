@@ -30,6 +30,7 @@ from ..util import (
     fmt_ts,
     now_ts,
     parse_duration,
+    validate_agent,
 )
 from ..daemon.github import parse_pr_ref, parse_run_ref, require_poller
 from .service import (
@@ -80,6 +81,52 @@ def _kept_trees(store: Any, config: DasteamConfig, agent: str, keep: list[str]) 
             f"longer need and name the ones you keep: `msg retire --keep NAME,... \"outcome\"`"
         )
     return keep
+
+
+def _takeover(store: Any, config: DasteamConfig, *, topic: str, manager: str, member: str, successor: str) -> dict[str, Any]:
+    """Hand `member`'s open tasks and scratch trees to `successor` (see `msg takeover`) and mail
+    the successor a handover note listing them, with what could not move and the member's jobs."""
+    member_key, member_disp = validate_agent(member)
+    succ_key, succ_disp = validate_agent(successor)
+    if member_key == succ_key:
+        raise UsageError("a member cannot take over from itself")
+    if "." in member_key or "." in succ_key:
+        raise UsageError("takeover is between members: a sub-agent's work is its parent's")
+    roster = {r["agent_key"]: r for r in store.who(topic=topic, include_all=True)}
+    succ = roster.get(succ_key)
+    if not succ or succ["state"] in ("done", "retired"):
+        raise UsageError(f"{succ_disp} is not an active member of {topic}")
+    succ_disp = succ["agent"]
+    member_disp = roster.get(member_key, {}).get("agent") or member_disp
+    tasks = store.list_tasks(owner=member_key, states=["open"])
+    for t in tasks:
+        store.update_task(task_id=t["id"], owner=succ_disp, actor=manager, notify=False)
+    trees: dict[str, list[Any]] = {"moved": [], "busy": [], "failed": []}
+    if config.scratch_root:
+        trees = scratch.transfer(store, config.scratch_root, member_key, succ_disp)
+    jobs = [j for j in store.list_jobs(active_only=True, limit=500)
+            if str(j.get("who") or "").lower() == member_key or str(j.get("who") or "").lower().startswith(member_key + ".")]
+    lines = [f"{manager} hands {member_disp}'s work to you (`msg takeover`). Take each item on, or tell {manager} what you cannot."]
+    lines.append("")
+    lines.append("Tasks now yours:" if tasks else "Tasks: none open.")
+    lines += [f"- #{t['id']} [{t['state']}] {t['title']}" for t in tasks]
+    if config.scratch_root:
+        lines.append("")
+        lines.append(f"Scratch trees under {config.scratch_root}:" if any(trees.values()) else "Scratch trees: none.")
+        lines += [f"- {new} (was {old}): check `git status` there for unlanded work" for old, new in trees["moved"]]
+        lines += [f"- {name}: still used by a queued or running job; rename it to {succ_disp}{name[len(member_key):]} once that ends"
+                  for name in trees["busy"]]
+        lines += [f"- {name}: not moved ({why})" for name, why in trees["failed"]]
+    if jobs:
+        lines.append("")
+        lines.append(f"Jobs of {member_disp} still queued or running (their results go to {member_disp}; ask {manager} or read `queue show <id>`):")
+        lines += [f"- {j['id']} {j.get('label') or ''}".rstrip() for j in jobs]
+    lines.append("")
+    lines.append(f"Context: `msg digest --since 24h` and `msg search {member_disp}`.")
+    sent = store.send_message(topic=topic, sender=manager, to=[succ_disp], cc=[member_disp], kind="handover",
+                              subject=f"Takeover: {member_disp}'s work is yours", body="\n".join(lines))
+    return {"member": member_disp, "successor": succ_disp, "tasks": [t["id"] for t in tasks], "trees": trees,
+            "jobs": [j["id"] for j in jobs], "message_id": sent.get("id")}
 
 
 def _one_topic(topics: list[str], what: str) -> str:
@@ -278,6 +325,11 @@ def build_parser() -> StrictParser:
     pst.add_argument("text", nargs="+")
     pst.add_argument("--free", type=int, metavar="N",
                      help="how much more work you could take now (e.g. unused sub-agent slots); 0: none")
+
+    # takeover
+    pto = sub.add_parser("takeover", help="manager: hand a member's open tasks and scratch trees to a successor")
+    pto.add_argument("member")
+    pto.add_argument("--to", required=True, dest="successor", help="the member who takes the work on")
 
     # standby
     psb = sub.add_parser("standby", help="manager: no work for a member's spare capacity now (clears its alert)")
@@ -589,6 +641,22 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if "free" in res:
                     cap = f" [free {res['free']}{', standing by' if res.get('standby') else ''}]"
                 print(f"status {res['agent']}:{cap} {res['status']}")
+            return 0
+
+        if cmd == "takeover":
+            agent, topics, _, role = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=True
+            )
+            if role != "manager":
+                raise UsageError("only a manager hands a member's work on")
+            topic = _one_topic(topics, "handing work on")
+            res = _takeover(store, config, topic=topic, manager=agent or "", member=args.member, successor=args.successor)
+            if args.json:
+                _emit_json(res)
+            else:
+                print(f"{res['successor']} takes over from {res['member']}: {len(res['tasks'])} tasks, "
+                      f"{len(res['trees']['moved'])} trees moved, {len(res['trees']['busy'])} in use, "
+                      f"{len(res['trees']['failed'])} failed; told in #{res['message_id']}")
             return 0
 
         if cmd == "standby":
@@ -984,7 +1052,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                         ag = ag[: name_w - 1] + "~"
                     print(
                         f"{ag:<{name_w}} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
-                        f"{tag:<{tag_w}}  {format_status(r, now_ts())}"
+                        f"{tag:<{tag_w}}  {format_status(r, now_ts(), config.timezone)}"
                     )
             return 0
 

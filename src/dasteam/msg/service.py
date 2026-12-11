@@ -53,10 +53,19 @@ def capacity_tag(row: dict[str, Any]) -> str:
     return f"[free {free}] " if free else ""
 
 
-def format_status(row: dict[str, Any], now: float) -> str:
+def down_tag(row: dict[str, Any], tz: str | None = None) -> str:
+    """A roster row's outage (`[down: usage limit, resets 15:00 PST] `, see `session_outage`), or
+    nothing."""
+    if not row.get("down"):
+        return ""
+    until = row.get("down_until")
+    return f"[down: {row['down']}" + (f", resets {fmt_ts(float(until), tz, include_date=False)}" if until else "") + "] "
+
+
+def format_status(row: dict[str, Any], now: float, tz: str | None = None) -> str:
     """A roster row's status line, marked `[>= NNm]` once it is stale (see STALE_STATUS_S) and
-    led by its spare capacity (`capacity_tag`)."""
-    status = capacity_tag(row) + str(row.get("status") or "")
+    led by its outage (`down_tag`) and spare capacity (`capacity_tag`)."""
+    status = down_tag(row, tz) + capacity_tag(row) + str(row.get("status") or "")
     mins = stale_status_minutes(row, now)
     return status if mins is None else f"[>= {mins}m] {status}"
 

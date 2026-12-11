@@ -9,13 +9,18 @@ from typing import Any
 
 from .. import scratch
 from ..adapters.subagent_hook import keyed_by_subagent_id
+from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
-from ..util import StoreBusy, UsageError, fmt_age, now_ts
+from ..util import StoreBusy, UsageError, fmt_age, fmt_ts, now_ts
 from .github import GitHubWatcher
 
+
+# How long after a usage limit's reset a member still stopped is reported again: the time it
+# takes someone who saw the first alert to continue it.
+DOWN_RESET_GRACE_S = 600.0
 
 # Alerts reporting an event rather than a condition: nothing clears them, so they are resolved
 # once this old (minutes). `[monitor.alert_ttl_minutes]` in config.toml overrides or adds kinds.
@@ -88,6 +93,48 @@ class TeamMonitor:
         ttl = dict(EVENT_ALERT_TTL_MIN)
         ttl.update({str(k): float(v) for k, v in (config.monitor.get("alert_ttl_minutes") or {}).items()})
         self.alert_ttl_s = {k: v * 60.0 for k, v in ttl.items() if v > 0}  # 0: kept until resolved by hand
+
+    def _down_detail(self, m: dict[str, Any], out: dict[str, Any], reset_passed: bool) -> str:
+        """What a `member_down` alert says: the failure, what the member holds, what to do."""
+        agent, key = m["agent"], m["agent_key"]
+        until = out.get("until")
+        head = f"{agent} is down: {out['cause']}"
+        if until:
+            head += f" (resets {fmt_ts(float(until), self.config.timezone)})"
+        tasks = self.store.list_tasks(owner=key, states=["open"])
+        jobs = [j for j in self.store.list_jobs(active_only=True, limit=500)
+                if str(j.get("who") or "").lower() == key or str(j.get("who") or "").lower().startswith(key + ".")]
+        trees = scratch.owned(self.store, self.config.scratch_root, key) if self.config.scratch_root else []
+        held = [part for part in (
+            ("tasks " + ", ".join(f"#{t['id']}" for t in tasks)) if tasks else "",
+            ("jobs " + ", ".join(str(j["id"]) for j in jobs)) if jobs else "",
+            ("scratch trees " + scratch.listing(trees)) if trees else "",
+        ) if part]
+        holds = "It holds " + "; ".join(held) + "." if held else "It holds no open task, job or scratch tree."
+        takeover = f"`msg takeover {agent} --to <successor>`"
+        if reset_passed:
+            todo = (f"The limit reset and {agent} is still stopped: ask the owner to continue it in its "
+                    f"terminal, or hand its work on with {takeover}.")
+        elif until:
+            todo = (f"It does not resume by itself: once the limit resets, the owner continues it in its "
+                    f"terminal. For a longer outage, hand its work on with {takeover}.")
+        else:
+            todo = (f"It needs the owner to continue, log in, or move it to another model or CLI in its "
+                    f"terminal; meanwhile hand its work on with {takeover} if it cannot wait.")
+        return f"{head}. {holds} {todo}"
+
+    @staticmethod
+    def _down_owner(m: dict[str, Any], everyone: list[dict[str, Any]], down: set[str]) -> str | None:
+        """Who answers a `member_down` alert first: the team's managers (None) unless the member
+        down is a manager, then a live architect of its team who is not down himself."""
+        if m.get("role") != "manager":
+            return None
+        teams = set(m.get("topics") or [])
+        for r in everyone:
+            if (r.get("role") == "architect" and not r.get("parent") and r["state"] in LIVE_STATES
+                    and r["agent_key"] not in down and teams & set(r.get("topics") or [])):
+                return str(r["agent"])
+        return None
 
     def _emit_alert(
         self,
@@ -321,6 +368,41 @@ class TeamMonitor:
                     except Exception as e:
                         print(f"dasteam monitor: could not tell {parent} about {sub['agent']}: {e}", file=sys.stderr, flush=True)
 
+        # 3c2. Members down: a member's CLI stopped on a failure it does not recover from by
+        # itself (a usage limit, an expired login, the API unavailable), read from the end of its
+        # transcript (`session_outage`) and recorded on its session for the roster. Tells the
+        # team's managers what it holds; once a known reset time has passed and it is still
+        # stopped, tells them again (a new alert): someone has to continue it in its terminal.
+        down_keys: set[str] = set()
+        down_members: set[str] = set()
+        for m in everyone:
+            if m.get("parent") or m["state"] in ("done", "retired") or not m.get("transcript_path") or not m.get("session_id"):
+                continue
+            out = session_outage(str(m.get("cli") or ""), str(m["transcript_path"]))
+            was = (m.get("down"), m.get("down_until"))
+            now_down = (out["cause"], out.get("until")) if out else (None, None)
+            if now_down != was:
+                self.store.set_session_down(session_id=m["session_id"], cause=now_down[0], until=now_down[1],
+                                            at=out.get("at") if out else None)
+            if not out:
+                continue
+            key = m["agent_key"]
+            down_members.add(key)
+            until = out.get("until")
+            reset_passed = until is not None and ts >= float(until) + DOWN_RESET_GRACE_S
+            dedup = f"member_down:{key}:{out['cause']}:{int(until or 0)}:{'reset' if reset_passed else 'down'}"
+            down_keys.add(dedup)
+            fired.append(
+                self._emit_alert(
+                    kind="member_down",
+                    dedup_key=dedup,
+                    detail=self._down_detail(m, out, reset_passed),
+                    teams=m["topics"],
+                    agent=key,
+                    owner=self._down_owner(m, everyone, down_members),
+                )
+            )
+
         # 3d. Idle members: no activity, no status change, no running job (their own or a
         # sub-agent's) and no live sub-agent for member_idle_s, unless a manager told them to
         # stand by (`msg standby`). Tells their team's managers.
@@ -331,7 +413,8 @@ class TeamMonitor:
                 if r.get("parent") and r["state"] not in ("done", "retired") and float(r["age_s"]) < 600
             }
             for m in everyone:
-                if m.get("parent") or m["state"] in ("done", "retired") or m.get("role") == "manager" or m.get("standby"):
+                if (m.get("parent") or m["state"] in ("done", "retired") or m.get("role") == "manager"
+                        or m.get("standby") or m["agent_key"] in down_members):
                     continue
                 key = m["agent_key"]
                 last = max(float(m.get("last_turn_at") or 0.0), float(m.get("status_at") or 0.0))
@@ -483,6 +566,8 @@ class TeamMonitor:
             elif akind == "member_idle" and open_a.get("dedup_key") not in idle_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "member_capacity" and open_a.get("dedup_key") not in capacity_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "member_down" and open_a.get("dedup_key") not in down_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "member_unresponsive" and open_a.get("dedup_key") not in unresp_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])

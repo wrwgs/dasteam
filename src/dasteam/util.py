@@ -24,6 +24,8 @@ DURATION_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([smhd]?)\s*$", re.IGNORECASE)
 VALID_PRIORITIES = ("urgent", "normal", "fyi")
 VALID_QUEUE_PRIOS = ("high", "medium", "low")
 VALID_TASK_STATES = ("backlog", "assigned", "acked", "in_progress", "blocked", "done", "cancelled")
+# A task its owner still has to finish.
+OPEN_TASK_STATES = ("assigned", "acked", "in_progress", "blocked")
 VALID_TASK_KINDS = ("task", "bug", "feature", "chore")
 # Team roles. Only `manager` behaves differently (other teams' mail, manager wakes); the rest
 # say what a member does and behave like `member`.
