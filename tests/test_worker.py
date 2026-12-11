@@ -255,8 +255,26 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             now=110.0,
             workers=[local, remote],
         )
-        self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_ok", "ok1")])
+        # The exclusive shard sees the remote worker's running shard, and while it waits the
+        # queue drains: nothing else starts on any worker.
+        self.assertEqual(res.starts, [])
         self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
+        self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "drain-for-exclusive")
+        self.assertEqual(res.blocked_reasons[("j_ok", "ok1")], "drain-for-exclusive")
+        # Without it, the write lock held on the remote worker still blocks globally.
+        res = plan(
+            jobs=jobs[1:],
+            running=[remote_running],
+            cores_effective=16.0,
+            outside_busy_cores=0.0,
+            mem_headroom_gib=24.0,
+            accounts=Accounts(),
+            history=History(),
+            cfg=cfg,
+            now=110.0,
+            workers=[local, remote],
+        )
+        self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_ok", "ok1")])
         self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "writes")
 
     def test_local_backpressure_and_build_aged_hold_do_not_stall_remote_tasks(self) -> None:

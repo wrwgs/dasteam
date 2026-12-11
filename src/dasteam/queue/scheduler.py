@@ -8,6 +8,8 @@ Core invariants:
 - Starvation aging, priority-scoped aged holds (never blocking higher priority), EASY shadow-time
   backfilling on unclamped deficits, and per-tick start pacing
 - Job-cap draining (higher class waiting stops lower class from starting new shards)
+- Exclusive draining (an approved exclusive shard waiting stops its own and lower classes from
+  starting new shards, so the machine empties for it)
 - Write-set conflict locking + named resource pools (including `exclusive`, whose shards wait for
   an architect's approval while their job's `approval` is `pending`)
 - Priority-aware memory pressure victim selection & per-shard runaway cap
@@ -782,6 +784,22 @@ def plan(
 
     if not candidates:
         return res
+
+    # Exclusive drain: an approved exclusive shard runs only on an empty machine, so while one
+    # waits nothing of its own class or a lower one starts; otherwise a busy queue never empties
+    # and the shard waits forever. A strictly higher class still starts. Only when some worker
+    # may run exclusive shards at all, else the drain would never end.
+    if any(w.allow_exclusive for w in worker_states):
+        excl = [c for c in candidates if (c.spec.get("pools") or {}).get("exclusive", 0) > 0]
+        if excl:
+            lead = min(excl, key=lambda c: (PRIO_RANK[c.prio], c.ready_at))
+            kept: list[CandidateShard] = []
+            for c in candidates:
+                if c is lead or PRIO_RANK[c.prio] < PRIO_RANK[lead.prio]:
+                    kept.append(c)
+                else:
+                    res.blocked_reasons[(c.job_id, c.shard_id)] = "drain-for-exclusive"
+            candidates = kept
 
     # Stage 1: Job-cap & class draining (global)
     pool_cands, stage1_blocked = _stage1_jobcap_filter(candidates, running, cfg)

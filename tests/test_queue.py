@@ -664,11 +664,12 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertLess(pr3.mem_room_raw_gib, 0.0)
 
         # Start pacing: max_starts_per_tick limits launches per tick and marks unblocked remainders `pace`
-        # without overwriting real blockers (e.g., `pool:exclusive` or `writes`).
+        # without overwriting real blockers (here an exclusive job still awaiting approval; an
+        # approved one would drain the queue instead, see the exclusive-pool test).
         many = [_mk_job(f"j{i}", "medium", 1, age=10, expected_s=30.0) for i in range(6)]
         excl_blocked = {
             "id": "jexcl", "who": "jexcl", "team": "default", "prio": "high", "state": "queued",
-            "created_at": now - 10, "cancel_requested": False, "cancel_shards": [],
+            "created_at": now - 10, "cancel_requested": False, "cancel_shards": [], "approval": "pending",
             "manifest": {"shards": [{
                 "id": "s1", "cores": 1, "expected_s": 30.0, "writes": [], "pools": {"exclusive": 1},
                 "key_exact": "k|jexcl", "key_family": "k|jexcl",
@@ -687,7 +688,7 @@ class TestSchedulerPolicies(unittest.TestCase):
                                  mem_headroom_gib=128, queue_mem_room_gib=room, accounts=Accounts(),
                                  history=History([]), cfg=QueueConfig(), now=now)
                 self.assertEqual(len(automatic.starts), expected)
-        self.assertEqual(pr4.blocked_reasons[("jexcl", "s1")], "pool:exclusive")  # not clobbered by pace
+        self.assertEqual(pr4.blocked_reasons[("jexcl", "s1")], "approval")  # not clobbered by pace
         self.assertEqual(list(pr4.blocked_reasons.values()).count("pace"), 2)
 
     def test_priority_aware_victim_selection_prefers_idempotent_and_low_prio(self) -> None:
@@ -763,6 +764,28 @@ class TestSchedulerPolicies(unittest.TestCase):
         )
         self.assertEqual([s.job_id for s in pr3.starts], ["j-small"])
         self.assertEqual(pr3.blocked_reasons[("j-excl", "s1")], "approval")
+
+        # An approved exclusive shard drains the queue: on a busy machine nothing of its class
+        # or a lower one starts beside the running shard, so the machine empties for it.
+        j_med_excl = _mk_job("j-mexcl", "alice", "medium", pools={"exclusive": 1})
+        pr4 = plan(
+            jobs=[j_med_excl, _mk_job("j-small", "bob", "medium"), _mk_job("j-low", "bob", "low"),
+                  _mk_job("j-high", "carol", "high")],
+            running=running, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=32.0,
+            accounts=accts, history=hist, cfg=QueueConfig(job_cap=8, target_cpu=1.0, mem_reserve_gib=4.0,
+                                                          pools={"exclusive": 1}), now=now,
+        )
+        self.assertEqual([s.job_id for s in pr4.starts], ["j-high"])  # a higher class still starts
+        self.assertEqual(pr4.blocked_reasons[("j-mexcl", "s1")], "pool:exclusive")
+        self.assertEqual(pr4.blocked_reasons[("j-small", "s1")], "drain-for-exclusive")
+        self.assertEqual(pr4.blocked_reasons[("j-low", "s1")], "drain-for-exclusive")
+        # Once the machine is empty the exclusive shard starts, and alone.
+        pr5 = plan(
+            jobs=[j_med_excl, _mk_job("j-small", "bob", "medium")], running=[], cores_effective=8.0,
+            outside_busy_cores=0.0, mem_headroom_gib=32.0, accounts=accts, history=hist, cfg=cfg, now=now,
+        )
+        self.assertEqual([s.job_id for s in pr5.starts], ["j-mexcl"])
+        self.assertEqual(pr5.blocked_reasons[("j-small", "s1")], "drain-for-exclusive")
 
 
 class TestLiveDispatcherAndRunner(unittest.TestCase):
