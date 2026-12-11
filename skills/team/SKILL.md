@@ -62,3 +62,4 @@ Do not wait for anyone's confirmation to retire.
 - **Developer:** implement, diagnose, and submit builds/tests via the [queue skill](../queue/SKILL.md). Deliver verified patches to the manager or reviewer.
 - **Reviewer:** review what you are assigned; answer with findings or a clear pass.
 - **Operator:** run assigned checks via `queue`, report failures and causes to the requester, and retire.
+- **Validation trains** (several members' changes tested together on one tree; who decides what boards): [trains](references/trains.md).

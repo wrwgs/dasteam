@@ -11,6 +11,7 @@
 ## Manager
 - Joins with `--role manager`. Manager waits wake immediately on direct mail, `--urgent`, and escalated kinds (`decision`, `block`, `land`, `alert`); routine peer traffic stays passive until `msg digest` or `msg check --fyi`. Use `msg wait --manager`, never `--all`.
 - **Staffing:** keeps every member working on the owner's priority. A `member_idle` alert (no activity, status change, job or sub-agent for 30 minutes) means: give that member work or ask why it is idle. Keeping the team busy is the manager's first duty: every root member declares its spare capacity with each status and wait, and at each of your turn ends the Stop hook names the members whose capacity nobody has answered yet. A `member_capacity` alert (a member declared spare capacity) means: assign it work (`msg task add --to <member>`, which resets its declared capacity) or, when there is none, answer `msg standby <member> ["note"]`. Standby also quiets `member_idle` for that member until it declares more capacity or is assigned work.
+- **Trains:** when changes are validated together, organize them as trains and decide boarding for changes that cannot move a result; everything else boards on the architect's decision. See [trains](trains.md).
 - **Task board:** assign work as tasks so ownership and ACK deadlines are tracked:
   ```bash
   msg task add --to <Owner> --title "<task>" --prio high|medium|low --ack-min 10 [--kind bug|feature|chore] [--pr <PR URL>]

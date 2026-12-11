@@ -47,6 +47,16 @@ Route every non-trivial build, test suite, benchmark, or verification run throug
 - **Memory:** learned from measured private footprint (shell wrappers are unwrapped automatically; set `"profile": "<name>"` or `--profile` to group custom commands). If you know a shard needs less than history suggests, declare it (`--mem <GiB>`, manifest `mem_gib`): admission uses the lower of the two. Growing past it is allowed; under host/queue pressure an `idempotent` shard is re-queued cleanly instead of failing, while per-shard runaway caps (24 GiB) always fail. Do not declare memory you have not measured.
 - Exclusive shards (`"pools": {"exclusive": 1}`) stop the whole machine, so they are rare: wall time is seldom the goal, and A/B comparisons interleaved in one job need no quiet machine. One needs a reason (`--exclusive "<why>"` on `queue run`/`submit`) and waits (`wait=approval`) until an architect of the job's team runs `queue approve <job>` (or `queue deny <job> "<reason>"`, which cancels it). Never place the queue on `HOLD` without owner approval.
 
+## Trains
+A validation train (see the team skill, `references/trains.md`) is a set of queue jobs on one tree. Resource rules for it:
+
+- **Snapshot the tree per departure.** Jobs of one departure run against a fixed commit in their own scratch tree, never against a tree someone is still composing. The report names that commit.
+- **Separate composing from measuring.** One operator applies changes and runs each step's own controls; another runs the departure's suites and prepares the tables. Neither waits on the other's jobs.
+- **Normal priority, short shards.** A train is routine work: default priority, split as finely as it divides. `high` needs the architect's yes like any other job.
+- **Submit under the operator's name** (`--who`), so results are mailed to the operator who reports the departure; the report, not the job mail, goes to the authors.
+- **Bisecting a red control** is one job per candidate commit, submitted together; do not walk the commits one job at a time.
+- **Comparing two trees** (a candidate against its parent) needs both sides captured by the same runner in the same way; record the runner and its definition of "equal" with the result.
+
 ## 2. Work outside `queue` (portable macOS + Linux)
 - Size concurrency via the portable 1-line helper instead of manual `vmstat`/`free` parsing:
   ```bash
