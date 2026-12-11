@@ -109,7 +109,8 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 .sbar { display: flex; width: 54px; height: 6px; background: var(--free); border-radius: 3px; overflow: hidden; }
 .sbar .done { background: var(--green); } .sbar .run { background: var(--accent); }
 .pn { font-family: var(--mono); font-size: 10px; color: var(--accent); }
-.waits { display: inline-block; color: var(--yellow); background: color-mix(in srgb, var(--yellow) 16%, transparent); font-family: var(--mono); font-size: 13px; font-weight: 700; line-height: 1.25; border-radius: 4px; padding: 0 5px; margin-right: 6px; vertical-align: baseline; }
+table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var(--yellow); white-space: nowrap; vertical-align: top; }
+.jstate .run { color: var(--green); }
 .wtag { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 5px; vertical-align: baseline; white-space: nowrap; }
 .workersbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--hover) 55%, transparent); }
 .workersbar[hidden] { display: none; }
@@ -389,9 +390,10 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
   .sbar { width: 76px; height: 8px; border-radius: 4px; }
   .pn { font-size: 13.5px; }
   .shardcell .sub { padding-left: 0; margin-top: 0; font-size: 13.5px; color: var(--muted); }
-  table.jobs tr.joblabel { display: block; padding: 2px 14px 12px; }
-  table.jobs tr.joblabel td:first-child { display: none; }
-  table.jobs tr.joblabel td.wrap { display: block; font-size: 15px; line-height: 1.4; }
+  table.jobs tr.joblabel { display: flex; align-items: baseline; gap: 8px; padding: 2px 14px 12px; }
+  table.jobs tr.joblabel td.jstate { display: block; padding: 0; font-size: 20px; }
+  table.jobs tr.joblabel td.jstate:empty { display: none; }
+  table.jobs tr.joblabel td.wrap { display: block; flex: 1; padding: 0; font-size: 15px; line-height: 1.4; }
   table.jobs tr.detail { display: block; }
   table.jobs tr.detail td { display: block; padding: 10px 14px 12px; font-size: 14px; }
   .shards { grid-template-columns: 1fr; gap: 6px; font-size: 14px; margin-top: 6px; }
@@ -831,12 +833,10 @@ function renderJobs(s) {
           j.running ? el("span", { class: "pn", text: "p" + j.running }) : null),
         el("div", { class: "sub", text: `${j.done}/${j.shards.length}` })),
       el("td", { class: "who" }, j.who, jobWorkerBadge(j))));
-    // The label underneath, small, from the memory column on.
-    rows.push(el("tr", { class: "click joblabel", onclick: toggle }, el("td", {}),
-      el("td", { colspan: 5, class: "wrap" },
-        j.waits && j.waits.length ? el("span", { class: "waits", title: "waits for: " + j.waits.map(w => w.words).join(", "),
-          text: [...new Set(j.waits.map(w => w.glyph))].join("") }) : null,
-        el("span", { card: jcard, text: j.label }))));
+    // Underneath: under CPU, what the job is doing (running, and what its waiting shards wait for);
+    // from the memory column on, the label, small.
+    rows.push(el("tr", { class: "click joblabel", onclick: toggle }, jobState(j),
+      el("td", { colspan: 5, class: "wrap" }, el("span", { card: jcard, text: j.label }))));
     if (open) {
       const shards = j.shards.map(sh => el("span", {},
         el("span", { class: { running: "green", failed: "red", ready: "yellow", done: "faint" }[sh.state] || "", text: sh.state.padEnd(8) }),
@@ -850,6 +850,18 @@ function renderJobs(s) {
   replace("jobs", el("table", { class: "jobs" }, rows));
 }
 
+// The job's state glyphs: 🏃 while shards run, then one glyph per reason its other shards wait;
+// hovering (tapping, on a touch screen) spells them out.
+function jobState(j) {
+  const waits = [...new Map((j.waits || []).map(w => [w.glyph, w])).values()];
+  if (!j.running && !waits.length) return el("td", { class: "jstate r" });
+  const lines = (j.running ? [["🏃", `running: ${j.running} shard${j.running > 1 ? "s" : ""}`]] : [])
+    .concat(waits.map(w => [w.glyph, "waits for " + (j.waits || []).filter(x => x.glyph === w.glyph).map(x => x.words).join(", ")]));
+  return el("td", { class: "jstate r" },
+    el("span", { card: ["jstate:" + j.id, () => el("div", { class: "hist" }, lines.map(([g, t]) => el("div", {}, el("span", { class: "num", text: g + " " }), t)))] },
+      j.running ? el("span", { class: "run", text: "🏃" }) : null,
+      waits.map(w => w.glyph).join("")));
+}
 function jobCard(j) {
   const by = {};
   for (const sh of j.shards) by[sh.state] = (by[sh.state] || 0) + 1;
