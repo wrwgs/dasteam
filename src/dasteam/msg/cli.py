@@ -276,6 +276,13 @@ def build_parser() -> StrictParser:
     # status (replaces heartbeat)
     pst = sub.add_parser("status", help="update presence status without sending mail")
     pst.add_argument("text", nargs="+")
+    pst.add_argument("--free", type=int, metavar="N",
+                     help="how much more work you could take now (e.g. unused sub-agent slots); 0: none")
+
+    # standby
+    psb = sub.add_parser("standby", help="manager: no work for a member's spare capacity now (clears its alert)")
+    psb.add_argument("member")
+    psb.add_argument("note", nargs="*", help="optional word to the member")
 
     # send
     ps = sub.add_parser("send", help="send message")
@@ -573,11 +580,38 @@ def run_cli(argv: list[str] | None = None) -> int:
                 status=" ".join(args.text),
                 session_id=sid,
                 topic=topics[0] if topics else None,
+                free=args.free,
             )
             if args.json:
                 _emit_json(res)
             else:
-                print(f"status {res['agent']}: {res['status']}")
+                cap = ""
+                if "free" in res:
+                    cap = f" [free {res['free']}{', standing by' if res.get('standby') else ''}]"
+                print(f"status {res['agent']}:{cap} {res['status']}")
+            return 0
+
+        if cmd == "standby":
+            agent, topics, _, role = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=True
+            )
+            if role != "manager":
+                raise UsageError("only a manager puts a member on standby")
+            topic = _one_topic(topics, "standing by")
+            res = store.set_standby(agent=args.member, by=agent or "")
+            note = " ".join(args.note).strip()
+            body = (
+                (note + "\n\n" if note else "")
+                + f"No work for your spare capacity now ({res['free']} free): stand by. "
+                "Declare more capacity with `msg status --free N` when you have it; new work comes as a task."
+            )
+            sent = store.send_message(topic=topic, sender=agent or "", to=[res["agent"]], kind="note",
+                                      subject="Stand by: no work for your spare capacity now", body=body)
+            res["message_id"] = sent.get("id")
+            if args.json:
+                _emit_json(res)
+            else:
+                print(f"{res['agent']} stands by (free {res['free']}); told in #{res['message_id']}")
             return 0
 
         if cmd == "send":

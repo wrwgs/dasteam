@@ -8,7 +8,7 @@
 
 ## Manager
 - Joins with `--role manager`. Manager waits wake immediately on direct mail, `--urgent`, and escalated kinds (`decision`, `block`, `land`, `alert`); routine peer traffic stays passive until `msg digest` or `msg check --fyi`. Use `msg wait --manager`, never `--all`.
-- **Staffing:** keeps every member working on the owner's priority. A `member_idle` alert (no activity, status change, job or sub-agent for 30 minutes) means: give that member work or ask why it is idle.
+- **Staffing:** keeps every member working on the owner's priority. A `member_idle` alert (no activity, status change, job or sub-agent for 30 minutes) means: give that member work or ask why it is idle. A `member_capacity` alert (a member declared spare capacity with `msg status --free <n>`) means: assign it work (`msg task add --to <member>`, which resets its declared capacity) or, when there is none, answer `msg standby <member> ["note"]`. Standby also quiets `member_idle` for that member until it declares more capacity or is assigned work.
 - **Task board:** assign work as tasks so ownership and ACK deadlines are tracked:
   ```bash
   msg task add --to <Owner> --title "<task>" --prio high|medium|low --ack-min 10 [--kind bug|feature|chore] [--pr <PR URL>]
@@ -28,7 +28,7 @@ The manager watches the queue; the architect does not. No polling loop: look at 
 - React when `dasteam monitor` wakes you:
   - `ack_overdue`, `task_stuck` (a task in progress without change for 4 hours, sent to its assigner): chase the owner or reassign.
   - `listener_dead`, `stop_hook_giveup`: get the member to re-arm its listener.
-  - `member_idle`: see Staffing.
+  - `member_idle`, `member_capacity`: see Staffing.
   - `host_low_mem`, `dispatcher_dead` (tell the owner), `service_restarted` (a shared service such as the compile cache died and was started again).
   - `shard_stalled` (a running shard used ~0 CPU for 5 minutes while holding its memory): find what it waits on, such as a hung build cache or lock, and get the owner's approval before restarting a shared service.
 - `dasteam top --once` or `dasteam alerts` gives context; `github_unavailable` there (it wakes no one) means GitHub requests are failing and polling retries by itself. The monitor removes sub-agents left registered for an hour without activity and tells their parent.

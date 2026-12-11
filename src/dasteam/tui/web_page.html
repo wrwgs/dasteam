@@ -176,6 +176,7 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 .task .alert-error { color: var(--red); }
 .member .status { font-size: 11.5px; line-height: 1.35; color: var(--muted); overflow-wrap: anywhere; }
 .stale { color: var(--yellow); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
+.capacity { color: var(--green); font-family: var(--mono); font-size: 11px; margin-right: 4px; }
 .warm { color: var(--green); } .cold { color: var(--faint); }
 .topic { font-size: 11px; color: var(--muted); }
 
@@ -420,7 +421,7 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
   .member .rolename, .member .cli, .member .age { font-size: 13.5px; }
   .state i { width: 10px; height: 10px; }
   .member .status { font-size: 15px; line-height: 1.45; margin-top: 4px; }
-  .stale { font-size: 13.5px; }
+  .stale, .capacity { font-size: 13.5px; }
 
   /* Tasks & Alerts: card-style rows with full-width title and status. */
   .tasklist { padding: 8px 14px 12px; }
@@ -914,8 +915,10 @@ function memberEntry(r) {
       el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model ? "\n" + r.model : "") },
         r.cli + (r.model ? "/" + shortModel(r.model) : "")),
       el("span", { class: "num faint age", title: "last seen", text: age(r.age_s) })),
-    r.status || r.stale_min != null ? el("div", { class: "status" },
+    r.status || r.stale_min != null || r.free || r.standby ? el("div", { class: "status" },
       r.stale_min != null ? el("span", { class: "stale", title: "status older than the work", text: `≥${r.stale_min}m` }) : null,
+      r.free || r.standby ? el("span", { class: "capacity", title: r.standby ? `standing by (${r.standby_by || "manager"}: no work now)` : "could take more work",
+        text: r.standby ? (r.free ? `free ${r.free}, standby` : "standby") : `free ${r.free}` }) : null,
       r.status || "") : null);
 }
 // The roster as a tree: team, its members (by role, then name), their sub-agents.

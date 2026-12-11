@@ -12,7 +12,7 @@ from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..config import DasteamConfig
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..store.client import RemoteStore
-from ..store.db import LocalStore
+from ..store.db import LIVE_STATES, LocalStore
 from ..util import StoreBusy, UsageError, fmt_age, now_ts
 from .github import GitHubWatcher
 
@@ -322,7 +322,8 @@ class TeamMonitor:
                         print(f"dasteam monitor: could not tell {parent} about {sub['agent']}: {e}", file=sys.stderr, flush=True)
 
         # 3d. Idle members: no activity, no status change, no running job (their own or a
-        # sub-agent's) and no live sub-agent for member_idle_s. Tells their team's managers.
+        # sub-agent's) and no live sub-agent for member_idle_s, unless a manager told them to
+        # stand by (`msg standby`). Tells their team's managers.
         idle_keys: set[str] = set()
         if self.member_idle_s > 0:
             live_subs = {
@@ -330,7 +331,7 @@ class TeamMonitor:
                 if r.get("parent") and r["state"] not in ("done", "retired") and float(r["age_s"]) < 600
             }
             for m in everyone:
-                if m.get("parent") or m["state"] in ("done", "retired") or m.get("role") == "manager":
+                if m.get("parent") or m["state"] in ("done", "retired") or m.get("role") == "manager" or m.get("standby"):
                     continue
                 key = m["agent_key"]
                 last = max(float(m.get("last_turn_at") or 0.0), float(m.get("status_at") or 0.0))
@@ -352,6 +353,33 @@ class TeamMonitor:
                         agent=key,
                     )
                 )
+
+        # 3d1. Spare capacity: a member says it could take more work (`msg status --free N`) and
+        # no manager has answered, by assigning it work or telling it to stand by. Tells their
+        # team's managers; escalates like any open alert. A new count is a new alert.
+        capacity_keys: set[str] = set()
+        for m in everyone:
+            if m.get("parent") or m["state"] not in LIVE_STATES or m.get("role") == "manager":
+                continue
+            free = int(m.get("free") or 0)
+            if free <= 0 or m.get("standby"):
+                continue
+            key = m["agent_key"]
+            dedup = f"member_capacity:{key}:{free}"
+            capacity_keys.add(dedup)
+            fired.append(
+                self._emit_alert(
+                    kind="member_capacity",
+                    dedup_key=dedup,
+                    detail=(
+                        f"{m['agent']} could take {free} more work item{'s' if free != 1 else ''} "
+                        f"(status: {m['status']}). Assign work (`msg task add --to {m['agent']}`) or "
+                        f"answer `msg standby {m['agent']}`."
+                    ),
+                    teams=m["topics"],
+                    agent=key,
+                )
+            )
 
         # 3d2. Unresponsive members: repeated background `msg wait` deliveries with no turn end,
         # reply, ack, check, or status update (e.g. a session stuck in a runaway tool loop).
@@ -453,6 +481,8 @@ class TeamMonitor:
             elif akind == "shard_stalled" and open_a.get("dedup_key") not in stalled_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "member_idle" and open_a.get("dedup_key") not in idle_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif akind == "member_capacity" and open_a.get("dedup_key") not in capacity_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "member_unresponsive" and open_a.get("dedup_key") not in unresp_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
