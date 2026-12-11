@@ -44,7 +44,7 @@ class TestRecovery(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if k != "DASTEAM_URL"}
         msg = Path(__file__).resolve().parents[1] / "bin" / "msg"
         proc = subprocess.Popen([msg, "wait", "--home", str(self.cfg.home), "--as", "Root",
-                                 "--session", "s", "--topic", "test"], env=env,
+                                 "--session", "s", "--topic", "test", "--free", "0"], env=env,
                                 stdout=subprocess.DEVNULL)
         self.addCleanup(proc.wait)
         self.addCleanup(proc.kill)

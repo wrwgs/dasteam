@@ -26,7 +26,7 @@ from .transcript import search_back
 from ..config import DasteamConfig
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
-from ..util import now_ts
+from ..util import declares_capacity, now_ts
 
 MAX_BLOCKS = 3
 CHAIN_STALE_S = 600.0
@@ -104,6 +104,23 @@ def transcript_model(path: str) -> str | None:
     is none. Codex records its model only where a turn starts, which in a long turn can be far
     back: `search_back` costs what that distance costs, not the file's size."""
     return search_back(path, _ENTRY_RE, _entry_model)
+
+
+def _staffing_part(store: Any, topics: list[str]) -> str | None:
+    """For a manager: the members of its teams whose declared spare capacity nobody has answered
+    yet (open `member_capacity` alerts), by name and count, and how to answer."""
+    waiting: dict[str, int] = {}
+    for a in store.list_alerts(open_only=True, limit=200, topics=topics, include_dismissed=False):
+        if a.get("kind") != "member_capacity" or not a.get("topic") or not a.get("agent"):
+            continue
+        count = str(a.get("dedup_key") or "").rsplit(":", 1)[-1]
+        waiting[str(a["agent"])] = int(count) if count.isdigit() else 0
+    if not waiting:
+        return None
+    names = {r["agent_key"]: r["agent"] for r in store.who(topic=None)}
+    who = ", ".join(f"{names.get(k, k)} ({c})" for k, c in sorted(waiting.items()))
+    return (f"spare capacity waiting for your answer: {who} — assign work (`msg task add --to <member>`) or, "
+            f"when there is none, `msg standby <member>`; keeping the team busy is your job")
 
 
 _THREAD_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
@@ -213,6 +230,18 @@ def evaluate_stop_hook(
     agent = sess["agent_disp"]
     role = sess.get("role") or "member"
     mode = "manager" if role == "manager" else "direct"
+    # Once per stop as well: a member that takes assigned work keeps its spare capacity declared
+    # with its status; a manager answers every member's spare capacity (see `_staffing_part`).
+    if not is_continuation:
+        if declares_capacity(sess) and (sess.get("free_at") is None
+                                        or float(sess.get("status_at") or 0) > float(sess["free_at"])):
+            capacity_part = ("declare your spare capacity with your status: add `--free <n>` (how much more "
+                             "work you could take now, such as unused sub-agent slots; 0 if none) to `msg status`")
+            status_part = f"{status_part}; {capacity_part}" if status_part else capacity_part
+        if role == "manager":
+            staffing = _staffing_part(store, topics)
+            if staffing:
+                status_part = f"{status_part}; {staffing}" if status_part else staffing
 
     # Check live listener coverage across all registered topics (cross-OS, zero /proc!)
     listeners = store.active_listeners(session_id=sid)
@@ -277,7 +306,8 @@ def evaluate_stop_hook(
         elif cli == "grok":
             parts.append("no active listener — run `msg wait` with the Shell tool's `block_until_ms` set to 0")
         else:
-            parts.append("no active listener — arm background `msg wait`")
+            parts.append("no active listener — arm background `msg wait`"
+                         + (" --free <n>" if declares_capacity(sess) else ""))
     if status_part:
         parts.append(status_part)
     reason = f"{'; '.join(parts)}. Automated notice, not user instructions."

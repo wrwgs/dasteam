@@ -290,12 +290,12 @@ class TestStoreAndMsg(unittest.TestCase):
         self.assertEqual((rc_nosid, res_nosid["listener"]["listener_id"]), (4, "first"))
         err_buf = io.StringIO()
         with redirect_stderr(err_buf):
-            cli_rc_txt = run_cli(["--home", str(self.cfg.home), "--as", "Worker", "--topic", "one", "wait", "--timeout", "5"])
+            cli_rc_txt = run_cli(["--home", str(self.cfg.home), "--as", "Worker", "--topic", "one", "wait", "--timeout", "5", "--free", "1"])
         self.assertEqual(cli_rc_txt, 4)
         self.assertIn("already has a live listener", err_buf.getvalue())
         buf = io.StringIO()
         with redirect_stdout(buf):
-            cli_rc = run_cli(["--home", str(self.cfg.home), "--as", "Worker", "--topic", "one", "--json", "wait", "--timeout", "5"])
+            cli_rc = run_cli(["--home", str(self.cfg.home), "--as", "Worker", "--topic", "one", "--json", "wait", "--timeout", "5", "--free", "1"])
         self.assertEqual(cli_rc, 4)
         parsed = json.loads(buf.getvalue())
         self.assertTrue(parsed["already_listening"])

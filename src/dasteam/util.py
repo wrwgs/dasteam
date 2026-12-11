@@ -10,6 +10,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from zoneinfo import ZoneInfo
 
 EX_USAGE = 64
@@ -30,6 +31,15 @@ VALID_TASK_KINDS = ("task", "bug", "feature", "chore")
 # Team roles. Only `manager` behaves differently (other teams' mail, manager wakes); the rest
 # say what a member does and behave like `member`.
 VALID_ROLES = ("member", "manager", "architect", "developer", "reviewer", "operator")
+# Roles that staff others rather than take assigned work: they declare no spare capacity.
+STAFFING_ROLES = ("manager", "architect")
+
+
+def declares_capacity(session: dict[str, Any]) -> bool:
+    """Whether the member of `session` keeps its spare capacity declared (`msg wait --free`,
+    `msg status --free`): a top-level member that takes assigned work."""
+    return not session.get("parent_agent") and "." not in str(session.get("agent") or "") and (
+        (session.get("role") or "member") not in STAFFING_ROLES)
 ESCALATED_KINDS = frozenset({"decision", "block", "land", "alert", "escalate"})
 
 

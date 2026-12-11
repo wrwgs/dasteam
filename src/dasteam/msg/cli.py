@@ -29,6 +29,7 @@ from ..util import (
     fmt_age,
     fmt_ts,
     now_ts,
+    declares_capacity,
     parse_duration,
     validate_agent,
 )
@@ -378,6 +379,9 @@ def build_parser() -> StrictParser:
     pw.add_argument("--all", action="store_true", help="receive all topic traffic")
     pw.add_argument("--wake-all", action="store_true", help="disable cold-context deferral")
     pw.add_argument("--headlines", action="store_true", help="print 1-line headlines only")
+    pw.add_argument("--free", type=int, metavar="N",
+                    help="how much more work you could take now (e.g. unused sub-agent slots); 0: none. "
+                         "Required for members that take assigned work")
 
     # unread
     pu = sub.add_parser("unread", help="read-only unread probe")
@@ -816,6 +820,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                 store, config, args, require_agent=True, require_topic=True
             )
             mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+            sess = store.get_session(session_id=sid) if sid else None
+            if args.free is None and sess and declares_capacity(sess):
+                raise UsageError(
+                    "a member that takes assigned work waits with its spare capacity: add --free <n> "
+                    "(how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"
+                )
+            if args.free is not None:
+                store.declare_free(agent=agent or "", free=args.free, session_id=sid)
             _warn_if_status_stale(store, agent, sid)
             rc, res = wait_for_mail(
                 store,
