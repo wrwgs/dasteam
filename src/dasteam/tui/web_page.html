@@ -119,6 +119,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wchip .wbp { color: var(--yellow); }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
+.prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
 .detail td { background: var(--hover); white-space: normal; }
 .shards { font-family: var(--mono); font-size: 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 14px; }
 
@@ -824,7 +825,7 @@ function renderJobs(s) {
       el("td", { class: "r num", title: "CPU", text: j.cpu_pct.toFixed(0) + "%" }),
       el("td", { class: "r num", title: "memory", text: gib(j.mem_gib) }),
       el("td", { class: "r num faint", title: "age", text: age(s.t - j.created_at) }),
-      el("td", {}, el("span", { class: "prio " + j.prio, title: prio[1], text: prio[0] })),
+      el("td", {}, j.approval ? exclBadge(j) : el("span", { class: "prio " + j.prio, title: prio[1], text: prio[0] })),
       el("td", { class: "shardcell", title: `${j.done} done, ${j.running} running, ${j.ready} ready of ${j.shards.length} shards` },
         el("div", { class: "barline" },
           el("span", { class: "sbar" },
@@ -850,6 +851,15 @@ function renderJobs(s) {
   replace("jobs", el("table", { class: "jobs" }, rows));
 }
 
+// An exclusive job holds the whole machine, above every priority: ◆ once an architect approved
+// it, outlined while it waits for that approval.
+function exclBadge(j) {
+  const words = j.approval === "approved"
+    ? `exclusive: holds the whole machine, above every priority (approved by ${j.approved_by || "an architect"}; submitted ${j.prio})`
+    : `exclusive, waiting for an architect's approval: will hold the whole machine (submitted ${j.prio})`;
+  return el("span", { class: "prio excl" + (j.approval === "approved" ? "" : " pending"), text: "◆",
+                      card: ["excl:" + j.id, () => el("div", { text: words })] });
+}
 // The job's state glyphs: 🔨 while build shards run, 🏃 while other shards run, then one glyph per
 // reason its other shards wait; hovering (tapping, on a touch screen) spells them out.
 function jobState(j) {
