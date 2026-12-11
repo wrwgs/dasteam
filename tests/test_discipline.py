@@ -39,6 +39,7 @@ class TestDiscipline(unittest.TestCase):
             self.store.create_topic(t)
         self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"], role="manager", status="managing")
         self.store.join_session(session_id="h-sid", agent="Hector", topics=["team-t"], role="developer", status="coding")
+        self.store.declare_free(agent="Hector", free=0, session_id="h-sid")
 
     def tearDown(self) -> None:
         self.store.close()
@@ -278,6 +279,39 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(self.capacity_alerts(), [])
         [row] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
         self.assertEqual((row["free"], row["standby"]), (0, False))
+
+    def test_root_members_wait_with_their_capacity_and_the_stop_hook_keeps_it_declared(self) -> None:
+        # msg wait: required of a root member that takes assigned work, not of a manager or a sub-agent.
+        rc, _, err = self.msg("wait", "--timeout", "0.1")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("waits with its spare capacity: add --free <n>", err)
+        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", session="p-sid")[0], EX_USAGE)
+        self.store.join_session(session_id="hs-sid", agent="Hector.scout", topics=["team-t"], status="scouting")
+        self.assertNotEqual(self.msg("--as", "Hector.scout", "wait", "--timeout", "0.1")[0], EX_USAGE)
+        self.store.leave_session(session_id="hs-sid")
+        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--free", "2")[0], EX_USAGE)
+        self.assertEqual(next(r for r in self.store.who(topic="team-t") if r["agent"] == "Hector")["free"], 2)
+
+        # Stop hook: a status newer than the declared capacity asks for it once per stop.
+        self.store.register_listener(listener_id="l", agent="Hector", topics=["team-t"], session_id="h-sid", pid=os.getpid())
+        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg))
+        self.msg("status", "reviewing #12")
+        resp = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)
+        self.assertIn("declare your spare capacity with your status: add `--free <n>`", resp["reason"])
+        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid", "stop_hook_active": True}, self.cfg))
+        self.msg("status", "--free", "1", "reviewing #12")
+        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg))
+
+        # The manager is asked to answer spare capacity nobody has answered yet, once per stop.
+        self.store.register_listener(listener_id="lp", agent="Priam", topics=["team-t"], session_id="p-sid", pid=os.getpid(), mode="manager")
+        self.monitor().check_once()
+        self.store.check_inbox(agent="Priam", topics=["team-t"], mode="manager")
+        resp = evaluate_stop_hook("claude", {"session_id": "p-sid"}, self.cfg)
+        self.assertIn("spare capacity waiting for your answer: Hector (1)", resp["reason"])
+        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "p-sid", "stop_hook_active": True}, self.cfg))
+        self.msg("standby", "Hector", session="p-sid")
+        self.store.check_inbox(agent="Priam", topics=["team-t"], mode="manager")
+        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "p-sid"}, self.cfg))
 
     def test_standby_is_the_managers_and_silences_the_idle_alert(self) -> None:
         rc, _, err = self.msg("standby", "Priam")

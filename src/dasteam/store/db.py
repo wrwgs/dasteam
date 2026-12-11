@@ -957,6 +957,23 @@ class LocalStore:
                 res["standby"] = self._apply_free(conn, agent_key=agent_key, session_id=applied_sid, free=free, ts=ts)
             return res
 
+    def declare_free(self, *, agent: str, free: int, session_id: str | None = None) -> dict[str, Any]:
+        """Record the member's spare capacity without changing its status (`msg wait --free`); see
+        `_apply_free`."""
+        agent_key, agent_disp = validate_agent(agent)
+        free = int(free)
+        if free < 0:
+            raise UsageError("--free is how much more work you could take: 0 or more")
+        if "." in agent_key:
+            raise UsageError(f"a sub-agent's spare capacity is its parent's to declare ({agent_key.split('.', 1)[0]})")
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            self._check_replaced(conn, session_id)
+            sid = session_id if session_id and conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ? AND state = 'active'", (session_id,)).fetchone() else None
+            standby = self._apply_free(conn, agent_key=agent_key, session_id=sid, free=free, ts=ts)
+        return {"agent": agent_disp, "free": free, "standby": standby}
+
     @staticmethod
     def _apply_free(conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, free: int, ts: float) -> bool:
         """Record that the member could take `free` more work items now. A manager's standby

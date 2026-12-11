@@ -223,6 +223,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
     def test_stop_hook_across_claude_codex_agy(self) -> None:
         # Register 3 sessions (claude, codex, agy) + 1 subagent
         self.store.join_session(session_id="cl-1", agent="Fable", topics=["team-t"], cli="claude")
+        self.store.declare_free(agent="Fable", free=0, session_id="cl-1")
         self.store.join_session(session_id="cx-1", agent="Astra", topics=["team-t"], cli="codex", thread_id="th-1")
         self.store.join_session(session_id="ag-1", agent="Carbon", topics=["team-t"], cli="agy")
         self.store.join_session(
