@@ -145,6 +145,7 @@ class TeamMonitor:
         teams: list[str] | None = None,
         agent: str | None = None,
         owner: str | None = None,
+        items: list[str] | None = None,
     ) -> dict[str, Any]:
         """Record an alert about `teams` (filed under the first; none: machine-wide). The first
         time it fires, wake its `owner` (else each team's managers), as resolved now (see
@@ -152,7 +153,8 @@ class TeamMonitor:
         them is there, the monitor's own manager; when nobody is, say so on stderr."""
         teams = list(dict.fromkeys(t for t in (teams or []) if t))
         alert = self.store.create_alert(kind=kind, dedup_key=dedup_key, detail=detail,
-                                        topic=teams[0] if teams else None, agent=agent, owner=owner)
+                                        topic=teams[0] if teams else None, agent=agent, owner=owner,
+                                        items=items)
         if alert.get("deduplicated"):
             return alert
         self._notify(kind, detail, teams, owner=owner)
@@ -515,7 +517,8 @@ class TeamMonitor:
                 )
 
         # 3f. Scratch trees whose owner ended (a finished sub-agent, a retired member) for
-        # scratch_grace_s: tell the member who answers for them, once per member until none is left.
+        # scratch_grace_s: tell the member who answers for them, once per member until none is left,
+        # and again when trees the alert did not cover are orphaned (a dismissal covers its trees only).
         orphan_keys: set[str] = set()
         if self.config.scratch_root:
             states = {a["agent"]: a for a in self.store.agent_states()}
@@ -542,6 +545,7 @@ class TeamMonitor:
                         teams=st["topics"],
                         agent=member,
                         owner=who,
+                        items=due,
                     )
                 )
 

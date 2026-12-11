@@ -33,7 +33,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -294,7 +294,8 @@ CREATE TABLE IF NOT EXISTS alerts (
     dismissed_at REAL,
     escalated_at REAL,
     escalations INTEGER NOT NULL DEFAULT 0,
-    owner       TEXT
+    owner       TEXT,
+    items       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_open ON alerts(resolved_at, created_at);
 
@@ -496,6 +497,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE alerts ADD COLUMN escalations INTEGER NOT NULL DEFAULT 0")
             if "owner" not in acols:
                 conn.execute("ALTER TABLE alerts ADD COLUMN owner TEXT")
+            if "items" not in acols:  # version 15
+                conn.execute("ALTER TABLE alerts ADD COLUMN items TEXT")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -2601,9 +2604,13 @@ class LocalStore:
         agent: str | None = None,
         dedup_key: str | None = None,
         owner: str | None = None,
+        items: list[str] | None = None,
     ) -> dict[str, Any]:
         """Record an alert unless one with `dedup_key` is open. `owner`: the member who answers
-        for it first (display name); escalation goes to the team's managers."""
+        for it first (display name); escalation goes to the team's managers. `items`: what the
+        alert is about (say, scratch trees); while one with the key is open, an alert that adds
+        items to those it covered replaces it (and alerts again, even after a dismissal), and one
+        with the same or fewer items is the open one."""
         ts = now_ts()
         with self._tx(write=True) as conn:
             if dedup_key:
@@ -2612,16 +2619,26 @@ class LocalStore:
                     (dedup_key,),
                 ).fetchone()
                 if existing:
-                    d = dict(existing)
-                    d["deduplicated"] = True
-                    return d
+                    d = self._alert_dict(existing)
+                    if items is None or set(items) <= set(d["items"] or []):
+                        d["deduplicated"] = True
+                        return d
+                    conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (ts, d["id"]))
             cur = conn.execute(
-                "INSERT INTO alerts(topic, agent, kind, dedup_key, detail, created_at, owner) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (topic, agent, kind, dedup_key, flatten_one_line(detail, 500), ts, owner),
+                "INSERT INTO alerts(topic, agent, kind, dedup_key, detail, created_at, owner, items) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (topic, agent, kind, dedup_key, flatten_one_line(detail, 500), ts, owner,
+                 json.dumps(sorted(set(items))) if items is not None else None),
             )
-            row = dict(conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone())
+            row = self._alert_dict(conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone())
             row["deduplicated"] = False
             return row
+
+    @staticmethod
+    def _alert_dict(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        d["items"] = json.loads(d["items"]) if d.get("items") else None
+        return d
 
     # ------------------------------------------------------------------
     # GitHub pull request watches
@@ -2781,7 +2798,7 @@ class LocalStore:
             rows = conn.execute(
                 f"SELECT * FROM alerts {where} ORDER BY created_at DESC LIMIT ?", (*params, int(limit))
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._alert_dict(r) for r in rows]
 
     def resolve_alert(self, alert_id: int) -> dict[str, Any]:
         ts = now_ts()
