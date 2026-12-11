@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
@@ -53,14 +54,70 @@ def in_use(store: Any, root: Path) -> set[str]:
     return used
 
 
-def trees_of(store: Any, root: Path, agent: str) -> list[str]:
-    """The trees under `root` that `agent` owns and no job uses (a member's include those of its
+def owned(store: Any, root: Path, agent: str) -> list[str]:
+    """The trees under `root` that `agent` owns, in use or not (a member's include those of its
     finished sub-agents, which have no session to own them any more)."""
     key = agent.lower()
     names = {a["agent"] for a in store.agent_states()} | {key}
-    found = [e for e in entries(root) if owner(e, names) == key]
+    return [e for e in entries(root) if owner(e, names) == key]
+
+
+def trees_of(store: Any, root: Path, agent: str) -> list[str]:
+    """The trees under `root` that `agent` owns (see `owned`) and no job uses."""
+    found = owned(store, root, agent)
     used = in_use(store, root) if found else set()
     return [e for e in found if e not in used]
+
+
+def _worktrees(path: Path, depth: int = 2) -> list[Path]:
+    """The git linked worktrees at or below `path` (at most `depth` levels down): directories whose
+    `.git` is a file naming their repository."""
+    found: list[Path] = []
+    if (path / ".git").is_file():
+        return [path]
+    if depth <= 0:
+        return found
+    try:
+        with os.scandir(path) as it:
+            subdirs = [Path(e.path) for e in it if e.is_dir(follow_symlinks=False) and not e.name.startswith(".")]
+    except OSError:
+        return found
+    for sub in subdirs:
+        found.extend(_worktrees(sub, depth - 1))
+    return found
+
+
+def transfer(store: Any, root: Path, agent: str, successor: str) -> dict[str, list[Any]]:
+    """Hand the trees `agent` owns under `root` to `successor` by renaming each `<agent><rest>` to
+    `<successor><rest>`; git worktrees inside are re-linked to their repositories (`git worktree
+    repair`). A tree a queued or running job uses keeps its name until the job ends. Returns
+    `moved` ([old, new]), `busy` (names) and `failed` ([name, reason])."""
+    key = agent.lower()
+    used = in_use(store, root)
+    out: dict[str, list[Any]] = {"moved": [], "busy": [], "failed": []}
+    for name in owned(store, root, agent):
+        if name in used:
+            out["busy"].append(name)
+            continue
+        new = successor + name[len(key):]
+        if (root / new).exists():
+            out["failed"].append([name, f"{new} exists"])
+            continue
+        try:
+            os.rename(root / name, root / new)
+        except OSError as e:
+            out["failed"].append([name, str(e)])
+            continue
+        out["moved"].append([name, new])
+        for wt in _worktrees(root / new):
+            try:
+                r = subprocess.run(["git", "-C", str(wt), "worktree", "repair"], capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.SubprocessError) as e:
+                out["failed"].append([str(wt.relative_to(root)), f"git worktree repair: {e}"])
+                continue
+            if r.returncode != 0:
+                out["failed"].append([str(wt.relative_to(root)), "git worktree repair: " + (r.stderr.strip().splitlines() or ["failed"])[-1]])
+    return out
 
 
 def orphans(store: Any, root: Path, agent_states: list[dict[str, Any]] | None = None) -> dict[str, list[str]]:

@@ -169,6 +169,10 @@ class Style:
             return ""
         return self.paint(f"≥{minutes}m" if self.glyphs else f"[>= {minutes}m]", "yellow") + " "
 
+    def down(self, text: str | None) -> str:
+        """A member's outage (`down_tag`), in red."""
+        return self.paint(text, "red") + " " if text else ""
+
     def link(self, text: str, url: str) -> str:
         return f"\033]8;;{url}\033\\{text}{LINK_END}" if self.links else text
 
@@ -406,7 +410,7 @@ def render_frame(
             agent_s = _cut(name, name_w)
             lines.append(
                 f"  {agent_s:<{name_w}} {fmt_age_short(r['age_s']):>4} {_pad(state_s, state_w)} "
-                f"{_pad(tag, tag_w)}  {st.stale(r['stale_min'])}{capacity_tag(r)}{r['status']}".rstrip()
+                f"{_pad(tag, tag_w)}  {st.stale(r['stale_min'])}{st.down(r.get('down_text'))}{capacity_tag(r)}{r['status']}".rstrip()
             )
 
     # Open alerts

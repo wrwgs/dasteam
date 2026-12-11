@@ -11,7 +11,7 @@ from typing import Any
 
 from ..config import DasteamConfig
 from ..daemon.github import pr_display_state, pr_url
-from ..msg.service import format_message_headline, stale_status_minutes
+from ..msg.service import down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
@@ -293,7 +293,8 @@ def collect(
         },
         "jobs": [j for *_, j in ranked],
         "prs": pr_groups(watches, config.web.get("pr_links", "github")),
-        "roster": [{**r, "stale_min": stale_status_minutes(r, now)} for r in order_roster(roster)],
+        "roster": [{**r, "stale_min": stale_status_minutes(r, now), "down_text": down_tag(r, config.timezone).strip() or None}
+                   for r in order_roster(roster)],
         "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
         "messages": shape_messages(msgs, config, bodies=bodies),
     }

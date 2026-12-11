@@ -16,6 +16,7 @@ from typing import Any, Iterator
 from ..config import DasteamConfig, assert_sqlite_safe_fs
 from ..util import (
     ESCALATED_KINDS,
+    OPEN_TASK_STATES,
     VALID_PRIORITIES,
     VALID_QUEUE_PRIOS,
     VALID_ROLES,
@@ -32,9 +33,9 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
-ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity")
+ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
 # queue job queued or running (it may be blocked in `queue wait` for as long as the job takes).
 LIVE_STATES = ("listening", "alive")
@@ -246,7 +247,13 @@ CREATE TABLE IF NOT EXISTS sessions (
     free_at         REAL,
     standby_free    INTEGER,
     standby_at      REAL,
-    standby_by      TEXT
+    standby_by      TEXT,
+    -- Its CLI's transcript (recorded at each turn end), and the failure the monitor found its
+    -- session stopped on there: a fixed label, the reset time when known, when it happened.
+    transcript_path TEXT,
+    down_cause      TEXT,
+    down_until      REAL,
+    down_at         REAL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
 
@@ -476,6 +483,11 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN standby_free INTEGER")
                 conn.execute("ALTER TABLE sessions ADD COLUMN standby_at REAL")
                 conn.execute("ALTER TABLE sessions ADD COLUMN standby_by TEXT")
+            if "transcript_path" not in scols:
+                conn.execute("ALTER TABLE sessions ADD COLUMN transcript_path TEXT")
+                conn.execute("ALTER TABLE sessions ADD COLUMN down_cause TEXT")
+                conn.execute("ALTER TABLE sessions ADD COLUMN down_until REAL")
+                conn.execute("ALTER TABLE sessions ADD COLUMN down_at REAL")
             acols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()}
             if "dismissed_at" not in acols:
                 conn.execute("ALTER TABLE alerts ADD COLUMN dismissed_at REAL")
@@ -980,6 +992,18 @@ class LocalStore:
             (ts, agent_key),
         )
 
+    def set_session_down(
+        self, *, session_id: str, cause: str | None, until: float | None = None, at: float | None = None,
+    ) -> None:
+        """Record the failure the session stopped on (`cause`, a fixed label; `until`: when it
+        resets, if known; `at`: when it happened), or that it has none (`cause=None`)."""
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "UPDATE sessions SET down_cause = ?, down_until = ?, down_at = ? WHERE session_id = ?",
+                (flatten_one_line(cause)[:80] if cause else None, until if cause else None, at if cause else None,
+                 session_id),
+            )
+
     def set_standby(self, *, agent: str, by: str) -> dict[str, Any]:
         """A manager (`by`) has no work for member `agent` now: it stands by at its declared
         spare capacity. Its `member_capacity` and `member_idle` alerts resolve, and neither is
@@ -1009,14 +1033,19 @@ class LocalStore:
             )
         return {"agent": agent_disp, "free": int(row[0] or 0), "standby_at": ts, "standby_by": by_disp}
 
-    def touch_turn(self, *, session_id: str | None = None, agent: str | None = None, model: str | None = None) -> None:
-        """A turn ended: activity now; `model` is the one the session ran it on, when known."""
+    def touch_turn(
+        self, *, session_id: str | None = None, agent: str | None = None, model: str | None = None,
+        transcript: str | None = None,
+    ) -> None:
+        """A turn ended: activity now; `model` is the one the session ran it on, `transcript` the
+        path of its CLI's transcript, when known."""
         ts = now_ts()
         with self._tx(write=True) as conn:
             if session_id:
                 conn.execute(
-                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model), wait_deliveries = 0 WHERE session_id = ?",
-                    (ts, ts, model, session_id),
+                    "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model), "
+                    "transcript_path = COALESCE(?, transcript_path), wait_deliveries = 0 WHERE session_id = ?",
+                    (ts, ts, model, transcript, session_id),
                 )
             elif agent:
                 agent_key, _ = validate_agent(agent)
@@ -1369,6 +1398,10 @@ class LocalStore:
                 "free_at": sd.get("free_at"),
                 "standby": sd.get("standby_at") is not None,
                 "standby_by": sd.get("standby_by"),
+                "transcript_path": sd.get("transcript_path"),
+                "down": sd.get("down_cause"),
+                "down_until": sd.get("down_until"),
+                "down_at": sd.get("down_at"),
             }
 
         # Include agents with a live listener (e.g. `dasteam watch` started before `msg join`)
@@ -1421,6 +1454,10 @@ class LocalStore:
                         "free_at": None,
                         "standby": False,
                         "standby_by": None,
+                        "transcript_path": None,
+                        "down": None,
+                        "down_until": None,
+                        "down_at": None,
                     }
 
         # Freshest first, each member followed by its sub-agents.
@@ -2482,7 +2519,7 @@ class LocalStore:
             expanded: list[str] = []
             for st in states:
                 if st == "open":
-                    expanded.extend(["assigned", "acked", "in_progress", "blocked"])
+                    expanded.extend(OPEN_TASK_STATES)
                 elif st == "unacked":
                     expanded.append("assigned")
                 else:

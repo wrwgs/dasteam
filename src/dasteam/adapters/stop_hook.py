@@ -13,7 +13,6 @@ Preserves all v1 safety invariants:
 from __future__ import annotations
 
 import json
-import mmap
 import os
 import re
 import sys
@@ -23,6 +22,7 @@ from typing import Any
 
 from .base import MODEL_NAME_RE
 from .grok import session_model as grok_session_model
+from .transcript import search_back
 from ..config import DasteamConfig
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
@@ -62,10 +62,8 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
     return (str(sid).strip() if sid else None), cont
 
 
-# An entry that may record which model answered (see `_entry_model`), and the first window of
-# the backwards search (doubling after each window without one).
+# An entry that may record which model answered (see `_entry_model`).
 _ENTRY_RE = re.compile(rb'"type"\s*:\s*"(?:assistant|turn_context)"')
-TRANSCRIPT_WINDOW = 1 << 20
 
 
 def turn_model(payload: dict[str, Any], *, grok_session_id: str | None = None) -> str | None:
@@ -104,31 +102,8 @@ def _entry_model(line: bytes) -> str | None:
 def transcript_model(path: str) -> str | None:
     """The model of the newest reply in a JSONL transcript (see `_entry_model`); None when there
     is none. Codex records its model only where a turn starts, which in a long turn can be far
-    back, so the file is searched backwards, memory-mapped, in line-aligned windows that double
-    in size: the cost follows how far back the newest reply is, not the file's size."""
-    try:
-        with open(path, "rb") as fh:
-            if os.fstat(fh.fileno()).st_size == 0:
-                return None
-            with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-                hi, size = len(mm), TRANSCRIPT_WINDOW
-                while hi > 0:
-                    lo = mm.rfind(b"\n", 0, max(0, hi - size)) + 1  # a line start, below hi
-                    parsed = -1
-                    for m in reversed(list(_ENTRY_RE.finditer(mm, lo, hi))):
-                        nl = mm.rfind(b"\n", lo, m.start())
-                        start = nl + 1 if nl >= 0 else lo
-                        if start == parsed:
-                            continue  # another match in a line already read
-                        parsed = start
-                        stop = mm.find(b"\n", m.end(), hi)
-                        model = _entry_model(mm[start:stop if stop >= 0 else hi])
-                        if model:
-                            return model
-                    hi, size = lo, size * 2
-    except (OSError, ValueError):
-        return None
-    return None
+    back: `search_back` costs what that distance costs, not the file's size."""
+    return search_back(path, _ENTRY_RE, _entry_model)
 
 
 _THREAD_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
@@ -218,9 +193,11 @@ def evaluate_stop_hook(
         return None
     # A turn end is activity: it keeps the warm/cold mark and status staleness honest.
     model = turn_model(payload, grok_session_id=grok_sid)
-    store.touch_turn(session_id=sid, model=model)
     transcript = payload.get("transcript_path")
-    if cli in ("claude", "codex") and isinstance(transcript, str) and transcript:
+    readable = cli in ("claude", "codex") and isinstance(transcript, str) and bool(transcript)
+    # Its transcript tells the monitor when the session stops on a failure (`session_outage`).
+    store.touch_turn(session_id=sid, model=model, transcript=transcript if readable else None)
+    if readable:
         models = subagent_models(store, cli, sess["agent_disp"], sid, transcript)
         if models:
             store.set_session_models(models=models)

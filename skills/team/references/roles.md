@@ -31,9 +31,18 @@ The manager watches the queue; the architect does not. No polling loop: look at 
   - `ack_overdue`, `task_stuck` (a task in progress without change for 4 hours, sent to its assigner): chase the owner or reassign.
   - `listener_dead`, `stop_hook_giveup`: get the member to re-arm its listener.
   - `member_idle`, `member_capacity`: see Staffing.
+  - `member_down` (a member's CLI stopped on a failure: usage limit, expired login, API unavailable; the alert names it, its reset time and what the member holds): the CLI does not resume by itself. Tell the owner, who continues it in its terminal once a limit resets. When the work cannot wait for that, hand it on with `msg takeover` (see Succession). A manager down is reported to the architect.
   - `host_low_mem`, `dispatcher_dead` (tell the owner), `service_restarted` (a shared service such as the compile cache died and was started again).
   - `shard_stalled` (a running shard used ~0 CPU for 5 minutes while holding its memory): find what it waits on, such as a hung build cache or lock, and get the owner's approval before restarting a shared service.
 - `dasteam top --once` or `dasteam alerts` gives context; `github_unavailable` there (it wakes no one) means GitHub requests are failing and polling retries by itself. The monitor removes sub-agents left registered for an hour without activity and tells their parent.
+
+## Levels and succession
+- **Levels:** every member has a level, set by the owner when it joins and recorded in the project skill: L5 senior, L6–L7 staff, L8 principal (the architect). Managing is separate from level: the project skill marks which members, at any level, may manage.
+- **When a member is down** and its work cannot wait for the owner to continue it, the manager hands the work on: `msg takeover <member> --to <successor>` moves its open tasks and scratch trees (git worktrees inside are re-linked) and mails the successor a handover note. Trees a running job uses keep their name until the job ends. Choose the successor by level:
+  - **Architect:** the highest-level live member (L7 before L6) acts as architect until the architect is back. Rulings made in that time are marked as such, and the architect confirms or revises them when back.
+  - **Developer or reviewer:** a member of the same level or higher, preferring one that has declared spare capacity.
+  - **Manager:** a member marked as able to manage re-joins with `--role manager` and runs the takeovers; when several can, the architect picks.
+- The member, when back, reads the takeover note (it is cc'd) and continues only on what it still owns.
 
 ## Owner asks for status
 Use a table for each requested team, columns **Member | Doing now | Sub-agents**, covering the architect, manager, developers, reviewers and operators. For each sub-agent give its model or template, task and state (running, queued, stopped or finished). Consult `msg who`, `queue list`, `msg task list`, relevant mail and the roster; say which information comes only from another team's messages. Below the tables, in order:
