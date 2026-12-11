@@ -29,6 +29,9 @@ PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 MEMORY_KILL_EXIT = 3
 TIMEOUT_EXIT = 124
+# Queue cgroup reclaim rates that, together in one tick, count as reclaim thrash.
+THRASH_REFAULT_MIB_S = 40.0
+THRASH_SCAN_MIB_S = 100.0
 
 # Error-line extractor tuned to skip common false positives ('0 failed', '0 errors', '... ok')
 ERROR_RE = re.compile(r"\b(error|fail(?:ed|ure)?|panic|exception|traceback|abort(?:ed)?|killed|fatal)\b", re.I)
@@ -314,6 +317,33 @@ def committed_mem_gib(
     quad = typ_sum + tk * math.sqrt(tail_sq)
     total = min(linear, quad)
     return total, typ_sum, max(0.0, total - typ_sum)
+
+
+def memory_short(headroom_gib: float, queue_mem_room_gib: float | None, cfg: QueueConfig) -> bool:
+    """Whether the host or the queue's cgroup is close enough to its limit that evicting a shard
+    relieves it."""
+    return headroom_gib < cfg.mem_reserve_gib or (
+        queue_mem_room_gib is not None and queue_mem_room_gib < cfg.mem_cgroup_reserve_gib + 2.0
+    )
+
+
+def reclaim_thrashing(
+    refault_mib_s: float,
+    scan_mib_s: float,
+    headroom_gib: float,
+    queue_mem_room_gib: float | None,
+    cfg: QueueConfig,
+) -> bool:
+    """Whether one tick shows reclaim thrash: memory is short, reclaim is scanning for pages to
+    drop, and pages it dropped are being read back. None of the three is thrash alone. A refault is
+    counted when an evicted page is read back, however long ago it was evicted, so a new process
+    reading cold files refaults on an idle machine; reclaim without refaults drops pages nobody
+    needs again."""
+    return (
+        refault_mib_s >= THRASH_REFAULT_MIB_S
+        and scan_mib_s >= THRASH_SCAN_MIB_S
+        and memory_short(headroom_gib, queue_mem_room_gib, cfg)
+    )
 
 
 def pick_memory_victim(running: list[dict[str, Any]]) -> dict[str, Any] | None:
