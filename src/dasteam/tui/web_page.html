@@ -109,6 +109,7 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 .sbar { display: flex; width: 54px; height: 6px; background: var(--free); border-radius: 3px; overflow: hidden; }
 .sbar .done { background: var(--green); } .sbar .run { background: var(--accent); }
 .pn { font-family: var(--mono); font-size: 10px; color: var(--accent); }
+.waits { color: var(--yellow); font-family: var(--mono); margin-right: 5px; }
 .wtag { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 5px; vertical-align: baseline; white-space: nowrap; }
 .workersbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--hover) 55%, transparent); }
 .workersbar[hidden] { display: none; }
@@ -832,7 +833,10 @@ function renderJobs(s) {
       el("td", { class: "who" }, j.who, jobWorkerBadge(j))));
     // The label underneath, small, from the priority column on.
     rows.push(el("tr", { class: "click joblabel", onclick: toggle }, el("td", { colspan: 3 }),
-      el("td", { colspan: 3, class: "wrap" }, el("span", { card: jcard, text: j.label }))));
+      el("td", { colspan: 3, class: "wrap" },
+        j.waits && j.waits.length ? el("span", { class: "waits", title: "waits for: " + j.waits.map(w => w.words).join(", "),
+          text: [...new Set(j.waits.map(w => w.glyph))].join("") }) : null,
+        el("span", { card: jcard, text: j.label }))));
     if (open) {
       const shards = j.shards.map(sh => el("span", {},
         el("span", { class: { running: "green", failed: "red", ready: "yellow", done: "faint" }[sh.state] || "", text: sh.state.padEnd(8) }),

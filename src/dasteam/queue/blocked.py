@@ -1,0 +1,45 @@
+"""What a ready shard waits for (`shards.blocked_why`, set by the scheduler and the dispatcher),
+as one glyph and a few words, for `queue list`, `dasteam top` and the web page."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from typing import Any
+
+# Reason -> (glyph, words). Reasons of one kind share a glyph: what the job waits on is what the
+# reader acts on (free CPU, free memory, a lock, an older or higher job, someone's yes).
+BLOCKED: dict[str, tuple[str, str]] = {
+    "cpu": ("◔", "CPU busy"),
+    "cpu_throttled": ("◔", "CPU throttled"),
+    "mem": ("▤", "memory short"),
+    "reclaim": ("▤", "memory reclaim"),
+    "writes": ("✎", "write lock"),
+    "aged-hold-writes": ("✎", "write lock held for an older job"),
+    "aged-hold": ("⇠", "room held for an older job"),
+    "drain-for-higher-prio": ("⇡", "a higher class waits"),
+    "jobcap": ("≡", "job cap"),
+    "pace": ("⋯", "start pacing"),
+    "approval": ("?", "architect approval"),
+    "preempted": ("↯", "preempted"),
+}
+POOL = ("⊘", "pool")  # pool:<name>, pool:exclusive
+
+
+def describe(reason: str) -> tuple[str, str]:
+    """The glyph and words for one reason (an unknown one: `·` and the reason itself)."""
+    if reason in BLOCKED:
+        return BLOCKED[reason]
+    if reason.startswith("pool:"):
+        return POOL[0], f"{POOL[1]} {reason[5:]}"
+    return "·", reason
+
+
+def job_reasons(shards: Iterable[dict[str, Any]]) -> list[str]:
+    """What a job's ready shards wait for, each reason once, sorted."""
+    return sorted({str(s["blocked_why"]) for s in shards if s.get("state") == "ready" and s.get("blocked_why")})
+
+
+def glyphs(reasons: Iterable[str]) -> str:
+    """The reasons' glyphs, each once, in the order given."""
+    return "".join(dict.fromkeys(describe(r)[0] for r in reasons))
+

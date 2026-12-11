@@ -169,6 +169,15 @@ class Style:
             return ""
         return self.paint(f"≥{minutes}m" if self.glyphs else f"[>= {minutes}m]", "yellow") + " "
 
+    def waits(self, waits: list[dict[str, Any]]) -> str:
+        """What a job's ready shards wait for (`queue.blocked`): its glyphs in yellow, else
+        `[wait=cpu,mem]`."""
+        if not waits:
+            return ""
+        if not self.glyphs:
+            return f"[wait={','.join(w['why'] for w in waits)}] "
+        return self.paint("".join(dict.fromkeys(w["glyph"] for w in waits)), "yellow") + " "
+
     def down(self, text: str | None) -> str:
         """A member's outage (`down_tag`), in red."""
         return self.paint(text, "red") + " " if text else ""
@@ -376,7 +385,7 @@ def render_frame(
             wtag = _job_worker_tag(j, st)
             lines.append(
                 f"  {j['cpu_pct']:4.0f}% {st.prio(j['prio'])} {run_str:<{run_w}} {sh_s:<{shards_w}} "
-                f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {wtag}{j['label']}"
+                f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {wtag}{st.waits(j.get('waits') or [])}{j['label']}"
             )
     if rows["jobs"] and len(jobs) > n_jobs:
         lines.append(f"  ... +{len(jobs) - n_jobs} more active jobs")

@@ -20,6 +20,7 @@ from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts
+from . import blocked
 from .dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, single_shard_manifest, validate_manifest
@@ -185,8 +186,8 @@ def _format_job_oneline(job: dict[str, Any]) -> str:
     run_n = sum(1 for s in shards if s["state"] == "running")
     fail_n = sum(1 for s in shards if s["state"] == "failed")
     age = fmt_age(now_ts() - float(job["created_at"]))
-    why_set = sorted({s["blocked_why"] for s in shards if s["state"] == "ready" and s.get("blocked_why")})
-    why_s = f" wait={','.join(why_set)}" if why_set else ""
+    why_set = blocked.job_reasons(shards)
+    why_s = f" {blocked.glyphs(why_set)} wait={','.join(why_set)}" if why_set else ""
     extra = f" fail={fail_n}" if fail_n else ""
     return (
         f"{job['id']}  {job['state']:<9} {job['prio']:<6} {job['who']:<14} "

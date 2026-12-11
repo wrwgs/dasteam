@@ -13,6 +13,7 @@ from ..config import DasteamConfig
 from ..daemon.github import pr_display_state, pr_url
 from ..msg.service import down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
+from ..queue import blocked
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import fmt_ts, now_ts
@@ -264,6 +265,8 @@ def collect(
             "workers": j_workers,
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
+            "waits": [{"why": r, "glyph": blocked.describe(r)[0], "words": blocked.describe(r)[1]}
+                      for r in blocked.job_reasons(j["shards"])],
         }))
     ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
 
