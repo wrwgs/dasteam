@@ -17,6 +17,7 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "aged-hold-writes": ("✎", "write lock held for an older job"),
     "aged-hold": ("⇠", "room held for an older job"),
     "drain-for-higher-prio": ("⇡", "a higher class waits"),
+    "drain-for-exclusive": ("◆", "an exclusive job waits for an empty machine"),
     "jobcap": ("≡", "job cap"),
     "pace": ("⋯", "start pacing"),
     "approval": ("?", "architect approval"),
