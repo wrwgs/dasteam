@@ -257,9 +257,11 @@ def collect(
                 j_workers[wn] = j_workers.get(wn, 0) + 1
             else:
                 local_run += 1
+        kinds = {str(sp.get("id")): sp.get("kind") or "task" for sp in ((j.get("manifest") or {}).get("shards") or [])}
         ranked.append((cpu_pct, len(run_s), float(j["created_at"]), {
             **{k: v for k, v in j.items() if k != "manifest"},
-            "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s)} for s in j["shards"]],
+            "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s),
+                        "kind": kinds.get(str(s.get("shard_id")), "task")} for s in j["shards"]],
             "cpu_pct": cpu_pct, "mem_gib": mem, "running": len(run_s),
             "local_running": local_run,
             "workers": j_workers,

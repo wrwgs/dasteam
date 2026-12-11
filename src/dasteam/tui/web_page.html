@@ -850,16 +850,21 @@ function renderJobs(s) {
   replace("jobs", el("table", { class: "jobs" }, rows));
 }
 
-// The job's state glyphs: 🏃 while shards run, then one glyph per reason its other shards wait;
-// hovering (tapping, on a touch screen) spells them out.
+// The job's state glyphs: 🔨 while build shards run, 🏃 while other shards run, then one glyph per
+// reason its other shards wait; hovering (tapping, on a touch screen) spells them out.
 function jobState(j) {
   const waits = [...new Map((j.waits || []).map(w => [w.glyph, w])).values()];
-  if (!j.running && !waits.length) return el("td", { class: "jstate r" });
-  const lines = (j.running ? [["🏃", `running: ${j.running} shard${j.running > 1 ? "s" : ""}`]] : [])
+  const run = j.shards.filter(sh => sh.state === "running");
+  const builds = run.filter(sh => sh.kind === "build").length, tasks = run.length - builds;
+  if (!run.length && !waits.length) return el("td", { class: "jstate r" });
+  const n = (k, what) => `${k} ${what}${k > 1 ? "s" : ""}`;
+  const lines = (builds ? [["🔨", "building: " + n(builds, "shard")]] : [])
+    .concat(tasks ? [["🏃", "running: " + n(tasks, "shard")]] : [])
     .concat(waits.map(w => [w.glyph, "waits for " + (j.waits || []).filter(x => x.glyph === w.glyph).map(x => x.words).join(", ")]));
   return el("td", { class: "jstate r" },
     el("span", { card: ["jstate:" + j.id, () => el("div", { class: "hist" }, lines.map(([g, t]) => el("div", {}, el("span", { class: "num", text: g + " " }), t)))] },
-      j.running ? el("span", { class: "run", text: "🏃" }) : null,
+      builds ? el("span", { class: "run", text: "🔨" }) : null,
+      tasks ? el("span", { class: "run", text: "🏃" }) : null,
       waits.map(w => w.glyph).join("")));
 }
 function jobCard(j) {

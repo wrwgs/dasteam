@@ -124,6 +124,33 @@ class TestScratch(unittest.TestCase):
         mail = [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "alert"]
         self.assertEqual(mail[-1]["to"], ["Priam"])
 
+    def test_a_dismissal_covers_the_trees_it_listed(self) -> None:
+        self.cfg.monitor["disk_alert_gib"] = 0
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
+                          task_stuck_s=0, stall_s=0, subagent_idle_s=0, scratch_grace_s=0)
+        self.tree("Hector.gone-a", "Hector.gone-b")
+
+        def check() -> list[dict]:
+            with contextlib.redirect_stderr(io.StringIO()):
+                mon.check_once()
+            return [a for a in self.store.list_alerts(open_only=True) if a["kind"] == "scratch_orphans"]
+
+        def mails() -> int:
+            return sum(1 for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "alert")
+
+        (first,) = check()
+        self.assertEqual(first["items"], ["Hector.gone-a", "Hector.gone-b"])
+        self.store.dismiss_alert(first["id"])
+        sent = mails()
+        (self.root / "Hector.gone-a").rmdir()
+        self.assertEqual([a["id"] for a in check()], [first["id"]])  # fewer trees: still the dismissed one
+        self.assertEqual(mails(), sent)
+        self.tree("Hector.gone-c")
+        (second,) = check()  # a tree it did not cover: alerts again
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual((second["items"], second["dismissed_at"]), (["Hector.gone-b", "Hector.gone-c"], None))
+        self.assertEqual(mails(), sent + 1)
+
     def test_grace_period(self) -> None:
         mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
                           task_stuck_s=0, stall_s=0, subagent_idle_s=0)

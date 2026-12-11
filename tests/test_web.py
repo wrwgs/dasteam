@@ -155,6 +155,7 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
         self.assertTrue(snap["host"]["disk_summary"].endswith(" free"))
         [job] = snap["jobs"]
         self.assertEqual((job["id"], job["ready"], job["running"]), ("j1", 1, 0))
+        self.assertEqual([sh["kind"] for sh in job["shards"]], ["task"])  # build or task, from the manifest
         [msg] = snap["messages"]
         self.assertEqual((len(msg["body"]), msg["body_cut"]), (BODY_PREVIEW, True))
         self.assertIn("hello", msg["headline"])
