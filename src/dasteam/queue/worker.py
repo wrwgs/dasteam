@@ -30,7 +30,7 @@ from ..platform.metrics import HostSampler, boot_id
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from .scheduler import MEMORY_KILL_EXIT
+from .scheduler import MEMORY_KILL_EXIT, memory_short, reclaim_thrashing
 
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
@@ -640,7 +640,7 @@ class QueueWorker:
         else:
             self._prev_psi_full_total = None
 
-        if refault_mib_s >= 40.0 or scan_mib_s >= 100.0:
+        if reclaim_thrashing(refault_mib_s, scan_mib_s, headroom, queue_mem_room, self.qcfg):
             self._cg_thrash_streak += 1
         else:
             self._cg_thrash_streak = 0
@@ -663,10 +663,7 @@ class QueueWorker:
             and psi_growing
             and mem_psi.get("full10", 0.0) >= 10.0
             and (now - self._last_psi_evict_t) >= 10.0
-            and (
-                headroom < self.qcfg.mem_reserve_gib
-                or (queue_mem_room is not None and queue_mem_room < self.qcfg.mem_cgroup_reserve_gib + 2.0)
-            )
+            and memory_short(headroom, queue_mem_room, self.qcfg)
         ):
             pressure_reason = "cgroup_psi"
             pressure_detail = f"worker {self.name} cgroup memory PSI full10={mem_psi.get('full10', 0.0):.1f}%"

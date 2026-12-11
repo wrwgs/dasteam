@@ -32,8 +32,10 @@ from .scheduler import (
     advance_dag,
     extract_error_lines,
     job_terminal_state,
+    memory_short,
     pick_memory_victim,
     plan,
+    reclaim_thrashing,
     shard_mem_cap_gib,
 )
 from .worker import WORKER_STALE_S, worker_cmd_key
@@ -1284,7 +1286,7 @@ class Dispatcher:
         else:
             self._prev_psi_full_total = None
 
-        if refault_mib_s >= 40.0 or scan_mib_s >= 100.0:
+        if reclaim_thrashing(refault_mib_s, scan_mib_s, headroom, queue_mem_room, self.qcfg):
             self._cg_thrash_streak += 1
         else:
             self._cg_thrash_streak = 0
@@ -1301,10 +1303,7 @@ class Dispatcher:
             and psi_growing
             and mem_psi.get("full10", 0.0) >= 10.0
             and (now - self._last_psi_evict_t) >= 10.0
-            and (
-                headroom < self.qcfg.mem_reserve_gib
-                or (queue_mem_room is not None and queue_mem_room < self.qcfg.mem_cgroup_reserve_gib + 2.0)
-            )
+            and memory_short(headroom, queue_mem_room, self.qcfg)
         ):
             pressure_reason = "cgroup_psi"
 

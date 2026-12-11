@@ -1073,6 +1073,81 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             preempt_reasons = [e["reason"] for e in events if e["ev"] == "preempt"]
             self.assertEqual(preempt_reasons, ["cgroup_psi", "cgroup_floor"])
 
+    def test_cgroup_thrash_needs_refaults_scanning_and_short_memory(self) -> None:
+        from dasteam.platform.containment import PosixPgidBackend
+
+        class FakeReclaimContainment(PosixPgidBackend):
+            def __init__(self) -> None:
+                self.room = 20.0
+                self.stats = {"pgscan_direct": 0, "refault_file": 0}
+                self.step = {"pgscan_direct": 0, "refault_file": 0}
+
+            def queue_mem_room_gib(self) -> float | None:
+                return self.room
+
+            def queue_reclaim_stats(self) -> dict[str, int] | None:
+                for k, v in self.step.items():
+                    self.stats[k] += v
+                return dict(self.stats)
+
+        pages = 10**9  # per tick: far above both thrash rates
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=3.0, mem_kill_gib=2.0, mem_cgroup_reserve_gib=6.0)
+            cfg.queues["testq"] = qcfg
+            store = LocalStore(cfg)
+            m, _ = validate_manifest(
+                {"version": 2, "workspace": str(ws), "shards": [
+                    {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                     "cores": 1, "idempotent": True},
+                ]},
+                queue_cfg=qcfg,
+            )
+            store.submit_job(job_id="job-th", queue_name="testq", who="Alice", team="default", prio="medium", label="th", manifest=m)
+            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+            fake_cg = FakeReclaimContainment()
+            disp = Dispatcher(store, cfg, queue_name="testq", containment=fake_cg)
+            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: ample)  # type: ignore[assignment]
+            disp._acquire_lock()
+            try:
+                import time
+
+                for _ in range(50):
+                    t = disp.tick()
+                    if t["started"] == 0 and t["running_shards"] == 1:
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(t["running_shards"], 1)
+
+                def running_after_ticks(room: float, *, refault: bool, scan: bool) -> int:
+                    fake_cg.room = room
+                    fake_cg.step = {"refault_file": pages if refault else 0, "pgscan_direct": pages if scan else 0}
+                    for _ in range(3):
+                        time.sleep(0.02)
+                        n = disp.tick()["running_shards"]
+                    return n
+
+                ample_room, short_room = 20.0, 5.0
+                for room, refault, scan in [
+                    (ample_room, True, False),
+                    (ample_room, False, True),
+                    (ample_room, True, True),
+                    (short_room, True, False),
+                    (short_room, False, True),
+                ]:
+                    self.assertEqual(
+                        running_after_ticks(room, refault=refault, scan=scan), 1,
+                        f"room={room} refault={refault} scan={scan}",
+                    )
+                self.assertEqual(running_after_ticks(short_room, refault=True, scan=True), 0)
+            finally:
+                disp._release_lock()
+            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+            self.assertEqual([e["reason"] for e in events if e["ev"] == "preempt"], ["cgroup_thrash"])
+
     def test_backpressure_pauses_admission_and_thread_hints_injected(self) -> None:
         from dasteam.platform.containment import PosixPgidBackend
 

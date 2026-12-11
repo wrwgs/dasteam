@@ -11,6 +11,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from dasteam.config import DasteamConfig, QueueConfig, load_config
@@ -333,6 +334,54 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         )
         self.assertEqual(res2.aged_hold_for, ("jb_aged", "b_aged"))
         self.assertEqual([(c.job_id, c.worker) for c in res2.starts], [("jt2", "mac2")])
+
+
+class TestWorkerMemoryPressure(unittest.TestCase):
+    def test_cgroup_thrash_needs_refaults_scanning_and_short_memory(self) -> None:
+        class FakeReclaimContainment(PosixPgidBackend):
+            def __init__(self) -> None:
+                self.room = 20.0
+                self.stats = {"pgscan_direct": 0, "refault_file": 0}
+                self.step = {"pgscan_direct": 0, "refault_file": 0}
+
+            def queue_mem_room_gib(self) -> float | None:
+                return self.room
+
+            def queue_reclaim_stats(self) -> dict[str, int] | None:
+                for k, v in self.step.items():
+                    self.stats[k] += v
+                return dict(self.stats)
+
+        pages = 10**9  # per tick: far above both thrash rates
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            qcfg = QueueConfig(mem_reserve_gib=3.0, mem_kill_gib=2.0, mem_cgroup_reserve_gib=6.0)
+            fake_cg = FakeReclaimContainment()
+            worker = QueueWorker(
+                LocalStore(cfg), cfg, name="mac2", qcfg_override=qcfg, containment=fake_cg, work_home=home,
+            )
+            worker.sampler = SimpleNamespace(sample=lambda interval_s=0.0: _fake_metrics())  # type: ignore[assignment]
+
+            def reasons(room: float, *, refault: bool, scan: bool) -> set[str | None]:
+                fake_cg.room = room
+                fake_cg.step = {"refault_file": pages if refault else 0, "pgscan_direct": pages if scan else 0}
+                seen = set()
+                for _ in range(3):
+                    time.sleep(0.02)
+                    seen.add(worker.tick()["pressure_reason"])
+                return seen
+
+            ample_room, short_room = 20.0, 5.0
+            for room, refault, scan in [
+                (ample_room, True, False),
+                (ample_room, False, True),
+                (ample_room, True, True),
+                (short_room, True, False),
+                (short_room, False, True),
+            ]:
+                self.assertEqual(reasons(room, refault=refault, scan=scan), {None}, f"{room} {refault} {scan}")
+            self.assertIn("cgroup_thrash", reasons(short_room, refault=True, scan=True))
 
 
 class TestEndToEndRemoteWorker(unittest.TestCase):
