@@ -61,6 +61,10 @@ DEFAULT_THREAD_ENV_VARS = (
 # A managed service found not running is started again at most this often.
 SERVICE_RESTART_S = 60.0
 
+# A successful result held for a batch (notify policy `batch`) is mailed at the latest this long
+# after it was held, even while its submitter still has jobs in the queue.
+RESULT_BATCH_S = 300.0
+
 # Below this many cores (EMA) a running shard counts as idle: no progress, whatever it waits on.
 STALL_CORES = 0.02
 
@@ -521,6 +525,9 @@ class Dispatcher:
         return all_states, online, prev_cmds
 
     def _notify_job_terminal(self, job: dict[str, Any], final_state: str) -> None:
+        """Mail a finished job's result to its recipient. A success under notify policy `batch`
+        is held instead and mailed with the submitter's other results (`_flush_held_results`).
+        A failure is plain direct mail: it wakes its recipient, not the team's managers."""
         to = job.get("notify_to")
         topic = job.get("notify_topic")
         notify_on = job.get("notify_on") or "terminal"
@@ -541,24 +548,61 @@ class Dispatcher:
             for el in errs:
                 lines.append(f"    {el}")
         lines.extend(result_hints(job, self.qcfg.long_step_s))
+        subject = f"[queue {final_state}] {job['id']} {job['label']} ({done_n}/{total})"
+        if final_state == "done" and notify_on == "batch":
+            try:
+                self.store.hold_queue_result(job_id=job["id"], queue_name=self.queue_name, who=job["who"],
+                                             notify_to=to, notify_topic=topic, subject=subject, line=lines[0])
+                return
+            except Exception as e:
+                print(f"queue: result of job {job['id']} not held, mailing it now: {e}", file=sys.stderr, flush=True)
+        self._mail_result(topic, to, kind="queue-result" if final_state == "done" else "queue-fail",
+                          subject=subject, body="\n".join(lines), job_id=job["id"], what=f"job {job['id']}")
+
+    def _mail_result(self, topic: str, to: str, *, kind: str, subject: str, body: str, job_id: str | None, what: str) -> bool:
+        """Mail a result to `to` (comma-separated) in `topic`; False when it could not be sent
+        (try again later), True when it was, or when it reaches nobody."""
         try:
             # Resolved now: a submitter that has gone (a retired sub-agent) is represented.
             route = self.store.route_recipients(topic=topic, agents=[x.strip() for x in to.split(",") if x.strip()])
             if not route["to"]:
-                print(f"queue: result of job {job['id']} reaches nobody in {topic}", file=sys.stderr, flush=True)
-                return
-            self.store.send_message(
-                topic=topic,
-                sender=f"queue.{self.queue_name}",
-                to=route["to"],
-                kind="queue-result" if final_state == "done" else "queue-fail",
-                priority="urgent" if final_state == "failed" else "normal",
-                subject=f"[queue {final_state}] {job['id']} {job['label']} ({done_n}/{total})",
-                body="\n".join(lines),
-                job_id=job["id"],
-            )
+                print(f"queue: result of {what} reaches nobody in {topic}", file=sys.stderr, flush=True)
+                return True
+            self.store.send_message(topic=topic, sender=f"queue.{self.queue_name}", to=route["to"], kind=kind,
+                                    subject=subject, body=body, job_id=job_id)
+            return True
         except Exception as e:
-            print(f"queue: result of job {job['id']} not delivered: {e}", file=sys.stderr, flush=True)
+            print(f"queue: result of {what} not delivered: {e}", file=sys.stderr, flush=True)
+            return False
+
+    def _flush_held_results(self, jobs: list[dict[str, Any]], now: float) -> None:
+        """Mail the held results (see `_notify_job_terminal`) of each submitter with no job in
+        `jobs` (this tick's, with their new states) still queued or running, or whose oldest is
+        RESULT_BATCH_S old: one mail per recipient and team, one line per job. A lone result
+        keeps the format of a single result. Held results outlive a dispatcher restart."""
+        held = self.store.held_queue_results(queue_name=self.queue_name)
+        if not held:
+            return
+        active = {str(j["who"]).lower() for j in jobs if j["state"] in ("queued", "running")}
+        by_who: dict[str, list[dict[str, Any]]] = {}
+        for h in held:
+            by_who.setdefault(str(h["who"]).lower(), []).append(h)
+        for who, rows in by_who.items():
+            if who in active and now - min(float(r["held_at"]) for r in rows) < RESULT_BATCH_S:
+                continue
+            by_dest: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            for r in rows:
+                by_dest.setdefault((r["notify_to"], r["notify_topic"]), []).append(r)
+            for (to, topic), batch in by_dest.items():
+                ids = [r["job_id"] for r in batch]
+                if len(batch) == 1:
+                    subject, body, job_id = batch[0]["subject"], batch[0]["line"], ids[0]
+                else:
+                    subject = f"[queue done] {len(batch)} jobs of {batch[0]['who']}"
+                    body, job_id = "\n".join(r["line"] for r in batch), None
+                if self._mail_result(topic, to, kind="queue-result", subject=subject, body=body, job_id=job_id,
+                                     what=f"jobs {', '.join(ids)}"):
+                    self.store.release_queue_results(job_ids=ids)
 
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
@@ -1254,6 +1298,7 @@ class Dispatcher:
                 self._notify_job_terminal(job, term)
             elif shard_updates:
                 self.store.update_job_state(job_id=job["id"], shards=shard_updates)
+        self._flush_held_results(jobs, now)
 
         # Acknowledge orphaned receipts and kill orphaned units on workers for tokens no longer running
         for wname, wstate in worker_states.items():

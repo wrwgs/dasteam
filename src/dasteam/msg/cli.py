@@ -22,6 +22,7 @@ from ..util import (
     EX_UNAVAILABLE,
     EX_USAGE,
     ServiceUnavailable,
+    STAFFING_ROLES,
     VALID_ROLES,
     VALID_TASK_KINDS,
     VALID_TASK_STATES,
@@ -132,7 +133,9 @@ def _takeover(store: Any, config: DasteamConfig, *, topic: str, manager: str, me
         lines += [f"- {j['id']} {j.get('label') or ''}".rstrip() for j in jobs]
     lines.append("")
     lines.append(f"Context: `msg digest --since 24h` and `msg search {member_disp}`.")
-    sent = store.send_message(topic=topic, sender=manager, to=[succ_disp], cc=[member_disp], kind="handover",
+    # A low-traffic member gets no copy (see `msg quiet`).
+    cc = [] if roster.get(member_key, {}).get("quiet") else [member_disp]
+    sent = store.send_message(topic=topic, sender=manager, to=[succ_disp], cc=cc, kind="handover",
                               subject=f"Takeover: {member_disp}'s work is yours", body="\n".join(lines))
     return {"member": member_disp, "successor": succ_disp, "tasks": [t["id"] for t in tasks], "trees": trees,
             "jobs": [j["id"] for j in jobs], "message_id": sent.get("id")}
@@ -301,17 +304,58 @@ def _add_global_options_to_subcommands(p: argparse.ArgumentParser) -> None:
                 _add_global_options_to_subcommands(sp)
 
 
-_ACK_RE = re.compile(
-    r"^\s*(re:\s*)?(ack(ed|nowledged)?|received|noted|thanks|thank you|got it|on it|will do|"
-    r"ok(ay)?|roger|copy( that)?|understood)\b",
-    re.IGNORECASE,
+# The words and phrases that open an acknowledgement: such a short mail should be `msg ack`.
+ACK_OPENERS = (
+    "ack", "acked", "acknowledged", "received", "noted", "registered", "thanks", "thank you", "understood",
+    "got it", "will do", "on it", "ok", "okay", "roger", "copy", "copy that",
 )
+# A mail this long or longer carries more than an acknowledgement.
+ACK_MAX_BYTES = 400
+_ACK_HEAD = r"^\s*(?:re:\s*)?(?:(?:hi|hello|hey|dear)\b[\s,;:!.\u2013\u2014-]*)?"  # a greeting
+_ACK_WORD = r"(?:" + "|".join(re.escape(w).replace(r"\ ", r"\s+") for w in sorted(ACK_OPENERS, key=len, reverse=True)) + r")\b"
+_ACK_RE = re.compile(_ACK_HEAD + _ACK_WORD, re.IGNORECASE)
+# The same after a name it addresses: "Priam, thanks".
+_ACK_NAMED_RE = re.compile(_ACK_HEAD + r"@?(?P<name>[a-z0-9][\w.-]*)[\s,;:!\u2013\u2014-]+" + _ACK_WORD, re.IGNORECASE)
+# Who a mail can open by addressing, besides its recipients.
+_ADDRESSEES = ("all", "team", "everyone")
 
 
-def _reads_as_ack(body: str) -> bool:
-    """A short mail that opens like an acknowledgement (it should be `msg ack`)."""
+def _reads_as_ack(body: str, names: list[str]) -> bool:
+    """A short mail without a question that opens like an acknowledgement, possibly after a
+    greeting or one of `names` (its recipients): it should be `msg ack`."""
     text = (body or "").strip()
-    return len(text) <= 160 and bool(_ACK_RE.match(text))
+    if len(text.encode("utf-8")) >= ACK_MAX_BYTES or "?" in text:
+        return False
+    if _ACK_RE.match(text):
+        return True
+    m = _ACK_NAMED_RE.match(text)
+    return bool(m) and m["name"].lower() in {*_ADDRESSEES, *(n.lower() for n in names)}
+
+
+# A message cited in a body: `#12`, but not `task #12`, `PR #12` or `owner/repo#12`.
+_CITE_RE = re.compile(r"(?<![\w#/:])(?<!task )(?<!pr )(?<!issue )#(\d+)\b", re.IGNORECASE)
+
+
+def _relayed(store: Any, msg: dict[str, Any], body: str, reply_to: int | None) -> list[int]:
+    """The earlier messages `msg`'s body cites (not its --re) that another sender wrote and every
+    recipient of `msg` already received."""
+    ids = sorted({int(x) for x in _CITE_RE.findall(body or "")} - {reply_to, msg["id"]})
+    if not ids:
+        return []
+    recips = {r.lower() for r in msg["to"] + msg["cc"] if r != "*"}
+    out: list[int] = []
+    for m in store.read_messages(ids=ids):
+        if m["sender"] == msg["sender"] or m["id"] > msg["id"]:
+            continue
+        if m["broadcast"] and m["topic"] == msg["topic"]:
+            # The whole team had it, but for the low-traffic members it passed by.
+            passed = {r.lower() for r in m.get("skipped") or []}
+            covered = not passed if msg["broadcast"] else not passed & recips
+        else:
+            covered = not msg["broadcast"] and bool(recips) and recips <= {r.lower() for r in m["to"] + m["cc"]}
+        if covered:
+            out.append(m["id"])
+    return out
 
 
 def _warn_if_status_stale(store: Any, agent: str | None, session_id: str | None) -> None:
@@ -403,6 +447,11 @@ def build_parser() -> StrictParser:
     psb.add_argument("member")
     psb.add_argument("note", nargs="*", help="optional word to the member")
 
+    # quiet
+    pq = sub.add_parser("quiet", help="manager/architect: a member gets only mail that needs it (low-traffic)")
+    pq.add_argument("member")
+    pq.add_argument("--off", action="store_true", help="the member gets ordinary mail again")
+
     # send
     ps = sub.add_parser("send", help="send message")
     ps.add_argument("--to", action="append", help="direct recipient(s), comma-separated")
@@ -412,7 +461,8 @@ def build_parser() -> StrictParser:
     ps.add_argument("--kind", "-k", default="note", help="message kind (e.g. review, result, question, decision)")
     ps.add_argument("--subject", "-s", default="", help="1-line subject")
     ps.add_argument("--re", type=int, help="reply to message ID")
-    ps.add_argument("--task", type=int, help="link to task ID")
+    ps.add_argument("--task", type=int, help="link to task ID (kind request/task need it, or --new-task)")
+    ps.add_argument("--new-task", metavar="TITLE", help="create a task for the one --to recipient and link the mail to it")
     ps.add_argument("--job", help="link to queue job ID")
     ps.add_argument("--urgent", action="store_true", help="wake immediately even if context is cold")
     ps.add_argument("--fyi", action="store_true", help="passive FYI (never wakes sleeping agents)")
@@ -420,7 +470,9 @@ def build_parser() -> StrictParser:
     ps.add_argument("--attach", action="append", default=[], help="attach file to artifact store")
     ps.add_argument("--create", action="store_true", help="create topic if absent")
     ps.add_argument("--body", help="message body (same as the trailing text)")
-    ps.add_argument("--force", action="store_true", help="send even though the body reads as a bare acknowledgement")
+    ps.add_argument("--force", metavar="REASON",
+                    help="send though refused (acknowledgement-like, or mail a low-traffic member need not get); "
+                         "the reason leads the body")
     ps.add_argument("text", nargs="*", help="inline body (or read stdin if omitted)")
 
     # ack
@@ -752,13 +804,30 @@ def run_cli(argv: list[str] | None = None) -> int:
                 + f"No work for your spare capacity now ({res['free']} free): stand by. "
                 "Declare more capacity with `msg status --free N` when you have it; new work comes as a task."
             )
-            sent = store.send_message(topic=topic, sender=agent or "", to=[res["agent"]], kind="note",
+            # Passive: seen at the member's next check (and in `msg who`), it wakes no one.
+            sent = store.send_message(topic=topic, sender=agent or "", to=[res["agent"]], kind="standby", priority="fyi",
                                       subject="Stand by: no work for your spare capacity now", body=body)
             res["message_id"] = sent.get("id")
             if args.json:
                 _emit_json(res)
             else:
                 print(f"{res['agent']} stands by (free {res['free']}); told in #{res['message_id']}")
+            return 0
+
+        if cmd == "quiet":
+            agent, topics, _, role = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=True
+            )
+            if role not in STAFFING_ROLES:
+                raise UsageError("only a manager or architect marks a member low-traffic")
+            topic = _one_topic(topics, "marking a member low-traffic")
+            res = store.set_quiet(topic=topic, agent=args.member, by=agent or "", quiet=not args.off)
+            if args.json:
+                _emit_json(res)
+            elif res["quiet"]:
+                print(f"{res['agent']} is low-traffic in {res['topic']}" + (" (as architect)" if res["architect"] else ""))
+            else:
+                print(f"{res['agent']} gets ordinary mail in {res['topic']}")
             return 0
 
         if cmd == "send":
@@ -788,10 +857,12 @@ def run_cli(argv: list[str] | None = None) -> int:
                 raise UsageError("message body or --subject required")
             if args.kind.strip().lower() == "ack":
                 raise UsageError("no acknowledgement mail: use `msg ack <msg-id> [note]` (wakes no one) and `msg status`")
-            if not args.force and not args.attach and _reads_as_ack(body or args.subject):
+            if args.force is not None and not args.force.strip():
+                raise UsageError("--force needs a reason: --force \"<reason>\"")
+            if not args.force and not args.attach and _reads_as_ack(body or args.subject, to_list + cc_list):
                 raise UsageError(
                     "this reads as a bare acknowledgement: use `msg ack <msg-id> \"plan\"` (wakes no one) and "
-                    "`msg status`; if a reader must act, say what (or send with --force)"
+                    "`msg status`; if a reader must act, say what (or send with --force \"<reason>\")"
                 )
 
             attachments: list[dict[str, Any]] = []
@@ -816,13 +887,19 @@ def run_cli(argv: list[str] | None = None) -> int:
                 session_id=sid,
                 attachments=attachments,
             )
+            if args.force:  # named only when given, so a daemon of an older version still takes plain mail
+                common["force"] = args.force
             direct = bool(to_list or cc_list or args.broadcast)
             if args.team and (direct or args.create):
                 raise UsageError("--team excludes --to, --cc, --broadcast and --create")
             if args.team or (args.re is not None and not direct):
                 # A team message, or a recipient-less reply routed back to a team message's origin.
+                if args.new_task:
+                    raise UsageError("--new-task needs exactly one --to recipient: the task's owner")
                 msg = store.send_team_message(team=args.team, **common)
             else:
+                if args.new_task:
+                    common["new_task"] = args.new_task
                 msg = store.send_message(
                     to=to_list, cc=cc_list, broadcast=args.broadcast, create_topic=args.create, **common
                 )
@@ -832,7 +909,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 cc_s = f" cc:{','.join(msg['cc'])}" if msg.get("cc") else ""
                 print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}] to {','.join(msg['to'])}{cc_s}")
             else:
-                print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}]")
+                print(f"sent #{msg['id']} [{msg['topic']}:{msg['seq']}]" + (f" task #{msg['task_id']}" if args.new_task else ""))
+            if relayed := _relayed(store, msg, body or "", args.re):
+                print(f"msg: all recipients already have {', '.join(f'#{i}' for i in relayed)}", file=sys.stderr)
             if not args.status:
                 _warn_if_status_stale(store, agent, sid)
             return 0

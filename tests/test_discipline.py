@@ -85,7 +85,9 @@ class TestDiscipline(unittest.TestCase):
             rc, _, err = self.msg("send", "--to", "Priam", *argv)
             self.assertEqual(rc, EX_USAGE, argv)
             self.assertIn("msg ack", err)
-        self.assertEqual(self.msg("send", "--to", "Priam", "Ack #12, on it", "--force")[0], 0)
+        self.assertEqual(self.msg("send", "--to", "Priam", "Ack #12, on it", "--force", "the plan is in the PR")[0], 0)
+        self.assertEqual(self.store.recent_messages(topics=["team-t"])[-1]["body"], "[forced: the plan is in the PR]\nAck #12, on it")
+        self.assertEqual(self.msg("send", "--to", "Priam", "--force", " ", "Ack #12")[0], EX_USAGE)
         self.assertEqual(self.msg("send", "--to", "Priam", "Result: 3 failures in e2e, see log")[0], 0)
         self.assertEqual(self.msg("send", "--to", "Priam", "--body", "Ready for review: PR 12")[0], 0)
         rc, _, err = self.msg("send", "--to", "Priam", "--body", "x", "y")
@@ -255,8 +257,11 @@ class TestDiscipline(unittest.TestCase):
         rc, out, _ = self.msg("standby", "Hector", "nothing", "until", "the", "gate", session="p-sid")
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.capacity_alerts(), [])
-        told = self.store.check_inbox(agent="Hector", topics=["team-t"])["messages"]
-        self.assertEqual([m["subject"] for m in told], ["Stand by: no work for your spare capacity now"])
+        # The word is passive: it wakes no listener and waits for the member's next check.
+        self.assertEqual(self.store.unread(agent="Hector", topics=["team-t"])["actionable_count"], 0)
+        told = self.store.check_inbox(agent="Hector", topics=["team-t"], fyi_only=True)["messages"]
+        self.assertEqual([(m["subject"], m["kind"]) for m in told],
+                         [("Stand by: no work for your spare capacity now", "standby")])
         self.monitor().check_once()
         self.assertEqual(self.capacity_alerts(), [])
         [row] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
@@ -579,6 +584,171 @@ class TestDiscipline(unittest.TestCase):
             self.msg("join", "--as", "Hector", "--topic", "team-t", "--role", "lead")
         self.assertEqual(cm.exception.code, EX_USAGE)
 
+
+    # Mail routing: low-traffic members, acknowledgements, requests, relays, queue results --------
+
+    def join_more(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="reviewing")
+        self.store.join_session(session_id="c-sid", agent="Cassandra", topics=["team-t"], role="developer", status="testing")
+
+    def test_low_traffic_members_get_only_what_needs_them(self) -> None:
+        self.join_more()
+        # An architect is low-traffic by role: no note, no copy; what needs it goes through.
+        rc, _, err = self.msg("send", "--to", "Ada", "FYI the build is green")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("Ada is low-traffic", err)
+        self.assertIn("review requests", err)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        rc, _, err = self.msg("send", "--to", "Priam", "--cc", "Ada", "--kind", "result", "gate passed")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertEqual(self.msg("send", "--to", "Ada", "--kind", "review", "please review PR 12")[0], 0)
+        self.assertEqual(self.msg("send", "--to", "Ada", "--force", "she asked for it", "the walker is ported")[0], 0)
+        self.assertEqual(self.store.recent_messages(topics=["team-t"])[-1]["body"],
+                         "[forced: she asked for it]\nthe walker is ported")
+        # A system sender is not a joined member: not bound.
+        self.store.send_message(topic="team-t", sender="queue.default", to=["Ada"], cc=["Ada"], kind="note", body="x")
+        self.store.check_inbox(agent="Ada", topics=["team-t"], include_fyi=True)
+        # A broadcast passes low-traffic members by, unless forced.
+        self.assertEqual(self.msg("send", "--broadcast", "standup moved to 10:00")[0], 0)
+        self.assertEqual(self.store.unread(agent="Ada", topics=["team-t"], include_fyi=True)["messages"], [])
+        self.assertEqual(self.store.unread(agent="Cassandra", topics=["team-t"])["actionable_count"], 1)
+        self.assertEqual(self.store.recent_messages(topics=["team-t"])[-1]["skipped"], ["Ada"])
+        self.assertEqual(self.msg("send", "--broadcast", "--force", "all hands", "freeze at 12:00")[0], 0)
+        self.assertEqual(self.store.unread(agent="Ada", topics=["team-t"])["actionable_count"], 1)
+
+        # Only a manager or architect marks a member; the mark stays with the name.
+        rc, _, err = self.msg("quiet", "Cassandra")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("only a manager or architect", err)
+        rc, out, _ = self.msg("quiet", "Cassandra", session="a-sid")
+        self.assertEqual((rc, out.strip()), (0, "Cassandra is low-traffic in team-t"))
+        self.store.leave_session(session_id="c-sid")
+        self.store.join_session(session_id="c2-sid", agent="Cassandra", topics=["team-t"], role="developer", status="back")
+        self.assertEqual(self.msg("send", "--to", "Cassandra", "nice work")[0], EX_USAGE)
+        _, out, _ = self.msg("who", session="p-sid")
+        self.assertEqual(sorted(ln.split()[0] for ln in out.splitlines() if "[quiet]" in ln), ["Ada", "Cassandra"])
+        self.assertEqual(self.msg("quiet", "Cassandra", "--off", session="p-sid")[1].strip(), "Cassandra gets ordinary mail in team-t")
+        self.assertEqual(self.msg("send", "--to", "Cassandra", "nice work")[0], 0)
+        self.assertEqual(self.msg("quiet", "Ada", "--off", session="p-sid")[1].strip(), "Ada is low-traffic in team-t (as architect)")
+        self.assertEqual(self.msg("quiet", "Nobody", session="p-sid")[0], EX_USAGE)
+        # A takeover from a low-traffic member does not copy it.
+        self.assertEqual(self.msg("takeover", "Ada", "--to", "Hector", session="p-sid")[0], 0)
+        self.assertEqual(self.store.recent_messages(topics=["team-t"])[-1]["cc"], [])
+
+    def test_acknowledgement_like_mail_is_refused_unless_it_asks_or_carries(self) -> None:
+        for body in ("Hi Priam, received the logs; I will look at them tonight.", "Priam: thank you, registered",
+                     "Understood.", "Noted - will rebase after the gate", "@priam thanks for the pointer",
+                     "Hello all — got it"):
+            rc, _, err = self.msg("send", "--to", "Priam", body)
+            self.assertEqual(rc, EX_USAGE, body)
+            self.assertIn("msg ack <msg-id>", err)
+        for body in ("Understood, but which branch do you mean?", "Done, thanks to the cache: build is 4 min",
+                     "Received " + "x" * 400):
+            self.assertEqual(self.msg("send", "--to", "Priam", body)[0], 0, body)
+        log = self.home / "log.txt"
+        log.write_text("failure\n", encoding="utf-8")
+        self.assertEqual(self.msg("send", "--to", "Priam", "--attach", str(log), "Received, log attached")[0], 0)
+
+    def test_requests_carry_a_task(self) -> None:
+        self.join_more()
+        rc, _, err = self.msg("send", "--to", "Cassandra", "--kind", "request", "please port the walker")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("--task <id>", err)
+        self.assertIn('--new-task "<title>"', err)
+        t = self.store.add_task(topic="team-t", title="Port the walker", owner="Cassandra", assigner="Priam", notify=False)
+        self.assertEqual(self.msg("send", "--to", "Cassandra", "--kind", "request", "--task", str(t["id"]), "start with the CFG")[0], 0)
+        m = self.store.recent_messages(topics=["team-t"])[-1]
+        self.assertEqual((m["subject"], m["task_id"]), (f"[task #{t['id']} medium] start with the CFG", t["id"]))
+        self.assertEqual(self.msg("send", "--to", "Cassandra", "--kind", "request", "--task", "999", "x")[0], EX_USAGE)
+        # --new-task: a task for the one recipient, assigned by the sender; its ack accepts it.
+        rc, out, _ = self.msg("send", "--to", "Cassandra", "--kind", "task", "--new-task", "Fix the parser", "see the failing test")
+        self.assertEqual(rc, 0)
+        m = self.store.recent_messages(topics=["team-t"])[-1]
+        task = self.store.get_task(task_id=m["task_id"])
+        self.assertIn(f"task #{task['id']}", out)
+        self.assertEqual((task["title"], task["owner_disp"], task["assigner_disp"], task["state"]),
+                         ("Fix the parser", "Cassandra", "Hector", "assigned"))
+        self.assertTrue(m["subject"].startswith(f"[task #{task['id']} medium] "))
+        self.store.ack_message(message_id=m["id"], agent="Cassandra", note="on the parser")
+        self.assertEqual(self.store.get_task(task_id=task["id"])["state"], "acked")
+        for extra in (("--to", "Priam"), ("--task", str(t["id"]))):
+            n = len(self.store.list_tasks(states=None))
+            rc = self.msg("send", "--to", "Cassandra", "--kind", "request", "--new-task", "Y", *extra, "z")[0]
+            self.assertEqual((rc, len(self.store.list_tasks(states=None))), (EX_USAGE, n), extra)
+        # Other kinds, and senders outside the team, are not bound.
+        self.assertEqual(self.msg("send", "--to", "Cassandra", "--kind", "question", "which CFG?")[0], 0)
+        self.store.send_message(topic="team-t", sender="queue.default", to=["Cassandra"], kind="request", body="x")
+
+    def test_a_relay_of_mail_everyone_has_is_pointed_out(self) -> None:
+        self.join_more()
+        first = self.store.send_message(topic="team-t", sender="Priam", to=["Hector", "Cassandra"], kind="decision",
+                                        body="we land the walker first")
+        cite = f"#{first['id']}"
+        rc, _, err = self.msg("send", "--to", "Cassandra", "--kind", "question", f"per {cite}: which branch?")
+        self.assertEqual((rc, err.strip()), (0, f"msg: all recipients already have {cite}"))
+        for argv, session in ((("--to", "Priam", "--kind", "question", f"per {cite}: which branch?"), "h-sid"),
+                              (("--to", "Hector", "--kind", "question", f"as I said in {cite}?"), "p-sid"),
+                              (("--to", "Cassandra", "--re", str(first["id"]), "--kind", "question", f"{cite}: which?"), "h-sid"),
+                              (("--to", "Cassandra", "--kind", "question", f"task {cite} and PR {cite}?"), "h-sid")):
+            rc, _, err = self.msg("send", *argv, session=session)
+            self.assertEqual((rc, err), (0, ""), argv)
+
+    def queue_job(self, *extra: str) -> dict:
+        out = io.StringIO()
+        with redirect_stdout(out), redirect_stderr(io.StringIO()), \
+                mock.patch.dict("os.environ", {"CLAUDE_CODE_SESSION_ID": "h-sid"}):
+            rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--cwd", str(self.home),
+                            "--json", *extra, "--", "true"])
+        self.assertEqual(rc, 0, out.getvalue())
+        return json.loads(out.getvalue())
+
+    def end_job(self, disp, job: dict, state: str) -> None:
+        self.store.update_job_state(job_id=job["id"], state=state, started_at=now_ts() - 5, ended_at=now_ts(),
+                                    shards=[{"shard_id": s["shard_id"], "state": state} for s in job["shards"]])
+        disp._notify_job_terminal(self.store.get_job(job["id"]), state)
+        disp._flush_held_results(self.store.list_jobs(active_only=True), now_ts())
+
+    def queue_mail(self, agent: str) -> list[dict]:
+        return [m for m in self.store.check_inbox(agent=agent, topics=["team-t"])["messages"] if m["sender"].startswith("queue.")]
+
+    def test_queue_results_batch_successes_and_failures_wake_only_their_recipient(self) -> None:
+        from dasteam.queue.dispatcher import RESULT_BATCH_S, Dispatcher
+        j1, j2, j3 = (self.queue_job("--label", f"gate{i}") for i in (1, 2, 3))
+        self.assertEqual(self.store.get_job(j1["id"])["notify_on"], "batch")
+        disp = Dispatcher(self.store, load_config(home=self.home, allow_unsafe_fs=True), queue_name=j1["queue_name"])
+        self.end_job(disp, j1, "done")  # held: Hector has two more jobs in the queue
+        self.assertEqual(self.queue_mail("Hector"), [])
+        # A failure is mailed at once, as plain mail: it wakes Hector, not the manager.
+        self.end_job(disp, j2, "failed")
+        [fail] = self.queue_mail("Hector")
+        self.assertEqual((fail["kind"], fail["priority"], fail["to"]), ("queue-fail", "normal", ["Hector"]))
+        self.assertEqual(self.store.unread(agent="Priam", topics=["team-t"], mode="manager")["actionable_count"], 0)
+        # The last job ends: one mail lists every held success.
+        self.end_job(disp, j3, "done")
+        [batch] = self.queue_mail("Hector")
+        self.assertEqual(batch["subject"], "[queue done] 2 jobs of Hector")
+        self.assertEqual([ln.split(" (")[0] for ln in batch["body"].splitlines()],
+                         [f"queue job {j1['id']}", f"queue job {j3['id']}"])
+        self.assertEqual(self.store.held_queue_results(queue_name=j1["queue_name"]), [])
+        # A lone result keeps the single format; held results outlive the dispatcher and go out
+        # within RESULT_BATCH_S though other jobs still run.
+        j4, j5 = self.queue_job("--label", "gate4"), self.queue_job("--label", "gate5")
+        self.end_job(disp, j4, "done")
+        self.assertEqual(self.queue_mail("Hector"), [])
+        self.sql("UPDATE queue_held_results SET held_at = held_at - ?", RESULT_BATCH_S + 1)
+        Dispatcher(self.store, load_config(home=self.home, allow_unsafe_fs=True), queue_name=j1["queue_name"]) \
+            ._flush_held_results(self.store.list_jobs(active_only=True), now_ts())
+        [single] = self.queue_mail("Hector")
+        self.assertEqual((single["subject"], single["job_id"]), (f"[queue done] {j4['id']} gate4 (1/1)", j4["id"]))
+        self.assertTrue(single["body"].startswith(f"queue job {j4['id']} (gate4): done 1/1 in "))
+        # An explicit --notify, or --each-result, mails each result at once.
+        for extra in (("--notify", "Hector"), ("--each-result",)):
+            j = self.queue_job(*extra)
+            self.assertEqual(self.store.get_job(j["id"])["notify_on"], "terminal")
+            self.end_job(disp, j, "done")
+            self.assertEqual(len(self.queue_mail("Hector")), 1, extra)
+        self.end_job(disp, j5, "done")
+        self.assertEqual(len(self.queue_mail("Hector")), 1)
 
 if __name__ == "__main__":
     unittest.main()

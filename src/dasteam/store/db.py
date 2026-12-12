@@ -22,6 +22,8 @@ from ..util import (
     VALID_ROLES,
     VALID_TASK_KINDS,
     VALID_TASK_STATES,
+    STAFFING_ROLES,
+    TASK_MAIL_KINDS,
     StoreBusy,
     UsageError,
     clean_brief,
@@ -34,7 +36,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 17
+SCHEMA_VERSION = 18
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -301,6 +303,31 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE INDEX IF NOT EXISTS idx_alerts_open ON alerts(resolved_at, created_at);
 
+-- Members who receive only what needs them (`msg quiet`), by name in a team: the mark survives
+-- a re-join. A member joined as `architect` is low-traffic without one.
+CREATE TABLE IF NOT EXISTS quiet_members (
+    topic       TEXT NOT NULL REFERENCES topics(name),
+    agent       TEXT NOT NULL,
+    agent_disp  TEXT NOT NULL,
+    set_by      TEXT NOT NULL,
+    set_at      REAL NOT NULL,
+    PRIMARY KEY (topic, agent)
+);
+
+-- Successful job results a dispatcher holds back while their submitter has other jobs in the
+-- queue; it mails them as one batch (see `Dispatcher._flush_held_results`).
+CREATE TABLE IF NOT EXISTS queue_held_results (
+    job_id       TEXT PRIMARY KEY,
+    queue_name   TEXT NOT NULL,
+    who          TEXT NOT NULL,
+    notify_to    TEXT NOT NULL,
+    notify_topic TEXT NOT NULL,
+    subject      TEXT NOT NULL,
+    line         TEXT NOT NULL,
+    held_at      REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_held_results_queue ON queue_held_results(queue_name, held_at);
+
 -- Background services report here what they can do (e.g. `github:<host>:<pid>`, a monitor
 -- polling pull requests and whether it has credentials), so commands can refuse work no
 -- service would carry out. A report is current until `fresh_until`.
@@ -450,7 +477,9 @@ class LocalStore:
         with exclusive shards waits for an architect's approval); version 10 adds
         `sessions.wait_deliveries` (consecutive background `msg wait` deliveries without subsequent
         turn activity, cleared on real agent actions); version 11 adds the explicit join time
-        so listener heartbeats cannot change which session represents a restarted agent. Processes from before it name their insert columns and read
+        so listener heartbeats cannot change which session represents a restarted agent; version 18
+        adds the `quiet_members` and `queue_held_results` tables (created by the schema script) and
+        the recipient delivery `skip` (a broadcast that passes a low-traffic member by). Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -1128,6 +1157,63 @@ class LocalStore:
                 add(m)
         return {"to": [names[k] for k in out], "live": any(k in live for k in out)}
 
+    @staticmethod
+    def _joined(conn: sqlite3.Connection, agent_key: str, topic_slug: str) -> sqlite3.Row | None:
+        """The active session (its `role`) of `agent_key` in team `topic_slug`, if it is joined."""
+        return conn.execute(
+            "SELECT s.role FROM sessions s, json_each(s.topics_json) t "
+            "WHERE s.agent = ? AND s.state = 'active' AND t.value = ? ORDER BY s.heartbeat_at DESC LIMIT 1",
+            (agent_key, topic_slug),
+        ).fetchone()
+
+    @staticmethod
+    def _quiet_members(conn: sqlite3.Connection, topic_slug: str) -> dict[str, str]:
+        """The low-traffic members of team `topic_slug` (key -> display name): those marked with
+        `set_quiet`, and those joined as `architect`."""
+        out = {r["agent"]: r["agent_disp"] for r in conn.execute(
+            "SELECT agent, agent_disp FROM quiet_members WHERE topic = ?", (topic_slug,))}
+        for r in conn.execute(
+            "SELECT s.agent, s.agent_disp FROM sessions s, json_each(s.topics_json) t "
+            "WHERE s.state = 'active' AND s.role = 'architect' AND s.parent_agent IS NULL AND t.value = ?",
+            (topic_slug,),
+        ):
+            out.setdefault(r["agent"], r["agent_disp"])
+        return out
+
+    def set_quiet(self, *, topic: str, agent: str, by: str, quiet: bool = True) -> dict[str, Any]:
+        """Mark member `agent` of team `topic` low-traffic (or, `quiet=False`, no longer): mail
+        from the team's members reaches it only when it needs it (see `send_message`). Only a
+        manager or architect of the team (`by`) sets it; the mark stays with the name. Returns
+        `agent`, `topic`, `quiet` (in effect now) and `architect` (low-traffic by role)."""
+        slug, _ = validate_topic(topic)
+        key, disp = validate_agent(agent)
+        by_key, by_disp = validate_agent(by)
+        with self._tx(write=True) as conn:
+            row = self._joined(conn, by_key, slug)
+            if not row or row["role"] not in STAFFING_ROLES:
+                raise UsageError(f"only a manager or architect of {slug} marks a member low-traffic")
+            seen = conn.execute(
+                "SELECT s.agent_disp FROM sessions s, json_each(s.topics_json) t WHERE s.agent = ? AND t.value = ? "
+                "ORDER BY s.heartbeat_at DESC LIMIT 1",
+                (key, slug),
+            ).fetchone()
+            if not seen:
+                raise UsageError(f"{disp} never joined {slug}")
+            disp = seen["agent_disp"]
+            if quiet:
+                conn.execute(
+                    "INSERT OR REPLACE INTO quiet_members(topic, agent, agent_disp, set_by, set_at) VALUES (?, ?, ?, ?, ?)",
+                    (slug, key, disp, by_disp, now_ts()),
+                )
+            else:
+                conn.execute("DELETE FROM quiet_members WHERE topic = ? AND agent = ?", (slug, key))
+            architect = bool(conn.execute(
+                "SELECT 1 FROM sessions s, json_each(s.topics_json) t WHERE s.agent = ? AND s.state = 'active' "
+                "AND s.role = 'architect' AND s.parent_agent IS NULL AND t.value = ?",
+                (key, slug),
+            ).fetchone())
+        return {"agent": disp, "topic": slug, "quiet": quiet or architect, "architect": architect}
+
     def subagent_sessions(self, *, parent: str) -> list[dict[str, Any]]:
         """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`,
         `cli`, `model`, `joined_at`."""
@@ -1356,6 +1442,7 @@ class LocalStore:
             # `queue wait` with no heartbeat for as long as the job takes.
             on_job = {r[0] for r in conn.execute(
                 "SELECT DISTINCT LOWER(who) FROM jobs WHERE state IN ('queued', 'running')").fetchall()}
+            marked_quiet = {(r[0], r[1]) for r in conn.execute("SELECT topic, agent FROM quiet_members").fetchall()}
 
         local_host = socket.gethostname()
         live_listeners_by_agent: dict[str, list[dict[str, Any]]] = {}
@@ -1484,6 +1571,11 @@ class LocalStore:
                         "down_at": None,
                     }
 
+        # Low-traffic (see `set_quiet`): an architect, or marked in this team (any of its teams).
+        for r in by_agent.values():
+            teams = [topic_slug] if topic_slug else r["topics"]
+            r["quiet"] = (r["role"] == "architect" and not r["parent"]) or any((t, r["agent_key"]) in marked_quiet for t in teams)
+
         # Freshest first, each member followed by its sub-agents.
         rows = sorted(by_agent.values(), key=lambda x: x["heartbeat_at"], reverse=True)
         tops = [r for r in rows if not r["parent"]]
@@ -1519,7 +1611,16 @@ class LocalStore:
         attachments: list[dict[str, Any]] | None = None,
         create_topic: bool = False,
         run_watch_id: int | None = None,
+        force: str = "",
+        new_task: str = "",
     ) -> dict[str, Any]:
+        """Mail `to`/`cc` (or everyone: `broadcast`) in team `topic`.
+
+        A joined member of the team (not the queue, the monitor or the owner) is bound by the team's
+        mail rules: kinds `request` and `task` reference a task (`task_id`, or `new_task`: the title
+        of a new task for the one `to` recipient), and a low-traffic member (`set_quiet`) gets no
+        kind `note` and no copy, and is passed by in a broadcast. `force` (a reason, put first in
+        the body) overrides the low-traffic rule."""
         to_list = [validate_agent(r) for r in (to or []) if r and r != "*"]
         if any(r == "*" for r in (to or [])):
             broadcast = True
@@ -1544,6 +1645,8 @@ class LocalStore:
             attachments=attachments,
             create_topic=create_topic,
             run_watch_id=run_watch_id,
+            force=force,
+            new_task=new_task,
         )
 
     def send_team_message(
@@ -1562,6 +1665,7 @@ class LocalStore:
         status: str | None = None,
         session_id: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
+        force: str = "",
     ) -> dict[str, Any]:
         """Team-to-team message from the sender's team `topic` to the managers of team `team`.
 
@@ -1590,6 +1694,7 @@ class LocalStore:
             create_topic=False,
             team=team or "",
             team_route=True,
+            force=force,
         )
 
     def _team_route(
@@ -1653,6 +1758,8 @@ class LocalStore:
         team: str = "",
         team_route: bool = False,
         run_watch_id: int | None = None,
+        force: str = "",
+        new_task: str = "",
     ) -> dict[str, Any]:
         topic_slug, _ = validate_topic(topic)
         sender_key, sender_disp = validate_agent(sender)
@@ -1666,6 +1773,12 @@ class LocalStore:
         if not subj:
             first_line = next((ln.strip() for ln in body_text.splitlines() if ln.strip()), "")
             subj = flatten_one_line(first_line or f"{kind_clean} from {sender_disp}", max_len=140)
+        force = flatten_one_line(force) if force else ""
+        if force:
+            body_text = f"[forced: {force}]\n{body_text}"
+        new_task = flatten_one_line(new_task) if new_task else ""
+        if new_task and task_id is not None:
+            raise UsageError("give --task or --new-task, not both")
 
         stored_arts: list[dict[str, Any]] = list(attachments or [])
         # Auto-offload oversized inline bodies to artifact store to protect agent context budgets
@@ -1719,9 +1832,46 @@ class LocalStore:
                 topic_slug, to_list, cc_list = self._team_route(
                     conn, origin=origin_topic, team=team, parent=parent_row
                 )
-            else:
+            skipped: dict[str, str] = {}
+            if not team_route:
+                if new_task:
+                    if broadcast or len({k for k, _ in to_list}) != 1:
+                        raise UsageError("--new-task needs exactly one --to recipient: the task's owner")
+                    task_id = self._insert_task(
+                        conn, slug=topic_slug, title=new_task, owner=to_list[0], assigner=(sender_key, sender_disp),
+                        priority="medium", ack_due=ts + 600.0, summary="", kind="task", pr=None, ts=ts,
+                    )
+                if self._joined(conn, sender_key, topic_slug):
+                    # The team's mail rules bind its joined members; the queue, the monitor and
+                    # the owner are not joined.
+                    if kind_clean in TASK_MAIL_KINDS and task_id is None:
+                        raise UsageError(
+                            f"kind {kind_clean} references work on the task board: add --task <id> (an existing "
+                            f"task) or --new-task \"<title>\" (a new task for the one --to recipient)"
+                        )
+                    quiet = self._quiet_members(conn, topic_slug)
+                    quiet.pop(sender_key, None)
+                    if not force:
+                        hit = [d for k, d in to_list if k in quiet] if kind_clean == "note" else []
+                        hit += [d for k, d in cc_list if k in quiet and d not in hit]
+                        if hit:
+                            raise UsageError(
+                                f"{', '.join(hit)} {'is' if len(hit) == 1 else 'are'} low-traffic: send them only "
+                                f"results they asked for, review requests, decisions needed or soundness findings "
+                                f"(say which with --kind result|review|question|decision|block; no note, no --cc), "
+                                f"or override with --force \"<reason>\""
+                            )
+                        if broadcast:
+                            skipped = quiet
                 to_list = self._with_proxies(conn, to_list)
                 cc_list = self._with_proxies(conn, cc_list)
+            if task_id is not None:
+                trow = conn.execute("SELECT id, kind, priority FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if not trow:
+                    raise UsageError(f"task #{task_id} not found")
+                tag = self._task_tag(dict(trow))
+                if kind_clean in TASK_MAIL_KINDS and not subj.startswith(f"[task #{task_id} "):
+                    subj = f"{tag} {subj}"
 
             next_seq = (
                 conn.execute(
@@ -1780,6 +1930,12 @@ class LocalStore:
                     "INSERT OR IGNORE INTO message_recipients(message_id, recipient, recipient_disp, delivery) VALUES (?, '*', '*', 'to')",
                     (msg_id,),
                 )
+            for r_key, r_disp in skipped.items():
+                if r_key not in seen_r:  # a broadcast passes this low-traffic member by
+                    conn.execute(
+                        "INSERT INTO message_recipients(message_id, recipient, recipient_disp, delivery) VALUES (?, ?, ?, 'skip')",
+                        (msg_id, r_key, r_disp),
+                    )
 
             for art in stored_arts:
                 conn.execute(
@@ -1835,6 +1991,7 @@ class LocalStore:
             rlist = rec_by_msg.get(d["id"], [])
             d["to"] = [x["recipient_disp"] for x in rlist if x["delivery"] == "to"]
             d["cc"] = [x["recipient_disp"] for x in rlist if x["delivery"] == "cc"]
+            d["skipped"] = [x["recipient_disp"] for x in rlist if x["delivery"] == "skip"]
             d["acks"] = [
                 {"agent": x["recipient_disp"], "acked_at": x["acked_at"], "note": x["ack_note"]}
                 for x in rlist
@@ -1965,7 +2122,9 @@ class LocalStore:
             for r in rows:
                 seq = r["seq"]
                 is_self = r["sender"] == agent_key
-                my_del = r["my_delivery"]  # 'to', 'cc', or None
+                my_del = r["my_delivery"]  # 'to', 'cc', 'skip' (a broadcast passed me by), or None
+                if my_del == "skip":
+                    continue
                 is_bcast = bool(r["broadcast"]) and not is_self
                 prio = r["priority"]
                 kind = r["kind"]
@@ -2252,7 +2411,7 @@ class LocalStore:
             rows = conn.execute(
                 "SELECT id FROM (SELECT id, created_at FROM messages WHERE sender = ? "
                 "UNION SELECT m.id, m.created_at FROM message_recipients r JOIN messages m ON m.id = r.message_id "
-                "WHERE r.recipient = ?) ORDER BY created_at DESC, id DESC LIMIT ?",
+                "WHERE r.recipient = ? AND r.delivery != 'skip') ORDER BY created_at DESC, id DESC LIMIT ?",
                 (key, key, max(1, min(int(limit), 500))),
             ).fetchall()
             msgs = self._hydrate_messages(conn, [r["id"] for r in rows])
@@ -2320,6 +2479,42 @@ class LocalStore:
         d["brief"] = json.loads(d["brief"]) if d.get("brief") else {}
         return d
 
+    @staticmethod
+    def _task_tag(task: dict[str, Any]) -> str:
+        """The subject prefix of mail about a task: `[task #4 bug high]`."""
+        kind = "" if task["kind"] == "task" else f"{task['kind']} "
+        return f"[task #{task['id']} {kind}{task['priority']}]"
+
+    def _insert_task(
+        self, conn: sqlite3.Connection, *, slug: str, title: str, owner: tuple[str, str], assigner: tuple[str, str],
+        priority: str, ack_due: float | None, summary: str, kind: str, pr: str | None, ts: float,
+        brief: dict[str, str] | None = None,
+    ) -> int:
+        """Insert a task (state `assigned`, or `backlog` without an owner) with its creation event."""
+        (owner_key, owner_disp), (assigner_key, assigner_disp) = owner, assigner
+        cur = conn.execute(
+            """
+            INSERT INTO tasks(
+                topic, title, owner, owner_disp, assigner, assigner_disp,
+                priority, state, ack_due_at, summary, created_at, updated_at, kind, pr, brief
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                slug, flatten_one_line(title), owner_key, owner_disp, assigner_key, assigner_disp,
+                priority, "assigned" if owner_key else "backlog", ack_due, flatten_one_line(summary), ts, ts, kind,
+                pr or None, json.dumps(brief) if brief else None,
+            ),
+        )
+        task_id = int(cur.lastrowid)
+        self._task_event(
+            conn, task_id, assigner_disp,
+            f"created ({kind}, {priority})" + (f", assigned to {owner_disp}" if owner_key else ", backlog")
+            + (f", PR {pr}" if pr else ""),
+        )
+        if owner_key and owner_key != assigner_key:
+            self._reset_capacity(conn, owner_key, ts)
+        return task_id
+
     def _notify_owner(self, task: dict[str, Any], sender_disp: str) -> int:
         """Mail a task to its new owner; the mail's `msg ack` accepts the task."""
         prio = task["priority"]
@@ -2330,7 +2525,7 @@ class LocalStore:
             to=[task["owner_disp"]],
             kind="task",
             priority="urgent" if prio == "high" else "normal",
-            subject=f"[task #{task['id']} {kind}{prio}] {task['title']}",
+            subject=f"{self._task_tag(task)} {task['title']}",
             body=(
                 f"Assigned {kind}task #{task['id']} ({prio}): {task['title']}\n"
                 + (f"{task['summary']}\n" if task["summary"] else "")
@@ -2375,32 +2570,14 @@ class LocalStore:
         if "." in owner_key:
             ack_minutes, notify = None, False
         ack_due = (ts + ack_minutes * 60.0) if (owner_key and ack_minutes and ack_minutes > 0) else None
-        state = "assigned" if owner_key else "backlog"
         with self._tx(write=True) as conn:
             if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
                 raise UsageError(f"topic {slug!r} does not exist")
-            cur = conn.execute(
-                """
-                INSERT INTO tasks(
-                    topic, title, owner, owner_disp, assigner, assigner_disp,
-                    priority, state, ack_due_at, summary, created_at, updated_at, kind, pr, brief
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    slug, flatten_one_line(title), owner_key, owner_disp, assigner_key, assigner_disp,
-                    prio, state, ack_due, flatten_one_line(summary), ts, ts, kind, pr or None,
-                    json.dumps(brief) if brief else None,
-                ),
-            )
-            task_id = int(cur.lastrowid)
-            self._task_event(
-                conn, task_id, assigner_disp,
-                f"created ({kind}, {prio})" + (f", assigned to {owner_disp}" if owner_key else ", backlog")
-                + (f", PR {pr}" if pr else ""),
+            task_id = self._insert_task(
+                conn, slug=slug, title=title, owner=(owner_key, owner_disp), assigner=(assigner_key, assigner_disp),
+                priority=prio, ack_due=ack_due, summary=summary, kind=kind, pr=pr, ts=ts, brief=brief,
             )
             task = self._task_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
-            if owner_key and owner_key != assigner_key:
-                self._reset_capacity(conn, owner_key, ts)
 
         if notify and owner_key and owner_key != assigner_key:
             task["message_id"] = self._notify_owner(task, assigner_disp)
@@ -3117,6 +3294,30 @@ class LocalStore:
                 (queue_name, cutoff),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def hold_queue_result(
+        self, *, job_id: str, queue_name: str, who: str, notify_to: str, notify_topic: str, subject: str, line: str,
+    ) -> None:
+        """Keep a successful job's result mail (`subject`, one-line body `line`) for a later batch."""
+        with self._tx(write=True) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO queue_held_results(job_id, queue_name, who, notify_to, notify_topic, subject, "
+                "line, held_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (job_id, queue_name, who, notify_to, notify_topic, subject, line, now_ts()),
+            )
+
+    def held_queue_results(self, *, queue_name: str) -> list[dict[str, Any]]:
+        """The results held for queue `queue_name` (see `hold_queue_result`), oldest first."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT * FROM queue_held_results WHERE queue_name = ? ORDER BY held_at, job_id", (queue_name,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def release_queue_results(self, *, job_ids: list[str]) -> int:
+        """Forget held results once mailed; returns how many."""
+        with self._tx(write=True) as conn:
+            return sum(conn.execute("DELETE FROM queue_held_results WHERE job_id = ?", (j,)).rowcount for j in job_ids)
 
     def set_queue_meta(self, queue_name: str, key: str, value: Any) -> None:
         ts = now_ts()

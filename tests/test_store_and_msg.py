@@ -424,5 +424,33 @@ class TestStoreAndMsg(unittest.TestCase):
             srv2.server_close()
 
 
+    def test_mail_rules_hold_through_the_daemon(self) -> None:
+        # The team's mail rules live in the store, so a remote client meets them too.
+        self.store.create_topic("rules-t")
+        self.store.join_session(session_id="m", agent="Mona", topics=["rules-t"], role="manager")
+        self.store.join_session(session_id="a", agent="Arch", topics=["rules-t"], role="architect")
+        self.store.join_session(session_id="d", agent="Dev", topics=["rules-t"], role="developer")
+        srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th.start()
+        try:
+            remote = RemoteStore(self.cfg, f"http://127.0.0.1:{srv.server_address[1]}")
+            with self.assertRaisesRegex(UsageError, "Arch is low-traffic"):
+                remote.send_message(topic="rules-t", sender="Dev", to=["Arch"], kind="note", body="fyi")
+            with self.assertRaisesRegex(UsageError, "--new-task"):
+                remote.send_message(topic="rules-t", sender="Mona", to=["Dev"], kind="request", body="port it")
+            m = remote.send_message(topic="rules-t", sender="Mona", to=["Dev"], kind="request", body="port it",
+                                    new_task="Port the walker")
+            self.assertEqual(remote.get_task(task_id=m["task_id"])["owner_disp"], "Dev")
+            self.assertEqual(remote.set_quiet(topic="rules-t", agent="Dev", by="Arch")["quiet"], True)
+            self.assertTrue(next(r for r in remote.who(topic="rules-t") if r["agent"] == "Dev")["quiet"])
+            remote.hold_queue_result(job_id="j1", queue_name="q", who="Dev", notify_to="Dev", notify_topic="rules-t",
+                                     subject="[queue done] j1 x (1/1)", line="queue job j1 (x): done 1/1 in 3s")
+            self.assertEqual([h["job_id"] for h in remote.held_queue_results(queue_name="q")], ["j1"])
+            self.assertEqual(remote.release_queue_results(job_ids=["j1"]), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 if __name__ == "__main__":
     unittest.main()

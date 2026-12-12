@@ -7,9 +7,9 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 
 ## Every turn
 1. **Listener:** arm `msg wait` once per session and re-arm **only** when a `msg wait` command itself returns with mail (never defensively on other wakes, never while one is already running — the Stop hook tells you if it is ever missing).
-2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`: it records your plan and wakes no one. Never mail an acknowledgement (`msg send` refuses one). Mail only when a reader must act or a result is due.
+2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`: it records your plan and wakes no one. Never mail an acknowledgement (`msg send` refuses a short mail opening with "Received", "Thanks", "Noted" and the like unless it asks a question or carries an attachment). Mail only when a reader must act or a result is due.
 3. **Status:** `msg status "doing X"` / `"waiting on Y"` whenever your work changes: start or finish a task, job or sub-agent, before every wait (job, review, reply), and before ending a turn. Your chat reply is not read by the team; your status is. A status goes stale once you have worked 10 minutes past it (`msg who` and `dasteam top` mark it `[>= NNm]`; your own `msg` commands and the Stop hook remind you). A true "waiting on X" does not go stale while you wait: never refresh it with a timer, a loop or `schedule`.
-4. **Task board:** do assigned work under a task id. Move its state as it changes (`msg task update <id> --state in_progress|blocked|done`), link its PR (`--pr <PR URL>`), and turn a request you receive by mail into a task (`msg task add`). File bugs you will not fix now in the backlog: `msg task add --kind bug --title "..."` (no `--to`).
+4. **Task board:** do assigned work under a task id. Move its state as it changes (`msg task update <id> --state in_progress|blocked|done`), link its PR (`--pr <PR URL>`), and turn a request you receive by mail into a task (`msg task add`). `msg send --kind request|task` needs `--task <id>` or `--new-task "<title>"` (a task for the one `--to`). File bugs you will not fix now in the backlog: `msg task add --kind bug --title "..."` (no `--to`).
 5. **Spare capacity (root members that take assigned work; not managers, architects or sub-agents):** your status and your `msg wait` always carry how much more work you could take now, such as sub-agent slots your project allows you and you do not use: `msg status --free <n> "..."`, `msg wait --free <n>` (`0` when full). `msg wait` refuses to start without it, and the Stop hook asks for it when your status changed since you last declared it. Free capacity alerts the manager until it assigns you work or answers `msg standby`; then stand by.
 
 ## Alerts (every member)
@@ -30,12 +30,14 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 
 ## Wait without polling
 - **Mail:** the listener above; a sub-agent waits with one foreground `msg wait --as <Parent>.<name>`, which returns every few minutes to be run again (exit 75). With a listener or watcher armed, `msg check` is for a wake only: after "no new mail" do not check again.
-- **Queue jobs:** results are mailed to the submitter (`--who`, your name). Otherwise wait with one `queue wait <id>` (Claude Code: in the background, one notification). Never loop `queue show/list/status`, never a timed `msg wait --timeout`, `sleep` or until-loop, and never a polling Monitor.
+- **Queue jobs:** results are mailed to the submitter (`--who`, your name): a failure at once, successes in one mail once your last job in the queue ends (at most 5 minutes late). Otherwise wait with one `queue wait <id>` (Claude Code: in the background, one notification). Never loop `queue show/list/status`, never a timed `msg wait --timeout`, `sleep` or until-loop, and never a polling Monitor.
 - **GitHub Actions:** `msg run watch <run URL>` mails the final result of a specific workflow run, including a manual gate on a branch. Keep your usual mailbox listener armed.
 - **GitHub:** `msg pr watch <PR URL>` mails you on merge/close, ready/draft, push, conflict, review, a failed check (required or optional) and all required checks passed; `msg pr unwatch` / `msg pr list`. Never loop on `gh pr checks` or `gh pr view`. If the watch is refused (exit 69: no monitor with a GitHub login), check the PR yourself at your natural steps, never in a loop.
 
 ## Communicate without noise
 - **Addressing:** `--to A,B` for those who must act; `--cc C` for passive FYI (held while cold); `--broadcast` only for rules, main-tip, or ownership changes everyone must know.
+- **Low-traffic members** (`[quiet]` in `msg who`: the architect, and members marked with `msg quiet <Member>` by a manager or architect) get no `note` and no `--cc`, and broadcasts pass them by: `msg send` refuses otherwise (`--force "<reason>"` overrides).
+- **No relays:** cite a message as `#<id>` only for those who lack it; `msg send` tells you when all recipients already have it.
 - **Progress lives in status, results in mail:** one result mail when done, not progress ticks.
 - **Other teams:** `msg send --team <their-topic> ...` reaches that team's managers; answer a team message with `msg send --re <id> ...`. Never post into another team's topic.
 - **Large payloads:** `--attach <file>` for patches, logs and reports (bodies >4 KB auto-offload). Include repo, base commit and the action needed.

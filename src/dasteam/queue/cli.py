@@ -106,6 +106,18 @@ def _notify_target(store: Any, args: argparse.Namespace, who: str, team: str) ->
     return (to, topic) if topic else (None, None)
 
 
+def _notify_on(args: argparse.Namespace) -> str:
+    """When the result is mailed: `fail` (failures only); `terminal` (each result at once: an
+    explicit --notify or --each-result); else `batch` (a failure at once, successes together
+    once the submitter has no other job queued or running in the queue, see the dispatcher)."""
+    if args.on_fail_only:
+        return "fail"
+    return "terminal" if (args.notify or args.each_result) else "batch"
+
+
+EACH_RESULT_HELP = ("mail this job's result as soon as it ends (default: a success waits for your other jobs in the "
+                    "queue and comes in one mail with theirs, at most 5 min later; --notify implies this)")
+
 EXCLUSIVE_HELP = ("why the job needs the whole machine (exclusive shards wait for an architect's approval; "
                   "required when the job has exclusive shards)")
 REASON_HELP = ("why the job needs high priority (required with --prio high; it runs as medium "
@@ -280,7 +292,7 @@ def _submit_manifest(
         manifest=manifest,
         notify_to=notify_to,
         notify_topic=notify_topic,
-        notify_on="fail" if args.on_fail_only else "terminal",
+        notify_on=_notify_on(args),
         approval=approval,
         approved_by=approved_by,
     )
@@ -450,6 +462,7 @@ def build_parser() -> StrictQueueParser:
     pr.add_argument("--no-notify", action="store_true", help="mail the result to no one")
     pr.add_argument("--notify-topic", help="topic for completion notification")
     pr.add_argument("--on-fail-only", action="store_true")
+    pr.add_argument("--each-result", action="store_true", help=EACH_RESULT_HELP)
     pr.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP)
     pr.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
 
@@ -480,6 +493,7 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--no-notify", action="store_true", help="mail the result to no one")
     ps.add_argument("--notify-topic")
     ps.add_argument("--on-fail-only", action="store_true")
+    ps.add_argument("--each-result", action="store_true", help=EACH_RESULT_HELP)
     ps.add_argument("--verbose", action="store_true", help="print non-fatal validation notes")
     ps.add_argument("command", nargs=argparse.REMAINDER)
 
