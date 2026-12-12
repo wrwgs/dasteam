@@ -120,6 +120,7 @@ max_shard_mem_cap_gib = 24.0
 # max_preemptions = 3          # re-queue budget for idempotent shards evicted under memory pressure
 # remote_dir = "/shared/.dasteam-remote" # shared dir for remote `queue worker` logs & QUEUE_OUT (outside DASTEAM_HOME)
 # job_cap = 8                  # unset: admission alone limits the running jobs
+# delivered_window_s = 300.0   # window the delivered standard shard-seconds are summed over (`dasteam top`, event log)
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
                                # memory (with what they run) as `services`; accounting only
 

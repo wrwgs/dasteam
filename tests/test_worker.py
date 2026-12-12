@@ -497,9 +497,14 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     # Tick until job completes
                     deadline = time.time() + 15.0
                     saw_remote_running = False
+                    saw_cpu_used = False
                     while time.time() < deadline:
                         disp.tick()
                         worker.tick()
+                        w_units = (store1.get_queue_meta("default", worker_state_key("mac2")) or {}).get("units") or {}
+                        if w_units:
+                            self.assertTrue(all("cpu_used_s" in u for u in w_units.values()))
+                            saw_cpu_used = True
                         job = store1.get_job("j-e2e")
                         assert job is not None
                         tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
@@ -523,6 +528,11 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertEqual(bsh["attempt_host"], socket.gethostname())
                     self.assertEqual(tsh["attempt_host"], f"{REMOTE_HOST_PREFIX}mac2")
                     self.assertTrue(saw_remote_running)
+                    self.assertTrue(saw_cpu_used)
+                    # Both machines delivered (unrated: the commands have no standards yet)
+                    delivered = store1.get_queue_meta("default", "last_tick")["delivered"]
+                    self.assertGreater(delivered["by_worker"]["mac2"]["unrated_s"], 0.0)
+                    self.assertGreater(delivered["by_worker"]["local"]["unrated_s"], 0.0)
                     # Shared remote_dir log is directly readable on dispatcher host
                     self.assertTrue(str(tsh["log_path"]).startswith(str(remote_dir)))
                     self.assertIn("ran on mac2", Path(tsh["log_path"]).read_text(encoding="utf-8"))
@@ -552,6 +562,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertEqual(snap["queue"]["workers"][0]["name"], "mac2")
                     frame = render_frame(store1, cfg1, disp.sampler, queue_name="default", style=Style())
                     self.assertIn("workers: @mac2", frame)
+                    self.assertEqual(snap["queue"]["delivered"]["window_s"], 300.0)
+                    self.assertIn("delivered 0 s / 5 min (+", frame)
             finally:
                 worker._release_lock()
                 disp._release_lock()

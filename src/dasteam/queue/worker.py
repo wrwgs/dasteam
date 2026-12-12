@@ -115,6 +115,9 @@ class QueueWorker:
         self._dead_since: dict[str, float] = {}
         self._cpu_prev: dict[str, tuple[float, float, dict[int, float] | None]] = {}
         self._cpu_ema: dict[str, float] = {}
+        # CPU seconds each unit has used so far, summed from the per-heartbeat deltas (so a
+        # process that exited keeps counting); published as `cpu_used_s`.
+        self._cpu_used: dict[str, float] = {}
         self._prev_psi_full_total: float | None = None
         self._last_psi_evict_t: float = 0.0
         self._prev_throttled: tuple[float, float] | None = None
@@ -447,6 +450,7 @@ class QueueWorker:
                 ])
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
+                self._cpu_used.pop(tok, None)
                 self._dead_since.pop(tok, None)
             # Drop any pending receipt for a token explicitly killed by dispatcher
             self._receipts.pop(tok, None)
@@ -494,6 +498,7 @@ class QueueWorker:
                 self._units.pop(tok, None)
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
+                self._cpu_used.pop(tok, None)
                 self._dead_since.pop(tok, None)
                 continue
 
@@ -513,6 +518,7 @@ class QueueWorker:
                     self._units.pop(tok, None)
                     self._cpu_prev.pop(tok, None)
                     self._cpu_ema.pop(tok, None)
+                    self._cpu_used.pop(tok, None)
                     self._dead_since.pop(tok, None)
                     continue
             else:
@@ -552,11 +558,13 @@ class QueueWorker:
                 self._units.pop(tok, None)
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
+                self._cpu_used.pop(tok, None)
                 self._dead_since.pop(tok, None)
                 continue
 
             # Update per-unit CPU EMA
             prev = self._cpu_prev.get(tok)
+            delta_cpu = 0.0
             if prev is not None and now > prev[0]:
                 prev_t, prev_total, prev_pids = prev
                 if st.pid_cpu_s is not None and prev_pids is not None:
@@ -569,6 +577,8 @@ class QueueWorker:
                 ema = float(entry.get("cores", 1.0))
             self._cpu_prev[tok] = (now, st.cpu_s, st.pid_cpu_s)
             self._cpu_ema[tok] = ema
+            used = self._cpu_used.get(tok)
+            self._cpu_used[tok] = st.cpu_s if used is None else used + delta_cpu
             if st.alive:
                 queue_busy_cores += ema
 
@@ -579,6 +589,7 @@ class QueueWorker:
                 "alive": bool(st.alive),
                 "mem_gib": round(st.mem_gib, 4),
                 "cpu_s": round(st.cpu_s, 3),
+                "cpu_used_s": round(self._cpu_used[tok], 3),
                 "ema_cores": round(ema, 3),
                 "pid": pid,
                 "pgid": pgid,
@@ -602,6 +613,7 @@ class QueueWorker:
                         "alive": True,
                         "mem_gib": 0.0,
                         "cpu_s": 0.0,
+                        "cpu_used_s": 0.0,
                         "ema_cores": float(e.get("cores", 1.0)),
                         "pid": e.get("pid"),
                         "pgid": e.get("pgid"),

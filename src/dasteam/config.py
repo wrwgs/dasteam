@@ -56,6 +56,8 @@ class QueueConfig:
     long_step_s: float = 300.0
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
     ramp_s: float = 30.0
+    # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
+    delivered_window_s: float = 300.0
     aging_s: float = 180.0
     aging_every: int = 10
     reap_grace_s: float = 10.0
@@ -204,6 +206,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "long_step_s",
         "max_shard_s",
         "ramp_s",
+        "delivered_window_s",
         "aging_s",
         "aging_every",
         "reap_grace_s",

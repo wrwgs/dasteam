@@ -182,6 +182,31 @@ class History:
             return max(1.0, float(statistics.median(fam_ok)))
         return None
 
+    def _standard_rows(self, key_exact: str, key_family: str) -> list[dict[str, Any]]:
+        """The last successful runs of this command, else of its family, when there are 3 or
+        more of them; the runs its standards are measured on."""
+        rows = [r for r in self._by_exact.get(key_exact, []) if int(r["exit_code"]) == 0][-20:]
+        if not rows:
+            rows = [r for r in self._by_family.get(key_family, []) if int(r["exit_code"]) == 0][-20:]
+        return rows if len(rows) >= 3 else []
+
+    def standard_s(self, key_exact: str, key_family: str) -> float | None:
+        """The command's undisturbed duration: the 25th percentile of the wall time of its
+        recent successful runs (see `_standard_rows`), or None."""
+        walls = sorted(float(r["wall_s"]) for r in self._standard_rows(key_exact, key_family))
+        if not walls:
+            return None
+        return walls[max(0, math.ceil(0.25 * len(walls)) - 1)]
+
+    def standard_cpu_s(self, key_exact: str, key_family: str) -> float | None:
+        """The CPU seconds a run of the command takes: the median of `mean_cores * wall_s` over
+        the runs `standard_s` is measured on, or None (also when it is not positive)."""
+        rows = self._standard_rows(key_exact, key_family)
+        if not rows:
+            return None
+        cpu = float(statistics.median(float(r["mean_cores"]) * float(r["wall_s"]) for r in rows))
+        return cpu if cpu > 0 else None
+
     def expected_s(self, key_exact: str, key_family: str, declared_s: float) -> float:
         learned = self.typical_s(key_exact, key_family)
         return learned if learned is not None else max(1.0, float(declared_s))

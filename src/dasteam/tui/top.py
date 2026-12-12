@@ -302,6 +302,14 @@ def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
     return "  workers: " + " | ".join(parts)
 
 
+def _delivered_text(d: dict[str, Any]) -> str:
+    """`delivered 1,240 s / 5 min (+80 s unrated)`: standard shard-seconds over the trailing window."""
+    w = d.get("window_s")
+    per = "" if w is None else (f" / {float(w) / 60:g} min" if float(w) % 60 == 0 else f" / {float(w):g} s")
+    unrated = float(d.get("unrated_s") or 0.0)
+    return f"delivered {float(d.get('rated_s') or 0.0):,.0f} s{per}" + (f" (+{unrated:,.0f} s unrated)" if unrated >= 0.5 else "")
+
+
 def _job_worker_tag(job: dict[str, Any], st: Style) -> str:
     jw = job.get("workers") or {}
     if not jw:
@@ -367,6 +375,7 @@ def render_frame(
     lines.append(
         st.title(f"QUEUE ({queue_name or 'all'}):") + f" {len(jobs)} active jobs | {q['running']} running, {q['ready']} ready"
         + (f" | {_mem_breakdown(m, mem['shards'], mem['services'], mem['local'])}" if mem else "")
+        + (f" | {_delivered_text(q['delivered'])}" if q.get("delivered") else "")
     )
     if workers:
         lines.append(_format_workers_line(workers, st))

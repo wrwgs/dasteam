@@ -6,7 +6,13 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   the queue's limit, statistical room clamped/unclamped, typical + quadrature tail commitment,
   cgroup PSI and host/cgroup memory breakdown; `mem_model`, here and per worker: what admission
   assumed of that machine's running shards, see `scheduler.mem_model_summary`), swap-out, running and waiting shards with wait
-  reasons, and any aged hold with its shadow time.
+  reasons, and any aged hold with its shadow time; `delivered`: the work delivered over the
+  trailing window (`window_s`, `rated_s` standard shard-seconds, `unrated_s` wall seconds of
+  commands without standards, and both by worker in `by_worker`, `local` for this host; see
+  `delivered.py`).
+- `window`: a delivered-work window closed (windows are aligned to multiples of `window_s` in
+  epoch time): its `start`, `window_s`, `rated_s`, `unrated_s`, `by_worker`, and `running_mean`,
+  the mean number of running shards over its ticks.
 - `start`: a shard attempt started: cores declared and learned, typical/bound memory and cap,
   the command's measured mean memory (`mean_gib`, null when unknown),
   expected seconds, wait time, containment backend.
