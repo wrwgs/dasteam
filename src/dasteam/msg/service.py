@@ -53,6 +53,13 @@ def capacity_tag(row: dict[str, Any]) -> str:
     return f"[free {free}] " if free else ""
 
 
+def wip_tag(row: dict[str, Any]) -> str:
+    """A roster row's work in progress against its limit (`msg limit`): `[2/3] `, with the team
+    when it has limits in several, or nothing."""
+    wip = row.get("wip") or []
+    return "".join(f"[{w['working']}/{w['limit']}{' ' + w['topic'] if len(wip) > 1 else ''}] " for w in wip)
+
+
 def down_tag(row: dict[str, Any], tz: str | None = None) -> str:
     """A roster row's outage (`[down: usage limit, resets 15:00 PST] `, see `session_outage`), or
     nothing."""
@@ -64,10 +71,10 @@ def down_tag(row: dict[str, Any], tz: str | None = None) -> str:
 
 def format_status(row: dict[str, Any], now: float, tz: str | None = None) -> str:
     """A roster row's status line, marked `[>= NNm]` once it is stale (see STALE_STATUS_S) and
-    led by its outage (`down_tag`), spare capacity (`capacity_tag`) and `[quiet]` for a
-    low-traffic member (see `LocalStore.set_quiet`)."""
+    led by its outage (`down_tag`), spare capacity (`capacity_tag`), work against its limit
+    (`wip_tag`) and `[quiet]` for a low-traffic member (see `LocalStore.set_quiet`)."""
     quiet = "[quiet] " if row.get("quiet") else ""
-    status = down_tag(row, tz) + capacity_tag(row) + quiet + str(row.get("status") or "")
+    status = down_tag(row, tz) + capacity_tag(row) + wip_tag(row) + quiet + str(row.get("status") or "")
     mins = stale_status_minutes(row, now)
     return status if mins is None else f"[>= {mins}m] {status}"
 

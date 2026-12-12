@@ -224,6 +224,36 @@ class TestDiscipline(unittest.TestCase):
                          [("Hector.done", "fyi"), ("Hector.proxied", "fyi")])
         self.assertTrue(all(m["to"] == ["Hector"] for m in note))
 
+    def test_a_subagent_left_by_its_parents_session_is_removed(self) -> None:
+        # Keyed by its CLI's sub-agent id, a quiet sub-agent stays while the parent session that
+        # started it runs; once the parent re-joined in a new session, nothing else removes it.
+        self.store.join_session(session_id="agent-77", agent="Hector.quiet", topics=[], status="x", cli="claude")
+        self.store.join_session(session_id="agent-78", agent="Hector.busy", topics=[], status="x", cli="claude")
+        t = self.store.add_task(topic="team-t", title="Port walker", owner="Hector.quiet", assigner="Hector")
+        self.sql("UPDATE sessions SET heartbeat_at = heartbeat_at - 7200 WHERE parent_agent IS NOT NULL")
+        manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
+        self.store.submit_job(job_id="j1", queue_name="q", who="Hector.busy", team="team-t", prio="low", label="x", manifest=manifest)
+        self.monitor().check_once()
+
+        def subs() -> set[str]:
+            return {r["agent"] for r in self.store.who(topic=None, include_all=True) if r.get("parent")}
+
+        self.assertEqual(subs(), {"Hector.quiet", "Hector.busy"})
+        self.store.join_session(session_id="h-new", agent="Hector", topics=["team-t"], role="developer", status="back")
+        self.monitor().check_once()
+        self.assertEqual(subs(), {"Hector.busy"})  # a running job keeps it
+        self.assertEqual(self.store.get_task(task_id=t["id"])["owner_disp"], "Hector")
+        [note] = [m for m in self.store.recent_messages(topics=["team-t"]) if "removed sub-agent" in (m["subject"] or "")]
+        self.assertEqual((note["to"], note["priority"]), (["Hector"], "fyi"))
+        self.assertIn("and the session of yours that started it has ended", note["body"])
+        self.assertIn(f"Its open tasks are yours now: #{t['id']} (Port walker).", note["body"])
+        # A sub-agent joined before its parent session was recorded is left alone.
+        self.store.join_session(session_id="agent-79", agent="Hector.old", topics=[], status="x", cli="claude")
+        self.sql("UPDATE sessions SET parent_session = NULL, heartbeat_at = heartbeat_at - 7200 WHERE session_id = 'agent-79'")
+        self.store.join_session(session_id="h-newer", agent="Hector", topics=["team-t"], role="developer", status="again")
+        self.monitor().check_once()
+        self.assertIn("Hector.old", subs())
+
     def test_idle_member_alert_goes_to_the_team_and_resolves(self) -> None:
         self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")
         self.monitor().check_once()
@@ -472,6 +502,174 @@ class TestDiscipline(unittest.TestCase):
         self.store.update_task(task_id=t["id"], summary="half done", actor="Hector")
         self.monitor().check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "task_stuck"], [])
+
+    def test_stale_blocked_and_acked_tasks_alert_the_assigner_with_what_to_do(self) -> None:
+        blocked = self.store.add_task(topic="team-t", title="Port walker", owner="Hector", assigner="Priam", notify=False)
+        self.store.update_task(task_id=blocked["id"], state="blocked", actor="Hector")
+        acked = self.store.add_task(topic="team-t", title="Fix CFG", owner="Hector", assigner="Priam", notify=False)
+        self.store.update_task(task_id=acked["id"], state="acked", actor="Hector")
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "task_stuck"], [])
+        self.sql("UPDATE tasks SET updated_at = updated_at - 5 * 3600")
+        self.monitor().check_once()
+        alerts = {a["detail"].split(" (")[0]: a for a in self.store.list_alerts() if a["kind"] == "task_stuck"}
+        b, a = alerts[f"task #{blocked['id']}"], alerts[f"task #{acked['id']}"]
+        self.assertIn("owned by Hector has been blocked without an update for 5h: Hector says what it waits on "
+                      f"in its summary (`msg task update {blocked['id']} --summary", b["detail"])
+        self.assertIn(f"or hands it on (`msg task update {blocked['id']} --owner NAME`)", b["detail"])
+        self.assertIn(f"has been acked without an update for 5h: Hector starts it (`msg task update {acked['id']} "
+                      f"--state in_progress`) or gives it back (`msg task update {acked['id']} --owner Priam`)", a["detail"])
+        self.assertEqual({x["owner"] for x in alerts.values()}, {"Priam"})
+        # A summary saying what it waits on, or starting the task, resolves its alert.
+        self.store.update_task(task_id=blocked["id"], summary="waiting on Ada's ruling", actor="Hector")
+        self.store.update_task(task_id=acked["id"], state="in_progress", actor="Hector")
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "task_stuck"], [])
+
+    def test_a_waiting_status_holds_while_there_is_something_to_wait_on(self) -> None:
+        self.store.update_status(agent="Hector", session_id="h-sid", status="Waiting on Ada's ruling")
+        self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")
+        self.monitor().check_once()
+        [alert] = [a for a in self.store.list_alerts() if a["kind"] == "member_idle"]
+        self.assertIn("Hector has been idle for 60m: status says waiting, but no job, sub-agent, watch or blocked "
+                      "task is open (status: Waiting on Ada's ruling)", alert["detail"])
+        # A blocked task is something to wait on (the change itself is not activity of the member).
+        t = self.store.add_task(topic="team-t", title="Port walker", owner="Hector", assigner="Priam", notify=False)
+        self.store.update_task(task_id=t["id"], state="blocked", actor="Priam")
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
+        self.store.update_task(task_id=t["id"], state="in_progress", actor="Priam")
+        self.monitor().check_once()
+        self.assertEqual(len([a for a in self.store.list_alerts() if a["kind"] == "member_idle"]), 1)
+        # So is a watched pull request or run, and a registered sub-agent, however quiet.
+        self.sql("INSERT INTO run_watches(repo, number, agent, agent_disp, topic, created_at) "
+                 "VALUES ('o/r', 7, 'hector', 'Hector', 'team-t', 0)")
+        self.monitor().check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
+        self.sql("DELETE FROM run_watches")
+        self.store.join_session(session_id="agent-5", agent="Hector.gate", topics=[], status="x", cli="claude")
+        self.sql("UPDATE sessions SET heartbeat_at = heartbeat_at - 3600 WHERE session_id = 'agent-5'")
+        self.monitor(subagent_idle_s=0).check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
+        # "standing by" and "blocked on" read the same; other statuses do not wait on anything.
+        self.store.leave_session(session_id="agent-5")
+        for n, status in enumerate(("standing by for the gate", "blocked on CI", "reviewing")):
+            self.store.update_status(agent="Hector", session_id="h-sid", status=status)
+            back = 3600 + 60 * n  # a new idle period each time: a new alert
+            self.sql("UPDATE sessions SET last_turn_at = last_turn_at - ?, status_at = status_at - ?", back, back)
+            self.monitor().check_once()
+            [alert] = [a for a in self.store.list_alerts() if a["kind"] == "member_idle"]
+            self.assertEqual("status says waiting" in alert["detail"], status != "reviewing", status)
+
+    # A member's tasks when it leaves; work-in-progress limits; status history ------------------
+
+    def test_retiring_with_open_tasks_is_refused_unless_they_are_handed_on(self) -> None:
+        self.store.join_session(session_id="c-sid", agent="Cassandra", topics=["team-t"], role="developer", status="testing")
+        t1 = self.store.add_task(topic="team-t", title="Port walker", owner="Hector", assigner="Priam", notify=False)
+        t2 = self.store.add_task(topic="team-t", title="Fix CFG", owner="Hector", assigner="Priam", notify=False)
+        self.store.update_task(task_id=t2["id"], state="blocked", actor="Hector")
+        done = self.store.add_task(topic="team-t", title="Old", owner="Hector", assigner="Priam", notify=False)
+        self.store.update_task(task_id=done["id"], state="done", actor="Hector")
+        for argv in (("retire", "landed"), ("leave", "--done", "landed"), ("status", "[DONE] landed")):
+            rc, _, err = self.msg(*argv)
+            self.assertEqual(rc, EX_USAGE, argv)
+            self.assertEqual(err.count("\n"), 1)
+            self.assertIn(f"Hector still owns open tasks: #{t1['id']} assigned, #{t2['id']} blocked; close or hand on "
+                          "each", err)
+            self.assertIn('`msg retire --tasks backlog|<Member> "outcome"`', err)
+        self.assertEqual(self.store.get_session(session_id="h-sid")["state"], "active")
+        # A plain leave (a restart) keeps them; --tasks goes with retiring.
+        self.assertEqual(self.msg("leave", "--tasks", "backlog")[0], EX_USAGE)
+        rc, _, err = self.msg("retire", "--tasks", "Nobody", "landed")
+        self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: Nobody is not an active member of team-t, where tasks are to be handed on"))
+        # --tasks <Member>: reassigned, recorded, the member mailed once with the list.
+        rc, out, err = self.msg("retire", "--tasks", "Cassandra", "landed")
+        self.assertEqual((rc, out.strip()), (0, f"left (done); tasks #{t1['id']}, #{t2['id']} -> Cassandra"), err)
+        self.assertEqual([t["id"] for t in self.store.list_tasks(owner="Cassandra", states=["open"])], [t1["id"], t2["id"]])
+        self.assertEqual(self.store.get_task(task_id=t2["id"])["state"], "blocked")
+        self.assertEqual(self.store.get_task(task_id=t1["id"])["events"][-1]["change"], "owner Hector -> Cassandra (Hector retired)")
+        [note] = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "handover"]
+        self.assertEqual((note["to"], note["sender_disp"], note["subject"]), (["Cassandra"], "Hector", "2 tasks of Hector are yours"))
+        self.assertIn(f"- #{t2['id']} [blocked medium] Fix CFG", note["body"])
+
+        # --tasks backlog, also for a sub-agent's tasks, which end with their parent.
+        self.store.join_session(session_id="h2", agent="Hector", topics=["team-t"], role="developer", status="back")
+        self.store.join_session(session_id="agent-1", agent="Hector.fix", topics=[], status="fixing")
+        t3 = self.store.add_task(topic="team-t", title="Sub work", owner="Hector.fix", assigner="Hector")
+        rc, _, err = self.msg("retire", "landed", session="h2")
+        self.assertIn(f"#{t3['id']} assigned (Hector.fix)", err)
+        rc, out, _ = self.msg("retire", "--tasks", "backlog", "landed", session="h2")
+        self.assertEqual((rc, out.strip()), (0, f"left (done); tasks #{t3['id']} -> backlog"))
+        t3 = self.store.get_task(task_id=t3["id"])
+        self.assertEqual((t3["state"], t3["owner"], t3["ack_due_at"]), ("backlog", "", None))
+        self.assertEqual(t3["events"][-1]["change"], "owner Hector.fix -> backlog, state assigned -> backlog (Hector retired)")
+
+    def test_work_in_progress_limits(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
+        rc, _, err = self.msg("limit", "Hector", "2")
+        self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: only a manager or architect sets a member's limit"))
+        self.assertEqual(self.msg("limit", "Hector", session="p-sid")[0], EX_USAGE)
+        rc, out, _ = self.msg("limit", "Hector", "2", session="a-sid")
+        self.assertEqual((rc, out.strip()), (0, "Hector works on at most 2 tasks at once in team-t (now 0)"))
+        # Assignments above the limit warn on stderr; they are not refused.
+        ids = []
+        for n in range(3):
+            rc, _, err = self.msg("task", "add", "--to", "Hector", "--title", f"t{n}", "--no-notify", session="p-sid")
+            self.assertEqual((rc, err), (0, "" if n < 2 else "msg: Hector has 3 open tasks, limit 2\n"))
+            ids.append(self.store.list_tasks(owner="Hector", states=["open"])[-1]["id"])
+        self.store.update_task(task_id=ids[0], state="in_progress", actor="Hector")
+        self.store.update_task(task_id=ids[1], state="acked", actor="Hector")
+        backlog = self.store.add_task(topic="team-t", title="later", owner=None, assigner="Priam")
+        rc, _, err = self.msg("task", "update", str(backlog["id"]), "--owner", "Hector", session="p-sid")
+        self.assertEqual((rc, err), (0, "msg: Hector has 4 open tasks, limit 2\n"))
+        # The roster shows what it works on against the limit, and the limit survives a re-join.
+        self.store.join_session(session_id="h2", agent="Hector", topics=["team-t"], role="developer", status="back")
+        [row] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
+        self.assertEqual(row["wip"], [{"topic": "team-t", "working": 2, "limit": 2}])
+        _, out, _ = self.msg("who", session="p-sid")
+        self.assertIn("[2/2] back", out)
+        rc, out, _ = self.msg("limit", "Hector", "--off", session="p-sid")
+        self.assertEqual((rc, out.strip()), (0, "Hector has no task limit in team-t"))
+        self.assertEqual([r["wip"] for r in self.store.who(topic="team-t") if r["agent"] == "Hector"], [[]])
+
+    def test_status_history_records_each_change(self) -> None:
+        self.sql("DELETE FROM status_history")
+        self.store.update_status(agent="Hector", session_id="h-sid", status="porting the walker", free=1)
+        self.sql("UPDATE status_history SET at = at - 600")
+        self.store.update_status(agent="Hector", session_id="h-sid", status="waiting on the gate")
+        self.store.join_session(session_id="h2", agent="Hector", topics=["team-t"], role="developer", status="back")
+        self.store.leave_session(session_id="h2")
+        rows = self.store.status_history(agent="Hector")
+        self.assertEqual([(r["status"], r["free"]) for r in rows],
+                         [("porting the walker", 1), ("waiting on the gate", None), ("back", None), ("[LEFT]", None)])
+        self.assertIsNone(rows[0]["prev_age_s"])
+        self.assertGreaterEqual(rows[1]["prev_age_s"], 600)
+        self.assertEqual((rows[2]["session_id"], rows[2]["topics"]), ("h2", ["team-t"]))
+        self.assertEqual(self.store.status_history(agent="Hector", topic="perf"), [])
+        rc, out, _ = self.msg("status", "--history", "Hector", "--since", "1h", session="p-sid")
+        lines = out.splitlines()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(lines), 4)
+        self.assertRegex(lines[0], r"first +\[free 1\] porting the walker$")
+        self.assertRegex(lines[1], r"after 10m +waiting on the gate$")
+        self.assertEqual(self.msg("status", "--history", "A", "B")[0], EX_USAGE)
+        self.assertEqual(self.msg("status")[0], EX_USAGE)
+        # Retiring is recorded; entries older than 90 days go on the next write.
+        self.store.join_session(session_id="h3", agent="Hector", topics=["team-t"], role="developer", status="again")
+        self.sql("UPDATE status_history SET at = at - 91 * 86400 WHERE status = 'porting the walker'")
+        self.assertEqual(self.msg("retire", "landed", session="h3")[0], 0)
+        statuses = [r["status"] for r in self.store.status_history(agent="Hector")]
+        self.assertEqual(statuses[-1], "[DONE] landed")
+        self.assertNotIn("porting the walker", statuses)
+
+    def test_schema_19_adds_its_column_in_place(self) -> None:
+        self.store.close()
+        self.sql("ALTER TABLE sessions DROP COLUMN parent_session")
+        self.sql("PRAGMA user_version = 18")
+        self.store = LocalStore(self.cfg)
+        cols = {r["name"] for r in self.store.query_sql("PRAGMA table_info(sessions)")}
+        self.assertIn("parent_session", cols)
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
 
     # Local servers (outside the queue) -------------------------------------------------------
 

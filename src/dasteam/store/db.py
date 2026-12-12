@@ -36,12 +36,18 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
 # queue job queued or running (it may be blocked in `queue wait` for as long as the job takes).
 LIVE_STATES = ("listening", "alive")
+# How long the status history (`status_history`) is kept.
+STATUS_HISTORY_KEEP_S = 90 * 86400.0
+# Task states a work-in-progress limit counts (`set_wip_limit`): what the member works on now, and
+# with `assigned`, what it has been given and not yet accepted.
+WIP_STATES = ("acked", "in_progress")
+ASSIGNED_WIP_STATES = ("assigned", "acked", "in_progress")
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -257,9 +263,37 @@ CREATE TABLE IF NOT EXISTS sessions (
     transcript_path TEXT,
     down_cause      TEXT,
     down_until      REAL,
-    down_at         REAL
+    down_at         REAL,
+    -- A sub-agent's: the session of its parent that started it.
+    parent_session  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
+
+-- Every change of a member's status, kept STATUS_HISTORY_KEEP_S: the text, the spare capacity
+-- declared with it, and the end of a session (`[DONE] ...` when retired, `[LEFT]` otherwise).
+CREATE TABLE IF NOT EXISTS status_history (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id  TEXT,
+    agent       TEXT NOT NULL,
+    agent_disp  TEXT NOT NULL,
+    topics_json TEXT NOT NULL DEFAULT '[]',
+    at          REAL NOT NULL,
+    status      TEXT NOT NULL,
+    free        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_status_history_agent ON status_history(agent, id);
+CREATE INDEX IF NOT EXISTS idx_status_history_at ON status_history(at);
+
+-- How many tasks a member works on at once in a team (`msg limit`), by name: it survives a re-join.
+CREATE TABLE IF NOT EXISTS wip_limits (
+    topic       TEXT NOT NULL REFERENCES topics(name),
+    agent       TEXT NOT NULL,
+    agent_disp  TEXT NOT NULL,
+    wip_limit   INTEGER NOT NULL,
+    set_by      TEXT NOT NULL,
+    set_at      REAL NOT NULL,
+    PRIMARY KEY (topic, agent)
+);
 
 -- A removed CLI can still have an in-flight mailbox call. Keep only its ID so
 -- the call cannot fall back to the new owner's registration or shared cursors.
@@ -479,7 +513,10 @@ class LocalStore:
         turn activity, cleared on real agent actions); version 11 adds the explicit join time
         so listener heartbeats cannot change which session represents a restarted agent; version 18
         adds the `quiet_members` and `queue_held_results` tables (created by the schema script) and
-        the recipient delivery `skip` (a broadcast that passes a low-traffic member by). Processes from before it name their insert columns and read
+        the recipient delivery `skip` (a broadcast that passes a low-traffic member by); version 19
+        adds `sessions.parent_session` (the parent session that started a sub-agent; unknown for
+        older rows) and the `status_history` and `wip_limits` tables (created by the schema script).
+        Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
         """
@@ -522,6 +559,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN down_cause TEXT")
                 conn.execute("ALTER TABLE sessions ADD COLUMN down_until REAL")
                 conn.execute("ALTER TABLE sessions ADD COLUMN down_at REAL")
+            if "parent_session" not in scols:  # version 19
+                conn.execute("ALTER TABLE sessions ADD COLUMN parent_session TEXT")
             acols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()}
             if "dismissed_at" not in acols:
                 conn.execute("ALTER TABLE alerts ADD COLUMN dismissed_at REAL")
@@ -641,15 +680,17 @@ class LocalStore:
 
         host_val = host or socket.gethostname()
         ts = now_ts()
+        parent_session = None
         with self._tx(write=True) as conn:
             if parent_agent is not None:
                 prow = conn.execute(
-                    "SELECT topics_json FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
+                    "SELECT session_id, topics_json FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
                     "ORDER BY heartbeat_at DESC LIMIT 1",
                     (parent_agent,),
                 ).fetchone()
                 if prow is None:
                     raise UsageError(f"sub-agent {agent_disp}: parent {parent_agent!r} is not an active member")
+                parent_session = prow["session_id"]
                 if not canon_topics:
                     canon_topics = list(json.loads(prow["topics_json"] or "[]"))
             if not canon_topics:
@@ -699,8 +740,9 @@ class LocalStore:
                 """
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
-                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model, joined_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?)
+                    thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model, joined_at,
+                    parent_session
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     joined_at = excluded.joined_at,
                     agent = excluded.agent,
@@ -720,7 +762,8 @@ class LocalStore:
                     retired_at = NULL,
                     proxy = excluded.proxy,
                     model = COALESCE(excluded.model, sessions.model),
-                    wait_deliveries = 0
+                    wait_deliveries = 0,
+                    parent_session = excluded.parent_session
                 """,
                 (
                     session_id,
@@ -740,8 +783,12 @@ class LocalStore:
                     ts if status else None,
                     model,
                     ts,
+                    parent_session,
                 ),
             )
+            if status:
+                self._record_status(conn, session_id=session_id, agent_key=agent_key, agent_disp=agent_disp,
+                                    topics_json=json.dumps(merged_topics), status=flatten_one_line(status), ts=ts)
 
             # Initialize cursors for each joined topic
             for slug in canon_topics:
@@ -781,10 +828,16 @@ class LocalStore:
         session_id: str | None = None,
         agent: str | None = None,
         done_status: str | None = None,
+        tasks: str | None = None,
     ) -> dict[str, Any]:
         """Leave a session. A sub-agent's session is deleted; a member's ends (see `_finish`):
         `done_status` retires it (state `done`), else it is left (state `retired`) for a restart.
-        `left` is False when there was no such session to end."""
+        `left` is False when there was no such session to end.
+
+        Open tasks: a member retires only once it owns none, its sub-agents' included, unless
+        `tasks` hands them all on: `backlog`, or the name of a member of their teams (mailed the
+        list, once per team). A sub-agent's go to its parent unless `tasks` says otherwise. The
+        result's `tasks` lists the tasks moved and `tasks_to` where (None: the backlog)."""
         ts = now_ts()
         state = "done" if done_status is not None else "retired"
         status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
@@ -796,25 +849,156 @@ class LocalStore:
                 ).fetchone()
                 if not row:
                     return {"left": False}
-                if row["parent_agent"] is not None:
-                    self._drop_sessions(conn, "session_id = ?", (session_id,))
-                    return {"left": True, "session_id": session_id, "agent": row["agent_disp"], "state": "removed"}
-                self._finish(conn, row, state=state, status=status_str, ts=ts)
-                return {"left": True, "session_id": session_id, "agent": row["agent_disp"], "state": state}
-            if agent:
+                agent_key, agent_disp, sub = row["agent"], row["agent_disp"], row["parent_agent"] is not None
+                rows = [row]
+            elif agent:
                 agent_key, agent_disp = validate_agent(agent)
-                if "." in agent_key:
-                    n = conn.execute("SELECT COUNT(*) FROM sessions WHERE agent = ?", (agent_key,)).fetchone()[0]
-                    self._drop_sessions(conn, "agent = ?", (agent_key,))
-                    return {"left": bool(n), "agent": agent_disp, "state": "removed"}
+                sub = "." in agent_key
                 rows = conn.execute(
-                    "SELECT * FROM sessions WHERE agent = ? AND state = 'active'", (agent_key,)
+                    "SELECT * FROM sessions WHERE agent = ?" + ("" if sub else " AND state = 'active'"), (agent_key,)
                 ).fetchall()
+            else:
+                raise UsageError("session_id or agent required")
+            res: dict[str, Any] = {"left": bool(rows), "agent": agent_disp, "state": "removed" if sub else state}
+            if session_id:
+                res["session_id"] = session_id
+            if tasks is not None and not sub and done_status is None:
+                raise UsageError("--tasks goes with retiring (`msg retire` or `msg leave --done`)")
+            moved: list[dict[str, Any]] = []
+            to: tuple[str, str] | None = None
+            if rows and (sub or done_status is not None):
+                # A sub-agent's own tasks; a retiring member's and its sub-agents' (they end with it).
+                open_rows = self._open_tasks(conn, agent_key, subagents=not sub)
+                if tasks is not None:
+                    to = self._task_target(conn, tasks, agent_key, open_rows)
+                    moved = self._hand_on(conn, open_rows, to=to, actor=agent_disp,
+                                          reason=f"{agent_disp} {'retired' if done_status is not None else 'left'}",
+                                          ts=ts, reset=True)
+                elif sub:
+                    to = (str(agent_key).split(".", 1)[0], agent_disp.split(".", 1)[0])
+                elif open_rows:
+                    raise UsageError(self._tasks_refusal(agent_disp, agent_key, open_rows))
+            if sub:
+                moved += self._drop_sessions(conn, "session_id = ?" if session_id else "agent = ?",
+                                             (session_id or agent_key,), status=status_str or "[LEFT]", ts=ts)
+            else:
                 for row in rows:
                     self._finish(conn, row, state=state, status=status_str, ts=ts)
-                conn.execute("DELETE FROM listeners WHERE agent = ?", (agent_key,))  # also those without a session
-                return {"left": bool(rows), "agent": agent_disp, "state": state}
-            raise UsageError("session_id or agent required")
+                if not session_id:
+                    conn.execute("DELETE FROM listeners WHERE agent = ?", (agent_key,))  # also those without a session
+        if moved:
+            res["tasks"] = moved
+            res["tasks_to"] = to[1] if to else None
+            if to and tasks is not None and tasks.strip().lower() != "backlog":
+                res["over_limit"] = self.wip_over_limit(agent=to[1], topics=sorted({t["topic"] for t in moved}))
+                res["message_ids"] = self._mail_handed_on(
+                    moved, sender=agent_disp, to=to[1], why="retired" if done_status is not None else "left")
+        return res
+
+    # Open task states, as SQL placeholders and parameters.
+    _OPEN_SQL = ",".join("?" for _ in OPEN_TASK_STATES)
+
+    @staticmethod
+    def _open_tasks(conn: sqlite3.Connection, agent_key: str, *, subagents: bool) -> list[sqlite3.Row]:
+        """The open tasks of `agent_key`, with `subagents` also those of its sub-agents' names."""
+        where, params = "owner = ?", [agent_key]
+        if subagents:
+            where += " OR substr(owner, 1, ?) = ?"
+            params += [len(agent_key) + 1, agent_key + "."]
+        return conn.execute(
+            f"SELECT * FROM tasks WHERE state IN ({LocalStore._OPEN_SQL}) AND ({where}) ORDER BY id",
+            (*OPEN_TASK_STATES, *params),
+        ).fetchall()
+
+    @staticmethod
+    def _tasks_refusal(agent_disp: str, agent_key: str, rows: list[sqlite3.Row]) -> str:
+        """The one-line refusal of a member that would retire while owning open tasks `rows`."""
+        listing = ", ".join(
+            f"#{r['id']} {r['state']}" + (f" ({r['owner_disp']})" if r["owner"] != agent_key else "") for r in rows[:12]
+        ) + (f" and {len(rows) - 12} more" if len(rows) > 12 else "")
+        return (f"{agent_disp} still owns open tasks: {listing}; close or hand on each (`msg task update <id> "
+                f"--state done|cancelled` or `--owner NAME`), or retire with `msg retire --tasks backlog|<Member> \"outcome\"`")
+
+    def _task_target(
+        self, conn: sqlite3.Connection, to: str, leaver_key: str, rows: list[sqlite3.Row],
+    ) -> tuple[str, str] | None:
+        """Where `--tasks` hands tasks `rows` of `leaver_key` on: None for `backlog`, else an
+        active member (not a sub-agent, not the leaver) joined to each of their teams."""
+        if to.strip().lower() == "backlog":
+            return None
+        key, disp = validate_agent(to)
+        if "." in key:
+            raise UsageError(f"{disp} is a sub-agent: hand tasks to a member")
+        if key == leaver_key:
+            raise UsageError(f"{disp} cannot hand its tasks to itself: name another member, or the backlog")
+        for topic in sorted({r["topic"] for r in rows}):
+            if not self._joined(conn, key, topic):
+                raise UsageError(f"{disp} is not an active member of {topic}, where tasks are to be handed on")
+        row = conn.execute(
+            "SELECT agent_disp FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
+            "ORDER BY heartbeat_at DESC LIMIT 1", (key,),
+        ).fetchone()
+        if not row:
+            raise UsageError(f"{disp} is not an active member")
+        return key, row["agent_disp"]
+
+    @staticmethod
+    def _hand_on(
+        conn: sqlite3.Connection, rows: list[sqlite3.Row], *, to: tuple[str, str] | None, actor: str, reason: str,
+        ts: float, reset: bool,
+    ) -> list[dict[str, Any]]:
+        """Move open tasks `rows` to member `to` (key, display name), keeping their state, or with
+        `to` None to the backlog (no owner, state `backlog`); each gets an event naming `reason`.
+        With `reset`, the new owner was given work (`_reset_capacity`). Returns the tasks moved."""
+        out: list[dict[str, Any]] = []
+        for t in rows:
+            was = t["owner_disp"] or "-"
+            if to is None:
+                conn.execute(
+                    "UPDATE tasks SET owner = '', owner_disp = '', state = 'backlog', ack_due_at = NULL, updated_at = ? "
+                    "WHERE id = ?", (ts, t["id"]))
+                conn.execute("UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
+                             (ts, f"ack_overdue:task:{int(t['id'])}"))
+                change = f"owner {was} -> backlog, state {t['state']} -> backlog ({reason})"
+            else:
+                conn.execute("UPDATE tasks SET owner = ?, owner_disp = ?, updated_at = ? WHERE id = ?",
+                             (to[0], to[1], ts, t["id"]))
+                change = f"owner {was} -> {to[1]} ({reason})"
+            LocalStore._task_event(conn, int(t["id"]), actor, change)
+            out.append({"id": int(t["id"]), "topic": t["topic"], "title": t["title"], "priority": t["priority"],
+                        "state": "backlog" if to is None else t["state"], "was": was})
+        if out and to is not None and reset:
+            LocalStore._reset_capacity(conn, to[0], ts)
+        return out
+
+    def _mail_handed_on(self, tasks: list[dict[str, Any]], *, sender: str, to: str, why: str) -> list[int]:
+        """Tell member `to` once per team which of `tasks` are now its own."""
+        ids: list[int] = []
+        for topic in sorted({t["topic"] for t in tasks}):
+            mine = [t for t in tasks if t["topic"] == topic]
+            lines = [f"{sender} {why}: {len(mine)} open task{'s' if len(mine) != 1 else ''} now yours. Take each on, "
+                     f"or hand it on (`msg task update <id> --owner NAME` or `--state backlog`)."]
+            lines += [f"- #{t['id']} [{t['state']} {t['priority']}] {t['title']}" for t in mine]
+            sent = self.send_message(topic=topic, sender=sender, to=[to], kind="handover",
+                                     subject=f"{len(mine)} tasks of {sender} are yours", body="\n".join(lines))
+            ids.append(int(sent["id"]))
+        return ids
+
+    def hand_on_tasks(self, *, agent: str, to: str, actor: str, reason: str) -> dict[str, Any]:
+        """Move the open tasks of `agent` and of its sub-agents to `to` (`backlog`, or a member of
+        their teams), each with an event naming `reason`; the new owner is not mailed (the caller
+        tells it). Returns `tasks` (moved), `to` (None: the backlog) and `over_limit` (see
+        `wip_over_limit`)."""
+        agent_key, _ = validate_agent(agent)
+        actor_disp = validate_agent(actor)[1]
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            rows = self._open_tasks(conn, agent_key, subagents="." not in agent_key)
+            target = self._task_target(conn, to, agent_key, rows)
+            moved = self._hand_on(conn, rows, to=target, actor=actor_disp, reason=flatten_one_line(reason), ts=ts,
+                                  reset=True)
+        over = self.wip_over_limit(agent=target[1], topics=sorted({t["topic"] for t in moved})) if target and moved else []
+        return {"tasks": moved, "to": target[1] if target else None, "over_limit": over}
 
     @staticmethod
     def _finish(conn: sqlite3.Connection, row: sqlite3.Row, *, state: str, status: str, ts: float) -> None:
@@ -823,7 +1007,7 @@ class LocalStore:
         and Stop-hook state go, and its open alerts about being absent or idle resolve. Retiring
         also removes the PR watches of the member and its sub-agents: nobody reads their mail any
         more. A plain leave keeps them for the session that rejoins (a restart)."""
-        LocalStore._drop_sessions(conn, "parent_agent = ?", (row["agent"],))
+        LocalStore._drop_sessions(conn, "parent_agent = ?", (row["agent"],), status="[LEFT]", ts=ts)
         conn.execute(
             """
             UPDATE sessions
@@ -834,6 +1018,8 @@ class LocalStore:
             """,
             (state, ts, ts, status, status, status, ts, row["session_id"]),
         )
+        LocalStore._record_status(conn, session_id=row["session_id"], agent_key=row["agent"], agent_disp=row["agent_disp"],
+                                  topics_json=row["topics_json"], status=status or "[LEFT]", ts=ts)
         conn.execute("DELETE FROM listeners WHERE session_id = ?", (row["session_id"],))
         conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (row["session_id"],))
         conn.execute(
@@ -845,24 +1031,48 @@ class LocalStore:
             for table in ("pr_watches", "run_watches"):
                 conn.execute(f"DELETE FROM {table} WHERE agent = ? OR agent LIKE ? || '.%'", (row["agent"], row["agent"]))
 
+    @staticmethod
+    def _record_status(
+        conn: sqlite3.Connection, *, session_id: str | None, agent_key: str, agent_disp: str, topics_json: str | None,
+        status: str, ts: float, free: int | None = None,
+    ) -> None:
+        """Add a status change to `status_history` and drop what is older than STATUS_HISTORY_KEEP_S
+        (an index range: cheap when there is nothing to drop)."""
+        conn.execute(
+            "INSERT INTO status_history(session_id, agent, agent_disp, topics_json, at, status, free) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (session_id, agent_key, agent_disp, topics_json or "[]", ts, status, free),
+        )
+        conn.execute("DELETE FROM status_history WHERE at < ?", (ts - STATUS_HISTORY_KEEP_S,))
+
     def _apply_status(
         self, conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, status: str, ts: float,
-        touch_turn: bool = True,
+        touch_turn: bool = True, free: int | None = None,
     ) -> tuple[str, int]:
         """Set the status of session `session_id` (which may revive it: the session itself speaks),
-        else of `agent_key`'s active sessions. A `[DONE] ...` status retires them (`_finish`).
-        Returns the new state and how many sessions it set."""
+        else of `agent_key`'s active sessions, and record it (`free`: the capacity declared with it).
+        A `[DONE] ...` status retires them (`_finish`); like `leave_session`, a member owning open
+        tasks is refused, and a sub-agent's go to its parent. Returns the new state and how many
+        sessions it set."""
         state = "done" if status.upper().startswith("[DONE]") else "active"
         if session_id:
             rows = conn.execute("SELECT * FROM sessions WHERE session_id = ?", (session_id,)).fetchall()
         else:
             rows = conn.execute("SELECT * FROM sessions WHERE agent = ? AND state = 'active'", (agent_key,)).fetchall()
         for row in rows:
-            if state == "done" and row["parent_agent"] is None:
-                self._finish(conn, row, state="done", status=status, ts=ts)
-                conn.execute("UPDATE sessions SET last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END WHERE session_id = ?",
-                             (1 if touch_turn else 0, ts, row["session_id"]))
-                continue
+            if state == "done":
+                sub = row["parent_agent"] is not None
+                open_rows = self._open_tasks(conn, row["agent"], subagents=not sub)
+                if open_rows and not sub:
+                    raise UsageError(self._tasks_refusal(row["agent_disp"], row["agent"], open_rows))
+                if sub:
+                    self._hand_on(conn, open_rows, to=(row["parent_agent"], row["agent_disp"].split(".", 1)[0]),
+                                  actor=row["agent_disp"], reason=f"{row['agent_disp']} retired", ts=ts, reset=False)
+                else:
+                    self._finish(conn, row, state="done", status=status, ts=ts)
+                    conn.execute("UPDATE sessions SET last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END WHERE session_id = ?",
+                                 (1 if touch_turn else 0, ts, row["session_id"]))
+                    continue
             conn.execute(
                 """
                 UPDATE sessions
@@ -873,22 +1083,38 @@ class LocalStore:
                 """,
                 (status, ts, state, ts, 1 if touch_turn else 0, ts, state, ts, row["session_id"]),
             )
+            self._record_status(conn, session_id=row["session_id"], agent_key=row["agent"], agent_disp=row["agent_disp"],
+                                topics_json=row["topics_json"], status=status, ts=ts, free=free)
         return state, len(rows)
 
     @staticmethod
-    def _drop_sessions(conn: sqlite3.Connection, where: str, params: tuple[Any, ...]) -> None:
-        """Delete sub-agent sessions matching `where` with their listeners and hook state.
+    def _drop_sessions(
+        conn: sqlite3.Connection, where: str, params: tuple[Any, ...], *, status: str, ts: float,
+    ) -> list[dict[str, Any]]:
+        """Delete sub-agent sessions matching `where` with their listeners and hook state, record
+        their end (`status`) and give their open tasks to their parent. Returns the tasks moved.
 
         Messages and read cursors stay, so history keeps its sender and a reused name
         resumes where it left off.
         """
         rows = conn.execute(
-            f"SELECT session_id, agent FROM sessions WHERE parent_agent IS NOT NULL AND {where}", params
+            f"SELECT session_id, agent, agent_disp, parent_agent, topics_json FROM sessions "
+            f"WHERE parent_agent IS NOT NULL AND {where}", params
         ).fetchall()
+        moved: list[dict[str, Any]] = []
         for r in rows:
+            LocalStore._record_status(conn, session_id=r["session_id"], agent_key=r["agent"], agent_disp=r["agent_disp"],
+                                      topics_json=r["topics_json"], status=status, ts=ts)
+            why = "retired" if status.upper().startswith("[DONE]") else "left"
+            moved += LocalStore._hand_on(
+                conn, LocalStore._open_tasks(conn, r["agent"], subagents=False),
+                to=(r["parent_agent"], r["agent_disp"].split(".", 1)[0]), actor=r["agent_disp"],
+                reason=f"{r['agent_disp']} {why}", ts=ts, reset=False,
+            )
             conn.execute("DELETE FROM listeners WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
             conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (r["session_id"],))
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (r["session_id"],))
+        return moved
 
     @staticmethod
     def _with_proxies(conn: sqlite3.Connection, recips: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -964,12 +1190,12 @@ class LocalStore:
         with self._tx(write=True) as conn:
             self._check_replaced(conn, session_id)
             state, n = self._apply_status(conn, agent_key=agent_key, session_id=session_id, status=clean, ts=ts,
-                                          touch_turn=touch_turn)
+                                          touch_turn=touch_turn, free=free)
             applied_sid = session_id
             if n == 0 and session_id:
                 applied_sid = None
                 state, n = self._apply_status(conn, agent_key=agent_key, session_id=None, status=clean, ts=ts,
-                                              touch_turn=touch_turn)
+                                              touch_turn=touch_turn, free=free)
             if n == 0:
                 if conn.execute("SELECT 1 FROM sessions WHERE agent = ?", (agent_key,)).fetchone():
                     raise UsageError(f"{agent_disp} has no active session; `msg join` to come back")
@@ -986,6 +1212,8 @@ class LocalStore:
                     (sid, agent_key, agent_disp, parent, json.dumps(topics_list), socket.gethostname(), os.getpid(),
                      clean, state, ts, ts, ts if state == "done" else None, ts),
                 )
+                self._record_status(conn, session_id=sid, agent_key=agent_key, agent_disp=agent_disp,
+                                    topics_json=json.dumps(topics_list), status=clean, ts=ts, free=free)
                 applied_sid = sid
             res: dict[str, Any] = {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
             if free is not None and state == "active":
@@ -1213,6 +1441,101 @@ class LocalStore:
                 (key, slug),
             ).fetchone())
         return {"agent": disp, "topic": slug, "quiet": quiet or architect, "architect": architect}
+
+    def set_wip_limit(self, *, topic: str, agent: str, by: str, limit: int) -> dict[str, Any]:
+        """Limit how many tasks member `agent` works on at once in team `topic` (WIP_STATES); 0
+        removes the limit. Only a manager or architect of the team (`by`) sets it; it stays with
+        the name. Returns `agent`, `topic`, `limit` (None: none) and `working` (its count now)."""
+        slug, _ = validate_topic(topic)
+        key, disp = validate_agent(agent)
+        by_key, by_disp = validate_agent(by)
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            raise UsageError(f"limit must be a whole number, not {limit!r}") from None
+        if limit < 0:
+            raise UsageError("limit must be 0 (none) or more")
+        with self._tx(write=True) as conn:
+            row = self._joined(conn, by_key, slug)
+            if not row or row["role"] not in STAFFING_ROLES:
+                raise UsageError(f"only a manager or architect of {slug} sets a member's limit")
+            seen = conn.execute(
+                "SELECT s.agent_disp FROM sessions s, json_each(s.topics_json) t WHERE s.agent = ? AND t.value = ? "
+                "ORDER BY s.heartbeat_at DESC LIMIT 1",
+                (key, slug),
+            ).fetchone()
+            if not seen:
+                raise UsageError(f"{disp} never joined {slug}")
+            disp = seen["agent_disp"]
+            if limit:
+                conn.execute(
+                    "INSERT OR REPLACE INTO wip_limits(topic, agent, agent_disp, wip_limit, set_by, set_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (slug, key, disp, limit, by_disp, now_ts()),
+                )
+            else:
+                conn.execute("DELETE FROM wip_limits WHERE topic = ? AND agent = ?", (slug, key))
+            working = self._task_count(conn, slug, key, WIP_STATES)
+        return {"agent": disp, "topic": slug, "limit": limit or None, "working": working}
+
+    @staticmethod
+    def _task_count(conn: sqlite3.Connection, topic_slug: str, agent_key: str, states: tuple[str, ...]) -> int:
+        return int(conn.execute(
+            f"SELECT COUNT(*) FROM tasks WHERE topic = ? AND owner = ? AND state IN ({','.join('?' for _ in states)})",
+            (topic_slug, agent_key, *states),
+        ).fetchone()[0])
+
+    @staticmethod
+    def _over_limit(conn: sqlite3.Connection, topic_slug: str, agent_key: str) -> dict[str, Any] | None:
+        """When member `agent_key` has more open tasks given to it in team `topic_slug` (assigned,
+        acked, in progress) than its limit there: `agent`, `topic`, `open`, `limit`."""
+        row = conn.execute("SELECT agent_disp, wip_limit FROM wip_limits WHERE topic = ? AND agent = ?",
+                           (topic_slug, agent_key)).fetchone()
+        if not row:
+            return None
+        n = LocalStore._task_count(conn, topic_slug, agent_key, ASSIGNED_WIP_STATES)
+        if n <= int(row["wip_limit"]):
+            return None
+        return {"agent": row["agent_disp"], "topic": topic_slug, "open": n, "limit": int(row["wip_limit"])}
+
+    def wip_over_limit(self, *, agent: str, topics: list[str]) -> list[dict[str, Any]]:
+        """The teams among `topics` where member `agent` is over its limit (see `_over_limit`)."""
+        key, _ = validate_agent(agent)
+        with self._tx(write=False) as conn:
+            return [o for t in topics if (o := self._over_limit(conn, validate_topic(t)[0], key))]
+
+    def status_history(
+        self, *, agent: str | None = None, topic: str | None = None, since_s: float | None = None, limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Status changes (see `_record_status`), oldest first, the newest `limit` of them: `at`,
+        `agent` (display name), `session_id`, `topics`, `status`, `free` (the capacity declared
+        with it, else None) and `prev_age_s`: how old the member's previous status was when this
+        one replaced it (None for the first recorded). Filtered by `agent`, `topic` and the last
+        `since_s` seconds."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if agent:
+            clauses.append("h.agent = ?")
+            params.append(validate_agent(agent)[0])
+        if topic:
+            clauses.append("EXISTS (SELECT 1 FROM json_each(h.topics_json) t WHERE t.value = ?)")
+            params.append(validate_topic(topic)[0])
+        if since_s is not None:
+            clauses.append("h.at >= ?")
+            params.append(now_ts() - float(since_s))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT h.*, (SELECT p.at FROM status_history p WHERE p.agent = h.agent AND p.id < h.id "
+                f"ORDER BY p.id DESC LIMIT 1) AS prev_at FROM status_history h {where} ORDER BY h.id DESC LIMIT ?",
+                (*params, max(1, int(limit))),
+            ).fetchall()
+        return [
+            {"at": r["at"], "agent": r["agent_disp"], "session_id": r["session_id"],
+             "topics": json.loads(r["topics_json"] or "[]"), "status": r["status"], "free": r["free"],
+             "prev_age_s": round(r["at"] - r["prev_at"], 1) if r["prev_at"] is not None else None}
+            for r in reversed(rows)
+        ]
 
     def subagent_sessions(self, *, parent: str) -> list[dict[str, Any]]:
         """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`,
@@ -1443,6 +1766,10 @@ class LocalStore:
             on_job = {r[0] for r in conn.execute(
                 "SELECT DISTINCT LOWER(who) FROM jobs WHERE state IN ('queued', 'running')").fetchall()}
             marked_quiet = {(r[0], r[1]) for r in conn.execute("SELECT topic, agent FROM quiet_members").fetchall()}
+            limits = {(r[0], r[1]): int(r[2]) for r in conn.execute("SELECT topic, agent, wip_limit FROM wip_limits")}
+            working = {(r[0], r[1]): int(r[2]) for r in conn.execute(
+                f"SELECT topic, owner, COUNT(*) FROM tasks WHERE state IN ({','.join('?' for _ in WIP_STATES)}) "
+                f"GROUP BY topic, owner", WIP_STATES)} if limits else {}
 
         local_host = socket.gethostname()
         live_listeners_by_agent: dict[str, list[dict[str, Any]]] = {}
@@ -1513,6 +1840,7 @@ class LocalStore:
                 "down": sd.get("down_cause"),
                 "down_until": sd.get("down_until"),
                 "down_at": sd.get("down_at"),
+                "parent_session": sd.get("parent_session"),
             }
 
         # Include agents with a live listener (e.g. `dasteam watch` started before `msg join`)
@@ -1569,12 +1897,16 @@ class LocalStore:
                         "down": None,
                         "down_until": None,
                         "down_at": None,
+                        "parent_session": None,
                     }
 
         # Low-traffic (see `set_quiet`): an architect, or marked in this team (any of its teams).
         for r in by_agent.values():
             teams = [topic_slug] if topic_slug else r["topics"]
             r["quiet"] = (r["role"] == "architect" and not r["parent"]) or any((t, r["agent_key"]) in marked_quiet for t in teams)
+            # Work-in-progress limits (see `set_wip_limit`): the count now and the limit, per team that has one.
+            r["wip"] = [{"topic": t, "working": working.get((t, r["agent_key"]), 0), "limit": limits[(t, r["agent_key"])]}
+                        for t in teams if (t, r["agent_key"]) in limits]
 
         # Freshest first, each member followed by its sub-agents.
         rows = sorted(by_agent.values(), key=lambda x: x["heartbeat_at"], reverse=True)
@@ -2578,6 +2910,8 @@ class LocalStore:
                 priority=prio, ack_due=ack_due, summary=summary, kind=kind, pr=pr, ts=ts, brief=brief,
             )
             task = self._task_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            over = self._over_limit(conn, slug, owner_key) if owner_key else None
+            task["over_limit"] = [over] if over else []
 
         if notify and owner_key and owner_key != assigner_key:
             task["message_id"] = self._notify_owner(task, assigner_disp)
@@ -2680,6 +3014,9 @@ class LocalStore:
             actor_key = validate_agent(actor)[0] if actor else None
             if "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key:
                 self._reset_capacity(conn, new["owner"], ts)
+            over = (self._over_limit(conn, task["topic"], new["owner"])
+                    if "owner" in new and task["state"] in ASSIGNED_WIP_STATES else None)
+            task["over_limit"] = [over] if over else []
         # Mail an owner who has just been given the task, unless they took it themselves.
         if notify and "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key:
             task["message_id"] = self._notify_owner(task, actor_disp if actor else task["assigner_disp"])

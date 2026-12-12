@@ -50,6 +50,7 @@ The tool refuses the entries marked ✗.
 | A patch, log or report | `--attach <file>`, with repo, base commit and the action needed | Pasting it into the body |
 | You need to know something | `msg who`, `msg task list`, `msg task show <id>`, `msg search`, `msg thread <id>`, `msg digest` | Asking by mail what these show |
 | You need a scratch tree | Name it `<Name>-<purpose>`; remove it when its work is committed | A tree under someone else's name, or no one's |
+| You retire or leave for good with open tasks | Close each, or hand them on: `msg retire --tasks backlog\|<Member> "outcome"` | Leaving them under your name ✗ |
 | A bug you will not fix now | `msg task add --kind bug --title "..."` (no `--to`: the backlog) | Leaving it in a mail |
 
 ## Your alerts
@@ -70,7 +71,7 @@ A sub-agent is a team member named `<You>.<name>`. It starts with a fresh contex
 | It finished | Read its result mail; remove its scratch trees or rename the kept ones to `<You>-<purpose>` | Leaving its trees under its name |
 | It is stuck or silent | `msg task show <id>`, its status in `msg who`; one mail to it | Redoing its work beside it |
 
-`msg brief` refuses a task without goal, done-criterion and time cap. A sub-agent that cannot run a blocking shell command joins with `--proxy`, so its mail also reaches you. The monitor removes a sub-agent left without listener, job or activity for an hour and tells you; your own `msg leave` or `retire` removes yours.
+`msg brief` refuses a task without goal, done-criterion and time cap. A sub-agent that cannot run a blocking shell command joins with `--proxy`, so its mail also reaches you. The monitor removes a sub-agent left without listener, job or activity for an hour and tells you; your own `msg leave` or `retire` removes yours. A removed sub-agent's open tasks become yours.
 
 ## Roles
 - **Manager:** [manager](references/manager.md). **Architect:** [architect](references/architect.md).

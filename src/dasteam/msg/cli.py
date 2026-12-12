@@ -108,9 +108,8 @@ def _takeover(store: Any, config: DasteamConfig, *, topic: str, manager: str, me
         raise UsageError(f"{succ_disp} is not an active member of {topic}")
     succ_disp = succ["agent"]
     member_disp = roster.get(member_key, {}).get("agent") or member_disp
-    tasks = store.list_tasks(owner=member_key, states=["open"])
-    for t in tasks:
-        store.update_task(task_id=t["id"], owner=succ_disp, actor=manager, notify=False)
+    handed = store.hand_on_tasks(agent=member_disp, to=succ_disp, actor=manager, reason=f"takeover of {member_disp}")
+    tasks = handed["tasks"]
     trees: dict[str, list[Any]] = {"moved": [], "busy": [], "failed": []}
     if config.scratch_root:
         trees = scratch.transfer(store, config.scratch_root, member_key, succ_disp)
@@ -138,7 +137,24 @@ def _takeover(store: Any, config: DasteamConfig, *, topic: str, manager: str, me
     sent = store.send_message(topic=topic, sender=manager, to=[succ_disp], cc=cc, kind="handover",
                               subject=f"Takeover: {member_disp}'s work is yours", body="\n".join(lines))
     return {"member": member_disp, "successor": succ_disp, "tasks": [t["id"] for t in tasks], "trees": trees,
-            "jobs": [j["id"] for j in jobs], "message_id": sent.get("id")}
+            "jobs": [j["id"] for j in jobs], "message_id": sent.get("id"), "over_limit": handed["over_limit"]}
+
+
+def _warn_over_limit(over: list[dict[str, Any]] | None) -> None:
+    """One stderr line per team where an assignment took a member over its limit (`msg limit`)."""
+    for o in over or []:
+        print(f"msg: {o['agent']} has {o['open']} open tasks, limit {o['limit']}", file=sys.stderr)
+
+
+def _status_history(config: DasteamConfig, rows: list[dict[str, Any]]) -> list[str]:
+    """`msg status --history`: one line per change: when, how old the status it replaced was,
+    the capacity declared with it and the text."""
+    out = []
+    for r in rows:
+        prev = f"after {fmt_age(r['prev_age_s'])}" if r.get("prev_age_s") is not None else "first"
+        free = f"[free {r['free']}] " if r.get("free") is not None else ""
+        out.append(f"{fmt_ts(r['at'], config.timezone)}  {prev:<12} {free}{r['status']}")
+    return out
 
 
 def _one_topic(topics: list[str], what: str) -> str:
@@ -427,15 +443,27 @@ def build_parser() -> StrictParser:
         q.add_argument("--keep", action="append", default=[],
                        help="scratch trees you keep: directory names or paths, comma-separated or repeated; "
                             "every other one you own must be gone")
+        q.add_argument("--tasks", metavar="backlog|MEMBER",
+                       help="hand all your open tasks (your sub-agents' too) on: to the backlog, or to a member "
+                            "(mailed the list); retiring is refused while you own open tasks. A sub-agent's go to "
+                            "its parent without it")
 
     # status (replaces heartbeat)
     pbr = sub.add_parser("brief", help="print a task as the brief its owner starts from (a sub-agent's: with its card)")
     pbr.add_argument("task_id", type=int)
 
     pst = sub.add_parser("status", help="update presence status without sending mail")
-    pst.add_argument("text", nargs="+")
+    pst.add_argument("text", nargs="*", help="the status (with --history: the member, default you)")
     pst.add_argument("--free", type=int, metavar="N",
                      help="how much more work you could take now (e.g. unused sub-agent slots); 0: none")
+    pst.add_argument("--history", action="store_true", help="print a member's status changes instead")
+    pst.add_argument("--since", default="24h", help="with --history: how far back (e.g. 24h, 7d)")
+
+    # limit
+    plm = sub.add_parser("limit", help="manager/architect: how many tasks a member works on at once (acked, in progress)")
+    plm.add_argument("member")
+    plm.add_argument("n", nargs="?", type=int, help="the limit; 0 removes it")
+    plm.add_argument("--off", action="store_true", help="remove the limit")
 
     # takeover
     pto = sub.add_parser("takeover", help="manager: hand a member's open tasks and scratch trees to a successor")
@@ -737,15 +765,21 @@ def run_cli(argv: list[str] | None = None) -> int:
                     done_s = f"{done_s} (kept: {', '.join(kept)})"
             elif args.keep:
                 raise UsageError("--keep goes with retiring (`msg retire` or `msg leave --done`)")
-            res = store.leave_session(session_id=sid, agent=None if sid else agent, done_status=done_s)
+            # Named only when given, so a daemon of an older version still takes a plain leave.
+            leave_kw: dict[str, Any] = {"done_status": done_s, **({"tasks": args.tasks} if args.tasks else {})}
+            res = store.leave_session(session_id=sid, agent=None if sid else agent, **leave_kw)
             if not res.get("left") and sid and agent:  # a stale session id: the agent's own session
-                res = store.leave_session(agent=agent, done_status=done_s)
+                res = store.leave_session(agent=agent, **leave_kw)
             if not res.get("left"):
                 raise UsageError(f"{agent or sid} has no active session to leave")
             if args.json:
                 _emit_json(res)
             else:
-                print(f"left ({res.get('state', 'ok')})")
+                moved = res.get("tasks") or []
+                ids = ", ".join("#" + str(t["id"]) for t in moved)
+                tasks_s = f"; tasks {ids} -> {res.get('tasks_to') or 'backlog'}" if moved else ""
+                print(f"left ({res.get('state', 'ok')}){tasks_s}")
+                _warn_over_limit(res.get("over_limit"))
             return 0
 
         if cmd == "brief":
@@ -753,6 +787,21 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if cmd == "status":
+            if args.history:
+                if args.free is not None or len(args.text) > 1:
+                    raise UsageError("--history takes at most one member name: msg status --history [<Member>] [--since 24h]")
+                who_name = args.text[0] if args.text else None
+                if not who_name:
+                    who_name, _, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=False)
+                rows = store.status_history(agent=who_name, since_s=parse_duration(args.since))
+                if args.json:
+                    _emit_json(rows)
+                else:
+                    print("\n".join(_status_history(config, rows))
+                          if rows else f"no status changes of {who_name} in the last {args.since}")
+                return 0
+            if not args.text:
+                raise UsageError("msg status \"what you are doing\" (or --history [<Member>])")
             agent, topics, sid, _ = _resolve_identity(
                 store, config, args, require_agent=True, require_topic=False
             )
@@ -788,6 +837,26 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(f"{res['successor']} takes over from {res['member']}: {len(res['tasks'])} tasks, "
                       f"{len(res['trees']['moved'])} trees moved, {len(res['trees']['busy'])} in use, "
                       f"{len(res['trees']['failed'])} failed; told in #{res['message_id']}")
+                _warn_over_limit(res.get("over_limit"))
+            return 0
+
+        if cmd == "limit":
+            agent, topics, _, role = _resolve_identity(
+                store, config, args, require_agent=True, require_topic=True
+            )
+            if role not in STAFFING_ROLES:
+                raise UsageError("only a manager or architect sets a member's limit")
+            if args.off == (args.n is not None):
+                raise UsageError("give the limit or --off: msg limit <Member> <n> | --off")
+            topic = _one_topic(topics, "setting a limit")
+            res = store.set_wip_limit(topic=topic, agent=args.member, by=agent or "", limit=0 if args.off else args.n)
+            if args.json:
+                _emit_json(res)
+            elif res["limit"]:
+                print(f"{res['agent']} works on at most {res['limit']} task{'s' if res['limit'] != 1 else ''} at once "
+                      f"in {res['topic']} (now {res['working']})")
+            else:
+                print(f"{res['agent']} has no task limit in {res['topic']}")
             return 0
 
         if cmd == "standby":
@@ -1118,6 +1187,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
                     who_s = res["owner_disp"] or "backlog"
                     print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}]{msg_s}")
+                _warn_over_limit(res.get("over_limit"))
                 return 0
             if args.task_cmd == "update":
                 if args.pr and args.no_pr:
@@ -1141,6 +1211,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 else:
                     msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
                     print(f"task #{res['id']} [{res['state']}] owner={res['owner_disp'] or '-'}{msg_s}")
+                _warn_over_limit(res.get("over_limit"))
                 return 0
             if args.task_cmd == "list":
                 topic = args.topic[0] if args.topic else None

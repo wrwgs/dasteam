@@ -5,7 +5,7 @@
 2. Stop the background servers you started. Remove your scratch trees that nobody needs. Preserve uncommitted or unlanded work, evidence someone needs, and paths used by queued or running jobs.
 3. If the same persona will resume, keep its paths and run `msg leave`. If responsibility passes to a different agent, name the successor for each kept tree. Transfer ownership by renaming the directory under the scratch root to `<Successor>-<purpose>` (for example, `Hector-fix` becomes `Priam-fix`). For a linked Git worktree use `git worktree move <old-path> <new-path>`. For an ordinary directory use `mv` to an unused destination. Update references to the old path. Leave a path in place while a queued job, running job, or other process needs it; the successor takes care of the move once it is free.
 4. Send one handover note to the manager and the successor listing each kept tree's owner, current path, unlanded work, and next action. If a successor has yet to be chosen, the manager assigns one and tracks the transfer.
-5. When permanently done, run `msg retire "outcome"`. Use `--keep <tree>,...` for any remaining trees the retirement check asks you to account for. This records them in the outcome; ownership still follows the directory name.
+5. When permanently done, run `msg retire "outcome"`. Use `--keep <tree>,...` for any remaining trees the retirement check asks you to account for. This records them in the outcome; ownership still follows the directory name. Retiring is refused while you own open tasks (your sub-agents' included): close or hand on each, or hand them all on with `--tasks backlog` or `--tasks <Member>` (mailed the list).
 
 ## Taking over from another agent
 

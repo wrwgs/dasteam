@@ -239,6 +239,8 @@ class TestMemberDown(unittest.TestCase):
         self.assertIn("Andro takes over from Hector: 1 tasks, 1 trees moved, 1 in use, 1 failed", out)
 
         self.assertEqual(self.store.list_tasks(owner="Andro", states=["open"])[0]["id"], t1["id"])
+        self.assertEqual(self.store.get_task(task_id=t1["id"])["events"][-1]["change"],
+                         "owner Hector -> Andro (takeover of Hector)")
         self.assertEqual(self.store.list_tasks(owner="Hector", states=["open"]), [])
         self.assertTrue((self.root / "Andro-walker" / "verex").is_dir())
         listed = subprocess.run(["git", "-C", str(repo), "worktree", "list"], capture_output=True, text=True).stdout

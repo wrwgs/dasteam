@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import sys
 import time
 from typing import Any
@@ -21,6 +22,14 @@ from .github import GitHubWatcher
 # How long after a usage limit's reset a member still stopped is reported again: the time it
 # takes someone who saw the first alert to continue it.
 DOWN_RESET_GRACE_S = 600.0
+
+# A status saying its member waits (see the team skill): not idle while it waits on something the
+# monitor can see (`_waits_on`).
+WAITING_STATUS_RE = re.compile(r"\s*(?:waiting|blocked on|standing by)\b", re.IGNORECASE)
+
+# Task states that alert (`task_stuck`) when a task stays in them without change for task_stuck_s,
+# with what its owner should do.
+STUCK_TASK_STATES = ("in_progress", "blocked", "acked")
 
 # Alerts reporting an event rather than a condition: nothing clears them, so they are resolved
 # once this old (minutes). `[monitor.alert_ttl_minutes]` in config.toml overrides or adds kinds.
@@ -122,6 +131,41 @@ class TeamMonitor:
             todo = (f"It needs the owner to continue, log in, or move it to another model or CLI in its "
                     f"terminal; meanwhile hand its work on with {takeover} if it cannot wait.")
         return f"{head}. {holds} {todo}"
+
+    @staticmethod
+    def _stuck_detail(t: dict[str, Any], age_s: float) -> str:
+        """What a `task_stuck` alert says: the task, its state and for how long, what to do."""
+        head = f"task #{t['id']} ({t['title']}) owned by {t['owner_disp']}"
+        hours = f"{int(age_s // 3600)}h"
+        if t["state"] == "blocked":
+            return (f"{head} has been blocked without an update for {hours}: {t['owner_disp']} says what it waits on "
+                    f"in its summary (`msg task update {t['id']} --summary \"waiting on ...\"`) or hands it on "
+                    f"(`msg task update {t['id']} --owner NAME`)")
+        if t["state"] == "acked":
+            return (f"{head} has been acked without an update for {hours}: {t['owner_disp']} starts it "
+                    f"(`msg task update {t['id']} --state in_progress`) or gives it back "
+                    f"(`msg task update {t['id']} --owner {t['assigner_disp']}`)")
+        return f"{head} has been in progress without an update for {hours}"
+
+    @staticmethod
+    def _parent_session_ended(sub: dict[str, Any], tops: dict[str, dict[str, Any]]) -> bool:
+        """Whether the parent session that started sub-agent `sub` has ended: the parent re-joined
+        in a new session, left or retired. Unknown (False) for a sub-agent joined before schema 19."""
+        started_by = sub.get("parent_session")
+        if not started_by:
+            return False
+        parent = tops.get(str(sub.get("parent") or ""))
+        return parent is None or parent.get("session_id") != started_by or parent["state"] in ("done", "retired")
+
+    @staticmethod
+    def _waits_on(key: str, everyone: list[dict[str, Any]], watched: set[str], blocked: set[str]) -> bool:
+        """Whether member `key` has something open that a "waiting" status can wait on, besides a
+        job (checked before): a registered sub-agent, a watched PR or workflow run, or a blocked
+        task, its own or one of its sub-agents'."""
+        def mine(who: str) -> bool:
+            return who == key or who.startswith(key + ".")
+        return (any(r.get("parent") == key and r["state"] not in ("done", "retired") for r in everyone)
+                or any(mine(w) for w in watched) or any(mine(o) for o in blocked))
 
     @staticmethod
     def _down_owner(m: dict[str, Any], everyone: list[dict[str, Any]], down: set[str]) -> str | None:
@@ -334,25 +378,31 @@ class TeamMonitor:
                     )
 
         # 3c. Leftover sub-agents: registered, no listener, no running job and no activity for
-        # subagent_idle_s. A finished sub-agent that never retired is removed and its parent told,
-        # without waking it. Not one keyed by its CLI's sub-agent id: SubagentStop removes that
-        # when it ends, and until then it may be working quietly (a long build, a long turn).
+        # subagent_idle_s. A finished sub-agent that never retired is removed (its open tasks go to
+        # its parent) and its parent told, without waking it. One keyed by its CLI's sub-agent id
+        # only once the parent session that started it has ended (`_parent_session_ended`): until
+        # then SubagentStop removes it when it ends, and it may be working quietly (a long build, a
+        # long turn); after that no SubagentStop of a live session will come for it.
         everyone = self.store.who(topic=None, include_all=True)
+        tops = {r["agent_key"]: r for r in everyone if not r.get("parent")}
         active_who = {str(j["who"]).lower() for j in self.store.list_jobs(active_only=True, limit=500)}
         if self.subagent_idle_s > 0:
             for sub in everyone:
                 if not sub.get("parent") or sub["state"] in ("done", "retired") or sub["listening"]:
                     continue
-                if keyed_by_subagent_id(sub):
+                orphaned = self._parent_session_ended(sub, tops)
+                if keyed_by_subagent_id(sub) and not orphaned:
                     continue
                 if float(sub["age_s"]) < self.subagent_idle_s or sub["agent_key"] in active_who:
                     continue
-                self.store.leave_session(agent=sub["agent"])
+                moved = self.store.leave_session(agent=sub["agent"]).get("tasks") or []
                 parent = str(sub["agent"]).split(".", 1)[0]
-                parent_row = next((r for r in everyone if r["agent_key"] == parent.lower() and not r.get("parent")), None)
+                parent_row = tops.get(parent.lower())
                 topic = ((parent_row or {}).get("topics") or sub["topics"] or [None])[0]
                 to = self.store.route_recipients(topic=topic, agents=[parent])["to"] if topic else []
                 if to:
+                    tasks_s = (" Its open tasks are yours now: " + ", ".join(f"#{t['id']} ({t['title']})" for t in moved) + "."
+                               if moved else "")
                     try:
                         self.store.send_message(
                             topic=topic,
@@ -363,8 +413,10 @@ class TeamMonitor:
                             subject=f"removed sub-agent {sub['agent']}: no activity for {int(sub['age_s'] // 60)}m",
                             body=(
                                 f"{sub['agent']} had no listener, no running job and no activity for "
-                                f"{int(sub['age_s'] // 60)}m, so it was removed from the roster. Sub-agents "
-                                f"retire as soon as their result is delivered (`msg retire`)."
+                                f"{int(sub['age_s'] // 60)}m"
+                                + (", and the session of yours that started it has ended" if orphaned else "")
+                                + f", so it was removed from the roster.{tasks_s} Sub-agents retire as soon as "
+                                f"their result is delivered (`msg retire`)."
                             ),
                         )
                     except Exception as e:
@@ -407,8 +459,11 @@ class TeamMonitor:
 
         # 3d. Idle members: no activity, no status change, no running job (their own or a
         # sub-agent's) and no live sub-agent for member_idle_s, unless a manager told them to
-        # stand by (`msg standby`). Tells their team's managers.
+        # stand by (`msg standby`). A status saying it waits holds while there is something to
+        # wait on (`_waits_on`). Tells their team's managers.
         idle_keys: set[str] = set()
+        watched: set[str] | None = None
+        blocked: set[str] = set()
         if self.member_idle_s > 0:
             live_subs = {
                 str(r["parent"]) for r in everyone
@@ -424,15 +479,24 @@ class TeamMonitor:
                     continue
                 if any(w == key or w.startswith(key + ".") for w in active_who):
                     continue
+                waiting = bool(WAITING_STATUS_RE.match(str(m.get("status") or "")))
+                if waiting:
+                    if watched is None:  # read once a pass, only when needed
+                        watched = {str(w["agent"]) for kind in ("pr", "run")
+                                   for w in self.store.list_github_watches(kind=kind)}
+                        blocked = {str(t["owner"]) for t in self.store.list_tasks(states=["blocked"])}
+                    if self._waits_on(key, everyone, watched, blocked):
+                        continue
                 dedup = f"member_idle:{key}:{int(last)}"
                 idle_keys.add(dedup)
+                why = ("status says waiting, but no job, sub-agent, watch or blocked task is open" if waiting else
+                       "no activity, no status change, no running job and no sub-agent")
                 fired.append(
                     self._emit_alert(
                         kind="member_idle",
                         dedup_key=dedup,
                         detail=(
-                            f"{m['agent']} has been idle for {int((ts - last) // 60)}m: no activity, no status "
-                            f"change, no running job and no sub-agent (status: {m['status']})"
+                            f"{m['agent']} has been idle for {int((ts - last) // 60)}m: {why} (status: {m['status']})"
                         ),
                         teams=m["topics"],
                         agent=key,
@@ -494,10 +558,11 @@ class TeamMonitor:
                     )
                 )
 
-        # 3e. Tasks in progress without any change for task_stuck_s: tell the assigner.
+        # 3e. Tasks in progress, blocked or acked without any change for task_stuck_s: tell the
+        # assigner, with what the owner should do. Any change of the task resolves it.
         stuck_keys: set[str] = set()
         if self.task_stuck_s > 0:
-            for t in self.store.list_tasks(states=["in_progress"]):
+            for t in self.store.list_tasks(states=list(STUCK_TASK_STATES)):
                 if t["topic"] not in active_teams or ts - float(t["updated_at"]) < self.task_stuck_s:
                     continue
                 dedup = f"task_stuck:{t['id']}:{int(float(t['updated_at']))}"
@@ -506,10 +571,7 @@ class TeamMonitor:
                     self._emit_alert(
                         kind="task_stuck",
                         dedup_key=dedup,
-                        detail=(
-                            f"task #{t['id']} ({t['title']}) owned by {t['owner_disp']} has been in progress "
-                            f"without an update for {int((ts - float(t['updated_at'])) // 3600)}h"
-                        ),
+                        detail=self._stuck_detail(t, ts - float(t["updated_at"])),
                         teams=[t["topic"]],
                         agent=t["owner"],
                         owner=t["assigner_disp"],
