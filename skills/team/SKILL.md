@@ -50,7 +50,7 @@ The tool refuses the entries marked ✗.
 | A patch, log or report | `--attach <file>`, with repo, base commit and the action needed | Pasting it into the body |
 | You need to know something | `msg who`, `msg task list`, `msg task show <id>`, `msg search`, `msg thread <id>`, `msg digest` | Asking by mail what these show |
 | You need a scratch tree | Name it `<Name>-<purpose>`; remove it when its work is committed | A tree under someone else's name, or no one's |
-| You retire or leave for good with open tasks | Close each, or hand them on: `msg retire --tasks backlog\|<Member> "outcome"` | Leaving them under your name ✗ |
+| You retire or leave for good with open tasks or scratch trees | Close or hand on each task: `msg retire --tasks backlog\|<Member> "outcome"`; keep all your trees with `--keep-all`, only some with `--keep a,b` | Leaving tasks under your name ✗; building `--keep` with shell globs or expansions (stops for permission) |
 | A bug you will not fix now | `msg task add --kind bug --title "..."` (no `--to`: the backlog) | Leaving it in a mail |
 
 ## Your alerts
