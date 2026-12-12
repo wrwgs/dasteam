@@ -423,7 +423,7 @@ class Dispatcher:
             mean_gib=cand.mean_gib,
             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
-            backend=self.containment.name,
+            unprofiled=bool(cand.spec.get("unprofiled")), backend=self.containment.name,
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_cpu_used.pop((job["id"], cand.shard_id), None)
@@ -508,7 +508,7 @@ class Dispatcher:
             mean_gib=cand.mean_gib,
             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
-            backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
+            unprofiled=bool(cand.spec.get("unprofiled")), backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_units[(job["id"], cand.shard_id)] = {

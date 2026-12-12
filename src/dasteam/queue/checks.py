@@ -1,6 +1,6 @@
 """Checks at submission and hints at completion: a project's `[[submit.rule]]` table, `long`
-declarations against history, serial submissions, writes that overlap another job's, and what a
-finished job's shards used against what they declared."""
+declarations against history, serial submissions, recurring commands without a `profile`, writes
+that overlap another job's, and what a finished job's shards used against what they declared."""
 
 from __future__ import annotations
 
@@ -28,6 +28,13 @@ SERIAL_HINT_AT = 3
 CORES_MIN_WALL_S = 30.0
 TINY_WALL_S = 10.0
 MAX_OVERLAP_LINES = 3
+# A shard without `profile` is noted when its command has fewer runs than PROFILE_HINT_EXACT_RUNS in
+# the history window while its family has at least PROFILE_HINT_FAMILY_RUNS runs spread over at
+# least PROFILE_HINT_FAMILY_KEYS commands: a recurring command whose history fragments.
+PROFILE_HINT_EXACT_RUNS = 3
+PROFILE_HINT_FAMILY_RUNS = 20
+PROFILE_HINT_FAMILY_KEYS = 5
+PROFILE_HINT_FAMILIES_SHOWN = 3
 
 
 @dataclass(frozen=True)
@@ -180,6 +187,43 @@ def serial_hint(recent_jobs: list[dict[str, Any]], *, who: str, manifest: dict[s
         return None
     return (f"{_ordinal(n)} similar job in {SERIAL_WINDOW_S / 60:.0f} min: "
             "submit independent runs together as one manifest (one shard each)")
+
+
+def fragmenting_family(spec: dict[str, Any], history: Any) -> tuple[int, int] | None:
+    """For a shard without `profile` whose command has few runs while its family recurs under many
+    commands: the family's (runs, commands) in the history window; else None."""
+    if spec.get("profile") or history.exact_runs(spec["key_exact"]) >= PROFILE_HINT_EXACT_RUNS:
+        return None
+    runs, keys = history.family_spread(spec["key_family"])
+    if runs < PROFILE_HINT_FAMILY_RUNS or keys < PROFILE_HINT_FAMILY_KEYS:
+        return None
+    return runs, keys
+
+
+def profile_hint(manifest: dict[str, Any], history: Any) -> str | None:
+    """Mark each shard of `manifest` that `fragmenting_family` picks (`unprofiled`, logged with its
+    start) and return one note naming the largest of their families, or None."""
+    fams: dict[str, tuple[int, int]] = {}
+    n = 0
+    for sh in manifest.get("shards", []):
+        spread = fragmenting_family(sh, history)
+        if spread is None:
+            continue
+        sh["unprofiled"] = True
+        fams[sh["key_family"]] = spread
+        n += 1
+    if not n:
+        return None
+    top = sorted(fams.items(), key=lambda kv: (-kv[1][0], kv[0]))
+    named = [f"{fam}: {runs} runs under {keys} keys" for fam, (runs, keys) in top[:PROFILE_HINT_FAMILIES_SHOWN]]
+    if len(top) > PROFILE_HINT_FAMILIES_SHOWN:
+        named.append(f"{len(top) - PROFILE_HINT_FAMILIES_SHOWN} more families")
+    if n > 1:
+        what, them, their = f"{n} shards run recurring commands", "them", "their"
+    else:
+        what, them, their = "1 shard runs a recurring command", "it", "its"
+    return (f"{what} without a profile ({'; '.join(named)}): "
+            f"declare `profile` on {them} so {their} runs share one history")
 
 
 def _overlap_words(mine: str, theirs: str, job_id: str) -> str:

@@ -278,6 +278,9 @@ def _submit_manifest(
     )
     if serial:
         notes.append(serial)
+    unprofiled = checks.profile_hint(manifest, hist)
+    if unprofiled:
+        notes.append(unprofiled)
     reasons = {"high": args.reason if prio == "high" else None, "exclusive": args.exclusive, "allow": args.allow}
     reasons = {k: flatten_one_line(v) for k, v in reasons.items() if v}
     if reasons:

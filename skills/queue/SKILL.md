@@ -40,6 +40,7 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
 | No shard runs over 30 minutes | Split it; declare `"long": "<why>"` only on a shard that really runs over 5 minutes | `long` by default (it is dropped when history says the command is short) |
 | `cores` is what the shard uses | 1 for a single-threaded command; the measured number otherwise | 4 or 8 "to be safe": the result mail tells you `declared 8, used 1.0` |
 | `writes` is what the shard changes | The narrowest paths it writes | A tree root, when other shards write files under it: they will not run together |
+| A recurring command's history is learned under its key | Declare `--profile <name>` / `"profile"` on a shard that recurs with changing arguments or directories; the queue notes one missing | Recurring shards without `profile`: each variant learns alone |
 | Memory is learned from measured runs | Declare `--mem <GiB>` / `mem_gib` only when you measured less than history suggests | Declaring memory you have not measured |
 | A job failed | Read `queue show <id>` (error lines; `--full` for raw tails), fix the cause, submit once | Submitting the same command again unchanged |
 

@@ -220,6 +220,15 @@ class History:
             return max(0.25, float(statistics.mean(fam)))
         return max(0.25, float(declared_cores))
 
+    def exact_runs(self, key_exact: str) -> int:
+        """How many runs of this command the history holds."""
+        return len(self._by_exact.get(key_exact, []))
+
+    def family_spread(self, key_family: str) -> tuple[int, int]:
+        """How many runs of this family the history holds, and under how many distinct commands."""
+        rows = self._by_family.get(key_family, [])
+        return len(rows), len({r["key_exact"] for r in rows})
+
 
 # ------------------------------------------------------------------
 # Hierarchical Weighted Fair-Share Accounts
