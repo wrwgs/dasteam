@@ -29,7 +29,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 3. **On arrival:** short batches print inline (do not re-read); large bursts print headlines — pull only needed items with `msg read <id...>`.
 
 ## Wait without polling
-- **Mail:** the listener above; a sub-agent waits with one foreground `msg wait --as <Parent>.<name>`.
+- **Mail:** the listener above; a sub-agent waits with one foreground `msg wait --as <Parent>.<name>`, which returns every few minutes to be run again (exit 75). With a listener or watcher armed, `msg check` is for a wake only: after "no new mail" do not check again.
 - **Queue jobs:** results are mailed to the submitter (`--who`, your name). Otherwise wait with one `queue wait <id>` (Claude Code: in the background, one notification). Never loop `queue show/list/status`, never a timed `msg wait --timeout`, `sleep` or until-loop, and never a polling Monitor.
 - **GitHub Actions:** `msg run watch <run URL>` mails the final result of a specific workflow run, including a manual gate on a branch. Keep your usual mailbox listener armed.
 - **GitHub:** `msg pr watch <PR URL>` mails you on merge/close, ready/draft, push, conflict, review, a failed check (required or optional) and all required checks passed; `msg pr unwatch` / `msg pr list`. Never loop on `gh pr checks` or `gh pr view`. If the watch is refused (exit 69: no monitor with a GitHub login), check the PR yourself at your natural steps, never in a loop.
@@ -46,10 +46,10 @@ Any sub-agent whose task takes more than a moment is a team member named `<Paren
 ```
 You are <Parent>.<name>. Join: msg join --as <Parent>.<name> --status "<task>", adding --subagent-id <id> from your "Team mailbox" start notice when you have one.
 Pass --as <Parent>.<name> on every msg command. Keep msg status current at each step and before every wait.
-Wait with one foreground `msg wait --as <Parent>.<name>` or `queue wait <id>`; never poll.
+Wait with one foreground `msg wait --as <Parent>.<name>` or `queue wait <id>`. When it returns "run again" (exit 75, after about 3 minutes), run the same command again and nothing else: no `queue show`, `sleep`, loop or output-file read.
 Name every scratch tree you create starting with <Parent>.<name> (e.g. scratch/<Parent>.<name>-<purpose>).
 When done: one result mail to <Parent> (cc only those who must act), remove the scratch trees you created
-that nothing needs any more (stop any server you started in them first), then `msg retire [--keep <tree>,...] "<outcome>"` at once;
+that nothing needs any more (stop any server you started in them first), then `msg retire [--keep <tree>,...] "<outcome>"` at once (trees by directory name or path; a refusal prints the command that keeps what is left);
 also on failure or a time cap.
 Do not wait for anyone's confirmation to retire.
 ```

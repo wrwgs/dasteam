@@ -29,9 +29,11 @@ from ..util import (
     fmt_age,
     fmt_ts,
     now_ts,
+    EX_TEMPFAIL,
     declares_capacity,
     parse_duration,
     validate_agent,
+    wait_slice_s,
 )
 from ..daemon.github import parse_pr_ref, parse_run_ref, require_poller
 from .service import (
@@ -73,13 +75,17 @@ def _kept_trees(store: Any, config: DasteamConfig, agent: str, keep: list[str]) 
         if keep:
             raise UsageError("--keep needs `[scratch] root` in config.toml")
         return []
-    trees = scratch.trees_of(store, root, agent)
-    if unknown := [k for k in keep if k not in trees]:
-        raise UsageError(f"--keep {','.join(unknown)}: not a scratch tree of {agent} under {root}")
-    if left := [t for t in trees if t not in keep]:
+    # A tree is kept by its directory name; its path under the root says the same.
+    prefix = str(root).rstrip("/") + "/"
+    keep = list(dict.fromkeys((k[len(prefix):] if k.startswith(prefix) else k).strip("/") for k in keep))
+    owned = scratch.owned(store, root, agent)
+    if unknown := [k for k in keep if k not in owned]:
+        raise UsageError(f"--keep {','.join(unknown)}: not a scratch tree of {agent} under {root}"
+                         + (f" (its trees: {scratch.listing(owned)})" if owned else " (it owns none)"))
+    if left := [t for t in scratch.trees_of(store, root, agent) if t not in keep]:
         raise UsageError(
             f"{agent} still owns scratch trees under {root}: {scratch.listing(left)}; remove those you no "
-            f"longer need and name the ones you keep: `msg retire --keep NAME,... \"outcome\"`"
+            f"longer need, or keep them all: `msg retire --keep {','.join(keep + left) if len(keep + left) <= 12 else 'NAME,...'} \"outcome\"`"
         )
     return keep
 
@@ -319,7 +325,9 @@ def build_parser() -> StrictParser:
     pr = sub.add_parser("retire", help="retire a session with [DONE] status (a sub-agent is removed)")
     pr.add_argument("outcome", nargs="+")
     for q in (pl, pr):
-        q.add_argument("--keep", help="scratch trees you keep (comma-separated); every other one you own must be gone")
+        q.add_argument("--keep", action="append", default=[],
+                       help="scratch trees you keep: directory names or paths, comma-separated or repeated; "
+                            "every other one you own must be gone")
 
     # status (replaces heartbeat)
     pst = sub.add_parser("status", help="update presence status without sending mail")
@@ -379,6 +387,9 @@ def build_parser() -> StrictParser:
     pw.add_argument("--all", action="store_true", help="receive all topic traffic")
     pw.add_argument("--wake-all", action="store_true", help="disable cold-context deferral")
     pw.add_argument("--headlines", action="store_true", help="print 1-line headlines only")
+    pw.add_argument("--slice", type=float, metavar="S",
+                    help="return after S seconds without mail (exit 75: run the same command again); "
+                         "default for a sub-agent, whose CLI cuts long foreground commands; 0: never")
     pw.add_argument("--free", type=int, metavar="N",
                     help="how much more work you could take now (e.g. unused sub-agent slots); 0: none. "
                          "Required for members that take assigned work")
@@ -610,7 +621,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 raise UsageError("identity unknown; pass --as NAME")
             if done_s is not None:
                 me = agent or (store.get_session(session_id=sid) or {}).get("agent_disp")
-                if kept := (_kept_trees(store, config, me, _split_csv([args.keep] if args.keep else [])) if me else []):
+                if kept := (_kept_trees(store, config, me, _split_csv(args.keep)) if me else []):
                     done_s = f"{done_s} (kept: {', '.join(kept)})"
             elif args.keep:
                 raise UsageError("--keep goes with retiring (`msg retire` or `msg leave --done`)")
@@ -799,9 +810,13 @@ def run_cli(argv: list[str] | None = None) -> int:
                 _emit_json(res)
                 return 0
             if not res["messages"]:
+                # A live listener or watcher delivers new mail by itself: checking again buys nothing.
+                armed = bool(store.active_listeners(session_id=sid) if sid else store.active_listeners(agent=agent))
                 print(
-                    f"no new mail ({res['passive_pending']} passive fyi; run `msg check --fyi`)"
-                    if res["passive_pending"] else "no new mail"
+                    (f"no new mail ({res['passive_pending']} passive fyi; run `msg check --fyi`)"
+                     if res["passive_pending"] else "no new mail")
+                    + ("; your listener wakes you when mail arrives: do not check again, continue your work or end your turn"
+                       if armed and not args.fyi else "")
                 )
                 return 0
             print(
@@ -829,6 +844,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.free is not None:
                 store.declare_free(agent=agent or "", free=args.free, session_id=sid)
             _warn_if_status_stale(store, agent, sid)
+            # No timeout asked for: a sub-agent's wait comes back in slices (see `wait_slice_s`).
+            slice_s = wait_slice_s(agent, args.slice) if not args.timeout else 0.0
             rc, res = wait_for_mail(
                 store,
                 config,
@@ -837,7 +854,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 mode=mode,
                 session_id=sid,
                 wake_all=args.wake_all,
-                timeout_s=args.timeout,
+                timeout_s=args.timeout or slice_s,
                 debounce_s=args.debounce,
                 max_debounce_s=args.max_debounce,
             )
@@ -854,6 +871,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                             tz=tz,
                         )
                     )
+            elif rc == 2 and slice_s:
+                print("no mail yet: run the same `msg wait` again (nothing else in between)", file=sys.stderr)
+                return EX_TEMPFAIL
             elif rc == 3:
                 if res.get("orphaned"):
                     print(f"msg wait: {agent} parent exited or stdout closed; listener stopped", file=sys.stderr)
