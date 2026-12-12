@@ -57,7 +57,7 @@ def _resolve_who(store: Any, explicit: str | None) -> str:
     ctx = detect_cli_session()
     if ctx.session_id:
         sess = store.get_session(session_id=ctx.session_id)
-        if sess:
+        if sess and sess.get("state") == "active":  # a retired session is no one to act as
             return sess["agent_disp"]
     raise UsageError(
         "submitter unknown: pass --who NAME (or set QUEUE_WHO / DASTEAM_AS, or submit from a joined msg session)"

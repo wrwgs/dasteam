@@ -3,7 +3,7 @@
 One monitor serves every team and one dispatcher runs each queue; each holds a lock file in
 `$DASTEAM_HOME` that names its host and pid (`platform/singleton.py`), so a second one, in any
 container sharing that directory, refuses to start. `up` starts the missing daemons here,
-detached, with this shell's environment (shards inherit it) and logs in `$DASTEAM_HOME/logs`;
+detached, with this shell's environment less the agent session and identity (shards inherit it) and logs in `$DASTEAM_HOME/logs`;
 `down` stops the ones running here. There is a dispatcher for each queue configured in
 `config.toml` (`[queues.<name>]`; `default` when none is), or for `--queue`. The web dashboard (`dasteam top --http`) runs on `[web] listen` (default
 DEFAULT_LISTEN) unless `[web] enabled = false`, one per container (its page is reachable only
@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from .adapters.base import without_agent_identity
 from .config import DasteamConfig, load_config
 from .daemon.recovery import lock_path as recovery_lock
 from .platform import singleton
@@ -111,7 +112,8 @@ class Ctrl:
             fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S %Z')} dasteam_ctrl up on {self.host}\n")
             fh.flush()
             proc = subprocess.Popen(self.command(daemon), stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
-                                    cwd=str(Path.home()), start_new_session=True)
+                                    cwd=str(Path.home()), start_new_session=True,
+                                    env=without_agent_identity(os.environ))
         deadline = time.time() + START_WAIT_S
         while time.time() < deadline:
             if proc.poll() is not None:
