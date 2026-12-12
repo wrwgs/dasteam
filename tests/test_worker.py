@@ -470,7 +470,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                 "cmd": [
                                     "python3",
                                     "-c",
-                                    "import os, pathlib; "
+                                    "import os, pathlib, time; "
+                                    "time.sleep(0.3); "  # long enough for the runner to sample it
                                     "p = pathlib.Path(os.environ['QUEUE_OUT']) / 'artifact.txt'; "
                                     "p.write_text('from:' + os.environ.get('QUEUE_WORKER', '')); "
                                     "print('ran on', os.environ.get('QUEUE_WORKER'))",
@@ -531,6 +532,11 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     # History was recorded for the remote shard too
                     hist_rows = store1.load_shard_history(queue_name="default")
                     self.assertGreaterEqual(len(hist_rows), 2)
+                    # The remote shard's resource series reached the dispatcher's series log
+                    runs = [json.loads(ln) for ln in disp.series_log.path.read_text(encoding="utf-8").splitlines()]
+                    [remote_run] = [r for r in runs if r["shard"] == "task1"]
+                    self.assertEqual(remote_run["worker"], "mac2")
+                    self.assertTrue(remote_run["series"]["mem_gib"])
 
                     # Smoke-test `queue workers` CLI over HTTP+token
                     buf = io.StringIO()

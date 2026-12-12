@@ -16,7 +16,7 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
 from .checks import result_hints
-from .eventlog import QueueEventLog
+from .eventlog import QueueEventLog, QueueSeriesLog
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
 from ..platform.metrics import HostSampler, boot_id, linux_mem_breakdown, named_tree_private_gib, process_table
@@ -126,6 +126,7 @@ class Dispatcher:
         self.attempts_dir = config.home / "attempts" / queue_name
         self.logs_dir = config.logs_dir / queue_name
         self.events = QueueEventLog(config.logs_dir, queue_name)
+        self.series_log = QueueSeriesLog(config.logs_dir, queue_name)
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None
@@ -294,6 +295,32 @@ class Dispatcher:
             sname: round(named_tree_private_gib(names, exclude_pgids=shard_pgids, table=table), 3)
             for sname, names in self._service_names.items()
         }
+
+    def _log_series(
+        self,
+        now: float,
+        job: dict[str, Any],
+        sh: dict[str, Any],
+        spec: dict[str, Any],
+        attempt: int,
+        rec: dict[str, Any],
+        *,
+        worker: str | None,
+        rc: int,
+        wall_s: float,
+        peak_gib: float,
+    ) -> None:
+        """Write a finished run's resource series (from its receipt) to the series log; the
+        series goes nowhere else (neither the event log nor the store)."""
+        series = rec.get("series")
+        if not isinstance(series, dict):
+            return
+        self.series_log.run(
+            now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
+            key_exact=spec["key_exact"], key_family=spec["key_family"], kind=spec.get("kind"), cores=spec["cores"],
+            wall_s=round(wall_s, 3), exit=rc, peak_gib=round(peak_gib, 4), mean_gib=rec.get("mean_gib"),
+            started_at=sh.get("started_at"), series=series,
+        )
 
     def _attempt_paths(self, job_id: str, shard_id: str, attempt_n: int) -> tuple[Path, Path, Path, Path]:
         safe_sh = "".join(c if c.isalnum() or c in "-_." else "_" for c in shard_id)
@@ -819,6 +846,7 @@ class Dispatcher:
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             backend=str((wstate or {}).get("containment") or "remote"),
                         )
+                        self._log_series(now, job, sh, spec, att_n, rec, worker=wname, rc=rc, wall_s=wall_s, peak_gib=peak_gib)
                         sh["state"] = final_sh_state
                         sh["exit_code"] = rc
                         sh["peak_gib"] = peak_gib
@@ -1119,6 +1147,7 @@ class Dispatcher:
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         backend=unit.get("backend", "posix"),
                     )
+                    self._log_series(now, job, sh, spec, att_n, rec, worker=None, rc=rc, wall_s=wall_s, peak_gib=peak_gib)
                     sh["state"] = final_sh_state
                     sh["exit_code"] = rc
                     sh["peak_gib"] = peak_gib
