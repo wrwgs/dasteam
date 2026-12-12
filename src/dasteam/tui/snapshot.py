@@ -54,6 +54,20 @@ def order_roster(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
+def _add_delivered(acc: dict[str, Any] | None, last_tick: dict[str, Any], now: float) -> dict[str, Any] | None:
+    """Add a queue's delivered work over its trailing window (from its dispatcher's last tick) to
+    `acc`: `rated_s`, `unrated_s` and `window_s` (None when the queues' windows differ). A last
+    tick older than its window delivered nothing in the window that ends now."""
+    d = last_tick.get("delivered")
+    if not isinstance(d, dict) or now - float(last_tick.get("t") or 0.0) > float(d.get("window_s") or 0.0):
+        return acc
+    rated, unrated, window_s = float(d.get("rated_s") or 0.0), float(d.get("unrated_s") or 0.0), d.get("window_s")
+    if acc is None:
+        return {"window_s": window_s, "rated_s": rated, "unrated_s": unrated}
+    return {"window_s": acc["window_s"] if acc["window_s"] == window_s else None,
+            "rated_s": acc["rated_s"] + rated, "unrated_s": acc["unrated_s"] + unrated}
+
+
 def mem_used_gib(m: HostMetrics) -> float:
     """Used memory without reclaimable slab: total minus headroom minus slab (see `_mem_tag`)."""
     return max(0.0, m.mem_total_gib - m.mem_headroom_gib - (m.mem_slab_gib or 0.0))
@@ -212,6 +226,7 @@ def collect(
     services_gib = 0.0
     local_shards_gib: float | None = None
     workers: list[dict[str, Any]] = []
+    delivered: dict[str, Any] | None = None
     qnames = {str(j.get("queue") or "default") for j in jobs}
     qnames.add(queue_name or "default")
     for qn in sorted(qnames):
@@ -227,6 +242,7 @@ def collect(
             for wname, wst in sorted((lt.get("workers") or {}).items()):
                 if isinstance(wst, dict):
                     workers.append({"name": str(wname), "queue": qn, **wst})
+            delivered = _add_delivered(delivered, lt, now)
         except Exception:
             pass
     # Local servers as reported by every container's guards (listeners and the dispatcher).
@@ -301,6 +317,7 @@ def collect(
             "ready": sum(j["ready"] for *_, j in ranked),
             "mem": mem,
             "workers": workers,
+            "delivered": delivered,
         },
         "jobs": [j for *_, j in ranked],
         "prs": pr_groups(watches, config.web.get("pr_links", "github")),

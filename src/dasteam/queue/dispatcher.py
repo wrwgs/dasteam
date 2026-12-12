@@ -16,6 +16,8 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
 from .checks import result_hints
+from .delivered import LOCAL as DELIVERED_LOCAL
+from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import QueueEventLog, QueueSeriesLog
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
@@ -134,6 +136,11 @@ class Dispatcher:
         self._runner_procs: list[subprocess.Popen[Any]] = []
         self._live_cpu_prev: dict[tuple[str, str], tuple[float, float, dict[int, float] | None]] = {}
         self._live_cpu_ema: dict[tuple[str, str], float] = {}
+        # CPU seconds each local running shard has used so far, summed from the per-tick deltas
+        # (so a process that exited keeps counting); for its delivered-work progress.
+        self._live_cpu_used: dict[tuple[str, str], float] = {}
+        self._credit = ShardCredit()
+        self._delivered = DeliveredWindows(self.qcfg.delivered_window_s)
         # Since when each running shard has used next to no CPU (after its ramp); see track_idle.
         self._idle_since: dict[tuple[str, str], float] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
@@ -418,6 +425,8 @@ class Dispatcher:
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
             backend=self.containment.name,
         )
+        self._credit.start((job["id"], cand.shard_id), now)
+        self._live_cpu_used.pop((job["id"], cand.shard_id), None)
         self._live_units[(job["id"], cand.shard_id)] = {
             "unit": unit,
             "typical_gib": cand.typical_gib,
@@ -501,6 +510,7 @@ class Dispatcher:
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
             backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
         )
+        self._credit.start((job["id"], cand.shard_id), now)
         self._live_units[(job["id"], cand.shard_id)] = {
             "unit": {"backend": "remote", "token": token, "worker": worker_name},
             "typical_gib": cand.typical_gib,
@@ -634,6 +644,20 @@ class Dispatcher:
                                      what=f"jobs {', '.join(ids)}"):
                     self.store.release_queue_results(job_ids=ids)
 
+    @staticmethod
+    def _standards(history: History, spec: dict[str, Any]) -> dict[str, float | None]:
+        """A command's standards for delivered-work credit (see `delivered.py`)."""
+        return {
+            "standard_s": history.standard_s(spec["key_exact"], spec["key_family"]),
+            "standard_cpu_s": history.standard_cpu_s(spec["key_exact"], spec["key_family"]),
+        }
+
+    @staticmethod
+    def _add_credit(credits: dict[str, list[float]], worker: str, earned: tuple[float, float]) -> None:
+        acc = credits.setdefault(worker, [0.0, 0.0])
+        acc[0] += earned[0]
+        acc[1] += earned[1]
+
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
         # Reap finished runner wrapper handles to avoid zombie PIDs / ResourceWarnings
@@ -679,6 +703,8 @@ class Dispatcher:
         preempted_keys: set[tuple[str, str]] = set()
         throttled_cores = self._cpu_throttled_cores(now)
         refault_mib_s, scan_mib_s = self._reclaim_rates(now)
+        # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
+        credits: dict[str, list[float]] = {DELIVERED_LOCAL: [0.0, 0.0]}
 
         # 1. Reconcile running shards, receipts, cancellations, and runaway caps (local & remote workers)
         for job in jobs:
@@ -744,6 +770,11 @@ class Dispatcher:
                         oom_killed = bool(rec.get("oom_killed", False))
                         cap_killed = bool(rec.get("cap_killed", False))
                         mean_cores = cpu_s / wall_s if wall_s > 0 else 0.0
+                        self._add_credit(credits, wname, self._credit.end(
+                            key, worker=wname, now=min(now, started_at + wall_s), cpu_s=cpu_s,
+                            success=rc == 0 and not cap_killed and not (cancel_all or sid in cancel_shards),
+                            **self._standards(history, spec),
+                        ))
 
                         if cap_killed:
                             self.events.event(
@@ -900,6 +931,11 @@ class Dispatcher:
                             shard_updates.append({"shard_id": sid, "attempt_pid": r_pid, "attempt_pgid": r_pgid})
                         r_mem = float(u.get("mem_gib") or 0.0)
                         r_cpu = float(u.get("cpu_s") or 0.0)
+                        # Older workers report only the CPU of the shard's live processes.
+                        r_cpu_used = float(u.get("cpu_used_s") if u.get("cpu_used_s") is not None else r_cpu)
+                        self._add_credit(credits, wname, self._credit.observe(
+                            key, worker=wname, now=now, cpu_s=r_cpu_used, **self._standards(history, spec),
+                        ))
                         r_ema = float(u.get("ema_cores") if u.get("ema_cores") is not None else expected_cores)
                         w_throttled = float((wstate or {}).get("throttled_cores") or 0.0)
                         if elapsed < self.qcfg.ramp_s:
@@ -1076,6 +1112,11 @@ class Dispatcher:
                     unit_oom = bool(rec.get("unit_oom", False))
                     oom_killed = bool(rec.get("oom_killed", False))
                     mean_cores = cpu_s / wall_s if wall_s > 0 else 0.0
+                    self._add_credit(credits, DELIVERED_LOCAL, self._credit.end(
+                        key, worker=DELIVERED_LOCAL, now=min(now, float(sh.get("started_at") or now) + wall_s),
+                        cpu_s=cpu_s, success=rc == 0 and not (cancel_all or sid in cancel_shards),
+                        **self._standards(history, spec),
+                    ))
 
                     # Reap any lingering survivors
                     backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=self.qcfg.reap_grace_s)
@@ -1248,6 +1289,7 @@ class Dispatcher:
 
                 # Update live CPU EMA (per-PID delta on POSIX so exited children never erase live CPU)
                 prev = self._live_cpu_prev.get(key)
+                delta_cpu = 0.0
                 if prev is not None and now > prev[0]:
                     prev_t, prev_total = prev[0], prev[1]
                     prev_pids = prev[2] if len(prev) > 2 else None
@@ -1263,6 +1305,12 @@ class Dispatcher:
                     ema = history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
                 self._live_cpu_prev[key] = (now, st.cpu_s, st.pid_cpu_s)
                 self._live_cpu_ema[key] = ema
+                used = self._live_cpu_used.get(key)
+                used = st.cpu_s if used is None else used + delta_cpu
+                self._live_cpu_used[key] = used
+                self._add_credit(credits, DELIVERED_LOCAL, self._credit.observe(
+                    key, worker=DELIVERED_LOCAL, now=now, cpu_s=used, **self._standards(history, spec),
+                ))
 
                 job_mem_gib[job["id"]] = job_mem_gib.get(job["id"], 0.0) + st.mem_gib
                 if sh.get("attempt_pgid"):
@@ -1340,6 +1388,11 @@ class Dispatcher:
             elif shard_updates:
                 self.store.update_job_state(job_id=job["id"], shards=shard_updates)
         self._flush_held_results(jobs, now)
+        # Shards that ended without a receipt (cancelled, lost, killed) keep what they earned.
+        running_keys = {(j["id"], sh["shard_id"]) for j in jobs for sh in j["shards"] if sh["state"] == "running"}
+        self._credit.retain(running_keys)
+        for k in [k for k in self._live_cpu_used if k not in running_keys]:
+            del self._live_cpu_used[k]
 
         # Acknowledge orphaned receipts and kill orphaned units on workers for tokens no longer running
         for wname, wstate in worker_states.items():
@@ -1830,6 +1883,11 @@ class Dispatcher:
             tick_ev["mem_detail"] = mem_detail
         if workers_summary:
             tick_ev["workers"] = workers_summary
+        closed = self._delivered.add(now, {w: (r, u) for w, (r, u) in credits.items()}, len(running_views))
+        if closed is not None:
+            self.events.event("window", now, **closed)
+        delivered = self._delivered.trailing(now)
+        tick_ev["delivered"] = delivered
         self.events.event("tick", now, **tick_ev)
 
         # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
@@ -1874,6 +1932,7 @@ class Dispatcher:
             "job_mem_gib": {k: round(v, 3) for k, v in job_mem_gib.items()},
             "local_shards_mem_gib": round(sum(r.mem_gib for r in local_running), 3),
             "services_mem_gib": self._services_mem_gib(table, shard_pgids),
+            "delivered": delivered,
         }
         if workers_summary:
             tick_summary["workers"] = workers_summary

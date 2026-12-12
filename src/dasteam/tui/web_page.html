@@ -797,7 +797,17 @@ function renderJobs(s) {
   } else {
     replace("qbtnval", el("span", { class: "muted", text: "idle" }));
   }
-  setText("qextra", "");
+  // Standard shard-seconds delivered over the trailing window; the unrated part in the hover.
+  const d = s.queue.delivered;
+  if (d) {
+    const n = v => Math.round(v).toLocaleString("en-US");
+    const per = d.window_s == null ? "" : d.window_s % 60 === 0 ? ` / ${d.window_s / 60} min` : ` / ${d.window_s} s`;
+    replace("qextra", el("span", {
+      title: `standard shard-seconds delivered${per ? " in the last" + per.slice(2) : ""}; ${n(d.unrated_s)} s more by commands without standards (unrated)`,
+      text: ` · delivered ${n(d.rated_s)} s${per}` }));
+  } else {
+    setText("qextra", "");
+  }
   const workers = s.queue.workers || [];
   const qworkers = document.getElementById("qworkers");
   qworkers.hidden = !workers.length;
