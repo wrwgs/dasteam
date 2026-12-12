@@ -9,9 +9,9 @@ Core invariants:
   backfilling on unclamped deficits, and per-tick start pacing
 - Job-cap draining (higher class waiting stops lower class from starting new shards)
 - Exclusive draining (an approved exclusive shard waiting stops its own and lower classes from
-  starting new shards, so the machine empties for it)
-- Write-set conflict locking + named resource pools (including `exclusive`, whose shards wait for
-  an architect's approval while their job's `approval` is `pending`)
+  starting new shards on the hosts that may run it, so its host empties; remote workers continue)
+- Write-set conflict locking + named resource pools (including `exclusive`, whose shards run alone
+  on their host and wait for an architect's approval while their job's `approval` is `pending`)
 - A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`)
 - Priority-aware memory pressure victim selection & per-shard runaway cap
 """
@@ -567,15 +567,23 @@ class PlanResult:
 def _pool_conflict(
     cand_pools: dict[str, int],
     running_pools: dict[str, int],
-    total_running_count: int,
     cfg: QueueConfig,
+    *,
+    host_running_count: int | None = None,
+    host_exclusive: int = 0,
 ) -> str | None:
-    # Exclusive pool cannot coexist with ANY running shard
-    if cand_pools.get("exclusive", 0) > 0 and total_running_count > 0:
-        return "pool:exclusive"
-    if running_pools.get("exclusive", 0) > 0:
-        return "pool:exclusive"
+    """Pool conflict of a candidate. Named pools are global (`running_pools` sums all workers);
+    `exclusive` is per host: given the considered worker's running shard count and its running
+    exclusive units, an exclusive shard needs that host empty and a running one blocks only its
+    own host. With `host_running_count` omitted, only the global pools are checked."""
+    if host_running_count is not None:
+        if cand_pools.get("exclusive", 0) > 0 and host_running_count > 0:
+            return "pool:exclusive"
+        if host_exclusive > 0:
+            return "pool:exclusive"
     for pname, need in cand_pools.items():
+        if pname == "exclusive":
+            continue
         cap = cfg.pools.get(pname, 1)
         if running_pools.get(pname, 0) + need > cap:
             return f"pool:{pname}"
@@ -593,15 +601,22 @@ def _check_admission(
     total_running_count: int,
     cfg: QueueConfig,
     worker_running_count: int | None = None,
+    worker_exclusive: int = 0,
 ) -> str | None:
-    pool_why = _pool_conflict(cand.spec.get("pools") or {}, running_pools, total_running_count, cfg)
+    w_count = total_running_count if worker_running_count is None else worker_running_count
+    pool_why = _pool_conflict(
+        cand.spec.get("pools") or {},
+        running_pools,
+        cfg,
+        host_running_count=w_count,
+        host_exclusive=worker_exclusive,
+    )
     if pool_why:
         return pool_why
     if cand.spec.get("writes"):
         for ws in active_writes:
             if write_sets_overlap(cand.spec["writes"], ws):
                 return "writes"
-    w_count = total_running_count if worker_running_count is None else worker_running_count
     new_committed, _, _ = committed_mem_gib(
         [*active_mem_items, cand.mem_item],
         pending_factor=cfg.mem_pending_factor,
@@ -628,10 +643,12 @@ def _fits_beside(
     avail_room_gib: float,
     active_mem_items: list[tuple[float, ...]],
     running_pools: dict[str, int],
-    total_running_count: int,
+    worker_running_count: int,
+    worker_exclusive: int,
     cfg: QueueConfig,
 ) -> bool:
-    """Whether `held` would still find its CPU, memory and pools with `cand` running."""
+    """Whether `held` would still find its CPU, memory and pools on this worker with `cand` running
+    there (`worker_running_count` / `worker_exclusive`: the worker's running shards and exclusive units)."""
     pools_after = dict(running_pools)
     for name, need in (cand.spec.get("pools") or {}).items():
         pools_after[name] = pools_after.get(name, 0) + need
@@ -647,7 +664,14 @@ def _fits_beside(
     return (
         cand.need_cores + held.need_cores <= cpu_avail
         and both_committed <= avail_room_gib
-        and _pool_conflict(held.spec.get("pools") or {}, pools_after, total_running_count + 1, cfg) is None
+        and _pool_conflict(
+            held.spec.get("pools") or {},
+            pools_after,
+            cfg,
+            host_running_count=worker_running_count + 1,
+            host_exclusive=worker_exclusive + (cand.spec.get("pools") or {}).get("exclusive", 0),
+        )
+        is None
     )
 
 
@@ -730,6 +754,8 @@ class _WorkerState:
     running_count: int
     backpressure: str | None
     max_starts: int
+    exclusive_running: int = 0  # exclusive pool units running here, incl. starts this tick
+    draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
 
     def eligible(self, cand: CandidateShard) -> bool:
@@ -741,6 +767,10 @@ class _WorkerState:
             return True
         kind = str(cand.spec.get("kind") or "task")
         return kind in self.accepts
+
+
+def _exclusive_units(running: list[RunningShardView]) -> int:
+    return sum(r.pools.get("exclusive", 0) for r in running)
 
 
 def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueConfig) -> tuple[float, float, int]:
@@ -806,6 +836,7 @@ def plan(
                 running_count=len(running),
                 backpressure=None,
                 max_starts=cfg.start_limit(queue_mem_room_gib),
+                exclusive_running=_exclusive_units(running),
             )
         )
         primary = worker_states[0]
@@ -828,6 +859,7 @@ def plan(
                     running_count=len(w.running),
                     backpressure=w.backpressure,
                     max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
+                    exclusive_running=_exclusive_units(w.running),
                 )
             )
         primary = next((w for w in worker_states if w.is_local), worker_states[0] if worker_states else None)
@@ -894,21 +926,38 @@ def plan(
     if not candidates:
         return res
 
-    # Exclusive drain: an approved exclusive shard runs only on an empty machine, so while one
-    # waits nothing of its own class or a lower one starts; otherwise a busy queue never empties
-    # and the shard waits forever. A strictly higher class still starts. Only when some worker
-    # may run exclusive shards at all, else the drain would never end.
-    if any(w.allow_exclusive for w in worker_states):
-        excl = [c for c in candidates if (c.spec.get("pools") or {}).get("exclusive", 0) > 0]
-        if excl:
-            lead = min(excl, key=lambda c: (PRIO_RANK[c.prio], c.ready_at))
-            kept: list[CandidateShard] = []
-            for c in candidates:
-                if c is lead or PRIO_RANK[c.prio] < PRIO_RANK[lead.prio]:
-                    kept.append(c)
-                else:
-                    res.blocked_reasons[(c.job_id, c.shard_id)] = "drain-for-exclusive"
-            candidates = kept
+    # Exclusive drain: an approved exclusive shard runs only on an empty host, so while one waits
+    # nothing of its own class or a lower one starts on a host that may run it (`draining`);
+    # otherwise a busy host never empties and the shard waits forever. Such shards still start on
+    # other workers, and a strictly higher class starts anywhere. Without a host that may run the
+    # lead no worker drains, else the drain would never end.
+    drain_lead: CandidateShard | None = None
+    excl = [c for c in candidates if (c.spec.get("pools") or {}).get("exclusive", 0) > 0]
+    if excl:
+        drain_lead = min(excl, key=lambda c: (PRIO_RANK[c.prio], c.ready_at))
+        for w in worker_states:
+            w.draining = w.allow_exclusive and w.eligible(drain_lead)
+
+    def _usable(w: _WorkerState, c: CandidateShard) -> bool:
+        """Whether `c` may start on `w`: eligible there, and `w` is not draining for an exclusive
+        shard of `c`'s class or a higher one."""
+        if not w.eligible(c):
+            return False
+        return not (
+            w.draining
+            and drain_lead is not None
+            and c is not drain_lead
+            and PRIO_RANK[c.prio] >= PRIO_RANK[drain_lead.prio]
+        )
+
+    if any(w.draining for w in worker_states):
+        kept: list[CandidateShard] = []
+        for c in candidates:
+            if any(_usable(w, c) for w in worker_states):
+                kept.append(c)
+            else:
+                res.blocked_reasons[(c.job_id, c.shard_id)] = "drain-for-exclusive"
+        candidates = kept
 
     # Stage 1: Job-cap & class draining (global)
     pool_cands, stage1_blocked = _stage1_jobcap_filter(candidates, running, cfg)
@@ -931,22 +980,39 @@ def plan(
         held_cand: CandidateShard | None = None,
         held_shadow: float = 0.0,
     ) -> tuple[_WorkerState | None, str | None]:
-        """Choose the best eligible worker that can admit `cand`, or return `(None, block_why)`."""
-        pool_why = _pool_conflict(cand.spec.get("pools") or {}, running_pools, running_count, cfg)
+        """Choose the best usable worker that can admit `cand`, or return `(None, block_why)`."""
+        cand_pools = cand.spec.get("pools") or {}
+        pool_why = _pool_conflict(cand_pools, running_pools, cfg)
         if pool_why:
             return None, pool_why
+        # Per-host exclusive conflicts rank with the pools: before writes, and before each host's
+        # backpressure, pacing and holds.
+        elig = [w for w in worker_states if _usable(w, cand)]
+        host_why = [
+            _pool_conflict(
+                cand_pools,
+                running_pools,
+                cfg,
+                host_running_count=w.running_count,
+                host_exclusive=w.exclusive_running,
+            )
+            for w in elig
+        ]
+        if elig and all(host_why):
+            return None, host_why[0]
         if cand.spec.get("writes"):
             for ws in active_writes:
                 if write_sets_overlap(cand.spec["writes"], ws):
                     return None, "writes"
-
-        elig = [w for w in worker_states if w.eligible(cand)]
         if not elig:
             return None, "no-worker"
 
         admitting: list[_WorkerState] = []
         reasons: list[str] = []
-        for w in elig:
+        for w, excl_why in zip(elig, host_why):
+            if excl_why:
+                reasons.append(excl_why)
+                continue
             if w.backpressure is not None:
                 reasons.append(w.backpressure)
                 continue
@@ -958,7 +1024,7 @@ def plan(
                 held_cand is not None
                 and (cand.job_id, cand.shard_id) != (held_cand.job_id, held_cand.shard_id)
                 and PRIO_RANK[cand.prio] >= PRIO_RANK[held_cand.prio]
-                and w.eligible(held_cand)
+                and _usable(w, held_cand)
                 and cand.expected_s > held_shadow
                 and not _fits_beside(
                     cand,
@@ -967,7 +1033,8 @@ def plan(
                     avail_room_gib=w.avail_room_gib,
                     active_mem_items=w.active_mem_items,
                     running_pools=running_pools,
-                    total_running_count=running_count,
+                    worker_running_count=w.running_count,
+                    worker_exclusive=w.exclusive_running,
                     cfg=cfg,
                 )
             ):
@@ -982,6 +1049,7 @@ def plan(
                 running_pools=running_pools,
                 total_running_count=running_count,
                 worker_running_count=w.running_count,
+                worker_exclusive=w.exclusive_running,
                 cfg=cfg,
             )
             if why is None:
@@ -1004,6 +1072,7 @@ def plan(
         w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
         w.active_mem_items.append(c.mem_item)
         w.running_count += 1
+        w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
         if c.spec.get("writes"):
             active_writes.append(c.spec["writes"])
@@ -1024,7 +1093,7 @@ def plan(
             (r.remaining_s(now) for r in running if held_writes and write_sets_overlap(r.writes, held_writes)),
             default=0.0,
         )
-        elig = [w for w in worker_states if w.eligible(holder)]
+        elig = [w for w in worker_states if _usable(w, holder)]
         if not elig:
             return max(30.0, writes_t)
         return min(
