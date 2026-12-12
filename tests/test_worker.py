@@ -135,6 +135,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         pools: dict[str, int] | None = None,
         prio: str = "medium",
         ready_at: float = 100.0,
+        remote: bool | None = None,
     ) -> dict:
         spec = {
             "id": sid,
@@ -150,6 +151,8 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "key_exact": f"cmd:{sid}",
             "key_family": f"fam:{sid}",
         }
+        if remote is not None:
+            spec["remote"] = remote
         return {
             "id": jid,
             "state": "queued",
@@ -200,6 +203,60 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
         self.assertEqual(placed[("j1", "b1")], LOCAL_WORKER_NAME)
         self.assertEqual(placed[("j2", "t1")], "mac2")
+
+    def test_remote_false_task_stays_on_local_worker(self) -> None:
+        cfg = QueueConfig(max_starts_per_tick=4)
+
+        def workers(local_cpu_used: float, local_bp: str | None) -> list[WorkerView]:
+            return [
+                WorkerView(
+                    name=LOCAL_WORKER_NAME,
+                    accepts=frozenset({"build", "task"}),
+                    allow_exclusive=True,
+                    is_local=True,
+                    cpu_budget=10.0,
+                    cpu_used=local_cpu_used,
+                    avail_room_gib=10.0,
+                    backpressure=local_bp,
+                ),
+                WorkerView(
+                    name="mac2",
+                    accepts=frozenset({"task"}),
+                    allow_exclusive=False,
+                    is_local=False,
+                    cpu_budget=16.0,
+                    cpu_used=0.0,
+                    avail_room_gib=24.0,
+                ),
+            ]
+
+        def run(jobs: list[dict], local_cpu_used: float, local_bp: str | None = None):
+            return plan(
+                jobs=jobs,
+                running=[],
+                cores_effective=16.0,
+                outside_busy_cores=0.0,
+                mem_headroom_gib=20.0,
+                accounts=Accounts(),
+                history=History(),
+                cfg=cfg,
+                now=110.0,
+                workers=workers(local_cpu_used, local_bp),
+            )
+
+        # The roomier remote worker would win a plain task; `remote = false` keeps it local.
+        jobs = [
+            self._make_job("j1", "t1", kind="task", cores=2, remote=False),
+            self._make_job("j2", "t2", kind="task", cores=2),
+        ]
+        res = run(jobs, local_cpu_used=6.0)
+        placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
+        self.assertEqual(placed[("j1", "t1")], LOCAL_WORKER_NAME)
+        self.assertEqual(placed[("j2", "t2")], "mac2")
+        # With the local host paused, it waits rather than run remotely.
+        res = run(jobs[:1], local_cpu_used=6.0, local_bp="reclaim")
+        self.assertEqual(res.starts, [])
+        self.assertIn(("j1", "t1"), res.blocked_reasons)
 
     def test_exclusive_and_writes_are_global_across_workers(self) -> None:
         cfg = QueueConfig(max_starts_per_tick=4)

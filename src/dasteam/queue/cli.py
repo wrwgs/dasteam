@@ -490,6 +490,7 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--long", dest="long_reason")
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
     ps.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP + "; for a single command, its shard is exclusive")
+    ps.add_argument("--local-only", action="store_true", help="for a single command: never run it on a remote worker (e.g. timing runs)")
     ps.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
     ps.add_argument("--wait", action="store_true")
     ps.add_argument("--notify", help="agent(s) to mail the result to (default: you, unless --wait)")
@@ -686,6 +687,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         if args.cmd == "submit":
             hist = History(store.load_shard_history(queue_name=queue_name))
             if args.manifest:
+                if args.local_only:
+                    raise UsageError("--local-only is for a single command; set remote = false on the manifest's shards")
                 raw, base = load_manifest_data(args.manifest)
             else:
                 cmd = list(args.command or [])
@@ -711,6 +714,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     profile=args.profile,
                     pools=pools or None,
                     label=args.label,
+                    local_only=args.local_only,
                 )
                 base = Path(args.cwd).expanduser().resolve()
 

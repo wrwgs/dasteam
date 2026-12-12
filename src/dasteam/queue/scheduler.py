@@ -735,6 +735,8 @@ class _WorkerState:
     def eligible(self, cand: CandidateShard) -> bool:
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
             return False
+        if not self.is_local and cand.spec.get("remote") is False:
+            return False
         if self.accepts_any:
             return True
         kind = str(cand.spec.get("kind") or "task")
