@@ -29,6 +29,8 @@ from ..util import (
     fmt_age,
     fmt_ts,
     now_ts,
+    BRIEF_FIELDS,
+    BRIEF_REQUIRED,
     EX_TEMPFAIL,
     declares_capacity,
     parse_duration,
@@ -214,6 +216,59 @@ def _resolve_identity(
     return agent, topics, session_id, role
 
 
+def _add_brief_options(p: argparse.ArgumentParser) -> None:
+    """The brief fields of a task (`util.BRIEF_FIELDS`), one option each."""
+    for name, what in BRIEF_FIELDS.items():
+        p.add_argument("--" + name.replace("_", "-"), dest="brief_" + name, metavar="TEXT",
+                       help=what + (" [needed by `msg brief`]" if name in BRIEF_REQUIRED else ""))
+
+
+def _brief_args(args: argparse.Namespace) -> dict[str, str]:
+    return {k: v for k in BRIEF_FIELDS if (v := getattr(args, "brief_" + k, None)) is not None}
+
+
+def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
+    """The brief of a task, as the text its owner starts from: the task and its brief fields,
+    for a sub-agent (`<Parent>.<name>`) the worker card, then the project's cards."""
+    t = store.get_task(task_id=task_id)
+    if not t["owner"]:
+        raise UsageError(f"task #{task_id} has no owner: assign it with `msg task update {task_id} --owner NAME`")
+    brief = t.get("brief") or {}
+    if missing := [k for k in BRIEF_REQUIRED if not brief.get(k)]:
+        raise UsageError(
+            f"task #{task_id} is no brief yet: add " + " ".join(f'--{k} "..."' for k in missing)
+            + f" with `msg task update {task_id}` ({'; '.join(f'{k}: {BRIEF_FIELDS[k]}' for k in missing)})"
+        )
+    name, parent = t["owner_disp"], t["owner_disp"].split(".", 1)[0]
+    result_to = brief.get("result_to") or (t["assigner_disp"] if t["assigner"] != t["owner"] else parent)
+    sub = "." in name
+    lines = [
+        f"# {name}: task #{t['id']} on team {t['topic']}" + (f" (sub-agent of {parent})" if sub else ""),
+        "",
+        f"**{t['title']}** ({t['kind']}, {t['priority']} priority" + (f", PR {t['pr']}" if t.get("pr") else "") + ")",
+        "",
+        f"- Goal: {brief['goal']}",
+        f"- Done when: {brief['done']}",
+        f"- Time cap: {brief['cap']}. At the cap, stop and report what you have.",
+    ]
+    lines += [f"- Tree: {brief['tree']}"] if brief.get("tree") else []
+    lines += [f"- Checks: {brief['checks']}"] if brief.get("checks") else []
+    lines += [f"- Result to: {result_to}"]
+    if sub:
+        card = (Path(__file__).parent / "worker_card.md").read_text(encoding="utf-8")
+        scratch_s = f" under `{config.scratch_root}`" if config.scratch_root else ""
+        for k, v in {"name": name, "parent": parent, "topic": t["topic"], "task": str(t["id"]),
+                     "title": t["title"].replace('"', "'"), "result_to": result_to, "scratch": scratch_s}.items():
+            card = card.replace("{" + k + "}", v)
+        lines += ["", card.rstrip()]
+    for path in config.brief_cards:
+        try:
+            lines += ["", path.read_text(encoding="utf-8").rstrip()]
+        except OSError as e:
+            raise UsageError(f"[brief] cards: cannot read {path}: {e.strerror}") from None
+    return "\n".join(lines)
+
+
 def _split_csv(values: list[str] | None) -> list[str]:
     out: list[str] = []
     for v in values or []:
@@ -330,6 +385,9 @@ def build_parser() -> StrictParser:
                             "every other one you own must be gone")
 
     # status (replaces heartbeat)
+    pbr = sub.add_parser("brief", help="print a task as the brief its owner starts from (a sub-agent's: with its card)")
+    pbr.add_argument("task_id", type=int)
+
     pst = sub.add_parser("status", help="update presence status without sending mail")
     pst.add_argument("text", nargs="+")
     pst.add_argument("--free", type=int, metavar="N",
@@ -431,6 +489,7 @@ def build_parser() -> StrictParser:
     ptka.add_argument("--ack-min", type=float, default=10.0)
     ptka.add_argument("--summary", default="")
     ptka.add_argument("--no-notify", action="store_true")
+    _add_brief_options(ptka)
     ptku = ptk_sub.add_parser("update", help="change a task; --owner on a backlog task assigns it")
     ptku.add_argument("task_id", type=int)
     ptku.add_argument("--state", choices=VALID_TASK_STATES)
@@ -442,6 +501,7 @@ def build_parser() -> StrictParser:
     ptku.add_argument("--no-pr", action="store_true", help="remove the pull request link")
     ptku.add_argument("--summary")
     ptku.add_argument("--ack-min", type=float, default=10.0, help="ACK deadline when this assigns the task")
+    _add_brief_options(ptku)
     ptkl = ptk_sub.add_parser("list", help="list tasks")
     ptkl.add_argument("--owner")
     ptkl.add_argument("--assigner")
@@ -634,6 +694,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                 _emit_json(res)
             else:
                 print(f"left ({res.get('state', 'ok')})")
+            return 0
+
+        if cmd == "brief":
+            print(_brief(store, config, args.task_id))
             return 0
 
         if cmd == "status":
@@ -967,6 +1031,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     notify=not args.no_notify,
                     kind=args.kind,
                     pr=_pr_ref(args.pr),
+                    brief=_brief_args(args),
                 )
                 if args.json:
                     _emit_json(res)
@@ -990,6 +1055,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     pr="" if args.no_pr else _pr_ref(args.pr),
                     actor=agent,
                     ack_minutes=args.ack_min,
+                    brief=_brief_args(args),
                 )
                 if args.json:
                     _emit_json(res)
@@ -1018,6 +1084,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                     print(f"  topic {t['topic']}, by {t['assigner_disp']}" + (f", PR {t['pr']}" if t.get("pr") else ""))
                     if t["summary"]:
                         print(f"  {t['summary']}")
+                    for k, v in (t.get("brief") or {}).items():
+                        print(f"  {k}: {v}")
                     for e in t["events"]:
                         print(f"  {fmt_ts(e['at'], config.timezone)} {e['actor']}: {e['change']}")
                 return 0

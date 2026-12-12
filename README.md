@@ -191,6 +191,7 @@ msg ack 1 "on it"                          # non-waking receipt + task acceptanc
 msg search "memory" --since 24h            # FTS5 search
 msg task add --to Bob --title "Fix parser" --prio high
 msg task add --kind bug --title "Flaky e2e test"   # no --to: goes to the backlog
+msg task add --to Bob.fix --title "Fix parser" --goal "..." --done "..." --cap 90m   # a sub-agent's brief: `msg brief <id>`
 msg pr watch https://github.com/org/repo/pull/42   # mail on merge/close, push, conflict, review, check failed, required checks passed
 ```
 

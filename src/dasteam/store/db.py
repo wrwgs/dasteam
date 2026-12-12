@@ -24,6 +24,7 @@ from ..util import (
     VALID_TASK_STATES,
     StoreBusy,
     UsageError,
+    clean_brief,
     flatten_one_line,
     now_ts,
     validate_agent,
@@ -33,7 +34,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 17
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -64,7 +65,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at  REAL NOT NULL,
     updated_at  REAL NOT NULL,
     kind        TEXT NOT NULL DEFAULT 'task',
-    pr          TEXT
+    pr          TEXT,
+    brief       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_topic_state ON tasks(topic, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner, state);
@@ -469,6 +471,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN kind TEXT NOT NULL DEFAULT 'task'")
             if "pr" not in tcols:
                 conn.execute("ALTER TABLE tasks ADD COLUMN pr TEXT")
+            if "brief" not in tcols:  # version 17
+                conn.execute("ALTER TABLE tasks ADD COLUMN brief TEXT")
             # Version 7: the `lead` role is now `architect`.
             conn.execute("UPDATE sessions SET role = 'architect' WHERE role = 'lead'")
             if "status_at" not in scols:
@@ -2310,6 +2314,12 @@ class LocalStore:
             (int(task_id), now_ts(), actor or "?", flatten_one_line(change, 300)),
         )
 
+    @staticmethod
+    def _task_dict(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        d["brief"] = json.loads(d["brief"]) if d.get("brief") else {}
+        return d
+
     def _notify_owner(self, task: dict[str, Any], sender_disp: str) -> int:
         """Mail a task to its new owner; the mail's `msg ack` accepts the task."""
         prio = task["priority"]
@@ -2325,6 +2335,7 @@ class LocalStore:
                 f"Assigned {kind}task #{task['id']} ({prio}): {task['title']}\n"
                 + (f"{task['summary']}\n" if task["summary"] else "")
                 + (f"PR: {task['pr']}\n" if task.get("pr") else "")
+                + "".join(f"{k}: {v}\n" for k, v in (task.get("brief") or {}).items() if v)
                 + "Accept with: msg ack <msg-id> (non-waking)"
             ),
             task_id=task["id"],
@@ -2344,8 +2355,11 @@ class LocalStore:
         notify: bool = True,
         kind: str = "task",
         pr: str | None = None,
+        brief: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """A task for `owner`, or without one a backlog item (state `backlog`, no ACK deadline)."""
+        """A task for `owner`, or without one a backlog item (state `backlog`, no ACK deadline).
+        `brief`: what the owner must know to start (`util.BRIEF_FIELDS`)."""
+        brief = clean_brief(brief)
         slug, _ = validate_topic(topic)
         owner_key, owner_disp = validate_agent(owner) if owner else ("", "")
         assigner_key, assigner_disp = validate_agent(assigner)
@@ -2356,6 +2370,10 @@ class LocalStore:
         if kind not in VALID_TASK_KINDS:
             raise UsageError(f"invalid task kind {kind!r} (expected {'|'.join(VALID_TASK_KINDS)})")
         ts = now_ts()
+        # A sub-agent gets its task from its brief (`msg brief`) when it starts: no mail to a
+        # member who has not joined yet, and no deadline to accept it.
+        if "." in owner_key:
+            ack_minutes, notify = None, False
         ack_due = (ts + ack_minutes * 60.0) if (owner_key and ack_minutes and ack_minutes > 0) else None
         state = "assigned" if owner_key else "backlog"
         with self._tx(write=True) as conn:
@@ -2365,12 +2383,13 @@ class LocalStore:
                 """
                 INSERT INTO tasks(
                     topic, title, owner, owner_disp, assigner, assigner_disp,
-                    priority, state, ack_due_at, summary, created_at, updated_at, kind, pr
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    priority, state, ack_due_at, summary, created_at, updated_at, kind, pr, brief
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     slug, flatten_one_line(title), owner_key, owner_disp, assigner_key, assigner_disp,
                     prio, state, ack_due, flatten_one_line(summary), ts, ts, kind, pr or None,
+                    json.dumps(brief) if brief else None,
                 ),
             )
             task_id = int(cur.lastrowid)
@@ -2379,7 +2398,7 @@ class LocalStore:
                 f"created ({kind}, {prio})" + (f", assigned to {owner_disp}" if owner_key else ", backlog")
                 + (f", PR {pr}" if pr else ""),
             )
-            task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
+            task = self._task_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
             if owner_key and owner_key != assigner_key:
                 self._reset_capacity(conn, owner_key, ts)
 
@@ -2401,9 +2420,12 @@ class LocalStore:
         actor: str | None = None,
         ack_minutes: float | None = 10.0,
         notify: bool = True,
+        brief: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Change a task and record it. Giving a backlog task an owner assigns it: the ACK
-        deadline starts and the owner is mailed. `pr=""` removes the PR link."""
+        deadline starts and the owner is mailed. `pr=""` removes the PR link. `brief` sets the
+        given brief fields (an empty value removes one)."""
+        brief = clean_brief(brief)
         ts = now_ts()
         actor_disp = validate_agent(actor)[1] if actor else "?"
         with self._tx(write=True) as conn:
@@ -2454,6 +2476,12 @@ class LocalStore:
             if summary is not None and flatten_one_line(summary) != old["summary"]:
                 new["summary"] = flatten_one_line(summary)
                 changes.append("summary: " + new["summary"])
+            if brief:
+                was = json.loads(old["brief"]) if old.get("brief") else {}
+                now = {k: v for k, v in {**was, **brief}.items() if v}
+                if now != was:
+                    new["brief"] = json.dumps(now) if now else None
+                    changes.append("brief: " + ", ".join(k for k in brief if brief[k] != was.get(k, "")))
             if new:
                 new["updated_at"] = ts
                 conn.execute(
@@ -2471,7 +2499,7 @@ class LocalStore:
                     "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
                     (ts, f"ack_overdue:task:{int(task_id)}"),
                 )
-            task = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
+            task = self._task_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone())
             actor_key = validate_agent(actor)[0] if actor else None
             if "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key:
                 self._reset_capacity(conn, new["owner"], ts)
@@ -2486,7 +2514,7 @@ class LocalStore:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (int(task_id),)).fetchone()
             if not row:
                 raise UsageError(f"task #{task_id} not found")
-            task = dict(row)
+            task = self._task_dict(row)
             task["events"] = [
                 dict(r) for r in conn.execute(
                     "SELECT at, actor, change FROM task_events WHERE task_id = ? ORDER BY id", (int(task_id),)
@@ -2552,7 +2580,7 @@ class LocalStore:
                 f"SELECT * FROM tasks {where} ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END, id ASC",
                 params,
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._task_dict(r) for r in rows]
 
     def overdue_tasks(self) -> list[dict[str, Any]]:
         ts = now_ts()
