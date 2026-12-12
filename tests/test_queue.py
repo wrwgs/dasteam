@@ -221,7 +221,7 @@ generator = "tests"
         # Edge cases: script flags not mistaken for `bash -c`, quoted pipes, apostrophes in comments,
         # wrapper flags (`timeout -s KILL 30`, `nice -n 10`, `exec`), attached `--flag=/abs/path`, python-only `-m`
         ex_sh, fam_sh = normalize_cmd_keys(["bash", "scripts/run.sh", "-c", "release"], "/a/myrepo")
-        self.assertEqual(fam_sh, "myrepo|bash")
+        self.assertEqual(fam_sh, "myrepo|bash:run.sh")  # a shell's family names the script it runs
         self.assertIn("run.sh", ex_sh)
 
         ex_pipe, fam_pipe = normalize_cmd_keys(["bash", "-c", "# don't fail\npytest -m slow -k \"foo|bar\" --out=/tmp/a/x.json"], "/a/myrepo")
@@ -248,6 +248,56 @@ generator = "tests"
                 {"version": 2, "workspace": str(self.ws), "shards": [{"id": "s1", "cmd": ["true"], "profile": "   "}]},
                 check_paths=True,
             )
+
+    def test_normalize_cmd_keys_wrapper_args_lists_and_cwd(self) -> None:
+        direct = normalize_cmd_keys(["python3", "-B", "/x/ev/devrun.py", "--fixtures", "7"], "/a/myrepo")
+        self.assertEqual(direct[1], "myrepo|python3:devrun.py")
+
+        # A wrapper script that runs the command it was given (`exec "$@"`, after its `$0`) is keyed on
+        # that command, not on `$@`
+        wrapped = ["bash", "--norc", "--noprofile", "-c", 'pwd; printenv ROOT; exec "$@"',
+                   "job", "python3", "-B", "/y/ev/devrun.py", "--fixtures", "3"]
+        self.assertEqual(normalize_cmd_keys(wrapped, "/a/myrepo"), direct)
+        # ... also with wrappers inside the spliced command, after `shift`, and through `sh -c` under `env`
+        pinned = ["bash", "-c", 'set -e\ntest "$(git rev-parse HEAD)" = "$1"\nshift\nexec "$@"',
+                  "pin", "9a4e536e088bb9df00a5642d9dde3fd80d73f5f4", "env", "OPT=1", "lake", "build", "Lib"]
+        ex_pin, fam_pin = normalize_cmd_keys(pinned, "/a/myrepo")
+        self.assertEqual((ex_pin, fam_pin), ("myrepo|lake build Lib", "myrepo|lake:build"))
+        via_env = ["env", "-u", "X", "V=1", "sh", "-c", 'pwd; exec "$@"', "sh", "lake", "build", "Lib"]
+        self.assertEqual(normalize_cmd_keys(via_env, "/a/myrepo"), (ex_pin, fam_pin))
+        # ... and a script that runs a fixed program on its arguments
+        ex_py, fam_py = normalize_cmd_keys(["bash", "-c", 'exec python3 "$@"', "run", "/z/probe.py", "a"], "/a/myrepo")
+        self.assertEqual((ex_py, fam_py), ("myrepo|python3 probe.py a", "myrepo|python3:probe.py"))
+        # Nothing to splice: the shell itself stays the command
+        self.assertEqual(normalize_cmd_keys(["bash", "-c", 'exec "$@"'], "/a/myrepo")[1], "myrepo|bash")
+
+        # A list of numbers or hashes is one token whatever its length; a single number stays `<N>`
+        keys = {
+            normalize_cmd_keys(["run.sh", "--fixtures", f], "/a/myrepo")[0]
+            for f in ("4,180,265", "17,262", "1,2,3,4,5,6,7")
+        }
+        self.assertEqual(keys, {"myrepo|run.sh --fixtures <list>"})
+        self.assertEqual(normalize_cmd_keys(["run.sh", "--fixtures", "4"], "/a/myrepo")[0], "myrepo|run.sh --fixtures <N>")
+        self.assertEqual(
+            normalize_cmd_keys(["run.sh", "--pins=4ae39d18bedf,5d1d9fa1ecc8", "--v", "1.2.3"], "/a/myrepo")[0],
+            "myrepo|run.sh --pins=<list> --v <N>.<N>.<N>",
+        )
+
+        # The cwd's basename is normalized like a token, so numbered task directories share keys
+        self.assertEqual(
+            normalize_cmd_keys(["lake", "build"], "/s/Agent.task-123-repo"),
+            normalize_cmd_keys(["lake", "build"], "/t/Agent.task-4567-repo"),
+        )
+        self.assertEqual(normalize_cmd_keys(["lake", "build"], "/s/Agent.task-123-repo")[1], "Agent.task-<N>-repo|lake:build")
+
+        # Python options without an argument (`-I`) do not hide the script; `-X`/`-W` take one
+        for argv in (["python3", "-I", "/p/compare_one.py", "--x", "1"], ["python3", "-X", "dev", "-W", "ignore", "compare_one.py"]):
+            self.assertEqual(normalize_cmd_keys(argv, "/a/myrepo")[1], "myrepo|python3:compare_one.py")
+        # A shell running a script file is keyed on the script, past its options
+        self.assertEqual(
+            normalize_cmd_keys(["bash", "--norc", "-e", "-o", "pipefail", "/w/smoke-wrap.sh", "/w/real.sh"], "/a/myrepo")[1],
+            "myrepo|bash:smoke-wrap.sh",
+        )
 
     def test_verex_example_queue_toml_validates(self) -> None:
         example = Path(__file__).resolve().parents[1] / "examples" / "verex-queue.toml"
