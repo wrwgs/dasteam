@@ -70,14 +70,17 @@ def _is_done(status: str | None) -> bool:
     return (status or "").strip().upper().startswith("[DONE]")
 
 
-def _kept_trees(store: Any, config: DasteamConfig, agent: str, keep: list[str]) -> list[str]:
+def _kept_trees(store: Any, config: DasteamConfig, agent: str, keep: list[str], *, keep_all: bool = False) -> list[str]:
     """Before `agent` ends: every scratch tree it owns is gone or named in `keep` (see
-    `dasteam.scratch`); returns `keep`. Only the owner knows what still holds work."""
+    `dasteam.scratch`); returns `keep`. Only the owner knows what still holds work. `keep_all`
+    names every tree the check would otherwise ask for."""
     root = config.scratch_root
     if not root:
         if keep:
             raise UsageError("--keep needs `[scratch] root` in config.toml")
         return []
+    if keep_all:
+        keep = scratch.trees_of(store, root, agent)
     # A tree is kept by its directory name; its path under the root says the same.
     prefix = str(root).rstrip("/") + "/"
     keep = list(dict.fromkeys((k[len(prefix):] if k.startswith(prefix) else k).strip("/") for k in keep))
@@ -88,7 +91,8 @@ def _kept_trees(store: Any, config: DasteamConfig, agent: str, keep: list[str]) 
     if left := [t for t in scratch.trees_of(store, root, agent) if t not in keep]:
         raise UsageError(
             f"{agent} still owns scratch trees under {root}: {scratch.listing(left)}; remove those you no "
-            f"longer need, or keep them all: `msg retire --keep {','.join(keep + left) if len(keep + left) <= 12 else 'NAME,...'} \"outcome\"`"
+            f"longer need and name those you keep (`msg retire --keep {','.join(keep + left) if len(keep + left) <= 12 else 'NAME,...'} \"outcome\"`), "
+            f"or keep them all: `msg retire --keep-all \"outcome\"`"
         )
     return keep
 
@@ -440,9 +444,12 @@ def build_parser() -> StrictParser:
     pr = sub.add_parser("retire", help="retire a session with [DONE] status (a sub-agent is removed)")
     pr.add_argument("outcome", nargs="+")
     for q in (pl, pr):
-        q.add_argument("--keep", action="append", default=[],
-                       help="scratch trees you keep: directory names or paths, comma-separated or repeated; "
-                            "every other one you own must be gone")
+        kq = q.add_mutually_exclusive_group()
+        kq.add_argument("--keep", action="append", default=[],
+                        help="scratch trees you keep: directory names or paths, comma-separated or repeated; "
+                             "every other one you own must be gone")
+        kq.add_argument("--keep-all", action="store_true",
+                        help="keep every scratch tree you own (recorded as if each were given to --keep)")
         q.add_argument("--tasks", metavar="backlog|MEMBER",
                        help="hand all your open tasks (your sub-agents' too) on: to the backlog, or to a member "
                             "(mailed the list); retiring is refused while you own open tasks. A sub-agent's go to "
@@ -761,10 +768,11 @@ def run_cli(argv: list[str] | None = None) -> int:
                 raise UsageError("identity unknown; pass --as NAME")
             if done_s is not None:
                 me = agent or (store.get_session(session_id=sid) or {}).get("agent_disp")
-                if kept := (_kept_trees(store, config, me, _split_csv(args.keep)) if me else []):
+                if kept := (_kept_trees(store, config, me, _split_csv(args.keep), keep_all=args.keep_all) if me else []):
                     done_s = f"{done_s} (kept: {', '.join(kept)})"
-            elif args.keep:
-                raise UsageError("--keep goes with retiring (`msg retire` or `msg leave --done`)")
+            elif args.keep or args.keep_all:
+                raise UsageError(f"{'--keep-all' if args.keep_all else '--keep'} goes with retiring "
+                                 "(`msg retire` or `msg leave --done`)")
             # Named only when given, so a daemon of an older version still takes a plain leave.
             leave_kw: dict[str, Any] = {"done_status": done_s, **({"tasks": args.tasks} if args.tasks else {})}
             res = store.leave_session(session_id=sid, agent=None if sid else agent, **leave_kw)

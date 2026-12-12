@@ -98,6 +98,7 @@ class TestScratch(unittest.TestCase):
         rc, err = self.msg("retire", "--as", "Hector", "--keep", str(self.root / "Hector-wip") + "/", "landed")
         self.assertEqual(rc, 64)  # the refusal gives the command that keeps everything left
         self.assertIn('`msg retire --keep Hector-wip,Hector-evidence,Hector-old "outcome"`', err)
+        self.assertIn('`msg retire --keep-all "outcome"`', err)
         rc, err = self.msg("retire", "--as", "Hector", "--keep", "Hector-nope", "landed")
         self.assertIn("its trees: Hector-evidence, Hector-old, Hector-wip", err)
         (self.root / "Hector-old").rmdir()
@@ -105,6 +106,30 @@ class TestScratch(unittest.TestCase):
                                   "--keep", "Hector-evidence", "landed")[0], 0)
         self.assertEqual(self.store.get_session(session_id="h")["status"],
                          "[DONE] landed (kept: Hector-wip, Hector-evidence)")
+
+    def test_retiring_with_keep_all_keeps_every_owned_tree(self) -> None:
+        self.tree("Hector-wip", "Hector-evidence", "Hector.fix-a", "Priam-own")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:  # exclusive with --keep
+            msg_cli(["--home", str(self.home), "retire", "--as", "Hector", "--keep-all", "--keep", "Hector-wip", "landed"])
+        self.assertEqual(cm.exception.code, 64)
+        self.assertIn("not allowed with argument", err.getvalue())
+        self.assertEqual(self.msg("leave", "--as", "Hector", "--keep-all")[0], 64)  # only when retiring
+        self.assertEqual(self.store.get_session(session_id="h")["state"], "active")
+
+        # A sub-agent keeps its own trees, not its parent's; one without trees retires as usual.
+        self.store.join_session(session_id="agent-1", agent="Hector.fix", topics=[], status="fixing")
+        self.store.join_session(session_id="agent-2", agent="Hector.run", topics=[], status="running")
+        self.assertEqual(self.msg("retire", "--as", "Hector.fix", "--keep-all", "fixed")[0], 0)
+        self.assertEqual(self.msg("retire", "--as", "Hector.run", "--keep-all", "ran")[0], 0)
+        self.assertEqual(self.store.status_history(agent="Hector.fix")[-1]["status"], "[DONE] fixed (kept: Hector.fix-a)")
+        self.assertEqual(self.store.status_history(agent="Hector.run")[-1]["status"], "[DONE] ran")
+
+        # A member keeps its own trees and those of its finished sub-agents, as `--keep` would name them.
+        self.assertEqual(self.msg("retire", "--as", "Hector", "--keep-all", "landed")[0], 0)
+        self.assertEqual(self.store.get_session(session_id="h")["status"],
+                         "[DONE] landed (kept: Hector-evidence, Hector-wip, Hector.fix-a)")
+        self.assertEqual(scratch.entries(self.root), ["Hector-evidence", "Hector-wip", "Hector.fix-a", "Priam-own"])
 
     def test_monitor_reports_trees_that_outlived_their_owner(self) -> None:
         self.cfg.monitor["disk_alert_gib"] = 0

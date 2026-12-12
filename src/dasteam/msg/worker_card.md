@@ -17,4 +17,4 @@ Pass `--as {name}` on every `msg` command. This card is all you need of the team
 ## Finish (also at the time cap, or when you cannot go on)
 1. `msg task update {task} --state done --summary "<the result in one line>" --as {name}` (`blocked` when it is not done).
 2. One result mail to {result_to} (`msg send --kind result`): what you did, where (tree and commit), the control and its number, and what is not verified.
-3. Remove the scratch trees nothing needs any more, then `msg retire --as {name} [--keep <dir>,...] "<outcome>"`. Do not wait for anyone's confirmation.
+3. Remove the scratch trees nothing needs any more, then `msg retire --as {name} "<outcome>"`, with `--keep-all` to keep all your remaining trees or `--keep a,b` to keep only some. Never build the list with shell globbing or expansions (Claude Code cannot read such commands and stops for permission). Do not wait for anyone's confirmation.
