@@ -60,6 +60,8 @@ def declares_capacity(session: dict[str, Any]) -> bool:
     return not session.get("parent_agent") and "." not in str(session.get("agent") or "") and (
         (session.get("role") or "member") not in STAFFING_ROLES)
 ESCALATED_KINDS = frozenset({"decision", "block", "land", "alert", "escalate"})
+# Message kinds that ask for work: a member's mail of these kinds references a task.
+TASK_MAIL_KINDS = ("request", "task")
 
 
 class UsageError(Exception):

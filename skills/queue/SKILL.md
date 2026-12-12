@@ -23,7 +23,7 @@ Route every non-trivial build, test suite, benchmark, or verification run throug
   queue submit --manifest <file|-> [--notify <Name> --on-fail-only]
   ```
 - **Split work as finely as it naturally divides:** the queue balances by starting shards, never by growing one. Give independent items (fixtures, modules, seeds, sweep points) a shard each, with `after` only for real dependencies, not one shard running its own worker pool or loop: a fixed pool cannot spread over an idle machine and keeps its cores when the machine is busy. Stop where a shard would do mere seconds of work or repeat a costly setup; group such items a few per shard.
-- **Wait without polling:** a job's result is mailed to its submitter (`--who`, by default your joined name), so a team member simply keeps its `msg wait` listener. To block on one job, run one `queue wait <id>` (or submit with `--wait`):
+- **Wait without polling:** a job's result is mailed to its submitter (`--who`, by default your joined name), so a team member simply keeps its `msg wait` listener. A failure is mailed at once; a success waits while you have other jobs in the queue and comes in one mail with theirs when your last one ends (at most 5 minutes later). `--notify <Name>` or `--each-result` mails each result at once. To block on one job, run one `queue wait <id>` (or submit with `--wait`):
   - **Claude Code:** run it in the background; you get one notification when it ends (a foreground wait is moved to the background after a few minutes anyway).
   - **Codex / agy:** one blocking `queue wait <id>` in the shell.
   - **Sub-agents (any CLI):** `queue wait <id>` in the foreground; it returns after about 3 minutes with the progress and exit 75 while the job runs: run the same command again, nothing else.
