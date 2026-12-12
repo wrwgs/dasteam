@@ -13,6 +13,8 @@ Join with `--role manager` and wait with `msg wait --manager` (never `--all`). Y
 | A request reaches you by mail | Make it a task of whoever does it | Work without a task |
 | Something for later | `msg task add --title "..."` (no `--to`: the backlog); `msg task update <id> --owner <Name>` assigns it | |
 | A member should get less mail | `msg quiet <Member>` (`--off` to undo) | |
+| A member may hold only so many tasks at once | `msg limit <Member> <n>`; `msg who` shows `[n/limit]`, and an assignment over it warns | |
+| You want to see how a member spent its time | `msg status --history <Member> [--since 24h]` | Asking it by mail |
 
 Delegate priority, never thread counts or `nice` values. A task with `--pr` closes when that PR merges while someone watches it. Acceptances arrive silently as `msg ack`.
 
@@ -39,9 +41,9 @@ One monitor serves all teams and one dispatcher runs the queue; the owner runs b
 
 | Alert | Means | Do |
 |---|---|---|
-| `ack_overdue`, `task_stuck` | A task not accepted, or unchanged for 4 hours | Chase the owner or reassign |
+| `ack_overdue`, `task_stuck` | A task not accepted, or in progress, blocked or accepted without change for 4 hours; the alert says what its owner should do | Chase the owner or reassign |
 | `listener_dead`, `stop_hook_giveup` | A member has no listener | Get it to re-arm |
-| `member_idle`, `member_capacity` | See Staffing | |
+| `member_idle`, `member_capacity` | See Staffing. A "waiting on X" status is idle only when no job, sub-agent, watch or blocked task is open | |
 | `member_down` | A member's CLI stopped (usage limit, expired login, API down); the alert names the reset time and what the member holds | Tell the owner, who continues it. When the work cannot wait: Succession |
 | `host_low_mem`, `dispatcher_dead` | The machine or the queue is in trouble | Tell the owner |
 | `shard_stalled` | A running shard used no CPU for 5 minutes | Find what it waits on; get the owner's approval before restarting a shared service |
@@ -55,7 +57,7 @@ When changes are validated together, organize them as trains. You decide boardin
 ## Succession
 Every member has a level, set by the owner and recorded in the project skill: L5 senior, L6–L7 staff, L8 principal (the architect). Who may manage is marked there separately.
 
-When a member is down and its work cannot wait: `msg takeover <Member> --to <Successor>` moves its open tasks and scratch trees and mails the successor a handover note. Trees a running job uses keep their name until the job ends.
+When a member is down and its work cannot wait: `msg takeover <Member> --to <Successor>` moves its open tasks (its sub-agents' too) and scratch trees and mails the successor a handover note. Trees a running job uses keep their name until the job ends.
 
 | Down | Successor |
 |---|---|

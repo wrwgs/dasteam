@@ -161,6 +161,46 @@ class TestSubagents(unittest.TestCase):
         self.store.leave_session(session_id="p-sid")
         self.assertIsNone(self.store.get_session(session_id="a-1"))
 
+    def test_a_subagents_open_tasks_go_to_its_parent(self) -> None:
+        def task(owner: str) -> int:
+            return self.store.add_task(topic="team-t", title=f"work of {owner}", owner=owner, assigner="Priam")["id"]
+
+        # Its own retire: no flag needed, an event recorded, the parent not mailed.
+        self.store.join_session(session_id="agent-1", agent="Priam.scout", topics=[], status="scouting")
+        t1 = task("Priam.scout")
+        rc, out, err = self._msg("retire", "--as", "Priam.scout", "found it")
+        self.assertEqual((rc, out.strip()), (0, f"left (removed); tasks #{t1} -> Priam"), err)
+        t = self.store.get_task(task_id=t1)
+        self.assertEqual((t["owner_disp"], t["state"]), ("Priam", "assigned"))
+        self.assertEqual(t["events"][-1]["change"], "owner Priam.scout -> Priam (Priam.scout retired)")
+        self.assertEqual(self.store.unread(agent="Priam", topics=["team-t"])["actionable_count"], 0)
+        # SubagentStop, and a [DONE] status, do the same.
+        self.store.join_session(session_id="agent-2", agent="Priam.fix", topics=[], status="fixing")
+        t2 = task("Priam.fix")
+        evaluate_subagent_stop({"agent_id": "agent-2"}, self.cfg)
+        self.assertEqual(self.store.get_task(task_id=t2)["events"][-1]["change"], "owner Priam.fix -> Priam (Priam.fix left)")
+        self.store.join_session(session_id="agent-3", agent="Priam.gate", topics=[], status="gating")
+        t3 = task("Priam.gate")
+        self.assertEqual(self._msg("status", "--as", "Priam.gate", "[DONE] green")[0], 0)
+        self.assertEqual(self.store.get_task(task_id=t3)["owner_disp"], "Priam")
+        # Its parent's leave removes it: its tasks go to the parent too.
+        self.store.join_session(session_id="agent-4", agent="Priam.late", topics=[], status="late")
+        t4 = task("Priam.late")
+        self.store.leave_session(session_id="p-sid")
+        self.assertEqual(self.store.get_task(task_id=t4)["owner_disp"], "Priam")
+        # --tasks overrides: to the backlog, or to a member (mailed once).
+        self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"], cli="claude")
+        self.store.join_session(session_id="agent-5", agent="Priam.x", topics=[], status="x")
+        t5, t6 = task("Priam.x"), task("Priam.x")
+        rc, out, _ = self._msg("retire", "--as", "Priam.x", "--tasks", "Hector", "handing on")
+        self.assertEqual((rc, out.strip()), (0, f"left (removed); tasks #{t5}, #{t6} -> Hector"))
+        mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "handover"]
+        self.assertEqual([(m["to"], m["subject"]) for m in mail], [(["Hector"], "2 tasks of Priam.x are yours")])
+        self.store.join_session(session_id="agent-6", agent="Priam.y", topics=[], status="y")
+        t7 = task("Priam.y")
+        self.assertEqual(self._msg("leave", "--as", "Priam.y", "--tasks", "backlog")[0], 0)
+        self.assertEqual(self.store.get_task(task_id=t7)["state"], "backlog")
+
     def test_subagent_model_from_definition_and_transcript(self) -> None:
         from dasteam.adapters.stop_hook import subagent_models
         from dasteam.adapters.subagent_hook import agent_model
