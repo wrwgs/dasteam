@@ -258,81 +258,148 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         self.assertEqual(res.starts, [])
         self.assertIn(("j1", "t1"), res.blocked_reasons)
 
-    def test_exclusive_and_writes_are_global_across_workers(self) -> None:
-        cfg = QueueConfig(max_starts_per_tick=4)
-        remote_running = RunningShardView(
-            job_id="j0",
-            shard_id="r0",
-            who="bob",
-            team="default",
-            prio="medium",
-            writes=["/tmp/shared_out"],
-            pools={},
-            bound_gib=2.0,
-            mem_gib=1.0,
-            counted_cores=2.0,
-            started_at=90.0,
-            expected_s=60.0,
-            worker="mac2",
-        )
-        local = WorkerView(
+    def _local(self, running: list[RunningShardView] | None = None, **kw) -> WorkerView:
+        running = running or []
+        args = dict(
             name=LOCAL_WORKER_NAME,
             accepts=frozenset({"build", "task"}),
             allow_exclusive=True,
             is_local=True,
             cpu_budget=16.0,
-            cpu_used=0.0,
+            cpu_used=sum(r.counted_cores for r in running),
             avail_room_gib=24.0,
-            running=[],
+            running=running,
         )
-        remote = WorkerView(
+        args.update(kw)
+        return WorkerView(**args)
+
+    def _remote(self, running: list[RunningShardView] | None = None, **kw) -> WorkerView:
+        running = running or []
+        args = dict(
             name="mac2",
             accepts=frozenset({"task"}),
             allow_exclusive=False,
             is_local=False,
             cpu_budget=16.0,
-            cpu_used=2.0,
+            cpu_used=sum(r.counted_cores for r in running),
             avail_room_gib=24.0,
-            running=[remote_running],
+            running=running,
         )
+        args.update(kw)
+        return WorkerView(**args)
+
+    def _running(self, jid: str, worker: str | None, *, pools: dict[str, int] | None = None,
+                 writes: list[str] | None = None) -> RunningShardView:
+        return RunningShardView(
+            job_id=jid, shard_id="r", who="bob", team="default", prio="medium",
+            writes=writes or [], pools=pools or {}, bound_gib=2.0, mem_gib=1.0, counted_cores=2.0,
+            started_at=90.0, expected_s=60.0, worker=worker,
+        )
+
+    def _plan(self, jobs: list[dict], running: list[RunningShardView], workers: list[WorkerView] | None):
+        return plan(
+            jobs=jobs,
+            running=running,
+            cores_effective=16.0,
+            outside_busy_cores=0.0,
+            mem_headroom_gib=24.0,
+            accounts=Accounts(),
+            history=History(),
+            cfg=QueueConfig(max_starts_per_tick=8),
+            now=110.0,
+            workers=workers,
+        )
+
+    def test_writes_are_global_and_exclusive_is_per_host(self) -> None:
+        remote_running = self._running("j0", "mac2", writes=["/tmp/shared_out"])
+        workers = [self._local(), self._remote([remote_running])]
         jobs = [
             self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
             self._make_job("j_wr", "wr1", kind="task", writes=["/tmp/shared_out/file"]),
             self._make_job("j_ok", "ok1", kind="task"),
         ]
-        res = plan(
-            jobs=jobs,
-            running=[remote_running],
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=24.0,
-            accounts=Accounts(),
-            history=History(),
-            cfg=cfg,
-            now=110.0,
-            workers=[local, remote],
-        )
-        # The exclusive shard sees the remote worker's running shard, and while it waits the
-        # queue drains: nothing else starts on any worker.
-        self.assertEqual(res.starts, [])
-        self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
-        self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "drain-for-exclusive")
-        self.assertEqual(res.blocked_reasons[("j_ok", "ok1")], "drain-for-exclusive")
-        # Without it, the write lock held on the remote worker still blocks globally.
-        res = plan(
-            jobs=jobs[1:],
-            running=[remote_running],
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=24.0,
-            accounts=Accounts(),
-            history=History(),
-            cfg=cfg,
-            now=110.0,
-            workers=[local, remote],
-        )
+        res = self._plan(jobs, [remote_running], workers)
+        # The exclusive shard needs only its own host empty: a shard running on the remote worker
+        # does not hold it back, and the drain of the local host leaves the remote worker running.
+        placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
+        self.assertEqual(placed, {("j_ex", "ex1"): LOCAL_WORKER_NAME, ("j_ok", "ok1"): "mac2"})
+        # The write lock held on the remote worker blocks globally.
+        self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "writes")
+        res = self._plan(jobs[1:], [remote_running], [self._local(), self._remote([remote_running])])
         self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_ok", "ok1")])
         self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "writes")
+
+    def test_waiting_exclusive_drains_only_its_host(self) -> None:
+        local_busy = self._running("j0", LOCAL_WORKER_NAME)
+        jobs = [
+            self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
+            self._make_job("j_t", "t1", kind="task"),
+            self._make_job("j_b", "b1", kind="build"),
+            self._make_job("j_rf", "rf1", kind="task", remote=False),
+            self._make_job("j_hi", "hi1", kind="build", prio="high"),
+        ]
+        res = self._plan(jobs, [local_busy], [self._local([local_busy]), self._remote()])
+        placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
+        # A task of the lead's class moves to the remote worker; a strictly higher class still
+        # starts on the draining host; local-only shards of the lead's class wait for the drain.
+        self.assertEqual(placed, {("j_t", "t1"): "mac2", ("j_hi", "hi1"): LOCAL_WORKER_NAME})
+        self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
+        self.assertEqual(res.blocked_reasons[("j_b", "b1")], "drain-for-exclusive")
+        self.assertEqual(res.blocked_reasons[("j_rf", "rf1")], "drain-for-exclusive")
+
+    def test_running_exclusive_blocks_only_its_host(self) -> None:
+        local_ex = self._running("j0", LOCAL_WORKER_NAME, pools={"exclusive": 1})
+        jobs = [
+            self._make_job("j_t", "t1", kind="task"),
+            self._make_job("j_b", "b1", kind="build", prio="high"),
+            self._make_job("j_rf", "rf1", kind="task", remote=False),
+        ]
+        res = self._plan(jobs, [local_ex], [self._local([local_ex]), self._remote()])
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("j_t", "mac2")])
+        self.assertEqual(res.blocked_reasons[("j_b", "b1")], "pool:exclusive")
+        self.assertEqual(res.blocked_reasons[("j_rf", "rf1")], "pool:exclusive")
+        # With no room on the remote worker, the task does not fall back to the exclusive host.
+        res = self._plan(jobs[:1], [local_ex], [self._local([local_ex]), self._remote(avail_room_gib=0.5)])
+        self.assertEqual(res.starts, [])
+        self.assertEqual(res.blocked_reasons[("j_t", "t1")], "mem")
+
+    def test_exclusive_starts_on_empty_local_beside_remote_shards(self) -> None:
+        remote_running = self._running("j0", "mac2")
+        jobs = [
+            self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
+            self._make_job("j_hi", "hi1", kind="build", prio="high"),
+        ]
+        res = self._plan(jobs, [remote_running], [self._local(), self._remote([remote_running])])
+        # The local host is empty, so either the exclusive shard or the higher-class build starts
+        # there; a start committed this tick counts against the host, so not both.
+        self.assertEqual([c.worker for c in res.starts], [LOCAL_WORKER_NAME])
+        (waiting,) = {("j_ex", "ex1"), ("j_hi", "hi1")} - {(c.job_id, c.shard_id) for c in res.starts}
+        self.assertEqual(res.blocked_reasons[waiting], "pool:exclusive")
+        res = self._plan(jobs[:1], [remote_running], [self._local(), self._remote([remote_running])])
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("j_ex", LOCAL_WORKER_NAME)])
+
+    def test_single_host_exclusive_drains_the_whole_queue(self) -> None:
+        busy = self._running("j0", None)
+        jobs = [
+            self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
+            self._make_job("j_t", "t1", kind="task"),
+            self._make_job("j_lo", "lo1", kind="task", prio="low"),
+            self._make_job("j_hi", "hi1", kind="task", prio="high"),
+        ]
+        for workers in (None, [self._local([busy])]):
+            res = self._plan(jobs, [busy], workers)
+            self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_hi", "hi1")])
+            self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
+            self.assertEqual(res.blocked_reasons[("j_t", "t1")], "drain-for-exclusive")
+            self.assertEqual(res.blocked_reasons[("j_lo", "lo1")], "drain-for-exclusive")
+        # A running exclusive shard holds every candidate, of any class, ahead of a write lock.
+        ex = self._running("j0", None, pools={"exclusive": 1}, writes=["/tmp/x"])
+        jobs = [*jobs[1:], self._make_job("j_w", "w1", kind="task", writes=["/tmp/x/y"])]
+        for workers in (None, [self._local([ex])]):
+            res = self._plan(jobs, [ex], workers)
+            self.assertEqual(res.starts, [])
+            for key in (("j_t", "t1"), ("j_lo", "lo1"), ("j_hi", "hi1"), ("j_w", "w1")):
+                self.assertEqual(res.blocked_reasons[key], "pool:exclusive")
 
     def test_local_backpressure_and_build_aged_hold_do_not_stall_remote_tasks(self) -> None:
         cfg = QueueConfig(aging_s=100.0, max_starts_per_tick=4)
