@@ -384,7 +384,7 @@ def render_frame(
             who_s = _cut(str(j["who"]), who_w)
             wtag = _job_worker_tag(j, st)
             lines.append(
-                f"  {j['cpu_pct']:4.0f}% {st.prio(j['prio'])} {run_str:<{run_w}} {sh_s:<{shards_w}} "
+                f"  {j['cpu_pct']:4.0f}% {st.prio(j['eff_prio'])} {run_str:<{run_w}} {sh_s:<{shards_w}} "
                 f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {wtag}{st.waits(j.get('waits') or [])}{j['label']}"
             )
     if rows["jobs"] and len(jobs) > n_jobs:

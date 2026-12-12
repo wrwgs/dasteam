@@ -64,6 +64,30 @@ label     = "Run E2E suite"
 generator = "e2e"
 ```
 
+## Submit rules
+
+`[[submit.rule]]` entries are checked, in order, for every shard submitted under this file
+(`queue run`, `queue submit`, `queue submit --manifest`, whose `workspace` finds the file).
+They steer members away from known misuses of the queue.
+
+```toml
+[[submit.rule]]
+match   = '(^| )bash .*for .* in '      # regex over the shard command (argv joined by spaces)
+unless  = 'gen-shards'                  # optional: a command that also matches is exempt
+action  = "refuse"                      # refuse | warn | prio
+message = "one shard per item: use the e2e generator"
+
+[[submit.rule]]
+label  = 'bisect|census'                # regex over the job label, instead of (or with) `match`
+action = "prio"
+prio   = "low"                          # the job's class when the submitter passed no --prio
+```
+
+- `refuse`: the submission fails with one line naming the shard and the message. `--allow "<reason>"` overrides it; the reason is stored with the job and shown by `queue show`.
+- `warn`: the job is queued and the message printed on stderr.
+- `prio`: the first matching rule gives the job its class (`medium` or `low`; `high` always needs `--reason` and an architect) unless the submitter passed `--prio`.
+- A rule needs `match` or `label` (both must match when both are given); every rule but `prio` needs a `message`. A bad regex, an unknown key or action is an error when the file is loaded.
+
 ## Rules & Contracts
 - **`${VAR}` interpolation**: works inside strings, arrays, and tables under `[defaults]`, `[nodes]`, and `[generators]`; unset variables fail fast at compile time. `${QUEUE_TOML_DIR}` is the directory of the `queue.toml` itself, for scripts kept beside it.
 - **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after`, `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`), `inputs`, `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s; it does not lift the queue's 1800s ceiling per shard, which kills), `pools` (e.g. `{ gpu = 1 }`; `{ exclusive = 1 }` stops the machine and needs an architect's approval), `profile` (optional history profile name for resource learning), `mem_cap_gib`, `env`, `label`.

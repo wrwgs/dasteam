@@ -12,6 +12,7 @@ from typing import Any
 
 from ..config import QueueConfig
 from ..util import UsageError
+from .checks import SubmitRule, parse_submit_rules
 from .manifest import validate_manifest
 
 VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -64,6 +65,8 @@ class QueueGraph:
         self.nodes: dict[str, dict[str, Any]] = dict(raw.get("nodes") or {})
         self.generators: dict[str, dict[str, Any]] = dict(raw.get("generators") or {})
         self.recipes: dict[str, dict[str, Any]] = dict(raw.get("recipes") or {})
+        # Checked for every shard submitted under this file (`queue submit`, `queue run`).
+        self.submit_rules: list[SubmitRule] = parse_submit_rules(raw.get("submit"), str(self.path))
 
     @classmethod
     def load(cls, path: str | Path) -> QueueGraph:

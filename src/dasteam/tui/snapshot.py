@@ -14,6 +14,7 @@ from ..daemon.github import pr_display_state, pr_url
 from ..msg.service import down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
 from ..queue import blocked
+from ..queue.scheduler import effective_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import fmt_ts, now_ts
@@ -263,6 +264,11 @@ def collect(
             "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s),
                         "kind": kinds.get(str(s.get("shard_id")), "task")} for s in j["shards"]],
             "cpu_pct": cpu_pct, "mem_gib": mem, "running": len(run_s),
+            # The class it runs in (a high job awaiting approval runs as medium), and whether it
+            # holds the whole machine (its approval is then the exclusive one).
+            "eff_prio": effective_prio(j),
+            "exclusive": any((sp.get("pools") or {}).get("exclusive", 0) > 0
+                             for sp in ((j.get("manifest") or {}).get("shards") or [])),
             "local_running": local_run,
             "workers": j_workers,
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),

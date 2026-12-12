@@ -2880,8 +2880,8 @@ class LocalStore:
         approval: str | None = None,
         approved_by: str | None = None,
     ) -> dict[str, Any]:
-        """Queue a job. `approval` is `pending` while its exclusive shards await an architect
-        (`approve_job`), `approved` once they may run, None when nothing needs approval."""
+        """Queue a job. `approval` is `pending` while its exclusive shards or its `high` class
+        await an architect (`approve_job`), `approved` once granted, None when nothing needs approval."""
         if approval not in (None, "pending", "approved"):
             raise UsageError(f"invalid approval {approval!r}")
         ts = now_ts()
@@ -2920,9 +2920,11 @@ class LocalStore:
                 )
         return self.get_job(job_id) or {}
 
-    def approve_job(self, *, job_id: str, by: str, approve: bool = True) -> dict[str, Any]:
-        """Decide a job awaiting approval: approved, its exclusive shards may run; denied
-        (`approve=False`), it is cancelled. Returns the job; a job not awaiting approval is a usage error."""
+    def approve_job(self, *, job_id: str, by: str, approve: bool = True, cancel: bool = True) -> dict[str, Any]:
+        """Decide a job awaiting approval: approved, its exclusive shards may run and a `high` job
+        runs as high; denied (`approve=False`), it is cancelled, unless `cancel` is False (a `high`
+        job without exclusive shards keeps running as `medium`). Returns the job; a job not
+        awaiting approval is a usage error."""
         _, by_disp = validate_agent(by)
         with self._tx(write=True) as conn:
             row = conn.execute("SELECT approval, state FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -2932,7 +2934,7 @@ class LocalStore:
                 raise UsageError(f"job {job_id} is not awaiting approval")
             conn.execute(
                 "UPDATE jobs SET approval = ?, approved_by = ?, cancel_requested = ? WHERE id = ?",
-                ("approved" if approve else "denied", by_disp, 0 if approve else 1, job_id),
+                ("approved" if approve else "denied", by_disp, 0 if approve or not cancel else 1, job_id),
             )
         return self.get_job(job_id) or {}
 
