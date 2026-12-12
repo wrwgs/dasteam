@@ -46,6 +46,12 @@ _FLAG_WITH_ARG = frozenset({
     "-C", "-f", "-d", "-p", "-I", "-L", "-W",
     "--dir", "--file", "--manifest-path", "--package", "--config",
 })
+# Python's own options that take an argument (`-I`, `-B`, ... take none); `-c`/`-m` are handled apart.
+_PYTHON_FLAG_WITH_ARG = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+# Shell options taking a following argument (`bash -o pipefail script.sh`).
+_SHELL_FLAG_WITH_ARG = frozenset({"-o", "+o", "-O", "+O", "--rcfile", "--init-file"})
+# A script's positional parameters spliced in whole (`exec "$@"`; shlex has removed the quotes).
+_ALL_ARGS_TOKENS = frozenset({"$@", "${@}", "$*", "${*}"})
 # Wrapper-specific flags that consume a following argument token.
 _WRAPPER_FLAG_WITH_ARG: dict[str, frozenset[str]] = {
     "nice": frozenset({"-n", "--adjustment"}),
@@ -59,6 +65,8 @@ MANGLED_MIN_ARGS = 8
 MANGLED_SINGLE_FRACTION = 0.8
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{7,}\b")
 _NUM_RE = re.compile(r"\b\d+\b")
+# A comma-separated list of normalized numbers or hashes, whatever its length.
+_LIST_RE = re.compile(r"<(?:N|hex)>(?:,<(?:N|hex)>)+")
 
 
 def mangled_argv(cmd: list[str] | str) -> bool:
@@ -242,9 +250,13 @@ def _first_pipe_stage(stmt: str) -> str:
     return stmt.strip()
 
 
-def _unwrap_shell_script(script: str) -> list[str] | None:
-    """Extract the primary substantive command from a shell script, skipping setup boilerplate."""
-    substantive: list[list[str]] = []
+def _unwrap_shell_script(script: str, args: list[str]) -> list[str] | None:
+    """Extract the primary substantive command from a shell script, skipping setup boilerplate.
+
+    `args` are the script's positional parameters (`$1 ...`, less any `shift`ed before the
+    command): a command that splices them in (`exec "$@"`, how a wrapper script runs the command
+    it was given) names them."""
+    substantive: list[tuple[list[str], list[str]]] = []
     for stmt in _split_shell_statements(script):
         head = _first_pipe_stage(stmt)
         if not head:
@@ -259,19 +271,34 @@ def _unwrap_shell_script(script: str) -> list[str] | None:
         if not core:
             continue
         first = core[0]
+        if first == "shift" and len(core) <= 2:
+            count = core[1] if len(core) == 2 else "1"
+            args = args[int(count):] if count.isdigit() else args
+            continue
         if "=" in first and not first.startswith("-"):
             continue
         if os.path.basename(first) in SHELL_BOILERPLATE:
             continue
-        substantive.append(core)
-    return substantive[-1] if substantive else None
+        substantive.append((core, args))
+    if not substantive:
+        return None
+    core, args = substantive[-1]
+    if not any(t in _ALL_ARGS_TOKENS for t in core):
+        return core
+    spliced: list[str] = []
+    for t in core:
+        if t in _ALL_ARGS_TOKENS:
+            spliced.extend(args)
+        else:
+            spliced.append(t)
+    return _unwrap_command(spliced) if spliced else None
 
 
 def _unwrap_command(cmd: list[str] | str) -> list[str]:
     """Unwrap shell `-c` wrappers (and shell strings) to the underlying command tokens."""
     if isinstance(cmd, str):
         # A string command is executed via `bash -c` by runner.py
-        unwrapped = _unwrap_shell_script(cmd)
+        unwrapped = _unwrap_shell_script(cmd, [])
         if unwrapped:
             return unwrapped
         try:
@@ -287,14 +314,15 @@ def _unwrap_command(cmd: list[str] | str) -> list[str]:
             tok = core[i]
             if tok == "--":
                 break
-            if tok in ("-o", "+o"):  # shell option taking a following arg (e.g. `bash -o pipefail`)
+            if tok in _SHELL_FLAG_WITH_ARG:  # e.g. `bash -o pipefail`
                 i += 2
                 continue
             if not tok.startswith(("-", "+")):  # positional script path (e.g. `bash script.sh -c arg`)
                 break
             if tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]:
                 if i + 1 < len(core):
-                    unwrapped = _unwrap_shell_script(core[i + 1])
+                    # `sh -c <script> [<$0> <$1> ...]`: the script's "$@" is what follows its `$0`
+                    unwrapped = _unwrap_shell_script(core[i + 1], core[i + 3:])
                     if unwrapped:
                         return unwrapped
                 break
@@ -303,20 +331,26 @@ def _unwrap_command(cmd: list[str] | str) -> list[str]:
 
 
 def _extract_subcommand(tool: str, toks: list[str]) -> str | None:
-    """For generic interpreters/build drivers, return the script basename or subcommand."""
-    if tool not in SUBCMD_TOOLS or len(toks) < 2:
+    """For generic interpreters/build drivers, return the script basename or subcommand; for a
+    shell, the script it runs."""
+    shell = tool in SHELL_WRAPPERS
+    python = tool in PYTHON_TOOLS
+    if not (shell or tool in SUBCMD_TOOLS) or len(toks) < 2:
         return None
+    with_arg = _SHELL_FLAG_WITH_ARG if shell else _PYTHON_FLAG_WITH_ARG if python else _FLAG_WITH_ARG
     i = 1
     while i < len(toks):
         t = toks[i]
-        if t in ("-c", "-e"):  # inline code, not a reusable subcommand name
+        # inline code, not a reusable subcommand name (a shell's `-e` is errexit)
+        inline = (t.startswith("-") and not t.startswith("--") and "c" in t[1:]) if shell else t in ("-c", "-e")
+        if inline:
             return None
-        if tool in PYTHON_TOOLS and t == "-m" and i + 1 < len(toks):
+        if python and t == "-m" and i + 1 < len(toks):
             return toks[i + 1]
-        if t in _FLAG_WITH_ARG:
+        if t in with_arg:
             i += 2
             continue
-        if t.startswith("-"):
+        if t.startswith("-") or (shell and t.startswith("+")):
             i += 1
             continue
         sub = os.path.basename(t)
@@ -330,7 +364,8 @@ def _extract_subcommand(tool: str, toks: list[str]) -> str | None:
 
 
 def _norm_path_token(tok: str, tmp_re: re.Pattern[str]) -> str:
-    """Normalize a single token: temp paths, workspace prefixes (including `--flag=/abs/path`), hex, numbers."""
+    """Normalize a single token: temp paths, workspace prefixes (including `--flag=/abs/path`), hex,
+    numbers, and lists of them (`3,17,42` is `<list>` whatever its length)."""
     if tmp_re.fullmatch(tok):
         t = "<tmp>"
     elif tok.startswith("/"):
@@ -347,7 +382,12 @@ def _norm_path_token(tok: str, tmp_re: re.Pattern[str]) -> str:
         t = tmp_re.sub("<tmp>", tok)
     t = _HEX_RE.sub("<hex>", t)
     t = _NUM_RE.sub("<N>", t)
-    return t
+    return _LIST_RE.sub("<list>", t)
+
+
+def _cmd_project(cwd: str) -> str:
+    """The project part of a command's keys: the cwd's basename with numbers and hashes normalized."""
+    return _NUM_RE.sub("<N>", _HEX_RE.sub("<hex>", os.path.basename(os.path.normpath(cwd)))) or "root"
 
 
 def normalize_cmd_keys(
@@ -355,8 +395,9 @@ def normalize_cmd_keys(
 ) -> tuple[str, str]:
     """Compute (key_exact, key_family) for History resource learning (portable macOS + Linux).
 
-    Unwraps `sh`/`bash -c` boilerplate and normalizes absolute path prefixes, temp paths,
-    hex hashes, and numbers so equivalent commands share history across workspaces.
+    Unwraps `sh`/`bash -c` boilerplate (and a wrapper script's `exec "$@"`) and normalizes absolute
+    path prefixes, temp paths, hex hashes, numbers and number lists so equivalent commands share
+    history across workspaces; the project part is the cwd's basename, normalized the same way.
     When `profile` is given, both `key_family` (`profile:<name>`) and `key_exact` are scoped
     to that profile so identical commands under distinct profiles never collide.
     """
@@ -366,12 +407,12 @@ def normalize_cmd_keys(
 
     norm_toks = [_norm_path_token(tok, tmp_re) for tok in core]
 
-    pkg = os.path.basename(os.path.normpath(cwd)) or "root"
     tool = os.path.basename(norm_toks[0]) if norm_toks else "cmd"
     if profile:
         exact = f"profile:{profile}|{' '.join(norm_toks[:8])}"
         family = f"profile:{profile}"
     else:
+        pkg = _cmd_project(cwd)
         exact = f"{pkg}|{' '.join(norm_toks[:8])}"
         sub = _extract_subcommand(tool, norm_toks)
         family = f"{pkg}|{tool}:{sub}" if sub else f"{pkg}|{tool}"
