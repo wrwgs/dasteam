@@ -864,13 +864,16 @@ function renderJobs(s) {
   replace("jobs", el("table", { class: "jobs" }, rows));
 }
 
-// An exclusive job holds the whole machine, above every priority: ◆ once an architect approved
-// it, outlined while it waits for that approval.
+// An exclusive job holds the whole machine, above every priority: ◆ once approved (or recorded
+// before approvals existed, which runs as approved), outlined while it waits or once denied.
 function exclBadge(j) {
-  const words = j.approval === "approved"
-    ? `exclusive: holds the whole machine, above every priority (approved by ${j.approved_by || "an architect"}; submitted ${j.prio})`
-    : `exclusive, waiting for an architect's approval: will hold the whole machine (submitted ${j.prio})`;
-  return el("span", { class: "prio excl" + (j.approval === "approved" ? "" : " pending"), text: "◆",
+  const words = j.approval === "denied"
+    ? `exclusive, denied by ${j.approved_by || "an architect"} (submitted ${j.prio})`
+    : j.approval === "pending"
+    ? `exclusive, waiting for an architect's approval: will hold the whole machine (submitted ${j.prio})`
+    : `exclusive: holds the whole machine, above every priority (${j.approved_by ? "approved by " + j.approved_by : "approved"}; submitted ${j.prio})`;
+  const open = j.approval === "pending" || j.approval === "denied";
+  return el("span", { class: "prio excl" + (open ? " pending" : ""), text: "◆",
                       card: ["excl:" + j.id, () => el("div", { text: words })] });
 }
 // The job's state glyphs: 🔨 while build shards run, 🏃 while other shards run, then one glyph per
