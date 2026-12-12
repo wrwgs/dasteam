@@ -818,14 +818,17 @@ function renderJobs(s) {
   for (const j of jobs) {
     const open = ui.openJobs.has(j.id), total = Math.max(1, j.shards.length);
     const pct = n => (100 * n / total).toFixed(1) + "%";
-    const prio = PRIO[j.prio] || [j.prio, j.prio];
+    // The class it runs in; a high job awaiting an architect's approval runs as medium.
+    const eff = j.eff_prio || j.prio, prio = PRIO[eff] || [eff, eff];
+    const prioWords = j.prio === "high" && eff !== "high"
+      ? `${prio[1]} (high ${j.approval === "denied" ? "denied" : "awaiting an architect's approval"})` : prio[1];
     const toggle = () => { open ? ui.openJobs.delete(j.id) : ui.openJobs.add(j.id); render(); };
     const jcard = ["job:" + j.id, () => jobCard(j)];
     rows.push(el("tr", { class: "row click job", onclick: toggle },
       el("td", { class: "r num", title: "CPU", text: j.cpu_pct.toFixed(0) + "%" }),
       el("td", { class: "r num", title: "memory", text: gib(j.mem_gib) }),
       el("td", { class: "r num faint", title: "age", text: age(s.t - j.created_at) }),
-      el("td", {}, j.approval ? exclBadge(j) : el("span", { class: "prio " + j.prio, title: prio[1], text: prio[0] })),
+      el("td", {}, j.exclusive ? exclBadge(j) : el("span", { class: "prio " + eff, title: prioWords, text: prio[0] })),
       el("td", { class: "shardcell", title: `${j.done} done, ${j.running} running, ${j.ready} ready of ${j.shards.length} shards` },
         el("div", { class: "barline" },
           el("span", { class: "sbar" },

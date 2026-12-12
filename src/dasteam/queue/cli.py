@@ -20,11 +20,11 @@ from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import EX_TEMPFAIL, EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts, wait_slice_s
-from . import blocked
+from . import blocked, checks
 from .dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, single_shard_manifest, validate_manifest
-from .scheduler import MEMORY_KILL_EXIT, History, extract_error_lines
+from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines
 from .worker import WORKER_STALE_S, QueueWorker
 
 
@@ -108,50 +108,88 @@ def _notify_target(store: Any, args: argparse.Namespace, who: str, team: str) ->
 
 EXCLUSIVE_HELP = ("why the job needs the whole machine (exclusive shards wait for an architect's approval; "
                   "required when the job has exclusive shards)")
+REASON_HELP = ("why the job needs high priority (required with --prio high; it runs as medium "
+               "until an architect approves)")
+ALLOW_HELP = "why a queue.toml submit rule that refuses this job does not apply (stored with the job)"
 
 
 def _exclusive_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return [s for s in manifest.get("shards", []) if (s.get("pools") or {}).get("exclusive", 0) > 0]
 
 
-def _approval(store: Any, args: argparse.Namespace, manifest: dict[str, Any], who: str, team: str) -> tuple[str | None, str | None]:
-    """(approval, approved_by) for a new job. An exclusive shard holds the whole machine, which
-    the team's architect signs off: the request needs a reason, and waits for `queue approve`
+def _approval(store: Any, args: argparse.Namespace, manifest: dict[str, Any], who: str, team: str,
+              prio: str) -> tuple[str | None, str | None]:
+    """(approval, approved_by) for a new job. An exclusive shard holds the whole machine and a
+    `high` job runs ahead of everyone's, both of which the team's architect signs off (one
+    approval covers both): the request needs a reason, and stays pending until `queue approve`
     unless the submitter is an architect of the job's team."""
-    if not _exclusive_shards(manifest):
-        if args.exclusive:
-            raise UsageError("--exclusive: the job has no exclusive shard (`pools = { exclusive = 1 }`)")
-        return None, None
-    if not (args.exclusive or "").strip():
+    exclusive = bool(_exclusive_shards(manifest))
+    if args.exclusive and not exclusive:
+        raise UsageError("--exclusive: the job has no exclusive shard (`pools = { exclusive = 1 }`)")
+    if exclusive and not (args.exclusive or "").strip():
         raise UsageError('exclusive shards hold the whole machine and need an architect\'s approval: '
                          'say why with --exclusive "<reason>" (A/B comparisons interleaved in one job need no quiet machine)')
+    if args.reason is not None and prio != "high":
+        raise UsageError("--reason: only for --prio high")
+    if prio == "high" and not (args.reason or "").strip():
+        raise UsageError('high priority needs an architect\'s approval: say why with --reason "<reason>" '
+                         "(until approved the job runs as medium)")
+    if not exclusive and prio != "high":
+        return None, None
     architects = store.team_architects(topic=team)
     if who.lower() in {a.lower() for a in architects}:
         return "approved", who
     if not architects:
-        raise UsageError(f"exclusive shards need an architect's approval and team {team} has none")
+        what = "exclusive shards" if exclusive else "high priority"
+        raise UsageError(f"{what} need an architect's approval and team {team} has none")
     return "pending", None
 
 
-def _request_approval(store: Any, queue_name: str, job: dict[str, Any], why: str) -> None:
-    """Ask the team's architects to decide on `job`'s exclusive shards."""
+def _asks(job: dict[str, Any]) -> tuple[bool, bool]:
+    """(asks for high priority, has exclusive shards): what an approval of `job` decides."""
+    return job.get("prio") == "high", bool(_exclusive_shards(job["manifest"]))
+
+
+def _asked_words(job: dict[str, Any]) -> str:
+    high, excl = _asks(job)
+    return " and ".join(w for w, on in (("high priority", high), ("the whole machine", excl)) if on)
+
+
+def _request_approval(store: Any, queue_name: str, job: dict[str, Any]) -> None:
+    """Ask the team's architects to decide on `job`'s exclusive shards and/or its high priority."""
     team = job["team"]
-    shards = _exclusive_shards(job["manifest"])
+    high, excl = _asks(job)
+    reasons = job["manifest"].get("reasons") or {}
+    shards = _exclusive_shards(job["manifest"]) if excl else job["manifest"].get("shards", [])
     minutes = sum(float(s.get("expected_s") or 0.0) for s in shards) / 60.0
+    lines: list[str] = []
+    if excl:
+        lines.append(f"{job['who']} asks for exclusive use of the machine for job {job['id']} ({job['label']}): "
+                     f"{len(shards)} exclusive shard(s), about {minutes:.0f} min in all, during which nothing else runs.")
+    if high:
+        lines.append(f"{job['who']} asks for high priority for job {job['id']} ({job['label']}); "
+                     "until approved it runs as medium.")
+    for key, on in (("exclusive", excl), ("high", high)):
+        if on:
+            lines.append(f"Why{f' {key}' if high and excl else ''}: {flatten_one_line(str(reasons.get(key) or ''))}")
+    deny_note = "" if excl else " (it then stays at medium)"
+    lines.append(f"Approve: queue approve {job['id']}\nDeny: queue deny {job['id']} \"<reason>\"{deny_note}")
     route = store.route_recipients(topic=team, agents=store.team_architects(topic=team))
     store.send_message(
         topic=team,
         sender=f"queue.{queue_name}",
         to=route["to"],
         kind="approval",
-        subject=f"[queue] {job['who']} asks for the whole machine: job {job['id']}",
-        body=(
-            f"{job['who']} asks for exclusive use of the machine for job {job['id']} ({job['label']}): "
-            f"{len(shards)} exclusive shard(s), about {minutes:.0f} min in all, during which nothing else runs.\n"
-            f"Why: {flatten_one_line(why)}\n"
-            f"Approve: queue approve {job['id']}\nDeny: queue deny {job['id']} \"<reason>\""
-        ),
+        subject=f"[queue] {job['who']} asks for {_asked_words(job)}: job {job['id']}",
+        body="\n".join(lines),
     )
+
+
+def _pending_words(job: dict[str, Any]) -> str:
+    high, excl = _asks(job)
+    if excl:
+        return "; its exclusive shards wait for an architect's approval" + (" (it runs as medium until then)" if high else "")
+    return "; it runs as medium until an architect approves high"
 
 
 def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool) -> int:
@@ -160,10 +198,15 @@ def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool
         raise UsageError(f"job {args.job_id!r} not found")
     me = _resolve_who(store, args.who)
     if me.lower() not in {a.lower() for a in store.team_architects(topic=job["team"])}:
-        raise UsageError(f"only an architect of team {job['team']} decides on exclusive jobs")
-    store.approve_job(job_id=job["id"], by=me, approve=approve)
+        raise UsageError(f"only an architect of team {job['team']} decides on approvals")
+    high, excl = _asks(job)
+    store.approve_job(job_id=job["id"], by=me, approve=approve, cancel=excl)
     words = (args.note if approve else " ".join(args.reason)).strip()
-    verdict = "approved" if approve else "denied (the job is cancelled)"
+    if approve:
+        verdict = "approved"
+    else:
+        verdict = "denied (the job is cancelled)" if excl else "denied (the job runs as medium)"
+    what = " and ".join(w for w, on in (("high priority", high), ("the exclusive shards", excl)) if on)
     route = store.route_recipients(topic=job["team"], agents=[job["notify_to"] or job["who"]])
     store.send_message(
         topic=job["notify_topic"] or job["team"],
@@ -171,9 +214,90 @@ def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool
         to=route["to"],
         kind="approval",
         subject=f"[queue] job {job['id']} {verdict.split(' ')[0]} by {me}",
-        body=f"{me} {verdict} the exclusive shards of job {job['id']} ({job['label']})" + (f": {words}" if words else "."),
+        body=f"{me} {verdict} {what} of job {job['id']} ({job['label']})" + (f": {words}" if words else "."),
     )
     print(f"{job['id']} {verdict.split(' ')[0]}")
+    return 0
+
+
+def _rules_graph(args: argparse.Namespace, bg: QueueGraph | None, workspace: str) -> QueueGraph | None:
+    """The queue.toml whose submit rules apply: --file, else the one found from the job's workspace."""
+    if args.queue_file:
+        return bg
+    found = discover_queue_file(Path(workspace))
+    if not found:
+        return None
+    if bg is not None and bg.path == found.resolve():
+        return bg
+    return QueueGraph.load(found)
+
+
+def _submit_manifest(
+    store: Any,
+    args: argparse.Namespace,
+    *,
+    queue_name: str,
+    qcfg: Any,
+    manifest: dict[str, Any],
+    label: str | None,
+    hist: History,
+    rules_graph: QueueGraph | None,
+) -> int:
+    """Check and queue a validated manifest (`queue run`, `queue submit`): the project's submit
+    rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print."""
+    who = _resolve_who(store, args.who)
+    team = _team(store, args, who)
+    notify_to, notify_topic = _notify_target(store, args, who, team)
+    jid = _new_job_id()
+    label = label or jid
+    if args.allow is not None and not args.allow.strip():
+        raise UsageError('--allow needs a reason: --allow "<reason>"')
+    rules = rules_graph.submit_rules if rules_graph else []
+    outcome = checks.apply_submit_rules(rules, manifest, label=label, prio_given=args.prio is not None, allow=args.allow)
+    if args.allow and not outcome.allowed:
+        raise UsageError("--allow: no queue.toml submit rule refuses this job")
+    prio = args.prio or outcome.prio or "medium"
+    approval, approved_by = _approval(store, args, manifest, who, team, prio)
+    notes = outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
+    notes += checks.write_overlaps(manifest, store.list_jobs(queue_name=queue_name, active_only=True, limit=200))
+    serial = checks.serial_hint(
+        store.list_jobs(queue_name=queue_name, who=who, include_archived=True, limit=50),
+        who=who, manifest=manifest, now=now_ts(),
+    )
+    if serial:
+        notes.append(serial)
+    reasons = {"high": args.reason if prio == "high" else None, "exclusive": args.exclusive, "allow": args.allow}
+    reasons = {k: flatten_one_line(v) for k, v in reasons.items() if v}
+    if reasons:
+        manifest["reasons"] = reasons
+    job = store.submit_job(
+        job_id=jid,
+        queue_name=queue_name,
+        who=who,
+        team=team,
+        prio=prio,
+        label=label,
+        manifest=manifest,
+        notify_to=notify_to,
+        notify_topic=notify_topic,
+        notify_on="fail" if args.on_fail_only else "terminal",
+        approval=approval,
+        approved_by=approved_by,
+    )
+    if approval == "pending":
+        _request_approval(store, queue_name, job)
+    for note in notes:
+        print(f"queue: {note}", file=sys.stderr)
+    if args.wait:
+        rc, final = _wait_for_job(store, jid, quiet=args.json, long_step_s=qcfg.long_step_s, slice_s=wait_slice_s(who))
+        if args.json:
+            print(json.dumps(final, indent=2))
+        return rc
+    if args.json:
+        print(json.dumps(job, indent=2))
+    else:
+        pend = _pending_words(job) if approval == "pending" else ""
+        print(f"{jid} ({len(manifest['shards'])} shards){pend}")
     return 0
 
 
@@ -187,6 +311,29 @@ def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
     return out
 
 
+def _prio_shown(job: dict[str, Any]) -> str:
+    """The job's class as scheduled; `high?` while its high priority awaits approval."""
+    eff = effective_prio(job)
+    return "high?" if job.get("prio") == "high" and job.get("approval") == "pending" else eff
+
+
+def _reason_lines(job: dict[str, Any]) -> list[str]:
+    """Why the job asked for high priority, the whole machine or past a submit rule, and the decision."""
+    reasons = (job.get("manifest") or {}).get("reasons") or {}
+    status = {
+        "pending": "awaiting an architect's approval",
+        "approved": f"approved by {job.get('approved_by')}",
+        "denied": f"denied by {job.get('approved_by')}",
+    }.get(str(job.get("approval")), "")
+    lines = []
+    for key in ("high", "exclusive"):
+        if reasons.get(key):
+            lines.append(f"  {key}: {reasons[key]}" + (f" ({status})" if status else ""))
+    if reasons.get("allow"):
+        lines.append(f"  allowed: {reasons['allow']}")
+    return lines
+
+
 def _format_job_oneline(job: dict[str, Any]) -> str:
     shards = job["shards"]
     total = len(shards)
@@ -198,13 +345,18 @@ def _format_job_oneline(job: dict[str, Any]) -> str:
     why_s = f" {blocked.glyphs(why_set)} wait={','.join(why_set)}" if why_set else ""
     extra = f" fail={fail_n}" if fail_n else ""
     return (
-        f"{job['id']}  {job['state']:<9} {job['prio']:<6} {job['who']:<14} "
+        f"{job['id']}  {job['state']:<9} {_prio_shown(job):<6} {job['who']:<14} "
         f"{done_n}/{total} (R={run_n}{extra}) {age:>5}  {job['label']}{why_s}"
     )
 
 
-def _format_job_brief(job: dict[str, Any], *, tail_lines: int = 8) -> str:
-    lines = [_format_job_oneline(job)]
+def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: int = 8,
+                      waits: dict[str, str] | None = None) -> str:
+    """The job's line, its reasons, running and failed shards (with error lines), what shards
+    waiting on writes wait for (`waits`), and, once it ended, its result hints."""
+    lines = [_format_job_oneline(job), *_reason_lines(job)]
+    for sid, words in (waits or {}).items():
+        lines.append(f"  {sid} {words}")
     for sh in job["shards"]:
         st = sh["state"]
         if st in ("running", "failed"):
@@ -216,11 +368,27 @@ def _format_job_brief(job: dict[str, Any], *, tail_lines: int = 8) -> str:
             if st == "failed":
                 for err in extract_error_lines(sh.get("log_path"), max_lines=tail_lines):
                     lines.append(f"    | {err}")
+    if job["state"] in ("done", "failed", "cancelled"):
+        lines.extend(f"  {h}" for h in checks.result_hints(job, long_step_s))
     return "\n".join(lines)
 
 
-def _wait_for_job(store: Any, job_id: str, *, quiet: bool = False, poll_s: float = 1.0,
-                  slice_s: float = 0.0) -> tuple[int, dict[str, Any]]:
+def _writes_waits(store: Any, job: dict[str, Any]) -> dict[str, str]:
+    """For each of the job's shards waiting on `writes`: the running shard it waits for."""
+    waiting = [sh["shard_id"] for sh in job["shards"] if sh["state"] == "ready" and sh.get("blocked_why") == "writes"]
+    if not waiting:
+        return {}
+    active = store.list_jobs(queue_name=job["queue_name"], active_only=True, limit=200)
+    out = {}
+    for sid in waiting:
+        words = checks.writes_holder(job, sid, active)
+        if words:
+            out[sid] = words
+    return out
+
+
+def _wait_for_job(store: Any, job_id: str, *, long_step_s: float, quiet: bool = False,
+                  poll_s: float = 1.0, slice_s: float = 0.0) -> tuple[int, dict[str, Any]]:
     """Block until the job ends; print its brief and return its exit code. With `slice_s`, return
     `EX_TEMPFAIL` after that long with one line of progress and the command to run again."""
     start = time.monotonic()
@@ -236,7 +404,7 @@ def _wait_for_job(store: Any, job_id: str, *, quiet: bool = False, poll_s: float
             else:
                 rc = 1
             if not quiet:
-                print(_format_job_brief(job))
+                print(_format_job_brief(job, long_step_s=long_step_s))
             return rc, job
         if slice_s and time.monotonic() - start >= slice_s:
             by: dict[str, int] = {}
@@ -274,7 +442,8 @@ def build_parser() -> StrictQueueParser:
     pr.add_argument("--param", action="append", default=[], help="generator param key=value (repeatable)")
     pr.add_argument("--who", help="submitter identity (auto-detected from session)")
     pr.add_argument("--team", help="the job's team (default: yours; `default` if you are in none)")
-    pr.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
+    pr.add_argument("--prio", choices=("high", "medium", "low"), help="default medium, or a queue.toml rule's")
+    pr.add_argument("--reason", metavar="WHY", help=REASON_HELP)
     pr.add_argument("--label", help="override job label")
     pr.add_argument("--wait", action="store_true", help="wait until terminal state")
     pr.add_argument("--notify", help="agent(s) to mail the result to (default: you, unless --wait)")
@@ -282,13 +451,15 @@ def build_parser() -> StrictQueueParser:
     pr.add_argument("--notify-topic", help="topic for completion notification")
     pr.add_argument("--on-fail-only", action="store_true")
     pr.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP)
+    pr.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
 
     # submit
     ps = sub.add_parser("submit", help="submit a Job Manifest or single command")
     ps.add_argument("--manifest", "-m", help="manifest JSON/TOML path or '-' for stdin")
     ps.add_argument("--who")
     ps.add_argument("--team", help="the job's team (default: yours; `default` if you are in none)")
-    ps.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
+    ps.add_argument("--prio", choices=("high", "medium", "low"), help="default medium, or a queue.toml rule's")
+    ps.add_argument("--reason", metavar="WHY", help=REASON_HELP)
     ps.add_argument("--cores", type=int, default=4)
     ps.add_argument("--cwd", default=".")
     ps.add_argument("--label", default="")
@@ -303,6 +474,7 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--long", dest="long_reason")
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
     ps.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP + "; for a single command, its shard is exclusive")
+    ps.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
     ps.add_argument("--wait", action="store_true")
     ps.add_argument("--notify", help="agent(s) to mail the result to (default: you, unless --wait)")
     ps.add_argument("--no-notify", action="store_true", help="mail the result to no one")
@@ -351,11 +523,12 @@ def build_parser() -> StrictQueueParser:
     pc.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
 
     # approve / deny (architects)
-    pa = sub.add_parser("approve", help="architect: let a job's exclusive shards run")
+    pa = sub.add_parser("approve", help="architect: grant a job's exclusive shards or high priority")
     pa.add_argument("job_id")
     pa.add_argument("--note", default="", help="a word for the submitter")
     pa.add_argument("--who", help="your identity (auto-detected from session)")
-    pdn = sub.add_parser("deny", help="architect: refuse a job's exclusive shards (the job is cancelled)")
+    pdn = sub.add_parser("deny", help="architect: refuse a job's exclusive shards (the job is cancelled) "
+                                      "or high priority (it runs as medium)")
     pdn.add_argument("job_id")
     pdn.add_argument("reason", nargs="+")
     pdn.add_argument("--who", help="your identity (auto-detected from session)")
@@ -488,38 +661,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                 queue_cfg=qcfg,
                 history_lookup=hist,
             )
-            who = _resolve_who(store, args.who)
-            team = _team(store, args, who)
-            notify_to, notify_topic = _notify_target(store, args, who, team)
-            approval, approved_by = _approval(store, args, manifest, who, team)
-            jid = _new_job_id()
-            job = store.submit_job(
-                job_id=jid,
-                queue_name=queue_name,
-                who=who,
-                team=team,
-                prio=args.prio,
-                label=args.label or manifest.get("label") or args.target,
-                manifest=manifest,
-                notify_to=notify_to,
-                notify_topic=notify_topic,
-                notify_on="fail" if args.on_fail_only else "terminal",
-                approval=approval,
-                approved_by=approved_by,
+            return _submit_manifest(
+                store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
+                label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
             )
-            if approval == "pending":
-                _request_approval(store, queue_name, job, args.exclusive)
-            if args.wait:
-                rc, final = _wait_for_job(store, jid, quiet=args.json, slice_s=wait_slice_s(who))
-                if args.json:
-                    print(json.dumps(final, indent=2))
-                return rc
-            if args.json:
-                print(json.dumps(job, indent=2))
-            else:
-                pend = "; its exclusive shards wait for an architect's approval" if approval == "pending" else ""
-                print(f"{jid} ({len(manifest['shards'])} shards){pend}")
-            return 0
 
         if args.cmd == "submit":
             hist = History(store.load_shard_history(queue_name=queue_name))
@@ -558,38 +703,11 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.verbose:
                 for w in warns:
                     print(f"note: {w}", file=sys.stderr)
-            who = _resolve_who(store, args.who)
-            team = _team(store, args, who)
-            notify_to, notify_topic = _notify_target(store, args, who, team)
-            approval, approved_by = _approval(store, args, manifest, who, team)
-            jid = _new_job_id()
-            job = store.submit_job(
-                job_id=jid,
-                queue_name=queue_name,
-                who=who,
-                team=team,
-                prio=args.prio,
-                label=args.label or manifest.get("label") or jid,
-                manifest=manifest,
-                notify_to=notify_to,
-                notify_topic=notify_topic,
-                notify_on="fail" if args.on_fail_only else "terminal",
-                approval=approval,
-                approved_by=approved_by,
+            return _submit_manifest(
+                store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
+                label=args.label or manifest.get("label"), hist=hist,
+                rules_graph=_rules_graph(args, bg, manifest["workspace"]),
             )
-            if approval == "pending":
-                _request_approval(store, queue_name, job, args.exclusive)
-            if args.wait:
-                rc, final = _wait_for_job(store, jid, quiet=args.json, slice_s=wait_slice_s(who))
-                if args.json:
-                    print(json.dumps(final, indent=2))
-                return rc
-            if args.json:
-                print(json.dumps(job, indent=2))
-            else:
-                pend = "; its exclusive shards wait for an architect's approval" if approval == "pending" else ""
-                print(f"{jid} ({len(manifest['shards'])} shards){pend}")
-            return 0
 
         if args.cmd == "list":
             jobs = store.list_jobs(
@@ -637,6 +755,11 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return 0
             if args.full or sid:
                 print(_format_job_oneline(job))
+                if not sid:
+                    ended = job["state"] in ("done", "failed", "cancelled")
+                    hints = checks.result_hints(job, qcfg.long_step_s) if ended else []
+                    for ln in [*_reason_lines(job), *(f"  {h}" for h in hints)]:
+                        print(ln)
                 for sh in job["shards"]:
                     if sid and sh["shard_id"] != sid:
                         continue
@@ -650,7 +773,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                         for ln in lines[-args.tail :]:
                             print(f"    | {ln}")
             else:
-                print(_format_job_brief(job, tail_lines=args.tail))
+                print(_format_job_brief(job, long_step_s=qcfg.long_step_s, tail_lines=args.tail,
+                                        waits=_writes_waits(store, job)))
             return 0
 
         if args.cmd == "status":
@@ -664,7 +788,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "wait":
-            rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json,
+            rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json, long_step_s=qcfg.long_step_s,
                                       slice_s=wait_slice_s(_waiter(store), args.slice))
             if args.json:
                 print(json.dumps(final, indent=2))

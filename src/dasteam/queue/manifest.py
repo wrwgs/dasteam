@@ -54,8 +54,19 @@ _WRAPPER_FLAG_WITH_ARG: dict[str, frozenset[str]] = {
     "env": frozenset({"-u", "-C", "--unset", "--chdir"}),
     "stdbuf": frozenset({"-i", "-o", "-e", "--input", "--output", "--error"}),
 }
+# An argv this long made almost entirely of one-character words is a string split into characters.
+MANGLED_MIN_ARGS = 8
+MANGLED_SINGLE_FRACTION = 0.8
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{7,}\b")
 _NUM_RE = re.compile(r"\b\d+\b")
+
+
+def mangled_argv(cmd: list[str] | str) -> bool:
+    """True for an argv of more than MANGLED_MIN_ARGS words nearly all one character long: a
+    command string passed where a list of words was expected."""
+    if isinstance(cmd, str) or len(cmd) <= MANGLED_MIN_ARGS:
+        return False
+    return sum(1 for w in cmd if len(w) == 1) >= MANGLED_SINGLE_FRACTION * len(cmd)
 
 
 def load_manifest_data(path_or_dash: str) -> tuple[dict[str, Any], Path]:
@@ -493,6 +504,11 @@ def validate_manifest(
         if isinstance(cmd, list):
             if not cmd or not all(isinstance(x, str) and x != "" for x in cmd):
                 raise UsageError(f"shard {sid}: 'cmd' list must contain non-empty strings")
+            if mangled_argv(cmd):
+                raise UsageError(
+                    f"shard {sid}: 'cmd' looks like a string split into characters ({' '.join(cmd[:8])} ...); "
+                    "give the command as one string or as a list of its words"
+                )
         elif isinstance(cmd, str):
             if not cmd.strip():
                 raise UsageError(f"shard {sid}: 'cmd' string must be non-empty")

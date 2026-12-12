@@ -12,6 +12,7 @@ Core invariants:
   starting new shards, so the machine empties for it)
 - Write-set conflict locking + named resource pools (including `exclusive`, whose shards wait for
   an architect's approval while their job's `approval` is `pending`)
+- A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`)
 - Priority-aware memory pressure victim selection & per-shard runaway cap
 """
 
@@ -28,6 +29,15 @@ from ..config import QueueConfig
 from .manifest import write_sets_overlap
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
+
+
+def effective_prio(job: dict[str, Any]) -> str:
+    """The class a job is scheduled in. `high` needs an architect's approval: while it is pending,
+    or after a denial, the job runs as `medium`. A job without a recorded approval keeps its class."""
+    prio = str(job.get("prio") or "medium")
+    if prio == "high" and job.get("approval") in ("pending", "denied"):
+        return "medium"
+    return prio
 TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 MEMORY_KILL_EXIT = 3
 TIMEOUT_EXIT = 124
@@ -149,14 +159,20 @@ class History:
             return typical, upper, source
         return (min(typical, decl) if measured else decl), decl, "declared"
 
-    def expected_s(self, key_exact: str, key_family: str, declared_s: float) -> float:
+    def typical_s(self, key_exact: str, key_family: str) -> float | None:
+        """Median wall time of the last successful runs of this command, else of its family
+        (3 or more); None without such history."""
         exact_ok = [float(r["wall_s"]) for r in self._by_exact.get(key_exact, [])[-20:] if int(r["exit_code"]) == 0]
         if exact_ok:
             return max(1.0, float(statistics.median(exact_ok)))
         fam_ok = [float(r["wall_s"]) for r in self._by_family.get(key_family, [])[-20:] if int(r["exit_code"]) == 0]
         if len(fam_ok) >= 3:
             return max(1.0, float(statistics.median(fam_ok)))
-        return max(1.0, float(declared_s))
+        return None
+
+    def expected_s(self, key_exact: str, key_family: str, declared_s: float) -> float:
+        learned = self.typical_s(key_exact, key_family)
+        return learned if learned is not None else max(1.0, float(declared_s))
 
     def mean_cores(self, key_exact: str, key_family: str, declared_cores: float) -> float:
         exact = [float(r["mean_cores"]) for r in self._by_exact.get(key_exact, [])[-20:] if float(r["mean_cores"]) > 0]
@@ -771,7 +787,7 @@ def plan(
                     shard_id=sh["shard_id"],
                     who=job["who"],
                     team=job.get("team", "default"),
-                    prio=job["prio"],
+                    prio=effective_prio(job),
                     spec=spec,
                     ready_at=float(sh.get("ready_at") or job["created_at"]),
                     bound_gib=bound,

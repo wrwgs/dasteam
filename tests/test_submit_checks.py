@@ -1,0 +1,324 @@
+"""Checks at submission (queue.toml submit rules, high priority approval, `long` against history,
+serial and overlapping submissions, mangled commands) and hints in a finished job's result."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dasteam.config import QueueConfig, load_config
+from dasteam.queue import checks
+from dasteam.queue.cli import run_cli as queue_cli
+from dasteam.queue.dispatcher import Dispatcher
+from dasteam.queue.graph import QueueGraph
+from dasteam.queue.scheduler import Accounts, History, RunningShardView, effective_prio, plan
+from dasteam.store.db import LocalStore
+from dasteam.util import UsageError, now_ts
+
+os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
+
+RULES = """
+project = "p"
+queue = "default"
+
+[[submit.rule]]
+match = '(^| )bash .*for .* in '
+action = "refuse"
+message = "a loop in one shard: give each item its own shard"
+
+[[submit.rule]]
+match = 'sleep'
+unless = 'sleep 0'
+action = "warn"
+message = "sleeping in a shard wastes its reservation"
+
+[[submit.rule]]
+label = 'bisect|census'
+action = "prio"
+prio = "low"
+"""
+
+
+class _CliCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.ws = Path(self.tmp.name) / "ws"
+        self.ws.mkdir()
+        (self.ws / ".git").mkdir()  # discovery stops here
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        for t in ("t", "solo"):
+            self.store.create_topic(t)
+        self.store.join_session(session_id="a", agent="Priam", topics=["t"], role="architect", status="designing")
+        self.store.join_session(session_id="h", agent="Hector", topics=["t"], status="benchmarking")
+        self.store.join_session(session_id="s", agent="Solo", topics=["solo"], status="alone")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_", "QUEUE_"))}
+        self._env = mock.patch.dict(os.environ, env, clear=True)
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def q(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = queue_cli(["--home", str(self.home), *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def submit(self, who: str, *extra: str, cmd: tuple[str, ...] = ("true",)) -> tuple[int, str, str]:
+        return self.q("submit", "--who", who, "--no-writes", "--cwd", str(self.ws), *extra, "--", *cmd)
+
+    def mail(self, kind: str) -> list[dict]:
+        return [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == kind]
+
+
+class TestSubmitRules(_CliCase):
+    def setUp(self) -> None:
+        super().setUp()
+        (self.ws / "queue.toml").write_text(RULES)
+
+    def test_rules_are_validated_when_the_file_is_loaded(self) -> None:
+        bad = {
+            "action = \"refuse\"\nmatch = '('\nmessage = \"m\"": "bad 'match' regex",
+            "action = \"block\"\nmatch = 'x'\nmessage = \"m\"": "action must be one of",
+            "action = \"prio\"\nmatch = 'x'\nprio = \"high\"": "action 'prio' needs prio",
+            "action = \"warn\"\nmessage = \"m\"": "needs 'match'",
+            "action = \"warn\"\nmatch = 'x'": "needs a 'message'",
+            "action = \"warn\"\nmatch = 'x'\nmessage = \"m\"\nwhen = 'y'": "unknown key",
+        }
+        for body, words in bad.items():
+            p = self.ws / "bad.toml"
+            p.write_text(f"[[submit.rule]]\n{body}\n")
+            with self.assertRaises(UsageError) as cm:
+                QueueGraph.load(p)
+            self.assertIn(words, str(cm.exception))
+        self.assertEqual(len(QueueGraph.load(self.ws / "queue.toml").submit_rules), 3)
+
+    def test_refuse_names_the_shard_and_allow_overrides_with_a_reason(self) -> None:
+        loop = ("bash", "-c", "for x in a b; do echo $x; done")
+        rc, _, err = self.submit("Hector", cmd=loop)
+        self.assertEqual(rc, 64)
+        self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertIn("shard main: a loop in one shard", err)
+        self.assertIn("--allow", err)
+
+        rc, out, _ = self.submit("Hector", "--allow", "two items, both seconds long", cmd=loop)
+        self.assertEqual(rc, 0)
+        jid = out.split()[0]
+        self.assertEqual(self.store.get_job(jid)["manifest"]["reasons"], {"allow": "two items, both seconds long"})
+        self.assertIn("allowed: two items, both seconds long", self.q("show", jid)[1])
+        # --allow where no rule refuses is a usage error, as is an empty reason.
+        self.assertEqual(self.submit("Hector", "--allow", "x")[0], 64)
+        self.assertEqual(self.submit("Hector", "--allow", " ", cmd=loop)[0], 64)
+
+    def test_warn_prints_and_accepts_and_unless_exempts(self) -> None:
+        rc, _, err = self.submit("Hector", cmd=("sleep", "5"))
+        self.assertEqual(rc, 0)
+        self.assertIn("queue: shard main: sleeping in a shard wastes its reservation", err)
+        rc, _, err = self.submit("Hector", cmd=("sleep", "0"))
+        self.assertEqual((rc, "sleeping" in err), (0, False))
+
+    def test_prio_rule_sets_the_default_class_only(self) -> None:
+        _, out, _ = self.submit("Hector", "--label", "bisect step 4")
+        self.assertEqual(self.store.get_job(out.split()[0])["prio"], "low")
+        _, out, _ = self.submit("Hector", "--label", "bisect step 5", "--prio", "medium")
+        self.assertEqual(self.store.get_job(out.split()[0])["prio"], "medium")
+        _, out, _ = self.submit("Hector", "--label", "build")
+        self.assertEqual(self.store.get_job(out.split()[0])["prio"], "medium")
+
+    def test_manifest_rules_come_from_its_workspace(self) -> None:
+        mf = Path(self.tmp.name) / "m.json"  # outside the workspace: only its `workspace` finds the rules
+        mf.write_text(json.dumps({"version": 1, "workspace": str(self.ws), "shards": [
+            {"id": "loop", "kind": "task", "cmd": "bash -c 'for i in 1 2; do true; done'"},
+        ]}))
+        rc, _, err = self.q("submit", "--who", "Hector", "--manifest", str(mf))
+        self.assertEqual(rc, 64)
+        self.assertIn("shard loop:", err)
+        # No queue.toml for the workspace: nothing is checked.
+        (self.ws / "queue.toml").unlink()
+        self.assertEqual(self.q("submit", "--who", "Hector", "--manifest", str(mf))[0], 0)
+
+
+class TestHighPriorityApproval(_CliCase):
+    def test_high_needs_a_reason_and_a_team_architect(self) -> None:
+        self.assertEqual(self.submit("Hector", "--prio", "high")[0], 64)
+        self.assertEqual(self.submit("Hector", "--reason", "x")[0], 64)  # --reason only for high
+        rc, _, err = self.submit("Solo", "--prio", "high", "--reason", "release")
+        self.assertEqual(rc, 64)
+        self.assertIn("team solo has none", err)
+
+    def test_pending_runs_as_medium_until_approved(self) -> None:
+        rc, out, _ = self.submit("Hector", "--prio", "high", "--reason", "release blocker")
+        self.assertEqual(rc, 0)
+        self.assertIn("runs as medium until an architect approves", out)
+        jid = out.split()[0]
+        job = self.store.get_job(jid)
+        self.assertEqual((job["prio"], job["approval"], effective_prio(job)), ("high", "pending", "medium"))
+        self.assertEqual(job["manifest"]["reasons"], {"high": "release blocker"})
+        req = self.mail("approval")[-1]
+        self.assertEqual(req["to"], ["Priam"])
+        self.assertIn("high priority", req["subject"])
+        self.assertIn("release blocker", req["body"])
+        self.assertIn(f"queue approve {jid}", req["body"])
+        self.assertIn("high?", self.q("list")[1])
+        self.assertIn("high: release blocker (awaiting an architect's approval)", self.q("show", jid)[1])
+
+        self.assertEqual(self.q("approve", jid, "--who", "Priam")[0], 0)
+        job = self.store.get_job(jid)
+        self.assertEqual((job["approval"], job["approved_by"], effective_prio(job)), ("approved", "Priam", "high"))
+        self.assertIn("approved by Priam", self.q("show", jid)[1])
+
+    def test_denial_keeps_the_job_at_medium(self) -> None:
+        _, out, _ = self.submit("Hector", "--prio", "high", "--reason", "impatient")
+        jid = out.split()[0]
+        rc, out, _ = self.q("deny", jid, "routine work", "--who", "Priam")
+        self.assertEqual((rc, out.strip()), (0, f"{jid} denied"))
+        job = self.store.get_job(jid)
+        self.assertEqual((job["approval"], job["cancel_requested"], effective_prio(job)), ("denied", False, "medium"))
+        self.assertIn("runs as medium", self.mail("approval")[-1]["body"])
+
+    def test_an_architects_own_high_job_and_one_approval_for_high_and_exclusive(self) -> None:
+        _, out, _ = self.submit("Priam", "--prio", "high", "--reason", "hotfix")
+        self.assertEqual(self.store.get_job(out.split()[0])["approval"], "approved")
+        self.assertEqual(self.mail("approval"), [])
+
+        _, out, _ = self.submit("Hector", "--prio", "high", "--reason", "hotfix", "--exclusive", "timing")
+        jid = out.split()[0]
+        self.assertEqual(len(self.mail("approval")), 1)  # one request covers both
+        self.assertIn("high priority and the whole machine", self.mail("approval")[-1]["subject"])
+        self.assertEqual(self.store.get_job(jid)["manifest"]["reasons"], {"high": "hotfix", "exclusive": "timing"})
+        self.q("approve", jid, "--who", "Priam")
+        self.assertEqual(effective_prio(self.store.get_job(jid)), "high")
+
+    def test_scheduled_as_medium_while_pending_and_never_waits_for_approval(self) -> None:
+        now = now_ts()
+
+        def _job(jid: str, approval: str | None) -> dict:
+            return {
+                "id": jid, "who": jid, "team": "default", "prio": "high", "approval": approval, "state": "queued",
+                "created_at": now - 200, "cancel_requested": False, "cancel_shards": [],
+                "manifest": {"shards": [{"id": "s1", "cores": 15, "expected_s": 60.0, "writes": [], "pools": {},
+                                         "key_exact": f"k|{jid}", "key_family": "k|cmd"}]},
+                "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - 200}],
+            }
+
+        running = [RunningShardView(job_id="r", shard_id="s1", who="bob", team="default", prio="medium", writes=[],
+                                    pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=8.0,
+                                    started_at=now - 60, expected_s=600.0)]
+
+        def _plan(job: dict) -> tuple:
+            pr = plan(jobs=[job], running=running, cores_effective=16.0, outside_busy_cores=0.0,
+                      mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now)
+            return pr.aged_hold_for, pr.blocked_reasons.get((job["id"], "s1"))
+
+        # High holds the machine after aging_s (180 s); medium only after twice that.
+        self.assertEqual(_plan(_job("old", None))[0], ("old", "s1"))  # recorded before approvals: high
+        self.assertEqual(_plan(_job("ok", "approved"))[0], ("ok", "s1"))
+        held, why = _plan(_job("asks", "pending"))
+        self.assertIsNone(held)
+        self.assertNotEqual(why, "approval")
+
+
+class TestSubmitHints(_CliCase):
+    def test_long_dropped_when_history_says_short(self) -> None:
+        cmd = ("python3", "-c", "pass")
+        # No history: the declaration stands.
+        rc, out, err = self.submit("Hector", "--long", "big", cmd=cmd)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.get_job(out.split()[0])["manifest"]["shards"][0]["long"], "big")
+        spec = self.store.get_job(out.split()[0])["manifest"]["shards"][0]
+        for _ in range(3):
+            self.store.record_shard_history(queue_name="default", key_exact=spec["key_exact"],
+                                            key_family=spec["key_family"], anon_gib=0.1, mean_cores=1.0,
+                                            wall_s=20.0, exit_code=0)
+        rc, out, err = self.submit("Hector", "--long", "big", cmd=cmd)
+        self.assertEqual(rc, 0)
+        self.assertIsNone(self.store.get_job(out.split()[0])["manifest"]["shards"][0]["long"])
+        self.assertIn("shard main: declares long but typically runs 20s (under 90s): 'long' dropped", err)
+
+    def test_third_similar_job_in_ten_minutes(self) -> None:
+        errs = [self.submit("Hector", cmd=("python3", "bench.py", "--seed", str(i)))[2] for i in range(3)]
+        self.assertNotIn("similar job", errs[0] + errs[1])
+        self.assertIn("queue: 3rd similar job in 10 min: submit independent runs together as one manifest", errs[2])
+        # Another submitter's job is not part of Hector's series.
+        self.assertNotIn("similar job", self.submit("Priam", cmd=("python3", "bench.py", "--seed", "9"))[2])
+
+    def test_overlapping_writes_with_another_job(self) -> None:
+        (self.ws / "a" / "b" / "c").mkdir(parents=True)
+        q = lambda *w: self.q("submit", "--who", "Hector", "--cwd", str(self.ws), *w, "--", "true")
+        rc, out, _ = q("--writes", str(self.ws / "a" / "b" / "c"))
+        first = out.split()[0]
+        rc, out, err = q("--writes", str(self.ws / "a" / "b"))
+        self.assertEqual(rc, 0)
+        self.assertIn(f"writes {self.ws / 'a' / 'b'} contains job {first}'s {self.ws / 'a' / 'b' / 'c'}: "
+                      "they will not run together", err)
+        second = out.split()[0]
+        _, _, err = q("--writes", str(self.ws / "x"))
+        self.assertNotIn("will not run together", err)
+
+        # `queue show` names the running shard a writes wait is for.
+        self.store.update_job_state(job_id=first, state="running", shards=[{"shard_id": "main", "state": "running"}])
+        self.store.update_job_state(job_id=second, shards=[{"shard_id": "main", "blocked_why": "writes"}])
+        self.assertIn(f"main waits for job {first}/main, which writes {self.ws / 'a' / 'b' / 'c'}", self.q("show", second)[1])
+
+    def test_mangled_command_is_refused(self) -> None:
+        rc, _, err = self.submit("Hector", cmd=tuple("cargo test"))
+        self.assertEqual(rc, 64)
+        self.assertIn("split into characters", err)
+        self.assertEqual(self.submit("Hector", cmd=("make", "-j", "8", "a", "b", "c", "d", "e", "f"))[0], 0)
+
+
+class TestResultHints(unittest.TestCase):
+    @staticmethod
+    def _job(state: str, shards: list[tuple[str, int, float, float, str | None]]) -> dict:
+        return {
+            "id": "j", "label": "L", "state": state, "created_at": 0.0, "started_at": 1.0, "ended_at": 2.0,
+            "manifest": {"shards": [{"id": sid, "cores": c, "long": lng} for sid, c, _, _, lng in shards]},
+            "shards": [{"shard_id": sid, "state": "done" if state == "done" else "failed", "wall_s": w, "cpu_s": cpu,
+                        "exit_code": 0, "log_path": None} for sid, _, w, cpu, _ in shards],
+        }
+
+    def test_hints_each_only_when_they_apply(self) -> None:
+        self.assertEqual(checks.result_hints(self._job("done", [("a", 4, 60.0, 200.0, None)]), 300.0), [])
+        self.assertEqual(checks.result_hints(self._job("done", [("a", 8, 60.0, 60.0, None)]), 300.0),
+                         ["cores: a declared 8, used 1.0"])
+        # Under 30 s nothing is judged on cores; declaring 1 core is never too many.
+        self.assertEqual(checks.result_hints(self._job("done", [("a", 8, 20.0, 1.0, None), ("b", 1, 60.0, 1.0, None)]), 300.0), [])
+        many = self._job("failed", [("a", 8, 60.0, 60.0, None), ("b", 2, 60.0, 600.0, None), ("c", 4, 400.0, 1600.0, None),
+                                    ("d", 4, 500.0, 2000.0, "big")])
+        self.assertEqual(checks.result_hints(many, 300.0), [
+            "cores: 2 shards off their declared cores (1 under half, 1 over twice); worst: a declared 8, used 1.0",
+            "long: 1 shard ran over 300s without declaring long, e.g. c 400s",
+        ])
+        self.assertEqual(checks.result_hints(self._job("done", [("a", 1, 4.0, 1.0, None)]), 300.0),
+                         ["ran 4s: a command this short need not go through the queue"])
+        self.assertEqual(checks.result_hints(self._job("failed", [("a", 1, 4.0, 1.0, None)]), 300.0), [])
+
+    def test_result_mail_carries_the_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(home=Path(td), allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            try:
+                store.create_topic("t")
+                store.join_session(session_id="h", agent="Hector", topics=["t"], status="x")
+                job = {**self._job("done", [("a", 8, 60.0, 60.0, None)]), "notify_to": "Hector", "notify_topic": "t"}
+                store.submit_job(job_id="j", queue_name="default", who="Hector", team="t", prio="medium",
+                                 label="L", manifest=job["manifest"])
+                Dispatcher(store, cfg, queue_name="default")._notify_job_terminal(job, "done")
+                [m] = [m for m in store.recent_messages(topics=["t"]) if m["kind"] == "queue-result"]
+                self.assertEqual(m["body"].splitlines()[1:], ["cores: a declared 8, used 1.0"])
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

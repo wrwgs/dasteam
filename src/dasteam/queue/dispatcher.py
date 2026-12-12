@@ -15,6 +15,7 @@ from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
+from .checks import result_hints
 from .eventlog import QueueEventLog
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
@@ -30,6 +31,7 @@ from .scheduler import (
     RunningShardView,
     WorkerView,
     advance_dag,
+    effective_prio,
     extract_error_lines,
     job_terminal_state,
     memory_short,
@@ -343,7 +345,7 @@ class Dispatcher:
             "cmd": cand.spec["cmd"],
             "cwd": cand.spec["cwd"],
             "cores": cand.spec["cores"],
-            "nice": self.qcfg.nice_by_prio.get(job["prio"], 12),
+            "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "reap_grace_s": self.qcfg.reap_grace_s,
             "env": shard_env,
@@ -377,7 +379,7 @@ class Dispatcher:
 
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
-            team=job.get("team", "default"), prio=job["prio"], cores=cand.spec["cores"],
+            team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
             need_cores=round(cand.need_cores, 2), typical_gib=round(cand.typical_gib, 2),
             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
@@ -446,7 +448,7 @@ class Dispatcher:
             "cmd": cand.spec["cmd"],
             "cwd": cand.spec["cwd"],
             "cores": cand.spec["cores"],
-            "nice": self.qcfg.nice_by_prio.get(job["prio"], 12),
+            "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "reap_grace_s": self.qcfg.reap_grace_s,
             "cap_gib": cap_gib,
@@ -459,7 +461,7 @@ class Dispatcher:
 
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
-            team=job.get("team", "default"), prio=job["prio"], cores=cand.spec["cores"],
+            team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
             need_cores=round(cand.need_cores, 2), typical_gib=round(cand.typical_gib, 2),
             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
@@ -538,6 +540,7 @@ class Dispatcher:
             lines.append(f"  fail shard={fs['shard_id']} rc={fs.get('exit_code')} log={fs.get('log_path')}")
             for el in errs:
                 lines.append(f"    {el}")
+        lines.extend(result_hints(job, self.qcfg.long_step_s))
         try:
             # Resolved now: a submitter that has gone (a retired sub-agent) is represented.
             route = self.store.route_recipients(topic=topic, agents=[x.strip() for x in to.split(",") if x.strip()])
@@ -729,7 +732,7 @@ class Dispatcher:
                                 )
                             self.events.event(
                                 "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
-                                attempt=att_n, who=job["who"], prio=job["prio"], mem_gib=round(peak_gib, 2),
+                                attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
                                 bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
                             )
                             sh["state"] = "ready"
@@ -760,7 +763,7 @@ class Dispatcher:
                             "cancelled" if (cancel_all or sid in cancel_shards) else ("done" if rc == 0 else "failed")
                         )
                         self.events.event(
-                            "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=job["prio"],
+                            "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                             state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
                             mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
@@ -839,7 +842,7 @@ class Dispatcher:
                         overrun = max(1.0, r_ema / max(0.5, float(spec["cores"]))) if elapsed >= self.qcfg.ramp_s else 1.0
                         accounts.debit(
                             team=job.get("team", "default"),
-                            prio=job["prio"],
+                            prio=effective_prio(job),
                             who=job["who"],
                             shard_s=5.0 * overrun,
                             now=now,
@@ -851,7 +854,7 @@ class Dispatcher:
                                 shard_id=sid,
                                 who=job["who"],
                                 team=job.get("team", "default"),
-                                prio=job["prio"],
+                                prio=effective_prio(job),
                                 writes=list(spec.get("writes") or []),
                                 pools=dict(spec.get("pools") or {}),
                                 bound_gib=bound_gib,
@@ -887,7 +890,7 @@ class Dispatcher:
                                 shard_id=sid,
                                 who=job["who"],
                                 team=job.get("team", "default"),
-                                prio=job["prio"],
+                                prio=effective_prio(job),
                                 writes=list(spec.get("writes") or []),
                                 pools=dict(spec.get("pools") or {}),
                                 bound_gib=bound_gib,
@@ -947,7 +950,7 @@ class Dispatcher:
                                 shard_id=sid,
                                 who=job["who"],
                                 team=job.get("team", "default"),
-                                prio=job["prio"],
+                                prio=effective_prio(job),
                                 writes=list(spec.get("writes") or []),
                                 pools=dict(spec.get("pools") or {}),
                                 bound_gib=bound_gib,
@@ -1023,7 +1026,7 @@ class Dispatcher:
                             )
                         self.events.event(
                             "preempt", now, reason="cgroup_oom", requeued=True, job=job["id"], shard=sid,
-                            attempt=att_n, who=job["who"], prio=job["prio"], mem_gib=round(peak_gib, 2),
+                            attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
                         )
                         sh["state"] = "ready"
@@ -1055,7 +1058,7 @@ class Dispatcher:
                         "cancelled" if (cancel_all or sid in cancel_shards) else ("done" if rc == 0 else "failed")
                     )
                     self.events.event(
-                        "end", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=job["prio"],
+                        "end", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                         state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
                         mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
@@ -1205,7 +1208,7 @@ class Dispatcher:
                 dt_debit = min(10.0, max(1.0, now - prev[0])) if prev else 5.0
                 accounts.debit(
                     team=job.get("team", "default"),
-                    prio=job["prio"],
+                    prio=effective_prio(job),
                     who=job["who"],
                     shard_s=dt_debit * overrun,
                     now=now,
@@ -1217,7 +1220,7 @@ class Dispatcher:
                         shard_id=sid,
                         who=job["who"],
                         team=job.get("team", "default"),
-                        prio=job["prio"],
+                        prio=effective_prio(job),
                         writes=list(spec.get("writes") or []),
                         pools=dict(spec.get("pools") or {}),
                         bound_gib=bound_gib,
@@ -1740,6 +1743,17 @@ class Dispatcher:
         if workers_summary:
             tick_ev["workers"] = workers_summary
         self.events.event("tick", now, **tick_ev)
+
+        # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
+        # can be attributed afterwards; a shard that starts ends its wait with the `start` event.
+        started_keys = set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}
+        for j in active_jobs:
+            for sh in j["shards"]:
+                key = (j["id"], sh["shard_id"])
+                new_why = plan_res.blocked_reasons.get(key)
+                if (sh["state"] == "ready" and new_why is not None and new_why != sh.get("blocked_why")
+                        and key not in preempted_keys and key not in started_keys):
+                    self.events.event("wait", now, job=j["id"], shard=sh["shard_id"], old=sh.get("blocked_why"), new=new_why)
 
         # Persist blocked_why annotations for `queue list` (keep `"preempted"` on freshly preempted shards)
         blocked_by_job: dict[str, list[dict[str, Any]]] = {}
