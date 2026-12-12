@@ -131,7 +131,7 @@ def _exclusive_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _approval(store: Any, args: argparse.Namespace, manifest: dict[str, Any], who: str, team: str,
               prio: str) -> tuple[str | None, str | None]:
-    """(approval, approved_by) for a new job. An exclusive shard holds the whole machine and a
+    """(approval, approved_by) for a new job. An exclusive shard holds its host and a
     `high` job runs ahead of everyone's, both of which the team's architect signs off (one
     approval covers both): the request needs a reason, and stays pending until `queue approve`
     unless the submitter is an architect of the job's team."""
@@ -139,7 +139,7 @@ def _approval(store: Any, args: argparse.Namespace, manifest: dict[str, Any], wh
     if args.exclusive and not exclusive:
         raise UsageError("--exclusive: the job has no exclusive shard (`pools = { exclusive = 1 }`)")
     if exclusive and not (args.exclusive or "").strip():
-        raise UsageError('exclusive shards hold the whole machine and need an architect\'s approval: '
+        raise UsageError('exclusive shards hold their host and need an architect\'s approval: '
                          'say why with --exclusive "<reason>" (A/B comparisons interleaved in one job need no quiet machine)')
     if args.reason is not None and prio != "high":
         raise UsageError("--reason: only for --prio high")
@@ -164,7 +164,7 @@ def _asks(job: dict[str, Any]) -> tuple[bool, bool]:
 
 def _asked_words(job: dict[str, Any]) -> str:
     high, excl = _asks(job)
-    return " and ".join(w for w, on in (("high priority", high), ("the whole machine", excl)) if on)
+    return " and ".join(w for w, on in (("high priority", high), ("a whole host", excl)) if on)
 
 
 def _request_approval(store: Any, queue_name: str, job: dict[str, Any]) -> None:
@@ -337,7 +337,7 @@ def _class_shown(job: dict[str, Any]) -> str:
 
 
 def _prio_shown(job: dict[str, Any]) -> str:
-    """The priority column: `excl` for a job with exclusive shards, which hold the whole machine
+    """The priority column: `excl` for a job with exclusive shards, which hold their host
     above every class (`excl?` while awaiting approval, `excl✗` once denied); else its class."""
     if _exclusive_shards(job["manifest"]):
         return "excl" + _APPROVAL_MARKS.get(str(job.get("approval")), "")
@@ -345,7 +345,7 @@ def _prio_shown(job: dict[str, Any]) -> str:
 
 
 def _reason_lines(job: dict[str, Any]) -> list[str]:
-    """Why the job asked for high priority, the whole machine or past a submit rule, and the decision."""
+    """Why the job asked for high priority, a whole host or past a submit rule, and the decision."""
     reasons = (job.get("manifest") or {}).get("reasons") or {}
     status = {
         "pending": "awaiting an architect's approval",

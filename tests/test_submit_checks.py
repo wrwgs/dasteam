@@ -196,7 +196,7 @@ class TestHighPriorityApproval(_CliCase):
         _, out, _ = self.submit("Hector", "--prio", "high", "--reason", "hotfix", "--exclusive", "timing")
         jid = out.split()[0]
         self.assertEqual(len(self.mail("approval")), 1)  # one request covers both
-        self.assertIn("high priority and the whole machine", self.mail("approval")[-1]["subject"])
+        self.assertIn("high priority and a whole host", self.mail("approval")[-1]["subject"])
         self.assertEqual(self.store.get_job(jid)["manifest"]["reasons"], {"high": "hotfix", "exclusive": "timing"})
         self.q("approve", jid, "--who", "Priam")
         self.assertEqual(effective_prio(self.store.get_job(jid)), "high")

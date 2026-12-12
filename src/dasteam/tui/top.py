@@ -159,7 +159,7 @@ class Style:
         return f"{cli:<{cli_w}} " + self.paint("▴" if warm else "▾", "yellow" if warm else "blue")
 
     def prio(self, job: dict[str, Any]) -> str:
-        """A job's priority mark. An exclusive job holds the whole machine, above every class: `◆`
+        """A job's priority mark. An exclusive job holds its host, above every class: `◆`
         in red, outlined `◇` and dim while its approval is pending or denied (`x` without glyphs).
         Otherwise the class it runs in: `↑` high in red, `·` medium, `↓` low dim (its first letter)."""
         if job.get("exclusive"):
