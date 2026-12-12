@@ -5,14 +5,18 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from dasteam.config import load_config
+from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.store.db import LocalStore
+from dasteam.tui.top import Style, render_frame
 
 
 class TestExclusiveApproval(unittest.TestCase):
@@ -82,6 +86,39 @@ class TestExclusiveApproval(unittest.TestCase):
         _, out, _ = self.submit("Priam", "--exclusive", "baseline")
         self.assertEqual(self.store.get_job(out.split()[0])["approval"], "approved")
         self.assertEqual(self.approval_mail(), [])
+
+    def test_priority_column_shows_exclusive(self) -> None:
+        def submit(who: str, label: str, *extra: str) -> str:
+            return self.submit(who, "--label", label, *extra)[1].split()[0]
+
+        pending = submit("Hector", "waits", "--exclusive", "timing")
+        approved = submit("Priam", "quiet", "--exclusive", "baseline", "--prio", "low")
+        denied = submit("Hector", "refused", "--exclusive", "again")
+        self.q("deny", denied, "interleave A/B instead", "--who", "Priam")
+        plain = submit("Hector", "routine")
+        lines = {ln.split()[0]: ln for ln in self.q("list")[1].splitlines() if ln[:1] != "q"}
+        cols = {jid: re.match(r"\S+  \S+ +(.{6}) ", lines[jid]).group(1) for jid in lines}
+        self.assertEqual(cols, {pending: "excl? ", approved: "excl  ", denied: "excl✗ ", plain: "medium"})
+        # `queue show` spells out the class the priority column no longer shows.
+        self.assertIn("\n  class: low\n", self.q("show", approved)[1])
+        self.assertIn("\n  class: medium\n", self.q("show", pending, "--full")[1])
+        self.assertNotIn("class:", self.q("show", plain)[1])
+
+        m = HostMetrics(8, 8.0, 10.0, 90.0, 0, 16.0, 4.0, 12.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+        sampler = SimpleNamespace(sample=lambda interval_s=0.0: m)
+        with mock.patch("dasteam.tui.top.shutil.get_terminal_size", return_value=os.terminal_size((100, 40))):
+            frames = {name: render_frame(self.store, self.cfg, sampler, topics=["t"], style=style)
+                      for name, style in (("plain", Style()), ("glyph", Style(glyphs=True)),
+                                          ("color", Style(glyphs=True, color=True)))}
+        def mark(frame: str, label: str) -> str:
+            return re.search(rf"\n +\d+% (\S+) .* {label}\n", frame).group(1)
+
+        self.assertEqual({lb: mark(frames["plain"], lb) for lb in ("waits", "quiet", "routine")},
+                         {"waits": "x", "quiet": "x", "routine": "m"})
+        self.assertEqual({lb: mark(frames["glyph"], lb) for lb in ("waits", "quiet", "routine")},
+                         {"waits": "◇", "quiet": "◆", "routine": "·"})
+        self.assertEqual({lb: mark(frames["color"], lb) for lb in ("waits", "quiet")},
+                         {"waits": "\033[31;2m◇\033[0m", "quiet": "\033[31m◆\033[0m"})
 
 
 if __name__ == "__main__":
