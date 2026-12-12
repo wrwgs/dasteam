@@ -26,7 +26,7 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, boot_id
+from ..platform.metrics import HostSampler, NfsSampler, boot_id
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
@@ -102,6 +102,7 @@ class QueueWorker:
         self.stop_shards_on_exit = stop_shards_on_exit
 
         self.sampler = HostSampler()
+        self.nfs_sampler = NfsSampler()
         self._lock_fh: Any = None
         self._runner_procs: list[subprocess.Popen[Any]] = []
         # token -> runtime metadata
@@ -424,6 +425,7 @@ class QueueWorker:
         self._runner_procs = [p for p in self._runner_procs if p.poll() is None]
         now = now_ts()
         metrics = self.sampler.sample(0.0)
+        nfs = self.nfs_sampler.sample()
         throttled_cores = self._cpu_throttled_cores(now)
         refault_mib_s, scan_mib_s = self._reclaim_rates(now)
 
@@ -723,6 +725,8 @@ class QueueWorker:
             "units": units_pub,
             "receipts": dict(self._receipts),
         }
+        if nfs is not None:
+            state["nfs"] = nfs
         self.store.set_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name), value=state)
         return state
 

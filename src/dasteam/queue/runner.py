@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from ..platform.containment import ContainmentBackend, apply_process_nice, backend_for_unit
-from ..platform.metrics import ru_maxrss_gib
+from ..platform.metrics import NfsSampler, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
 from .scheduler import TIMEOUT_EXIT
 
@@ -163,6 +163,9 @@ def run_attempt(token_path: str | Path) -> int:
     r_pipe, w_pipe = os.pipe()
     os.set_inheritable(r_pipe, True)
 
+    # This host's NFS client counters at the start, to attribute its metadata latency to the run
+    nfs = NfsSampler()
+    nfs.sample()
     start_ts = now_ts()
     start_mono = time.monotonic()
     timeout_s = spec.get("timeout_s")
@@ -264,6 +267,9 @@ def run_attempt(token_path: str | Path) -> int:
             "cpu_s": round(cpu_s, 3),
             "ended_at": now_ts(),
         }
+        nfs_meta = nfs_meta_overall(nfs.sample())
+        if nfs_meta is not None:
+            receipt["nfs_meta_ops_s"], receipt["nfs_meta_exec_ms"] = nfs_meta
         series_json = series.to_json()
         if series_json is not None:
             receipt["series"] = series_json
