@@ -11,7 +11,13 @@ from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
-from dasteam.platform.metrics import NfsSampler, nfs_interval_summary, nfs_meta_overall, parse_mountstats
+from dasteam.platform.metrics import (
+    NfsSampler,
+    nfs_interval_summary,
+    nfs_meta_overall,
+    nfs_op_group,
+    parse_mountstats,
+)
 from dasteam.queue import runner
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
@@ -120,6 +126,35 @@ class TestMountstatsParser(unittest.TestCase):
         self.assertIsNone(parse_mountstats(bad_op.replace("1 2 3", "1 2 x 4 5 6 7 8")))
         # a non-NFS mount's lines are never parsed as ops
         self.assertEqual(parse_mountstats(ROOTFS + "\tper-op statistics\n\tjunk\n"), {})
+
+    def test_meta_counts_every_op_but_data_transfer_and_null(self) -> None:
+        def row(ops: int, rtt: int, exe: int) -> tuple[int, ...]:
+            return (ops, ops, 0, 0, 0, exe - rtt, rtt, exe)
+
+        zero = row(0, 0, 0)
+        v42_1 = {op: zero for op in ("NULL", "READ", "WRITE", "COMMIT", "OPEN_NOATTR", "CLOSE", "READDIR", "GETATTR")}
+        v42_2 = {
+            "NULL": row(50, 50, 50),
+            "READ": row(10, 20, 30),
+            "WRITE": row(2, 8, 10),
+            "COMMIT": row(2, 12, 14),
+            "OPEN_NOATTR": row(60, 60, 120),
+            "CLOSE": row(10, 10, 10),
+            "READDIR": row(6, 12, 18),
+            "GETATTR": row(4, 2, 4),
+        }
+        prev = parse_mountstats(_nfs_mount("srv:/w", "/w", "nfs4", v42_1))
+        cur = parse_mountstats(_nfs_mount("srv:/w", "/w", "nfs4", v42_2))
+        assert prev is not None and cur is not None
+        self.assertEqual(nfs_interval_summary(prev, cur, 2.0), {"/w": {
+            "ops_s": 72.0,  # all 144 ops, NULL included, in 2 s
+            "meta": {"ops_s": 40.0, "rtt_ms": 1.05, "exec_ms": 1.9},  # (60+10+12+2)/80, (120+10+18+4)/80
+            "read": {"ops_s": 5.0, "rtt_ms": 2.0, "exec_ms": 3.0},
+            "write": {"ops_s": 2.0, "rtt_ms": 5.0, "exec_ms": 6.0},  # WRITE and COMMIT: 20/4, 24/4
+        }})
+        self.assertEqual(nfs_op_group("OPEN_NOATTR"), "meta")
+        self.assertEqual(nfs_op_group("COMMIT"), "write")
+        self.assertIsNone(nfs_op_group("NULL"))
 
     def test_meta_overall_weights_mounts_by_ops(self) -> None:
         self.assertEqual(nfs_meta_overall(EXPECTED), (110.0, 6.09))  # (100*6.5 + 10*2) / 110
