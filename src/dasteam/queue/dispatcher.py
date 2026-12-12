@@ -21,7 +21,7 @@ from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import QueueEventLog, QueueSeriesLog
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
-from ..platform.metrics import HostSampler, boot_id, linux_mem_breakdown, named_tree_private_gib, process_table
+from ..platform.metrics import HostSampler, NfsSampler, boot_id, linux_mem_breakdown, named_tree_private_gib, process_table
 from ..store.db import LocalStore
 from ..util import StoreBusy, atomic_write_text, now_ts
 from .graph import QueueGraph
@@ -70,6 +70,12 @@ RESULT_BATCH_S = 300.0
 
 # Below this many cores (EMA) a running shard counts as idle: no progress, whatever it waits on.
 STALL_CORES = 0.02
+
+
+def _nfs_fields(rec: dict[str, Any]) -> dict[str, Any]:
+    """A receipt's NFS metadata figures for the run's host (`runner.run_attempt`), for its `end`
+    event and series line; empty when the host had no NFS metadata ops during the run."""
+    return {k: rec[k] for k in ("nfs_meta_ops_s", "nfs_meta_exec_ms") if rec.get(k) is not None}
 
 
 def track_idle(
@@ -125,6 +131,7 @@ class Dispatcher:
                 self._service_names[name] = {name}
         self.containment.shared_services = frozenset(n for names in self._service_names.values() for n in names)
         self.sampler = HostSampler()
+        self.nfs_sampler = NfsSampler()
         self.attempts_dir = config.home / "attempts" / queue_name
         self.logs_dir = config.logs_dir / queue_name
         self.events = QueueEventLog(config.logs_dir, queue_name)
@@ -326,7 +333,7 @@ class Dispatcher:
             now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
             key_exact=spec["key_exact"], key_family=spec["key_family"], kind=spec.get("kind"), cores=spec["cores"],
             wall_s=round(wall_s, 3), exit=rc, peak_gib=round(peak_gib, 4), mean_gib=rec.get("mean_gib"),
-            started_at=sh.get("started_at"), series=series,
+            started_at=sh.get("started_at"), series=series, **_nfs_fields(rec),
         )
 
     def _attempt_paths(self, job_id: str, shard_id: str, attempt_n: int) -> tuple[Path, Path, Path, Path]:
@@ -665,6 +672,7 @@ class Dispatcher:
         now = now_ts()
         self._write_lease()
         metrics = self.sampler.sample(0.0)
+        nfs = self.nfs_sampler.sample()
         history = History(self.store.load_shard_history(queue_name=self.queue_name))
         accounts = Accounts.from_dict(self.store.get_queue_meta(self.queue_name, "accounts"))
         hold_meta = self.store.get_queue_meta(self.queue_name, "hold")
@@ -875,7 +883,7 @@ class Dispatcher:
                             mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
                             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
-                            backend=str((wstate or {}).get("containment") or "remote"),
+                            backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
                         )
                         self._log_series(now, job, sh, spec, att_n, rec, worker=wname, rc=rc, wall_s=wall_s, peak_gib=peak_gib)
                         sh["state"] = final_sh_state
@@ -1186,7 +1194,7 @@ class Dispatcher:
                         mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
                         mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
-                        backend=unit.get("backend", "posix"),
+                        backend=unit.get("backend", "posix"), **_nfs_fields(rec),
                     )
                     self._log_series(now, job, sh, spec, att_n, rec, worker=None, rc=rc, wall_s=wall_s, peak_gib=peak_gib)
                     sh["state"] = final_sh_state
@@ -1840,6 +1848,8 @@ class Dispatcher:
                 "backpressure": wstate.get("backpressure"),
                 "mem_model": mem_model_summary(w_running, self.qcfg),
             }
+            if wstate.get("nfs"):
+                workers_summary[wname]["nfs"] = wstate["nfs"]
 
         tick_ev: dict[str, Any] = {
             "running": len(running_views),
@@ -1881,6 +1891,8 @@ class Dispatcher:
                 tick_ev["mem_psi"] = psi_log
         if mem_detail:
             tick_ev["mem_detail"] = mem_detail
+        if nfs is not None:
+            tick_ev["nfs"] = nfs
         if workers_summary:
             tick_ev["workers"] = workers_summary
         closed = self._delivered.add(now, {w: (r, u) for w, (r, u) in credits.items()}, len(running_views))

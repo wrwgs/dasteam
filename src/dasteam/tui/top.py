@@ -15,7 +15,7 @@ from typing import Any
 
 from ..config import DasteamConfig
 from ..msg.service import capacity_tag
-from ..platform.metrics import HostMetrics, HostSampler
+from ..platform.metrics import HostMetrics, HostSampler, nfs_meta_overall
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, fmt_age, fmt_age_short
@@ -297,8 +297,10 @@ def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
         mem_s = ""
         if ma is not None:
             mem_s = f" {float(ma):.1f}G" + (f"({float(mr):.0f}G)" if mr is not None else "")
+        nfs_meta = nfs_meta_overall(wk.get("nfs"))
+        nfs_s = f" nfs meta {nfs_meta[1]:.0f}ms" if nfs_meta is not None else ""
         bp = f" [{wk['backpressure']}]" if wk.get("backpressure") else ""
-        parts.append(f"{st.paint('@' + name, 'cyan')} {run_n}r {cu:.1f}/{cb:.1f}c{mem_s}{bp}")
+        parts.append(f"{st.paint('@' + name, 'cyan')} {run_n}r {cu:.1f}/{cb:.1f}c{mem_s}{nfs_s}{bp}")
     return "  workers: " + " | ".join(parts)
 
 

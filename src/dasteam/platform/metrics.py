@@ -11,7 +11,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     import psutil  # type: ignore
@@ -505,6 +505,173 @@ class HostSampler:
             mem_slab_gib=mem["slab"],
             mem_headroom_gib=mem["headroom"],
         )
+
+
+# ------------------------------------------------------------------
+# NFS client per-op latency (Linux /proc/self/mountstats)
+# ------------------------------------------------------------------
+
+MOUNTSTATS_PATH = Path("/proc/self/mountstats")
+NFS_FSTYPES = frozenset({"nfs", "nfs4"})
+# Op groups summarized per mount: the metadata ops a process start or `git status` waits on, and data I/O.
+NFS_OP_GROUPS: dict[str, tuple[str, ...]] = {
+    "meta": ("GETATTR", "LOOKUP", "ACCESS"),
+    "read": ("READ",),
+    "write": ("WRITE",),
+}
+# Per-op counter columns kept: ops trans timeouts bytes_sent bytes_recv queue_ms rtt_ms execute_ms
+_NFS_COLS = 8
+_NFS_OPS, _NFS_RTT, _NFS_EXEC = 0, 6, 7
+_NFS_OP_LINE = re.compile(r"([A-Z][A-Z0-9_]*):\s+(.*)")
+_MOUNT_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+# mount point -> op name -> cumulative counters (the first `_NFS_COLS` columns)
+NfsCounters = dict[str, dict[str, tuple[int, ...]]]
+
+
+def parse_mountstats(text: str) -> NfsCounters | None:
+    """Cumulative per-op NFS client counters by mount point from `/proc/self/mountstats` text.
+
+    Only nfs/nfs4 mounts are kept; the errors column of newer kernels is dropped. A mount whose
+    counters equal an earlier mount's (a bind mount of the same superblock) is listed once, under
+    the first mount point. None when the text has no `device` line or an op line does not parse."""
+    mounts: list[tuple[str, dict[str, tuple[int, ...]]]] = []
+    any_device = False
+    ops: dict[str, tuple[int, ...]] | None = None  # the current NFS mount's ops
+    in_ops = False
+    for line in text.splitlines():
+        if line.startswith("device "):
+            any_device = True
+            in_ops = False
+            ops = None
+            # device <dev> mounted on <mount point> with fstype <type> [statvers=<v>]
+            parts = line.split()
+            if len(parts) < 8 or parts[2:4] != ["mounted", "on"] or parts[5:7] != ["with", "fstype"]:
+                return None
+            if parts[7] in NFS_FSTYPES:
+                ops = {}
+                mounts.append((_MOUNT_ESCAPE.sub(lambda m: chr(int(m.group(1), 8)), parts[4]), ops))
+            continue
+        if ops is None:
+            continue
+        s = line.strip()
+        if s == "per-op statistics":
+            in_ops = True
+            continue
+        if not in_ops or not s:
+            continue
+        m = _NFS_OP_LINE.fullmatch(s)
+        if m is None:
+            return None
+        vals = m.group(2).split()
+        if len(vals) < _NFS_COLS or not all(v.isdigit() for v in vals[:_NFS_COLS]):
+            return None
+        ops[m.group(1)] = tuple(int(v) for v in vals[:_NFS_COLS])
+    if not any_device:
+        return None
+    out: NfsCounters = {}
+    seen: set[tuple[tuple[str, tuple[int, ...]], ...]] = set()
+    for mp, mops in mounts:
+        key = tuple(sorted(mops.items()))
+        if mops and key in seen:
+            continue
+        seen.add(key)
+        out.setdefault(mp, mops)
+    return out
+
+
+def _nfs_op_deltas(
+    prev: dict[str, tuple[int, ...]], cur: dict[str, tuple[int, ...]]
+) -> dict[str, tuple[int, ...]] | None:
+    """Per-op counter increase; None when any counter went backwards (the mount was replaced)."""
+    out: dict[str, tuple[int, ...]] = {}
+    zero = (0,) * _NFS_COLS
+    for op, c in cur.items():
+        d = tuple(a - b for a, b in zip(c, prev.get(op, zero)))
+        if any(x < 0 for x in d):
+            return None
+        out[op] = d
+    return out
+
+
+def nfs_interval_summary(prev: NfsCounters, cur: NfsCounters, dt_s: float) -> dict[str, dict[str, Any]] | None:
+    """NFS client activity between two snapshots, per mount point: `ops_s` (all ops per second)
+    and, for each group of `NFS_OP_GROUPS` with ops in the interval, `{ops_s, rtt_ms, exec_ms}`:
+    its ops per second and the mean round-trip and execute (queue + round trip: what the
+    calling process waits) milliseconds per op. Mounts new since `prev`, whose counters went
+    backwards, or without ops in the interval are skipped; None when none is left."""
+    if dt_s <= 0:
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for mp, ops in cur.items():
+        if mp not in prev:
+            continue
+        d = _nfs_op_deltas(prev[mp], ops)
+        if d is None:
+            continue
+        total = sum(v[_NFS_OPS] for v in d.values())
+        if total <= 0:
+            continue
+        entry: dict[str, Any] = {"ops_s": round(total / dt_s, 2)}
+        for group, names in NFS_OP_GROUPS.items():
+            n = sum(d[o][_NFS_OPS] for o in names if o in d)
+            if n <= 0:
+                continue
+            entry[group] = {
+                "ops_s": round(n / dt_s, 2),
+                "rtt_ms": round(sum(d[o][_NFS_RTT] for o in names if o in d) / n, 2),
+                "exec_ms": round(sum(d[o][_NFS_EXEC] for o in names if o in d) / n, 2),
+            }
+        out[mp] = entry
+    return out or None
+
+
+def nfs_meta_overall(summary: dict[str, dict[str, Any]] | None) -> tuple[float, float] | None:
+    """Metadata ops per second summed over all mounts of an `nfs_interval_summary` and their mean
+    execute milliseconds (weighted by ops), or None without metadata ops."""
+    if not summary:
+        return None
+    ops_s = 0.0
+    weighted = 0.0
+    for entry in summary.values():
+        meta = entry.get("meta") if isinstance(entry, dict) else None
+        if not isinstance(meta, dict):
+            continue
+        n = float(meta.get("ops_s") or 0.0)
+        ops_s += n
+        weighted += n * float(meta.get("exec_ms") or 0.0)
+    if ops_s <= 0.0:
+        return None
+    return round(ops_s, 2), round(weighted / ops_s, 2)
+
+
+class NfsSampler:
+    """Stateful NFS client sampler: each `sample()` summarizes the ops since the previous one
+    (`nfs_interval_summary`). None on the first call, off Linux, and when mountstats is missing
+    or does not parse; it never raises. `path` and `clock` are for tests."""
+
+    def __init__(self, path: Path | None = None, clock: Callable[[], float] = time.monotonic) -> None:
+        self._path = path
+        self._clock = clock
+        self._prev: tuple[float, NfsCounters] | None = None
+
+    def read(self) -> NfsCounters | None:
+        if self._path is None and sys.platform != "linux":
+            return None
+        try:
+            text = (self._path or MOUNTSTATS_PATH).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        return parse_mountstats(text)
+
+    def sample(self) -> dict[str, dict[str, Any]] | None:
+        cur = self.read()
+        now = self._clock()
+        prev = self._prev
+        self._prev = None if cur is None else (now, cur)
+        if cur is None or prev is None:
+            return None
+        return nfs_interval_summary(prev[1], cur, now - prev[0])
 
 
 # ------------------------------------------------------------------

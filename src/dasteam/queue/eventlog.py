@@ -9,7 +9,8 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   reasons, and any aged hold with its shadow time; `delivered`: the work delivered over the
   trailing window (`window_s`, `rated_s` standard shard-seconds, `unrated_s` wall seconds of
   commands without standards, and both by worker in `by_worker`, `local` for this host; see
-  `delivered.py`).
+  `delivered.py`); `nfs`, top-level for this host and per worker: NFS client activity since the
+  last sample by mount point (`platform.metrics.nfs_interval_summary`), absent without NFS ops.
 - `window`: a delivered-work window closed (windows are aligned to multiples of `window_s` in
   epoch time): its `start`, `window_s`, `rated_s`, `unrated_s`, `by_worker`, and `running_mean`,
   the mean number of running shards over its ticks.
@@ -19,7 +20,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   shard as a recurring command without a `profile` (see `checks.profile_hint`).
 - `end`: a shard attempt ended with a receipt: state, exit code, wall and CPU seconds, mean
   cores, peak and time-averaged (`mean_gib`) memory, when the peak was reached (`peak_at_s`),
-  oom_killed flag, set against what was expected and reserved.
+  oom_killed flag, set against what was expected and reserved; `nfs_meta_ops_s` and
+  `nfs_meta_exec_ms`: the NFS metadata ops per second and their mean execute time on the run's
+  host over the run (all processes there, not only the run's), absent without such ops.
 - `preempt`: a running shard evicted by aggregate memory pressure (`host_floor`, `cgroup_floor`,
   `cgroup_psi`, or `cgroup_oom`) and re-queued cleanly (`requeued: true`, idempotent shards).
 - `wait`: a waiting shard's reason changed (`old` -> `new`, `old` null when it starts waiting);
@@ -31,7 +34,8 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 The series log `<logs>/queue-<name>-series.jsonl` has one line per finished shard run whose
 receipt carries a series, to model how each command uses resources over its run: `t`, `job`,
 `shard`, `attempt`, `worker` (null on the dispatcher's host), `who`, `key_exact`, `key_family`,
-`kind`, declared `cores`, `wall_s`, `exit`, `peak_gib`, `mean_gib`, `started_at`, and `series`:
+`kind`, declared `cores`, `wall_s`, `exit`, `peak_gib`, `mean_gib`, `started_at`, the `end` event's
+`nfs_meta_ops_s` and `nfs_meta_exec_ms` when present, and `series`:
 `interval_s` and, one value per slot of that many seconds from the start, `mem_gib` (largest
 private memory sampled in the slot) and `cpu_cores` (cores used on average in the slot; the
 last slot may be partial). The runner starts with 1 s slots and doubles the interval whenever
