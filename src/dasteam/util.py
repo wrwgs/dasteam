@@ -115,6 +115,36 @@ def validate_kind(kind: str) -> str:
     return kind
 
 
+# A task's brief: what whoever does it must know to start without asking. `msg brief` needs the
+# required ones; the others are given when they apply.
+BRIEF_FIELDS = {
+    "goal": "what is to be achieved, in one or two sentences",
+    "done": "the done-criterion: the one control that shows it, and the number to report",
+    "cap": "the time cap (e.g. 90m); at the cap the work stops and is reported as it stands",
+    "tree": "the tree and base commit to work on, or the pair to seed from",
+    "checks": "the checks in scope, and those that are not",
+    "result_to": "who gets the result (default: the assigner)",
+}
+BRIEF_REQUIRED = ("goal", "done", "cap")
+
+
+def clean_brief(fields: dict[str, Any] | None) -> dict[str, str]:
+    """The given brief fields, validated: known names, one line each, a parsable `cap`."""
+    out: dict[str, str] = {}
+    for k, v in (fields or {}).items():
+        if v is None:
+            continue
+        if k not in BRIEF_FIELDS:
+            raise UsageError(f"unknown brief field {k!r} (expected {'|'.join(BRIEF_FIELDS)})")
+        text = flatten_one_line(str(v), 600)
+        if k == "cap" and text:
+            parse_duration(text)
+        if k == "result_to" and text:
+            text = validate_agent(text)[1]
+        out[k] = text
+    return out
+
+
 def parse_duration(spec: str | int | float) -> float:
     """Parse duration like '30s', '15m', '24h', '7d' or plain seconds into seconds."""
     if isinstance(spec, (int, float)):

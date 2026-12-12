@@ -42,17 +42,13 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 - **Look things up yourself:** `msg who`, `msg task list`, `msg search`, `msg thread <id>`, `msg digest`.
 
 ## Sub-agents
-Any sub-agent whose task takes more than a moment is a team member named `<Parent>.<name>`. On Claude Code and Codex its start notice gives it a `--subagent-id`, which its join must carry (without it the join is refused); write no other join command into a brief. Put this in every brief:
-```
-You are <Parent>.<name>. Join: msg join --as <Parent>.<name> --status "<task>", adding --subagent-id <id> from your "Team mailbox" start notice when you have one.
-Pass --as <Parent>.<name> on every msg command. Keep msg status current at each step and before every wait.
-Wait with one foreground `msg wait --as <Parent>.<name>` or `queue wait <id>`. When it returns "run again" (exit 75, after about 3 minutes), run the same command again and nothing else: no `queue show`, `sleep`, loop or output-file read.
-Name every scratch tree you create starting with <Parent>.<name> (e.g. scratch/<Parent>.<name>-<purpose>).
-When done: one result mail to <Parent> (cc only those who must act), remove the scratch trees you created
-that nothing needs any more (stop any server you started in them first), then `msg retire [--keep <tree>,...] "<outcome>"` at once (trees by directory name or path; a refusal prints the command that keeps what is left);
-also on failure or a time cap.
-Do not wait for anyone's confirmation to retire.
-```
+Any sub-agent whose task takes more than a moment is a team member named `<Parent>.<name>`. It starts with a fresh context, from a task that is its brief:
+1. Write the task: `msg task add --to <Parent>.<name> --title "..." --goal "..." --done "<the one control and the number to report>" --cap 90m [--tree "<tree and base commit>"] [--checks "..."] [--result-to <Name>]`.
+2. Launch it with one line, plus only what the task cannot hold (files you already identified, a diff):
+   ```
+   You are <Parent>.<name>. Run `msg brief <task-id>` and follow it.
+   ```
+`msg brief` prints the task, the sub-agent's card (join, status, queue, waiting, result, retire) and the project's rules for sub-agents; it refuses a task without goal, done-criterion and time cap. Write no join, wait or retire instructions yourself, and do not tell it to load the skills.
 - It never runs `dasteam watch`. A sub-agent that cannot run a blocking shell command at all joins with `--proxy`, so its mail also reaches the parent.
 - Its scratch trees (worktrees, build or scratch directories) are named after it: the directory name starts with `<Parent>.<name>` (a member's with its own name), e.g. `scratch/Hector.parser-fix`, so each tree's owner is known. Before it ends, it removes the ones it no longer needs (what to keep: [restart](references/restart.md)). Ending with trees left is held once with the list; a finished sub-agent's trees fall to its parent, who removes them or renames the kept ones to its own name.
 - It goes away when done: the Claude Code stop hook removes it; elsewhere it retires itself. `dasteam monitor` removes a sub-agent with no listener, no running job and no activity for an hour and tells its parent. A parent's `msg leave`/`retire` removes its sub-agents.

@@ -336,6 +336,34 @@ class TestDiscipline(unittest.TestCase):
         self.store.register_listener(listener_id="l", agent="Hector", topics=["team-t"], session_id="h-sid", pid=os.getpid())
         self.assertIn("no new mail; your listener wakes you when mail arrives: do not check again", self.msg("check")[1])
 
+    def test_a_task_is_the_brief_a_subagent_starts_from(self) -> None:
+        rc, out, _ = self.msg("--topic", "team-t", "task", "add", "--to", "Hector.scout", "--title", "Classify failures",
+                              "--goal", "every failure has a cause class")
+        self.assertEqual((rc, out.strip()), (0, "task #1 -> Hector.scout [task medium]"))  # no mail, no ACK deadline
+        t = self.store.get_task(task_id=1)
+        self.assertEqual((t["ack_due_at"], t["brief"]), (None, {"goal": "every failure has a cause class"}))
+        rc, _, err = self.msg("brief", "1")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn('task #1 is no brief yet: add --done "..." --cap "..." with `msg task update 1`', err)
+        self.assertEqual(self.msg("task", "update", "1", "--cap", "soon")[0], EX_USAGE)  # a cap is a duration
+        self.msg("task", "update", "1", "--done", "table of 14 rows", "--cap", "90m", "--tree", "/s/Hector.scout-x at abc")
+        (self.home / "card.md").write_text("## Project\nPin the roots.\n", encoding="utf-8")
+        (self.home / "config.toml").write_text(f'[scratch]\nroot = "/s"\n[brief]\ncards = ["{self.home}/card.md"]\n', encoding="utf-8")
+        rc, out, _ = self.msg("brief", "1")
+        self.assertEqual(rc, 0)
+        for text in ("# Hector.scout: task #1 on team team-t (sub-agent of Hector)", "- Done when: table of 14 rows",
+                     "- Time cap: 90m.", "- Tree: /s/Hector.scout-x at abc", "- Result to: Hector",
+                     '`msg join --as Hector.scout --topic team-t --status "Classify failures"`',
+                     "`Hector.scout-<purpose>` under `/s`", "## Project\nPin the roots."):
+            self.assertIn(text, out)
+        self.assertNotIn("{", out)  # every placeholder filled
+        # A member's task prints as a brief without the sub-agent card.
+        self.msg("task", "add", "--to", "Hector", "--title", "Review", "--goal", "g", "--done", "d", "--cap", "1h",
+                 "--result-to", "Priam", session="p-sid")
+        out = self.msg("brief", "2")[1]
+        self.assertIn("- Result to: Priam", out)
+        self.assertNotIn("## Start", out)
+
     def test_standby_is_the_managers_and_silences_the_idle_alert(self) -> None:
         rc, _, err = self.msg("standby", "Priam")
         self.assertEqual(rc, EX_USAGE)

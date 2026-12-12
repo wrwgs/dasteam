@@ -137,6 +137,8 @@ class DasteamConfig:
     # `[scratch] root`: the directory agents create their scratch trees in, each named after its
     # owner (see `dasteam.scratch`); None turns the scratch checks off.
     scratch_root: Path | None = None
+    # `[brief] cards`: project files appended to every `msg brief` (project rules for sub-agents).
+    brief_cards: list[Path] = field(default_factory=list)
     # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam_ctrl` needs no flags.
     monitor: dict[str, Any] = field(default_factory=dict)
     # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam_ctrl` runs (`dasteam top --http`).
@@ -308,6 +310,8 @@ def load_config(
         queues=queues,
         local=_local_cfg(merged.get("local")),
         scratch_root=_scratch_root(merged.get("scratch")),
+        brief_cards=[Path(str(p)).expanduser() for p in ((merged.get("brief") or {}).get("cards") or [])]
+        if isinstance(merged.get("brief"), dict) else [],
         monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
         web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
     )
