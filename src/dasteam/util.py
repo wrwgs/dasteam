@@ -15,6 +15,25 @@ from zoneinfo import ZoneInfo
 
 EX_USAGE = 64
 EX_UNAVAILABLE = 69  # a service the command relies on is not running or not usable
+EX_TEMPFAIL = 75  # a wait returned before its event: run the same command again
+# A sub-agent cannot end its turn to wait, and its CLI cuts a long foreground command (Claude Code
+# moves one to the background after 180 s), after which it polls. So its waits return by themselves
+# before that, saying to run them again.
+WAIT_SLICE_S = 170.0
+
+
+def wait_slice_s(agent: str | None, explicit: float | None = None) -> float:
+    """After how many seconds a blocking wait of `agent` returns to be issued again (0: never):
+    `explicit` (a `--slice` option), else `DASTEAM_WAIT_SLICE`, else `WAIT_SLICE_S` for a sub-agent
+    (`<Parent>.<name>`) and never for a member, who waits in the background."""
+    if explicit is None and os.environ.get("DASTEAM_WAIT_SLICE"):
+        try:
+            explicit = float(os.environ["DASTEAM_WAIT_SLICE"])
+        except ValueError:
+            raise UsageError("DASTEAM_WAIT_SLICE must be a number of seconds") from None
+    if explicit is not None:
+        return max(0.0, float(explicit))
+    return WAIT_SLICE_S if agent and "." in agent else 0.0
 
 AGENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*$")
 TOPIC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")

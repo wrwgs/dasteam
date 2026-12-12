@@ -19,7 +19,7 @@ from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
-from ..util import EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts
+from ..util import EX_TEMPFAIL, EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts, wait_slice_s
 from . import blocked
 from .dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
@@ -37,6 +37,14 @@ class StrictQueueParser(argparse.ArgumentParser):
 def _new_job_id() -> str:
     stamp = datetime.now(timezone.utc).strftime("%m%d-%H%M%S")
     return f"{stamp}-{uuid.uuid4().hex[:4]}"
+
+
+def _waiter(store: Any) -> str | None:
+    """Who is waiting, when known (for `wait_slice_s`); a wait needs no identity."""
+    try:
+        return _resolve_who(store, None)
+    except UsageError:
+        return None
 
 
 def _resolve_who(store: Any, explicit: str | None) -> str:
@@ -211,7 +219,11 @@ def _format_job_brief(job: dict[str, Any], *, tail_lines: int = 8) -> str:
     return "\n".join(lines)
 
 
-def _wait_for_job(store: Any, job_id: str, *, quiet: bool = False, poll_s: float = 1.0) -> tuple[int, dict[str, Any]]:
+def _wait_for_job(store: Any, job_id: str, *, quiet: bool = False, poll_s: float = 1.0,
+                  slice_s: float = 0.0) -> tuple[int, dict[str, Any]]:
+    """Block until the job ends; print its brief and return its exit code. With `slice_s`, return
+    `EX_TEMPFAIL` after that long with one line of progress and the command to run again."""
+    start = time.monotonic()
     while True:
         job = store.get_job(job_id=job_id)
         if not job:
@@ -226,6 +238,14 @@ def _wait_for_job(store: Any, job_id: str, *, quiet: bool = False, poll_s: float
             if not quiet:
                 print(_format_job_brief(job))
             return rc, job
+        if slice_s and time.monotonic() - start >= slice_s:
+            by: dict[str, int] = {}
+            for s in job["shards"]:
+                by[s["state"]] = by.get(s["state"], 0) + 1
+            print(f"{job_id} still {job['state']}: {by.get('done', 0)}/{len(job['shards'])} shards done, "
+                  f"{by.get('running', 0)} running: run `queue wait {job_id}` again (nothing else in between)",
+                  file=sys.stderr)
+            return EX_TEMPFAIL, job
         time.sleep(poll_s)
 
 
@@ -322,6 +342,9 @@ def build_parser() -> StrictQueueParser:
     pw = sub.add_parser("wait", help="wait for job completion")
     pw.add_argument("job_id")
     pw.add_argument("--quiet", action="store_true")
+    pw.add_argument("--slice", type=float, metavar="S",
+                    help="return after S seconds if still running (exit 75: run the same command again); "
+                         "default for a sub-agent, whose CLI cuts long foreground commands; 0: never")
 
     # cancel
     pc = sub.add_parser("cancel", help="request cancellation of job or shard")
@@ -487,7 +510,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             if approval == "pending":
                 _request_approval(store, queue_name, job, args.exclusive)
             if args.wait:
-                rc, final = _wait_for_job(store, jid, quiet=args.json)
+                rc, final = _wait_for_job(store, jid, quiet=args.json, slice_s=wait_slice_s(who))
                 if args.json:
                     print(json.dumps(final, indent=2))
                 return rc
@@ -557,7 +580,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             if approval == "pending":
                 _request_approval(store, queue_name, job, args.exclusive)
             if args.wait:
-                rc, final = _wait_for_job(store, jid, quiet=args.json)
+                rc, final = _wait_for_job(store, jid, quiet=args.json, slice_s=wait_slice_s(who))
                 if args.json:
                     print(json.dumps(final, indent=2))
                 return rc
@@ -641,7 +664,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "wait":
-            rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json)
+            rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json,
+                                      slice_s=wait_slice_s(_waiter(store), args.slice))
             if args.json:
                 print(json.dumps(final, indent=2))
             return rc

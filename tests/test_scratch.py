@@ -92,6 +92,20 @@ class TestScratch(unittest.TestCase):
         sess = self.store.get_session(session_id="h")
         self.assertEqual((sess["state"], sess["status"]), ("done", "[DONE] landed (kept: Hector-wip)"))
 
+    def test_retiring_keeps_by_name_or_path_and_ignores_loose_files(self) -> None:
+        self.tree("Hector-wip", "Hector-evidence", "Hector-old")
+        (self.root / "Hector-notes.json").write_text("{}", encoding="utf-8")  # a file is nobody's tree
+        rc, err = self.msg("retire", "--as", "Hector", "--keep", str(self.root / "Hector-wip") + "/", "landed")
+        self.assertEqual(rc, 64)  # the refusal gives the command that keeps everything left
+        self.assertIn('`msg retire --keep Hector-wip,Hector-evidence,Hector-old "outcome"`', err)
+        rc, err = self.msg("retire", "--as", "Hector", "--keep", "Hector-nope", "landed")
+        self.assertIn("its trees: Hector-evidence, Hector-old, Hector-wip", err)
+        (self.root / "Hector-old").rmdir()
+        self.assertEqual(self.msg("retire", "--as", "Hector", "--keep", str(self.root / "Hector-wip"),
+                                  "--keep", "Hector-evidence", "landed")[0], 0)
+        self.assertEqual(self.store.get_session(session_id="h")["status"],
+                         "[DONE] landed (kept: Hector-wip, Hector-evidence)")
+
     def test_monitor_reports_trees_that_outlived_their_owner(self) -> None:
         self.cfg.monitor["disk_alert_gib"] = 0
         mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,

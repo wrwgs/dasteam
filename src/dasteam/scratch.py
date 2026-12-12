@@ -27,10 +27,11 @@ REMINDER_MAX = 12
 
 
 def entries(root: Path) -> list[str]:
-    """The entries directly under `root` (none when it does not exist)."""
+    """The trees directly under `root`: its directories (none when it does not exist). A loose
+    file there is nobody's tree."""
     try:
         with os.scandir(root) as it:
-            return sorted(e.name for e in it if _ENTRY.fullmatch(e.name))
+            return sorted(e.name for e in it if _ENTRY.fullmatch(e.name) and e.is_dir())
     except OSError:
         return []
 

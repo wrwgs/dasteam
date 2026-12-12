@@ -25,7 +25,7 @@ from dasteam.queue.cli import build_parser as queue_parser
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
-from dasteam.util import EX_USAGE, now_ts
+from dasteam.util import EX_TEMPFAIL, EX_USAGE, WAIT_SLICE_S, now_ts, wait_slice_s
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -312,6 +312,29 @@ class TestDiscipline(unittest.TestCase):
         self.msg("standby", "Hector", session="p-sid")
         self.store.check_inbox(agent="Priam", topics=["team-t"], mode="manager")
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "p-sid"}, self.cfg))
+
+    def test_a_subagents_waits_return_in_slices_and_check_points_to_the_listener(self) -> None:
+        self.assertEqual((wait_slice_s("Hector"), wait_slice_s("Hector.scout"), wait_slice_s("Hector.scout", 0)),
+                         (0.0, WAIT_SLICE_S, 0.0))
+        with mock.patch.dict("os.environ", {"DASTEAM_WAIT_SLICE": "5"}):
+            self.assertEqual(wait_slice_s("Hector"), 5.0)
+        # msg wait: a sub-agent's returns after its slice, to be run again; a mail still ends it at once.
+        self.store.join_session(session_id="hs-sid", agent="Hector.scout", topics=["team-t"], status="scouting")
+        rc, _, err = self.msg("--as", "Hector.scout", "wait", "--slice", "0.2", session="hs-sid")
+        self.assertEqual(rc, EX_TEMPFAIL)
+        self.assertIn("run the same `msg wait` again", err)
+        # queue wait: the same, with the job's progress.
+        self.store.submit_job(job_id="j1", queue_name="default", who="Hector.scout", team="team-t", prio="medium",
+                              label="probe", manifest=single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = queue_cli(["--home", str(self.home), "wait", "j1", "--slice", "0.2"])
+        self.assertEqual(rc, EX_TEMPFAIL)
+        self.assertIn("j1 still queued: 0/1 shards done, 0 running: run `queue wait j1` again", err.getvalue())
+        # msg check with a live listener and nothing new says not to check again.
+        self.assertNotIn("do not check again", self.msg("check")[1])
+        self.store.register_listener(listener_id="l", agent="Hector", topics=["team-t"], session_id="h-sid", pid=os.getpid())
+        self.assertIn("no new mail; your listener wakes you when mail arrives: do not check again", self.msg("check")[1])
 
     def test_standby_is_the_managers_and_silences_the_idle_alert(self) -> None:
         rc, _, err = self.msg("standby", "Priam")
