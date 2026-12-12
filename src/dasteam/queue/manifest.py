@@ -436,6 +436,7 @@ def single_shard_manifest(
     pools: dict[str, int] | None = None,
     env: dict[str, str] | None = None,
     label: str = "",
+    local_only: bool = False,
 ) -> dict[str, Any]:
     cwd_p = Path(cwd).expanduser().resolve()
     if no_writes:
@@ -470,6 +471,8 @@ def single_shard_manifest(
         shard["profile"] = str(profile)
     if pools:
         shard["pools"] = dict(pools)
+    if local_only:
+        shard["remote"] = False
     if env:
         shard["env"] = dict(env)
 
@@ -653,6 +656,11 @@ def validate_manifest(
                 raise UsageError(f"shard {sid}: 'profile' must be a non-empty string")
             profile = profile.strip()
 
+        # `remote = false` keeps the shard off remote workers (e.g. timing runs over a slow mount)
+        remote = merged.get("remote", True)
+        if not isinstance(remote, bool):
+            raise UsageError(f"shard {sid}: 'remote' must be true or false")
+
         shard_env = {str(k): str(v) for k, v in top_env.items()}
         for k, v in (rsh.get("env") or {}).items():
             shard_env[str(k)] = str(v)
@@ -702,6 +710,7 @@ def validate_manifest(
             "mem_gib": mem_decl,
             "profile": profile,
             "pools": pools,
+            "remote": remote,
             "env": shard_env,
             "label": str(merged.get("label") or sid),
             "key_exact": key_exact,

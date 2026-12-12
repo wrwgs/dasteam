@@ -114,6 +114,37 @@ class TestQueueManifestAndGraph(unittest.TestCase):
         with self.assertRaises(UsageError):
             validate_manifest(big_cap, queue_cfg=QueueConfig(max_shard_mem_cap_gib=24.0), check_paths=True)
 
+    def test_remote_field_validation_and_local_only(self) -> None:
+        def shards(**fields: object) -> list[dict]:
+            norm, _ = validate_manifest(
+                {"version": 2, "workspace": str(self.ws), "shards": [{"id": "s1", "cmd": ["true"], **fields}]},
+                check_paths=True,
+            )
+            return norm["shards"]
+
+        self.assertIs(shards()[0]["remote"], True)
+        self.assertIs(shards(remote=False)[0]["remote"], False)
+        self.assertIs(shards(remote=True)[0]["remote"], True)
+        for bad in ("false", 0, 1, None):
+            with self.assertRaises(UsageError):
+                shards(remote=bad)
+        # Inherited from [defaults], as other node fields are
+        norm, _ = validate_manifest(
+            {"version": 2, "workspace": str(self.ws), "defaults": {"remote": False},
+             "shards": [{"id": "s1", "cmd": ["true"]}]},
+            check_paths=True,
+        )
+        self.assertIs(norm["shards"][0]["remote"], False)
+        # A queue.toml node carries it through compile_target
+        qt = self.ws / "queue.toml"
+        qt.write_text('[nodes.bench]\ncmd = ["true"]\nremote = false\n', encoding="utf-8")
+        m, _ = QueueGraph.load(qt).compile_target("bench", check_paths=False)
+        self.assertIs(m["shards"][0]["remote"], False)
+        # `queue submit --local-only -- CMD` builds a single shard with remote = false
+        raw = single_shard_manifest(cmd=["true"], cwd=self.ws, no_writes=True, local_only=True)
+        self.assertIs(raw["shards"][0]["remote"], False)
+        self.assertNotIn("remote", single_shard_manifest(cmd=["true"], cwd=self.ws, no_writes=True)["shards"][0])
+
     def test_queue_toml_recipes_transitive_deps_and_dynamic_generator(self) -> None:
         (self.ws / "pkg-a").mkdir()
         (self.ws / "pkg-b").mkdir()
