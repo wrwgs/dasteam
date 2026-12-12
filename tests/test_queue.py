@@ -18,6 +18,7 @@ from dasteam.queue.graph import QueueGraph
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.manifest import normalize_cmd_keys, single_shard_manifest, validate_manifest
+from dasteam.queue.runner import RunSeries
 from dasteam.queue.scheduler import (
     MEMORY_KILL_EXIT,
     TIMEOUT_EXIT,
@@ -855,6 +856,106 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             busy = [t["mem_model"] for t in ticks if t["mem_model"]["shards"] == 1]
             self.assertTrue(busy)
             self.assertEqual(set(busy[0]), {"shards", "used_gib", "peak_sum_gib", "mean_sum_gib", "mean_known", "committed_gib"})
+
+
+class TestRunSeries(unittest.TestCase):
+    def test_slots_hold_max_memory_and_cpu_cores(self) -> None:
+        s = RunSeries()
+        for i in range(1, 9):  # 0.25 s samples over 2 s, one core busy throughout
+            s.add(0.25 * i, mem_gib=0.1 * i, cpu_s=0.25 * i)
+        # the sample at 2.0 opens a third slot, of no length yet
+        self.assertEqual(s.to_json(), {"interval_s": 1.0, "mem_gib": [0.3, 0.7, 0.8], "cpu_cores": [1.0, 1.0, 0.0]})
+
+    def test_cpu_comes_from_cumulative_seconds_spread_over_slots(self) -> None:
+        s = RunSeries()
+        s.add(0.5, mem_gib=1.0, cpu_s=0.0)
+        s.add(1.5, mem_gib=2.0, cpu_s=2.0)  # 2 cores from 0.5 to 1.5: 1 s of CPU in each slot
+        s.add(1.75, mem_gib=1.5, cpu_s=1.0)  # the total dropped (a process exited): no CPU
+        self.assertEqual(s.to_json()["cpu_cores"], [1.0, round(1.0 / 0.75, 3)])
+        # per-process CPU: a process that exits does not hide what the others used
+        p = RunSeries()
+        p.add(0.5, mem_gib=1.0, cpu_s=3.0, pid_cpu_s={1: 1.0, 2: 2.0})
+        p.add(1.0, mem_gib=1.0, cpu_s=2.5, pid_cpu_s={1: 1.5, 3: 1.0})  # 2 exited, 3 started
+        self.assertEqual(p.to_json()["cpu_cores"], [4.5, 0.0])  # 3.0 s in [0, 0.5], 1.5 s in [0.5, 1.0]
+        # a sampler stall leaves no slot empty: the sample ending the gap gives its memory
+        g = RunSeries()
+        g.add(0.5, mem_gib=1.0, cpu_s=0.5)
+        g.add(3.5, mem_gib=2.0, cpu_s=3.5)
+        self.assertEqual(g.to_json(), {"interval_s": 1.0, "mem_gib": [1.0, 2.0, 2.0, 2.0], "cpu_cores": [1.0] * 4})
+
+    def test_merges_pairs_and_doubles_the_interval_at_the_cap(self) -> None:
+        s = RunSeries(interval_s=1.0, cap=4)
+        for i, mem in enumerate([1.0, 3.0, 2.0, 1.0]):  # 2 cores
+            s.add(i + 0.5, mem_gib=mem, cpu_s=2.0 * (i + 0.5))
+        self.assertEqual(s.to_json(), {"interval_s": 1.0, "mem_gib": [1.0, 3.0, 2.0, 1.0], "cpu_cores": [2.0] * 4})
+        s.add(4.5, mem_gib=0.5, cpu_s=8.0)  # 1 core from 3.5; slot 4 is past the cap of 4: pairs merge
+        self.assertEqual(s.to_json(), {"interval_s": 2.0, "mem_gib": [3.0, 2.0, 0.5], "cpu_cores": [2.0, 1.75, 1.0]})
+        long = RunSeries()
+        for i in range(1, 4 * 3600):  # an hour at 0.25 s
+            long.add(0.25 * i, mem_gib=1.0, cpu_s=0.25 * i)
+        out = long.to_json()
+        self.assertEqual(out["interval_s"], 16.0)
+        self.assertTrue(120 <= len(out["mem_gib"]) <= 240)
+        self.assertEqual(set(out["cpu_cores"][:-1]), {1.0})
+
+    def test_short_run_has_one_partial_slot_or_none(self) -> None:
+        self.assertIsNone(RunSeries().to_json())
+        s = RunSeries()
+        s.add(0.0, mem_gib=0.0, cpu_s=0.0)
+        s.add(0.4, mem_gib=0.25, cpu_s=0.2)
+        self.assertEqual(s.to_json(), {"interval_s": 1.0, "mem_gib": [0.25], "cpu_cores": [0.5]})
+
+
+class TestRunSeriesLog(unittest.TestCase):
+    def test_dispatcher_logs_the_series_and_nowhere_else(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            cfg.queues["testq"] = qcfg
+            shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.3)"],
+                     "cores": 1, "expected_s": 2.0}
+            m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
+            store = LocalStore(cfg)
+            store.submit_job(job_id="job-series", queue_name="testq", who="Alice", team="default", prio="medium",
+                             label="run", manifest=m)
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp._acquire_lock()
+            try:
+                import time
+
+                for _ in range(60):
+                    disp.tick()
+                    if store.get_job("job-series")["state"] == "done":
+                        break
+                    time.sleep(0.2)
+            finally:
+                disp._release_lock()
+            self.assertEqual(disp.series_log.path.name, "queue-testq-series.jsonl")
+            [run] = [json.loads(ln) for ln in disp.series_log.path.read_text().splitlines()]
+            self.assertEqual(
+                set(run),
+                {"t", "job", "shard", "attempt", "worker", "who", "key_exact", "key_family", "kind", "cores",
+                 "wall_s", "exit", "peak_gib", "mean_gib", "started_at", "series"},
+            )
+            spec = m["shards"][0]
+            self.assertEqual((run["job"], run["shard"], run["attempt"], run["worker"], run["who"]),
+                             ("job-series", "s", 1, None, "Alice"))
+            self.assertEqual((run["key_exact"], run["key_family"], run["kind"], run["cores"], run["exit"]),
+                             (spec["key_exact"], spec["key_family"], "task", 1, 0))
+            self.assertIsNotNone(run["started_at"])
+            series = run["series"]
+            self.assertEqual(series["interval_s"], 1.0)
+            self.assertEqual(len(series["mem_gib"]), 2)  # one full slot and a partial one
+            self.assertEqual(len(series["cpu_cores"]), 2)
+            [end] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"end"' in ln]
+            self.assertNotIn("series", end)
+            [row] = store.load_shard_history(queue_name="testq")
+            self.assertNotIn("series", row)
+            job = store.get_job("job-series")
+            self.assertFalse(any("series" in sh for sh in job["shards"]))
+            self.assertNotIn('"series"', json.dumps(job, default=str))
 
 
 class TestLiveDispatcherAndRunner(unittest.TestCase):

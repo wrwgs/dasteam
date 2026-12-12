@@ -21,8 +21,18 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   shard's memory cap; `host_floor`/`cgroup_floor`/`cgroup_psi` when non-idempotent or out of
   preemptions).
 
-The file is rotated at ROTATE_BYTES (one previous file, `.1`, is kept). Writing never fails a
-tick: an unwritable log is skipped.
+The series log `<logs>/queue-<name>-series.jsonl` has one line per finished shard run whose
+receipt carries a series, to model how each command uses resources over its run: `t`, `job`,
+`shard`, `attempt`, `worker` (null on the dispatcher's host), `who`, `key_exact`, `key_family`,
+`kind`, declared `cores`, `wall_s`, `exit`, `peak_gib`, `mean_gib`, `started_at`, and `series`:
+`interval_s` and, one value per slot of that many seconds from the start, `mem_gib` (largest
+private memory sampled in the slot) and `cpu_cores` (cores used on average in the slot; the
+last slot may be partial). The runner starts with 1 s slots and doubles the interval whenever
+the run outgrows 240 slots (`runner.RunSeries`), so a run longer than
+240 s has 120 to 240 of them.
+
+The event log is rotated at ROTATE_BYTES, the series log at SERIES_ROTATE_BYTES (one previous
+file, `.1`, is kept of each). Writing never fails a tick: an unwritable log is skipped.
 """
 
 from __future__ import annotations
@@ -33,18 +43,24 @@ from pathlib import Path
 from typing import Any
 
 ROTATE_BYTES = 64 * 1024 * 1024
+SERIES_ROTATE_BYTES = 256 * 1024 * 1024
 
 
-class QueueEventLog:
-    def __init__(self, logs_dir: Path, queue_name: str) -> None:
-        self.path = logs_dir / f"queue-{queue_name}.jsonl"
+class _JsonlLog:
+    """Appends JSON lines to `path`, keeping one previous file (`.1`) past the rotation size."""
 
-    def event(self, ev: str, t: float, **fields: Any) -> None:
-        line = json.dumps({"t": round(t, 3), "ev": ev, **fields}, separators=(",", ":"), default=str) + "\n"
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def _rotate_bytes(self) -> int:
+        raise NotImplementedError
+
+    def _append(self, record: dict[str, Any]) -> None:
+        line = json.dumps(record, separators=(",", ":"), default=str) + "\n"
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
-                if self.path.stat().st_size + len(line) > ROTATE_BYTES:
+                if self.path.stat().st_size + len(line) > self._rotate_bytes():
                     os.replace(self.path, self.path.with_name(self.path.name + ".1"))
             except FileNotFoundError:
                 pass
@@ -52,3 +68,26 @@ class QueueEventLog:
                 f.write(line)
         except OSError:
             pass
+
+
+class QueueEventLog(_JsonlLog):
+    def __init__(self, logs_dir: Path, queue_name: str) -> None:
+        super().__init__(logs_dir / f"queue-{queue_name}.jsonl")
+
+    def _rotate_bytes(self) -> int:
+        return ROTATE_BYTES
+
+    def event(self, ev: str, t: float, **fields: Any) -> None:
+        self._append({"t": round(t, 3), "ev": ev, **fields})
+
+
+class QueueSeriesLog(_JsonlLog):
+    def __init__(self, logs_dir: Path, queue_name: str) -> None:
+        super().__init__(logs_dir / f"queue-{queue_name}-series.jsonl")
+
+    def _rotate_bytes(self) -> int:
+        return SERIES_ROTATE_BYTES
+
+    def run(self, t: float, **fields: Any) -> None:
+        """One finished run (see the module docstring for its fields)."""
+        self._append({"t": round(t, 3), **fields})

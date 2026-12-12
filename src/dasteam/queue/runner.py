@@ -19,6 +19,85 @@ from ..util import atomic_write_text, now_ts
 from .scheduler import TIMEOUT_EXIT
 
 
+class RunSeries:
+    """A run's resource use over time, in at most `cap` slots of `interval_s` seconds each.
+
+    A slot holds the largest memory sampled in it and the CPU seconds used in it (a sample's CPU
+    since the one before is spread evenly over that time). When the run outgrows `cap` slots,
+    adjacent pairs merge (memory: max, CPU: summed, i.e. their mean in cores) and the interval
+    doubles, so a run of any length takes between `cap / 2` and `cap` slots. A slot no sample
+    fell in (the sampler stalled) takes the memory of the sample that ends the gap.
+    """
+
+    def __init__(self, interval_s: float = 1.0, cap: int = 240) -> None:
+        if interval_s <= 0 or cap < 2:
+            raise ValueError("RunSeries needs interval_s > 0 and cap >= 2")
+        self.interval_s = float(interval_s)
+        self.cap = int(cap)
+        self._mem: list[float] = []
+        self._cpu: list[float] = []  # CPU seconds used in each slot
+        self._last_t = 0.0  # time of the last sample, seconds since the run started
+        self._last_cpu_s = 0.0
+        self._last_pid_cpu_s: dict[int, float] | None = None
+
+    def add(self, t: float, mem_gib: float, cpu_s: float, pid_cpu_s: dict[int, float] | None = None) -> None:
+        """One sample `t` seconds into the run: private memory and cumulative CPU seconds of the
+        unit. With per-process CPU (`pid_cpu_s`) a process that exits does not hide the CPU the
+        others used since the last sample; without it, a drop of the total counts as no CPU."""
+        t = max(t, self._last_t)
+        if pid_cpu_s is not None and self._last_pid_cpu_s is not None:
+            used = sum(max(0.0, c - self._last_pid_cpu_s.get(p, 0.0)) for p, c in pid_cpu_s.items())
+        else:
+            used = max(0.0, cpu_s - self._last_cpu_s)
+        slot = int(t // self.interval_s)
+        while slot >= self.cap:
+            self._merge()
+            slot = int(t // self.interval_s)
+        while len(self._mem) <= slot:
+            self._mem.append(mem_gib)
+            self._cpu.append(0.0)
+        self._mem[slot] = max(self._mem[slot], mem_gib)
+        self._spread_cpu(self._last_t, t, used)
+        self._last_t = t
+        self._last_cpu_s = cpu_s
+        self._last_pid_cpu_s = pid_cpu_s
+
+    def _spread_cpu(self, t0: float, t1: float, used: float) -> None:
+        if used <= 0.0:
+            return
+        if t1 <= t0:
+            self._cpu[int(t1 // self.interval_s)] += used
+            return
+        rate = used / (t1 - t0)
+        slot = int(t0 // self.interval_s)
+        while True:
+            end = min(t1, (slot + 1) * self.interval_s)
+            self._cpu[slot] += rate * (end - max(t0, slot * self.interval_s))
+            if end >= t1:
+                break
+            slot += 1
+
+    def _merge(self) -> None:
+        self._mem = [max(self._mem[i : i + 2]) for i in range(0, len(self._mem), 2)]
+        self._cpu = [sum(self._cpu[i : i + 2]) for i in range(0, len(self._cpu), 2)]
+        self.interval_s *= 2.0
+
+    def to_json(self) -> dict[str, Any] | None:
+        """`{"interval_s", "mem_gib", "cpu_cores"}`, rounded; the last slot may be partial (its
+        CPU is averaged over the part sampled). None without a sample."""
+        if not self._mem:
+            return None
+        n = len(self._mem)
+        last_len = self._last_t - (n - 1) * self.interval_s
+        cores = [c / self.interval_s for c in self._cpu[:-1]]
+        cores.append(self._cpu[-1] / last_len if last_len > 0 else 0.0)
+        return {
+            "interval_s": round(self.interval_s, 3),
+            "mem_gib": [round(m, 3) for m in self._mem],
+            "cpu_cores": [round(c, 3) for c in cores],
+        }
+
+
 def _backend_from_unit(unit: dict[str, Any]) -> ContainmentBackend:
     return backend_for_unit(unit)
 
@@ -121,6 +200,7 @@ def run_attempt(token_path: str | Path) -> int:
     peak_at_s: float | None = None  # when the sampled peak was reached
     mem_gib_s = 0.0  # memory held, integrated over the run
     last_sample = start_mono
+    series = RunSeries()
     cpu_s = 0.0
     exit_code = 1
 
@@ -137,6 +217,7 @@ def run_attempt(token_path: str | Path) -> int:
             sampled = time.monotonic()
             mem_gib_s += st.mem_gib * (sampled - last_sample)
             last_sample = sampled
+            series.add(sampled - start_mono, st.mem_gib, st.cpu_s, st.pid_cpu_s)
             if st.cpu_s > cpu_s:
                 cpu_s = st.cpu_s
             if timeout_s is not None and (time.monotonic() - start_mono) >= float(timeout_s):
@@ -183,6 +264,9 @@ def run_attempt(token_path: str | Path) -> int:
             "cpu_s": round(cpu_s, 3),
             "ended_at": now_ts(),
         }
+        series_json = series.to_json()
+        if series_json is not None:
+            receipt["series"] = series_json
         atomic_write_text(receipt_path, json.dumps(receipt))
 
     return 0
