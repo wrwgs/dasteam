@@ -30,6 +30,7 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
+from .queue_cpu import QueueCpuMeter
 from .scheduler import MEMORY_KILL_EXIT, memory_short, reclaim_thrashing
 
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -126,6 +127,7 @@ class QueueWorker:
         self._cg_thrash_streak = 0
         self._last_thrash_evict_t: float = 0.0
         self._protected_prev: tuple[float, float] | None = None
+        self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
         self._stop = False
         self._wake = threading.Event()
         self._sse_thread: threading.Thread | None = None
@@ -425,6 +427,10 @@ class QueueWorker:
         self._runner_procs = [p for p in self._runner_procs if p.poll() is None]
         now = now_ts()
         metrics = self.sampler.sample(0.0)
+        # The queue's own CPU and the protected CPU, over the same interval as the host's.
+        sample_t = time.monotonic()
+        self._queue_cpu.sample(sample_t)
+        protected_busy = self._protected_busy_cores(sample_t)
         nfs = self.nfs_sampler.sample()
         throttled_cores = self._cpu_throttled_cores(now)
         refault_mib_s, scan_mib_s = self._reclaim_rates(now)
@@ -460,7 +466,7 @@ class QueueWorker:
 
         # 2. Reconcile running units: claims, receipts, runaway caps, live telemetry
         units_pub: dict[str, dict[str, Any]] = {}
-        queue_busy_cores = 0.0
+        queue_ema_cores = 0.0  # the running units' CPU EMAs summed
         for tok in list(self._units.keys()):
             entry = self._units[tok]
             claim_p = Path(entry["claim_path"])
@@ -485,6 +491,8 @@ class QueueWorker:
                     rec = json.loads(receipt_p.read_text(encoding="utf-8"))
                 except Exception:
                     rec = {"token": tok, "exit_code": 1, "wall_s": 1.0, "peak_gib": 0.0, "cpu_s": 0.0}
+                # What it used since it was last seen (all of it if it never was)
+                self._queue_cpu.add(float(rec.get("cpu_s") or 0.0) - self._cpu_used.get(tok, 0.0))
                 be.kill_unit(unit, pid=pid, pgid=pgid, grace_s=float(entry.get("reap_grace_s", 5.0)))
                 be.cleanup_unit(unit)
                 if not entry.get("shared_io"):
@@ -544,6 +552,7 @@ class QueueWorker:
                 }
                 if not entry.get("shared_io"):
                     rec["log_tail"] = _read_log_tail(log_p)
+                self._queue_cpu.add(st.cpu_s - self._cpu_used.get(tok, 0.0))
                 wreceipt_p = Path(entry["wreceipt_path"])
                 try:
                     atomic_write_text(wreceipt_p, json.dumps(rec))
@@ -579,10 +588,11 @@ class QueueWorker:
                 ema = float(entry.get("cores", 1.0))
             self._cpu_prev[tok] = (now, st.cpu_s, st.pid_cpu_s)
             self._cpu_ema[tok] = ema
-            used = self._cpu_used.get(tok)
-            self._cpu_used[tok] = st.cpu_s if used is None else used + delta_cpu
+            seen = self._cpu_used.get(tok)
+            self._cpu_used[tok] = st.cpu_s if seen is None else seen + delta_cpu
+            self._queue_cpu.add(self._cpu_used[tok] - (seen or 0.0))
             if st.alive:
-                queue_busy_cores += ema
+                queue_ema_cores += ema
 
             units_pub[tok] = {
                 "job_id": entry["job_id"],
@@ -623,7 +633,10 @@ class QueueWorker:
 
         # 4. Compute worker host/cgroup capacity, backpressure, and memory pressure signal
         total_busy_cores = (metrics.cpu_busy_pct / 100.0) * metrics.cores_effective
-        protected_busy = self._protected_busy_cores(now)
+        # The queue's own CPU over the host sample's interval, units that ended in it included
+        # (before there is an interval, the running units' rates).
+        queue_busy = self._queue_cpu.busy_cores()
+        queue_busy_cores = queue_ema_cores if queue_busy is None else queue_busy
         outside_busy = max(0.0, total_busy_cores - queue_busy_cores - protected_busy)
         cpu_budget = max(1.0, self.qcfg.target_cpu * metrics.cores_effective - outside_busy)
         if self.qcfg.cpu_limit_cores is not None and self.qcfg.cpu_limit_cores > 0:

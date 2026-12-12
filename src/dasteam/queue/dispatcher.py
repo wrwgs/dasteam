@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import selectors
 import signal
 import socket
 import subprocess
@@ -19,6 +20,7 @@ from .checks import result_hints
 from .delivered import LOCAL as DELIVERED_LOCAL
 from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import QueueEventLog, QueueSeriesLog
+from .queue_cpu import QueueCpuMeter
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
 from ..platform.metrics import HostSampler, NfsSampler, boot_id, linux_mem_breakdown, named_tree_private_gib, process_table
@@ -70,6 +72,9 @@ RESULT_BATCH_S = 300.0
 
 # Below this many cores (EMA) a running shard counts as idle: no progress, whatever it waits on.
 STALL_CORES = 0.02
+
+# `queue serve` rests at least this long between ticks, also when shards end sooner after one.
+MIN_REST_S = 0.5
 
 
 def _nfs_fields(rec: dict[str, Any]) -> dict[str, Any]:
@@ -140,7 +145,9 @@ class Dispatcher:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None
         self._live_units: dict[tuple[str, str], dict[str, Any]] = {}
-        self._runner_procs: list[subprocess.Popen[Any]] = []
+        # Runners this dispatcher started -> the read end of each one's exit pipe, until it is
+        # found at its end (see `_rest`).
+        self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         self._live_cpu_prev: dict[tuple[str, str], tuple[float, float, dict[int, float] | None]] = {}
         self._live_cpu_ema: dict[tuple[str, str], float] = {}
         # CPU seconds each local running shard has used so far, summed from the per-tick deltas
@@ -163,6 +170,7 @@ class Dispatcher:
         self._thrash_streak = 0
         self._stop = False
         self._protected_prev: tuple[float, float] | None = None  # (time, protected_cpu_s)
+        self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
 
     def _protected_busy_cores(self, now: float) -> float:
         """Cores used since the last tick by processes the kernel prefers to the shards."""
@@ -240,6 +248,31 @@ class Dispatcher:
             },
         )
 
+    def _reap_runners(self) -> None:
+        """Forget runners that exited (reaping them), closing their exit pipes."""
+        for p, exit_fd in list(self._runner_procs.items()):
+            if p.poll() is not None:
+                if exit_fd is not None:
+                    os.close(exit_fd)
+                del self._runner_procs[p]
+
+    def _rest(self, interval_s: float) -> None:
+        """Wait for the next tick: `interval_s`, or only `MIN_REST_S` once a runner this
+        dispatcher started exits, so the shards that can take a finished one's place start
+        without waiting out the interval. A runner exits right after writing its receipt; it
+        holds the only write end of its exit pipe, so the read end then reads end-of-file."""
+        start = time.monotonic()
+        with selectors.DefaultSelector() as sel:
+            for p, exit_fd in self._runner_procs.items():
+                if exit_fd is not None:
+                    sel.register(exit_fd, selectors.EVENT_READ, p)
+            ended = sel.select(max(MIN_REST_S, interval_s))
+        for key, _ in ended:  # each runner's end wakes the dispatcher once
+            os.close(key.fd)
+            self._runner_procs[key.data] = None
+        if ended:
+            time.sleep(max(0.0, MIN_REST_S - (time.monotonic() - start)))
+
     def _release_lock(self) -> None:
         for p in self._runner_procs:
             if p.poll() is None:
@@ -247,6 +280,9 @@ class Dispatcher:
                     p.wait(timeout=1.0)
                 except subprocess.TimeoutExpired:
                     pass
+        for exit_fd in self._runner_procs.values():
+            if exit_fd is not None:
+                os.close(exit_fd)
         self._runner_procs.clear()
         try:
             self.store.delete_queue_meta(self.queue_name, "dispatcher_lease")
@@ -412,16 +448,25 @@ class Dispatcher:
         if pkg_src not in pp_parts:
             spawn_env["PYTHONPATH"] = os.pathsep.join([pkg_src, *pp_parts]) if pp_parts else pkg_src
 
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=spawn_env,
-            start_new_session=True,
-            close_fds=True,
-        )
-        self._runner_procs.append(proc)
+        # The runner keeps the write end of its exit pipe open until it exits (see `_rest`).
+        exit_r, exit_w = os.pipe()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=spawn_env,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(exit_w,),
+            )
+        except BaseException:
+            os.close(exit_r)
+            raise
+        finally:
+            os.close(exit_w)
+        self._runner_procs[proc] = exit_r
 
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
@@ -668,10 +713,14 @@ class Dispatcher:
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
         # Reap finished runner wrapper handles to avoid zombie PIDs / ResourceWarnings
-        self._runner_procs = [p for p in self._runner_procs if p.poll() is None]
+        self._reap_runners()
         now = now_ts()
         self._write_lease()
         metrics = self.sampler.sample(0.0)
+        # The queue's own CPU and the protected CPU, over the same interval as the host's.
+        sample_t = time.monotonic()
+        self._queue_cpu.sample(sample_t)
+        protected_busy = self._protected_busy_cores(sample_t)
         nfs = self.nfs_sampler.sample()
         history = History(self.store.load_shard_history(queue_name=self.queue_name))
         accounts = Accounts.from_dict(self.store.get_queue_meta(self.queue_name, "accounts"))
@@ -698,7 +747,7 @@ class Dispatcher:
                     next_kills.setdefault(wname, set()).add(str(ktok))
 
         running_views: list[RunningShardView] = []
-        queue_busy_cores = 0.0  # local host shards only
+        queue_ema_cores = 0.0  # local host shards only: their CPU EMAs summed
         job_cpu_cores: dict[str, float] = {}
         stalled: list[dict[str, Any]] = []  # running shards using next to no CPU, for the monitor
         job_mem_gib: dict[str, float] = {}  # current private memory of each job's running shards
@@ -1120,6 +1169,8 @@ class Dispatcher:
                     unit_oom = bool(rec.get("unit_oom", False))
                     oom_killed = bool(rec.get("oom_killed", False))
                     mean_cores = cpu_s / wall_s if wall_s > 0 else 0.0
+                    # What it used since it was last seen (all of it if it never was)
+                    self._queue_cpu.add(cpu_s - self._live_cpu_used.get(key, 0.0))
                     self._add_credit(credits, DELIVERED_LOCAL, self._credit.end(
                         key, worker=DELIVERED_LOCAL, now=min(now, float(sh.get("started_at") or now) + wall_s),
                         cpu_s=cpu_s, success=rc == 0 and not (cancel_all or sid in cancel_shards),
@@ -1313,9 +1364,10 @@ class Dispatcher:
                     ema = history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
                 self._live_cpu_prev[key] = (now, st.cpu_s, st.pid_cpu_s)
                 self._live_cpu_ema[key] = ema
-                used = self._live_cpu_used.get(key)
-                used = st.cpu_s if used is None else used + delta_cpu
+                seen = self._live_cpu_used.get(key)
+                used = st.cpu_s if seen is None else seen + delta_cpu
                 self._live_cpu_used[key] = used
+                self._queue_cpu.add(used - (seen or 0.0))
                 self._add_credit(credits, DELIVERED_LOCAL, self._credit.observe(
                     key, worker=DELIVERED_LOCAL, now=now, cpu_s=used, **self._standards(history, spec),
                 ))
@@ -1340,12 +1392,12 @@ class Dispatcher:
                     counted_cores = max(ema, expected_cores)
                 else:
                     counted_cores = ema
-                queue_busy_cores += ema
+                queue_ema_cores += ema
                 job_cpu_cores[job["id"]] = job_cpu_cores.get(job["id"], 0.0) + ema
 
                 # Debit fair-share accounts (with overrun penalty after ramp)
                 overrun = max(1.0, ema / max(0.5, float(spec["cores"]))) if elapsed >= self.qcfg.ramp_s else 1.0
-                dt_debit = min(10.0, max(1.0, now - prev[0])) if prev else 5.0
+                dt_debit = min(10.0, max(0.0, now - prev[0])) if prev else 5.0
                 accounts.debit(
                     team=job.get("team", "default"),
                     prio=effective_prio(job),
@@ -1692,9 +1744,12 @@ class Dispatcher:
 
         # 3. Run pure 4-stage planner across local host + online remote workers and launch admitted shards
         total_busy_cores = (metrics.cpu_busy_pct / 100.0) * metrics.cores_effective
+        # The queue's own CPU over the host sample's interval, shards that ended in it included
+        # (before there is an interval, the running shards' rates).
+        queue_busy = self._queue_cpu.busy_cores()
+        queue_busy_cores = queue_ema_cores if queue_busy is None else queue_busy
         # CPU used beside the queue is left free, except what the kernel already gives priority
         # over the shards (the agents, under cgroup weights): they get it back under contention.
-        protected_busy = self._protected_busy_cores(now)
         outside_busy = max(0.0, total_busy_cores - queue_busy_cores - protected_busy)
         local_running = [r for r in running_views if r.worker is None]
         queue_priv = self.containment.queue_mem_priv_gib()
@@ -1992,7 +2047,7 @@ class Dispatcher:
                     return 0
                 if drain and summary["running_shards"] == 0:
                     return 0
-                time.sleep(max(0.5, interval_s))
+                self._rest(interval_s)
             return 0
         finally:
             try:

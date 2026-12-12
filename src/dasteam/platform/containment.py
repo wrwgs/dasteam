@@ -94,6 +94,11 @@ class ContainmentBackend:
         """Cumulative CPU seconds throttled by `cpu.max` on this queue's cgroup, or None."""
         return None
 
+    def queue_cpu_s(self) -> float | None:
+        """Cumulative CPU seconds used by all this queue's shards, ended ones included, or None
+        where the backend does not account them together."""
+        return None
+
     def unit_oom_events(self, unit: dict[str, Any]) -> tuple[bool, bool]:
         """Return `(unit_oom, oom_killed)` read from cgroup `memory.events` before cleanup:
         `unit_oom` is True if this unit's own `memory.max` fired (`oom > 0`); `oom_killed` is
@@ -279,6 +284,16 @@ class CgroupV2Backend(ContainmentBackend):
         try:
             for ln in (self.root / "cpu.stat").read_text(encoding="utf-8").splitlines():
                 if ln.startswith("throttled_usec "):
+                    return int(ln.split()[1]) / 1_000_000.0
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def queue_cpu_s(self) -> float | None:
+        """The queue cgroup's `usage_usec`: a shard cgroup's usage stays in it after removal."""
+        try:
+            for ln in (self.root / "cpu.stat").read_text(encoding="utf-8").splitlines():
+                if ln.startswith("usage_usec "):
                     return int(ln.split()[1]) / 1_000_000.0
         except (OSError, ValueError):
             pass
