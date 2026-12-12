@@ -4,12 +4,15 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `tick`: every dispatcher tick: CPU (budget, used by the queue, busy in total, beside the queue,
   of that protected by the kernel), memory (available, headroom, queue private usage, room under
   the queue's limit, statistical room clamped/unclamped, typical + quadrature tail commitment,
-  cgroup PSI and host/cgroup memory breakdown), swap-out, running and waiting shards with wait
+  cgroup PSI and host/cgroup memory breakdown; `mem_model`, here and per worker: what admission
+  assumed of that machine's running shards, see `scheduler.mem_model_summary`), swap-out, running and waiting shards with wait
   reasons, and any aged hold with its shadow time.
 - `start`: a shard attempt started: cores declared and learned, typical/bound memory and cap,
+  the command's measured mean memory (`mean_gib`, null when unknown),
   expected seconds, wait time, containment backend.
 - `end`: a shard attempt ended with a receipt: state, exit code, wall and CPU seconds, mean
-  cores, peak memory, oom_killed flag, set against what was expected and reserved.
+  cores, peak and time-averaged (`mean_gib`) memory, when the peak was reached (`peak_at_s`),
+  oom_killed flag, set against what was expected and reserved.
 - `preempt`: a running shard evicted by aggregate memory pressure (`host_floor`, `cgroup_floor`,
   `cgroup_psi`, or `cgroup_oom`) and re-queued cleanly (`requeued: true`, idempotent shards).
 - `wait`: a waiting shard's reason changed (`old` -> `new`, `old` null when it starts waiting);

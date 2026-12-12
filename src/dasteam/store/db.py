@@ -36,7 +36,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -139,6 +139,7 @@ CREATE TABLE IF NOT EXISTS shard_history (
     key_exact   TEXT NOT NULL,
     key_family  TEXT NOT NULL,
     anon_gib    REAL NOT NULL,
+    mean_gib    REAL,
     mean_cores  REAL NOT NULL,
     wall_s      REAL NOT NULL,
     exit_code   INTEGER NOT NULL,
@@ -515,7 +516,9 @@ class LocalStore:
         adds the `quiet_members` and `queue_held_results` tables (created by the schema script) and
         the recipient delivery `skip` (a broadcast that passes a low-traffic member by); version 19
         adds `sessions.parent_session` (the parent session that started a sub-agent; unknown for
-        older rows) and the `status_history` and `wip_limits` tables (created by the schema script).
+        older rows) and the `status_history` and `wip_limits` tables (created by the schema script);
+        version 20 adds `shard_history.mean_gib` (a run's memory averaged over its time; unknown
+        for older rows).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -571,6 +574,9 @@ class LocalStore:
                 conn.execute("ALTER TABLE alerts ADD COLUMN owner TEXT")
             if "items" not in acols:  # version 15
                 conn.execute("ALTER TABLE alerts ADD COLUMN items TEXT")
+            hcols = {r[1] for r in conn.execute("PRAGMA table_info(shard_history)").fetchall()}
+            if "mean_gib" not in hcols:  # version 20
+                conn.execute("ALTER TABLE shard_history ADD COLUMN mean_gib REAL")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -3605,16 +3611,19 @@ class LocalStore:
         wall_s: float,
         exit_code: int,
         recorded_at: float | None = None,
+        mean_gib: float | None = None,
     ) -> None:
         ts = recorded_at if recorded_at is not None else now_ts()
         with self._tx(write=True) as conn:
             conn.execute(
                 """
                 INSERT INTO shard_history(
-                    queue_name, key_exact, key_family, anon_gib, mean_cores, wall_s, exit_code, recorded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    queue_name, key_exact, key_family, anon_gib, mean_cores, wall_s, exit_code, recorded_at,
+                    mean_gib
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts),
+                (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts,
+                 None if mean_gib is None else float(mean_gib)),
             )
 
     def load_shard_history(

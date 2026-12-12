@@ -113,7 +113,8 @@ max_shard_mem_cap_gib = 24.0
                                # admission keeps within it; shards never swap; sets memory.high cushion
 # cpu_limit_cores = 20.0       # hard kernel CPU quota (`cpu.max`) for all shards together; caps cpu_budget too
 # mem_cgroup_reserve_gib = 2.0 # cushion below mem_limit_gib for memory.high and admission
-# mem_pending_factor = 1.0     # uncommitted typical-growth multiplier (<1.0 under cgroup preemption)
+# mem_pending_factor = 1.0     # uncommitted typical-growth multiplier (<1.0 under cgroup preemption); only for
+                               # commands without a measured mean memory (3 runs), which reserve that mean instead
 # mem_tail_k = 1.25            # quadrature tail multiplier in statistical memory admission
 # max_starts_per_tick = 4      # stagger cap on new shards launched per tick (0 = unlimited)
 # max_preemptions = 3          # re-queue budget for idempotent shards evicted under memory pressure

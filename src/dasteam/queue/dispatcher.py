@@ -37,6 +37,7 @@ from .scheduler import (
     memory_short,
     pick_memory_victim,
     plan,
+    mem_model_summary,
     reclaim_thrashing,
     shard_mem_cap_gib,
 )
@@ -385,6 +386,7 @@ class Dispatcher:
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
             team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
             need_cores=round(cand.need_cores, 2), typical_gib=round(cand.typical_gib, 2),
+            mean_gib=cand.mean_gib,
             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
             backend=self.containment.name,
@@ -467,6 +469,7 @@ class Dispatcher:
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
             team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
             need_cores=round(cand.need_cores, 2), typical_gib=round(cand.typical_gib, 2),
+            mean_gib=cand.mean_gib,
             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
             backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
@@ -681,6 +684,7 @@ class Dispatcher:
                     typical_gib, bound_gib, _ = history.shard_mem_profile_gib(spec)
                     peak_gib = history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0]
                     cap_gib = shard_mem_cap_gib(peak_gib, spec.get("mem_cap_gib"), self.qcfg)
+                mean_gib = history.mem_mean_gib(spec["key_exact"], spec["key_family"])
 
                 sh_host = str(sh.get("attempt_host") or "")
                 if sh_host.startswith(REMOTE_HOST_PREFIX):
@@ -799,6 +803,7 @@ class Dispatcher:
                             key_exact=spec["key_exact"],
                             key_family=spec["key_family"],
                             anon_gib=peak_gib,
+                            mean_gib=rec.get("mean_gib"),
                             mean_cores=mean_cores,
                             wall_s=wall_s,
                             exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
@@ -810,6 +815,7 @@ class Dispatcher:
                             "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                             state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
                             mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
+                            mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             backend=str((wstate or {}).get("containment") or "remote"),
                         )
@@ -903,6 +909,7 @@ class Dispatcher:
                                 pools=dict(spec.get("pools") or {}),
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
+                                mean_gib=mean_gib,
                                 mem_gib=r_mem,
                                 counted_cores=counted_cores,
                                 started_at=started_at,
@@ -939,6 +946,7 @@ class Dispatcher:
                                 pools=dict(spec.get("pools") or {}),
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
+                                mean_gib=mean_gib,
                                 mem_gib=0.0,
                                 counted_cores=expected_cores,
                                 started_at=started_at,
@@ -999,6 +1007,7 @@ class Dispatcher:
                                 pools=dict(spec.get("pools") or {}),
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
+                                mean_gib=mean_gib,
                                 mem_gib=float(sh.get("peak_gib") or 0.0),
                                 counted_cores=expected_cores,
                                 started_at=started_at,
@@ -1094,6 +1103,7 @@ class Dispatcher:
                         key_exact=spec["key_exact"],
                         key_family=spec["key_family"],
                         anon_gib=peak_gib,
+                        mean_gib=rec.get("mean_gib"),
                         mean_cores=mean_cores,
                         wall_s=wall_s,
                         exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
@@ -1105,6 +1115,7 @@ class Dispatcher:
                         "end", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                         state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
                         mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
+                        mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         backend=unit.get("backend", "posix"),
                     )
@@ -1269,6 +1280,7 @@ class Dispatcher:
                         pools=dict(spec.get("pools") or {}),
                         bound_gib=bound_gib,
                         typical_gib=typical_gib,
+                        mean_gib=mean_gib,
                         mem_gib=st.mem_gib,
                         counted_cores=counted_cores,
                         started_at=started_at,
@@ -1744,6 +1756,7 @@ class Dispatcher:
                 "accepts": wstate.get("accepts") or ["task"],
                 "containment": wstate.get("containment"),
                 "backpressure": wstate.get("backpressure"),
+                "mem_model": mem_model_summary(w_running, self.qcfg),
             }
 
         tick_ev: dict[str, Any] = {
@@ -1766,6 +1779,7 @@ class Dispatcher:
             "mem_room_raw_gib": plan_res.mem_room_raw_gib,
             "committed_typ_gib": plan_res.committed_typ_gib,
             "committed_tail_gib": plan_res.committed_tail_gib,
+            "mem_model": mem_model_summary([r for r in running_views if r.worker is None], self.qcfg),
             "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
             "aged_hold": list(plan_res.aged_hold_for) if plan_res.aged_hold_for else None,
             "shadow_s": plan_res.shadow_s,

@@ -146,6 +146,18 @@ class History:
             return typical, upper, "global-dist"
         return 2.0, 4.0, "cold-default"
 
+    def mem_mean_gib(self, key_exact: str, key_family: str) -> float | None:
+        """The memory a run of this command holds averaged over its time (median of the recent
+        runs that measured it, 3 or more), or None. A command at its peak only briefly has a
+        mean far below it; a steady one has a mean close to it."""
+        rows = [r for r in self._by_exact.get(key_exact, []) if self._valid_mem_row(r)][-20:]
+        if not rows:
+            rows = [r for r in self._by_family.get(key_family, []) if self._valid_mem_row(r)][-20:]
+        means = [float(r["mean_gib"]) for r in rows if r.get("mean_gib") is not None]
+        if len(means) < 3:
+            return None
+        return max(0.05, round(float(statistics.median(means)), 3))
+
     def shard_mem_profile_gib(self, spec: dict[str, Any]) -> tuple[float, float, str]:
         """Return (typical_gib, upper_gib, source_tag) for a shard, honoring declared `mem_gib`
         when it is lower than a noisy family/cold estimate."""
@@ -306,12 +318,18 @@ def shard_mem_cap_gib(peak_gib: float, override_gib: float | None, cfg: QueueCon
 
 
 def committed_mem_gib(
-    items: list[tuple[float, float, float]],
+    items: list[tuple[float, ...]],
     *,
     pending_factor: float = 1.0,
     tail_k: float = 1.25,
 ) -> tuple[float, float, float]:
-    """Statistical uncommitted memory reservation for a set of shards `(mem_gib, typical_gib, bound_gib)`.
+    """Statistical uncommitted memory reservation for a set of shards `(mem_gib, typical_gib, bound_gib)`
+    or `(mem_gib, typical_gib, bound_gib, mean_gib)`.
+
+    What the shards are expected to hold together is the sum of what each holds on average over
+    its run. With a measured `mean_gib` that is the level expected (growth `mean - mem` adds
+    linearly) and the distance from it to the bound is tail. Without one the mean is estimated
+    from the typical peak, as below.
 
     Uncommitted expected growth (`typical - mem`) adds linearly scaled by `pending_factor`
     (peak-to-mean concurrency duty cycle; `1.0` = simultaneous peaks, `< 1.0` under cgroups +
@@ -326,15 +344,41 @@ def committed_mem_gib(
     linear = 0.0
     typ_sum = 0.0
     tail_sq = 0.0
-    for mem, typical, bound in items:
+    for item in items:
+        mem, typical, bound = item[0], item[1], item[2]
+        mean = item[3] if len(item) > 3 else None
         eff_bound = max(bound, typical)
         linear += max(0.0, eff_bound - mem)
-        typ_sum += pf * max(0.0, typical - mem)
-        tail = max(0.0, eff_bound - max(mem, typical))
+        if mean is not None:
+            level = min(float(mean), eff_bound)
+            typ_sum += max(0.0, level - mem)
+        else:
+            level = typical
+            typ_sum += pf * max(0.0, typical - mem)
+        tail = max(0.0, eff_bound - max(mem, level))
         tail_sq += tail * tail
     quad = typ_sum + tk * math.sqrt(tail_sq)
     total = min(linear, quad)
     return total, typ_sum, max(0.0, total - typ_sum)
+
+
+def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> dict[str, Any]:
+    """What admission assumed about `running` (one machine's shards), for the event log, to set
+    against the memory actually in use: `used_gib` now, `peak_sum_gib` if all were at their
+    typical peak at once, `mean_sum_gib` over the `mean_known` shards with a measured mean, and
+    the reservation for growth (`committed_gib`)."""
+    committed, _, _ = committed_mem_gib(
+        [r.mem_item for r in running], pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
+    )
+    known = [r for r in running if r.mean_gib is not None]
+    return {
+        "shards": len(running),
+        "used_gib": round(sum(r.mem_gib for r in running), 2),
+        "peak_sum_gib": round(sum(r.eff_typical_gib for r in running), 2),
+        "mean_sum_gib": round(sum(min(float(r.mean_gib), r.bound_gib) for r in known), 2),
+        "mean_known": len(known),
+        "committed_gib": round(committed, 2),
+    }
 
 
 def memory_short(headroom_gib: float, queue_mem_room_gib: float | None, cfg: QueueConfig) -> bool:
@@ -409,12 +453,18 @@ class RunningShardView:
     typical_gib: float | None = None
     idempotent: bool = False
     worker: str | None = None
+    mean_gib: float | None = None  # measured time-averaged memory of this command, if known
 
     @property
     def eff_typical_gib(self) -> float:
         if self.typical_gib is None:
             return self.bound_gib
         return min(self.typical_gib, self.bound_gib)
+
+    @property
+    def mem_item(self) -> tuple[float, ...]:
+        """This shard for `committed_mem_gib`."""
+        return (self.mem_gib, self.eff_typical_gib, self.bound_gib, self.mean_gib)
 
     def remaining_s(self, now: float) -> float:
         """The time it is expected to run still. One already past its expected time is taken to
@@ -442,6 +492,12 @@ class CandidateShard:
     peak_gib: float = 0.0
     typical_gib: float = 0.0
     worker: str | None = None
+    mean_gib: float | None = None  # measured time-averaged memory of this command, if known
+
+    @property
+    def mem_item(self) -> tuple[float, ...]:
+        """This shard, not yet started, for `committed_mem_gib`."""
+        return (0.0, self.typical_gib, self.bound_gib, self.mean_gib)
 
 
 @dataclass
@@ -497,7 +553,7 @@ def _check_admission(
     *,
     cpu_avail: float,
     avail_room_gib: float,
-    active_mem_items: list[tuple[float, float, float]],
+    active_mem_items: list[tuple[float, ...]],
     active_writes: list[list[str]],
     running_pools: dict[str, int],
     total_running_count: int,
@@ -513,7 +569,7 @@ def _check_admission(
                 return "writes"
     w_count = total_running_count if worker_running_count is None else worker_running_count
     new_committed, _, _ = committed_mem_gib(
-        [*active_mem_items, (0.0, cand.typical_gib, cand.bound_gib)],
+        [*active_mem_items, cand.mem_item],
         pending_factor=cfg.mem_pending_factor,
         tail_k=cfg.mem_tail_k,
     )
@@ -536,7 +592,7 @@ def _fits_beside(
     *,
     cpu_avail: float,
     avail_room_gib: float,
-    active_mem_items: list[tuple[float, float, float]],
+    active_mem_items: list[tuple[float, ...]],
     running_pools: dict[str, int],
     total_running_count: int,
     cfg: QueueConfig,
@@ -548,8 +604,8 @@ def _fits_beside(
     both_committed, _, _ = committed_mem_gib(
         [
             *active_mem_items,
-            (0.0, cand.typical_gib, cand.bound_gib),
-            (0.0, held.typical_gib, held.bound_gib),
+            cand.mem_item,
+            held.mem_item,
         ],
         pending_factor=cfg.mem_pending_factor,
         tail_k=cfg.mem_tail_k,
@@ -578,9 +634,9 @@ def _shadow_time(
     held_writes = held.spec.get("writes") or []
     cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
     for i, r in enumerate(pending):
-        rem_items = [(p.mem_gib, p.eff_typical_gib, p.bound_gib) for p in pending[i:]]
+        rem_items = [p.mem_item for p in pending[i:]]
         need_committed, _, _ = committed_mem_gib(
-            [*rem_items, (0.0, held.typical_gib, held.bound_gib)],
+            [*rem_items, held.mem_item],
             pending_factor=cfg.mem_pending_factor,
             tail_k=cfg.mem_tail_k,
         )
@@ -635,7 +691,7 @@ class _WorkerState:
     cpu_avail_raw: float
     cpu_avail: float
     avail_room_gib: float
-    active_mem_items: list[tuple[float, float, float]]
+    active_mem_items: list[tuple[float, ...]]
     running: list[RunningShardView]
     running_count: int
     backpressure: str | None
@@ -656,7 +712,7 @@ def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueCon
     cpu_after = max(0.0, ws.cpu_avail - cand.need_cores)
     cpu_ratio = cpu_after / max(1.0, ws.cpu_budget)
     new_comm, _, _ = committed_mem_gib(
-        [*ws.active_mem_items, (0.0, cand.typical_gib, cand.bound_gib)],
+        [*ws.active_mem_items, cand.mem_item],
         pending_factor=cfg.mem_pending_factor,
         tail_k=cfg.mem_tail_k,
     )
@@ -709,7 +765,7 @@ def plan(
                 cpu_avail_raw=cpu_avail_raw,
                 cpu_avail=max(0.0, cpu_avail_raw),
                 avail_room_gib=avail_room,
-                active_mem_items=[(r.mem_gib, r.eff_typical_gib, r.bound_gib) for r in running],
+                active_mem_items=[r.mem_item for r in running],
                 running=list(running),
                 running_count=len(running),
                 backpressure=None,
@@ -731,7 +787,7 @@ def plan(
                     cpu_avail_raw=c_avail_raw,
                     cpu_avail=max(0.0, c_avail_raw),
                     avail_room_gib=float(w.avail_room_gib),
-                    active_mem_items=[(r.mem_gib, r.eff_typical_gib, r.bound_gib) for r in w.running],
+                    active_mem_items=[r.mem_item for r in w.running],
                     running=list(w.running),
                     running_count=len(w.running),
                     backpressure=w.backpressure,
@@ -793,6 +849,7 @@ def plan(
                     bound_gib=bound,
                     typical_gib=typical,
                     peak_gib=history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0],
+                    mean_gib=history.mem_mean_gib(spec["key_exact"], spec["key_family"]),
                     need_cores=need_cores,
                     expected_s=exp_s,
                 )
@@ -909,7 +966,7 @@ def plan(
         c.worker = w.name
         res.starts.append(c)
         w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
-        w.active_mem_items.append((0.0, c.typical_gib, c.bound_gib))
+        w.active_mem_items.append(c.mem_item)
         w.running_count += 1
         w.starts += 1
         if c.spec.get("writes"):
