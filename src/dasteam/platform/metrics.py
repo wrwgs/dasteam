@@ -513,12 +513,22 @@ class HostSampler:
 
 MOUNTSTATS_PATH = Path("/proc/self/mountstats")
 NFS_FSTYPES = frozenset({"nfs", "nfs4"})
-# Op groups summarized per mount: the metadata ops a process start or `git status` waits on, and data I/O.
-NFS_OP_GROUPS: dict[str, tuple[str, ...]] = {
-    "meta": ("GETATTR", "LOOKUP", "ACCESS"),
-    "read": ("READ",),
-    "write": ("WRITE",),
-}
+# Op groups summarized per mount, in output order: `read` and `write` are the data transfer ops
+# (`NFS_DATA_OPS`); `meta` is every other op except `NFS_UNGROUPED_OPS`, i.e. the namespace,
+# attribute, open/close and session ops a process start or `git status` waits on. Defined by
+# complement because op names differ across NFS v3, v4 and v4.2 (OPEN_NOATTR, LOOKUPP, ...).
+NFS_OP_GROUPS: tuple[str, ...] = ("meta", "read", "write")
+NFS_DATA_OPS: dict[str, str] = {"READ": "read", "READ_PLUS": "read", "WRITE": "write", "COMMIT": "write"}
+NFS_UNGROUPED_OPS = frozenset({"NULL"})  # the no-op ping, not work any process waits on
+
+
+def nfs_op_group(op: str) -> str | None:
+    """The `NFS_OP_GROUPS` group an NFS client op counts toward, or None for an ungrouped op."""
+    if op in NFS_UNGROUPED_OPS:
+        return None
+    return NFS_DATA_OPS.get(op, "meta")
+
+
 # Per-op counter columns kept: ops trans timeouts bytes_sent bytes_recv queue_ms rtt_ms execute_ms
 _NFS_COLS = 8
 _NFS_OPS, _NFS_RTT, _NFS_EXEC = 0, 6, 7
@@ -596,7 +606,7 @@ def _nfs_op_deltas(
 
 def nfs_interval_summary(prev: NfsCounters, cur: NfsCounters, dt_s: float) -> dict[str, dict[str, Any]] | None:
     """NFS client activity between two snapshots, per mount point: `ops_s` (all ops per second)
-    and, for each group of `NFS_OP_GROUPS` with ops in the interval, `{ops_s, rtt_ms, exec_ms}`:
+    and, for each group of `NFS_OP_GROUPS` (`nfs_op_group`) with ops in the interval, `{ops_s, rtt_ms, exec_ms}`:
     its ops per second and the mean round-trip and execute (queue + round trip: what the
     calling process waits) milliseconds per op. Mounts new since `prev`, whose counters went
     backwards, or without ops in the interval are skipped; None when none is left."""
@@ -613,15 +623,19 @@ def nfs_interval_summary(prev: NfsCounters, cur: NfsCounters, dt_s: float) -> di
         if total <= 0:
             continue
         entry: dict[str, Any] = {"ops_s": round(total / dt_s, 2)}
-        for group, names in NFS_OP_GROUPS.items():
-            n = sum(d[o][_NFS_OPS] for o in names if o in d)
+        sums: dict[str, list[int]] = {}  # group -> [ops, rtt_ms, execute_ms]
+        for op, v in d.items():
+            group = nfs_op_group(op)
+            if group is not None:
+                acc = sums.setdefault(group, [0, 0, 0])
+                acc[0] += v[_NFS_OPS]
+                acc[1] += v[_NFS_RTT]
+                acc[2] += v[_NFS_EXEC]
+        for group in NFS_OP_GROUPS:
+            n, rtt, exe = sums.get(group, (0, 0, 0))
             if n <= 0:
                 continue
-            entry[group] = {
-                "ops_s": round(n / dt_s, 2),
-                "rtt_ms": round(sum(d[o][_NFS_RTT] for o in names if o in d) / n, 2),
-                "exec_ms": round(sum(d[o][_NFS_EXEC] for o in names if o in d) / n, 2),
-            }
+            entry[group] = {"ops_s": round(n / dt_s, 2), "rtt_ms": round(rtt / n, 2), "exec_ms": round(exe / n, 2)}
         out[mp] = entry
     return out or None
 
