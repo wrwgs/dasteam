@@ -56,10 +56,30 @@ described in the project skill; this page is the model and who decides.
 ## Keeping it moving
 
 - Run composition and measurement with separate operators when one is the
-  bottleneck (see the queue skill, "Trains").
+  bottleneck (see "Queue rules for a train").
 - Before assigning new work that will board, look at what is already waiting:
   if the tree is the bottleneck, free capacity goes to open ports and conflicts
   first.
 - Give a fix that holds a train a deadline and a named fallback owner. If the
   precise fix does not converge, land the conservative one (the behaviour of
   the reference head) and make the improvement its own later change.
+
+## Queue rules for a train
+
+A train is a set of queue jobs on one tree.
+
+- **Snapshot the tree per departure.** Jobs of one departure run against a
+  fixed commit in their own scratch tree, never against a tree someone is still
+  composing. The report names that commit.
+- **Separate composing from measuring.** One operator applies changes and runs
+  each step's own controls; another runs the departure's suites and prepares
+  the tables. Neither waits on the other's jobs.
+- **Normal priority, a shard per item.** A train is routine work.
+- **Submit under the operator's name** (`--who`), so results are mailed to the
+  operator who reports the departure; the report, not the job mail, goes to
+  the authors.
+- **Bisecting a red control** is one job per candidate commit, submitted
+  together; do not walk the commits one job at a time.
+- **Comparing two trees** (a candidate against its parent) needs both sides
+  captured by the same runner in the same way; record the runner and its
+  definition of "equal" with the result.

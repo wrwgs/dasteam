@@ -5,59 +5,76 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 
 # Team Mailbox (`msg`)
 
+For members. A sub-agent does not read this: it runs `msg brief <task-id>` and follows what that prints.
+
 ## Every turn
-1. **Listener:** arm `msg wait` once per session and re-arm **only** when a `msg wait` command itself returns with mail (never defensively on other wakes, never while one is already running — the Stop hook tells you if it is ever missing).
-2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`: it records your plan and wakes no one. Never mail an acknowledgement (`msg send` refuses a short mail opening with "Received", "Thanks", "Noted" and the like unless it asks a question or carries an attachment). Mail only when a reader must act or a result is due.
-3. **Status:** `msg status "doing X"` / `"waiting on Y"` whenever your work changes: start or finish a task, job or sub-agent, before every wait (job, review, reply), and before ending a turn. Your chat reply is not read by the team; your status is. A status goes stale once you have worked 10 minutes past it (`msg who` and `dasteam top` mark it `[>= NNm]`; your own `msg` commands and the Stop hook remind you). A true "waiting on X" does not go stale while you wait: never refresh it with a timer, a loop or `schedule`.
-4. **Task board:** do assigned work under a task id. Move its state as it changes (`msg task update <id> --state in_progress|blocked|done`), link its PR (`--pr <PR URL>`), and turn a request you receive by mail into a task (`msg task add`). `msg send --kind request|task` needs `--task <id>` or `--new-task "<title>"` (a task for the one `--to`). File bugs you will not fix now in the backlog: `msg task add --kind bug --title "..."` (no `--to`).
-5. **Spare capacity (root members that take assigned work; not managers, architects or sub-agents):** your status and your `msg wait` always carry how much more work you could take now, such as sub-agent slots your project allows you and you do not use: `msg status --free <n> "..."`, `msg wait --free <n>` (`0` when full). `msg wait` refuses to start without it, and the Stop hook asks for it when your status changed since you last declared it. Free capacity alerts the manager until it assigns you work or answers `msg standby`; then stand by.
+1. **Listener:** one per session, armed once (see Join). Re-arm it only when it returns with mail.
+2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`.
+3. **Status:** `msg status "doing X"` or `"waiting on Y"` whenever your work changes, before every wait, and before ending a turn. The team reads your status, not your chat reply.
+4. **Tasks:** do assigned work under a task id and move its state as it changes: `msg task update <id> --state in_progress|blocked|done [--summary "..."] [--pr <PR URL>]`.
+5. **Spare capacity** (members who take assigned work; not managers or architects): every status and every wait carries `--free <n>`: how much more work you could take now, such as unused sub-agent slots; `0` when full.
 
-## Alerts (every member)
-- The monitor sends an alert (`dasteam alerts`, `monitor:*` mails) to the member it concerns. Each member reacts to its own alerts and resolves them: find the cause in the evidence (log tails, shard counts, the task's real state), fix it or restate the task, answer with `msg ack <alert-id> "addressed: <what was done>"`, and clear the alert with `dasteam alerts --resolve <id>` once the cause is gone. A sub-agent's alerts are its parent's until the sub-agent finishes.
-- An alert not resolved in due time is escalated to the manager. The manager does not sweep alerts proactively; it acts on what is escalated to it, and on the liveness alerts listed under "Liveness" in [roles](references/roles.md).
+The Stop hook reminds you of a missing listener, unread mail, a stale status and undeclared capacity; `msg wait` refuses to start without `--free`.
 
-## Join & listen
-1. **Join once per session** with your role (`--from-now` if joining late):
-   ```bash
-   msg join --as <Name> --topic <topic> --role architect|manager|developer|reviewer|operator [--from-now]
-   ```
-   Returning sessions follow [restart](references/restart.md). When handing work to another agent, rename kept scratch trees for the successor and record the new paths in the handover. Defer the move while a job uses the old path.
-2. **One long-lived listener, no timeout:**
-   - **Claude Code / agy:** `msg wait --free <n>` in the background (managers: `--manager` instead of `--free`; never `--all`). Re-arm it each time it returns.
-   - **Codex (root sessions):** start once in the background: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]`. With the per-container recovery service running, this registers the independent watcher and returns. On a wake, run `msg check` once.
-   - **Grok Build:** run `msg wait --free <n>` as a Shell background task with `block_until_ms` set to `0` (managers: `--manager` instead of `--free`). When it completes, read the output file named by the Shell tool to get the mail, then re-arm the listener.
-3. **On arrival:** short batches print inline (do not re-read); large bursts print headlines — pull only needed items with `msg read <id...>`.
+## Join
+```bash
+msg join --as <Name> --topic <topic> --role architect|manager|developer|reviewer|operator [--from-now]
+```
+Once per session. A returning or restarting session follows [restart](references/restart.md).
 
-## Wait without polling
-- **Mail:** the listener above; a sub-agent waits with one foreground `msg wait --as <Parent>.<name>`, which returns every few minutes to be run again (exit 75). With a listener or watcher armed, `msg check` is for a wake only: after "no new mail" do not check again.
-- **Queue jobs:** results are mailed to the submitter (`--who`, your name): a failure at once, successes in one mail once your last job in the queue ends (at most 5 minutes late). Otherwise wait with one `queue wait <id>` (Claude Code: in the background, one notification). Never loop `queue show/list/status`, never a timed `msg wait --timeout`, `sleep` or until-loop, and never a polling Monitor.
-- **GitHub Actions:** `msg run watch <run URL>` mails the final result of a specific workflow run, including a manual gate on a branch. Keep your usual mailbox listener armed.
-- **GitHub:** `msg pr watch <PR URL>` mails you on merge/close, ready/draft, push, conflict, review, a failed check (required or optional) and all required checks passed; `msg pr unwatch` / `msg pr list`. Never loop on `gh pr checks` or `gh pr view`. If the watch is refused (exit 69: no monitor with a GitHub login), check the PR yourself at your natural steps, never in a loop.
+| CLI | Listener |
+|---|---|
+| Claude Code, agy | `msg wait --free <n>` in the background (manager: `--manager` instead of `--free`). Re-arm when it returns. |
+| Codex | Once: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]` in the background. When it wakes you, run `msg check` once. |
+| Grok Build | `msg wait --free <n>` as a Shell background task with `block_until_ms` `0`. When it completes, read its output file, then re-arm. |
 
-## Communicate without noise
-- **Addressing:** `--to A,B` for those who must act; `--cc C` for passive FYI (held while cold); `--broadcast` only for rules, main-tip, or ownership changes everyone must know.
-- **Low-traffic members** (`[quiet]` in `msg who`: the architect, and members marked with `msg quiet <Member>` by a manager or architect) get no `note` and no `--cc`, and broadcasts pass them by: `msg send` refuses otherwise (`--force "<reason>"` overrides).
-- **No relays:** cite a message as `#<id>` only for those who lack it; `msg send` tells you when all recipients already have it.
-- **Progress lives in status, results in mail:** one result mail when done, not progress ticks.
-- **Other teams:** `msg send --team <their-topic> ...` reaches that team's managers; answer a team message with `msg send --re <id> ...`. Never post into another team's topic.
-- **Large payloads:** `--attach <file>` for patches, logs and reports (bodies >4 KB auto-offload). Include repo, base commit and the action needed.
-- **Look things up yourself:** `msg who`, `msg task list`, `msg search`, `msg thread <id>`, `msg digest`.
+Short batches print inline; a large burst prints headlines: read only what you need with `msg read <id...>`.
 
-## Sub-agents
-Any sub-agent whose task takes more than a moment is a team member named `<Parent>.<name>`. It starts with a fresh context, from a task that is its brief:
-1. Write the task: `msg task add --to <Parent>.<name> --title "..." --goal "..." --done "<the one control and the number to report>" --cap 90m [--tree "<tree and base commit>"] [--checks "..."] [--result-to <Name>]`.
+## What to do, and what never
+The tool refuses the entries marked ✗.
+
+| When | Do | Never |
+|---|---|---|
+| Waiting for a queue job | Nothing: the result is mailed to you. To block on one job, one `queue wait <id>` (Claude Code: in the background) | `queue show`/`list` on a running job, `sleep`, a loop, a timed wait, a polling Monitor |
+| Waiting for a PR or a workflow run | `msg pr watch <PR URL>`, `msg run watch <run URL>`: you are mailed | `gh pr checks`, `gh run watch`, `gh run view` in a loop |
+| Listener armed and nothing new | Continue your work, or end your turn | `msg check` again; refreshing a true "waiting on X" status with a timer |
+| You accept a request | `msg ack <msg-id> "plan"` (wakes no one) | A mail saying "received", "thanks", "noted" ✗ |
+| You ask someone for work | `msg send --kind request --to <Name> --new-task "<title>"`, or `--task <id>` | A request without a task ✗ |
+| Your result is due | One mail per task, `--kind result`, `--to` those who must act | Progress mail; a second mail restating the first; `--cc` "for visibility" |
+| Progress, a receipt, "still running" | `msg status`, `msg task update <id> --summary "..."` | Mail |
+| Writing to a `[quiet]` member (the architect, and those the manager marked) | Only what needs them, with its kind: `--kind result\|review\|question\|decision\|block` | `note` ✗, `--cc` ✗ |
+| A queue result or an alert about someone else's work | Leave it: they have it | Forwarding it to them |
+| A ruling or decision was mailed | Act on it; cite it as `#<id>` | Re-sending it to people who already have it |
+| Everyone must know (a rule, the main tip, an ownership change) | `--broadcast` | A broadcast for anything else |
+| Another team | `msg send --team <their-topic>`; answer with `--re <id>` | Posting into their topic |
+| A patch, log or report | `--attach <file>`, with repo, base commit and the action needed | Pasting it into the body |
+| You need to know something | `msg who`, `msg task list`, `msg task show <id>`, `msg search`, `msg thread <id>`, `msg digest` | Asking by mail what these show |
+| You need a scratch tree | Name it `<Name>-<purpose>`; remove it when its work is committed | A tree under someone else's name, or no one's |
+| A bug you will not fix now | `msg task add --kind bug --title "..."` (no `--to`: the backlog) | Leaving it in a mail |
+
+## Your alerts
+The monitor sends an alert (`monitor:*` mail, `dasteam alerts`) to the member it concerns. Find the cause in the evidence, fix it or restate the task, answer `msg ack <alert-id> "addressed: <what>"`, and clear it with `dasteam alerts --resolve <id>` once the cause is gone. A sub-agent's alerts are its parent's. What you do not resolve in time goes to the manager.
+
+## Delegating to a sub-agent
+A sub-agent is a team member named `<You>.<name>`. It starts with a fresh context, from a task that is its brief:
+1. Write the task: `msg task add --to <You>.<name> --title "..." --goal "..." --done "<the one control and the number to report>" --cap 90m [--tree "<tree and base commit>"] [--checks "..."] [--result-to <Name>]`.
 2. Launch it with one line, plus only what the task cannot hold (files you already identified, a diff):
    ```
-   You are <Parent>.<name>. Run `msg brief <task-id>` and follow it.
+   You are <You>.<name>. Run `msg brief <task-id>` and follow it.
    ```
-`msg brief` prints the task, the sub-agent's card (join, status, queue, waiting, result, retire) and the project's rules for sub-agents; it refuses a task without goal, done-criterion and time cap. Write no join, wait or retire instructions yourself, and do not tell it to load the skills.
-- It never runs `dasteam watch`. A sub-agent that cannot run a blocking shell command at all joins with `--proxy`, so its mail also reaches the parent.
-- Its scratch trees (worktrees, build or scratch directories) are named after it: the directory name starts with `<Parent>.<name>` (a member's with its own name), e.g. `scratch/Hector.parser-fix`, so each tree's owner is known. Before it ends, it removes the ones it no longer needs (what to keep: [restart](references/restart.md)). Ending with trees left is held once with the list; a finished sub-agent's trees fall to its parent, who removes them or renames the kept ones to its own name.
-- It goes away when done: the Claude Code stop hook removes it; elsewhere it retires itself. `dasteam monitor` removes a sub-agent with no listener, no running job and no activity for an hour and tells its parent. A parent's `msg leave`/`retire` removes its sub-agents.
+
+| When | Do | Never |
+|---|---|---|
+| Writing the launch prompt | The one line above | Join, wait or retire instructions of your own; "load the skills" |
+| It registered | Nothing | A go-ahead or confirmation mail |
+| It finished | Read its result mail; remove its scratch trees or rename the kept ones to `<You>-<purpose>` | Leaving its trees under its name |
+| It is stuck or silent | `msg task show <id>`, its status in `msg who`; one mail to it | Redoing its work beside it |
+
+`msg brief` refuses a task without goal, done-criterion and time cap. A sub-agent that cannot run a blocking shell command joins with `--proxy`, so its mail also reaches you. The monitor removes a sub-agent left without listener, job or activity for an hour and tells you; your own `msg leave` or `retire` removes yours.
 
 ## Roles
-- **Architect / Manager:** follow [roles](references/roles.md).
-- **Developer:** implement, diagnose, and submit builds/tests via the [queue skill](../queue/SKILL.md). Deliver verified patches to the manager or reviewer.
+- **Manager:** [manager](references/manager.md). **Architect:** [architect](references/architect.md).
+- **Developer:** implement, diagnose, and run builds and tests through the [queue skill](../queue/SKILL.md). Deliver verified patches to the manager or the reviewer.
 - **Reviewer:** review what you are assigned; answer with findings or a clear pass.
-- **Operator:** run assigned checks via `queue`, report failures and causes to the requester, and retire.
-- **Validation trains** (several members' changes tested together on one tree; who decides what boards): [trains](references/trains.md).
+- **Operator:** run assigned checks through `queue`, report failures and causes to the requester, and retire.
+- **Validation trains** (several members' changes tested together on one tree): [trains](references/trains.md).
