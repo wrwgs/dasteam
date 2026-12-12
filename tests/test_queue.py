@@ -788,6 +788,75 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertEqual(pr5.blocked_reasons[("j-small", "s1")], "drain-for-exclusive")
 
 
+class TestMeanMemoryAdmission(unittest.TestCase):
+    def _rows(self, means: list[float | None], peak: float = 3.0) -> list[dict]:
+        return [
+            {"key_exact": "k|a", "key_family": "k|f", "anon_gib": peak, "mean_gib": m, "mean_cores": 1.0,
+             "wall_s": 30.0, "exit_code": 0}
+            for m in means
+        ]
+
+    def test_history_learns_the_mean_from_three_measured_runs(self) -> None:
+        self.assertIsNone(History(self._rows([None] * 10)).mem_mean_gib("k|a", "k|f"))  # rows from before
+        self.assertIsNone(History(self._rows([0.3, 0.3])).mem_mean_gib("k|a", "k|f"))
+        self.assertEqual(History(self._rows([None, 0.2, 0.3, 0.9])).mem_mean_gib("k|a", "k|f"), 0.3)
+        # another command of the family, without runs of its own, takes the family's
+        self.assertEqual(History(self._rows([0.2, 0.3, 0.9])).mem_mean_gib("k|b", "k|f"), 0.3)
+
+    def test_commitment_uses_the_mean_and_keeps_the_peak_as_tail(self) -> None:
+        peaky = [(0.0, 3.0, 3.0, 0.3)] * 16
+        by_peak, _, _ = committed_mem_gib([(0.0, 3.0, 3.0)] * 16, pending_factor=0.7, tail_k=0.7)
+        by_mean, typ, tail = committed_mem_gib(peaky, pending_factor=0.7, tail_k=0.7)
+        self.assertAlmostEqual(by_peak, 33.6)
+        self.assertAlmostEqual(typ, 4.8)  # 16 * 0.3: the factor does not apply to a measured mean
+        self.assertAlmostEqual(tail, 0.7 * 2.7 * 4.0)  # quadrature of 16 tails of (3.0 - 0.3)
+        self.assertLess(by_mean, by_peak / 2)
+        # a steady command (mean near its peak) reserves nearly its peak
+        steady, _, _ = committed_mem_gib([(0.0, 3.0, 3.0, 2.9)] * 16, pending_factor=0.7, tail_k=0.7)
+        self.assertGreater(steady, 46.0)
+        # a shard already above its mean adds no growth; one shard never exceeds its bound
+        self.assertEqual(committed_mem_gib([(3.0, 3.0, 3.0, 0.3)])[0], 0.0)
+        self.assertEqual(committed_mem_gib([(0.0, 3.0, 3.0, 0.3)], tail_k=5.0)[0], 3.0)
+        # a mean above a declared (lower) bound is held to the bound
+        self.assertEqual(committed_mem_gib([(0.0, 1.0, 1.0, 2.0)])[0], 1.0)
+
+    def test_runner_receipt_and_history_carry_the_mean(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            cfg.queues["testq"] = qcfg
+            shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(0.6)"],
+                     "cores": 1, "expected_s": 1.0}
+            m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
+            store = LocalStore(cfg)
+            store.submit_job(job_id="job-mean", queue_name="testq", who="Alice", team="default", prio="medium",
+                             label="mean", manifest=m)
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp._acquire_lock()
+            try:
+                import time
+
+                for _ in range(60):
+                    disp.tick()
+                    if store.get_job("job-mean")["state"] == "done":
+                        break
+                    time.sleep(0.2)
+            finally:
+                disp._release_lock()
+            [row] = store.load_shard_history(queue_name="testq")
+            self.assertIsNotNone(row["mean_gib"])
+            self.assertLessEqual(row["mean_gib"], row["anon_gib"])
+            [end] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"end"' in ln]
+            self.assertEqual(end["mean_gib"], row["mean_gib"])
+            self.assertIn("peak_at_s", end)
+            ticks = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"tick"' in ln]
+            busy = [t["mem_model"] for t in ticks if t["mem_model"]["shards"] == 1]
+            self.assertTrue(busy)
+            self.assertEqual(set(busy[0]), {"shards", "used_gib", "peak_sum_gib", "mean_sum_gib", "mean_known", "committed_gib"})
+
+
 class TestLiveDispatcherAndRunner(unittest.TestCase):
     def test_serve_retries_tick_when_store_busy(self) -> None:
         with tempfile.TemporaryDirectory() as td:

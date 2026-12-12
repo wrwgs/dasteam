@@ -118,6 +118,9 @@ def run_attempt(token_path: str | Path) -> int:
         os.close(w_pipe)
 
     peak_gib = 0.0
+    peak_at_s: float | None = None  # when the sampled peak was reached
+    mem_gib_s = 0.0  # memory held, integrated over the run
+    last_sample = start_mono
     cpu_s = 0.0
     exit_code = 1
 
@@ -130,6 +133,10 @@ def run_attempt(token_path: str | Path) -> int:
             st = backend.unit_stats(unit, pid=child.pid, pgid=pgid)
             if st.mem_gib > peak_gib:
                 peak_gib = st.mem_gib
+                peak_at_s = time.monotonic() - start_mono
+            sampled = time.monotonic()
+            mem_gib_s += st.mem_gib * (sampled - last_sample)
+            last_sample = sampled
             if st.cpu_s > cpu_s:
                 cpu_s = st.cpu_s
             if timeout_s is not None and (time.monotonic() - start_mono) >= float(timeout_s):
@@ -161,6 +168,7 @@ def run_attempt(token_path: str | Path) -> int:
         unit_oom, oom_killed = backend.unit_oom_events(unit)
         backend.cleanup_unit(unit)
 
+        sampled_s = last_sample - start_mono
         receipt = {
             "token": spec["token"],
             "exit_code": exit_code,
@@ -169,6 +177,9 @@ def run_attempt(token_path: str | Path) -> int:
             "oom_killed": oom_killed,
             "wall_s": round(wall_s, 3),
             "peak_gib": round(peak_gib, 4),
+            # averaged over the sampled time; a run too short for a sample has none
+            "mean_gib": round(min(peak_gib, mem_gib_s / sampled_s), 4) if sampled_s > 0 else None,
+            "peak_at_s": None if peak_at_s is None else round(peak_at_s, 2),
             "cpu_s": round(cpu_s, 3),
             "ended_at": now_ts(),
         }
