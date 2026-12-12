@@ -158,7 +158,17 @@ class Style:
             return f"[{cli}/{'warm' if warm else 'cold'}]"
         return f"{cli:<{cli_w}} " + self.paint("▴" if warm else "▾", "yellow" if warm else "blue")
 
-    def prio(self, prio: str) -> str:
+    def prio(self, job: dict[str, Any]) -> str:
+        """A job's priority mark. An exclusive job holds the whole machine, above every class: `◆`
+        in red, outlined `◇` and dim while its approval is pending or denied (`x` without glyphs).
+        Otherwise the class it runs in: `↑` high in red, `·` medium, `↓` low dim (its first letter)."""
+        if job.get("exclusive"):
+            if not self.glyphs:
+                return "x"
+            if job.get("approval") in ("pending", "denied"):
+                return self.paint("◇", "red", "dim")
+            return self.paint("◆", "red")
+        prio = str(job["eff_prio"])
         if not self.glyphs:
             return prio[:1]
         glyph, color = {"high": ("↑", "red"), "low": ("↓", "dim")}.get(prio, ("·", ""))
@@ -395,7 +405,7 @@ def render_frame(
             who_s = _cut(str(j["who"]), who_w)
             wtag = _job_worker_tag(j, st)
             lines.append(
-                f"  {j['cpu_pct']:4.0f}% {st.prio(j['eff_prio'])} {run_str:<{run_w}} {sh_s:<{shards_w}} "
+                f"  {j['cpu_pct']:4.0f}% {st.prio(j)} {run_str:<{run_w}} {sh_s:<{shards_w}} "
                 f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {wtag}{st.waits(j.get('waits') or [])}{j['label']}"
             )
     if rows["jobs"] and len(jobs) > n_jobs:

@@ -326,10 +326,22 @@ def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
     return out
 
 
-def _prio_shown(job: dict[str, Any]) -> str:
+# How the priority column marks a job's approval: awaiting an architect, or denied.
+_APPROVAL_MARKS = {"pending": "?", "denied": "✗"}
+
+
+def _class_shown(job: dict[str, Any]) -> str:
     """The job's class as scheduled; `high?` while its high priority awaits approval."""
     eff = effective_prio(job)
     return "high?" if job.get("prio") == "high" and job.get("approval") == "pending" else eff
+
+
+def _prio_shown(job: dict[str, Any]) -> str:
+    """The priority column: `excl` for a job with exclusive shards, which hold the whole machine
+    above every class (`excl?` while awaiting approval, `excl✗` once denied); else its class."""
+    if _exclusive_shards(job["manifest"]):
+        return "excl" + _APPROVAL_MARKS.get(str(job.get("approval")), "")
+    return _class_shown(job)
 
 
 def _reason_lines(job: dict[str, Any]) -> list[str]:
@@ -340,7 +352,8 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
         "approved": f"approved by {job.get('approved_by')}",
         "denied": f"denied by {job.get('approved_by')}",
     }.get(str(job.get("approval")), "")
-    lines = []
+    # An exclusive job's priority column says `excl`: its class is spelled out here.
+    lines = [f"  class: {_class_shown(job)}"] if _exclusive_shards(job["manifest"]) else []
     for key in ("high", "exclusive"):
         if reasons.get(key):
             lines.append(f"  {key}: {reasons[key]}" + (f" ({status})" if status else ""))
