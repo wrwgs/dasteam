@@ -1,4 +1,4 @@
-"""Exclusive queue jobs stop the whole machine, so an architect of the job's team signs them off."""
+"""Exclusive queue jobs stop their host, so an architect of the job's team signs them off."""
 
 from __future__ import annotations
 

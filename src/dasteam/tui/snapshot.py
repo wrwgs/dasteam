@@ -281,7 +281,7 @@ def collect(
                         "kind": kinds.get(str(s.get("shard_id")), "task")} for s in j["shards"]],
             "cpu_pct": cpu_pct, "mem_gib": mem, "running": len(run_s),
             # The class it runs in (a high job awaiting approval runs as medium), and whether it
-            # holds the whole machine (its approval is then the exclusive one).
+            # holds its host (its approval is then the exclusive one).
             "eff_prio": effective_prio(j),
             "exclusive": any((sp.get("pools") or {}).get("exclusive", 0) > 0
                              for sp in ((j.get("manifest") or {}).get("shards") or [])),
