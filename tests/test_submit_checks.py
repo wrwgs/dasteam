@@ -1,5 +1,6 @@
 """Checks at submission (queue.toml submit rules, high priority approval, `long` against history,
-serial and overlapping submissions, mangled commands) and hints in a finished job's result."""
+serial and overlapping submissions, recurring commands without a profile, mangled commands) and
+hints in a finished job's result."""
 
 from __future__ import annotations
 
@@ -8,6 +9,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -270,11 +272,94 @@ class TestSubmitHints(_CliCase):
         self.store.update_job_state(job_id=second, shards=[{"shard_id": "main", "blocked_why": "writes"}])
         self.assertIn(f"main waits for job {first}/main, which writes {self.ws / 'a' / 'b' / 'c'}", self.q("show", second)[1])
 
+    def _record(self, key_exact: str, key_family: str, runs: int) -> None:
+        for _ in range(runs):
+            self.store.record_shard_history(queue_name="default", key_exact=key_exact, key_family=key_family,
+                                            anon_gib=0.1, mean_cores=1.0, wall_s=20.0, exit_code=0)
+
+    def test_recurring_commands_without_a_profile(self) -> None:
+        bench = lambda out, *extra: self.submit("Hector", *extra, cmd=("python3", "bench.py", "--out", out))
+        rc, out, err = bench("first")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("profile", err)
+        fam = self.store.get_job(out.split()[0])["manifest"]["shards"][0]["key_family"]
+        for i in range(5):
+            self._record(f"{fam}-v{i}", fam, 4)
+        rc, out, err = bench("second")
+        self.assertEqual(rc, 0)
+        self.assertIn(f"queue: 1 shard runs a recurring command without a profile ({fam}: 20 runs under 5 keys): "
+                      "declare `profile` on it so its runs share one history", err)
+        jid = out.split()[0]
+        self.assertTrue(self.store.get_job(jid)["manifest"]["shards"][0]["unprofiled"])
+        # A declared profile has a stable key: no note.
+        rc, out, err = bench("third", "--profile", "bench")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("without a profile", err)
+        profiled = out.split()[0]
+        self.assertNotIn("unprofiled", self.store.get_job(profiled)["manifest"]["shards"][0])
+
+        # Each shard's start event says whether it was marked.
+        disp = Dispatcher(self.store, self.cfg, queue_name="default")
+        disp._acquire_lock()
+        try:
+            for _ in range(40):
+                disp.tick()
+                if not self.store.list_jobs(queue_name="default", active_only=True):
+                    break
+                time.sleep(0.25)
+        finally:
+            disp._release_lock()
+        events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+        marks = {e["job"]: e["unprofiled"] for e in events if e["ev"] == "start"}
+        self.assertEqual((marks[jid], marks[profiled]), (True, False))
+
+    def test_one_profile_note_for_a_manifest(self) -> None:
+        shards = [{"id": f"s{i}", "cmd": ["python3", "bench.py", "--out", f"o{i}"]} for i in range(4)]
+        shards.append({"id": "other", "cmd": ["python3", "other.py", "--out", "x"]})
+        mf = self.ws / "m.json"
+        mf.write_text(json.dumps({"version": 1, "workspace": str(self.ws),
+                                  "defaults": {"kind": "task", "cores": 1}, "shards": shards}))
+        rc, out, _ = self.q("submit", "--who", "Hector", "--manifest", str(mf))
+        self.assertEqual(rc, 0)
+        specs = {s["id"]: s for s in self.store.get_job(out.split()[0])["manifest"]["shards"]}
+        for fam, n in ((specs["s0"]["key_family"], 30), (specs["other"]["key_family"], 20)):
+            for i in range(5):
+                self._record(f"{fam}-v{i}", fam, n // 5)
+        rc, out, err = self.q("submit", "--who", "Hector", "--manifest", str(mf))
+        self.assertEqual(rc, 0)
+        notes = [ln for ln in err.splitlines() if "without a profile" in ln]
+        self.assertEqual(notes, [
+            f"queue: 5 shards run recurring commands without a profile ({specs['s0']['key_family']}: 30 runs under 5 keys; "
+            f"{specs['other']['key_family']}: 20 runs under 5 keys): declare `profile` on them so their runs share one history"
+        ])
+
     def test_mangled_command_is_refused(self) -> None:
         rc, _, err = self.submit("Hector", cmd=tuple("cargo test"))
         self.assertEqual(rc, 64)
         self.assertIn("split into characters", err)
         self.assertEqual(self.submit("Hector", cmd=("make", "-j", "8", "a", "b", "c", "d", "e", "f"))[0], 0)
+
+
+class TestProfileHint(unittest.TestCase):
+    @staticmethod
+    def _history(fam_runs: int, fam_keys: int, exact_runs: int) -> History:
+        rows = [{"key_exact": f"p|other{i % fam_keys}", "key_family": "p|tool"} for i in range(fam_runs - exact_runs)]
+        rows += [{"key_exact": "p|mine", "key_family": "p|tool"}] * exact_runs
+        return History(rows)
+
+    def test_each_condition(self) -> None:
+        spec = {"key_exact": "p|mine", "key_family": "p|tool", "profile": None}
+        hint = checks.fragmenting_family
+        self.assertEqual(hint(spec, self._history(20, 5, 0)), (20, 5))
+        self.assertEqual(hint(spec, self._history(20, 4, 2)), (20, 5))  # its own command is one of the keys
+        self.assertIsNone(hint(spec, self._history(20, 4, 3)))  # its command has 3 runs: it learns on its own
+        self.assertIsNone(hint(spec, self._history(19, 5, 0)))  # the family does not recur enough
+        self.assertIsNone(hint(spec, self._history(40, 4, 0)))  # nor does it fragment
+        self.assertIsNone(hint({**spec, "profile": "bench"}, self._history(20, 5, 0)))
+        manifest = {"shards": [dict(spec, id="a"), dict(spec, id="b", key_family="p|quiet")]}
+        self.assertIsNotNone(checks.profile_hint(manifest, self._history(20, 5, 0)))
+        self.assertEqual([s.get("unprofiled") for s in manifest["shards"]], [True, None])
+        self.assertIsNone(checks.profile_hint({"shards": [dict(spec, id="a")]}, History([])))
 
 
 class TestResultHints(unittest.TestCase):
