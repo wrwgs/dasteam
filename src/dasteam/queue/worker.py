@@ -285,6 +285,7 @@ class QueueWorker:
             "cap_gib": cap_gib,
             "shared_io": shared_io,
             "started_at": now,
+            "who": spec.get("who"),
             "env": shard_env,
             "claim_path": str(claim_p),
             "receipt_path": str(receipt_p),

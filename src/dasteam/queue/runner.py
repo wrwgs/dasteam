@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..adapters.base import without_agent_identity
 from ..platform.containment import ContainmentBackend, apply_process_nice, backend_for_unit
 from ..platform.metrics import NfsSampler, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
@@ -134,7 +135,11 @@ def run_gate(argv: list[str]) -> int:
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
     cmd = _substitute_jobs(spec["cmd"], int(spec.get("cores", 1)))
-    env = dict(os.environ)
+    # The job is not the agent session that started the dispatcher: what it submits is credited to
+    # the job's submitter (a token from before the spec carried one has none to set).
+    env = without_agent_identity(os.environ)
+    if spec.get("who"):
+        env["QUEUE_WHO"] = str(spec["who"])
     for k, v in (spec.get("env") or {}).items():
         env[str(k)] = str(v)
     os.execvpe(cmd[0], cmd, env)
