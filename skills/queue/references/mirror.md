@@ -22,6 +22,11 @@ dasteam mirror --env SEARCH_PATH [--env OTHER_PATH] -- <tool> <args...>
   worker used it: build in an earlier job, or in shards the users depend on (`after`).
 - Outside the queue every call checks the directory again (opens each file, copies none that are
   unchanged).
+- A new directory whose files are hard links of files already mirrored on the worker copies none
+  of them either.
+- A file counts as unchanged while its inode, size and mtime are: the producer must change a file
+  by replacing it (rename) or by writing it (new mtime), never by rewriting it in place at the
+  same size and restoring its mtime (the same assumption as rsync and make).
 
 Operator side: set `DASTEAM_MIRROR_ROOT` to a directory on the worker's local disk in the
 environment of `queue worker`. Unused mirrors are removed after 24 hours, opportunistically;

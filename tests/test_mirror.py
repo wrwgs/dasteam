@@ -254,6 +254,120 @@ class TestMirrorStore(MirrorTestBase):
         self.assertEqual(_tree_files(t2), {"fa": "fa" * 1000, "fb": "fx" * 1000, "sub/fd": "fd" * 1000})
         self.assertEqual(_tree_files(t1), before)  # a reader of the older tree keeps its view
 
+    def _linked_copy(self, name: str) -> Path:
+        """A new source directory whose files are hard links of `self.src`'s."""
+        dst = self.net / name / "lib"
+        (dst / "sub").mkdir(parents=True)
+        for rel in ("fa", "fb", "sub/fc"):
+            os.link(self.src / rel, dst / rel)
+        return dst
+
+    def _reads(self) -> tuple[list[str], object]:
+        stored: list[str] = []
+        real = MirrorStore._store_object
+
+        def spy(self_, fd, st_, what):
+            stored.append(os.path.relpath(what, self.net))
+            return real(self_, fd, st_, what)
+
+        return stored, mock.patch.object(MirrorStore, "_store_object", spy)
+
+    def test_hard_linked_source_reuses_stored_contents(self) -> None:
+        src2 = self._linked_copy("pkg2")
+        s = self.store()
+        t1 = self.resolve(s, self.src)
+        stored, spy = self._reads()
+        with spy:
+            t2 = self.resolve(s, src2)  # a new source: only its files' identities are new to it
+        self.assertEqual(stored, [])
+        self.assertNotEqual(t1, t2)
+        self.assertEqual(_tree_files(t2), _tree_files(str(self.src)))
+        self.assertEqual(Path(t2, "fa").stat().st_ino, Path(t1, "fa").stat().st_ino)
+        # A link made after mirroring changes the shared files' ctime only: no source reads them
+        src3 = self._linked_copy("pkg3")
+        with spy:
+            self.assertEqual(self.resolve(s, self.src), t1)
+            self.assertEqual(self.resolve(s, src2), t2)
+            self.resolve(s, src3)
+        self.assertEqual(stored, [])
+
+    def test_identity_on_another_device_never_matches(self) -> None:
+        src2 = self._linked_copy("pkg2")
+        s = self.store()
+        self.resolve(s, self.src)
+        real_fstat = os.fstat
+
+        class OtherDevice:
+            def __init__(self, st: os.stat_result) -> None:
+                self._st = st
+
+            def __getattr__(self, name: str):
+                return self._st.st_dev + 1 if name == "st_dev" else getattr(self._st, name)
+
+        stored, spy = self._reads()
+        with spy, mock.patch.object(os, "fstat", lambda fd: OtherDevice(real_fstat(fd))):
+            t2 = self.resolve(s, src2)
+        self.assertEqual(sorted(stored), ["pkg2/lib/fa", "pkg2/lib/fb", "pkg2/lib/sub/fc"])
+        self.assertEqual(_tree_files(t2), _tree_files(str(self.src)))
+
+    def test_removed_object_is_not_reused(self) -> None:
+        src2 = self._linked_copy("pkg2")
+        s = self.store()
+        t1 = self.resolve(s, self.src)
+        obj = [p for p in s.objects.rglob("*") if p.is_file() and p.read_text() == "fa" * 1000]
+        self.assertEqual(len(obj), 1)
+        obj[0].unlink()  # as if collected, while its identity entry stays
+        stored, spy = self._reads()
+        with spy:
+            t2 = self.resolve(s, src2)
+        self.assertEqual(stored, ["pkg2/lib/fa"])
+        self.assertEqual(_tree_files(t2), _tree_files(t1))
+        self.assertTrue(obj[0].is_file())
+        with spy:  # the entry now names the stored object again
+            self.resolve(s, self._linked_copy("pkg3"))
+        self.assertEqual(stored, ["pkg2/lib/fa"])
+
+    def test_identity_is_device_inode_size_and_mtime(self) -> None:
+        s = self.store()
+        t1 = self.resolve(s, self.src)
+        fa, fb = self.src / "fa", self.src / "fb"
+        st_a = fa.stat()
+        stored, spy = self._reads()
+        with spy:
+            os.chmod(fa, 0o644)  # ctime only
+            self.assertEqual(self.resolve(s, self.src), t1)
+            with open(fa, "r+") as f:  # same inode, size and mtime: trusted (the documented assumption)
+                f.write("fz" * 1000)
+            os.utime(fa, ns=(st_a.st_atime_ns, st_a.st_mtime_ns))
+            self.assertEqual(self.resolve(s, self.src), t1)
+            self.assertEqual(stored, [])
+            os.utime(fa, ns=(st_a.st_atime_ns, st_a.st_mtime_ns + 1_000_000))  # a new mtime
+            with open(fb, "a") as f:  # a new size; its mtime restored
+                f.write("fb")
+            st_b = (self.src / "sub" / "fc").stat()
+            os.utime(fb, ns=(st_b.st_atime_ns, st_b.st_mtime_ns))
+            t2 = self.resolve(s, self.src)
+        self.assertEqual(sorted(stored), ["pkg/lib/fa", "pkg/lib/fb"])
+        self.assertEqual(Path(t2, "fa").read_text(), "fz" * 1000)
+        self.assertEqual(Path(t2, "fb").read_text(), "fb" * 1001)
+
+    def test_version_1_index_is_read_ignoring_ctime(self) -> None:
+        s = self.store()
+        t1 = self.resolve(s, self.src)
+        sdir = s.srcs / mirror._hash(str(self.src))
+        idx = json.loads((sdir / "index.json").read_text())
+        old = {rel: [e[1], e[2], e[3], 12345, e[4]] for rel, e in idx["files"].items()}
+        (sdir / "index.json").write_text(json.dumps({**idx, "version": 1, "files": old}))
+        for p in list(s.idents.rglob("*")):  # a version 1 store has no idents/
+            if p.is_symlink():
+                p.unlink()
+        stored, spy = self._reads()
+        with spy:
+            self.assertEqual(self.resolve(s, self.src), t1)
+            self.resolve(s, self._linked_copy("pkg2"))  # recorded from the upgraded index
+        self.assertEqual(stored, [])
+        self.assertEqual(json.loads((sdir / "index.json").read_text())["version"], 2)
+
     def test_job_reuses_its_snapshot_without_the_source(self) -> None:
         s = self.store()
         t1 = self.resolve(s, self.src, "job-1")
@@ -307,7 +421,8 @@ class TestMirrorStore(MirrorTestBase):
             self.assertIsNone(s.collect(wait=False))
         self.assertTrue(s.collect_due())
         res = s.collect(24)
-        self.assertEqual(res, {"boots": 1, "trees": 0, "jobs": 0, "objects": 0, "bytes": 0})
+        self.assertEqual(res, {"boots": 1, "trees": 0, "jobs": 0, "objects": 0, "bytes": 0, "idents": 1})
+        # the old fa's identity: its object stays (t1 links it), but no index has it any more
         self.assertFalse(s.collect_due())
         self.assertEqual(list(s.tmp.iterdir()), [])
 
@@ -317,6 +432,7 @@ class TestMirrorStore(MirrorTestBase):
         res = s.collect(24)
         self.assertEqual((res["trees"], res["jobs"]), (2, 1))
         self.assertEqual(res["objects"], 2)  # the old fa and fo: no tree links them
+        self.assertEqual(res["idents"], 1)  # fo's: in no remaining index
         self.assertFalse(Path(t1).exists())
         self.assertFalse(Path(t3).exists())
         self.assertFalse(Path(t3).parent.parent.exists())  # a source with no tree left
@@ -326,8 +442,9 @@ class TestMirrorStore(MirrorTestBase):
         self.assertEqual(self.resolve(s, self.src, "job-1"), t2)  # validated again: unchanged since t2
 
         os.utime(t2, (long_ago, long_ago))
-        s.collect(24)
+        self.assertEqual(s.collect(24)["idents"], 3)
         self.assertEqual([f for _, _, fs in os.walk(s.objects) for f in fs], [])
+        self.assertEqual([f for _, _, fs in os.walk(s.idents) for f in fs], [])
         self.assertEqual(list(s.srcs.iterdir()), [])
         self.assertEqual(json.loads(json.dumps(s.collect(24)))["objects"], 0)
 
