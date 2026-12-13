@@ -942,12 +942,19 @@ function prTree(t) {
     ? el("div", { class: "hkids" }, t.children.map(c => el("div", { class: "hrow" }, prTree(c)))) : null;
   return el("div", { class: "hnode" }, prBadge(t), kids);
 }
+// The tree restricted to the selected team: a PR watched by the team, and the PRs below it that
+// lead to one (a stack keeps its shape); null when there is none.
+function topicTree(t) {
+  if (!ui.topic) return t;
+  const kids = t.children.map(topicTree).filter(Boolean);
+  return (t.topics || []).includes(ui.topic) || kids.length ? { ...t, children: kids } : null;
+}
 function treeMatches(t) { return matches(t.title, "#" + t.number, ...t.agents) || t.children.some(treeMatches); }
 function treeSize(t) { return 1 + t.children.reduce((a, c) => a + treeSize(c), 0); }
 function renderPRs(s) {
   let n = 0;
   const repos = s.prs.map(g => {
-    const trees = (g.trees || []).filter(treeMatches);
+    const trees = (g.trees || []).map(topicTree).filter(t => t && treeMatches(t));
     n += trees.reduce((a, t) => a + treeSize(t), 0);
     if (!trees.length) return null;
     return el("div", { class: "repo" }, el("span", { class: "name", text: g.label }),
