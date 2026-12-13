@@ -117,6 +117,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wchip { display: inline-flex; gap: 5px; align-items: baseline; font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--chip); border-radius: 5px; padding: 1px 6px; }
 .wchip .wn { color: var(--accent); font-weight: 600; }
 .wchip .wbp { color: var(--yellow); }
+.wchip .wx { color: var(--red); } .wchip .wx.pending { opacity: .6; }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
@@ -628,6 +629,9 @@ function age(s) {
   return (s / 86400).toFixed(1) + "d";
 }
 const gib = g => (g == null ? "–" : g.toFixed(g < 10 ? 1 : 0) + "G");
+// CPU in cores with one decimal ("8.6c"); a job's measured CPU by host ("allegro 8.6c · moderato 3.6c").
+const cores = c => (c == null ? "–" : c.toFixed(1) + "c");
+const cpuSplit = j => Object.entries(j.cpu_by_host || {}).map(([h, c]) => `${h} ${cores(c)}`).join(" · ");
 function matches(...texts) {
   if (!ui.query) return true;
   const q = ui.query.toLowerCase();
@@ -776,16 +780,20 @@ const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"
 function jobWorkerBadge(j) {
   const entries = Object.entries(j.workers || {});
   if (!entries.length) return null;
-  const loc = j.local_running || 0;
+  const loc = j.local_running || 0, ln = j.local_name;
+  const locTag = ln ? (loc > 1 ? `@${ln}×${loc}` : `@${ln}`) : `loc×${loc}`;
   const text = (entries.length === 1 && loc === 0)
     ? `@${entries[0][0]}`
-    : entries.map(([w, n]) => n > 1 ? `@${w}×${n}` : `@${w}`).concat(loc ? [`loc×${loc}`] : []).join("+");
-  const title = entries.map(([w, n]) => `${n} shard${n === 1 ? "" : "s"} on ${w}`).concat(loc ? [`${loc} local`] : []).join(", ");
+    : entries.map(([w, n]) => n > 1 ? `@${w}×${n}` : `@${w}`).concat(loc ? [locTag] : []).join("+");
+  const cpu = h => (j.cpu_by_host || {})[h] != null ? ` (${cores(j.cpu_by_host[h])})` : "";
+  const title = entries.map(([w, n]) => `${n} shard${n === 1 ? "" : "s"} on ${w}${cpu(w)}`)
+    .concat(loc ? [`${loc} on ${ln || "the local host"}${ln ? cpu(ln) : ""}`] : []).join(", ");
   return el("span", { class: "wtag", title, text });
 }
 
 function renderJobs(s) {
-  const jobs = s.jobs.filter(j => inTopic(j.team) && matches(j.who, j.label, j.id, j.team, ...Object.keys(j.workers || {}).map(w => "@" + w)));
+  const jobs = s.jobs.filter(j => inTopic(j.team) && matches(j.who, j.label, j.id, j.team, ...Object.keys(j.workers || {}).map(w => "@" + w),
+    ...(j.local_running && j.local_name ? ["@" + j.local_name] : [])));
   replace("qcount", `${jobs.length} job${jobs.length === 1 ? "" : "s"} · `,
     el("span", { class: "green", title: "shards running", text: `▶${s.queue.running} running` }), " · ",
     el("span", { class: "yellow", title: "shards ready, waiting for room", text: `◷${s.queue.ready} waiting` }));
@@ -812,12 +820,18 @@ function renderJobs(s) {
   const qworkers = document.getElementById("qworkers");
   qworkers.hidden = !workers.length;
   if (workers.length) {
+    // One chip per host, the local host first: running shards, the queue's measured CPU against
+    // the host's budget, memory, and ◆ while an exclusive shard holds it (◇ while it drains for one).
     replace("qworkers", ...workers.map(w => {
       const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
-      const tip = `worker ${w.name} (${w.containment || "remote"}, accepts ${(w.accepts || ["task"]).join(",")})` + (w.backpressure ? ` · backpressure: ${w.backpressure}` : "");
+      const excl = w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
+      const tip = (w.local ? `local host ${w.name} (${w.containment || "local"})` : `worker ${w.name} (${w.containment || "remote"}, accepts ${(w.accepts || ["task"]).join(",")})`)
+        + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
+        + (excl ? ` · ${excl}` : "") + (w.backpressure ? ` · backpressure: ${w.backpressure}` : "");
       return el("span", { class: "wchip", title: tip },
         el("span", { class: "wn", text: "@" + w.name }),
-        `${w.running || 0}r · ${(w.cpu_used || 0).toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
+        excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
+        `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
         w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
     }));
   } else {
@@ -835,7 +849,7 @@ function renderJobs(s) {
     const toggle = () => { open ? ui.openJobs.delete(j.id) : ui.openJobs.add(j.id); render(); };
     const jcard = ["job:" + j.id, () => jobCard(j)];
     rows.push(el("tr", { class: "row click job", onclick: toggle },
-      el("td", { class: "r num", title: "CPU", text: j.cpu_pct.toFixed(0) + "%" }),
+      el("td", { class: "r num", title: "CPU (measured)" + (cpuSplit(j) ? ": " + cpuSplit(j) : ""), text: cores(j.cpu_cores) }),
       el("td", { class: "r num", title: "memory", text: gib(j.mem_gib) }),
       el("td", { class: "r num faint", title: "age", text: age(s.t - j.created_at) }),
       el("td", {}, j.exclusive ? exclBadge(j) : el("span", { class: "prio " + eff, title: prioWords, text: prio[0] })),
@@ -858,7 +872,7 @@ function renderJobs(s) {
         sh.worker ? el("span", { class: "wtag", text: "@" + sh.worker }) : null,
         sh.peak_gib ? el("span", { class: "muted", text: ` ${gib(sh.peak_gib)}` }) : null));
       rows.push(el("tr", { class: "detail" }, el("td", { colspan: 6 },
-        el("div", { class: "muted mono", text: `${j.id} · team ${j.team}` }), el("div", { class: "shards" }, shards))));
+        el("div", { class: "muted mono", text: `${j.id} · team ${j.team}` + (cpuSplit(j) ? ` · CPU ${cpuSplit(j)}` : "") }), el("div", { class: "shards" }, shards))));
     }
   }
   replace("jobs", el("table", { class: "jobs" }, rows));
@@ -898,12 +912,12 @@ function jobCard(j) {
   for (const sh of j.shards) by[sh.state] = (by[sh.state] || 0) + 1;
   const failed = j.shards.filter(sh => sh.state === "failed" || sh.blocked_why);
   const wEntries = Object.entries(j.workers || {});
-  const wStr = wEntries.length ? wEntries.map(([w, n]) => `@${w} (${n})`).concat(j.local_running ? [`local (${j.local_running})`] : []).join(", ") : null;
+  const wStr = wEntries.length ? wEntries.map(([w, n]) => `@${w} (${n})`).concat(j.local_running ? [`${j.local_name ? "@" + j.local_name : "local"} (${j.local_running})`] : []).join(", ") : null;
   return [el("div", { class: "chead", text: j.label }),
     kv([["job", j.id], ["by", j.who], ["team", j.team], ["priority", j.prio], ["submitted", when(j.created_at)],
         ["shards", Object.entries(by).map(([k, n]) => `${n} ${k}`).join(", ")],
         ["workers", wStr],
-        ["CPU", j.cpu_pct.toFixed(0) + "%"], ["memory", gib(j.mem_gib)]]),
+        ["CPU", cores(j.cpu_cores) + (Object.keys(j.cpu_by_host || {}).length > 1 ? ` (${cpuSplit(j)})` : "")], ["memory", gib(j.mem_gib)]]),
     failed.length ? el("div", { class: "hist" }, failed.slice(0, 10).map(sh => el("div", {},
       el("span", { class: "num", text: sh.shard_id }), sh.blocked_why || `exit ${sh.exit_code}`))) : null];
 }

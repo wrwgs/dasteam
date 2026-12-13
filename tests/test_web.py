@@ -111,6 +111,25 @@ for (const other of [url + "/files", url.replace("Tools", "other")])
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_job_cpu_in_cores_by_host(self) -> None:
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const el = (tag, attrs) => attrs;
+const [cores, cpuSplit, badge] = eval(page.match(/^const cores = .*?\n^const cpuSplit = .*?$/ms)[0] + "\n" +
+                                      page.match(/^function jobWorkerBadge\(.*?^}/ms)[0] + "\n[cores, cpuSplit, jobWorkerBadge]");
+assert.equal(cores(0), "0.0c");
+assert.equal(cores(8.64), "8.6c");
+const job = {workers: {moderato: 50}, local_running: 47, local_name: "presto", cpu_by_host: {presto: 8.6, moderato: 3.6}};
+assert.equal(cpuSplit(job), "presto 8.6c · moderato 3.6c");
+assert.equal(badge(job).text, "@moderato×50+@presto×47");
+assert.equal(badge(job).title, "50 shards on moderato (3.6c), 47 on presto (8.6c)");
+assert.equal(badge({...job, local_name: null}).text, "@moderato×50+loc×47");
+"""
+        subprocess.run(["node", "-e", script, str(page)], check=True)
+
     def test_page_url_for_a_browser(self) -> None:
         from dasteam.tui.web import page_url
         self.assertEqual(page_url("127.0.0.1", 8765), "http://localhost:8765/")

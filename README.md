@@ -75,6 +75,12 @@ A dispatcher cannot see shards another container started: it refuses to start wh
 # layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # left 60%, right 40%; also `top`; omit a section to hide it
 ```
 `dasteam_ctrl status web` prints the page's link again.
+
+The dashboard shows each job's CPU as measured, in cores (`8.6c`; a shard counts once the dispatcher or its worker has measured a rate), split by host when it runs on several, and a row per host: the dispatcher's own host first, then each remote worker, with running shards, measured CPU against the host's budget and memory. The dispatcher's host is named by its short host name, or:
+```toml
+[queue]
+# local_name = "buildbox"  # what the dashboard calls the dispatcher's host
+```
 No project configuration is needed up front. As work recurs, agents author a `queue.toml` in your repo (you can also ask the architect to set one up). It defines the project's builds and tests as a dependency graph of named recipes, so agents run a whole workflow in one call (`queue run build`) that the queue can safely parallelize across the team.
 
 ### 2. Launch agent CLIs with role prompts

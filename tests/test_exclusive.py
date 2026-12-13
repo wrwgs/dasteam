@@ -111,7 +111,7 @@ class TestExclusiveApproval(unittest.TestCase):
                       for name, style in (("plain", Style()), ("glyph", Style(glyphs=True)),
                                           ("color", Style(glyphs=True, color=True)))}
         def mark(frame: str, label: str) -> str:
-            return re.search(rf"\n +\d+% (\S+) .* {label}\n", frame).group(1)
+            return re.search(rf"\n +\d+\.\dc (\S+) .* {label}\n", frame).group(1)
 
         self.assertEqual({lb: mark(frames["plain"], lb) for lb in ("waits", "quiet", "routine")},
                          {"waits": "x", "quiet": "x", "routine": "m"})

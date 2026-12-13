@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import socket
 import sys
 import tomllib
 from dataclasses import dataclass, field
@@ -118,6 +119,11 @@ def _scratch_root(raw: Any) -> Path | None:
     return Path(str(root)).expanduser() if root else None
 
 
+def default_local_name() -> str:
+    """This machine's short host name (without its domain)."""
+    return socket.gethostname().split(".", 1)[0] or "local"
+
+
 @dataclass
 class DasteamConfig:
     home: Path
@@ -145,6 +151,9 @@ class DasteamConfig:
     monitor: dict[str, Any] = field(default_factory=dict)
     # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam_ctrl` runs (`dasteam top --http`).
     web: dict[str, Any] = field(default_factory=dict)
+    # `[queue] local_name`: what the dashboard calls the dispatcher's own host, beside its remote
+    # workers (default: this machine's short host name).
+    queue_local_name: str = field(default_factory=default_local_name)
 
     @property
     def db_path(self) -> Path:
@@ -182,6 +191,11 @@ def default_home() -> Path:
     if xdg:
         return Path(xdg).expanduser() / "dasteam"
     return Path.home() / ".local" / "share" / "dasteam"
+
+
+def _queue_local_name(raw: Any) -> str:
+    name = str(raw.get("local_name") or "").strip() if isinstance(raw, dict) else ""
+    return name or default_local_name()
 
 
 def _load_toml(path: Path) -> dict[str, Any]:
@@ -317,6 +331,7 @@ def load_config(
         if isinstance(merged.get("brief"), dict) else [],
         monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
         web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
+        queue_local_name=_queue_local_name(merged.get("queue")),
     )
 
 
