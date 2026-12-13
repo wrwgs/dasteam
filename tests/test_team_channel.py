@@ -124,7 +124,8 @@ class TestTeamChannel(unittest.TestCase):
 
         for argv, needle in (
             (["send", "--team", "empty", "x"], "no active manager"),
-            (["send", "--team", "rust", "--to", "Rob", "x"], "--team excludes"),
+            (["send", "--team", "rust", "--cc", "Loki", "x"], "--team excludes"),
+            (["send", "--team", "rust", "--to", "Rob", "x"], "not an architect or manager of team rust"),
         ):
             err = io.StringIO()
             with redirect_stderr(err):
@@ -159,6 +160,152 @@ class TestTeamChannel(unittest.TestCase):
         with redirect_stdout(out):
             self.assertEqual(meta_cli(["--home", str(self.home), "alerts", "--topic", "perf"]), 0)
         self.assertNotIn(" b", out.getvalue())
+
+
+class TestTeamToStaff(unittest.TestCase):
+    """`--team T --to <architect or manager>`, replies between staff, and no posting into an unjoined topic."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "dasteam"
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        s = self.store
+        for t in ("perf", "rust"):
+            s.create_topic(t, "")
+        for sid, name, topic, role in (
+            ("athens", "Athens", "perf", "manager"),
+            ("nestor", "Nestor", "perf", "architect"),
+            ("hector", "Hector", "perf", "developer"),
+            ("loki", "Loki", "rust", "manager"),
+            ("odin", "Odin", "rust", "architect"),
+            ("rob", "Rob", "rust", "developer"),
+        ):
+            s.join_session(session_id=sid, agent=name, topics=[topic], role=role, cli="claude")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def _count(self) -> int:
+        return self.store.query_sql("SELECT COUNT(*) AS n FROM messages")[0]["n"]
+
+    def _actionable(self, agent: str, topic: str, **kw: object) -> int:
+        return self.store.unread(agent=agent, topics=[topic], **kw)["actionable_count"]
+
+    def test_architect_and_manager_name_an_architect(self) -> None:
+        s = self.store
+        for sender in ("Nestor", "Athens"):
+            m = s.send_team_message(topic="perf", sender=sender, team="rust", to=["Odin"], kind="question", body="Q?")
+            self.assertEqual((m["topic"], m["origin_topic"], m["to"], m["cc"]), ("rust", "perf", ["Odin"], []))
+        # Wakes the architect's own wait (a member's, in its topic), and not the manager's.
+        self.assertEqual(self._actionable("Odin", "rust"), 2)
+        self.assertEqual(self._actionable("Loki", "rust", mode="manager"), 0)
+        s.register_listener(listener_id="l-odin", agent="Odin", topics=["rust"], session_id="odin", pid=os.getpid())
+        self.assertEqual(evaluate_stop_hook("claude", {"session_id": "odin"}, self.cfg)["decision"], "block")
+
+    def test_developer_may_not_name_an_architect(self) -> None:
+        with self.assertRaisesRegex(UsageError, "addressed by an architect or a manager: send to the team"):
+            self.store.send_team_message(topic="perf", sender="Hector", team="rust", to=["Odin"], kind="question", body="Q?")
+        with self.assertRaisesRegex(UsageError, "addressed by an architect or a manager"):
+            self.store.send_team_message(
+                topic="perf", sender="Hector", team="rust", to=["Loki", "Odin"], kind="question", body="Q?")
+        self.assertEqual(self._count(), 0)
+
+    def test_developer_names_a_manager(self) -> None:
+        m = self.store.send_team_message(topic="perf", sender="Hector", team="rust", to=["Loki"], kind="question", body="Q?")
+        self.assertEqual((m["topic"], m["origin_topic"], m["to"]), ("rust", "perf", ["Loki"]))
+        self.assertEqual(self._actionable("Loki", "rust", mode="manager"), 1)
+
+    def test_other_names_refused_with_the_list(self) -> None:
+        for name in ("Rob", "Nobody", "Athens"):
+            with self.assertRaisesRegex(UsageError, r"not an architect or manager of team rust; "
+                                                    r"its architect and managers: Loki, Odin \(architect\); nothing sent"):
+                self.store.send_team_message(topic="perf", sender="Nestor", team="rust", to=[name], kind="question", body="Q?")
+        self.assertEqual(self._count(), 0)
+
+    def test_low_traffic_recipient_refuses_note(self) -> None:
+        s = self.store
+        with self.assertRaisesRegex(UsageError, "Odin is low-traffic"):
+            s.send_team_message(topic="perf", sender="Nestor", team="rust", to=["Odin"], kind="note", body="fyi")
+        self.assertEqual(self._count(), 0)
+        m = s.send_team_message(topic="perf", sender="Nestor", team="rust", to=["Odin"], kind="note", body="fyi",
+                                force="he asked for it")
+        self.assertEqual(m["to"], ["Odin"])
+
+    def test_replies_between_architects_return_to_the_sender(self) -> None:
+        s = self.store
+        q = s.send_team_message(topic="perf", sender="Nestor", team="rust", to=["Odin"], kind="question", body="Q?")
+        r1 = s.send_team_message(topic="rust", sender="Odin", kind="answer", body="A1", reply_to=q["id"])
+        self.assertEqual((r1["topic"], r1["origin_topic"], r1["to"], r1["cc"]), ("perf", "rust", ["Nestor"], []))
+        self.assertEqual(self._actionable("Nestor", "perf"), 1)
+        r2 = s.send_team_message(topic="perf", sender="Nestor", kind="question", body="Q2", reply_to=r1["id"])
+        self.assertEqual((r2["topic"], r2["origin_topic"], r2["to"], r2["cc"]), ("rust", "perf", ["Odin"], []))
+        r3 = s.send_team_message(topic="rust", sender="Odin", kind="answer", body="A2", reply_to=r2["id"])
+        self.assertEqual((r3["topic"], r3["to"]), ("perf", ["Nestor"]))
+        self.assertEqual(len({x["thread_id"] for x in (q, r1, r2, r3)}), 1)
+        # The managers of neither team receive them.
+        for mgr, topic in (("Athens", "perf"), ("Loki", "rust")):
+            self.assertEqual(s.unread(agent=mgr, topics=[topic], mode="manager", include_fyi=True)["actionable_count"]
+                             + s.unread(agent=mgr, topics=[topic], include_fyi=True)["passive_count"], 0)
+
+    def test_reply_to_a_member_unchanged(self) -> None:
+        s = self.store
+        q = s.send_team_message(topic="perf", sender="Hector", team="rust", kind="question", body="Q?")
+        r = s.send_team_message(topic="rust", sender="Odin", kind="answer", body="A", reply_to=q["id"])
+        self.assertEqual((r["topic"], r["to"], r["cc"]), ("perf", ["Athens"], ["Hector"]))
+
+    def test_no_posting_into_an_unjoined_topic(self) -> None:
+        s = self.store
+        needle = r"you have not joined rust: use `--team rust` \(its manager\), or `--team rust --to <architect or manager>`"
+        for force in ("", "urgent"):
+            with self.assertRaisesRegex(UsageError, needle):
+                s.send_message(topic="rust", sender="Nestor", to=["Odin"], kind="question", body="Q?", force=force)
+        with self.assertRaisesRegex(UsageError, needle):
+            s.send_message(topic="rust", sender="Nestor", broadcast=True, kind="question", body="Q?")
+        self.assertEqual(self._count(), 0)
+        # A session-less identity (a script, the queue, the monitor) still posts.
+        m = s.send_message(topic="rust", sender="dasteam", to=["Odin"], kind="question", body="Q?")
+        self.assertEqual(m["to"], ["Odin"])
+        # A retired session no longer binds its name.
+        s.leave_session(session_id="hector")
+        s.send_message(topic="rust", sender="Hector", to=["Rob"], kind="question", body="Q?")
+        self.assertEqual(self._count(), 2)
+
+    def test_cli(self) -> None:
+        h = ["--home", str(self.home)]
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(msg_cli(h + ["--session", "nestor", "send", "--team", "rust", "--to", "Odin", "-k", "question", "Q?"]), 0)
+            self.assertEqual(msg_cli(h + ["--session", "odin", "send", "--re", "1", "-k", "answer", "A"]), 0)
+        self.assertEqual(out.getvalue().strip().splitlines(), ["sent #1 [rust:1] to Odin", "sent #2 [perf:1] to Nestor"])
+        for sid, argv, needle in (
+            ("hector", ["send", "--team", "rust", "--to", "Odin", "-k", "question", "x"], "addressed by an architect"),
+            ("nestor", ["send", "--team", "rust", "--to", "Rob", "-k", "question", "x"], "its architect and managers"),
+            ("nestor", ["--topic", "rust", "send", "--to", "Odin", "-k", "question", "x"], "you have not joined rust"),
+            ("nestor", ["--topic", "rust", "send", "--to", "Odin", "--force", "r", "-k", "question", "x"],
+             "you have not joined rust"),
+        ):
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(msg_cli(h + ["--session", sid] + argv), EX_USAGE)
+            self.assertEqual(len(err.getvalue().strip().splitlines()), 1)
+            self.assertIn(needle, err.getvalue())
+        self.assertEqual(self._count(), 2)
+
+    def test_daemon_parity(self) -> None:
+        srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        th.start()
+        try:
+            remote = RemoteStore(self.cfg, f"http://127.0.0.1:{srv.server_address[1]}")
+            m = remote.send_team_message(topic="perf", sender="Nestor", team="rust", to=["Odin"], kind="question", body="Q")
+            self.assertEqual((m["topic"], m["to"]), ("rust", ["Odin"]))
+            with self.assertRaisesRegex(UsageError, "you have not joined rust"):
+                remote.send_message(topic="rust", sender="Nestor", to=["Odin"], kind="question", body="Q")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class TestSchemaMigration(unittest.TestCase):

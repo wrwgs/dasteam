@@ -135,7 +135,7 @@ claude "You are Athens and the manager on the team on topic solver."
 claude "You are Loki and the manager on the team on topic frontend."
 ```
 - **Names:** use distinct agent names across teams, so that `dasteam top` and `queue list` stay readable.
-- **Roles:** only the manager joins with `--role manager` and receives other teams' mail. The architect (`--role architect`: design, soundness rulings and reviews, no implementation), developers, reviewers and operators all behave like members. Mail from other teams goes to every active manager of a team, so keep at least one joined while the team runs.
+- **Roles:** only the manager joins with `--role manager` and receives other teams' mail. The architect (`--role architect`: design, soundness rulings and reviews, no implementation), developers, reviewers and operators all behave like members. Mail from other teams goes to every active manager of a team, so keep at least one joined while the team runs; an architect or manager of another team may also name a team's architect.
 - **Monitor:** a single monitor (`dasteam_ctrl up`) serves all teams: each team's alerts (dead listeners, stalled jobs, overdue tasks) go to its own active managers; machine-wide ones (memory, dispatcher) to the managers of every live team; the monitor's manager gets those that would reach nobody.
 
 ### Talking across teams
@@ -143,11 +143,13 @@ Agents stay in their own topic and use the team-to-team channel:
 ```bash
 msg send --team frontend --kind question "Are you changing the parser this week?"
 msg send --re 42 "Yes, until Friday"   # answers a team message; goes back to the sending team
+msg send --team frontend --to Odin --kind question "Is the IR frozen?"  # an architect or manager to their architect
 ```
 - The message reaches the other team's manager as ordinary direct mail, shown as `Sender@solver`. Neither side joins or listens on the other topic.
-- A reply goes to the origin team's managers, with the original sender copied.
-- The send fails, and stores nothing, if the other team does not exist, is archived or has no active manager.
-- Do not post into another team's topic or address its members directly: the manager decides who acts.
+- `--to` names the other team's architect or managers instead. Anyone may name a manager; only an architect or manager names an architect. Any other name fails, listing the team's architect and managers.
+- A reply to an architect or manager goes back to that sender only; a reply to anyone else goes to the origin team's managers, with the original sender copied.
+- The send fails, and stores nothing, if the other team does not exist, is archived or has no active manager (or no such named recipient).
+- Do not post into another team's topic or address its members directly: a member with a session cannot send into a topic it has not joined, and the manager decides who acts.
 
 To you, this means one rule: ask your own team's manager to pass things on ("ask the solver team whether ..."), instead of copying messages between terminals.
 
