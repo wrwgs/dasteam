@@ -16,6 +16,9 @@ from zoneinfo import ZoneInfo
 EX_USAGE = 64
 EX_UNAVAILABLE = 69  # a service the command relies on is not running or not usable
 EX_TEMPFAIL = 75  # a wait returned before its event: run the same command again
+# The queue is busy and refused the job: wait for the `queue_room` mail before submitting it again.
+# Not 75, which says to run the command again at once.
+EX_BUSY = 76
 # A sub-agent cannot end its turn to wait, and its CLI cuts a long foreground command (Claude Code
 # moves one to the background after 180 s), after which it polls. So its waits return by themselves
 # before that, saying to run them again.
@@ -175,6 +178,17 @@ def fmt_ts(ts: float | None, tz_name: str | None = None, *, include_date: bool =
     if include_date:
         return dt.strftime("%Y-%m-%d %H:%M %Z")
     return dt.strftime("%H:%M %Z")
+
+
+def day_start(ts: float, tz_name: str | None = None) -> tuple[str, float]:
+    """The day `ts` falls on in `tz_name` (as for `fmt_ts`: the host's zone when None, UTC when
+    unknown), as an ISO date, and the time it began."""
+    try:
+        tz = ZoneInfo(tz_name) if tz_name else datetime.now().astimezone().tzinfo
+    except Exception:
+        tz = timezone.utc
+    start = datetime.fromtimestamp(ts, tz=tz).replace(hour=0, minute=0, second=0, microsecond=0)
+    return start.date().isoformat(), start.timestamp()
 
 
 def fmt_age_short(seconds: float) -> str:

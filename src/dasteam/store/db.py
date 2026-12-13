@@ -36,7 +36,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -105,6 +105,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     cancel_shards_json TEXT NOT NULL DEFAULT '[]',
     approval    TEXT,
     approved_by TEXT,
+    busy_admission TEXT,
     created_at  REAL NOT NULL,
     started_at  REAL,
     ended_at    REAL,
@@ -363,6 +364,23 @@ CREATE TABLE IF NOT EXISTS queue_held_results (
 );
 CREATE INDEX IF NOT EXISTS idx_held_results_queue ON queue_held_results(queue_name, held_at);
 
+-- Jobs a busy queue refused (`queue busy`), one row per refusal. A row with `mailed_at` NULL
+-- subscribes its submitter to the `queue_room` mail; the dispatcher mails each such submitter
+-- once while the queue has room and records when. `after_room`: the submitter's previous
+-- refusal had been answered by a room mail (a re-refusal). Rows feed `last_tick.busy` counts.
+CREATE TABLE IF NOT EXISTS queue_room_waiters (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    queue_name  TEXT NOT NULL,
+    who         TEXT NOT NULL,
+    topic       TEXT NOT NULL,
+    label       TEXT NOT NULL DEFAULT '',
+    refused_at  REAL NOT NULL,
+    after_room  INTEGER NOT NULL DEFAULT 0,
+    mailed_at   REAL
+);
+CREATE INDEX IF NOT EXISTS idx_room_waiters_queue ON queue_room_waiters(queue_name, refused_at);
+CREATE INDEX IF NOT EXISTS idx_room_waiters_waiting ON queue_room_waiters(queue_name, who) WHERE mailed_at IS NULL;
+
 -- Background services report here what they can do (e.g. `github:<host>:<pid>`, a monitor
 -- polling pull requests and whether it has credentials), so commands can refuse work no
 -- service would carry out. A report is current until `fresh_until`.
@@ -518,7 +536,9 @@ class LocalStore:
         adds `sessions.parent_session` (the parent session that started a sub-agent; unknown for
         older rows) and the `status_history` and `wip_limits` tables (created by the schema script);
         version 20 adds `shard_history.mean_gib` (a run's memory averaged over its time; unknown
-        for older rows).
+        for older rows); version 21 adds `jobs.busy_admission` (a job admitted, or refused after a
+        denial, while the queue was busy) and the `queue_room_waiters` table (created by the schema
+        script).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -581,6 +601,8 @@ class LocalStore:
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
                 conn.execute("ALTER TABLE jobs ADD COLUMN approved_by TEXT")
+            if "busy_admission" not in jcols:  # version 21
+                conn.execute("ALTER TABLE jobs ADD COLUMN busy_admission TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
                 "WHERE origin_topic IS NOT NULL"
@@ -3473,19 +3495,24 @@ class LocalStore:
         notify_on: str = "terminal",
         approval: str | None = None,
         approved_by: str | None = None,
+        busy_admission: str | None = None,
     ) -> dict[str, Any]:
         """Queue a job. `approval` is `pending` while its exclusive shards or its `high` class
-        await an architect (`approve_job`), `approved` once granted, None when nothing needs approval."""
+        await an architect (`approve_job`), `approved` once granted, None when nothing needs approval.
+        `busy_admission` is `admitted` for a job admitted while the queue was busy only because it
+        asks for high: it starts nothing until approved."""
         if approval not in (None, "pending", "approved"):
             raise UsageError(f"invalid approval {approval!r}")
+        if busy_admission not in (None, "admitted") or (busy_admission and approval != "pending"):
+            raise UsageError(f"invalid busy admission {busy_admission!r} (only for a job awaiting approval)")
         ts = now_ts()
         with self._tx(write=True) as conn:
             conn.execute(
                 """
                 INSERT INTO jobs(
                     id, queue_name, who, team, prio, label, state, manifest,
-                    notify_to, notify_topic, notify_on, approval, approved_by, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)
+                    notify_to, notify_topic, notify_on, approval, approved_by, busy_admission, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -3500,6 +3527,7 @@ class LocalStore:
                     notify_on,
                     approval,
                     approved_by,
+                    busy_admission,
                     ts,
                 ),
             )
@@ -3514,21 +3542,28 @@ class LocalStore:
                 )
         return self.get_job(job_id) or {}
 
-    def approve_job(self, *, job_id: str, by: str, approve: bool = True, cancel: bool = True) -> dict[str, Any]:
+    def approve_job(self, *, job_id: str, by: str, approve: bool = True, cancel: bool = True,
+                    refuse_busy: bool = False) -> dict[str, Any]:
         """Decide a job awaiting approval: approved, its exclusive shards may run and a `high` job
         runs as high; denied (`approve=False`), it is cancelled, unless `cancel` is False (a `high`
-        job without exclusive shards keeps running as `medium`). Returns the job; a job not
-        awaiting approval is a usage error."""
+        job without exclusive shards keeps running as `medium`). `refuse_busy` (a denial of a job
+        admitted while the queue was busy, while it still is) cancels it as refused by a busy queue
+        (`busy_admission = refused`). Returns the job; a job not awaiting approval is a usage error."""
         _, by_disp = validate_agent(by)
+        if refuse_busy and approve:
+            raise UsageError("refuse_busy: only for a denial")
         with self._tx(write=True) as conn:
-            row = conn.execute("SELECT approval, state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            row = conn.execute("SELECT approval, state, busy_admission FROM jobs WHERE id = ?", (job_id,)).fetchone()
             if not row:
                 raise UsageError(f"job {job_id!r} not found")
             if row["approval"] != "pending" or row["state"] not in ("queued", "running"):
                 raise UsageError(f"job {job_id} is not awaiting approval")
+            if refuse_busy and row["busy_admission"] != "admitted":
+                raise UsageError(f"job {job_id} was not admitted while the queue was busy")
             conn.execute(
-                "UPDATE jobs SET approval = ?, approved_by = ?, cancel_requested = ? WHERE id = ?",
-                ("approved" if approve else "denied", by_disp, 0 if approve or not cancel else 1, job_id),
+                "UPDATE jobs SET approval = ?, approved_by = ?, cancel_requested = ?, busy_admission = ? WHERE id = ?",
+                ("approved" if approve else "denied", by_disp, 0 if approve or not (cancel or refuse_busy) else 1,
+                 "refused" if refuse_busy else row["busy_admission"], job_id),
             )
         return self.get_job(job_id) or {}
 
@@ -3773,6 +3808,68 @@ class LocalStore:
         """Forget held results once mailed; returns how many."""
         with self._tx(write=True) as conn:
             return sum(conn.execute("DELETE FROM queue_held_results WHERE job_id = ?", (j,)).rowcount for j in job_ids)
+
+    def add_room_waiter(self, *, queue_name: str, who: str, topic: str, label: str = "") -> dict[str, Any]:
+        """Record that busy queue `queue_name` refused `who`'s job (`label`), subscribing `who` to
+        one `queue_room` mail in `topic`. Returns `after_room` (the submitter's last refusal had been
+        answered by a room mail: a re-refusal) and `waiting` (it was subscribed already)."""
+        with self._tx(write=True) as conn:
+            last = conn.execute(
+                "SELECT mailed_at FROM queue_room_waiters WHERE queue_name = ? AND LOWER(who) = LOWER(?) "
+                "ORDER BY id DESC LIMIT 1", (queue_name, who),
+            ).fetchone()
+            waiting = conn.execute(
+                "SELECT 1 FROM queue_room_waiters WHERE queue_name = ? AND LOWER(who) = LOWER(?) AND mailed_at IS NULL "
+                "LIMIT 1", (queue_name, who),
+            ).fetchone() is not None
+            after_room = bool(last is not None and last["mailed_at"] is not None and not waiting)
+            conn.execute(
+                "INSERT INTO queue_room_waiters(queue_name, who, topic, label, refused_at, after_room) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (queue_name, who, topic, flatten_one_line(label), now_ts(), int(after_room)),
+            )
+        return {"after_room": after_room, "waiting": waiting}
+
+    def room_waiters(self, *, queue_name: str) -> list[dict[str, Any]]:
+        """The submitters waiting for a `queue_room` mail of `queue_name`, one row each: `who` and
+        `topic` of the latest refusal, `refusals` (how many since the last mail), `labels` (the
+        refused jobs', comma-separated) and `last_at`."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT who, topic, COUNT(*) AS refusals, GROUP_CONCAT(DISTINCT label) AS labels, "
+                "MAX(refused_at) AS last_at FROM queue_room_waiters "
+                "WHERE queue_name = ? AND mailed_at IS NULL GROUP BY LOWER(who) ORDER BY last_at",
+                (queue_name,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def mark_room_mailed(self, *, queue_name: str, who: str, upto: float, keep_s: float = 7 * 86400.0) -> int:
+        """Record that `who` got the room mail for its refusals up to `upto` (a later refusal
+        keeps it subscribed); forget refusals mailed more than `keep_s` ago. Returns how many rows
+        were marked."""
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            n = conn.execute(
+                "UPDATE queue_room_waiters SET mailed_at = ? WHERE queue_name = ? AND LOWER(who) = LOWER(?) "
+                "AND mailed_at IS NULL AND refused_at <= ?", (ts, queue_name, who, float(upto)),
+            ).rowcount
+            conn.execute("DELETE FROM queue_room_waiters WHERE queue_name = ? AND mailed_at < ?",
+                         (queue_name, ts - float(keep_s)))
+        return n
+
+    def room_refusal_counts(self, *, queue_name: str, since: float) -> dict[str, int]:
+        """Refusals of busy queue `queue_name` since `since`: `refusals`, `rerefusals` (after a
+        room mail, see `add_room_waiter`) and `waiters` (submitters subscribed now)."""
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n, COALESCE(SUM(after_room), 0) AS re FROM queue_room_waiters "
+                "WHERE queue_name = ? AND refused_at >= ?", (queue_name, float(since)),
+            ).fetchone()
+            waiters = conn.execute(
+                "SELECT COUNT(DISTINCT LOWER(who)) FROM queue_room_waiters WHERE queue_name = ? AND mailed_at IS NULL",
+                (queue_name,),
+            ).fetchone()[0]
+        return {"refusals": int(row["n"]), "rerefusals": int(row["re"]), "waiters": int(waiters)}
 
     def set_queue_meta(self, queue_name: str, key: str, value: Any) -> None:
         ts = now_ts()
