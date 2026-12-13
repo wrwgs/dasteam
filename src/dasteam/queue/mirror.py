@@ -14,6 +14,8 @@ Store (`<root>/boot-<boot id>/`, on one local filesystem; a root on a network on
 - `objects/<h[:2]>/<sha256>[.x]`: each content once, read-only (`.x`: executable). A new object
   is written to `tmp/`, then hard-linked to its name, which fails if it exists: a name appears
   only with its complete content, and equal contents are stored once.
+- `idents/<ino & 0xff>/<dev>-<ino>-<size>-<mtime_ns>`: a symlink naming the object
+  stored for a source file of that identity, for any source (see Freshness).
 - `srcs/<key>/`: one mirrored source directory (key: hash of its real path): `lock`,
   `index.json` (the last snapshot: each file's identity and object) and `trees/<id>/`, the
   snapshot as a tree of hard links into the objects (id: hash of its listing, so an unchanged
@@ -33,26 +35,40 @@ A job that changes a mirrored directory after its first use of it on a host (a b
 after a test shard, in one job) does not see the change there.
 Validation opens each source directory (listing it) and each source file: on NFS an open
 revalidates with the server (close-to-open), where `stat` may answer from the attribute cache
-(`actimeo`). A file is identified by (inode, size, mtime_ns, ctime_ns) from `fstat` of that open
-descriptor; only a file whose identity is not in the previous snapshot is read (through the same
-descriptor) and stored. A file that changes while it is read fails the snapshot.
+(`actimeo`). A file is identified by (device, inode, size, mtime_ns) from `fstat` of that open
+descriptor (the device because inode numbers are only unique within one filesystem). This
+assumes that a file's content changes only with a new inode, size or mtime: the producer
+replaces a file by rename (a new inode) or writes it in place (a new mtime), never rewrites it
+in place at the same size and restores its mtime; rsync and make rely on the same. The ctime is
+not part of it: making a hard link changes it, and a producer that restores outputs as hard
+links of shared files would otherwise invalidate every snapshot of those files on each restore.
+A file whose identity is in the source's previous snapshot keeps its object. Else its identity
+is looked up in `idents/`, which records the identities of all sources' snapshots; an entry is
+used only when its object still exists. Only a file found in neither is read
+(through the same descriptor) and stored, and its entry written (a symlink created under a temp
+name, renamed into place). Equal identities have equal contents, so entries written by racing
+calls name the same object, and a missing or stale entry only costs a read. A file that changes
+while it is read fails the snapshot.
 NFS cost per job and host, for a directory of ~4,000 files of which a handful changed: ~4,000
 OPEN + CLOSE (no delegations), the READDIRs of its subdirectories (~1 MB of listings) and the
 bytes of the changed files only; the opens run on `OPEN_THREADS` threads (~1 ms each: ~0.5 s).
-Later shards of the job: none.
+Later shards of the job: none. A new source whose files are hard links of already-mirrored
+files costs only the opens and listings.
 
 Concurrency. Many shards of one job and of several jobs may start at once. Building a source's
 snapshot takes its exclusive `flock` (`srcs/<key>/lock`); a shard waiting on it re-reads the
 job record after acquiring it, so one shard per job and source validates. Every call holds a
-shared `flock` on `gc.lock` while it resolves its entries; collection takes it exclusively. No
-lock is held while the command runs.
+shared `flock` on `gc.lock` while it resolves its entries; collection takes it exclusively, so
+an object found present while a snapshot is built stays until the tree linking it is published.
+No lock is held while the command runs.
 
 Cleanup (`collect`, run by `--gc` or opportunistically by a call whose store was not collected
 for `GC_EVERY_S`, without waiting for the lock): with `gc.lock` held exclusively (so no call is
 resolving or building) it removes the stores of earlier boots, temp files and trees, every tree
 not used (resolved for a command) for `max_idle_hours` (default 24) by renaming it away first,
 job records older than that or whose tree is gone, a source's index when its tree is gone, a
-source with no tree left, and every object no tree links (link count 1). A command still
+source with no tree left, every object no tree links (link count 1), and every `idents/` entry
+whose identity is in no remaining index or whose object is gone. A command still
 running on a removed tree keeps its open files; one that opens new files of a tree it resolved
 more than `max_idle_hours` ago may miss them.
 
@@ -88,9 +104,10 @@ DEFAULT_MAX_IDLE_HOURS = 24.0
 GC_EVERY_S = 3600.0
 OPEN_THREADS = 8
 CHUNK = 1 << 20
-INDEX_VERSION = 1
+INDEX_VERSION = 2  # files: [dev, ino, size, mtime_ns, object]; 1: [ino, size, mtime_ns, ctime_ns, object]
 
 _SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_OBJECT_RE = re.compile(r"^[0-9a-f]{64}(\.x)?$")
 
 
 class MirrorError(Exception):
@@ -116,6 +133,20 @@ def _remove_tree(path: Path) -> None:
     shutil.rmtree(path)
 
 
+def _index_files(idx: dict[str, Any]) -> dict[str, list[Any]]:
+    """An index's files as [dev, ino, size, mtime_ns, object] (dev None for version 1, whose
+    ctime is ignored); empty for an unknown version."""
+    try:
+        files = idx.get("files") or {}
+        if idx.get("version") == INDEX_VERSION:
+            return {rel: [e[0], e[1], e[2], e[3], e[4]] for rel, e in files.items()}
+        if idx.get("version") == 1:
+            return {rel: [None, e[0], e[1], e[2], e[4]] for rel, e in files.items()}
+    except (AttributeError, IndexError, KeyError, TypeError):
+        pass
+    return {}
+
+
 class MirrorStore:
     """The mirror store under `root` (see the module docstring)."""
 
@@ -126,10 +157,11 @@ class MirrorStore:
         self.tmp = self.base / "tmp"
         self.srcs = self.base / "srcs"
         self.jobs = self.base / "jobs"
+        self.idents = self.base / "idents"
         self.gc_stamp = self.base / "gc.stamp"
 
     def prepare(self) -> None:
-        for d in (self.objects, self.tmp, self.srcs, self.jobs):
+        for d in (self.objects, self.tmp, self.srcs, self.jobs, self.idents):
             d.mkdir(parents=True, exist_ok=True)
         if fstype.is_network_fs(self.base):
             raise MirrorError(f"mirror root {self.root} is on a network filesystem")
@@ -204,11 +236,11 @@ class MirrorStore:
             idx = json.loads((sdir / "index.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return {}
-        if idx.get("version") != INDEX_VERSION or idx.get("source") != src:
+        if not isinstance(idx, dict) or idx.get("source") != src:
             return {}
         if not (sdir / "trees" / str(idx.get("tree"))).is_dir():
             return {}  # its objects may be gone with it
-        return dict(idx.get("files") or {})
+        return _index_files(idx)
 
     def _snapshot(self, src: str, sdir: Path) -> Path:
         """Validate `src` against its last snapshot, store new contents, publish its tree."""
@@ -253,8 +285,10 @@ class MirrorStore:
                     files.append(r)
 
     def _ingest(self, src: str, rel: str, prev: list[Any] | None) -> list[Any] | None:
-        """[ino, size, mtime_ns, ctime_ns, object] of a source file, its content stored when its
-        identity is new; None when it is gone or no longer a regular file."""
+        """[dev, ino, size, mtime_ns, object] of a source file, its content stored when its
+        identity is new to the source and to `idents/`; None when it is gone or no longer a
+        regular file. `prev`: its entry in the source's last snapshot (dev None: an index of
+        version 1, which has no device)."""
         try:
             fd = os.open(os.path.join(src, rel), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
         except FileNotFoundError:
@@ -263,12 +297,54 @@ class MirrorStore:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 return None
-            ident = [st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
-            if prev is not None and list(prev[:4]) == ident:
+            ident = [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+            if prev is not None and prev[0] in (None, ident[0]) and prev[1:4] == ident[1:]:
+                if prev[0] is None:  # from a version 1 index: not recorded in `idents/` yet
+                    self._record_ident(ident, prev[4], replace=False)
                 return [*ident, prev[4]]
-            return [*ident, self._store_object(fd, st, os.path.join(src, rel))]
+            obj = self._known_object(ident)
+            if obj is None:
+                obj = self._store_object(fd, st, os.path.join(src, rel))
+                self._record_ident(ident, obj, replace=True)
+            return [*ident, obj]
         finally:
             os.close(fd)
+
+    def _ident_path(self, ident: list[Any]) -> Path:
+        """The `idents/` entry of a file identity [dev, ino, size, mtime_ns]."""
+        return self.idents / f"{ident[1] & 0xff:02x}" / "-".join(str(x) for x in ident)
+
+    def _known_object(self, ident: list[Any]) -> str | None:
+        """The object recorded for a file identity by any source, when it still exists."""
+        return self._known_object_at(self._ident_path(ident))
+
+    def _known_object_at(self, path: Path) -> str | None:
+        try:
+            obj = os.readlink(path)
+        except OSError:
+            return None
+        if not _OBJECT_RE.match(obj) or not (self.objects / obj[:2] / obj).is_file():
+            return None  # collected since
+        return obj
+
+    def _record_ident(self, ident: list[Any], obj: str, *, replace: bool) -> None:
+        """Record `obj` as the content of a file identity; `replace`: over an existing entry,
+        which then names an object that is gone (the same identity has the same content)."""
+        path = self._ident_path(ident)
+        path.parent.mkdir(exist_ok=True)
+        if not replace:
+            try:
+                os.symlink(obj, path)
+            except FileExistsError:
+                pass
+            return
+        tmp = self.tmp / f"ident-{uuid.uuid4().hex}"
+        os.symlink(obj, tmp)
+        try:
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _store_object(self, fd: int, st: os.stat_result, what: str) -> str:
         h = hashlib.sha256()
@@ -281,9 +357,7 @@ class MirrorStore:
                     out.write(chunk)
                     n += len(chunk)
             now = os.fstat(fd)
-            if n != st.st_size or (now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (
-                st.st_size, st.st_mtime_ns, st.st_ctime_ns
-            ):
+            if n != st.st_size or (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
                 raise MirrorError(f"{what} changed while it was copied")
             exe = bool(st.st_mode & 0o111)
             os.chmod(tmp, 0o555 if exe else 0o444)
@@ -352,7 +426,7 @@ class MirrorStore:
             return self._collect_locked(time.time() - max_idle_hours * 3600.0)
 
     def _collect_locked(self, cutoff: float) -> dict[str, int]:
-        out = {"boots": 0, "trees": 0, "jobs": 0, "objects": 0, "bytes": 0}
+        out = {"boots": 0, "trees": 0, "jobs": 0, "objects": 0, "bytes": 0, "idents": 0}
         for p in self.root.iterdir():
             if p != self.base and p.name.startswith("boot-") and p.is_dir():
                 with self._flock(p / "gc.lock", fcntl.LOCK_EX | fcntl.LOCK_NB) as idle:
@@ -366,6 +440,7 @@ class MirrorStore:
             else:
                 p.unlink()
         live: set[str] = set()
+        live_idents: set[str] = set()
         for sdir in self.srcs.iterdir() if self.srcs.is_dir() else ():
             trees = sdir / "trees"
             for t in trees.iterdir() if trees.is_dir() else ():
@@ -384,7 +459,11 @@ class MirrorStore:
             try:
                 idx = json.loads((sdir / "index.json").read_text(encoding="utf-8"))
                 keep = str((trees / str(idx.get("tree"))).relative_to(self.base)) in live
-            except (OSError, ValueError):
+                if keep:
+                    for e in _index_files(idx).values():
+                        if e[0] is not None:  # a version 1 index has no device
+                            live_idents.add(self._ident_path(e[:4]).name)
+            except (OSError, ValueError, TypeError, AttributeError):
                 keep = False
             if not keep:
                 (sdir / "index.json").unlink(missing_ok=True)
@@ -407,6 +486,12 @@ class MirrorStore:
                     obj.unlink()
                     out["objects"] += 1
                     out["bytes"] += st.st_size
+        for fan in self.idents.iterdir() if self.idents.is_dir() else ():
+            for p in fan.iterdir():
+                if p.name in live_idents and self._known_object_at(p) is not None:
+                    continue
+                p.unlink(missing_ok=True)
+                out["idents"] += 1
         return out
 
 
