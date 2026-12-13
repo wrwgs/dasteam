@@ -32,6 +32,16 @@ def _metrics(busy_cores: float) -> HostMetrics:
     return HostMetrics(CORES, float(CORES), pct, 100.0 - pct, 0, 64.0, 48.0, 16.0, 0.0, 0.0, 0.0, "normal", "b1", False)
 
 
+def _meter_at_host_samples(owner: Any, calls: list[float]) -> Any:
+    """The queue's CPU meter of `owner` (a dispatcher or worker) told the time of the host sample
+    it pairs with (`calls[-1]`, the meter's contract) instead of the later time the tick reads: a
+    mocked counter frozen at the host sample then covers exactly the host's interval, however long
+    the tick takes between the two."""
+    meter = owner._queue_cpu
+    sample = meter.sample
+    return mock.patch.object(meter, "sample", side_effect=lambda _t: sample(calls[-1]))
+
+
 def _last_tick(disp: Dispatcher) -> dict[str, Any]:
     return [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"tick"' in ln][-1]
 
@@ -93,7 +103,7 @@ class TestOutsideBusy(unittest.TestCase):
             stat.write_text(f"usage_usec {1000000 + int(used_s * 1e6)}\n")
             return _metrics(4.0 + 1.0)  # and one core of load beside the queue
 
-        with mock.patch.object(disp.sampler, "sample", side_effect=sample):
+        with mock.patch.object(disp.sampler, "sample", side_effect=sample), _meter_at_host_samples(disp, calls):
             disp.tick()
             time.sleep(0.2)
             disp.tick()
@@ -119,7 +129,7 @@ class TestOutsideBusy(unittest.TestCase):
             stat.write_text(f"usage_usec {int(3.0 * (t - calls[0]) * 1e6)}\n")
             return _metrics(3.0 + 2.0)
 
-        with mock.patch.object(worker.sampler, "sample", side_effect=sample):
+        with mock.patch.object(worker.sampler, "sample", side_effect=sample), _meter_at_host_samples(worker, calls):
             worker.tick()
             time.sleep(0.2)
             state = worker.tick()
@@ -150,7 +160,7 @@ class TestOutsideBusy(unittest.TestCase):
 
         disp._acquire_lock()
         try:
-            with mock.patch.object(disp.sampler, "sample", side_effect=sample):
+            with mock.patch.object(disp.sampler, "sample", side_effect=sample), _meter_at_host_samples(disp, calls):
                 disp.tick()  # starts the shard
                 for _ in range(100):
                     if receipt.is_file():

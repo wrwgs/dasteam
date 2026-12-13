@@ -95,8 +95,12 @@ class _BusyCase(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_", "QUEUE_"))}
         self._env = mock.patch.dict(os.environ, env, clear=True)
         self._env.start()
+        # A 16-core host: a shard's cores are capped at the host's, and the jobs below declare 16.
+        self._cores = mock.patch.object(os, "cpu_count", return_value=16)
+        self._cores.start()
 
     def tearDown(self) -> None:
+        self._cores.stop()
         self._env.stop()
         self.store.close()
         self.tmp.cleanup()
