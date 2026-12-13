@@ -985,8 +985,8 @@ class LocalStore:
             lines = [f"{sender} {why}: {len(mine)} open task{'s' if len(mine) != 1 else ''} now yours. Take each on, "
                      f"or hand it on (`msg task update <id> --owner NAME` or `--state backlog`)."]
             lines += [f"- #{t['id']} [{t['state']} {t['priority']}] {t['title']}" for t in mine]
-            sent = self.send_message(topic=topic, sender=sender, to=[to], kind="handover",
-                                     subject=f"{len(mine)} tasks of {sender} are yours", body="\n".join(lines))
+            sent = self.record_message(topic=topic, sender=sender, to=[to], kind="handover",
+                                       subject=f"{len(mine)} tasks of {sender} are yours", body="\n".join(lines))
             ids.append(int(sent["id"]))
         return ids
 
@@ -1958,7 +1958,8 @@ class LocalStore:
         mail rules: kinds `request` and `task` reference a task (`task_id`, or `new_task`: the title
         of a new task for the one `to` recipient), and a low-traffic member (`set_quiet`) gets no
         kind `note` and no copy, and is passed by in a broadcast. `force` (a reason, put first in
-        the body) overrides the low-traffic rule."""
+        the body) overrides the low-traffic rule. A sender with an active session posts only into a
+        team it has joined (`send_team_message` reaches another team); `force` does not lift that."""
         to_list = [validate_agent(r) for r in (to or []) if r and r != "*"]
         if any(r == "*" for r in (to or [])):
             broadcast = True
@@ -1985,6 +1986,23 @@ class LocalStore:
             run_watch_id=run_watch_id,
             force=force,
             new_task=new_task,
+            joined_only=True,
+        )
+
+    def record_message(
+        self, *, topic: str, sender: str, to: list[str], kind: str, subject: str = "", body: str = "",
+        priority: str = "normal", task_id: int | None = None,
+    ) -> dict[str, Any]:
+        """Mail recorded for `sender` that it does not post now: the notice of an action it took (a
+        task assigned, tasks handed on), whose own rules decide where it may act, or imported
+        history. Delivered as by `send_message` (`to` may hold `*`, everyone), without its rule
+        that a sender posts only into a team it has joined. Local only: not an RPC method."""
+        if not any(r for r in to):
+            raise UsageError("must specify at least one recipient")
+        return self._send(
+            topic=topic, sender=sender, to_list=[validate_agent(r) for r in to if r and r != "*"], cc_list=[],
+            broadcast="*" in to, kind=kind, subject=subject, body=body, priority=priority, reply_to=None,
+            task_id=task_id, job_id=None, status=None, session_id=None, attachments=None, create_topic=False,
         )
 
     def send_team_message(
@@ -1993,6 +2011,7 @@ class LocalStore:
         topic: str,
         sender: str,
         team: str | None = None,
+        to: list[str] | None = None,
         kind: str,
         subject: str = "",
         body: str = "",
@@ -2005,18 +2024,26 @@ class LocalStore:
         attachments: list[dict[str, Any]] | None = None,
         force: str = "",
     ) -> dict[str, Any]:
-        """Team-to-team message from the sender's team `topic` to the managers of team `team`.
+        """Team-to-team message from the sender's team `topic` to the managers of team `team`,
+        or to the architects and managers of `team` it names (`to`).
 
         It is stored in the destination topic with `origin_topic = topic`, addressed
-        to every active manager session there, so their ordinary listeners and Stop
-        hooks see it as direct mail. A reply to a team message (`reply_to`) goes back
-        to the origin team's managers with the original sender copied; `team` may
-        then be omitted. Fails, sending nothing, when the destination has no manager.
+        to its recipients there, so their ordinary listeners and Stop hooks see it as
+        direct mail. A named recipient must be an active architect or manager of `team`,
+        and only an architect or manager of `topic` names an architect. A reply to a team
+        message (`reply_to`) goes back to its sender when that is an architect or manager
+        of the origin team, otherwise to the origin team's managers with the original sender
+        copied; `team` may then be omitted. A low-traffic recipient addressed by name or by
+        reply gets no kind `note` unless `force`. Fails, sending nothing, when a name is not
+        an architect or manager of `team` or the message would go to managers there are none of.
         """
+        named = [validate_agent(r) for r in (to or []) if r]
+        if named and not team:
+            raise UsageError("naming recipients of another team needs --team T")
         return self._send(
             topic=topic,
             sender=sender,
-            to_list=[],
+            to_list=named,
             cc_list=[],
             broadcast=False,
             kind=kind,
@@ -2042,8 +2069,11 @@ class LocalStore:
         origin: str,
         team: str,
         parent: sqlite3.Row | None,
-    ) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]]:
-        """Resolve (destination topic, manager recipients, copied recipients) inside the send transaction."""
+        sender_key: str,
+        named: list[tuple[str, str]],
+    ) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]], bool]:
+        """Resolve (destination topic, recipients, copied recipients, whether the recipients were
+        chosen by person: by name or as the sender replied to) inside the send transaction."""
         if team:
             dest, _ = validate_topic(team)
         elif parent is not None and parent["origin_topic"] and parent["topic"] == origin:
@@ -2057,22 +2087,58 @@ class LocalStore:
             raise UsageError(f"team {dest!r} does not exist; nothing sent")
         if trow["archived_at"] is not None:
             raise UsageError(f"team {dest!r} is archived; nothing sent")
-        rows = conn.execute(
-            """
-            SELECT s.agent, s.agent_disp
-            FROM sessions s, json_each(s.topics_json) t
-            WHERE s.state = 'active' AND s.role = 'manager' AND s.parent_agent IS NULL AND t.value = ?
-            ORDER BY s.agent, s.heartbeat_at
-            """,
-            (dest,),
-        ).fetchall()
-        managers = list({r["agent"]: (r["agent"], r["agent_disp"]) for r in rows}.values())
+        staff = self._team_staff(conn, dest)
+        if named:
+            wrong = [d for k, d in named if k not in staff]
+            if wrong:
+                listed = ", ".join(f"{d} (architect)" if role == "architect" else d for d, role in staff.values())
+                raise UsageError(
+                    f"{', '.join(wrong)} {'is' if len(wrong) == 1 else 'are'} not an architect or manager of team "
+                    f"{dest}; " + (f"its architect and managers: {listed}" if listed else "it has none active")
+                    + "; nothing sent"
+                )
+            if any(staff[k][1] == "architect" for k, _ in named):
+                row = self._joined(conn, sender_key, origin)
+                if not row or row["role"] not in STAFFING_ROLES:
+                    raise UsageError(
+                        f"a team's architect is addressed by an architect or a manager: send to the team "
+                        f"(`--team {dest}`), its manager passes it on"
+                    )
+            return dest, [(k, staff[k][0]) for k, _ in named], [], True
+        if parent is not None and parent["origin_topic"] == dest and parent["sender"] in staff:
+            # A reply to an architect or manager of the origin team returns to that sender only.
+            return dest, [(parent["sender"], staff[parent["sender"]][0])], [], True
+        managers = [(k, d) for k, (d, role) in staff.items() if role == "manager"]
         if not managers:
             raise UsageError(f"team {dest!r} has no active manager; nothing sent")
         copied: list[tuple[str, str]] = []
         if parent is not None and parent["origin_topic"] == dest:
             copied.append((parent["sender"], parent["sender_disp"]))
-        return dest, managers, copied
+        return dest, managers, copied, False
+
+    @staticmethod
+    def _team_staff(conn: sqlite3.Connection, topic_slug: str) -> dict[str, tuple[str, str]]:
+        """The active architects and managers of team `topic_slug` (root sessions): key ->
+        (display name, role), `architect` when any of the name's sessions there is one."""
+        out: dict[str, tuple[str, str]] = {}
+        for r in conn.execute(
+            "SELECT s.agent, s.agent_disp, s.role FROM sessions s, json_each(s.topics_json) t "
+            "WHERE s.state = 'active' AND s.role IN ('architect', 'manager') AND s.parent_agent IS NULL "
+            "AND t.value = ? ORDER BY s.agent, s.heartbeat_at",
+            (topic_slug,),
+        ):
+            was = out.get(r["agent"], ("", ""))[1]
+            out[r["agent"]] = (r["agent_disp"], "architect" if "architect" in (r["role"], was) else "manager")
+        return out
+
+    @staticmethod
+    def _low_traffic_refusal(hit: list[str]) -> UsageError:
+        return UsageError(
+            f"{', '.join(hit)} {'is' if len(hit) == 1 else 'are'} low-traffic: send them only "
+            f"results they asked for, review requests, decisions needed or soundness findings "
+            f"(say which with --kind result|review|question|decision|block; no note, no --cc), "
+            f"or override with --force \"<reason>\""
+        )
 
     def _send(
         self,
@@ -2098,6 +2164,7 @@ class LocalStore:
         run_watch_id: int | None = None,
         force: str = "",
         new_task: str = "",
+        joined_only: bool = False,
     ) -> dict[str, Any]:
         topic_slug, _ = validate_topic(topic)
         sender_key, sender_disp = validate_agent(sender)
@@ -2167,11 +2234,23 @@ class LocalStore:
             origin_topic = None
             if team_route:
                 origin_topic = topic_slug
-                topic_slug, to_list, cc_list = self._team_route(
-                    conn, origin=origin_topic, team=team, parent=parent_row
+                topic_slug, to_list, cc_list, by_person = self._team_route(
+                    conn, origin=origin_topic, team=team, parent=parent_row, sender_key=sender_key, named=to_list
                 )
+                if by_person and kind_clean == "note" and not force:
+                    quiet = self._quiet_members(conn, topic_slug)
+                    if hit := [d for k, d in to_list if k in quiet]:
+                        raise self._low_traffic_refusal(hit)
             skipped: dict[str, str] = {}
             if not team_route:
+                joined = self._joined(conn, sender_key, topic_slug)
+                if joined_only and not joined and conn.execute(
+                    "SELECT 1 FROM sessions WHERE agent = ? AND state = 'active' LIMIT 1", (sender_key,)
+                ).fetchone():
+                    raise UsageError(
+                        f"you have not joined {topic_slug}: use `--team {topic_slug}` (its manager), or "
+                        f"`--team {topic_slug} --to <architect or manager>`"
+                    )
                 if new_task:
                     if broadcast or len({k for k, _ in to_list}) != 1:
                         raise UsageError("--new-task needs exactly one --to recipient: the task's owner")
@@ -2179,7 +2258,7 @@ class LocalStore:
                         conn, slug=topic_slug, title=new_task, owner=to_list[0], assigner=(sender_key, sender_disp),
                         priority="medium", ack_due=ts + 600.0, summary="", kind="task", pr=None, ts=ts,
                     )
-                if self._joined(conn, sender_key, topic_slug):
+                if joined:
                     # The team's mail rules bind its joined members; the queue, the monitor and
                     # the owner are not joined.
                     if kind_clean in TASK_MAIL_KINDS and task_id is None:
@@ -2193,12 +2272,7 @@ class LocalStore:
                         hit = [d for k, d in to_list if k in quiet] if kind_clean == "note" else []
                         hit += [d for k, d in cc_list if k in quiet and d not in hit]
                         if hit:
-                            raise UsageError(
-                                f"{', '.join(hit)} {'is' if len(hit) == 1 else 'are'} low-traffic: send them only "
-                                f"results they asked for, review requests, decisions needed or soundness findings "
-                                f"(say which with --kind result|review|question|decision|block; no note, no --cc), "
-                                f"or override with --force \"<reason>\""
-                            )
+                            raise self._low_traffic_refusal(hit)
                         if broadcast:
                             skipped = quiet
                 to_list = self._with_proxies(conn, to_list)
@@ -2857,7 +2931,7 @@ class LocalStore:
         """Mail a task to its new owner; the mail's `msg ack` accepts the task."""
         prio = task["priority"]
         kind = "" if task["kind"] == "task" else f"{task['kind']} "
-        msg = self.send_message(
+        msg = self.record_message(
             topic=task["topic"],
             sender=sender_disp,
             to=[task["owner_disp"]],

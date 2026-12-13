@@ -489,10 +489,14 @@ def build_parser() -> StrictParser:
 
     # send
     ps = sub.add_parser("send", help="send message")
-    ps.add_argument("--to", action="append", help="direct recipient(s), comma-separated")
+    ps.add_argument("--to", action="append",
+                    help="direct recipient(s), comma-separated; with --team: that team's architect or manager(s)")
     ps.add_argument("--cc", action="append", help="passive CC recipient(s), comma-separated")
     ps.add_argument("--broadcast", action="store_true", help="broadcast to all topic members")
-    ps.add_argument("--team", help="another team's topic: deliver to its manager(s) without joining it")
+    ps.add_argument("--team", help="another team's topic, which you need not join: to its manager(s), or with --to to "
+                                   "its architect (only an architect or manager names one) or a manager; an answer "
+                                   "(--re) returns to you if you are an architect or manager, else to your "
+                                   "managers. Never post into a topic you have not joined")
     ps.add_argument("--kind", "-k", default="note", help="message kind (e.g. review, result, question, decision)")
     ps.add_argument("--subject", "-s", default="", help="1-line subject")
     ps.add_argument("--re", type=int, help="reply to message ID")
@@ -967,12 +971,14 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.force:  # named only when given, so a daemon of an older version still takes plain mail
                 common["force"] = args.force
             direct = bool(to_list or cc_list or args.broadcast)
-            if args.team and (direct or args.create):
-                raise UsageError("--team excludes --to, --cc, --broadcast and --create")
+            if args.team and (cc_list or args.broadcast or args.create):
+                raise UsageError("--team excludes --cc, --broadcast and --create")
             if args.team or (args.re is not None and not direct):
                 # A team message, or a recipient-less reply routed back to a team message's origin.
                 if args.new_task:
                     raise UsageError("--new-task needs exactly one --to recipient: the task's owner")
+                if to_list:  # named only when given, so a daemon of an older version still takes plain team mail
+                    common["to"] = to_list
                 msg = store.send_team_message(team=args.team, **common)
             else:
                 if args.new_task:

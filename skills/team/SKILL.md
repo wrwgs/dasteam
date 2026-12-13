@@ -46,7 +46,7 @@ The tool refuses the entries marked ✗.
 | A queue result or an alert about someone else's work | Leave it: they have it | Forwarding it to them |
 | A ruling or decision was mailed | Act on it; cite it as `#<id>` | Re-sending it to people who already have it |
 | Everyone must know (a rule, the main tip, an ownership change) | `--broadcast` | A broadcast for anything else |
-| Another team | `msg send --team <their-topic>`; answer with `--re <id>` | Posting into their topic |
+| Another team | `msg send --team <their-topic>` reaches its manager; an architect or manager adds `--to <their architect or manager>`; answer with `--re <id>` | Posting into their topic or listening on it |
 | A patch, log or report | `--attach <file>`, with repo, base commit and the action needed | Pasting it into the body |
 | You need to know something | `msg who`, `msg task list`, `msg task show <id>`, `msg search`, `msg thread <id>`, `msg digest` | Asking by mail what these show |
 | You need a scratch tree | Name it `<Name>-<purpose>`; remove it when its work is committed | A tree under someone else's name, or no one's |

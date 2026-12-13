@@ -518,11 +518,10 @@ def import_v1_topic(
             body_start += 1
         body = "\n".join(lines[body_start:]).strip()
         try:
-            store.send_message(
+            store.record_message(  # history: its senders do not post it now
                 topic=tname,
                 sender=sender,
                 to=raw_to,
-                broadcast=("*" in raw_to),
                 kind=kind,
                 body=body or p.name,
             )
