@@ -49,10 +49,19 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
 |---|---|---|
 | `medium` | Everything routine, including checks before a push | The default |
 | `low` | Censuses, bisects, sweeps, background gates | `--prio low`: it waits for room and never holds others |
-| `high` | A result someone is blocked on right now | `--prio high --reason "<why>"`; runs as `medium` (`high?`) until an architect of your team runs `queue approve <job>` |
+| `high` | A result someone is blocked on right now | `--prio high --reason "<why>"`; runs as `medium` (`high?`) until an architect of your team runs `queue approve <job>`. Submitted while the queue is busy, it starts nothing until approved, and a denial while the queue is busy refuses it as below |
 | exclusive | A measurement that needs its host quiet; it runs alone on the dispatcher host, remote workers continue (rare: interleaved A/B runs in one job need none) | `--exclusive "<why>"` with `"pools": {"exclusive": 1}`; waits for `queue approve` (`excl?` in the list, then `excl`); `queue deny` cancels it |
 
 Never place the queue on `HOLD` without the owner's approval.
+
+## When the queue is busy
+When the queue holds more waiting work than it can start soon, `queue submit` and `queue run` refuse with `queue busy` (exit 76). The refused job is not queued, and you get one `queue_room` mail when the queue has room again. `queue list` shows `[BUSY]` and the waiting core-hours.
+
+| When | Do | Never |
+|---|---|---|
+| A submit returns `queue busy` (exit 76), or `queue wait` does for a high job denied while busy | Set your status to "waiting on queue room". Switch to work without builds: reading, design, review, writing code you do not build. Keep your `msg wait` listener | Resubmitting before the mail; a loop or `sleep`; running the build or test in your shell instead; `--prio high` to get past it |
+| The `queue_room` mail arrives | Submit the refused job once, together with anything else you held back, as one manifest | Submitting held-back items one after the other |
+| You have no source work left | Report to whoever assigned the work and wait on `msg wait` | Heavy work outside `queue` (`dasteam load` does not make it right) |
 
 ## Results and waiting
 A job's result is mailed to its submitter: a failure at once, successes together when your last job in the queue ends (at most 5 minutes later). So keep your `msg wait` listener and do other work.

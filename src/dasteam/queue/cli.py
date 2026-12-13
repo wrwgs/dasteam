@@ -19,9 +19,9 @@ from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
-from ..util import EX_TEMPFAIL, EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts, wait_slice_s
+from ..util import EX_BUSY, EX_TEMPFAIL, EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts, wait_slice_s
 from . import blocked, checks
-from .dispatcher import REMOTE_HOST_PREFIX, Dispatcher
+from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, single_shard_manifest, validate_manifest
 from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines
@@ -179,12 +179,14 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any]) -> None:
         lines.append(f"{job['who']} asks for exclusive use of the machine for job {job['id']} ({job['label']}): "
                      f"{len(shards)} exclusive shard(s), about {minutes:.0f} min in all, during which nothing else runs.")
     if high:
-        lines.append(f"{job['who']} asks for high priority for job {job['id']} ({job['label']}); "
-                     "until approved it runs as medium.")
+        until = (_BUSY_PENDING if job.get("busy_admission") == "admitted" else "until approved it runs as medium")
+        lines.append(f"{job['who']} asks for high priority for job {job['id']} ({job['label']}); {until}.")
     for key, on in (("exclusive", excl), ("high", high)):
         if on:
             lines.append(f"Why{f' {key}' if high and excl else ''}: {flatten_one_line(str(reasons.get(key) or ''))}")
     deny_note = "" if excl else " (it then stays at medium)"
+    if job.get("busy_admission") == "admitted":
+        deny_note = " (while the queue is busy, this refuses the job)"
     lines.append(f"Approve: queue approve {job['id']}\nDeny: queue deny {job['id']} \"<reason>\"{deny_note}")
     route = store.route_recipients(topic=team, agents=store.team_architects(topic=team))
     store.send_message(
@@ -197,8 +199,14 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any]) -> None:
     )
 
 
+# A high job admitted while the queue is busy (`busy_admission = admitted`) waits for the decision.
+_BUSY_PENDING = "the queue is busy: it starts nothing until approved, and a denial while it is busy refuses it"
+
+
 def _pending_words(job: dict[str, Any]) -> str:
     high, excl = _asks(job)
+    if job.get("busy_admission") == "admitted":
+        return f"; {_BUSY_PENDING}"
     if excl:
         return "; its exclusive shards wait for an architect's approval" + (" (it runs as medium until then)" if high else "")
     return "; it runs as medium until an architect approves high"
@@ -212,10 +220,17 @@ def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool
     if me.lower() not in {a.lower() for a in store.team_architects(topic=job["team"])}:
         raise UsageError(f"only an architect of team {job['team']} decides on approvals")
     high, excl = _asks(job)
-    store.approve_job(job_id=job["id"], by=me, approve=approve, cancel=excl)
+    # A job admitted only because it asked for high while the queue was busy is refused as busy
+    # when denied while the queue still is; denied once the queue has room, the present rule holds.
+    refuse = not approve and job.get("busy_admission") == "admitted" and _busy_now(store, job["queue_name"]) is not None
+    store.approve_job(job_id=job["id"], by=me, approve=approve, cancel=excl, refuse_busy=refuse)
     words = (args.note if approve else " ".join(args.reason)).strip()
     if approve:
         verdict = "approved"
+    elif refuse:
+        _add_room_waiter(store, job["queue_name"], job["who"], job["team"], job["label"])
+        verdict = ("denied (the queue is busy: the job is refused and not run; you get one queue_room mail "
+                   "when the queue has room, then submit it again)")
     else:
         verdict = "denied (the job is cancelled)" if excl else "denied (the job runs as medium)"
     what = " and ".join(w for w, on in (("high priority", high), ("the exclusive shards", excl)) if on)
@@ -276,6 +291,33 @@ def _rules_graph(args: argparse.Namespace, bg: QueueGraph | None, workspace: str
     return QueueGraph.load(found)
 
 
+def _busy_of(tick: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The busy record of `tick` (`last_tick.busy`) while the queue is busy, from a tick at most
+    `BUSY_STALE_S` old: with the dispatcher down, a stale flag refuses nothing."""
+    busy = (tick or {}).get("busy")
+    if not isinstance(busy, dict) or not busy.get("active"):
+        return None
+    return busy if now_ts() - float((tick or {}).get("t") or 0.0) <= BUSY_STALE_S else None
+
+
+def _busy_now(store: Any, queue_name: str) -> dict[str, Any] | None:
+    """The queue's busy record while it is busy (see `_busy_of`)."""
+    return _busy_of(store.get_queue_meta(queue_name=queue_name, key="last_tick"))
+
+
+def _add_room_waiter(store: Any, queue_name: str, who: str, team: str, label: str) -> dict[str, Any]:
+    """Subscribe the submitter of a job the busy queue refused to one `queue_room` mail, in the
+    job's team when it is in it, else in its one team."""
+    teams = _teams_of(store, who)
+    topic = team if team in teams or not teams else teams[0]
+    return store.add_room_waiter(queue_name=queue_name, who=who, topic=topic, label=label)
+
+
+def _busy_words(busy: dict[str, Any]) -> str:
+    return (f"{float(busy.get('waiting_core_h') or 0.0):.1f} core-h waiting "
+            f"(busy above {float(busy.get('busy_core_h') or 0.0):g}, room at {float(busy.get('room_core_h') or 0.0):g})")
+
+
 def _submit_manifest(
     store: Any,
     args: argparse.Namespace,
@@ -302,6 +344,19 @@ def _submit_manifest(
         raise UsageError("--allow: no queue.toml submit rule refuses this job")
     prio = args.prio or outcome.prio or "medium"
     approval, approved_by = _approval(store, args, manifest, who, team, prio)
+    # Admission control: while the queue is busy only a high job is admitted, at once when approved,
+    # else to wait for the decision without starting (`busy_admission`); everything else is refused.
+    busy = _busy_now(store, queue_name)
+    busy_admission = None
+    if busy and prio == "high" and approval == "pending":
+        busy_admission = "admitted"
+    elif busy and not (prio == "high" and approval == "approved"):
+        sub = _add_room_waiter(store, queue_name, who, team, label)
+        if args.json:
+            print(json.dumps({"refused": "busy", "busy": busy, **sub}, indent=2))
+        print(f"queue busy: {_busy_words(busy)}; the job is not queued. You get one queue_room mail when the "
+              "queue has room: then submit it once, with anything else you held back", file=sys.stderr)
+        return EX_BUSY
     notes = outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
     notes += checks.write_overlaps(manifest, store.list_jobs(queue_name=queue_name, active_only=True, limit=200))
     serial = checks.serial_hint(
@@ -330,6 +385,7 @@ def _submit_manifest(
         notify_on=_notify_on(args),
         approval=approval,
         approved_by=approved_by,
+        busy_admission=busy_admission,
     )
     if approval == "pending":
         _request_approval(store, queue_name, job)
@@ -346,6 +402,16 @@ def _submit_manifest(
         pend = _pending_words(job) if approval == "pending" else ""
         print(f"{jid} ({len(manifest['shards'])} shards){pend}")
     return 0
+
+
+def _waiting_words(tick: dict[str, Any]) -> str:
+    """` [BUSY] 9.3 core-h waiting` for `queue list` and `queue load`: the work the admitted jobs
+    have not started, marked while the queue is busy (and the flag is fresh, see `_busy_of`)."""
+    busy = tick.get("busy") if isinstance(tick.get("busy"), dict) else None
+    if busy is None:
+        return ""
+    mark = " [BUSY]" if _busy_of(tick) else ""
+    return f"{mark} {float(busy.get('waiting_core_h') or 0.0):.1f} core-h waiting"
 
 
 def _parse_kv_params(items: list[str] | None) -> dict[str, str]:
@@ -459,12 +525,17 @@ def _wait_for_job(store: Any, job_id: str, *, long_step_s: float, quiet: bool = 
         if job["state"] in ("done", "failed", "cancelled"):
             if job["state"] == "done":
                 rc = 0
+            elif job.get("busy_admission") == "refused":  # denied while the queue was busy
+                rc = EX_BUSY
             elif any(s.get("exit_code") == MEMORY_KILL_EXIT for s in job["shards"]):
                 rc = MEMORY_KILL_EXIT
             else:
                 rc = 1
             if not quiet:
                 print(_format_job_brief(job, long_step_s=long_step_s))
+            if rc == EX_BUSY:
+                print(f"queue busy: job {job_id} was denied high while the queue was busy and is refused; you get "
+                      "one queue_room mail when the queue has room: then submit it once", file=sys.stderr)
             return rc, job
         if slice_s and time.monotonic() - start >= slice_s:
             by: dict[str, int] = {}
@@ -797,6 +868,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return 0
             if tick:
                 hold_s = " [HOLD]" if tick.get("hold") else ""
+                hold_s += _waiting_words(tick)
                 slab = tick.get("mem_slab_gib")
                 slab_s = f" slab {slab:.1f}G" if slab is not None else ""
                 workers_map = tick.get("workers") or {}
@@ -995,6 +1067,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     f"cpu busy={m.cpu_busy_pct:.0f}% idle={m.cpu_idle_pct:.0f}% ({m.cores_effective:g}c runq={m.runq}) | "
                     f"mem {m.mem_summary()} | "
                     f"swap_out={m.swap_out_mib_s:.1f}MiB/s [{m.pressure_level}]"
+                    + (f" | queue={queue_name}{_waiting_words(tick)}" if tick else "")
                 )
             return 0
 

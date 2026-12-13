@@ -78,6 +78,16 @@ class QueueConfig:
     # outside every shard and starts it again whenever its process is gone.
     services: list[str] = field(default_factory=list)
     managed_services: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # Admission control (`queue busy`): the queue becomes busy when the work its admitted jobs
+    # have not started (expected seconds x cores, in core-hours) exceeds `busy_core_h`, and has
+    # room again at or below `room_core_h` (None: half of `busy_core_h`). While busy, `queue
+    # submit` and `queue run` refuse jobs (exit 76). 0 turns admission control off.
+    busy_core_h: float = 0.0
+    room_core_h: float | None = None
+
+    def room_threshold_core_h(self) -> float:
+        """The waiting work at or below which a busy queue has room again."""
+        return self.busy_core_h / 2.0 if self.room_core_h is None else float(self.room_core_h)
 
     def start_limit(self, queue_mem_room_gib: float | None = None) -> int:
         if self.max_starts_per_tick is not None:
@@ -236,6 +246,10 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.mem_limit_gib = float(raw["mem_limit_gib"]) if raw["mem_limit_gib"] else None
     if "cpu_limit_cores" in raw:
         qc.cpu_limit_cores = float(raw["cpu_limit_cores"]) if raw["cpu_limit_cores"] else None
+    if "busy_core_h" in raw:
+        qc.busy_core_h = max(0.0, float(raw["busy_core_h"] or 0.0))
+    if "room_core_h" in raw:
+        qc.room_core_h = max(0.0, float(raw["room_core_h"]))
     if "remote_dir" in raw:
         qc.remote_dir = str(raw["remote_dir"]).strip() or None
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):

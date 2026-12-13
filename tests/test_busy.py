@@ -1,0 +1,266 @@
+"""Admission control (`queue busy`): above `busy_core_h` of waiting work the queue refuses new
+jobs (exit 76) and subscribes their submitters to one `queue_room` mail, sent once the waiting work
+is at or below `room_core_h`; a high job is admitted, waiting for its approval."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dasteam.config import QueueConfig, load_config
+from dasteam.queue.cli import run_cli as queue_cli
+from dasteam.queue.dispatcher import BUSY_STALE_S, Dispatcher
+from dasteam.queue.scheduler import Accounts, History, busy_after, plan, waiting_core_s
+from dasteam.store.db import LocalStore
+from dasteam.util import EX_BUSY, now_ts
+
+os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
+
+
+def _job(jid: str, shards: list[tuple[str, str]], **extra: object) -> dict:
+    """A queued job whose shards (id, state) each declare 1 hour on 2 cores."""
+    return {
+        "id": jid, "who": "w", "team": "default", "prio": "medium", "state": "queued", "created_at": 0.0,
+        "cancel_requested": False, "cancel_shards": [],
+        "manifest": {"shards": [{"id": sid, "cores": 2, "expected_s": 3600.0, "writes": [], "pools": {},
+                                 "key_exact": f"k|{jid}|{sid}", "key_family": "k|cmd"} for sid, _ in shards]},
+        "shards": [{"shard_id": sid, "state": st, "ready_at": 0.0} for sid, st in shards],
+        **extra,
+    }
+
+
+class TestWaitingWorkAndHysteresis(unittest.TestCase):
+    def test_waiting_work_counts_every_shard_not_started(self) -> None:
+        jobs = [
+            _job("a", [("s1", "ready"), ("s2", "pending"), ("s3", "running"), ("s4", "done")]),
+            _job("b", [("s1", "ready")], cancel_requested=True),
+            _job("c", [("s1", "ready"), ("s2", "ready")], cancel_shards=["s2"]),
+        ]
+        hist = History([])
+        self.assertEqual(waiting_core_s(jobs, hist) / 3600.0, 6.0)  # a/s1, a/s2, c/s1 at 2 core-h each
+        self.assertEqual(waiting_core_s(jobs, hist, {("a", "s1")}) / 3600.0, 4.0)  # started this tick
+        # The scheduler's estimate: history replaces the declaration.
+        rows = [{"key_exact": "k|c|s1", "key_family": "k|cmd", "anon_gib": 1.0, "mean_gib": None, "mean_cores": 4.0,
+                 "wall_s": 900.0, "exit_code": 0, "recorded_at": 0.0}]
+        self.assertEqual(History(rows).shard_estimate(jobs[2]["manifest"]["shards"][0]), (900.0, 4.0))
+        self.assertEqual(waiting_core_s(jobs, History(rows)) / 3600.0, 5.0)
+
+    def test_one_transition_per_crossing(self) -> None:
+        cfg = QueueConfig(busy_core_h=8.0)
+        self.assertEqual(cfg.room_threshold_core_h(), 4.0)
+        active, flips = False, 0
+        for w in (2, 9, 7, 5, 4.5, 9, 4, 6, 7.9, 8.5, 3):
+            now = busy_after(active, w, cfg)
+            flips += now != active
+            active = now
+        self.assertEqual(flips, 4)  # busy at 9, room at 4, busy at 8.5, room at 3
+        self.assertFalse(busy_after(True, 100.0, QueueConfig()))  # 0: off
+        self.assertTrue(busy_after(True, 2.5, QueueConfig(busy_core_h=8.0, room_core_h=2.0)))
+
+    def test_a_high_job_admitted_while_busy_starts_nothing_until_approved(self) -> None:
+        def why(job: dict) -> str | None:
+            res = plan(jobs=[job], running=[], cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0,
+                       accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now_ts())
+            return res.blocked_reasons.get((job["id"], "s1")), [c.shard_id for c in res.starts]
+
+        held = _job("h", [("s1", "ready")], prio="high", approval="pending", busy_admission="admitted")
+        self.assertEqual(why(held), ("approval", []))
+        self.assertEqual(why({**held, "approval": "approved"}), (None, ["s1"]))
+        self.assertEqual(why({**held, "busy_admission": None}), (None, ["s1"]))  # admitted with room: as medium
+
+
+class _BusyCase(unittest.TestCase):
+    busy_core_h = 6.0
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(f"[queues.default]\nbusy_core_h = {self.busy_core_h}\n")
+        self.ws = Path(self.tmp.name) / "ws"
+        self.ws.mkdir()
+        (self.ws / ".git").mkdir()
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("t")
+        self.store.join_session(session_id="a", agent="Priam", topics=["t"], role="architect", status="designing")
+        self.store.join_session(session_id="h", agent="Hector", topics=["t"], status="benchmarking")
+        self.store.join_session(session_id="p", agent="Paris", topics=["t"], status="building")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_", "QUEUE_"))}
+        self._env = mock.patch.dict(os.environ, env, clear=True)
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def q(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = queue_cli(["--home", str(self.home), *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def submit(self, who: str, *extra: str) -> tuple[int, str, str]:
+        """A job of 4 core-hours (15 minutes on 16 cores, no history)."""
+        return self.q("submit", "--who", who, "--no-writes", "--cwd", str(self.ws), "--cores", "16",
+                      "--expected", "900", "--long", "a test", *extra, "--", "true")
+
+    def set_busy(self, active: bool = True, age_s: float = 0.0) -> None:
+        self.store.set_queue_meta("default", "last_tick", {"t": now_ts() - age_s, "busy": {
+            "active": active, "waiting_core_h": 9.0, "busy_core_h": 8.0, "room_core_h": 4.0}})
+
+    def mail(self, kind: str) -> list[dict]:
+        return [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == kind]
+
+    def active_jobs(self) -> list[dict]:
+        return self.store.list_jobs(queue_name="default", active_only=True)
+
+
+class TestAdmission(_BusyCase):
+    def test_a_busy_queue_refuses_with_76_and_subscribes_the_submitter(self) -> None:
+        self.set_busy()
+        rc, out, err = self.submit("Hector", "--label", "suite")
+        self.assertEqual((rc, out), (EX_BUSY, ""))
+        self.assertIn("queue busy: 9.0 core-h waiting (busy above 8, room at 4); the job is not queued", err)
+        self.assertEqual(self.active_jobs(), [])
+        self.assertEqual(self.submit("Hector", "--prio", "low")[0], EX_BUSY)  # low too
+        self.assertEqual(self.submit("Hector", "--exclusive", "timing")[0], EX_BUSY)  # exclusive: as before
+        waiters = self.store.room_waiters(queue_name="default")
+        self.assertEqual([(w["who"], w["topic"], w["refusals"]) for w in waiters], [("Hector", "t", 3)])
+        self.assertIn("suite", waiters[0]["labels"])
+        self.assertIn("[BUSY] 9.0 core-h waiting", self.q("list")[1])
+
+    def test_a_stale_flag_or_a_queue_with_room_refuses_nothing(self) -> None:
+        self.set_busy(age_s=BUSY_STALE_S + 5)
+        self.assertEqual(self.submit("Hector")[0], 0)
+        self.assertNotIn("[BUSY]", self.q("list")[1])
+        self.set_busy(active=False)
+        self.assertEqual(self.submit("Hector")[0], 0)
+        self.assertIn("9.0 core-h waiting", self.q("list")[1])
+        self.assertEqual(self.store.room_waiters(queue_name="default"), [])
+
+    def test_high_is_admitted_approved_at_once_else_pending_without_starting(self) -> None:
+        self.set_busy()
+        rc, out, _ = self.submit("Priam", "--prio", "high", "--reason", "hotfix")  # an architect's own: approved
+        self.assertEqual(rc, 0)
+        job = self.store.get_job(out.split()[0])
+        self.assertEqual((job["approval"], job["busy_admission"]), ("approved", None))
+
+        rc, out, _ = self.submit("Hector", "--prio", "high", "--reason", "release blocker")
+        self.assertEqual(rc, 0)
+        self.assertIn("the queue is busy: it starts nothing until approved", out)
+        jid = out.split()[0]
+        self.assertEqual(self.store.get_job(jid)["busy_admission"], "admitted")
+        self.assertIn("the queue is busy: it starts nothing until approved", self.mail("approval")[-1]["body"])
+        self.assertEqual(self.q("approve", jid, "--who", "Priam")[0], 0)
+        job = self.store.get_job(jid)
+        self.assertEqual((job["approval"], job["cancel_requested"]), ("approved", False))
+        self.assertEqual(self.store.room_waiters(queue_name="default"), [])
+
+    def test_a_denial_while_busy_refuses_the_job_and_one_with_room_runs_it_as_medium(self) -> None:
+        self.set_busy()
+        _, out, _ = self.submit("Hector", "--prio", "high", "--reason", "impatient", "--label", "bench")
+        jid = out.split()[0]
+        self.assertEqual(self.q("deny", jid, "routine work", "--who", "Priam")[0], 0)
+        job = self.store.get_job(jid)
+        self.assertEqual((job["approval"], job["cancel_requested"], job["busy_admission"]), ("denied", True, "refused"))
+        self.assertIn("the queue is busy: the job is refused", self.mail("approval")[-1]["body"])
+        self.assertEqual([(w["who"], w["labels"]) for w in self.store.room_waiters(queue_name="default")],
+                         [("Hector", "bench")])
+        self.store.update_job_state(job_id=jid, state="cancelled", ended_at=now_ts())
+        rc, out, _ = self.q("wait", jid)
+        self.assertEqual(rc, EX_BUSY)
+
+        _, out, _ = self.submit("Paris", "--prio", "high", "--reason", "impatient")
+        jid = out.split()[0]
+        self.set_busy(active=False)
+        self.assertEqual(self.q("deny", jid, "routine work", "--who", "Priam")[0], 0)
+        job = self.store.get_job(jid)
+        self.assertEqual((job["approval"], job["cancel_requested"], job["busy_admission"]), ("denied", False, "admitted"))
+        self.assertIn("runs as medium", self.mail("approval")[-1]["body"])
+
+
+class TestDispatcherAdmission(_BusyCase):
+    def tick(self, disp: Dispatcher) -> dict:
+        disp.tick()
+        return self.store.get_queue_meta("default", "last_tick")["busy"]
+
+    def test_busy_episode_room_mail_and_counts(self) -> None:
+        # HOLD: nothing starts, so the submitted work stays waiting.
+        self.store.set_queue_meta("default", "hold", {"active": True, "reason": "test", "allow": [], "at": now_ts()})
+        jobs = [self.submit("Paris")[1].split()[0] for _ in range(2)]  # 8 core-h > 6
+        disp = Dispatcher(self.store, self.cfg, queue_name="default")
+        disp._acquire_lock()
+        try:
+            busy = self.tick(disp)
+            self.assertEqual((busy["active"], busy["waiting_core_h"], busy["episodes"]), (True, 8.0, 1))
+            self.assertEqual((busy["busy_core_h"], busy["room_core_h"]), (6.0, 3.0))
+            since = busy["since"]
+            self.assertEqual(self.submit("Hector", "--label", "one")[0], EX_BUSY)
+            self.assertEqual(self.submit("Hector", "--label", "two")[0], EX_BUSY)
+            self.assertEqual(self.submit("Priam")[0], EX_BUSY)
+            busy = self.tick(disp)
+            self.assertEqual((busy["since"], busy["refusals"], busy["rerefusals"], busy["waiters"]), (since, 3, 0, 2))
+
+            self.store.request_cancel(jobs[0])
+            self.assertTrue(self.tick(disp)["active"])  # 4 core-h: above room at 3
+            self.assertEqual(self.mail("queue_room"), [])
+            self.store.request_cancel(jobs[1])
+            busy = self.tick(disp)
+            self.assertEqual((busy["active"], busy["since"], busy["waiting_core_h"], busy["waiters"]), (False, None, 0.0, 0))
+            room = self.mail("queue_room")
+            self.assertEqual(sorted(m["to"][0] for m in room), ["Hector", "Priam"])  # one each
+            hector = next(m for m in room if m["to"] == ["Hector"])
+            self.assertIn("refused 2 jobs of yours (one, two)", hector["body"])
+            self.tick(disp)
+            self.assertEqual(len(self.mail("queue_room")), 2)  # no second mail
+
+            # A new episode: Hector refused again after his room mail is a re-refusal.
+            self.submit("Paris")
+            self.submit("Paris")
+            self.assertTrue(self.tick(disp)["active"])
+            self.assertEqual(self.submit("Hector")[0], EX_BUSY)
+            busy = self.tick(disp)
+            self.assertEqual((busy["episodes"], busy["refusals"], busy["rerefusals"]), (2, 4, 1))
+        finally:
+            disp._release_lock()
+        # A restarted dispatcher keeps the episode and today's count.
+        disp2 = Dispatcher(self.store, self.cfg, queue_name="default")
+        disp2._acquire_lock()
+        try:
+            busy = self.tick(disp2)
+            self.assertEqual((busy["active"], busy["episodes"]), (True, 2))
+        finally:
+            disp2._release_lock()
+        events = [json.loads(ln)["ev"] for ln in disp.events.path.read_text().splitlines()]
+        self.assertEqual([e for e in events if e in ("busy", "room")], ["busy", "room", "busy"])
+
+
+class TestAdmissionOff(_BusyCase):
+    busy_core_h = 0.0
+
+    def test_off_by_default_publishes_the_waiting_work_only(self) -> None:
+        self.assertEqual(QueueConfig().busy_core_h, 0.0)
+        self.store.set_queue_meta("default", "hold", {"active": True, "reason": "test", "allow": [], "at": now_ts()})
+        for _ in range(3):
+            self.submit("Paris")
+        disp = Dispatcher(self.store, self.cfg, queue_name="default")
+        disp._acquire_lock()
+        try:
+            disp.tick()
+        finally:
+            disp._release_lock()
+        busy = self.store.get_queue_meta("default", "last_tick")["busy"]
+        self.assertEqual((busy["on"], busy["active"], busy["waiting_core_h"]), (False, False, 12.0))
+        self.assertEqual(self.submit("Hector")[0], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

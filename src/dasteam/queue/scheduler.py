@@ -12,7 +12,8 @@ Core invariants:
   starting new shards on the hosts that may run it, so its host empties; remote workers continue)
 - Write-set conflict locking + named resource pools (including `exclusive`, whose shards run alone
   on their host and wait for an architect's approval while their job's `approval` is `pending`)
-- A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`)
+- A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`); one
+  admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
 - Priority-aware memory pressure victim selection & per-shard runaway cap
 """
 
@@ -220,6 +221,13 @@ class History:
             return max(0.25, float(statistics.mean(fam)))
         return max(0.25, float(declared_cores))
 
+    def shard_estimate(self, spec: dict[str, Any]) -> tuple[float, float]:
+        """(expected seconds, cores) of a run of the shard `spec`: what its history says, with
+        the declared values for a command without one. The scheduler plans a candidate with it and
+        the dispatcher sums the waiting work with it (`queue busy`): one estimate for both."""
+        return (self.expected_s(spec["key_exact"], spec["key_family"], spec["expected_s"]),
+                self.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"]))
+
     def exact_runs(self, key_exact: str) -> int:
         """How many runs of this command the history holds."""
         return len(self._by_exact.get(key_exact, []))
@@ -297,6 +305,41 @@ class Accounts:
             entries=list(data.get("entries") or []),
             aged_dispatches=int(data.get("aged_dispatches", 0)),
         )
+
+
+# ------------------------------------------------------------------
+# Admission control (`queue busy`)
+# ------------------------------------------------------------------
+
+def waiting_core_s(jobs: list[dict[str, Any]], history: History,
+                   started: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset()) -> float:
+    """The work admitted jobs have not started, in core-seconds: expected seconds x cores
+    (`History.shard_estimate`) summed over every shard of a queued or running job that waits on
+    `after` (`pending`) or is `ready`. Shards in `started` (begun this tick), cancelled shards
+    and the shards of a job being cancelled do not count."""
+    total = 0.0
+    for job in jobs:
+        if job["state"] not in ("queued", "running") or job.get("cancel_requested"):
+            continue
+        specs = {s["id"]: s for s in job["manifest"]["shards"]}
+        cancel_shards = set(job.get("cancel_shards") or [])
+        for sh in job["shards"]:
+            sid = sh["shard_id"]
+            if sh["state"] not in ("pending", "ready") or sid in cancel_shards or (job["id"], sid) in started:
+                continue
+            exp_s, cores = history.shard_estimate(specs[sid])
+            total += exp_s * cores
+    return total
+
+
+def busy_after(active: bool, waiting_core_h: float, cfg: QueueConfig) -> bool:
+    """Whether the queue is busy after a tick that finds `waiting_core_h` of waiting work, given
+    whether it was (`active`): it becomes busy above `busy_core_h` and has room again at or below
+    `room_threshold_core_h()`, so that one crossing makes one transition. Never with
+    `busy_core_h` 0 (off)."""
+    if cfg.busy_core_h <= 0:
+        return False
+    return waiting_core_h > (cfg.room_threshold_core_h() if active else cfg.busy_core_h)
 
 
 # ------------------------------------------------------------------
@@ -901,12 +944,14 @@ def plan(
             if sh["state"] != "ready" or sh["shard_id"] in cancel_shards:
                 continue
             spec = spec_by_id[sh["shard_id"]]
-            if job.get("approval") == "pending" and (spec.get("pools") or {}).get("exclusive", 0) > 0:
-                res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"  # an architect decides
+            if job.get("approval") == "pending" and (
+                    job.get("busy_admission") == "admitted" or (spec.get("pools") or {}).get("exclusive", 0) > 0):
+                # An architect decides: on exclusive shards, and on every shard of a job admitted
+                # only because it asked for high while the queue was busy.
+                res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"
                 continue
             typical, bound, _ = history.shard_mem_profile_gib(spec)
-            need_cores = history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
-            exp_s = history.expected_s(spec["key_exact"], spec["key_family"], spec["expected_s"])
+            exp_s, need_cores = history.shard_estimate(spec)
             candidates.append(
                 CandidateShard(
                     job_id=job["id"],

@@ -105,6 +105,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "hold_queue_result",
     "held_queue_results",
     "release_queue_results",
+    "add_room_waiter",
     "list_queue_meta",
     "delete_queue_meta",
     "query_sql",

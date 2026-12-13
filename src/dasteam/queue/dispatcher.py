@@ -25,7 +25,7 @@ from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
 from ..platform.metrics import HostSampler, NfsSampler, boot_id, linux_mem_breakdown, named_tree_private_gib, process_table
 from ..store.db import LocalStore
-from ..util import StoreBusy, atomic_write_text, now_ts
+from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from .graph import QueueGraph
 from .scheduler import (
     MEMORY_KILL_EXIT,
@@ -35,6 +35,7 @@ from .scheduler import (
     RunningShardView,
     WorkerView,
     advance_dag,
+    busy_after,
     effective_prio,
     extract_error_lines,
     job_terminal_state,
@@ -44,6 +45,7 @@ from .scheduler import (
     mem_model_summary,
     reclaim_thrashing,
     shard_mem_cap_gib,
+    waiting_core_s,
 )
 from .worker import WORKER_STALE_S, worker_cmd_key
 
@@ -75,6 +77,10 @@ STALL_CORES = 0.02
 
 # `queue serve` rests at least this long between ticks, also when shards end sooner after one.
 MIN_REST_S = 0.5
+
+# Admission ignores a busy flag (`last_tick.busy`) from a tick older than this: with the
+# dispatcher down, a stale flag must not refuse every submission.
+BUSY_STALE_S = 60.0
 
 
 def _nfs_fields(rec: dict[str, Any]) -> dict[str, Any]:
@@ -174,6 +180,9 @@ class Dispatcher:
         self._stop = False
         self._protected_prev: tuple[float, float] | None = None  # (time, protected_cpu_s)
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
+        # Admission control state (`last_tick.busy`, see `_admission`); read from the last tick
+        # published before this dispatcher started, so a restart keeps the episode and the counts.
+        self._busy: dict[str, Any] | None = None
 
     def _protected_busy_cores(self, now: float) -> float:
         """Cores used since the last tick by processes the kernel prefers to the shards."""
@@ -715,6 +724,57 @@ class Dispatcher:
         acc = credits.setdefault(worker, [0.0, 0.0])
         acc[0] += earned[0]
         acc[1] += earned[1]
+
+    def _admission(self, jobs: list[dict[str, Any]], history: History, started: set[tuple[str, str]],
+                   now: float) -> dict[str, Any]:
+        """Admission control (`queue busy`, `QueueConfig.busy_core_h`): measure the work the
+        admitted jobs have not started (`waiting_core_s`, the scheduler's estimate), move between
+        busy and room with the hysteresis of `busy_after`, and while the queue has room mail each
+        submitter it refused once (`_mail_room`). Returns the record published as `last_tick.busy`:
+        `active`, `since`, `waiting_core_h`, the thresholds, and today's `episodes`, `refusals`,
+        `rerefusals` (refused again after a room mail) and the `waiters` subscribed now. The
+        dispatcher is its only writer; `queue submit` reads it."""
+        cfg = self.qcfg
+        waiting_h = waiting_core_s(jobs, history, started) / 3600.0
+        rec = self._busy
+        if rec is None:
+            prev = (self.store.get_queue_meta(self.queue_name, "last_tick") or {}).get("busy")
+            rec = dict(prev) if isinstance(prev, dict) else {}
+        day, since_midnight = day_start(now, self.config.timezone)
+        if rec.get("day") != day:
+            rec["day"], rec["episodes"] = day, 0
+        was = bool(rec.get("active"))
+        active = busy_after(was, waiting_h, cfg)
+        if active and not was:
+            rec["since"] = now
+            rec["episodes"] = int(rec.get("episodes") or 0) + 1
+            self.events.event("busy", now, waiting_core_h=round(waiting_h, 2))
+        elif was and not active:
+            busy_s = now - float(rec.get("since") or now)
+            self.events.event("room", now, waiting_core_h=round(waiting_h, 2), busy_s=round(busy_s, 1))
+            rec["since"] = None
+        rec.update(active=active, on=cfg.busy_core_h > 0, waiting_core_h=round(waiting_h, 2),
+                   busy_core_h=cfg.busy_core_h, room_core_h=cfg.room_threshold_core_h())
+        if not active:
+            self._mail_room(waiting_h)
+        rec.update(self.store.room_refusal_counts(queue_name=self.queue_name, since=since_midnight))
+        self._busy = rec
+        return dict(rec)
+
+    def _mail_room(self, waiting_h: float) -> None:
+        """Mail each submitter the busy queue refused (`room_waiters`) one `queue_room` mail; one
+        that could not be sent is tried again next tick. Called while the queue has room, every tick,
+        so a refusal that raced the end of an episode is answered too."""
+        for w in self.store.room_waiters(queue_name=self.queue_name):
+            n = int(w["refusals"])
+            labels = ", ".join(x for x in str(w.get("labels") or "").split(",") if x)
+            body = (f"queue {self.queue_name} has room again ({waiting_h:.1f} core-h waiting). It refused "
+                    f"{n} job{'' if n == 1 else 's'} of yours" + (f" ({labels})" if labels else "")
+                    + f": submit {'it' if n == 1 else 'them'} once now, together with anything else you held back, as one manifest.")
+            if self._mail_result(w["topic"], w["who"], kind="queue_room",
+                                 subject=f"[queue room] {self.queue_name} has room again", body=body,
+                                 job_id=None, what=f"the room mail to {w['who']}"):
+                self.store.mark_room_mailed(queue_name=self.queue_name, who=w["who"], upto=float(w["last_at"]))
 
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
@@ -1884,6 +1944,8 @@ class Dispatcher:
                     next_runs.setdefault(wname, {})[spec_run["token"]] = spec_run
                 accounts.aged_dispatches += 1
                 started_n += 1
+        busy = self._admission(
+            active_jobs, history, set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
 
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)
         all_cmd_workers = set(worker_states.keys()) | set(prev_cmds.keys()) | set(next_runs.keys()) | set(next_kills.keys()) | set(next_acks.keys())
@@ -1984,6 +2046,8 @@ class Dispatcher:
             "shadow_s": plan_res.shadow_s,
             "hold": hold_allow is not None,
             "drain": drain,
+            "waiting_core_h": busy["waiting_core_h"],
+            "busy": busy["active"],
         }
         if backpressure is not None:
             tick_ev["backpressure"] = backpressure
@@ -2053,6 +2117,7 @@ class Dispatcher:
             "local_shards_mem_gib": round(sum(r.mem_gib for r in local_running), 3),
             "services_mem_gib": self._services_mem_gib(table, shard_pgids),
             "delivered": delivered,
+            "busy": busy,
         }
         if workers_summary:
             tick_summary["workers"] = workers_summary
