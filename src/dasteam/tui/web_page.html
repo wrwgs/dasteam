@@ -943,9 +943,10 @@ function prTree(t) {
   return el("div", { class: "hnode" }, prBadge(t), kids);
 }
 // The tree restricted to the selected team: a PR watched by the team, and the PRs below it that
-// lead to one (a stack keeps its shape); null when there is none.
+// lead to one (a stack keeps its shape); null when there is none. A PR without `topics` comes from
+// a snapshot that does not name the teams watching it, so the filter does not apply to it.
 function topicTree(t) {
-  if (!ui.topic) return t;
+  if (!ui.topic || !t.topics) return t;
   const kids = t.children.map(topicTree).filter(Boolean);
   return (t.topics || []).includes(ui.topic) || kids.length ? { ...t, children: kids } : null;
 }
