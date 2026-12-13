@@ -1,4 +1,4 @@
-"""`dasteam` meta-CLI: daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, sql, install."""
+"""`dasteam` meta-CLI: daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, sql, mirror, install."""
 
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from .platform import singleton
 from .daemon.server import serve_daemon
 from .daemon.watch import run_codex_watcher
 from .platform.metrics import HostSampler, recommend_concurrency
+from .queue import mirror
 from .store.client import open_store
 from .tui.top import run_top
 from .tui.web import lock_name as web_lock_name
@@ -128,6 +129,24 @@ def build_parser() -> StrictMetaParser:
     pal.add_argument("--topic", action="append", help="only this team's alerts and machine-wide ones (repeatable)")
     pal.add_argument("--resolve", type=int, help="dismiss alert ID (hidden until its condition clears)")
 
+    # mirror (local mirrors of network directories in path-list variables)
+    pmr = sub.add_parser(
+        "mirror",
+        help="run a command with the network directories of path-list variables replaced by local mirrors",
+        description=(
+            "Replace each entry of the path lists --env VAR that is a directory on a network filesystem "
+            f"by a local read-only mirror under ${mirror.ROOT_ENV}, then exec the command. "
+            f"Without a mirror root nothing changes. In a queue job (${mirror.JOB_ENV}) a mirror is "
+            "validated once per job and host."
+        ),
+    )
+    pmr.add_argument("--env", action="append", default=[], metavar="VAR", help="path-list variable to mirror (repeatable)")
+    pmr.add_argument("--root", help=f"mirror store (default: ${mirror.ROOT_ENV}; unset or empty: no mirroring)")
+    pmr.add_argument("--gc", action="store_true", help="remove unused trees and objects now, then exit")
+    pmr.add_argument("--max-idle-hours", type=float, default=mirror.DEFAULT_MAX_IDLE_HOURS,
+                     help="with --gc: remove trees unused this long (default: %(default)s)")
+    pmr.add_argument("command", nargs=argparse.REMAINDER, help="-- <cmd> [args]")
+
     # install
     pin = sub.add_parser("install", help="install tools, skills & Stop hooks (supports shared --prefix)")
     pin.add_argument("--prefix", help="shared installation point (<prefix>/{bin,lib,skills}; or $DASTEAM_PREFIX)")
@@ -153,6 +172,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         if args.hook_cmd == "stop":
             return run_stop_hook_cli(args.cli, config)
         return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
+    if args.cmd == "mirror":  # needs no configuration: it must run wherever a shard runs
+        return _run_mirror_cli(args)
 
     config = load_config(home=args.home, url=args.url)
 
@@ -324,6 +345,28 @@ def run_cli(argv: list[str] | None = None) -> int:
         print(f"dasteam: {e}", file=sys.stderr)
         return EX_USAGE
     return 0
+
+
+def _run_mirror_cli(args: argparse.Namespace) -> int:
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    root = args.root if args.root is not None else os.environ.get(mirror.ROOT_ENV, "")
+    if args.gc:
+        if command or args.env:
+            print("dasteam: mirror --gc takes no --env and no command", file=sys.stderr)
+            return EX_USAGE
+        if not root:
+            print(f"dasteam: mirror --gc needs --root or ${mirror.ROOT_ENV}", file=sys.stderr)
+            return EX_USAGE
+        res = mirror.MirrorStore(root).collect(args.max_idle_hours)
+        if args.json:
+            print(json.dumps(res))
+        else:
+            print(" ".join(f"{k}={v}" for k, v in (res or {}).items()))
+        return 0
+    if not command or not args.env:
+        print("dasteam: mirror needs --env VAR and -- <cmd> [args]", file=sys.stderr)
+        return EX_USAGE
+    return mirror.run_mirror(args.env, command, root=root)
 
 
 def main() -> None:

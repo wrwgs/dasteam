@@ -209,6 +209,8 @@ queue submit --prio medium --cores 4 --wait -- pytest -q
 queue submit --manifest - --notify Alice --on-fail-only < job.json
 ```
 
+A tool in a shard that opens many files of a network workspace through a path-list variable (module or library search path) can read them from a local mirror on remote workers instead: `dasteam mirror --env <VAR> -- <tool> <args...>` (see [Local mirrors for remote workers](#local-mirrors-for-remote-workers)).
+
 ### Wake mechanisms
 Each CLI arms a zero-idle-token listener per the `team` skill. Codex uses `dasteam watch --cli codex --as <name> --topic <topic>`. Claude Code, `agy`, and Grok Build run `msg wait` in their background command tools. In Grok Build, run it in the Shell tool with `block_until_ms: 0` and read the output file named by the tool when the task completes.
 
@@ -248,6 +250,15 @@ Clone `dasteam` once on a shared volume and run the install from each container 
 /path/to/dasteam/bin/dasteam install --prefix /path/to/shared/tools/dasteam
 /path/to/shared/tools/dasteam/bin/dasteam install --bin-dir ~/.local/bin --cli all
 ```
+
+### Local mirrors for remote workers
+A remote `queue worker` that reads the workspace over NFS pays a round trip for every file open. For a tool that opens thousands of build outputs through a search path, put `dasteam mirror` in front of it in the project's script:
+```bash
+dasteam mirror --env SEARCH_PATH [--env OTHER_PATH] -- <tool> <args...>
+```
+Each entry of the named path lists that is a directory on a network filesystem (NFS, SMB/CIFS, AFS, Ceph; detected with `statfs`) is replaced by a read-only mirror under `$DASTEAM_MIRROR_ROOT`, then the tool is exec'd (its exit status and signals are its own). Without `DASTEAM_MIRROR_ROOT` (unset or empty) nothing changes, so the same script runs on hosts with a local workspace. In a queue job a mirror is checked against its source once per job and host (`QUEUE_ID`); outside the queue on every call. If mirroring fails, the tool runs with the original value and one line on stderr says why.
+
+To deploy on a worker host, set `DASTEAM_MIRROR_ROOT` in the environment of `queue worker` to a directory on that host's local disk (not the network mount). Mirrors unused for 24 hours are removed by the command itself, at most once an hour; `dasteam mirror --gc [--max-idle-hours H]` collects now.
 
 ### Deployment topologies
 - **Native macOS / Linux** (default): direct SQLite WAL at `~/.local/share/dasteam/state.db` — no daemon required.

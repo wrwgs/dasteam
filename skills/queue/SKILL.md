@@ -31,7 +31,7 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
   ]
 }
 ```
-`queue validate <file>` checks it without submitting. To write or change a project's `queue.toml` (nodes, generators, recipes, services, submit rules), read the [queue.toml reference](references/queue-toml.md).
+`queue validate <file>` checks it without submitting. To write or change a project's `queue.toml` (nodes, generators, recipes, services, submit rules), read the [queue.toml reference](references/queue-toml.md). For a tool in a shard that opens many files of a network workspace through a search path on remote workers, see [local mirrors](references/mirror.md).
 
 ## Shape and declarations
 | Rule | Do | Never |
