@@ -562,6 +562,8 @@ class PlanResult:
     mem_room_raw_gib: float = 0.0
     committed_typ_gib: float = 0.0
     committed_tail_gib: float = 0.0
+    # The hosts (worker names) draining for a waiting exclusive shard this tick.
+    draining: list[str | None] = field(default_factory=list)
 
 
 def _pool_conflict(
@@ -937,6 +939,7 @@ def plan(
         drain_lead = min(excl, key=lambda c: (PRIO_RANK[c.prio], c.ready_at))
         for w in worker_states:
             w.draining = w.allow_exclusive and w.eligible(drain_lead)
+        res.draining = [w.name for w in worker_states if w.draining]
 
     def _usable(w: _WorkerState, c: CandidateShard) -> bool:
         """Whether `c` may start on `w`: eligible there, and `w` is not draining for an exclusive

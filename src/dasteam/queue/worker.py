@@ -117,6 +117,9 @@ class QueueWorker:
         self._dead_since: dict[str, float] = {}
         self._cpu_prev: dict[str, tuple[float, float, dict[int, float] | None]] = {}
         self._cpu_ema: dict[str, float] = {}
+        # Each unit's measured CPU rate (an EMA of its CPU deltas, absent until it has one), for
+        # display only: unlike `_cpu_ema` it is never seeded from the declared cores.
+        self._cpu_meas: dict[str, float] = {}
         # CPU seconds each unit has used so far, summed from the per-heartbeat deltas (so a
         # process that exited keeps counting); published as `cpu_used_s`.
         self._cpu_used: dict[str, float] = {}
@@ -459,6 +462,7 @@ class QueueWorker:
                 ])
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
+                self._cpu_meas.pop(tok, None)
                 self._cpu_used.pop(tok, None)
                 self._dead_since.pop(tok, None)
             # Drop any pending receipt for a token explicitly killed by dispatcher
@@ -509,6 +513,7 @@ class QueueWorker:
                 self._units.pop(tok, None)
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
+                self._cpu_meas.pop(tok, None)
                 self._cpu_used.pop(tok, None)
                 self._dead_since.pop(tok, None)
                 continue
@@ -529,6 +534,7 @@ class QueueWorker:
                     self._units.pop(tok, None)
                     self._cpu_prev.pop(tok, None)
                     self._cpu_ema.pop(tok, None)
+                    self._cpu_meas.pop(tok, None)
                     self._cpu_used.pop(tok, None)
                     self._dead_since.pop(tok, None)
                     continue
@@ -570,6 +576,7 @@ class QueueWorker:
                 self._units.pop(tok, None)
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
+                self._cpu_meas.pop(tok, None)
                 self._cpu_used.pop(tok, None)
                 self._dead_since.pop(tok, None)
                 continue
@@ -585,6 +592,7 @@ class QueueWorker:
                     delta_cpu = max(0.0, st.cpu_s - prev_total)
                 inst_cores = delta_cpu / (now - prev_t)
                 ema = 0.5 * inst_cores + 0.5 * self._cpu_ema.get(tok, inst_cores)
+                self._cpu_meas[tok] = 0.5 * inst_cores + 0.5 * self._cpu_meas.get(tok, inst_cores)
             else:
                 ema = float(entry.get("cores", 1.0))
             self._cpu_prev[tok] = (now, st.cpu_s, st.pid_cpu_s)
@@ -607,6 +615,8 @@ class QueueWorker:
                 "pid": pid,
                 "pgid": pgid,
             }
+            if tok in self._cpu_meas:
+                units_pub[tok]["meas_cores"] = round(self._cpu_meas[tok], 3)
 
         # 3. Spawn any newly assigned tokens in cmd["run"]
         run_map = cmd.get("run") or {}

@@ -150,6 +150,9 @@ class Dispatcher:
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         self._live_cpu_prev: dict[tuple[str, str], tuple[float, float, dict[int, float] | None]] = {}
         self._live_cpu_ema: dict[tuple[str, str], float] = {}
+        # Each local running shard's measured CPU rate (an EMA of its CPU deltas, absent until it
+        # has one), for display only: unlike `_live_cpu_ema` it is never seeded from history.
+        self._live_cpu_meas: dict[tuple[str, str], float] = {}
         # CPU seconds each local running shard has used so far, summed from the per-tick deltas
         # (so a process that exited keeps counting); for its delivered-work progress.
         self._live_cpu_used: dict[tuple[str, str], float] = {}
@@ -480,6 +483,7 @@ class Dispatcher:
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_cpu_used.pop((job["id"], cand.shard_id), None)
+        self._live_cpu_meas.pop((job["id"], cand.shard_id), None)
         self._live_units[(job["id"], cand.shard_id)] = {
             "unit": unit,
             "typical_gib": cand.typical_gib,
@@ -750,7 +754,15 @@ class Dispatcher:
 
         running_views: list[RunningShardView] = []
         queue_ema_cores = 0.0  # local host shards only: their CPU EMAs summed
-        job_cpu_cores: dict[str, float] = {}
+        # Measured CPU (cores) of each job's running shards by host (the local name or a worker's),
+        # for display only: a shard counts once it has a measured rate, until then as 0.
+        job_cpu_by_host: dict[str, dict[str, float]] = {}
+        local_name = self.config.queue_local_name
+
+        def add_job_cpu(job_id: str, host: str, cores: float) -> None:
+            by_host = job_cpu_by_host.setdefault(job_id, {})
+            by_host[host] = by_host.get(host, 0.0) + cores
+
         stalled: list[dict[str, Any]] = []  # running shards using next to no CPU, for the monitor
         job_mem_gib: dict[str, float] = {}  # current private memory of each job's running shards
         shard_pgids: set[int] = set()  # local host shards only
@@ -1004,7 +1016,8 @@ class Dispatcher:
                         else:
                             counted_cores = r_ema
                         job_mem_gib[job["id"]] = job_mem_gib.get(job["id"], 0.0) + r_mem
-                        job_cpu_cores[job["id"]] = job_cpu_cores.get(job["id"], 0.0) + r_ema
+                        # Measured only: an older worker without `meas_cores` adds nothing.
+                        add_job_cpu(job["id"], wname, float(u.get("meas_cores") or 0.0))
                         if track_idle(self._idle_since, key, r_ema, elapsed, self.qcfg.ramp_s, now):
                             stalled.append({
                                 "job_id": job["id"], "shard_id": sid, "who": job["who"],
@@ -1224,6 +1237,7 @@ class Dispatcher:
                         self._live_units.pop(key, None)
                         self._live_cpu_prev.pop(key, None)
                         self._live_cpu_ema.pop(key, None)
+                        self._live_cpu_meas.pop(key, None)
                         self._lost_since.pop(key, None)
                         continue
 
@@ -1268,6 +1282,7 @@ class Dispatcher:
                     self._live_units.pop(key, None)
                     self._live_cpu_prev.pop(key, None)
                     self._live_cpu_ema.pop(key, None)
+                    self._live_cpu_meas.pop(key, None)
                     self._lost_since.pop(key, None)
                     self._preemptions.pop(key, None)
                     continue
@@ -1362,6 +1377,7 @@ class Dispatcher:
                         delta_cpu = max(0.0, st.cpu_s - prev_total)
                     inst_cores = delta_cpu / (now - prev_t)
                     ema = 0.5 * inst_cores + 0.5 * self._live_cpu_ema.get(key, inst_cores)
+                    self._live_cpu_meas[key] = 0.5 * inst_cores + 0.5 * self._live_cpu_meas.get(key, inst_cores)
                 else:
                     ema = history.mean_cores(spec["key_exact"], spec["key_family"], spec["cores"])
                 self._live_cpu_prev[key] = (now, st.cpu_s, st.pid_cpu_s)
@@ -1395,7 +1411,7 @@ class Dispatcher:
                 else:
                     counted_cores = ema
                 queue_ema_cores += ema
-                job_cpu_cores[job["id"]] = job_cpu_cores.get(job["id"], 0.0) + ema
+                add_job_cpu(job["id"], local_name, self._live_cpu_meas.get(key, 0.0))
 
                 # Debit fair-share accounts (with overrun penalty after ramp)
                 overrun = max(1.0, ema / max(0.5, float(spec["cores"]))) if elapsed >= self.qcfg.ramp_s else 1.0
@@ -1455,6 +1471,8 @@ class Dispatcher:
         self._credit.retain(running_keys)
         for k in [k for k in self._live_cpu_used if k not in running_keys]:
             del self._live_cpu_used[k]
+        for k in [k for k in self._live_cpu_meas if k not in running_keys]:
+            del self._live_cpu_meas[k]
 
         # Acknowledge orphaned receipts and kill orphaned units on workers for tokens no longer running
         for wname, wstate in worker_states.items():
@@ -1622,6 +1640,7 @@ class Dispatcher:
                 self._live_units.pop(vkey, None)
                 self._live_cpu_prev.pop(vkey, None)
                 self._live_cpu_ema.pop(vkey, None)
+                self._live_cpu_meas.pop(vkey, None)
                 self._lost_since.pop(vkey, None)
                 running_views = [r for r in running_views if (r.job_id, r.shard_id) != vkey]
 
@@ -1890,12 +1909,41 @@ class Dispatcher:
                     },
                 )
 
+        # Each host for the dashboard: its measured CPU (`cpu_meas`, the sum of its shards' in
+        # `job_cpu_by_host`) beside the scheduler's counted cores (`cpu_used`), and whether an
+        # exclusive shard holds it or it drains for a waiting one.
+        started = [] if skip_starts else plan_res.starts
+
+        def host_cpu_meas(host: str) -> float:
+            return round(sum((by_host.get(host, 0.0) for by_host in job_cpu_by_host.values()), 0.0), 2)
+
+        def holds_exclusive(running: list[RunningShardView], starts: list[CandidateShard]) -> bool:
+            return any(r.pools.get("exclusive", 0) > 0 for r in running) or any(
+                (c.spec.get("pools") or {}).get("exclusive", 0) > 0 for c in starts)
+
+        local_started = [c for c in started if c.worker in (None, LOCAL_WORKER_NAME)]
+        local_summary: dict[str, Any] = {
+            "name": local_name,
+            "running": len(local_running) + len(local_started),
+            "cpu_meas": host_cpu_meas(local_name),
+            "cpu_used": round(sum(r.counted_cores for r in local_running), 2),
+            "cpu_budget": round(local_cpu_budget, 2),
+            "mem_avail_gib": round(metrics.mem_avail_gib, 2),
+            "avail_room_gib": round(local_avail_room, 2),
+            "containment": self.containment.name,
+            "backpressure": backpressure or ("preempted" if local_preempted else None),
+            "exclusive": holds_exclusive(local_running, local_started),
+            "draining": LOCAL_WORKER_NAME in plan_res.draining,
+        }
+        if nfs is not None:
+            local_summary["nfs"] = nfs
         workers_summary: dict[str, dict[str, Any]] = {}
         for wname, wstate in sorted(online_workers.items()):
             w_running = [r for r in running_views if r.worker == wname]
-            w_started = sum(1 for c in (plan_res.starts if not skip_starts else []) if c.worker == wname)
+            w_starts = [c for c in started if c.worker == wname]
             workers_summary[wname] = {
-                "running": len(w_running) + w_started,
+                "running": len(w_running) + len(w_starts),
+                "cpu_meas": host_cpu_meas(wname),
                 "cpu_used": round(sum(r.counted_cores for r in w_running), 2),
                 "cpu_budget": round(float(wstate.get("cpu_budget") or 0.0), 2),
                 "mem_avail_gib": wstate.get("mem_avail_gib"),
@@ -1904,6 +1952,8 @@ class Dispatcher:
                 "containment": wstate.get("containment"),
                 "backpressure": wstate.get("backpressure"),
                 "mem_model": mem_model_summary(w_running, self.qcfg),
+                "exclusive": holds_exclusive(w_running, w_starts),
+                "draining": wname in plan_res.draining,
             }
             if wstate.get("nfs"):
                 workers_summary[wname]["nfs"] = wstate["nfs"]
@@ -1996,7 +2046,8 @@ class Dispatcher:
             "mem_room_gib": plan_res.mem_room_gib,
             "hold": bool(hold_allow is not None),
             "containment": self.containment.name,
-            "job_cpu_cores": {k: round(v, 3) for k, v in job_cpu_cores.items()},
+            "job_cpu_by_host": {j: {h: round(c, 3) for h, c in by_host.items()} for j, by_host in job_cpu_by_host.items()},
+            "local": local_summary,
             "stalled": stalled,
             "job_mem_gib": {k: round(v, 3) for k, v in job_mem_gib.items()},
             "local_shards_mem_gib": round(sum(r.mem_gib for r in local_running), 3),

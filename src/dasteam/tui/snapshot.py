@@ -220,8 +220,10 @@ def collect(
     slugs = {t.lower() for t in topics} if topics else None
     watches = [pw for pw in store.list_pr_watches() if slugs is None or pw["topic"] in slugs]
 
-    # Live per-job CPU, memory, and remote worker capacity from the dispatchers' last ticks.
-    job_cpu_cores: dict[str, float] = {}
+    # Live per-job CPU (measured, in cores, by host), memory, and the hosts' capacity (the local
+    # host first, then the remote workers) from the dispatchers' last ticks.
+    job_cpu: dict[str, dict[str, float]] = {}
+    local_names: dict[str, str] = {}
     job_mem: dict[str, float] = {}
     services_gib = 0.0
     local_shards_gib: float | None = None
@@ -232,16 +234,22 @@ def collect(
     for qn in sorted(qnames):
         try:
             lt = store.get_queue_meta(queue_name=qn, key="last_tick") or {}
-            for jid, c in (lt.get("job_cpu_cores") or {}).items():
-                job_cpu_cores[str(jid)] = float(c)
+            for jid, by_host in (lt.get("job_cpu_by_host") or {}).items():
+                acc = job_cpu.setdefault(str(jid), {})
+                for host, c in by_host.items():
+                    acc[str(host)] = acc.get(str(host), 0.0) + float(c)
             for jid, g in (lt.get("job_mem_gib") or {}).items():
                 job_mem[str(jid)] = float(g)
             if "local_shards_mem_gib" in lt:
                 local_shards_gib = (local_shards_gib or 0.0) + float(lt["local_shards_mem_gib"])
             services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
+            local = lt.get("local")
+            if isinstance(local, dict) and local.get("name"):
+                local_names[qn] = str(local["name"])
+                workers.append({**local, "name": str(local["name"]), "queue": qn, "local": True})
             for wname, wst in sorted((lt.get("workers") or {}).items()):
                 if isinstance(wst, dict):
-                    workers.append({"name": str(wname), "queue": qn, **wst})
+                    workers.append({"name": str(wname), "queue": qn, **wst, "local": False})
             delivered = _add_delivered(delivered, lt, now)
         except Exception:
             pass
@@ -256,14 +264,9 @@ def collect(
     ranked: list[tuple[float, int, float, dict[str, Any]]] = []
     for j in jobs:
         run_s = [s for s in j["shards"] if s["state"] == "running"]
-        if not run_s:
-            cpu_pct = 0.0
-        elif j["id"] in job_cpu_cores:
-            cpu_pct = 100.0 * job_cpu_cores[j["id"]]
-        else:
-            cpu_pct = 100.0 * sum(
-                float(s.get("cpu_s") or 0.0) / max(1.0, now - float(s.get("started_at") or now)) for s in run_s
-            )
+        # Measured CPU by host, largest first; a job without running shards uses none.
+        cpu_by_host = dict(sorted(job_cpu.get(j["id"], {}).items(), key=lambda hc: -hc[1])) if run_s else {}
+        cpu_cores = sum(cpu_by_host.values())
         # Current memory from the dispatcher's last tick; the recorded peak until it reports.
         mem = job_mem.get(j["id"], sum(float(s.get("peak_gib") or 0.0) for s in run_s))
         j_workers: dict[str, int] = {}
@@ -275,17 +278,19 @@ def collect(
             else:
                 local_run += 1
         kinds = {str(sp.get("id")): sp.get("kind") or "task" for sp in ((j.get("manifest") or {}).get("shards") or [])}
-        ranked.append((cpu_pct, len(run_s), float(j["created_at"]), {
+        ranked.append((cpu_cores, len(run_s), float(j["created_at"]), {
             **{k: v for k, v in j.items() if k != "manifest"},
             "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s),
                         "kind": kinds.get(str(s.get("shard_id")), "task")} for s in j["shards"]],
-            "cpu_pct": cpu_pct, "mem_gib": mem, "running": len(run_s),
+            "cpu_cores": cpu_cores, "cpu_by_host": cpu_by_host, "mem_gib": mem, "running": len(run_s),
             # The class it runs in (a high job awaiting approval runs as medium), and whether it
             # holds its host (its approval is then the exclusive one).
             "eff_prio": effective_prio(j),
             "exclusive": any((sp.get("pools") or {}).get("exclusive", 0) > 0
                              for sp in ((j.get("manifest") or {}).get("shards") or [])),
             "local_running": local_run,
+            # What the dashboard calls the local host (None before its dispatcher reports one).
+            "local_name": local_names.get(str(j.get("queue") or "default")),
             "workers": j_workers,
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),

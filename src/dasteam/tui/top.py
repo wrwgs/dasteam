@@ -174,6 +174,15 @@ class Style:
         glyph, color = {"high": ("↑", "red"), "low": ("↓", "dim")}.get(prio, ("·", ""))
         return self.paint(glyph, *([color] if color else []))
 
+    def host(self, wk: dict[str, Any]) -> str:
+        """A host's exclusive mark, after its name: `◆` in red while an exclusive shard holds it,
+        outlined `◇` and dim while it drains for a waiting one (` [excl]`, ` [drain]` without glyphs)."""
+        if wk.get("exclusive"):
+            return self.paint("◆", "red") if self.glyphs else " [excl]"
+        if wk.get("draining"):
+            return self.paint("◇", "red", "dim") if self.glyphs else " [drain]"
+        return ""
+
     def stale(self, minutes: int | None) -> str:
         if minutes is None:
             return ""
@@ -295,12 +304,20 @@ def _allocate_rows(demand: dict[str, int], weights: dict[str, int], budget: int)
     return alloc
 
 
+def fmt_cores(cores: float) -> str:
+    """CPU in cores with one decimal: `8.6c`."""
+    return f"{float(cores):.1f}c"
+
+
 def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
+    """One run per host (the local host first): running shards, the queue's measured CPU against
+    the host's CPU budget (`–` before its dispatcher measures it), memory, and its exclusive mark."""
     parts: list[str] = []
     for wk in workers:
         name = str(wk.get("name") or "")
         run_n = int(wk.get("running") or 0)
-        cu = float(wk.get("cpu_used") or 0.0)
+        cm = wk.get("cpu_meas")
+        cu = ("–" if st.glyphs else "-") if cm is None else f"{float(cm):.1f}"
         cb = float(wk.get("cpu_budget") or 0.0)
         ma = wk.get("mem_avail_gib")
         mr = wk.get("avail_room_gib")
@@ -310,7 +327,7 @@ def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
         nfs_meta = nfs_meta_overall(wk.get("nfs"))
         nfs_s = f" nfs meta {nfs_meta[1]:.0f}ms" if nfs_meta is not None else ""
         bp = f" [{wk['backpressure']}]" if wk.get("backpressure") else ""
-        parts.append(f"{st.paint('@' + name, 'cyan')} {run_n}r {cu:.1f}/{cb:.1f}c{mem_s}{nfs_s}{bp}")
+        parts.append(f"{st.paint('@' + name, 'cyan')}{st.host(wk)} {run_n}r {cu}/{cb:.1f}c{mem_s}{nfs_s}{bp}")
     return "  workers: " + " | ".join(parts)
 
 
@@ -323,6 +340,9 @@ def _delivered_text(d: dict[str, Any]) -> str:
 
 
 def _job_worker_tag(job: dict[str, Any], st: Style) -> str:
+    """Where a job with remote shards runs: `@moderato`, or on several hosts each with its
+    running shards and measured CPU, `[@moderato×50 3.6c+@local×47 8.6c]` (`loc` while the
+    local host's name is not known)."""
     jw = job.get("workers") or {}
     if not jw:
         return ""
@@ -330,9 +350,15 @@ def _job_worker_tag(job: dict[str, Any], st: Style) -> str:
     if len(jw) == 1 and local_r == 0:
         wname = next(iter(jw))
         return st.paint(f"@{wname}", "cyan") + " "
-    bits = [f"@{w}x{n}" if n > 1 else f"@{w}" for w, n in sorted(jw.items())]
+    times = "×" if st.glyphs else "x"
+    by_host = job.get("cpu_by_host") or {}
+    local_name = job.get("local_name")
+    hosts = [(f"@{w}", n, by_host.get(w, 0.0)) for w, n in sorted(jw.items())]
     if local_r > 0:
-        bits.append(f"loc×{local_r}" if st.glyphs else f"locx{local_r}")
+        hosts.append((f"@{local_name}" if local_name else "loc", local_r,
+                      by_host.get(local_name, 0.0) if local_name else None))
+    bits = [(f"{h}{times}{n}" if n > 1 or h == "loc" else h) + ("" if c is None else " " + fmt_cores(c))
+            for h, n, c in hosts]
     return st.paint("[" + "+".join(bits) + "]", "cyan") + " "
 
 
@@ -399,13 +425,15 @@ def render_frame(
         run_strs = [f"r{j['running']}" for j in shown_jobs]
         shards_strs = [f"s{j['done']}/{len(j['shards'])}" for j in shown_jobs]
         run_w = max(len(s) for s in run_strs)
+        cpu_strs = [fmt_cores(j["cpu_cores"]) for j in shown_jobs]
+        cpu_w = max(len(s) for s in cpu_strs)
         shards_w = max(len(s) for s in shards_strs)
-        for j, run_str, sh_s in zip(shown_jobs, run_strs, shards_strs):
+        for j, cpu_s, run_str, sh_s in zip(shown_jobs, cpu_strs, run_strs, shards_strs):
             age = fmt_age(now - float(j["created_at"]))
             who_s = _cut(str(j["who"]), who_w)
             wtag = _job_worker_tag(j, st)
             lines.append(
-                f"  {j['cpu_pct']:4.0f}% {st.prio(j)} {run_str:<{run_w}} {sh_s:<{shards_w}} "
+                f"  {cpu_s:>{cpu_w}} {st.prio(j)} {run_str:<{run_w}} {sh_s:<{shards_w}} "
                 f"{who_s:<{who_w}} {j['mem_gib']:5.1f}G {age:>5}  {wtag}{st.waits(j.get('waits') or [])}{j['label']}"
             )
     if rows["jobs"] and len(jobs) > n_jobs:

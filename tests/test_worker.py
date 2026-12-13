@@ -682,10 +682,12 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
 
                     # Dashboard snapshot & terminal `dasteam top` surface remote worker summary & @mac2 tag
                     snap = collect_snapshot(store1, cfg1, disp.sampler, queue_name="default")
-                    self.assertEqual(len(snap["queue"]["workers"]), 1)
-                    self.assertEqual(snap["queue"]["workers"][0]["name"], "mac2")
+                    # The local host's row comes first, under its configured name.
+                    self.assertEqual([(w["name"], w["local"]) for w in snap["queue"]["workers"]],
+                                     [(cfg1.queue_local_name, True), ("mac2", False)])
                     frame = render_frame(store1, cfg1, disp.sampler, queue_name="default", style=Style())
-                    self.assertIn("workers: @mac2", frame)
+                    self.assertIn(f"workers: @{cfg1.queue_local_name} ", frame)
+                    self.assertIn(" | @mac2 ", frame)
                     self.assertEqual(snap["queue"]["delivered"]["window_s"], 300.0)
                     self.assertIn("delivered 0 s / 5 min (+", frame)
             finally:
