@@ -106,7 +106,10 @@ ui.topic = "b";  // 1 stays as the base of b's PRs
 assert.deepEqual(shape(tt(stack())), [1, [[2, []], [3, []]]]);
 ui.topic = "c";
 assert.equal(tt(stack()), null);
-assert.deepEqual(shape(tt(pr(9, undefined))), null);
+assert.deepEqual(shape(tt(pr(9, []))), null);  // watched by no team
+// A snapshot without teams (a server older than the page): the filter keeps every PR.
+const old = () => pr(1, undefined, [pr(2, undefined), pr(3, undefined)]);
+assert.deepEqual(shape(tt(old())), [1, [[2, []], [3, []]]]);
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
