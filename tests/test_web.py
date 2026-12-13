@@ -79,6 +79,37 @@ class TestWeb(unittest.TestCase):
         self.assertTrue(g["trees"][1]["state"]["stacked"])  # its base is not watched
         self.assertFalse(g["trees"][0]["children"][1]["state"]["stacked"])  # drawn under #31
 
+    def test_pr_topics(self) -> None:
+        from dasteam.tui.snapshot import pr_groups
+        def w(n: int, head: str, base: str, agent: str, topic: str) -> dict:
+            return {"repo": "o/r", "number": n, "agent": agent, "topic": topic, "snapshot": {"pr": {
+                "head": "h", "head_ref": head, "base": base, "stacked": base != "main", "draft": False}}}
+        [g] = pr_groups([w(1, "a", "main", "x", "t2"), w(1, "a", "main", "y", "t1"), w(2, "b", "a", "x", "t2")])
+        self.assertEqual([pr["topics"] for pr in g["chains"][0]], [["t1", "t2"], ["t2"]])
+        self.assertEqual([g["trees"][0]["topics"], g["trees"][0]["children"][0]["topics"]], [["t1", "t2"], ["t2"]])
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_pr_trees_by_team(self) -> None:
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const ui = {topic: null};
+const tt = eval(page.match(/^function topicTree\(.*?^}/ms)[0] + "\ntopicTree");
+const pr = (number, topics, children = []) => ({number, topics, children});
+const shape = t => t && [t.number, t.children.map(shape)];
+const stack = () => pr(1, ["a"], [pr(2, ["b"], [pr(4, ["a"])]), pr(3, ["b"])]);
+assert.deepEqual(shape(tt(stack())), [1, [[2, [[4, []]]], [3, []]]]);  // all teams: unchanged
+ui.topic = "a";  // 2 stays only as the way to 4; 3 is not a's
+assert.deepEqual(shape(tt(stack())), [1, [[2, [[4, []]]]]]);
+ui.topic = "b";  // 1 stays as the base of b's PRs
+assert.deepEqual(shape(tt(stack())), [1, [[2, []], [3, []]]]);
+ui.topic = "c";
+assert.equal(tt(stack()), null);
+assert.deepEqual(shape(tt(pr(9, undefined))), null);
+"""
+        subprocess.run(["node", "-e", script, str(page)], check=True)
+
     def test_pr_links_in_chains_and_trees(self) -> None:
         from dasteam.tui.snapshot import pr_groups
 
