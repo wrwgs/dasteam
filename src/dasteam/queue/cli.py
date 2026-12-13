@@ -232,6 +232,38 @@ def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool
     return 0
 
 
+def _unpin(store: Any, queue_name: str, args: argparse.Namespace) -> int:
+    """`queue unpin`: lift `remote = false` from a queued job's shards; no authorization, as for
+    `queue cancel`. The job's submitter is told without waking a cold session (`fyi`)."""
+    jid, sid = (args.target.split("/", 1) + [None])[:2]
+    job = store.get_job(job_id=jid)
+    if not job:
+        raise UsageError(f"job {jid!r} not found")
+    me = _resolve_who(store, args.who)
+    res = store.unpin_job(job_id=jid, shard_id=sid, by=me)
+    n = len(res["unpinned"])
+    shards = f"{n} shard{'' if n == 1 else 's'}"
+    note = args.note.strip()
+    try:  # the shards are unpinned: a mail that cannot be sent does not undo that
+        route = store.route_recipients(topic=job["team"], agents=[job["notify_to"] or job["who"]])
+        if route["to"]:
+            store.send_message(
+                topic=job["notify_topic"] or job["team"],
+                sender=f"queue.{queue_name}",
+                to=route["to"],
+                kind="queue-unpin",
+                priority="fyi",
+                subject=f"[queue] job {jid} unpinned by {me}",
+                body=f"{me} unpinned {shards} of job {jid} ({job['label']}) from the local host"
+                + (f": {note}" if note else "."),
+                job_id=jid,
+            )
+    except UsageError as e:
+        print(f"queue: note: {job['who']} not told: {e}", file=sys.stderr)
+    print(json.dumps(res) if args.json else f"{jid} unpinned {shards}")
+    return 0
+
+
 def _rules_graph(args: argparse.Namespace, bg: QueueGraph | None, workspace: str) -> QueueGraph | None:
     """The queue.toml whose submit rules apply: --file, else the one found from the job's workspace."""
     if args.queue_file:
@@ -553,6 +585,15 @@ def build_parser() -> StrictQueueParser:
     pc = sub.add_parser("cancel", help="request cancellation of job or shard")
     pc.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
 
+    # unpin
+    pun = sub.add_parser("unpin", help="let a queued job's local-only (remote = false) shards run on remote workers",
+                         description="Set remote = true on the job's shards (or the one named) that have not "
+                                     "started; running, finished and cancelled shards are left as they are. Anyone "
+                                     "may unpin a job, as anyone may cancel one; its submitter is told who did.")
+    pun.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
+    pun.add_argument("--note", default="", help="a word for the submitter")
+    pun.add_argument("--who", help="your identity (auto-detected from session)")
+
     # approve / deny (architects)
     pa = sub.add_parser("approve", help="architect: grant a job's exclusive shards or high priority")
     pa.add_argument("job_id")
@@ -833,6 +874,9 @@ def run_cli(argv: list[str] | None = None) -> int:
             res = store.request_cancel(job_id=jid, shard_id=sid)
             print(json.dumps(res) if args.json else f"cancel requested: {args.target}")
             return 0
+
+        if args.cmd == "unpin":
+            return _unpin(store, queue_name, args)
 
         if args.cmd in ("approve", "deny"):
             return _decide(store, queue_name, args, approve=args.cmd == "approve")

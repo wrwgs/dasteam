@@ -118,6 +118,7 @@ dasteam top                          # the dashboard in a terminal
 queue list                           # jobs
 queue show <id>                      # inspect a job
 queue cancel <id>                    # cancel a runaway job
+queue unpin <id>[/<shard>]           # let its local-only shards run on remote workers too
 queue serve --drain                  # drain the queue before a reboot
 dasteam load --tier medium           # portable 1-line concurrency helper
 ```

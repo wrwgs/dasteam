@@ -3541,6 +3541,41 @@ class LocalStore:
                 )
             return {"job_id": job_id, "shard_id": shard_id, "requested": True}
 
+    def unpin_job(self, *, job_id: str, by: str, shard_id: str | None = None) -> dict[str, Any]:
+        """Lift `remote = false` from the job's shards that have not started (`pending`, `ready`),
+        or from the one `shard_id` names: remote workers may run them from the dispatcher's next
+        tick. Each unpinned shard's spec records `unpinned_by`. Running, finished and cancelled
+        shards are left as they are. Returns `job_id`, `shard_id` and `unpinned` (the shard ids);
+        an unknown job or shard, or no pinned shard among those not started, is a usage error."""
+        _, by_disp = validate_agent(by)
+        with self._tx(write=True) as conn:
+            row = conn.execute("SELECT manifest FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row:
+                raise UsageError(f"job {job_id!r} not found")
+            manifest = json.loads(row["manifest"])
+            specs = manifest.get("shards", [])
+            if shard_id is not None and not any(sh.get("id") == shard_id for sh in specs):
+                raise UsageError(f"shard {shard_id!r} not found in job {job_id}")
+            not_started = {
+                r["shard_id"]
+                for r in conn.execute(
+                    "SELECT shard_id FROM shards WHERE job_id = ? AND state IN ('pending', 'ready')", (job_id,)
+                ).fetchall()
+            }
+            unpinned: list[str] = []
+            for sh in specs:
+                if shard_id not in (None, sh.get("id")) or sh.get("id") not in not_started:
+                    continue
+                if sh.get("remote") is False:
+                    sh["remote"] = True
+                    sh["unpinned_by"] = by_disp
+                    unpinned.append(sh["id"])
+            if not unpinned:
+                what = f"shard {job_id}/{shard_id} is not a" if shard_id else f"job {job_id} has no"
+                raise UsageError(f"{what} shard waiting to start with remote = false")
+            conn.execute("UPDATE jobs SET manifest = ? WHERE id = ?", (json.dumps(manifest), job_id))
+            return {"job_id": job_id, "shard_id": shard_id, "unpinned": unpinned}
+
     def update_job_state(
         self,
         *,
