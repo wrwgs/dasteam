@@ -12,6 +12,7 @@ from typing import Any
 
 from ..util import UsageError
 from .manifest import paths_overlap
+from .scheduler import shard_specs
 
 RULE_ACTIONS = ("refuse", "warn", "prio")
 RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message"})
@@ -259,10 +260,9 @@ def write_overlaps(manifest: dict[str, Any], active_jobs: list[dict[str, Any]]) 
 
 def writes_holder(job: dict[str, Any], shard_id: str, active_jobs: list[dict[str, Any]]) -> str | None:
     """For a shard waiting on `writes`: the running shard it waits for, as words, else None."""
-    spec = next((s for s in job["manifest"].get("shards", []) if s["id"] == shard_id), None)
-    mine = list((spec or {}).get("writes") or [])
+    mine = list((shard_specs(job).get(shard_id) or {}).get("writes") or [])
     for other in active_jobs:
-        specs = {s["id"]: s for s in (other.get("manifest") or {}).get("shards", [])}
+        specs = shard_specs(other)
         for sh in other.get("shards", []):
             if sh.get("state") != "running" or (other["id"], sh["shard_id"]) == (job["id"], shard_id):
                 continue
@@ -277,7 +277,7 @@ def result_hints(job: dict[str, Any], long_step_s: float) -> list[str]:
     """At most three short lines on how a finished job used the queue, each only when it applies:
     shards far off their declared cores, shards over `long_step_s` without `long`, and a single
     successful shard too short to need the queue."""
-    specs = {s["id"]: s for s in (job.get("manifest") or {}).get("shards", [])}
+    specs = shard_specs(job)
     ran = [(sh, specs.get(sh["shard_id"]) or {}) for sh in job.get("shards", [])
            if sh.get("state") in ("done", "failed") and sh.get("wall_s")]
     hints: list[str] = []
