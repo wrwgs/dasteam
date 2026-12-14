@@ -191,19 +191,51 @@ class _View:
         return None
 
     def records_of(self, idx: int, kh: int, key_exact: str | None) -> list[tuple[int, RunRecord]]:
-        out: list[tuple[int, RunRecord]] = []
+        return [(seq, rec) for seq, _, rec in self.located_of(idx, kh, key_exact)]
+
+    def located_of(self, idx: int, kh: int, key_exact: str | None,
+                   since_seq: int = 0) -> list[tuple[int, int, RunRecord]]:
+        """`(seq, pos, record)` of the shard's records written after `since_seq`, in write order."""
+        out: list[tuple[int, int, RunRecord]] = []
         for pos in range(self.geo.ring):
             got = self.slot(self.slot_at(idx, pos))
-            if got is None or got[1] != kh:
+            if got is None or got[1] != kh or got[0] <= since_seq:
                 continue
-            try:
-                rec = decode(got[2])
-            except (ValueError, KeyError, TypeError, zlib.error):
-                continue
-            if key_exact is None or rec.key_exact == key_exact:
-                out.append((got[0], rec))
-        out.sort(key=lambda sr: sr[0])
+            rec = self.decoded(got[2])
+            if rec is not None and (key_exact is None or rec.key_exact == key_exact):
+                out.append((got[0], pos, rec))
+        out.sort(key=lambda spr: spr[0])
         return out
+
+    @staticmethod
+    def decoded(payload: bytes) -> RunRecord | None:
+        try:
+            return decode(payload)
+        except (ValueError, KeyError, TypeError, zlib.error):
+            return None
+
+    def located(self, since_seq: int = 0) -> Iterator[tuple[int, int, int, RunRecord]]:
+        """`(seq, shard entry, pos, record)` of every record written after `since_seq`, shard by
+        shard (decoding one shard's ring at a time)."""
+        for idx in range(self.geo.shards):
+            ent = self.shard(idx)
+            if ent is None or ent[2] <= since_seq:
+                continue
+            for seq, pos, rec in self.located_of(idx, ent[0], None, since_seq):
+                yield seq, idx, pos, rec
+
+    def record_at(self, idx: int, pos: int, seq: int) -> RunRecord | None:
+        """The record in slot `pos` of shard entry `idx` if it is still the one written as `seq`
+        under the entry's current key; None when it was overwritten, taken over or is torn."""
+        if not (0 <= idx < self.geo.shards and 0 <= pos < self.geo.ring):
+            return None
+        ent = self.shard(idx)
+        if ent is None:
+            return None
+        got = self.slot(self.slot_at(idx, pos))
+        if got is None or got[0] != seq or got[1] != ent[0]:
+            return None
+        return self.decoded(got[2])
 
     def runs(self, key_exact: str) -> list[RunRecord]:
         kh = key_hash(key_exact)
@@ -211,12 +243,7 @@ class _View:
         return [] if idx is None else [r for _, r in self.records_of(idx, kh, key_exact)]
 
     def records(self, since_seq: int = 0) -> list[tuple[int, RunRecord]]:
-        out: list[tuple[int, RunRecord]] = []
-        for idx in range(self.geo.shards):
-            ent = self.shard(idx)
-            if ent is None or ent[2] <= since_seq:
-                continue
-            out.extend(sr for sr in self.records_of(idx, ent[0], None) if sr[0] > since_seq)
+        out = [(seq, rec) for seq, _, _, rec in self.located(since_seq)]
         out.sort(key=lambda sr: sr[0])
         return out
 
@@ -271,6 +298,17 @@ class RunStoreReader:
     def records(self, since_seq: int = 0) -> list[tuple[int, RunRecord]]:
         """Every stored record written after `since_seq`, as `(seq, record)` in write order."""
         return self._view.records(since_seq)
+
+    def located(self, since_seq: int = 0) -> Iterator[tuple[int, int, int, RunRecord]]:
+        """Every stored record written after `since_seq` with where it is stored, as `(seq,
+        shard entry, pos, record)`, shard by shard (not in write order; one ring decoded at a
+        time). `record_at(entry, pos, seq)` reads it again while it is stored."""
+        return self._view.located(since_seq)
+
+    def record_at(self, idx: int, pos: int, seq: int) -> RunRecord | None:
+        """The record stored as `seq` in slot `pos` of shard entry `idx` (one slot decoded), None
+        once the ring overwrote it, another key took the entry over, or the slot is torn."""
+        return self._view.record_at(idx, pos, seq)
 
     def __iter__(self) -> Iterator[RunRecord]:
         return (r for _, r in self._view.records())

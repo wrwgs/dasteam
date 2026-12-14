@@ -4,6 +4,8 @@ learns from runs online, writes the weights the core reads, and runs once per qu
 from __future__ import annotations
 
 import importlib.util
+import json
+import math
 import random
 import tempfile
 import unittest
@@ -12,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from dasteam.config import QueueConfig
+from dasteam.queue.eventlog import QueueTrainLog
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
 from dasteam.queue.predictor import ModelPredictor, PredictorSwitch, ShardQuery, weights_path
 from dasteam.queue.runrecord import Neighbour, RunRecord
@@ -26,7 +29,8 @@ if HAVE_TORCH:
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch
     from dasteam.train.model import ShardModel, Trainer, memory_target, peak_target, start_weights
-    from dasteam.train.serve import StoreFollower, TrainerLock, TrainerRunning, lock_path, resumed_status, serve
+    from dasteam.train.serve import (ReplayPool, StoreFollower, TrainerLock, TrainerRunning, lock_path, resumed_status,
+                                     serve, weighted_sample)
 
 NOW = 1_000_000.0
 # The plain-Python pass computes in float64 from the float32 weights, PyTorch in float32: on the
@@ -285,6 +289,9 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual((rec.runs, rec.born, rec.first_start, rec.recovered), (7, NOW + 1, NOW - 500, "trainer log"))
         fresh = resumed_status(Trainer(self.home / "none.bin"), spath, self.home / "logs", QueueConfig(name="qm"))
         self.assertEqual((fresh.runs, fresh.born), (0, None))  # afresh: born at its first save
+        recency = resumed_status(Trainer(self.home / "none.bin"), spath, self.home / "logs",
+                                 QueueConfig(name="qm", train_half_life_h=12.0))
+        self.assertEqual((recency.half_life_h, fresh.half_life_h), (12.0, None))  # shown only when runs fade
 
     def test_follower_gives_each_stored_run_once(self) -> None:
         rng = random.Random(5)
@@ -306,6 +313,82 @@ class TestTrainer(unittest.TestCase):
             fresh.close()
         finally:
             follower.close()
+
+    def test_weighted_sample_draws_by_weight_without_replacement(self) -> None:
+        rng = random.Random(11)
+        entries = [(0.0, "new"), (math.log(0.25), "old")] + [(math.log(1e-9), f"x{i}") for i in range(8)]
+        counts: dict[str, int] = {}
+        for _ in range(4000):
+            got = weighted_sample(entries, 1, rng)
+            counts[got[0]] = counts.get(got[0], 0) + 1
+        self.assertAlmostEqual(counts["new"] / 4000, 0.8, delta=0.03)  # 1 / (1 + 0.25)
+        self.assertAlmostEqual(counts.get("old", 0) / 4000, 0.2, delta=0.03)
+        self.assertEqual(sorted(weighted_sample(entries[:2], 5, rng)), ["new", "old"])  # each at most once
+        self.assertEqual(weighted_sample(entries[:2], 2, rng, valid=lambda x: x != "new"), ["old"])
+        self.assertEqual(weighted_sample(entries, 0, rng), [])
+
+    def test_replay_pool_fades_like_train_init_and_skips_reused_slots(self) -> None:
+        def run(start: float) -> RunRecord:
+            return RunRecord(TEST, "p|x", "mac1", start, 4.0, "done", 0, 2.0, (1.0, 1.0), (1.0, 1.0), ())
+
+        stored = {(0, 0): (1, run(NOW - 6 * 3600.0)), (0, 1): (2, run(NOW)), (1, 0): (3, run(NOW + 60.0))}
+
+        def fetch(idx: int, pos: int, seq: int) -> RunRecord | None:
+            got = stored.get((idx, pos))
+            return got[1] if got is not None and got[0] == seq else None
+
+        for half_life, share in ((6.0, 1 / 3), (0.0, 1 / 2)):  # the run 6 h older weighs 1/2, or the same
+            pool = ReplayPool(lambda r: r.status == "done", half_life, random.Random(3))
+            for (idx, pos), (seq, rec) in stored.items():
+                pool.add(seq, idx, pos, rec)
+            pool.add(4, 2, 0, replace(run(NOW), status="cancelled"))  # not learned from: not in the pool
+            self.assertEqual(len(pool), 3)
+            old = sum(1 for _ in range(3000) if pool.draw(1, 2, fetch)[0].start < NOW - 3600.0)
+            self.assertAlmostEqual(old / 3000, share, delta=0.03)
+            self.assertEqual(len(pool.draw(5, 2, fetch)), 2)  # only runs written up to seq 2
+        stored[(0, 0)] = (9, run(NOW))  # the slot now holds another run
+        self.assertEqual([r.start for r in pool.draw(3, 3, fetch)].count(NOW - 6 * 3600.0), 0)
+        self.assertEqual(len(pool), 2)  # the reused slot's entry is forgotten
+
+    def test_online_steps_take_the_new_runs_and_a_replay_sample_of_older_stored_runs(self) -> None:
+        rng = random.Random(9)
+        path = runs_path(self.home, "qm")
+        trainer = Trainer(self.path, Dims(), seed=0)
+        batches: list[list[RunRecord]] = []
+        orig = trainer.step_batch
+
+        def step_batch(recs, weights=None):  # type: ignore[no-untyped-def]
+            batches.append(list(recs))
+            return orig(recs, weights)
+
+        trainer.step_batch = step_batch  # type: ignore[method-assign]
+        pool = ReplayPool(trainer.trains_on, 24.0, random.Random(1))
+        follower = StoreFollower(path, pool=pool)
+        try:
+            with RunStoreWriter(path, sets=2, ways=2, ring=8, slot_bytes=8192) as w:
+                old = [replace(_run("test", rng), start=NOW - 60.0 * i) for i in range(5)]
+                for r in old:
+                    w.append(r)
+                follower.skip_to_end()
+                self.assertEqual(len(pool), 5)
+                new = [replace(_run("build", rng), start=NOW + 10.0), replace(_run("build", rng), start=NOW + 20.0)]
+                for r in new:
+                    w.append(r)
+                polls = [True]
+                log = QueueTrainLog(self.home, "qm")
+                serve(trainer, follower, stop=lambda: not polls.pop() if polls else True, clock=lambda: NOW,
+                      sleep=lambda _: None, log=log, replay=lambda: follower.sample(4))
+        finally:
+            follower.close()
+        self.assertEqual(len(batches), 1)  # one step for the poll's runs
+        self.assertEqual(batches[0][:2], new)
+        replayed = batches[0][2:]
+        self.assertEqual(len(replayed), 4)
+        self.assertTrue(all(r in old for r in replayed))  # older stored runs, each at most once
+        self.assertEqual(len({r.start for r in replayed}), 4)
+        self.assertEqual(trainer.steps, 1)
+        line = json.loads((self.home / "queue-qm-train.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((line["runs"], line["replayed"], line["steps"]), (2, 4, 1))
 
 
 if __name__ == "__main__":
