@@ -23,7 +23,7 @@ if HAVE_TORCH:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch
-    from dasteam.train.model import ShardModel, Trainer, memory_target
+    from dasteam.train.model import ShardModel, Trainer, memory_target, peak_target, start_weights
     from dasteam.train.serve import StoreFollower, TrainerLock, TrainerRunning, lock_path, serve
 
 NOW = 1_000_000.0
@@ -130,6 +130,7 @@ class TestTrainer(unittest.TestCase):
             spec = {"key_exact": "p|x", "key_family": "p|x", "expected_s": 60.0, "cores": 1}
             build, test = pred.need([ShardQuery(spec, BUILD, 0.0), ShardQuery(spec, TEST, 0.0)], "mac1")
             self.assertGreater(build.mem_hi_gib, test.mem_hi_gib)
+            self.assertGreater(build.peak_gib, 3 * test.peak_gib)
             self.assertGreater(build.cores, 2 * test.cores)
             self.assertGreater(build.remaining_s, 2 * test.remaining_s)
         finally:
@@ -167,6 +168,50 @@ class TestTrainer(unittest.TestCase):
             y = trainer.model.forward_set([(TEST, None, 4.0)], "mac1")[0]
         self.assertGreater(float(torch.expm1(y[1])), 4.0)  # memory at q_hi, near the 8 GiB peak
         self.assertLess(float(torch.expm1(y[0])), 2.0)  # the median stays at the slot level, ~1 GiB
+
+    def test_the_peak_output_learns_the_peak_over_the_remaining_run(self) -> None:
+        run = replace(_run("test", random.Random(2)), interval_s=2.0, mem_gib=(1.0, 3.0, 1.0), cpu_cores=(1.0,) * 3)
+        self.assertEqual(peak_target(run, 3), [3.0, 3.0, 1.0])  # no peak known: the largest slot from t on
+        self.assertEqual(peak_target(run, 2), [3.0, 3.0])
+        self.assertEqual(peak_target(replace(run, cpu_cores=(1.0,)), 1), [3.0])  # later slots count
+        self.assertEqual(peak_target(replace(run, peak_gib=5.0, peak_at_s=2.5), 3), [5.0, 5.0, 1.0])
+        self.assertEqual(peak_target(replace(run, peak_gib=5.0, peak_at_s=2.0), 3), [5.0, 5.0, 1.0])  # at t: counts
+        self.assertEqual(peak_target(replace(run, peak_gib=5.0), 3), [5.0, 5.0, 5.0])  # when unknown: throughout
+        self.assertEqual(peak_target(replace(run, peak_gib=2.0, peak_at_s=0.5), 3), [3.0, 3.0, 1.0])  # below the slots
+        # trained on runs that peak briefly at 8 GiB at 10 s, the peak output at the start learns the
+        # peak, at the median too, while the memory of the slot at the start stays at its ~1 GiB
+        rng = random.Random(6)
+        trainer = Trainer(self.path, lr=1e-2, seed=0)
+        runs = [replace(_run("test", rng), peak_gib=8.0, peak_at_s=10.0) for _ in range(300)]
+        trainer.consume(runs)
+        with torch.no_grad():
+            y = trainer.model.forward_set([(TEST, None, 0.0)], "mac1")[0]
+        self.assertGreater(float(torch.expm1(y[6])), 6.0)  # peak at q_lo
+        self.assertGreater(float(torch.expm1(y[7])), 6.0)  # peak at q_hi
+        self.assertLess(float(torch.expm1(y[1])), 2.0)  # the slot's memory at q_hi
+
+    def test_each_runs_start_counts_the_same_for_remaining_time_and_peak(self) -> None:
+        self.assertEqual(start_weights(1), [1.0])
+        self.assertEqual(start_weights(5), [0.5, 0.125, 0.125, 0.125, 0.125])
+        # 70% of the runs take 10 s and peak at 1 GiB, 30% take 200 s and peak at 8 GiB: at the start
+        # the 0.9 quantiles are the long runs' (a run's start weighted 1/n of the run would leave
+        # the long runs ~2% of the start's weight, and both quantiles at the short runs')
+        rng = random.Random(5)
+
+        def run(long: bool) -> RunRecord:
+            wall = (200.0 if long else 10.0) * rng.uniform(0.95, 1.05)
+            n = int(wall // 2)
+            return RunRecord(TEST, "p|x", "mac1", NOW, wall, "done", 0, 2.0, (1.0,) * n, (1.0,) * n, (),
+                             peak_gib=8.0 if long else 1.0, peak_at_s=wall / 2)
+
+        trainer = Trainer(self.path, lr=3e-3, seed=0)
+        trainer.consume([run(rng.random() < 0.3) for _ in range(300)])
+        with torch.no_grad():
+            y = [float(v) for v in torch.expm1(trainer.model.forward_set([(TEST, None, 0.0)], "mac1")[0])]
+        self.assertLess(y[4], 40.0)  # remaining time at q_lo: a short run's
+        self.assertGreater(y[5], 100.0)  # remaining time at q_hi: a long run's
+        self.assertLess(y[6], 3.0)  # peak at q_lo: a short run's
+        self.assertGreater(y[7], 5.0)  # peak at q_hi: a long run's
 
     def test_a_run_is_known_by_tokens_and_declared_profile_not_its_key(self) -> None:
         model = ShardModel(Dims())

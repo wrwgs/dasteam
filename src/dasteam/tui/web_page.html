@@ -648,10 +648,11 @@ const rosterInTopic = r => !ui.topic || (r.topics || []).includes(ui.topic);
 function replace(id, ...nodes) { document.getElementById(id).replaceChildren(...nodes.flat().filter(n => n != null)); }
 function setText(id, t) { document.getElementById(id).textContent = t; }
 
-// The learned model beside the default predictor, scored from the shadow log: per metric the
-// median absolute error and the share of outcomes at or below the high prediction (the model's
-// 0.9 quantile), model | default, over the last hour and day, for all machines and each one.
-const MODEL_METRICS = [["mem", "memory", v => v.toFixed(2) + "G"], ["cpu", "CPU", v => v.toFixed(2) + "c"],
+// The learned model beside the default predictor, scored from the shadow log: per metric (the
+// peak memory over the run, CPU, remaining time) the median absolute error and the share of
+// outcomes at or below the high prediction (the model's 0.9 quantile), model | default, over the
+// last hour and day, for all machines and each one.
+const MODEL_METRICS = [["peak", "peak memory", v => v.toFixed(2) + "G"], ["cpu", "CPU", v => v.toFixed(2) + "c"],
   ["rem", "remaining", v => v.toFixed(0) + "s"]];
 function renderModel(s) {
   const m = s.queue.model, box = document.getElementById("qmodel");
