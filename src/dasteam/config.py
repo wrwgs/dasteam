@@ -94,11 +94,9 @@ class QueueConfig:
     # submit` and `queue run` refuse jobs (exit 76). 0 turns admission control off.
     busy_core_h: float = 0.0
     room_core_h: float | None = None
-    # Stage 2 of the placement: when true, a shard that reads home build output
-    # (`scheduler.reads_home_build_output`: a test-only job's, or one after a build into the
-    # workspace that is not a host build) runs only on the dispatcher host; false (the default)
-    # keeps its placement on any worker, over the shared filesystem on a remote one. The owner
-    # switches it on.
+    # Placement of test-only jobs (`manifest.test_only_job`: the job names no build): when true,
+    # such a job is placed only on the dispatcher host; false (the default) lets it be placed on a
+    # remote worker too, where it runs in the shared workspace. The owner switches it on.
     test_only_home: bool = False
     # What answers "what will this set of shards need on this machine over the next minutes"
     # (`dasteam.queue.predictor`): "default" (today's measured-history estimates) or "model"
@@ -159,15 +157,23 @@ class LocalConfig:
     """Servers agents run outside the queue (e.g. a language server), from `[local]`: their
     process names (`servers`), shown as `local` memory in `dasteam top`. Each server's process
     tree is stopped when it grows past `cap_gib` or uses no CPU for `idle_s` (0 turns either off):
-    by its owner's listener, or by a dispatcher when the owner has none."""
+    by its owner's listener, or by a dispatcher when the owner has none.
+
+    `host_cgroups`: this home owns the host's queue cgroups (`dasteam/work/<queue>`), so its
+    dispatcher and workers may detect and set them up. Only the home's own `config.toml` can
+    say so (never the user config, never the environment): any other home (a test's, a second
+    one) runs its shards without cgroups and never touches the live queue's limits."""
 
     servers: list[str] = field(default_factory=list)
     cap_gib: float = 10.0
     idle_s: float = 1800.0
+    host_cgroups: bool = False
 
 
-def _local_cfg(raw: Any) -> LocalConfig:
+def _local_cfg(raw: Any, home_raw: Any = None) -> LocalConfig:
     lc = LocalConfig()
+    own = home_raw if isinstance(home_raw, dict) else {}
+    lc.host_cgroups = own.get("host_cgroups") is True
     if not isinstance(raw, dict):
         return lc
     if isinstance(raw.get("servers"), list):
@@ -238,13 +244,6 @@ class DasteamConfig:
         if name in self.queues:
             return self.queues[name]
         return QueueConfig(name=name)
-
-    @property
-    def is_host_home(self) -> bool:
-        """Whether this is the host's own home (`host_home`): only its dispatcher and workers may
-        take the host's queue cgroups (`dasteam/work/<queue>`), which one home owns. Any other
-        home (a test's, a second home) leaves them alone and runs its shards without cgroups."""
-        return self.home.expanduser().resolve() == host_home().expanduser().resolve()
 
     def resolve_artifact_path(self, rel_or_abs: str) -> Path:
         p = Path(rel_or_abs)
@@ -400,29 +399,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     return qc
 
 
-def _user_config() -> dict[str, Any]:
-    """`~/.config/dasteam/config.toml` (or under `$XDG_CONFIG_HOME`)."""
-    return _load_toml(Path(
-        os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    ).expanduser() / "dasteam" / "config.toml")
-
-
-def _resolve_home(home: str | Path | None, raw: dict[str, Any]) -> Path:
-    if home is not None:
-        return Path(home).expanduser()
-    if os.environ.get("DASTEAM_HOME"):
-        return Path(os.environ["DASTEAM_HOME"]).expanduser()
-    if "home" in raw:
-        return Path(str(raw["home"])).expanduser()
-    return default_home()
-
-
-def host_home() -> Path:
-    """The home this environment names when none is given: `$DASTEAM_HOME`, the user config's
-    `home`, or the default (as `load_config()` resolves it)."""
-    return _resolve_home(None, _user_config())
-
-
 def load_config(
     *,
     home: str | Path | None = None,
@@ -432,8 +408,19 @@ def load_config(
 ) -> DasteamConfig:
     # Load user config (~/.config/dasteam/config.toml) first so a `home = ...` setting there
     # takes effect before reading `<home>/config.toml` (e.g. under non-login `docker exec`).
-    raw = _user_config()
-    resolved_home = _resolve_home(home, raw)
+    user_cfg_path = Path(
+        os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+    ).expanduser() / "dasteam" / "config.toml"
+    raw = _load_toml(user_cfg_path)
+
+    if home is not None:
+        resolved_home = Path(home).expanduser()
+    elif os.environ.get("DASTEAM_HOME"):
+        resolved_home = Path(os.environ["DASTEAM_HOME"]).expanduser()
+    elif "home" in raw:
+        resolved_home = Path(str(raw["home"])).expanduser()
+    else:
+        resolved_home = default_home()
 
     home_raw = _load_toml(resolved_home / "config.toml")
     merged = {**raw, **home_raw}
@@ -482,7 +469,7 @@ def load_config(
         allow_unsafe_fs=unsafe_flag,
         path_maps=path_maps,
         queues=queues,
-        local=_local_cfg(merged.get("local")),
+        local=_local_cfg(merged.get("local"), home_raw.get("local")),
         scratch_root=_scratch_root(merged.get("scratch")),
         brief_cards=[Path(str(p)).expanduser() for p in ((merged.get("brief") or {}).get("cards") or [])]
         if isinstance(merged.get("brief"), dict) else [],

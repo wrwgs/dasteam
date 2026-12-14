@@ -15,7 +15,7 @@ from ..msg.service import capacity_text, down_tag, format_message_headline, stal
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
 from ..queue import blocked
 from ..queue.eventlog import shadow_log_path
-from ..queue.scheduler import effective_prio
+from ..queue.scheduler import LOCAL_HOST, effective_prio
 from ..queue.model_status import panel
 from ..queue.shadow import ShadowScore
 from ..queue.train_status import StatusReader, status_path
@@ -339,6 +339,9 @@ def collect(
             "local_running": local_run,
             # What the dashboard calls the local host (None before its dispatcher reports one).
             "local_name": local_names.get(str(j.get("queue") or "default")),
+            # The host the job is placed on (`jobs.host`), the dispatcher's by its name
+            "placed_on": (local_names.get(str(j.get("queue") or "default")) or config.queue_local_name)
+            if j.get("host") == LOCAL_HOST else j.get("host"),
             "workers": j_workers,
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),

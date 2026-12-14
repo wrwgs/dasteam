@@ -53,7 +53,7 @@ from .shadow import ShadowScore, accuracy_lines
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
-from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines, shard_specs
+from .scheduler import LOCAL_HOST, MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines, shard_specs
 from .worker import WORKER_STALE_S, QueueWorker
 
 
@@ -546,8 +546,9 @@ def format_test_only_by_hour(rows: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _format_job_oneline(job: dict[str, Any]) -> str:
-    shards = [s for s in job["shards"] if not s.get("instance_of")]  # instances are optional copies
+def _format_job_oneline(job: dict[str, Any], local_name: str | None = None) -> str:
+    """The job's line; `@host`: the host it is placed on (`local_name` for the dispatcher's)."""
+    shards = [s for s in job["shards"] if not s.get("instance_of")]  # nor instance rows from before #2555
     total = len(shards)
     done_n = sum(1 for s in shards if s["state"] == "done")
     run_n = sum(1 for s in shards if s["state"] == "running")
@@ -556,6 +557,9 @@ def _format_job_oneline(job: dict[str, Any]) -> str:
     why_set = blocked.job_reasons(shards)
     why_s = f" {blocked.glyphs(why_set)} wait={','.join(why_set)}" if why_set else ""
     extra = f" fail={fail_n}" if fail_n else ""
+    host = job.get("host")
+    if host:
+        extra += f" @{(local_name or 'local') if host == LOCAL_HOST else host}"
     return (
         f"{job['id']}  {job['state']:<9} {_prio_shown(job):<6} {job['who']:<14} "
         f"{done_n}/{total} (R={run_n}{extra}) {age:>5}  {job['label']}{why_s}"
@@ -794,6 +798,8 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--interval", type=float, default=2.0, help="heartbeat interval in seconds (default: 2.0)")
     pwk.add_argument("--once", action="store_true", help="run one worker tick and exit")
     pwk.add_argument("--stop-shards", action="store_true", help="kill running shards on worker exit")
+    pwk.add_argument("--host-cgroups", dest="host_cgroups", action="store_true",
+                     help="this worker owns its host's queue cgroups (as `[local] host_cgroups = true` in its home's config)")
     pwk.add_argument("--host-trees", dest="host_trees", metavar="DIR",
                      help="run instances of the jobs' host builds, and the shards that use them, in per-job copies of "
                           "the workspace under DIR (on the mirror store's filesystem)")
@@ -1111,7 +1117,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print("(queue idle)")
                 return 0
             for j in jobs:
-                print(_format_job_oneline(j))
+                print(_format_job_oneline(j, config.queue_local_name))
                 if args.shards:
                     for sh in j["shards"]:
                         why = f" ({sh['blocked_why']})" if sh.get("blocked_why") else ""
@@ -1130,7 +1136,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(json.dumps(job, indent=2))
                 return 0
             if args.full or sid:
-                print(_format_job_oneline(job))
+                print(_format_job_oneline(job, config.queue_local_name))
                 if not sid:
                     ended = job["state"] in ("done", "failed", "cancelled")
                     hints = checks.result_hints(job, qcfg.long_step_s) if ended else []
@@ -1167,7 +1173,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.json:
                 print(json.dumps(job, indent=2))
             else:
-                print(_format_job_oneline(job))
+                print(_format_job_oneline(job, config.queue_local_name))
             return 0
 
         if args.cmd == "wait":
@@ -1233,6 +1239,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 cache_dirs=args.cache_dirs,
                 cache_cap_gib=args.cache_cap,
                 tree_env=_parse_tree_env(args.tree_env),
+                host_cgroups=bool(args.host_cgroups),
             )
             try:
                 return wk.serve(interval_s=args.interval, once=args.once)

@@ -15,6 +15,7 @@ from dasteam.platform.containment import (
     PosixPgidBackend,
     backend_for_unit,
 )
+from dasteam.queue.cli import build_parser as queue_parser
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
@@ -39,14 +40,14 @@ class TestContainment(unittest.TestCase):
         with mock.patch.dict(os.environ, {"DASTEAM_CGROUP": "off"}):
             self.assertIsNone(CgroupV2Backend.detect(self.mount))
 
-    def test_only_the_host_home_takes_the_host_cgroups(self) -> None:
-        # The host's queue cgroups belong to the host's home: a dispatcher or worker of any other
-        # home (a test's) never looks for them, so it cannot move itself into them or rewrite
-        # their limits, whatever the environment says about cgroups.
-        host, other = self.mount / "host", self.mount / "other"
-        with mock.patch.dict(os.environ, {"DASTEAM_HOME": str(host), "DASTEAM_CGROUP": ""}), \
+    def test_only_a_home_that_owns_the_host_cgroups_takes_them(self) -> None:
+        # The host's queue cgroups belong to the home whose own config says so: a dispatcher or
+        # worker of any other home (a test's) never looks for them, so it cannot move itself into
+        # them or rewrite their limits, even when the environment names that home.
+        home = self.mount / "home"
+        with mock.patch.dict(os.environ, {"DASTEAM_HOME": str(home), "DASTEAM_CGROUP": ""}), \
                 mock.patch.object(CgroupV2Backend, "detect", return_value=None) as detect:
-            cfg = load_config(home=other, allow_unsafe_fs=True)
+            cfg = load_config(home=home, allow_unsafe_fs=True)
             store = LocalStore(cfg)
             try:
                 Dispatcher(store, cfg, queue_name="q")
@@ -54,13 +55,23 @@ class TestContainment(unittest.TestCase):
             finally:
                 store.close()
             detect.assert_not_called()
-            cfg = load_config(home=host, allow_unsafe_fs=True)
+            # A worker may be told so on its command line (`queue worker --host-cgroups`) ...
+            store = LocalStore(cfg)
+            try:
+                QueueWorker(store, cfg, name="w", queue_name="q", work_home=self.mount / "w", host_cgroups=True)
+            finally:
+                store.close()
+            self.assertEqual(detect.call_count, 1)
+            self.assertTrue(queue_parser().parse_args(["worker", "--host-cgroups"]).host_cgroups)
+            # ... and any dispatcher or worker by its home's own config.
+            (home / "config.toml").write_text("[local]\nhost_cgroups = true\n", encoding="utf-8")
+            cfg = load_config(home=home, allow_unsafe_fs=True)
             store = LocalStore(cfg)
             try:
                 Dispatcher(store, cfg, queue_name="q")
             finally:
                 store.close()
-            detect.assert_called_once()
+            self.assertEqual(detect.call_count, 2)
 
     def test_unit_cpu_share_memory_cap_and_private_memory(self) -> None:
         work = self.mount / "dasteam" / "work"

@@ -220,11 +220,11 @@ def x_shard(sid: str, **kw: Any) -> dict:
 
 def mixed_trace(root: Path, detail: list[Any] | None = None) -> list[Any]:
     """A multi-tick trace under `default`: two host-tree workers starting two shards a tick each,
-    a per_host build B (its instances `B@w1`, `B@w2`, the home build on the dispatcher's host), task
-    T after it, and eight tasks of one command X, two of which end while the others run, so the
-    history of X grows under running shards. The decisions of each tick; with `detail`, also each
-    tick's running views (the estimates `plan()` got) and the workers' counted CPU. B and T
-    declare profiles, so the history of the home build's real run is not X's family."""
+    one job of a build B, task T after it, and eight tasks of one command X, placed on one worker
+    whole, two of the X ending while the others run, so the history of X grows under running
+    shards. The decisions of each tick; with `detail`, also each tick's running views (the
+    estimates `plan()` got) and the workers' counted CPU. B and T declare profiles, so B's history
+    is not X's family."""
     h = Harness(root, QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8))
     try:
         for name in ("w1", "w2"):
@@ -257,8 +257,9 @@ def mixed_trace(root: Path, detail: list[Any] | None = None) -> list[Any]:
         h.close()
 
 
-# Main's trace of `mixed_trace` (dasteam main 42dab6d): the decisions only. The estimates of the
-# running shards differ by design (frozen at the start, see the PR); the decisions do not.
+# The trace of `mixed_trace`: the decisions only. Written by main 42dab6d for the estimates
+# frozen at the start (whose decisions did not change); written again by one host per job
+# (#2555), which places j-mix on one worker, whole, where main ran B's instances on both.
 MIXED_TRACE_MAIN: list[Any] = json.loads((Path(__file__).parent / "plan_estimates_trace.json").read_text()) \
     if (Path(__file__).parent / "plan_estimates_trace.json").exists() else []
 
@@ -484,8 +485,9 @@ class TestRolls(unittest.TestCase):
                 n = 3
                 h.submit("j-a", [{"id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
                                   "expected_s": 30} for i in range(n)])
+                # Builds writing outside the workspace: their job is placed on the dispatcher's host
                 h.submit("j-b", [{"id": f"L{i}", "kind": "build", "cmd": cmd(f"l{i}", BIG), "cores": 1,
-                                  "expected_s": 30, "outputs": [f"o{i}"]} for i in range(n)])
+                                  "expected_s": 30, "outputs": [str(h.root / f"o{i}")]} for i in range(n)])
                 calls: list[Any] = []
                 real = ModelWeights.roll
 
@@ -506,7 +508,9 @@ class TestRolls(unittest.TestCase):
                     h.tick()  # S starts on w1 (the host has room for 0.6 GiB only): its rolls, none at its start
                     est = tick_events(h)[-1]["est"]
                     self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2, 2, 3 * n))
+                    # One more memo hit: S's start places its job, whose work is weighed by the
+                    # same estimate (S on w1, from the memo)
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2, 2, 3 * n + 1))
                     w1 = h.workers["w1"]
                     tok = next(t for t, u in w1.units.items() if u["shard"] == "S")
                     w1.units[tok].update(left=1, receipt=X_RECEIPT)
@@ -558,9 +562,10 @@ class TestEveryKind(unittest.TestCase):
         self.addCleanup(h.close)
         return h
 
-    def test_7_a_remote_worker_and_instances(self) -> None:
+    def test_7_a_remote_worker_and_a_job_placed_there(self) -> None:
         h = self.harness()
-        h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, {}), trees=True)
+        # More free cores than the dispatcher's host: the job is placed on w1, whole
+        h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, {}), trees=True, cpu_budget=64.0)
         h.workers["w1"].tick()
         h.submit("j-b", [
             {"id": "B", "kind": "build", "idempotent": True, "outputs": ["out"],
@@ -571,9 +576,9 @@ class TestEveryKind(unittest.TestCase):
             if h.store.get_job("j-b")["state"] == "done":
                 break
         self.assertEqual(h.store.get_job("j-b")["state"], "done")
-        for sid in ("B", "B@w1", "T"):
+        for sid in ("B", "T"):
             self.assertEqual(start_events(h, sid)[-1]["est"]["src"], "model", sid)
-        self.assertEqual(start_events(h, "B@w1")[-1]["worker"], "w1")
+            self.assertEqual(start_events(h, sid)[-1]["worker"], "w1")
 
     def test_7_b_exclusive_drain(self) -> None:
         h = self.harness()

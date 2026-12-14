@@ -144,9 +144,10 @@ def run_gate(argv: list[str]) -> int:
 
     tree = spec.get("tree")
     if tree:
-        # A shard placed on a host tree: the worker's per-job copy of the workspace. Only an instance
-        # syncs it (the job's first on this host, inside the attempt, so its time is the shard's);
-        # a task needs the tree its builds' instances built, with the snapshot it was placed on.
+        # A shard of a job placed on this worker runs in its per-job copy of the workspace. Until
+        # a shard of the job has finished in it, a shard syncs it or reuses it (inside the attempt,
+        # so its time is the shard's); after that it must be the tree its job's shards ran in,
+        # with the snapshot they saw.
         if tree.get("sync"):
             try:
                 rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"))
@@ -158,7 +159,7 @@ def run_gate(argv: list[str]) -> int:
             rec = mirror.tree_record(tree["path"]) or {}
             want = tree.get("snapshot")
             if not os.path.isdir(tree["path"]) or not rec or (want and rec.get("snapshot") != want):
-                print(f"dasteam tree: {tree['path']} is not the tree its builds were built in "
+                print(f"dasteam tree: {tree['path']} is not the tree its job's shards ran in "
                       f"(snapshot {rec.get('snapshot')}, expected {want})", flush=True)
                 return TREE_UNUSABLE_EXIT
             how = "used"
