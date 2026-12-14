@@ -10,7 +10,8 @@ from pathlib import Path
 
 from dasteam.config import QueueConfig
 from dasteam.queue.model_weights import (
-    HEADER_SIZE, Dims, ModelWeights, WeightsInvalid, bucket, default_inputs, key_profile, write_weights,
+    HEADER_SIZE, MIB, Dims, ModelWeights, WeightsInvalid, bucket, default_inputs, input_size, key_profile, size_scalars,
+    write_weights,
 )
 from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, PredictorSwitch, ShardQuery, default_estimate
 from dasteam.queue.scheduler import History
@@ -18,6 +19,7 @@ from dasteam.queue.scheduler import History
 NOW = 1_000_000.0
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
 D = (1.5, 3.0, 2.0, 40.0)  # a default's estimate: typical and high peak GiB, cores, expected s
+S = (3, 5 << 20)  # an input size: files, bytes
 
 
 def _params(dims: Dims, seed: int) -> list[float]:
@@ -26,7 +28,8 @@ def _params(dims: Dims, seed: int) -> list[float]:
     return [struct.unpack("<f", struct.pack("<f", rng.uniform(-0.5, 0.5)))[0] for _ in range(dims.param_count)]
 
 
-def _reference(dims: Dims, p: list[float], shards: list[tuple[list[str], str | None, float, tuple[float, ...]]],
+def _reference(dims: Dims, p: list[float],
+               shards: list[tuple[list[str], str | None, float, tuple[float, ...], tuple[int, int] | None]],
                machine: str) -> list[list[float]]:
     """The model written out from its definition, on the flat parameter list."""
     blocks: dict[str, list[float]] = {}
@@ -43,18 +46,20 @@ def _reference(dims: Dims, p: list[float], shards: list[tuple[list[str], str | N
             v = [v[k] + blocks["tokens"][b * e + k] for k in range(e)]
         return v
 
-    sums = [tok_sum(t) for t, _, _, _ in shards]
+    sums = [tok_sum(t) for t, _, _, _, _ in shards]
     mb = bucket(machine, dims.machines)
     mvec = blocks["machines"][mb * dims.machine_dim:(mb + 1) * dims.machine_dim] if dims.per_machine else [0.0] * dims.machine_dim
     outs = []
-    for i, (_, prof, elapsed, default) in enumerate(shards):
+    for i, (_, prof, elapsed, default, size) in enumerate(shards):
         shard = list(sums[i])
         if prof:
             pb = bucket(prof, dims.profiles)
             shard = [shard[k] + blocks["profiles"][pb * e + k] for k in range(e)]
         others = [sums[j] for j in range(len(shards)) if j != i]
         neigh = [sum(o[k] for o in others) / len(others) for k in range(e)] if others else [0.0] * e
-        x = shard + neigh + [math.log1p(elapsed), math.log1p(len(others))] + [math.log1p(v) for v in default] + mvec
+        sized = [0.0, 0.0, 1.0] if size is None else [math.log1p(size[0]), math.log1p(size[1] / 2 ** 20), 0.0]
+        x = (shard + neigh + [math.log1p(elapsed), math.log1p(len(others))] + [math.log1p(v) for v in default] + sized
+             + mvec)
         h = []
         for r in range(dims.hidden):
             z = blocks["b1"][r] + sum(blocks["w1"][r * dims.inputs + c] * x[c] for c in range(dims.inputs))
@@ -75,12 +80,13 @@ class TestWeightsFile(unittest.TestCase):
 
     def test_planned_sizes(self) -> None:
         d = Dims()
-        self.assertEqual((d.buckets, d.embed, d.hidden, d.outputs, d.inputs), (1024, 16, 48, 8, 42))
+        self.assertEqual((d.buckets, d.embed, d.hidden, d.outputs, d.inputs), (1024, 16, 48, 8, 45))
         self.assertEqual(dict(d.sections())["tokens"], 16384)
-        # about 20,000 as planned (the peak output: 2 x (48 + 1) more; the default's estimate: 4 x 48 more)
-        self.assertEqual(d.param_count, 19928)
+        # about 20,000 as planned (the peak output: 2 x (48 + 1) more; the default's estimate: 4 x 48
+        # more; the input size: 3 x 48 more)
+        self.assertEqual(d.param_count, 20072)
         write_weights(self.path, d, [0.0] * d.param_count, written_at=NOW, steps=0)
-        self.assertEqual(self.path.stat().st_size, HEADER_SIZE + 4 * 19928)
+        self.assertEqual(self.path.stat().st_size, HEADER_SIZE + 4 * 20072)
 
     def test_forward_pass_follows_the_definition(self) -> None:
         p = _params(TINY, 1)
@@ -88,8 +94,9 @@ class TestWeightsFile(unittest.TestCase):
         w = ModelWeights(self.path)
         try:
             self.assertEqual((w.dims, w.steps, w.written_at), (TINY, 7, NOW))
-            shards = [(["cargo", "build", "-p", "<N>"], None, 0.0, D), (["lake", "build"], "lean", 120.0, (0.5, 0.75, 1.0, 9.0)),
-                      ([], None, 3.0, (2.0, 4.0, 0.25, 60.0))]
+            shards = [(["cargo", "build", "-p", "<N>"], None, 0.0, D, None),
+                      (["lake", "build"], "lean", 120.0, (0.5, 0.75, 1.0, 9.0), S),
+                      ([], None, 3.0, (2.0, 4.0, 0.25, 60.0), (0, 0))]
             for subset in (shards[:1], shards):
                 got = w.raw_outputs(subset, "mac1")
                 want = _reference(TINY, p, list(subset), "mac1")
@@ -112,9 +119,9 @@ class TestWeightsFile(unittest.TestCase):
         w = ModelWeights(self.path)
         try:
             self.assertEqual(w.dims, big)
-            got = w.raw_outputs([(["a", "b"], None, 5.0, D), (["c"], None, 1.0, D)], "m")
-            self.assertAlmostEqual(got[1][3], _reference(big, p, [(["a", "b"], None, 5.0, D), (["c"], None, 1.0, D)], "m")[1][3],
-                                   places=12)
+            shards = [(["a", "b"], None, 5.0, D, S), (["c"], None, 1.0, D, None)]
+            got = w.raw_outputs(shards, "m")
+            self.assertAlmostEqual(got[1][3], _reference(big, p, shards, "m")[1][3], places=12)
         finally:
             w.close()
 
@@ -129,6 +136,7 @@ class TestWeightsFile(unittest.TestCase):
             (lambda: self._corrupt(8, struct.pack("<I", 1)), "unknown format version 1"),
             (lambda: self._corrupt(8, struct.pack("<I", 2)), "unknown format version 2"),  # before the peak output
             (lambda: self._corrupt(8, struct.pack("<I", 3)), "unknown format version 3"),  # before the default's input
+            (lambda: self._corrupt(8, struct.pack("<I", 4)), "unknown format version 4"),  # before the input size
             (lambda: self._corrupt(48, struct.pack("<I", 2)), "unknown flags 0x2"),
             (lambda: self._corrupt(0, b"XXXXXXXX"), "not a weights file"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:-4]), "does not fit"),
@@ -141,7 +149,7 @@ class TestWeightsFile(unittest.TestCase):
                 ModelWeights(self.path)
 
     def test_machine_generic_by_default_per_machine_on_request(self) -> None:
-        shards = [(["cargo", "build"], None, 10.0, D), (["lake", "build"], None, 0.0, D)]
+        shards = [(["cargo", "build"], None, 10.0, D, S), (["lake", "build"], None, 0.0, D, None)]
         for dims in (TINY, Dims(**{**TINY.__dict__, "per_machine": True})):
             p = _params(dims, 6)  # a machine table of non-zero rows in both
             write_weights(self.path, dims, p, written_at=NOW, steps=1)
@@ -167,15 +175,51 @@ class TestWeightsFile(unittest.TestCase):
         write_weights(self.path, TINY, p, written_at=NOW, steps=1)
         w = ModelWeights(self.path)
         try:
-            a = w.raw_outputs([(["lake", "build"], None, 0.0, D)], "mac1")
-            b = w.raw_outputs([(["lake", "build"], None, 0.0, (6.0, 9.0, 4.0, 300.0))], "mac1")
+            a = w.raw_outputs([(["lake", "build"], None, 0.0, D, None)], "mac1")
+            b = w.raw_outputs([(["lake", "build"], None, 0.0, (6.0, 9.0, 4.0, 300.0), None)], "mac1")
             self.assertNotEqual(a, b)
-            self.assertEqual(b, _reference(TINY, p, [(["lake", "build"], None, 0.0, (6.0, 9.0, 4.0, 300.0))], "mac1"))
+            self.assertEqual(b, _reference(TINY, p, [(["lake", "build"], None, 0.0, (6.0, 9.0, 4.0, 300.0), None)], "mac1"))
             self.assertEqual(default_inputs((1.0, 0.0, -2.0, math.e - 1.0)), [math.log1p(1.0), 0.0, 0.0, 1.0])
             with self.assertRaises(ValueError):
                 default_inputs((1.0, 2.0, 3.0))
         finally:
             w.close()
+
+    def test_the_input_size_is_an_input_with_an_indicator_when_missing(self) -> None:
+        # the same shard with another input size gets another answer; without a size the
+        # indicator is 1 and both logs 0, which is not the input of a size of 0 files and bytes
+        p = _params(TINY, 1)
+        write_weights(self.path, TINY, p, written_at=NOW, steps=1)
+        w = ModelWeights(self.path)
+        try:
+            outs = {size: w.raw_outputs([(["lake", "build"], None, 0.0, D, size)], "mac1")[0]
+                    for size in (None, (0, 0), S, (300, 2 << 30))}
+            self.assertEqual(len({tuple(v) for v in outs.values()}), 4)
+            for size, got in outs.items():
+                self.assertEqual(got, _reference(TINY, p, [(["lake", "build"], None, 0.0, D, size)], "mac1")[0])
+            rolled = {size: w.roll(["lake", "build"], None, [], "mac1", D, size, points=1) for size in (None, S)}
+            self.assertNotEqual(rolled[None], rolled[S])
+        finally:
+            w.close()
+        self.assertEqual(size_scalars(None), [0.0, 0.0, 1.0])
+        self.assertEqual(size_scalars((0, 0)), [0.0, 0.0, 0.0])
+        self.assertEqual(size_scalars((3, 5 * int(MIB))), [math.log1p(3), math.log1p(5), 0.0])
+        # an `inputs_size` entry as the spec and the series line carry it
+        self.assertEqual(input_size({"files": 3, "bytes": 4096, "unknown": 1}), (3, 4096))
+        for bad in (None, {}, {"files": 3}, {"files": "3", "bytes": 1}, {"files": 3, "bytes": -1}, {"files": True, "bytes": 1}):
+            self.assertIsNone(input_size(bad))
+
+    def test_version_4_weights_are_refused_not_misread(self) -> None:
+        # a file as the version 4 code wrote it (no input size: 6 scalars) is refused by its
+        # version; with its version rewritten to 5 it is still refused, by its dimensions
+        v4 = Dims(**{**TINY.__dict__, "scalars": 6})
+        write_weights(self.path, v4, _params(v4, 3), written_at=NOW, steps=2)
+        self._corrupt(8, struct.pack("<I", 4))
+        with self.assertRaisesRegex(WeightsInvalid, "unknown format version 4"):
+            ModelWeights(self.path)
+        self._corrupt(8, struct.pack("<I", 5))
+        with self.assertRaisesRegex(WeightsInvalid, "bad dimensions"):
+            ModelWeights(self.path)
 
     def test_key_profile(self) -> None:
         self.assertEqual(key_profile("profile:lean-build|lake build"), "lean-build")
@@ -209,9 +253,15 @@ class TestModelPredictorSwitch(unittest.TestCase):
                 "profile": "lean"}
         needs = pred.need([ShardQuery(spec, ("lake", "build"), 30.0), ShardQuery(spec, ("lake", "env"), 0.0)], "mac1")
         d = default_estimate(self.hist, spec)  # the default's estimate from the history is an input
-        want = pred.weights.predict([(("lake", "build"), "lean", 30.0, d), (("lake", "env"), "lean", 0.0, d)], "mac1")
+        want = pred.weights.predict([(("lake", "build"), "lean", 30.0, d, None), (("lake", "env"), "lean", 0.0, d, None)],
+                                    "mac1")
         self.assertEqual([tuple(vars(n).values()) for n in needs], want)
-        self.assertIn("model: weights v4 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
+        # the input size the spec carries from its submit is an input
+        sized = {**spec, "inputs_size": {"files": 3, "bytes": 5 << 20, "unknown": 0}}
+        self.assertEqual([tuple(vars(n).values()) for n in pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1")],
+                         pred.weights.predict([(("lake", "build"), "lean", 30.0, d, S)], "mac1"))
+        self.assertNotEqual(pred.need([ShardQuery(sized, ("lake", "build"), 30.0)], "mac1"), needs[:1])
+        self.assertIn("model: weights v5 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
         # a shard is known by its tokens and declared profile, not by its history key
         plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
                  for key in ("verex|lake build", "other|lake build --x")]
@@ -248,23 +298,24 @@ class TestModelPredictorSwitch(unittest.TestCase):
         sw = PredictorSwitch(QueueConfig(name="qm", predictor="model", predictor_per_machine=True), self.path, self.logged.append)
         try:
             self.assertIsInstance(sw.predictor(self.hist, NOW), ModelPredictor)
-            self.assertIn("v4 per machine", sw.status(NOW))
+            self.assertIn("v5 per machine", sw.status(NOW))
         finally:
             sw.close()
 
 
-    def test_weights_from_before_the_default_input_are_invalid_until_retrained(self) -> None:
+    def test_weights_from_before_the_input_size_are_invalid_until_retrained(self) -> None:
         old = self.path.with_name("old")
-        write_weights(old, TINY, _params(TINY, 8), written_at=NOW, steps=3)
+        v4 = Dims(**{**TINY.__dict__, "scalars": 6})
+        write_weights(old, v4, _params(v4, 8), written_at=NOW, steps=3)
         raw = bytearray(old.read_bytes())
-        raw[8:12] = struct.pack("<I", 3)  # a version 3 header (no default's estimate) as the trainer wrote before
+        raw[8:12] = struct.pack("<I", 4)  # a version 4 file (no input size) as the trainer wrote before
         old.write_bytes(bytes(raw))
         os.replace(old, self.path)
         for t in range(3):
             self.assertIsInstance(self.sw.predictor(self.hist, NOW + t), DefaultPredictor)
             self.assertIsNone(self.sw.shadow_weights(NOW + t))
-        self.assertEqual(self.logged, ["queue qm: predictor model: default applies (weights invalid: unknown format version 3)",
-                                       "queue qm: shadow predictions not logged (weights invalid: unknown format version 3)"])
+        self.assertEqual(self.logged, ["queue qm: predictor model: default applies (weights invalid: unknown format version 4)",
+                                       "queue qm: shadow predictions not logged (weights invalid: unknown format version 4)"])
         write_weights(self.path, TINY, _params(TINY, 8), written_at=NOW, steps=4)  # the retrain
         self.assertIsInstance(self.sw.predictor(self.hist, NOW + 4), ModelPredictor)
 

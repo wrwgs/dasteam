@@ -14,7 +14,7 @@ import warnings
 from pathlib import Path
 
 from dasteam.config import QueueConfig
-from dasteam.queue.model_weights import Dims
+from dasteam.queue.model_weights import Dims, ModelWeights
 from dasteam.queue.predictor import weights_path
 from dasteam.queue.runrecord import RunRecord
 from dasteam.queue.runstore import runs_path
@@ -26,7 +26,7 @@ if HAVE_TORCH:
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch  # noqa: F401
     from dasteam.queue.cli import run_cli
-    from dasteam.train.holdout import default_prediction, evaluate, mean_cores, summary
+    from dasteam.train.holdout import default_prediction, evaluate, mean_cores, model_prediction, summary, switch_rule
     from dasteam.train.model import Trainer
 
     from test_train_init import write_logs
@@ -119,6 +119,35 @@ class TestTrainEval(unittest.TestCase):
         s = summary(rows)["all"]
         self.assertEqual((s["raw"]["n"], s["model"]["n"]), (40, 40))
 
+    def test_a_scored_run_is_rolled_with_its_input_size(self) -> None:
+        work = self.home / "w"
+        work.mkdir()
+        trainer = Trainer(work / "weights.bin", Dims(), lr=3e-3, seed=0)
+        trainer.save(0.0)
+        w = ModelWeights(work / "weights.bin")
+        try:
+            plain = _run(A, 0.0, 10.0, 1.0)
+            sized = RunRecord(**{**plain.__dict__, "input_files": 40, "input_bytes": 3 << 30, "input_unknown": 0})
+            self.assertEqual(model_prediction(w, sized), w.roll(A, None, [], plain.machine, plain.default, (40, 3 << 30)))
+            self.assertEqual(model_prediction(w, plain), w.roll(A, None, [], plain.machine, plain.default, None))
+            self.assertNotEqual(model_prediction(w, sized), model_prediction(w, plain))
+        finally:
+            w.close()
+
+    def test_the_switch_rule_needs_coverage_and_error_on_every_metric(self) -> None:
+        def scores(model: dict, default_err: float = 1.0) -> dict:
+            return {"model": {m: {"cov": model.get(m, (90.0, 1.0))[0], "err": model.get(m, (90.0, 1.0))[1]}
+                              for m in ("peak", "cpu", "rem")},
+                    "default": {m: {"cov": 50.0, "err": default_err} for m in ("peak", "cpu", "rem")}}
+
+        self.assertEqual(switch_rule(scores({})), {"better": True, "fails": []})  # at the bounds
+        self.assertEqual(switch_rule(scores({"peak": (89.9, 0.5)})), {"better": False, "fails": ["peak coverage 89.9% < 90%"]})
+        # today's peak: covered, but the error above the default's
+        self.assertEqual(switch_rule(scores({"peak": (89.9, 0.173), "cpu": (90.6, 0.14)}, 0.111))["fails"],
+                         ["peak coverage 89.9% < 90%", "peak error 0.173G > the default's 0.111G",
+                          "cpu error 0.14c > the default's 0.111c", "rem error 1s > the default's 0.111s"])
+        self.assertFalse(switch_rule(scores({"rem": (None, None)}))["better"])  # no score: not better
+
     def test_mean_cores_weights_the_partial_last_slot(self) -> None:
         rec = RunRecord(A, "p|a", "allegro", 0.0, 5.0, "done", 0, 2.0, (1.0,) * 3, (1.0, 2.0, 4.0), ())
         self.assertAlmostEqual(mean_cores(rec), (2.0 + 4.0 + 4.0) / 5.0)
@@ -139,6 +168,7 @@ class TestTrainEval(unittest.TestCase):
         self.assertEqual((result["half_life_h"], result["replay"], result["all"]["n"]), (6.0, 2, 10))  # 20% of 50: the last moderato runs
         self.assertIn("cov", result["machines"]["moderato"]["model"]["rem"])
         self.assertEqual(result["all"]["default"]["n"], 10)  # the start events record the default's estimate
+        self.assertEqual(result["switch"], switch_rule(result["all"]))  # the owner's rule on all machines
         self.assertEqual(sorted(p.name for p in logs.iterdir()), before)
         self.assertFalse(weights_path(self.home, "qm").exists())
         self.assertFalse(runs_path(self.home, "qm").exists())

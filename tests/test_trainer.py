@@ -80,9 +80,11 @@ class TestTrainer(unittest.TestCase):
             w = ModelWeights(self.path)
             try:
                 sets = [
-                    [(BUILD, None, 0.0, DFLT)],
-                    [(BUILD, "rust", 35.0, (6.0, 9.5, 6.0, 120.0)), (TEST, None, 4.0, DFLT), ((), None, 0.0, (0.0,) * 4)],
-                    [(("lake", "build", "VerexIR"), "lean", 600.0, (12.0, 14.0, 1.0, 900.0)), (TEST, "rust", 1.5, DFLT)],
+                    [(BUILD, None, 0.0, DFLT, None)],
+                    [(BUILD, "rust", 35.0, (6.0, 9.5, 6.0, 120.0), (12, 3 << 20)), (TEST, None, 4.0, DFLT, None),
+                     ((), None, 0.0, (0.0,) * 4, (0, 0))],
+                    [(("lake", "build", "VerexIR"), "lean", 600.0, (12.0, 14.0, 1.0, 900.0), (400, 9 << 30)),
+                     (TEST, "rust", 1.5, DFLT, None)],
                 ]
                 for machine in ("mac1", "moderato"):
                     for shards in sets:
@@ -104,8 +106,8 @@ class TestTrainer(unittest.TestCase):
         trainer.save(NOW)
         self.assertEqual(float(trainer.model.machines.detach().abs().sum()), 0.0)  # no machine vector is learned
         with torch.no_grad():
-            self.assertEqual(trainer.model.forward_set([(BUILD, None, 3.0, DFLT)], "allegro").tolist(),
-                             trainer.model.forward_set([(BUILD, None, 3.0, DFLT)], "moderato").tolist())
+            self.assertEqual(trainer.model.forward_set([(BUILD, None, 3.0, DFLT, None)], "allegro").tolist(),
+                             trainer.model.forward_set([(BUILD, None, 3.0, DFLT, None)], "moderato").tolist())
         self.assertEqual(Trainer(self.path).steps, 10)
         other = Trainer(self.path, per_machine=True)
         self.assertEqual((other.steps, other.model.dims.per_machine), (0, True))
@@ -176,7 +178,7 @@ class TestTrainer(unittest.TestCase):
         runs = [replace(_run("test", rng), peak_gib=8.0, peak_at_s=4.0) for _ in range(300)]
         trainer.consume(runs)
         with torch.no_grad():
-            y = trainer.model.forward_set([(TEST, None, 4.0, DFLT)], "mac1")[0]
+            y = trainer.model.forward_set([(TEST, None, 4.0, DFLT, None)], "mac1")[0]
         self.assertGreater(float(torch.expm1(y[1])), 4.0)  # memory at q_hi, near the 8 GiB peak
         self.assertLess(float(torch.expm1(y[0])), 2.0)  # the median stays at the slot level, ~1 GiB
 
@@ -196,7 +198,7 @@ class TestTrainer(unittest.TestCase):
         runs = [replace(_run("test", rng), peak_gib=8.0, peak_at_s=10.0) for _ in range(300)]
         trainer.consume(runs)
         with torch.no_grad():
-            y = trainer.model.forward_set([(TEST, None, 0.0, DFLT)], "mac1")[0]
+            y = trainer.model.forward_set([(TEST, None, 0.0, DFLT, None)], "mac1")[0]
         self.assertGreater(float(torch.expm1(y[6])), 6.0)  # peak at q_lo
         self.assertGreater(float(torch.expm1(y[7])), 6.0)  # peak at q_hi
         self.assertLess(float(torch.expm1(y[1])), 2.0)  # the slot's memory at q_hi
@@ -218,11 +220,66 @@ class TestTrainer(unittest.TestCase):
         trainer = Trainer(self.path, lr=3e-3, seed=0)
         trainer.consume([run(rng.random() < 0.3) for _ in range(300)])
         with torch.no_grad():
-            y = [float(v) for v in torch.expm1(trainer.model.forward_set([(TEST, None, 0.0, DFLT)], "mac1")[0])]
+            y = [float(v) for v in torch.expm1(trainer.model.forward_set([(TEST, None, 0.0, DFLT, None)], "mac1")[0])]
         self.assertLess(y[4], 40.0)  # remaining time at q_lo: a short run's
         self.assertGreater(y[5], 100.0)  # remaining time at q_hi: a long run's
         self.assertLess(y[6], 3.0)  # peak at q_lo: a short run's
         self.assertGreater(y[7], 5.0)  # peak at q_hi: a long run's
+
+    def test_the_input_size_is_learned_and_predicted_from_the_spec(self) -> None:
+        # the same command and default's estimate; runs with large inputs (200 files, 2 GiB) peak
+        # at 8 GiB and take ~120 s, runs with small ones (2 files, 1 MiB) at 1 GiB and ~20 s, runs
+        # without a size either way: trained online through `run_loss`, read back by the model
+        # predictor from the spec's `inputs_size`, the large inputs' estimates are the higher
+        rng = random.Random(8)
+        big, small = (200, 2 << 30), (2, 1 << 20)
+
+        def run(size: tuple[int, int] | None, large: bool) -> RunRecord:
+            wall = (120.0 if large else 20.0) * rng.uniform(0.95, 1.05)
+            n = int(wall // 2)
+            mem = 8.0 if large else 1.0
+            files, nbytes = size if size is not None else (None, None)
+            return RunRecord(TEST, "p|x", "mac1", NOW, wall, "done", 0, 2.0, (mem,) * n, (1.0,) * n, (),
+                             peak_gib=mem, peak_at_s=wall / 2, default=DFLT, input_files=files, input_bytes=nbytes,
+                             input_unknown=None if size is None else 0)
+
+        self.assertEqual(run(big, True).input_size, big)
+        self.assertIsNone(run(None, True).input_size)
+        self.assertIsNone(replace(run(big, True), input_bytes=None).input_size)
+        trainer = Trainer(self.path, lr=3e-3, seed=0)
+        runs = []
+        for _ in range(400):
+            large = rng.random() < 0.5
+            runs.append(run(rng.choice([big if large else small, None]), large))
+        self.assertEqual(trainer.consume(runs), 400)
+        trainer.save(NOW)
+        sw = PredictorSwitch(QueueConfig(name="qm", predictor="model"), self.path, lambda _: None)
+        try:
+            pred = sw.predictor(History([]), NOW + 1)
+            self.assertIsInstance(pred, ModelPredictor)
+            spec = {"key_exact": "p|x", "key_family": "p|x", "expected_s": 60.0, "cores": 1}
+            need = {name: pred.need([ShardQuery({**spec, **extra}, TEST, 0.0)], "mac1")[0] for name, extra in (
+                ("big", {"inputs_size": {"files": big[0], "bytes": big[1], "unknown": 0}}),
+                ("small", {"inputs_size": {"files": small[0], "bytes": small[1], "unknown": 0}}),
+                ("none", {}))}
+            self.assertGreater(need["big"].peak_gib, 3 * need["small"].peak_gib)
+            self.assertGreater(need["big"].remaining_s, 2 * need["small"].remaining_s)
+            self.assertLess(need["small"].peak_gib, need["none"].peak_gib)  # unsized: the mix of both
+            self.assertLess(need["none"].peak_gib, need["big"].peak_gib)
+        finally:
+            sw.close()
+
+    def test_weights_of_version_4_are_not_resumed(self) -> None:
+        v4 = Dims(scalars=6)  # as the version 4 trainer wrote it: no input size
+        write_weights(self.path, v4, [0.0] * v4.param_count, written_at=NOW, steps=9)
+        raw = bytearray(self.path.read_bytes())
+        raw[8:12] = (4).to_bytes(4, "little")
+        self.path.write_bytes(bytes(raw))
+        trainer = Trainer(self.path)
+        self.assertEqual((trainer.steps, trainer.model.dims), (0, Dims()))
+        self.assertEqual(trainer.resume_note, "weights invalid (unknown format version 4): starting afresh")
+        trainer.save(NOW)
+        self.assertEqual(Trainer(self.path).resume_note, "resumed at step 0")
 
     def test_a_run_is_known_by_tokens_and_declared_profile_not_its_key(self) -> None:
         model = ShardModel(Dims())
