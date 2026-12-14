@@ -50,6 +50,8 @@ def effective_prio(job: dict[str, Any]) -> str:
         return "medium"
     return prio
 TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
+# The states of a shard whose current attempt has started (a requeued one is `ready` or `pending`)
+STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
 # The local host (the dispatcher's) in the plan's worker list and in a job's placement (`jobs.host`).
 LOCAL_HOST = "__local__"
 # Placement looks this far ahead: a host's score is its free cores less the work placed on it and
@@ -1125,7 +1127,7 @@ def plan(
     def job_core_s(job: dict[str, Any], host: str) -> float:
         """The work of `job` not started yet on `host`, in core-seconds, by the estimate the plan
         uses (`estimate`, else the default's): expected seconds x cores of each pending or ready
-        shard."""
+        shard. Asked once per job, at its placement (`placed_core_s`)."""
         specs = shard_specs(job)
         total = 0.0
         for sh in job["shards"]:
@@ -1142,12 +1144,16 @@ def plan(
             total += e.expected_s * e.cores
         return total
 
-    # The work placed on each host and not started, against which jobs not placed yet are placed
+    # The work placed on each host and not started, against which jobs not placed yet are placed:
+    # a placed job's work as estimated at its placement (`placed_core_s`), less the start
+    # estimate of each of its shards that has started (`start_core_s`, kept with the start)
     jobs_by_id = {job["id"]: job for job in jobs}
     pinned: dict[str, float] = {}
     for job in jobs:
         if job.get("host") and job["state"] in ("queued", "running") and not job.get("cancel_requested"):
-            pinned[job["host"]] = pinned.get(job["host"], 0.0) + job_core_s(job, job["host"])
+            started = sum(float(sh.get("start_core_s") or 0.0) for sh in job["shards"]
+                          if sh["state"] in STARTED_SHARD_STATES)
+            pinned[job["host"]] = pinned.get(job["host"], 0.0) + max(0.0, float(job.get("placed_core_s") or 0.0) - started)
 
     # Build ready candidate list
     candidates: list[CandidateShard] = []

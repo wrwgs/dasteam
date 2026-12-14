@@ -225,39 +225,61 @@ class TestPlacement(_Case):
         self.assertEqual(self.worker.started, ["B", "T1"])
 
 
+def _pspec(sid: str) -> dict:
+    return {"id": sid, "kind": "task", "cmd": ["run", sid], "cwd": "/w", "cores": 1, "expected_s": 60.0,
+            "mem_gib": 1.0, "writes": [], "pools": {}, "after": [], "key_exact": f"cmd:{sid}", "key_family": f"fam:{sid}"}
+
+
+def _pjob(jid: str, rows: list[dict], *, host: str | None = None, placed_core_s: float | None = None) -> dict:
+    return {"id": jid, "state": "running", "prio": "medium", "who": "alice", "team": "default", "created_at": 100.0,
+            "host": host, "placed_core_s": placed_core_s,
+            "manifest": {"workspace": "/w", "shards": [_pspec(r["shard_id"]) for r in rows]}, "shards": rows}
+
+
 class TestPlacementEstimate(unittest.TestCase):
-    def test_pinned_work_is_weighed_by_the_plans_estimate(self) -> None:
-        """Job P is placed on mac2 with a shard not started. By the history it is a minute's work;
-        by the plan's estimate (a stub predictor) a day's. Job Q is then placed home, though mac2
-        has more free cores: the placement follows the estimate the plan uses."""
-        def spec(sid: str) -> dict:
-            return {"id": sid, "kind": "task", "cmd": ["run", sid], "cwd": "/w", "cores": 1, "expected_s": 60.0,
-                    "mem_gib": 1.0, "writes": [], "pools": {}, "after": [], "key_exact": f"cmd:{sid}",
-                    "key_family": f"fam:{sid}"}
+    WORKERS = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
+                          is_local=True, cpu_budget=4.0, avail_room_gib=20.0),
+               WorkerView(name="mac2", accepts=frozenset({"task"}), host_trees=True, cpu_budget=8.0,
+                          avail_room_gib=20.0)]
 
-        def job(jid: str, sid: str, host: str | None, state: str) -> dict:
-            return {"id": jid, "state": "running", "prio": "medium", "who": "alice", "team": "default",
-                    "created_at": 100.0, "host": host, "manifest": {"workspace": "/w", "shards": [spec(sid)]},
-                    "shards": [{"shard_id": sid, "state": state, "ready_at": 100.0}]}
+    def place(self, jobs: list[dict], estimate: Any = None) -> dict:
+        res = plan(jobs=jobs, running=[], cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=20.0,
+                   accounts=Accounts(), history=History(), cfg=QueueConfig(max_starts_per_tick=8), now=200.0,
+                   workers=self.WORKERS, estimate=estimate)
+        return res.placements
 
+    def test_a_job_is_placed_by_the_plans_estimate(self) -> None:
+        """Q's work is weighed at its placement by the plan's estimate (a stub predictor), not by
+        the history: the job_placed core-seconds are the stub's."""
         def stub(cand: Any, worker: str | None) -> PlanEstimate:
-            day = 86400.0 if cand.job_id == "P" else 60.0
-            return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=1.0, expected_s=day)
+            return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=2.0, expected_s=500.0)
 
-        workers = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
-                              is_local=True, cpu_budget=4.0, avail_room_gib=20.0),
-                   WorkerView(name="mac2", accepts=frozenset({"task"}), host_trees=True, cpu_budget=8.0,
-                              avail_room_gib=20.0)]
-        jobs = [job("P", "p", "mac2", "pending"), job("Q", "q", None, "ready")]
-        placed = {}
-        for est in (None, stub):
-            res = plan(jobs=jobs, running=[], cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=20.0,
-                       accounts=Accounts(), history=History(), cfg=QueueConfig(max_starts_per_tick=8), now=200.0,
-                       workers=workers, estimate=est)
-            placed["default" if est is None else "stub"] = res.placements["Q"]
-        self.assertEqual(placed["default"]["host"], "mac2")  # 8 - 60/600 against 4
-        self.assertEqual(placed["stub"]["host"], LOCAL_HOST)  # 8 - 86400/600 against 4
-        self.assertEqual(placed["stub"]["scores"], {LOCAL_HOST: 4.0, "mac2": 8.0 - 86400.0 / 600.0})
+        q = _pjob("Q", [{"shard_id": "q1", "state": "ready", "ready_at": 100.0},
+                        {"shard_id": "q2", "state": "pending"}])
+        self.assertEqual(self.place([q])["Q"]["core_s"], 120.0)  # the history's default: 2 x 60 s x 1 core
+        self.assertEqual(self.place([q], stub)["Q"]["core_s"], 2000.0)  # the stub's: 2 x 500 s x 2 cores
+
+    def test_pinned_work_is_the_placed_work_less_the_started_shards_estimates(self) -> None:
+        """P is placed on mac2 with 6000 core-s; p1 (start estimate 1000) is done, p2 (2000) runs,
+        p3 was started (900) and requeued (`pending` again), p4 waits: mac2's pinned work is
+        6000 - 3000 = 3000, so
+        Q goes home (4 against 8 - 3000/600). No estimate is asked for P's shards."""
+        p = _pjob("P", [{"shard_id": "p1", "state": "done", "start_core_s": 1000.0},
+                        {"shard_id": "p2", "state": "running", "start_core_s": 2000.0},
+                        {"shard_id": "p3", "state": "pending", "start_core_s": 900.0},
+                        {"shard_id": "p4", "state": "pending"}], host="mac2", placed_core_s=6000.0)
+        q = _pjob("Q", [{"shard_id": "q1", "state": "ready", "ready_at": 100.0}])
+        asked: list[str] = []
+
+        def counting(cand: Any, worker: str | None) -> PlanEstimate:
+            asked.append(cand.job_id)
+            return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=1.0, expected_s=60.0)
+
+        placed = self.place([p, q], counting)
+        self.assertEqual(placed["Q"]["scores"], {LOCAL_HOST: 4.0, "mac2": 3.0})
+        self.assertEqual(placed["Q"]["host"], LOCAL_HOST)
+        self.assertNotIn("P", asked)  # the pinned work asks no estimate; Q's candidate and placement do
+        self.assertIn("Q", asked)
 
 
 class TestTie(_Case):
