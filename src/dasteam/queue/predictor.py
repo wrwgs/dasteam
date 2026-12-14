@@ -10,11 +10,13 @@ Stdlib only: the core never imports the trainer or PyTorch.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..config import QueueConfig
+from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid, key_profile
 from .scheduler import History, expected_remaining_s
 
 
@@ -76,33 +78,97 @@ class DefaultPredictor:
                          remaining_s=rem, remaining_hi_s=rem)
 
 
+class ModelPredictor:
+    """The learned model's answer (`ModelWeights.predict`): each shard with the others of the
+    set as its neighbours, its declared profile from its spec or its history key."""
+
+    name = "model"
+
+    def __init__(self, weights: ModelWeights) -> None:
+        self.weights = weights
+
+    def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
+        rows = self.weights.predict(
+            [(q.tokens, q.spec.get("profile") or key_profile(str(q.spec.get("key_exact") or "")), q.elapsed_s)
+             for q in shards], machine)
+        return [ShardNeed(*r) for r in rows]
+
+
 @dataclass
 class PredictorSwitch:
     """A queue's `predictor` setting, held for as long as its holder runs: gives the predictor
-    in force for a tick's history. With `model` but no valid weights the default applies, and
-    the reason is logged (`log`) once each time it changes."""
+    in force for a tick's history. With `model` the weights file is mapped once per version of
+    it (one `stat` per call to see a new one); without valid weights (absent, stale, bad
+    checksum, unknown format version) the default applies, and each change of that reason is
+    logged (`log`) once."""
 
     cfg: QueueConfig
     weights_path: Path
     log: Callable[[str], None]
     _reason: str | None = field(default=None, init=False)
+    _stamp: tuple[int, int, int] | None = field(default=None, init=False)
+    _weights: ModelWeights | None = field(default=None, init=False)
+    _invalid: str | None = field(default=None, init=False)  # why the file of `_stamp` is unusable
 
     def predictor(self, history: History, now: float) -> Predictor:
-        default = DefaultPredictor(history)
         if self.cfg.predictor != "model":
-            return default
-        self._fall_back("no model forward pass in this version")
-        return default
+            return DefaultPredictor(history)
+        weights, reason = self._current(now)
+        if weights is None:
+            self._note(reason)
+            return DefaultPredictor(history)
+        self._note(None)
+        return ModelPredictor(weights)
 
     def status(self, now: float) -> str:
-        """One line: the predictor in force and, for `model`, why the default applies."""
+        """One line: the predictor in force and, for `model`, its weights or why the default applies."""
         if self.cfg.predictor != "model":
             return "default"
-        return "model: default applies (no model forward pass in this version)"
+        weights, reason = self._current(now)
+        if weights is None:
+            return f"model: default applies ({reason})"
+        d = weights.dims
+        return (f"model: weights v{FORMAT_VERSION} {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
+                f"{d.param_count} parameters, {weights.steps} steps, written {max(0.0, now - weights.written_at):.0f}s ago")
 
-    def _fall_back(self, reason: str) -> None:
-        if reason != self._reason:
-            self._reason = reason
+    def close(self) -> None:
+        if self._weights is not None:
+            self._weights.close()
+            self._weights = None
+
+    def _current(self, now: float) -> tuple[ModelWeights | None, str]:
+        try:
+            st = os.stat(self.weights_path)
+        except FileNotFoundError:
+            self.close()
+            self._stamp = None
+            return None, f"weights absent: {self.weights_path}"
+        except OSError as e:
+            return None, f"weights unreadable: {e}"
+        stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        if stamp != self._stamp:
+            self.close()
+            self._stamp, self._invalid = stamp, None
+            try:
+                self._weights = ModelWeights(self.weights_path)
+            except WeightsInvalid as e:
+                self._invalid = str(e)
+            except OSError as e:
+                self._stamp, self._invalid = None, f"unreadable: {e}"
+        if self._weights is None:
+            return None, f"weights invalid: {self._invalid}"
+        age = now - self._weights.written_at
+        if age > self.cfg.predictor_max_age_s:
+            return None, f"weights stale: written more than {self.cfg.predictor_max_age_s:.0f}s ago"
+        return self._weights, ""
+
+    def _note(self, reason: str | None) -> None:
+        if reason == self._reason:
+            return
+        self._reason = reason
+        if reason is None:
+            self.log(f"queue {self.cfg.name}: predictor model: weights valid, model applies")
+        else:
             self.log(f"queue {self.cfg.name}: predictor model: default applies ({reason})")
 
 

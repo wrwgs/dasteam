@@ -93,6 +93,9 @@ class QueueConfig:
     # (the learned model's weights file, the default applying while it has no valid weights).
     # The scheduler does not consult it yet.
     predictor: str = "default"
+    # Weights written longer ago than this are stale: the default applies until the trainer
+    # writes new ones.
+    predictor_max_age_s: float = 86400.0
 
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
@@ -263,6 +266,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor = str(raw["predictor"]).strip()
         if qc.predictor not in PREDICTORS:
             raise ValueError(f"queues.{name}.predictor must be one of {', '.join(PREDICTORS)}, not {raw['predictor']!r}")
+    if "predictor_max_age_s" in raw:
+        qc.predictor_max_age_s = float(raw["predictor_max_age_s"])
     if "remote_dir" in raw:
         qc.remote_dir = str(raw["remote_dir"]).strip() or None
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):
