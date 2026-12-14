@@ -276,8 +276,8 @@ def evaluate_stop_hook(
     if not is_continuation:
         if declares_capacity(sess) and (sess.get("free_at") is None
                                         or float(sess.get("status_at") or 0) > float(sess["free_at"])):
-            asks.append("declare your spare capacity with your status: add `--free <n>` (how much more "
-                        "work you could take now, such as unused sub-agent slots; 0 if none) to `msg status` "
+            asks.append("declare your free slots with your status: add `--free L6=1` (your free slots by "
+                        "level, such as unused sub-agent slots: L7=1,L6=2; 0 if none) to `msg status` "
                         "or `msg wait --status`")
         if role == "manager":
             staffing = _staffing_part(store, topics)

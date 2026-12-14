@@ -166,5 +166,33 @@ class TestSessionLevels(unittest.TestCase):
         self.assertIn("--subagent-id agent-1 --model claude-opus-5-5 --effort max --status", ctx)
 
 
+class TestLevelTexts(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parents[1]
+
+    def test_the_team_skill_defines_levels_by_model_and_no_text_shows_a_plain_free(self) -> None:
+        manager = (self.ROOT / "skills" / "team" / "references" / "manager.md").read_text(encoding="utf-8")
+        self.assertNotIn("L5 senior", manager)
+        for row in ("| L8 | Fable | architecture, soundness, the hardest diagnosis |",
+                    "| L7 | Astra | difficult implementation and review |",
+                    "| L6 | Opus, Neon, Kimi | specified implementation and tests |",
+                    "| L5 | Sonnet, Terra | mechanical, well-specified work: runs, gates, ports, tables |"):
+            self.assertIn(row, manager)
+        self.assertIn("Roles are separate from levels.", manager)
+        skill = (self.ROOT / "skills" / "team" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn('`msg wait --status "waiting on Y" --free L6=1`', skill)
+        self.assertIn('| Claude Code, agy | `msg wait --status "..." --free L6=1`', skill)
+        # Every text that tells an agent how to declare uses levels.
+        texts = [p for d in ("skills", "src") for p in (self.ROOT / d).rglob("*") if p.suffix in (".md", ".py", ".html")]
+        texts += [self.ROOT / "README.md", self.ROOT / "DESIGN.md"]
+        offenders = [str(p.relative_to(self.ROOT)) for p in texts
+                     if any(f in p.read_text(encoding="utf-8") for f in ("--free <n>", "--free N]", "--free N "))]
+        self.assertEqual(offenders, [])
+        from dasteam.daemon import recovery
+        from dasteam.util import mailbox_command
+        self.assertIn("`--free L6=1`", recovery.NOTICE)
+        self.assertEqual(mailbox_command("check", {"agent": "hector", "role": "developer"}),
+                         'msg check --status "..." --free L6=1')
+
+
 if __name__ == "__main__":
     unittest.main()

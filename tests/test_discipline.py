@@ -84,7 +84,7 @@ class TestDiscipline(unittest.TestCase):
         self.sql("UPDATE sessions SET free_at = status_at - 1 WHERE session_id = 'h-sid'")
         reason = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)["reason"]
         self.assertIn("your `msg status` is", reason)
-        self.assertIn("declare your spare capacity", reason)
+        self.assertIn("declare your free slots", reason)
         self.sql("UPDATE sessions SET free_at = status_at + 1 WHERE session_id = 'h-sid'")
         self.sql("DELETE FROM listeners")
         # A status set with the read (`msg check --status`, as Codex does when woken; `msg wait --status`
@@ -366,7 +366,7 @@ class TestDiscipline(unittest.TestCase):
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg))
         self.msg("status", "reviewing #12")
         resp = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)
-        self.assertIn("declare your spare capacity with your status: add `--free <n>`", resp["reason"])
+        self.assertIn("declare your free slots with your status: add `--free L6=1`", resp["reason"])
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid", "stop_hook_active": True}, self.cfg))
         self.msg("status", "--free", "L6=1", "reviewing #12")
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg))

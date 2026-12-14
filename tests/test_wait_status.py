@@ -93,7 +93,7 @@ class TestWaitStatus(StatusCase):
         reason = evaluate_stop_hook("claude", {"session_id": "w-1"}, self.cfg)["reason"]
         self.assertIn("no active listener", reason)
         self.assertNotIn("msg status", reason)
-        self.assertNotIn("spare capacity", reason)
+        self.assertNotIn("declare your free slots", reason)
 
     def test_the_status_is_set_before_a_queued_wait_takes_over(self) -> None:
         self.store.register_listener(listener_id="live", agent="Worker", topics=["t"], session_id="w-1",
@@ -151,7 +151,7 @@ class TestWakeTexts(StatusCase):
     """What wakes or holds a root member names the command with the flags it needs."""
 
     def test_the_codex_wake_and_the_stop_hook_name_status_and_capacity(self) -> None:
-        for agent, sid, flags in (("Worker", "w-1", ' --status "..." --free <n>'), ("Lead", "m-1", ' --status "..."')):
+        for agent, sid, flags in (("Worker", "w-1", ' --status "..." --free L6=1'), ("Lead", "m-1", ' --status "..."')):
             self.mail(agent)
             out = io.StringIO()
             with redirect_stdout(out):
@@ -179,7 +179,7 @@ class TestCheckStatus(StatusCase):
         reason = evaluate_stop_hook("codex", {"session_id": "w-1"}, self.cfg)["reason"]
         self.assertIn("no active watcher", reason)
         self.assertNotIn("msg status", reason)
-        self.assertNotIn("spare capacity", reason)
+        self.assertNotIn("declare your free slots", reason)
 
     def test_the_rules_of_check_and_status_hold(self) -> None:
         rc, _, err = self.msg("check", "--status", "reading")
