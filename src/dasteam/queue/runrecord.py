@@ -8,6 +8,7 @@ logs. A trainer reads them as an `Iterable[RunRecord]`. Stdlib only.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any, Mapping
 
 
 @dataclass(frozen=True)
@@ -48,3 +49,19 @@ class RunRecord:
     input_files: int | None = None
     input_bytes: int | None = None
     input_unknown: int | None = None
+    # The default predictor's estimate at the run's start, as its `start` event recorded it
+    # (`DEFAULT_FIELDS`: typical and high peak memory GiB, cores, expected seconds, from the
+    # history of the runs finished before it); None when the event has none.
+    default: tuple[float, float, float, float] | None = None
+
+
+# The `start` event's fields that hold the default predictor's estimate (`RunRecord.default`).
+DEFAULT_FIELDS = ("typical_gib", "bound_gib", "need_cores", "expected_s")
+
+
+def start_default(ev: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
+    """The default's estimate a `start` event recorded (`DEFAULT_FIELDS`), None without all of them."""
+    vals = [ev.get(k) for k in DEFAULT_FIELDS]
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+        return None
+    return (float(vals[0]), float(vals[1]), float(vals[2]), float(vals[3]))

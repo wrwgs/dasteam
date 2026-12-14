@@ -105,6 +105,7 @@ def encode(rec: RunRecord) -> bytes:
         "neighbours": [[list(n.tokens), n.offset_s] for n in rec.neighbours],
         "peak_gib": rec.peak_gib, "peak_at_s": rec.peak_at_s,
         "input_files": rec.input_files, "input_bytes": rec.input_bytes, "input_unknown": rec.input_unknown,
+        "default": None if rec.default is None else list(rec.default),
     }
     return zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"), 6)
 
@@ -119,7 +120,14 @@ def decode(payload: bytes) -> RunRecord:
         peak_gib=obj.get("peak_gib"), peak_at_s=obj.get("peak_at_s"),  # absent in records stored before
         input_files=obj.get("input_files"), input_bytes=obj.get("input_bytes"),  # likewise
         input_unknown=obj.get("input_unknown"),
+        default=_default(obj.get("default")),  # absent in records stored before
     )
+
+
+def _default(v: object) -> tuple[float, float, float, float] | None:
+    if not isinstance(v, list) or len(v) != 4:
+        return None
+    return (float(v[0]), float(v[1]), float(v[2]), float(v[3]))
 
 
 class _Geometry:

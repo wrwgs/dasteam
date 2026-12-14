@@ -10,7 +10,7 @@ from typing import Iterable, Mapping, Sequence
 import torch
 from torch import nn
 
-from ..queue.model_weights import Dims, ModelWeights, WeightsInvalid, bucket, key_profile, write_weights
+from ..queue.model_weights import Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, key_profile, write_weights
 from ..queue.runrecord import RunRecord
 
 # The runs trained on: a cancelled run's series ends when it was stopped, not when its work did.
@@ -66,6 +66,14 @@ def decay_weight(age_s: float, half_life_h: float) -> float:
     return 2.0 ** (-age_s / (half_life_h * 3600.0))
 
 
+def run_default_inputs(rec: RunRecord) -> list[float]:
+    """The inputs of the default's estimate at a run's start (`default_inputs`); a run without
+    one (stored before records carried it) is not learned from (`Trainer.trains_on`)."""
+    if rec.default is None:
+        raise ValueError(f"run of {rec.key_exact!r} at {rec.start} has no default estimate")
+    return default_inputs(rec.default)
+
+
 class ShardModel(nn.Module):
     """Parameters named and shaped as the weights file's blocks (`Dims.sections`)."""
 
@@ -99,27 +107,29 @@ class ShardModel(nn.Module):
                                            torch.tensor(offsets, dtype=torch.long), mode="sum")
 
     def net(self, shard: torch.Tensor, neigh: torch.Tensor, elapsed: torch.Tensor, n_neigh: torch.Tensor,
-            machine: str) -> torch.Tensor:
+            default: torch.Tensor, machine: str) -> torch.Tensor:
         """Outputs (log1p scale) for rows of inputs: shard and neighbour vectors `[n, embed]`,
-        elapsed seconds and neighbour counts `[n]`."""
+        elapsed seconds and neighbour counts `[n]`, and the default's estimate as inputs
+        (`default_inputs`) `[n, 4]`."""
         if self.dims.per_machine:
             mvec = self.machines[bucket(machine, self.dims.machines)].expand(shard.shape[0], -1)
         else:  # machine-generic: one shared vector, zero, for every machine
             mvec = torch.zeros(shard.shape[0], self.dims.machine_dim)
-        x = torch.cat([shard, neigh, torch.log1p(elapsed)[:, None], torch.log1p(n_neigh)[:, None], mvec], 1)
+        x = torch.cat([shard, neigh, torch.log1p(elapsed)[:, None], torch.log1p(n_neigh)[:, None], default, mvec], 1)
         return torch.relu(x @ self.w1.T + self.b1) @ self.w2.T + self.b2
 
-    def forward_set(self, shards: Sequence[tuple[Sequence[str], str | None, float]], machine: str) -> torch.Tensor:
+    def forward_set(self, shards: Sequence[Shard], machine: str) -> torch.Tensor:
         """As `ModelWeights.raw_outputs`: each shard of a set running together on `machine`."""
-        sums = torch.stack([self.token_sum(t) for t, _, _ in shards])
+        sums = torch.stack([self.token_sum(sh[0]) for sh in shards])
         n_other = len(shards) - 1
         own = sums.clone()
-        for i, (_, profile, _) in enumerate(shards):
+        for i, (_, profile, _, _) in enumerate(shards):
             if profile:
                 own[i] = own[i] + self.profiles[bucket(profile, self.dims.profiles)]
         neigh = (sums.sum(0, keepdim=True) - sums) / n_other if n_other > 0 else torch.zeros_like(sums)
-        elapsed = torch.tensor([max(0.0, float(e)) for _, _, e in shards])
-        return self.net(own, neigh, elapsed, torch.full((len(shards),), float(n_other)), machine)
+        elapsed = torch.tensor([max(0.0, float(sh[2])) for sh in shards])
+        default = torch.tensor([default_inputs(sh[3]) for sh in shards], dtype=torch.float32)
+        return self.net(own, neigh, elapsed, torch.full((len(shards),), float(n_other)), default, machine)
 
     def start_outputs(self, recs: Sequence[RunRecord]) -> torch.Tensor:
         """Outputs (log1p scale) at each run's start, `[len(recs), outputs]`, with the runs then
@@ -139,9 +149,11 @@ class ShardModel(nn.Module):
         if flat:
             owner = torch.tensor([i for i, x in enumerate(lists) for _ in x], dtype=torch.long)
             neigh = neigh.index_add(0, owner, self.token_sums(flat)) / counts.clamp(min=1.0)[:, None]
+        default = torch.tensor([run_default_inputs(rec) for rec in recs], dtype=torch.float32)
         rows = []  # the machine vector is per run
         for i, rec in enumerate(recs):
-            rows.append(self.net(shard[i:i + 1], neigh[i:i + 1], torch.zeros(1), counts[i:i + 1], rec.machine))
+            rows.append(self.net(shard[i:i + 1], neigh[i:i + 1], torch.zeros(1), counts[i:i + 1], default[i:i + 1],
+                                 rec.machine))
         return torch.cat(rows, 0)
 
     # --- training ---------------------------------------------------------------------
@@ -152,9 +164,10 @@ class ShardModel(nn.Module):
         the peak memory over the rest of the run (`peak_target`), the mean over the outputs of
         each output's weighted mean over the slots: uniform for the slot's memory and CPU,
         `start_weights` for the remaining time and the peak. The neighbours at a slot are the
-        overlapping runs started by then. None for a run without a series."""
+        overlapping runs started by then; the default's estimate at the run's start is the same
+        input at every slot. None for a run without a series or without the default's estimate."""
         n = min(len(rec.mem_gib), len(rec.cpu_cores))
-        if n == 0 or rec.interval_s <= 0:
+        if n == 0 or rec.interval_s <= 0 or rec.default is None:
             return None
         t = torch.arange(n, dtype=torch.float32) * float(rec.interval_s)
         shard = self.token_sum(rec.tokens)
@@ -171,7 +184,8 @@ class ShardModel(nn.Module):
         else:
             count = torch.zeros(n)
             neigh = torch.zeros(n, self.dims.embed)
-        y = self.net(shard, neigh, t, count, rec.machine)
+        default = torch.tensor(run_default_inputs(rec), dtype=torch.float32).expand(n, -1)
+        y = self.net(shard, neigh, t, count, default, rec.machine)
         target = torch.log1p(torch.stack([
             torch.tensor(memory_target(rec, n), dtype=torch.float32).clamp(min=0.0),
             torch.tensor(rec.cpu_cores[:n], dtype=torch.float32).clamp(min=0.0),
@@ -253,8 +267,9 @@ class Trainer:
         self.max_grad_norm = max_grad_norm
 
     def trains_on(self, rec: RunRecord) -> bool:
-        """Whether a run is learned from: a finished one (not cancelled), not excluded."""
-        return rec.status in TRAINED_STATUSES and not self.excluded(rec)
+        """Whether a run is learned from: a finished one (not cancelled), not excluded, with the
+        default's estimate at its start (an input of the model)."""
+        return rec.status in TRAINED_STATUSES and not self.excluded(rec) and rec.default is not None
 
     def excluded(self, rec: RunRecord) -> bool:
         """Whether `exclude` names the run: its machine's, started before the machine's bound."""
