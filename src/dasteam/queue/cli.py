@@ -10,20 +10,23 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, Mapping, NoReturn, Sequence
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from ..adapters.base import detect_cli_session
 from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
-from ..util import EX_BUSY, EX_TEMPFAIL, EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts, wait_slice_s
+from ..util import EX_BUSY, EX_TEMPFAIL, EX_UNAVAILABLE, EX_USAGE, UsageError, flatten_one_line, fmt_age, fmt_ts, now_ts, wait_slice_s
 from . import blocked, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
-from .manifest import load_manifest_data, single_shard_manifest, validate_manifest
+from .manifest import load_manifest_data, normalize_cmd_tokens, single_shard_manifest, validate_manifest
+from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
+from .rundata import log_files, rebuild
+from .runstore import RunStoreError, RunStoreReader, runs_path
 from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines
 from .worker import WORKER_STALE_S, QueueWorker
 
@@ -762,6 +765,17 @@ def build_parser() -> StrictQueueParser:
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
 
+    # run-data: the per-shard ring of recent runs (see runstore.py)
+    prd = sub.add_parser("run-data", help="the run-data file: show it, or rebuild it from the logs")
+    prd_sub = prd.add_subparsers(dest="run_data_cmd", required=True)
+    prr = prd_sub.add_parser("rebuild", help="rebuild it from the event and series logs (no dispatcher may write it)")
+    prr.add_argument("--out", type=Path, help="write this file instead of the queue's run-data file")
+    prs = prd_sub.add_parser("show", help="the newest stored runs, or one shard's (by its exact key)")
+    prs.add_argument("key", nargs="?", default="")
+    prs.add_argument("--limit", type=int, default=10)
+    for sp in (prr, prs):  # the loop below reaches only the first level of subcommands
+        _add_global_options(sp, suppress=True)
+
     # hold / resume
     ph = sub.add_parser("hold", help="hold queue admission (requires --reason)")
     ph.add_argument("--reason", required=True)
@@ -776,12 +790,75 @@ def build_parser() -> StrictQueueParser:
     phi.add_argument("pattern", nargs="?", default="")
     phi.add_argument("--limit", type=int, default=20)
 
+    # predictor / train-serve
+    sub.add_parser("predictor", help="the queue's predictor in force, and what it predicts for the running shards")
+    pts = sub.add_parser("train-serve", help="run the queue's model trainer (needs the extra dasteam[train])")
+    pts.add_argument("--interval", type=float, default=10.0, help="seconds between looks for finished runs")
+
     # The global options work after the subcommand too (`queue show ID --json`).
     for action in p._actions:
         if isinstance(action, argparse._SubParsersAction):
             for sp in dict.fromkeys(action.choices.values()):
                 _add_global_options(sp, suppress=True)
     return p
+
+
+def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) -> int:
+    """`queue run-data rebuild|show`."""
+    path = runs_path(config.home, queue_name)
+    archive = config.logs_dir / "archive"
+    try:
+        if args.run_data_cmd == "rebuild":
+            out = args.out or path
+            events = log_files(config.logs_dir / f"queue-{queue_name}.jsonl", archive)
+            series = log_files(config.logs_dir / f"queue-{queue_name}-series.jsonl", archive)
+            stored, dropped = rebuild(out, events, series, config.queue_local_name)
+            print(f"{out}: {stored} runs stored, {dropped} too large, from {len(events)} event and "
+                  f"{len(series)} series log files")
+            return 0
+        with RunStoreReader(path) as r:
+            recs = [(0, x) for x in r.runs(args.key)] if args.key else r.records()
+            recs = recs[-args.limit:] if args.limit > 0 else recs
+            if args.json:
+                print(json.dumps([{"seq": seq, **asdict(x)} for seq, x in recs]))
+                return 0
+            sets, ways, ring, slot = r.geometry
+            print(f"{path}: {sets * ways} shards x {ring} runs, {slot} B slots; {r.dropped()} dropped")
+            for seq, x in recs:
+                print(f"{seq:>8} {fmt_ts(x.start)} {x.machine:<10} {x.status:<9} {x.wall_s:7.1f}s "
+                      f"{len(x.mem_gib):3d}x{x.interval_s:g}s {len(x.neighbours):3d}nb  {x.key_exact}")
+        return 0
+    except FileNotFoundError as e:
+        print(f"queue: {e}", file=sys.stderr)
+        return 1
+    except RunStoreError as e:
+        print(f"queue: {e}", file=sys.stderr)
+        return 1
+
+
+def _running_needs(jobs: Sequence[Mapping[str, Any]], predictor: Predictor, now: float,
+                  local_name: str) -> list[dict[str, Any]]:
+    """What `predictor` says each running shard of `jobs` needs, the shards on one machine asked
+    together: one row per shard (`job`, `shard`, `machine`, `elapsed_s` and the `ShardNeed`)."""
+    by_machine: dict[str, list[tuple[str, str, ShardQuery]]] = {}
+    for job in jobs:
+        specs = {s["id"]: s for s in job["manifest"]["shards"]}
+        for sh in job["shards"]:
+            if sh["state"] != "running":
+                continue
+            spec = specs[sh["shard_id"]]
+            host = str(sh.get("attempt_host") or "")
+            machine = host[len(REMOTE_HOST_PREFIX):] if host.startswith(REMOTE_HOST_PREFIX) else local_name
+            cmd = spec.get("cmd")
+            tokens = tuple(normalize_cmd_tokens(cmd)) if cmd else ()
+            elapsed = max(0.0, now - float(sh.get("started_at") or now))
+            by_machine.setdefault(machine, []).append((job["id"], sh["shard_id"], ShardQuery(spec, tokens, elapsed)))
+    rows: list[dict[str, Any]] = []
+    for machine, items in sorted(by_machine.items()):
+        for (jid, sid, q), need in zip(items, predictor.need([q for _, _, q in items], machine)):
+            rows.append({"job": jid, "shard": sid, "machine": machine, "elapsed_s": round(q.elapsed_s, 1),
+                         **{k: round(v, 2) for k, v in vars(need).items()}})
+    return rows
 
 
 def _load_graph_if_any(args: argparse.Namespace) -> QueueGraph | None:
@@ -1107,6 +1184,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 )
             return 0
 
+        if args.cmd == "run-data":
+            return _run_data(config, queue_name, args)
+
         if args.cmd == "hold":
             meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "at": now_ts()}
             store.set_queue_meta(queue_name=queue_name, key="hold", value=meta)
@@ -1156,6 +1236,34 @@ def run_cli(argv: list[str] | None = None) -> int:
                 for it in items:
                     print(f"{it['mem_gib']:5.2f}G ({it['source']:<10}) {it['wall_s']:5.0f}s {it['cores']:4.1f}c  {it['key']}")
             return 0
+
+        if args.cmd == "predictor":
+            now = now_ts()
+            switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None)  # status says why
+            try:
+                status = switch.status(now)
+                pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name)), now)
+                rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
+                                      config.queue_local_name)
+            finally:
+                switch.close()
+            if args.json:
+                print(json.dumps({"queue": queue_name, "predictor": status, "running": rows}, indent=2))
+            else:
+                print(f"queue {queue_name}: predictor {status}")
+                for r in rows:
+                    print(f"  {r['job']}/{r['shard']} on {r['machine']} at {r['elapsed_s']:.0f}s: "
+                          f"mem {r['mem_gib']:.2f}-{r['mem_hi_gib']:.2f}G cpu {r['cores']:.1f}-{r['cores_hi']:.1f}c "
+                          f"left {r['remaining_s']:.0f}-{r['remaining_hi_s']:.0f}s")
+            return 0
+
+        if args.cmd == "train-serve":
+            try:
+                from ..train.serve import run_train_serve  # imports PyTorch: only here
+            except ImportError as e:
+                print(f"queue: train-serve needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
+                return EX_UNAVAILABLE
+            return run_train_serve(config.home, queue_name, interval_s=args.interval)
 
     except UsageError as e:
         print(f"queue: {e}", file=sys.stderr)

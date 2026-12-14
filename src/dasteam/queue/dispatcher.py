@@ -19,7 +19,10 @@ from ..platform.containment import ContainmentBackend, backend_for_unit, select_
 from .checks import result_hints
 from .delivered import LOCAL as DELIVERED_LOCAL
 from .delivered import DeliveredWindows, ShardCredit
-from .eventlog import QueueEventLog, QueueSeriesLog
+from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog
+from .manifest import normalize_cmd_tokens
+from .rundata import NeighbourTracker, log_files, record_from_series, replay
+from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .queue_cpu import QueueCpuMeter
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
@@ -145,8 +148,15 @@ class Dispatcher:
         self.nfs_sampler = NfsSampler()
         self.attempts_dir = config.home / "attempts" / queue_name
         self.logs_dir = config.logs_dir / queue_name
-        self.events = QueueEventLog(config.logs_dir, queue_name)
-        self.series_log = QueueSeriesLog(config.logs_dir, queue_name)
+        archive_bytes = int(self.qcfg.log_archive_gib * 2**30)
+        self.log_archive = LogArchive(config.logs_dir, queue_name, archive_bytes) if archive_bytes > 0 else None
+        # The runs on each machine, from the event log as it is written, for the neighbours of
+        # each run record; the run-data file is opened with the dispatcher's lock.
+        self._neighbours = NeighbourTracker(config.queue_local_name)
+        self.events = QueueEventLog(config.logs_dir, queue_name, self.log_archive, observer=self._neighbours.observe)
+        self.series_log = QueueSeriesLog(config.logs_dir, queue_name, self.log_archive)
+        self.run_store: RunStoreWriter | None = None
+        self._run_store_failed = False
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None
@@ -228,6 +238,41 @@ class Dispatcher:
         except singleton.AlreadyRunning as e:
             raise RuntimeError(f"another dispatcher is already running for queue {self.queue_name!r}: {e}") from e
         self._write_lease()
+        self._open_run_store()
+
+    def _open_run_store(self) -> None:
+        """Open the run-data file as its writer and replay the event log (current and previous
+        file) into the neighbour tracker, so runs that started before this dispatcher get their
+        neighbours; without the file (network filesystem, another writer) runs go to the logs
+        only, said once."""
+        replay(self._neighbours, log_files(self.events.path, self.config.logs_dir / "archive")[-2:])
+        if self.log_archive is not None:
+            self.log_archive.kick()
+        try:
+            self.run_store = RunStoreWriter(runs_path(self.config.home, self.queue_name))
+        except (RunStoreError, OSError) as e:
+            print(f"queue: run-data file not written: {e}", file=sys.stderr, flush=True)
+
+    def _store_run(self, line: dict[str, Any]) -> None:
+        """Store a finished run's record (its series line, with the neighbours the tracker knows)
+        in the run-data file; a write error is said once and never fails a tick."""
+        if self.run_store is None:
+            return
+        rec = record_from_series(line, self._neighbours)
+        if rec is None:
+            return
+        try:
+            self.run_store.append(rec)
+            self._run_store_failed = False
+        except OSError as e:
+            if not self._run_store_failed:
+                print(f"queue: run-data file write failed: {e}", file=sys.stderr, flush=True)
+            self._run_store_failed = True
+
+    @staticmethod
+    def _tokens(spec: dict[str, Any]) -> list[str]:
+        """The shard command's full normalized tokens, for its `start` event and series line."""
+        return normalize_cmd_tokens(spec["cmd"])
 
     def foreign_running_shards(self) -> dict[str, int]:
         """Running shards started by a dispatcher on another host, by host. This dispatcher
@@ -296,6 +341,9 @@ class Dispatcher:
             if exit_fd is not None:
                 os.close(exit_fd)
         self._runner_procs.clear()
+        if self.run_store is not None:
+            self.run_store.close()
+            self.run_store = None
         try:
             self.store.delete_queue_meta(self.queue_name, "dispatcher_lease")
         except Exception:
@@ -369,20 +417,23 @@ class Dispatcher:
         *,
         worker: str | None,
         rc: int,
+        state: str,
         wall_s: float,
         peak_gib: float,
     ) -> None:
-        """Write a finished run's resource series (from its receipt) to the series log; the
-        series goes nowhere else (neither the event log nor the store)."""
+        """Write a finished run's resource series (from its receipt) to the series log and its
+        record to the run-data file; the series goes nowhere else (neither the event log nor
+        the store)."""
         series = rec.get("series")
         if not isinstance(series, dict):
             return
-        self.series_log.run(
+        line = self.series_log.run(
             now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
             key_exact=spec["key_exact"], key_family=spec["key_family"], kind=spec.get("kind"), cores=spec["cores"],
-            wall_s=round(wall_s, 3), exit=rc, peak_gib=round(peak_gib, 4), mean_gib=rec.get("mean_gib"),
-            started_at=sh.get("started_at"), series=series, **_nfs_fields(rec),
+            wall_s=round(wall_s, 3), exit=rc, state=state, peak_gib=round(peak_gib, 4), mean_gib=rec.get("mean_gib"),
+            started_at=sh.get("started_at"), series=series, tokens=self._tokens(spec), **_nfs_fields(rec),
         )
+        self._store_run(line)
 
     def _attempt_paths(self, job_id: str, shard_id: str, attempt_n: int) -> tuple[Path, Path, Path, Path]:
         safe_sh = "".join(c if c.isalnum() or c in "-_." else "_" for c in shard_id)
@@ -489,6 +540,7 @@ class Dispatcher:
             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=self.containment.name,
+            tokens=self._tokens(cand.spec),
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_cpu_used.pop((job["id"], cand.shard_id), None)
@@ -576,6 +628,7 @@ class Dispatcher:
             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
             expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
+            tokens=self._tokens(cand.spec),
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_units[(job["id"], cand.shard_id)] = {
@@ -1008,7 +1061,8 @@ class Dispatcher:
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
                         )
-                        self._log_series(now, job, sh, spec, att_n, rec, worker=wname, rc=rc, wall_s=wall_s, peak_gib=peak_gib)
+                        self._log_series(now, job, sh, spec, att_n, rec, worker=wname, rc=rc, state=final_sh_state, wall_s=wall_s,
+                                         peak_gib=peak_gib)
                         sh["state"] = final_sh_state
                         sh["exit_code"] = rc
                         sh["peak_gib"] = peak_gib
@@ -1323,7 +1377,8 @@ class Dispatcher:
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         backend=unit.get("backend", "posix"), **_nfs_fields(rec),
                     )
-                    self._log_series(now, job, sh, spec, att_n, rec, worker=None, rc=rc, wall_s=wall_s, peak_gib=peak_gib)
+                    self._log_series(now, job, sh, spec, att_n, rec, worker=None, rc=rc, state=final_sh_state, wall_s=wall_s,
+                                     peak_gib=peak_gib)
                     sh["state"] = final_sh_state
                     sh["exit_code"] = rc
                     sh["peak_gib"] = peak_gib
@@ -1529,6 +1584,7 @@ class Dispatcher:
         # Shards that ended without a receipt (cancelled, lost, killed) keep what they earned.
         running_keys = {(j["id"], sh["shard_id"]) for j in jobs for sh in j["shards"] if sh["state"] == "running"}
         self._credit.retain(running_keys)
+        self._neighbours.retain(running_keys)
         for k in [k for k in self._live_cpu_used if k not in running_keys]:
             del self._live_cpu_used[k]
         for k in [k for k in self._live_cpu_meas if k not in running_keys]:

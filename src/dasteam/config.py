@@ -25,6 +25,10 @@ UNSAFE_SQLITE_FSTYPES = frozenset({
 })
 
 
+# The values of a queue's `predictor` setting.
+PREDICTORS = ("default", "model")
+
+
 @dataclass
 class QueueConfig:
     name: str = "default"
@@ -59,6 +63,9 @@ class QueueConfig:
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
+    # Size bound of the archive of the queue's rotated event and series logs (`<logs>/archive`,
+    # compressed; the oldest files go first). 0: no archive, a rotation drops the oldest file.
+    log_archive_gib: float = 2.0
     aging_s: float = 180.0
     aging_every: int = 10
     reap_grace_s: float = 10.0
@@ -84,6 +91,14 @@ class QueueConfig:
     # submit` and `queue run` refuse jobs (exit 76). 0 turns admission control off.
     busy_core_h: float = 0.0
     room_core_h: float | None = None
+    # What answers "what will this set of shards need on this machine over the next minutes"
+    # (`dasteam.queue.predictor`): "default" (today's measured-history estimates) or "model"
+    # (the learned model's weights file, the default applying while it has no valid weights).
+    # The scheduler does not consult it yet.
+    predictor: str = "default"
+    # Weights written longer ago than this are stale: the default applies until the trainer
+    # writes new ones.
+    predictor_max_age_s: float = 86400.0
 
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
@@ -231,6 +246,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "max_shard_s",
         "ramp_s",
         "delivered_window_s",
+        "log_archive_gib",
         "aging_s",
         "aging_every",
         "reap_grace_s",
@@ -250,6 +266,12 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.busy_core_h = max(0.0, float(raw["busy_core_h"] or 0.0))
     if "room_core_h" in raw:
         qc.room_core_h = max(0.0, float(raw["room_core_h"]))
+    if "predictor" in raw:
+        qc.predictor = str(raw["predictor"]).strip()
+        if qc.predictor not in PREDICTORS:
+            raise ValueError(f"queues.{name}.predictor must be one of {', '.join(PREDICTORS)}, not {raw['predictor']!r}")
+    if "predictor_max_age_s" in raw:
+        qc.predictor_max_age_s = float(raw["predictor_max_age_s"])
     if "remote_dir" in raw:
         qc.remote_dir = str(raw["remote_dir"]).strip() or None
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):

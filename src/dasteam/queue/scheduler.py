@@ -512,6 +512,16 @@ def pick_memory_victim(running: list[dict[str, Any]]) -> dict[str, Any] | None:
 # 4-Stage Planner
 # ------------------------------------------------------------------
 
+def expected_remaining_s(elapsed_s: float, expected_s: float, timeout_s: float | None) -> float:
+    """The time a run `elapsed_s` into its expected `expected_s` is expected to run still. One
+    already past its expected time is taken to run as long again as it has so far (a shard that
+    overran its history says little about when it ends), and never past its timeout."""
+    total = expected_s if elapsed_s < expected_s else 2.0 * elapsed_s
+    if timeout_s:
+        total = min(total, float(timeout_s))
+    return max(5.0, total - elapsed_s)
+
+
 @dataclass
 class RunningShardView:
     job_id: str
@@ -544,14 +554,8 @@ class RunningShardView:
         return (self.mem_gib, self.eff_typical_gib, self.bound_gib, self.mean_gib)
 
     def remaining_s(self, now: float) -> float:
-        """The time it is expected to run still. One already past its expected time is taken to
-        run as long again as it has so far (a shard that overran its history says little about
-        when it ends), and never past its timeout."""
-        elapsed = max(0.0, now - self.started_at)
-        total = self.expected_s if elapsed < self.expected_s else 2.0 * elapsed
-        if self.timeout_s:
-            total = min(total, float(self.timeout_s))
-        return max(5.0, total - elapsed)
+        """The time it is expected to run still (`expected_remaining_s`)."""
+        return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s)
 
 
 @dataclass
