@@ -226,6 +226,9 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .mailbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
 .mailbtn .badge:empty { display: none; }
 .filterbtn, .queuebtn, .mobbar, .fhead, .sheet-close, #backdrop { display: none; }
+.modelchip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
+  padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
+.modelchip[hidden] { display: none; }
 .filterbtn .fbadge:empty, .mobpill .pilln:empty { display: none; }
 #mail { position: fixed; z-index: 4; top: 64px; right: 16px; width: min(820px, calc(100vw - 32px)); height: calc(100vh - 80px);
   display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
@@ -303,6 +306,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
     border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px;
     font: inherit; cursor: pointer; }
   .queuebtn[hidden] { display: none; }
+  .modelchip { order: 5; min-height: 48px; padding: 6px 12px; border-radius: 10px; font-size: 13px; }
   .queuebtn.on, .queuebtn:active { border-color: var(--accent); }
   .queuebtn .label { font-size: 11.5px; color: var(--accent); text-transform: uppercase; letter-spacing: .5px; font-weight: 650; }
   .queuebtn .value { font-family: var(--mono); font-size: 15px; white-space: nowrap; }
@@ -492,6 +496,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
   <div class="metric metric-cpu"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
+  <button type="button" class="modelchip" id="modelchip" hidden></button>
   <div class="metric metric-mem"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
   <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
@@ -549,7 +554,7 @@ const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), f
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
-  const sig = JSON.stringify([data, ui.topic, ui.query, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion]);
+  const sig = JSON.stringify([data, ui.topic, ui.query, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion, ui.modelOpen, narrowLayout()]);
   if (memo[name] === sig) return;
   memo[name] = sig; fn();
 }
@@ -654,16 +659,39 @@ function setText(id, t) { document.getElementById(id).textContent = t; }
 // last hour and day, for all machines and each one.
 const MODEL_METRICS = [["peak", "peak memory", v => v.toFixed(2) + "G"], ["cpu", "CPU", v => v.toFixed(2) + "c"],
   ["rem", "remaining", v => v.toFixed(0) + "s"]];
-function renderModel(s) {
-  const m = s.queue.model, box = document.getElementById("qmodel");
-  box.hidden = !(m && m.accuracy);
-  if (box.hidden) return replace("qmodel");
-  const acc = m.accuracy, pct = v => (100 * v).toFixed(0) + "%";
-  const weights = m.steps != null ? `${m.steps.toLocaleString("en-US")} steps, written ${age(s.t - m.written_at)} ago` : (m.reason || "no weights");
-  const head = ["hour", "day"].map(w => acc[w] && acc[w].all
+const narrowQuery = window.matchMedia ? window.matchMedia("(max-width: 760px)") : null;
+const narrowLayout = () => Boolean(narrowQuery && narrowQuery.matches);
+if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", () => { if (snap) render(); });
+const modelPct = v => (100 * v).toFixed(0) + "%";
+// The per-window figures of the line: "<window>: <n> runs · <metric> <median>|<median> ≤hi <cov>|<cov> · ...".
+function modelHead(acc) {
+  return ["hour", "day"].map(w => acc[w] && acc[w].all
     ? `${w}: ${acc[w].all.n} runs · ` + MODEL_METRICS.map(([k, n, f]) =>
-        `${n} ${f(acc[w].all.model[k].median)}|${f(acc[w].all.default[k].median)} ≤hi ${pct(acc[w].all.model[k].cov)}|${pct(acc[w].all.default[k].cov)}`).join(" · ")
+        `${n} ${f(acc[w].all.model[k].median)}|${f(acc[w].all.default[k].median)} ≤hi ${modelPct(acc[w].all.model[k].cov)}|${modelPct(acc[w].all.default[k].cov)}`).join(" · ")
     : null).filter(x => x).join("  ·  ");
+}
+// The header chip: the coverage of the high prediction (model|default) over all machines in the last
+// hour (the day when there is no hour yet); compact: the model's alone, for the narrow header.
+function modelChip(acc, compact) {
+  const w = ["hour", "day"].find(x => acc && acc[x] && acc[x].all);
+  if (!w) return null;
+  const a = acc[w].all, tag = w === "hour" ? "" : ` (${w})`;
+  const cov = (side, k) => modelPct(a[side][k].cov);
+  return compact ? `model${tag} ≤hi ${["peak", "cpu", "rem"].map(k => cov("model", k).slice(0, -1)).join("|")}%`
+    : `model${tag}: peak ≤hi ${cov("model", "peak")}|${cov("default", "peak")} · cpu ${cov("model", "cpu")}|${cov("default", "cpu")} · left ${cov("model", "rem")}|${cov("default", "rem")}`;
+}
+function renderModel(s) {
+  const m = s.queue.model, box = document.getElementById("qmodel"), chip = document.getElementById("modelchip");
+  box.hidden = !(m && m.accuracy);
+  chip.hidden = box.hidden || !modelChip(m.accuracy);
+  if (box.hidden) return replace("qmodel");
+  const acc = m.accuracy, pct = modelPct;
+  const weights = m.steps != null ? `${m.steps.toLocaleString("en-US")} steps, written ${age(s.t - m.written_at)} ago` : (m.reason || "no weights");
+  const head = modelHead(acc);
+  if (!chip.hidden) {
+    chip.textContent = modelChip(acc, narrowLayout());
+    chip.title = `model (${m.per_machine ? "per machine" : "machine-generic"}; ${weights}); predictor in force: ${m.predictor} · ${head}\nmodel | default; ≤hi: share of outcomes at or below the high prediction. Click for the queue's model line.`;
+  }
   const kids = [el("div", { class: "mhead", onclick: () => { ui.modelOpen = !ui.modelOpen; render(); },
     title: "model | default: median absolute error; ≤hi: share of outcomes at or below the high prediction (should be near 90% for the model). Click for each machine.",
     text: `${ui.modelOpen ? "▾" : "▸"} model (${m.per_machine ? "per machine" : "machine-generic"}; ${weights}); predictor in force: ${m.predictor} · ${head}` })];
@@ -796,6 +824,14 @@ function setPopup(kind) {
 for (const b of document.querySelectorAll("[data-open-popup]")) {
   b.addEventListener("click", () => { const k = b.dataset.openPopup; setPopup(activePopup === k ? null : k); });
 }
+// The header's model chip: open the queue's model line (the Queue popup on a narrow page).
+document.getElementById("modelchip").addEventListener("click", () => {
+  ui.modelOpen = true;
+  if (mail.open) setMailOpen(false);
+  if (narrowLayout()) setPopup("queue");
+  render();
+  document.getElementById("qmodel").scrollIntoView({ block: "center" });
+});
 for (const b of document.querySelectorAll(".sheet-close")) {
   b.addEventListener("click", () => setPopup(null));
 }
