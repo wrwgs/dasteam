@@ -385,7 +385,6 @@ def instance_spec(base: dict[str, Any], host: str) -> dict[str, Any]:
         writes=[],
         tree_writes=list(base.get("writes") or []),
         always=False,
-        remote=True,
         key_exact=f"{base['key_exact']} @host",
         key_family=f"{base['key_family']} @host",
         label=f"{base.get('label') or base['id']}{INSTANCE_SEP}{host}",
@@ -953,8 +952,6 @@ class _WorkerState:
             return True
         if cand.host_tree_user and not self.is_local and self.name not in cand.tree_hosts:
             return False  # each host uses only its own builds
-        if not self.is_local and cand.spec.get("remote") is False:
-            return False
         if self.accepts_any:
             return True
         kind = str(cand.spec.get("kind") or "task")

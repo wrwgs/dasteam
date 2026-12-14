@@ -98,7 +98,6 @@ ALLOWED_RPC_METHODS = frozenset({
     "list_jobs",
     "active_queue_names",
     "request_cancel",
-    "unpin_job",
     "change_job_prio",
     "update_job_state",
     "record_shard_history",
@@ -125,7 +124,6 @@ NOTIFY_METHODS = frozenset({
     "submit_job",
     "update_job_state",
     "request_cancel",
-    "unpin_job",
     "change_job_prio",
     "set_queue_meta",
     "create_alert",
@@ -234,7 +232,9 @@ def _make_handler(
                 method = str(req.get("method", ""))
                 params = req.get("params") or {}
                 if method not in ALLOWED_RPC_METHODS:
-                    self._send_json(400, {"error": f"method not allowed: {method}"})
+                    # a usage error, which a client of another version prints as one line
+                    self._send_json(400, {"error": f"method not allowed: {method} (this daemon has no such method)",
+                                          "error_type": "usage"})
                     return
                 fn = getattr(store, method)
                 result = fn(**params)
