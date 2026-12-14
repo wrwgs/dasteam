@@ -99,6 +99,10 @@ class QueueConfig:
     # Weights written longer ago than this are stale: the default applies until the trainer
     # writes new ones.
     predictor_max_age_s: float = 86400.0
+    # The model takes a vector per machine (true) or one shared vector for every machine (false,
+    # the default: a job's memory and CPU do not differ between machines). The weights file
+    # records how it was trained; a file trained the other way is invalid (the default applies).
+    predictor_per_machine: bool = False
 
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
@@ -230,6 +234,12 @@ def _load_toml(path: Path) -> dict[str, Any]:
         return tomllib.load(f)
 
 
+def _bool(queue: str, key: str, value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"queues.{queue}.{key} must be true or false, not {value!r}")
+    return value
+
+
 def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     qc = QueueConfig(name=name)
     for k in (
@@ -272,6 +282,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
             raise ValueError(f"queues.{name}.predictor must be one of {', '.join(PREDICTORS)}, not {raw['predictor']!r}")
     if "predictor_max_age_s" in raw:
         qc.predictor_max_age_s = float(raw["predictor_max_age_s"])
+    if "predictor_per_machine" in raw:
+        qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "remote_dir" in raw:
         qc.remote_dir = str(raw["remote_dir"]).strip() or None
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):

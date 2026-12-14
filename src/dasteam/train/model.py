@@ -43,7 +43,10 @@ class ShardModel(nn.Module):
             machine: str) -> torch.Tensor:
         """Outputs (log1p scale) for rows of inputs: shard and neighbour vectors `[n, embed]`,
         elapsed seconds and neighbour counts `[n]`."""
-        mvec = self.machines[bucket(machine, self.dims.machines)].expand(shard.shape[0], -1)
+        if self.dims.per_machine:
+            mvec = self.machines[bucket(machine, self.dims.machines)].expand(shard.shape[0], -1)
+        else:  # machine-generic: one shared vector, zero, for every machine
+            mvec = torch.zeros(shard.shape[0], self.dims.machine_dim)
         x = torch.cat([shard, neigh, torch.log1p(elapsed)[:, None], torch.log1p(n_neigh)[:, None], mvec], 1)
         return torch.relu(x @ self.w1.T + self.b1) @ self.w2.T + self.b2
 
@@ -129,11 +132,11 @@ def read_params(path: Path) -> tuple[Dims, list[float], int]:
 class Trainer:
     """Online training: one gradient step per finished run (Adam, its norm clipped to bound
     each step), the weights file written by `save`. Without `dims` it resumes from a valid
-    weights file at `weights_path` (dimensions, parameters and step count), else starts afresh
-    with the planned dimensions."""
+    weights file at `weights_path` (dimensions, parameters and step count) trained the same way
+    (`per_machine`), else starts afresh with the planned dimensions."""
 
-    def __init__(self, weights_path: Path, dims: Dims | None = None, *, lr: float = 1e-3,
-                 max_grad_norm: float = 1.0, seed: int = 0) -> None:
+    def __init__(self, weights_path: Path, dims: Dims | None = None, *, per_machine: bool = False,
+                 lr: float = 1e-3, max_grad_norm: float = 1.0, seed: int = 0) -> None:
         torch.manual_seed(seed)
         self.weights_path = Path(weights_path)
         self.steps = 0
@@ -145,7 +148,11 @@ class Trainer:
                 dims = resumed[0]
             except WeightsInvalid as e:  # replaced by the first save
                 self.resume_note = f"weights invalid ({e}): starting afresh"
-        self.model = ShardModel(dims or Dims())
+            if resumed is not None and resumed[0].per_machine != per_machine:
+                trained = "per machine" if resumed[0].per_machine else "machine-generic"
+                resumed = dims = None
+                self.resume_note = f"weights trained {trained}: starting afresh"
+        self.model = ShardModel(dims or Dims(per_machine=per_machine))
         if resumed is not None:
             self.model.load_params(resumed[1])
             self.steps = resumed[2]

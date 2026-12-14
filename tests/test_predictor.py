@@ -69,6 +69,9 @@ class TestPredictorSwitch(unittest.TestCase):
             self.assertEqual(cfg.queue_config("qm").predictor, "model")
             self.assertEqual(cfg.queue_config("qd").predictor, "default")
             self.assertEqual(cfg.queue_config("unnamed").predictor, "default")
+            self.assertFalse(cfg.queue_config("qm").predictor_per_machine)
+            (home / "config.toml").write_text('[queues.qm]\npredictor_per_machine = true\n')
+            self.assertTrue(load_config(home=home, allow_unsafe_fs=True).queue_config("qm").predictor_per_machine)
             (home / "config.toml").write_text('[queues.qm]\npredictor = "learned"\n')
             with self.assertRaisesRegex(ValueError, "predictor must be one of default, model"):
                 load_config(home=home, allow_unsafe_fs=True)

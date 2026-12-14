@@ -102,14 +102,14 @@ class StoreFollower:
             self._reader = None
 
 
-def run_train_serve(home: Path, queue_name: str, *, interval_s: float = 10.0) -> int:
+def run_train_serve(home: Path, queue_name: str, *, per_machine: bool = False, interval_s: float = 10.0) -> int:
     """`queue train-serve`: under the queue's lock, train on the runs as they finish and write the
     weights file. A trainer starting afresh learns from every stored run first; one resuming
     from its weights follows the runs that finish from now on. Stops on SIGTERM or SIGINT."""
     try:
         with TrainerLock(lock_path(home, queue_name)):
             wpath = weights_path(home, queue_name)
-            trainer = Trainer(wpath)
+            trainer = Trainer(wpath, per_machine=per_machine)
             follower = StoreFollower(runs_path(home, queue_name))
             if trainer.steps > 0:
                 follower.seq = follower.last_seq()

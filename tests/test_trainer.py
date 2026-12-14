@@ -8,6 +8,7 @@ import random
 import tempfile
 import unittest
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
 from dasteam.config import QueueConfig
@@ -59,29 +60,48 @@ class TestTrainer(unittest.TestCase):
         self._td.cleanup()
 
     def test_plain_python_forward_pass_equals_pytorch_on_the_same_weights(self) -> None:
-        torch.manual_seed(1)
-        model = ShardModel(Dims())
+        for per_machine in (False, True):
+            torch.manual_seed(1)
+            model = ShardModel(Dims(per_machine=per_machine))
+            with torch.no_grad():
+                for p in (model.profiles, model.machines, model.tokens):
+                    p.normal_(0.0, 0.3)
+            write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=0)
+            w = ModelWeights(self.path)
+            try:
+                sets = [
+                    [(BUILD, None, 0.0)],
+                    [(BUILD, "rust", 35.0), (TEST, None, 4.0), ((), None, 0.0)],
+                    [(("lake", "build", "VerexIR"), "lean", 600.0), (TEST, "rust", 1.5)],
+                ]
+                for machine in ("mac1", "moderato"):
+                    for shards in sets:
+                        with torch.no_grad():
+                            ref = model.forward_set(shards, machine).tolist()
+                        got = w.raw_outputs(shards, machine)
+                        for g_row, r_row in zip(got, ref):
+                            for g, r in zip(g_row, r_row):
+                                self.assertAlmostEqual(g, r, delta=TOLERANCE)
+            finally:
+                w.close()
+
+    def test_machine_generic_by_default_and_resumed_only_the_same_way(self) -> None:
+        rng = random.Random(3)
+        trainer = Trainer(self.path, seed=0)
+        self.assertFalse(trainer.model.dims.per_machine)
+        runs = [replace(_run("build", rng), machine=m) for m in ("allegro", "moderato") for _ in range(5)]
+        trainer.consume(runs)
+        trainer.save(NOW)
+        self.assertEqual(float(trainer.model.machines.abs().sum()), 0.0)  # no machine vector is learned
         with torch.no_grad():
-            for p in (model.profiles, model.machines, model.tokens):
-                p.normal_(0.0, 0.3)
-        write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=0)
-        w = ModelWeights(self.path)
-        try:
-            sets = [
-                [(BUILD, None, 0.0)],
-                [(BUILD, "rust", 35.0), (TEST, None, 4.0), ((), None, 0.0)],
-                [(("lake", "build", "VerexIR"), "lean", 600.0), (TEST, "rust", 1.5)],
-            ]
-            for machine in ("mac1", "moderato"):
-                for shards in sets:
-                    with torch.no_grad():
-                        ref = model.forward_set(shards, machine).tolist()
-                    got = w.raw_outputs(shards, machine)
-                    for g_row, r_row in zip(got, ref):
-                        for g, r in zip(g_row, r_row):
-                            self.assertAlmostEqual(g, r, delta=TOLERANCE)
-        finally:
-            w.close()
+            self.assertEqual(trainer.model.forward_set([(BUILD, None, 3.0)], "allegro").tolist(),
+                             trainer.model.forward_set([(BUILD, None, 3.0)], "moderato").tolist())
+        self.assertEqual(Trainer(self.path).steps, 10)
+        other = Trainer(self.path, per_machine=True)
+        self.assertEqual((other.steps, other.model.dims.per_machine), (0, True))
+        self.assertEqual(other.resume_note, "weights trained machine-generic: starting afresh")
+        other.consume(runs)
+        self.assertGreater(float(other.model.machines.abs().sum()), 0.0)
 
     def test_online_steps_learn_runs_and_the_core_reads_the_weights(self) -> None:
         rng = random.Random(7)
@@ -121,7 +141,6 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual(again.model.params(), trainer.model.params())
 
     def test_a_run_is_known_by_tokens_and_declared_profile_not_its_key(self) -> None:
-        from dataclasses import replace
         model = ShardModel(Dims())
         with torch.no_grad():
             model.profiles.normal_(0.0, 0.3)

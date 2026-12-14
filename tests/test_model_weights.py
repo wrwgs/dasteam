@@ -43,7 +43,7 @@ def _reference(dims: Dims, p: list[float], shards: list[tuple[list[str], str | N
 
     sums = [tok_sum(t) for t, _, _ in shards]
     mb = bucket(machine, dims.machines)
-    mvec = blocks["machines"][mb * dims.machine_dim:(mb + 1) * dims.machine_dim]
+    mvec = blocks["machines"][mb * dims.machine_dim:(mb + 1) * dims.machine_dim] if dims.per_machine else [0.0] * dims.machine_dim
     outs = []
     for i, (_, prof, elapsed) in enumerate(shards):
         shard = list(sums[i])
@@ -122,7 +122,8 @@ class TestWeightsFile(unittest.TestCase):
     def test_invalid_files_are_refused_with_their_reason(self) -> None:
         cases = [
             (lambda: self._corrupt(HEADER_SIZE + 40, b"\x7f\x7f"), "bad checksum"),
-            (lambda: self._corrupt(8, struct.pack("<I", 2)), "unknown format version 2"),
+            (lambda: self._corrupt(8, struct.pack("<I", 1)), "unknown format version 1"),
+            (lambda: self._corrupt(48, struct.pack("<I", 2)), "unknown flags 0x2"),
             (lambda: self._corrupt(0, b"XXXXXXXX"), "not a weights file"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:-4]), "does not fit"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:60]), "short file"),
@@ -132,6 +133,26 @@ class TestWeightsFile(unittest.TestCase):
             spoil()
             with self.assertRaisesRegex(WeightsInvalid, reason):
                 ModelWeights(self.path)
+
+    def test_machine_generic_by_default_per_machine_on_request(self) -> None:
+        shards = [(["cargo", "build"], None, 10.0), (["lake", "build"], None, 0.0)]
+        for dims in (TINY, Dims(**{**TINY.__dict__, "per_machine": True})):
+            p = _params(dims, 6)  # a machine table of non-zero rows in both
+            write_weights(self.path, dims, p, written_at=NOW, steps=1)
+            w = ModelWeights(self.path)
+            try:
+                self.assertEqual(w.dims, dims)
+                outs = {m: w.raw_outputs(shards, m) for m in ("allegro", "largo")}  # buckets 1 and 0
+                for m, got in outs.items():
+                    for g, r in zip(got, _reference(dims, p, shards, m)):
+                        for a, b in zip(g, r):
+                            self.assertAlmostEqual(a, b, places=12)
+                if dims.per_machine:
+                    self.assertNotEqual(outs["allegro"], outs["largo"])
+                else:
+                    self.assertEqual(outs["allegro"], outs["largo"])
+            finally:
+                w.close()
 
     def test_key_profile(self) -> None:
         self.assertEqual(key_profile("profile:lean-build|lake build"), "lean-build")
@@ -166,7 +187,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         needs = pred.need([ShardQuery(spec, ("lake", "build"), 30.0), ShardQuery(spec, ("lake", "env"), 0.0)], "mac1")
         want = pred.weights.predict([(("lake", "build"), "lean", 30.0), (("lake", "env"), "lean", 0.0)], "mac1")
         self.assertEqual([tuple(vars(n).values()) for n in needs], want)
-        self.assertIn("model: weights v1 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
+        self.assertIn("model: weights v2 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
         # a shard is known by its tokens and declared profile, not by its history key
         plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
                  for key in ("verex|lake build", "other|lake build --x")]
@@ -192,6 +213,20 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertIn("weights invalid: bad checksum", self.logged[-1])
         self.assertEqual(len(self.logged), 5)
         self.assertIn("default applies (weights invalid: bad checksum)", self.sw.status(NOW + 3603))
+
+    def test_weights_trained_the_other_way_are_invalid(self) -> None:
+        per_machine = Dims(**{**TINY.__dict__, "per_machine": True})
+        write_weights(self.path, per_machine, _params(per_machine, 7), written_at=NOW, steps=3)
+        for t in range(2):
+            self.assertIsInstance(self.sw.predictor(self.hist, NOW + t), DefaultPredictor)
+        self.assertEqual(self.logged, ["queue qm: predictor model: default applies (weights invalid: trained per machine, "
+                                       "the queue predicts machine-generic)"])
+        sw = PredictorSwitch(QueueConfig(name="qm", predictor="model", predictor_per_machine=True), self.path, self.logged.append)
+        try:
+            self.assertIsInstance(sw.predictor(self.hist, NOW), ModelPredictor)
+            self.assertIn("v2 per machine", sw.status(NOW))
+        finally:
+            sw.close()
 
 
 if __name__ == "__main__":

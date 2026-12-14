@@ -99,8 +99,8 @@ class PredictorSwitch:
     """A queue's `predictor` setting, held for as long as its holder runs: gives the predictor
     in force for a tick's history. With `model` the weights file is mapped once per version of
     it (one `stat` per call to see a new one); without valid weights (absent, stale, bad
-    checksum, unknown format version) the default applies, and each change of that reason is
-    logged (`log`) once."""
+    checksum, unknown format version, trained per machine for a machine-generic queue or the
+    other way round) the default applies, and each change of that reason is logged (`log`) once."""
 
     cfg: QueueConfig
     weights_path: Path
@@ -128,7 +128,7 @@ class PredictorSwitch:
         if weights is None:
             return f"model: default applies ({reason})"
         d = weights.dims
-        return (f"model: weights v{FORMAT_VERSION} {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
+        return (f"model: weights v{FORMAT_VERSION} {_kind(d.per_machine)}, {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
                 f"{d.param_count} parameters, {weights.steps} steps, written {max(0.0, now - weights.written_at):.0f}s ago")
 
     def close(self) -> None:
@@ -157,6 +157,9 @@ class PredictorSwitch:
                 self._stamp, self._invalid = None, f"unreadable: {e}"
         if self._weights is None:
             return None, f"weights invalid: {self._invalid}"
+        if self._weights.dims.per_machine != self.cfg.predictor_per_machine:
+            return None, (f"weights invalid: trained {_kind(self._weights.dims.per_machine)}, "
+                          f"the queue predicts {_kind(self.cfg.predictor_per_machine)}")
         age = now - self._weights.written_at
         if age > self.cfg.predictor_max_age_s:
             return None, f"weights stale: written more than {self.cfg.predictor_max_age_s:.0f}s ago"
@@ -170,6 +173,10 @@ class PredictorSwitch:
             self.log(f"queue {self.cfg.name}: predictor model: weights valid, model applies")
         else:
             self.log(f"queue {self.cfg.name}: predictor model: default applies ({reason})")
+
+
+def _kind(per_machine: bool) -> str:
+    return "per machine" if per_machine else "machine-generic"
 
 
 def weights_path(home: Path, queue_name: str) -> Path:
