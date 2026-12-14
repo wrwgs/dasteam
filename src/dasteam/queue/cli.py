@@ -298,11 +298,6 @@ def _change_prio(store: Any, queue_name: str, args: argparse.Namespace) -> int:
         raise UsageError(f"job {jid} is {job['state']}: only a queued or running job changes class")
     if new == old:
         raise UsageError(f"job {jid} is {old} already")
-    remote = sorted(sh["shard_id"] for sh in job["shards"] if sh["state"] == "running"
-                    and str(sh.get("attempt_host") or "").startswith(REMOTE_HOST_PREFIX))
-    if remote:
-        raise UsageError(f"job {jid} has shards running on remote workers ({', '.join(remote)}): "
-                         "its class changes once they ended")
     if job.get("busy_admission") == "admitted" and job.get("approval") == "pending":
         raise UsageError(f"job {jid} was admitted while the queue was busy because it asks for high: "
                          "it keeps its class until an architect decides")

@@ -99,6 +99,30 @@ class TestQueuePrio(unittest.TestCase):
         self.assertEqual(self.q("approve", newer, "--who", "Priam")[0], 0)
         self.assertEqual(first_start(), [newer])
 
+    def test_a_job_with_a_shard_running_on_a_remote_worker_changes_class(self) -> None:
+        manifest = self.home / "two.json"
+        manifest.write_text(json.dumps({"version": 1, "label": "two", "workspace": str(self.home),
+                                        "defaults": {"cores": 3, "writes": []},
+                                        "shards": [{"id": "s1", "cmd": ["true"]}, {"id": "s2", "cmd": ["true"]}]}))
+        rc, out, err = self.q("submit", "--who", "Hector", "--manifest", str(manifest))
+        self.assertEqual(rc, 0, err)
+        jid = out.split()[0]
+        newer = self.submit("Aeneas", "--cores", "3", "--label", "newer")
+        self.store.update_job_state(job_id=jid, state="running", shards=[
+            {"shard_id": "s1", "state": "running", "attempt_host": f"{REMOTE_HOST_PREFIX}w1"}])
+        cfg = QueueConfig(target_cpu=1.0, mem_reserve_gib=0.0)
+
+        def first_start() -> list[tuple[str, str]]:
+            jobs = self.store.list_jobs(queue_name="default", active_only=True)
+            pr = plan(jobs=jobs, running=[], cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0,
+                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts())
+            return [(s.job_id, s.shard_id) for s in pr.starts]
+
+        self.assertEqual(first_start(), [(jid, "s2")])
+        self.assertEqual(self.q("prio", jid, "low", "--who", "Hector")[0], 0)
+        self.assertEqual(self.store.get_job(jid)["prio"], "low")
+        self.assertEqual(first_start(), [(newer, "main")])
+
     def test_high_waits_for_an_architect_and_runs_as_medium(self) -> None:
         jid = self.submit("Hector", "--label", "suite")
         self.assertEqual(self.q("prio", jid, "high", "--who", "Hector")[0], 64)  # no reason
@@ -147,11 +171,6 @@ class TestQueuePrio(unittest.TestCase):
         self.assertEqual(self.q("prio", jid, "low", "--who", "Hector", "--reason", "x")[0], 64)
         self.assertEqual(self.q("prio", "0000-000000-none", "low", "--who", "Hector")[0], 64)
         sid = self.store.get_job(jid)["shards"][0]["shard_id"]
-        self.store.update_job_state(job_id=jid, state="running", shards=[
-            {"shard_id": sid, "state": "running", "attempt_host": f"{REMOTE_HOST_PREFIX}w1"}])
-        rc, _, err = self.q("prio", jid, "low", "--who", "Hector")
-        self.assertEqual(rc, 64)
-        self.assertIn("running on remote workers", err)
         self.store.update_job_state(job_id=jid, state="done", shards=[{"shard_id": sid, "state": "done"}])
         rc, _, err = self.q("prio", jid, "low", "--who", "Hector")
         self.assertEqual(rc, 64)
