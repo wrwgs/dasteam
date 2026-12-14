@@ -5,14 +5,18 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
+from dasteam.queue import dispatcher as dispatcher_mod
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
 from dasteam.platform.metrics import HostMetrics
@@ -1177,7 +1181,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 tick: dict = {}
                 for _ in range(50):  # until the dispatcher sees the shard live (not just launched)
                     tick = disp.tick()
-                    if tick["started"] == 0 and tick["running_shards"] == 1:
+                    if tick["started"] == 0 and len(disp._live_cpu_prev) == 1:
                         break
                     time.sleep(0.1)
                 self.assertEqual((tick["started"], tick["running_shards"]), (0, 1))
@@ -1232,7 +1236,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 # 1st launch -> preempted -> re-queued cleanly (preserving ready_at, no mem_kill alert)
                 for _ in range(50):
                     t = disp.tick()
-                    if t["started"] == 0 and t["running_shards"] == 1:
+                    if t["started"] == 0 and len(disp._live_cpu_prev) == 1:  # seen live, not only launched
                         break
                     time.sleep(0.1)
                 current[0] = squeezed
@@ -1250,7 +1254,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 current[0] = ample
                 for _ in range(50):
                     t = disp.tick()
-                    if t["started"] == 0 and t["running_shards"] == 1:
+                    if t["started"] == 0 and len(disp._live_cpu_prev) == 1:  # seen live, not only launched
                         break
                     time.sleep(0.1)
                 current[0] = squeezed
@@ -1308,7 +1312,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
 
                 for _ in range(50):
                     t = disp.tick()
-                    if t["started"] == 0 and t["running_shards"] == 2:
+                    if t["started"] == 0 and len(disp._live_cpu_prev) == 2:  # seen live, not only launched
                         break
                     time.sleep(0.1)
                 self.assertEqual(t["running_shards"], 2)
@@ -1381,7 +1385,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
 
                 for _ in range(50):
                     t = disp.tick()
-                    if t["started"] == 0 and t["running_shards"] == 1:
+                    if t["started"] == 0 and len(disp._live_cpu_prev) == 1:  # seen live, not only launched
                         break
                     time.sleep(0.1)
                 self.assertEqual(t["running_shards"], 1)
@@ -1585,6 +1589,57 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             hist = store.load_shard_history(queue_name="testq")
             self.assertGreaterEqual(len(hist), 3)
 
+
+    def test_a_cancel_before_the_runner_records_its_command_waits_for_it(self) -> None:
+        # Until its runner records the command's process group in the claim, a launched shard
+        # has nothing the dispatcher can stop: the runner starts the command right after. A
+        # cancel then waits for the claim instead of marking the shard cancelled and leaving
+        # its command to run.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "ws"
+            ws.mkdir()
+            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            cfg.queues["testq"] = qcfg
+            store = LocalStore(cfg)
+            m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [
+                {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"], "cores": 1}]},
+                queue_cfg=qcfg)
+            store.submit_job(job_id="job-c", queue_name="testq", who="Alice", team="default", prio="medium",
+                             label="c", manifest=m)
+            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: ample)  # type: ignore[assignment]
+            slow = root / "slow-runner"  # a runner that has not recorded its command yet
+            slow.write_text("#!/bin/sh\nexec sleep 30\n")
+            slow.chmod(0o755)
+            command: subprocess.Popen[bytes] | None = None
+            disp._acquire_lock()
+            try:
+                with mock.patch.object(dispatcher_mod.sys, "executable", str(slow)):
+                    disp.tick()
+                self.assertEqual(store.get_job("job-c")["shards"][0]["state"], "running")
+                store.request_cancel("job-c")
+                disp.tick()
+                self.assertEqual(store.get_job("job-c")["shards"][0]["state"], "running")  # nothing to stop yet
+                # The runner starts the command and records it, as `run_attempt` does.
+                command = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+                claim_p = disp._attempt_paths("job-c", "s", 1)[1]
+                claim_p.write_text(json.dumps({"child_pid": command.pid, "pgid": command.pid}), encoding="utf-8")
+                disp.tick()
+                self.assertEqual(store.get_job("job-c")["shards"][0]["state"], "cancelled")
+                self.assertIsNotNone(command.wait(timeout=10))  # stopped by the cancel
+            finally:
+                if command is not None and command.poll() is None:
+                    command.kill()
+                    command.wait()
+                for p in list(disp._runner_procs):
+                    p.kill()
+                    p.wait()
+                disp._reap_runners()
+                disp._release_lock()
+                store.close()
 
 if __name__ == "__main__":
     unittest.main()

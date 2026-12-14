@@ -157,15 +157,23 @@ class LocalConfig:
     """Servers agents run outside the queue (e.g. a language server), from `[local]`: their
     process names (`servers`), shown as `local` memory in `dasteam top`. Each server's process
     tree is stopped when it grows past `cap_gib` or uses no CPU for `idle_s` (0 turns either off):
-    by its owner's listener, or by a dispatcher when the owner has none."""
+    by its owner's listener, or by a dispatcher when the owner has none.
+
+    `host_cgroups`: this home owns the host's queue cgroups (`dasteam/work/<queue>`), so its
+    dispatcher and workers may detect and set them up. Only the home's own `config.toml` can
+    say so (never the user config, never the environment): any other home (a test's, a second
+    one) runs its shards without cgroups and never touches the live queue's limits."""
 
     servers: list[str] = field(default_factory=list)
     cap_gib: float = 10.0
     idle_s: float = 1800.0
+    host_cgroups: bool = False
 
 
-def _local_cfg(raw: Any) -> LocalConfig:
+def _local_cfg(raw: Any, home_raw: Any = None) -> LocalConfig:
     lc = LocalConfig()
+    own = home_raw if isinstance(home_raw, dict) else {}
+    lc.host_cgroups = own.get("host_cgroups") is True
     if not isinstance(raw, dict):
         return lc
     if isinstance(raw.get("servers"), list):
@@ -461,7 +469,7 @@ def load_config(
         allow_unsafe_fs=unsafe_flag,
         path_maps=path_maps,
         queues=queues,
-        local=_local_cfg(merged.get("local")),
+        local=_local_cfg(merged.get("local"), home_raw.get("local")),
         scratch_root=_scratch_root(merged.get("scratch")),
         brief_cards=[Path(str(p)).expanduser() for p in ((merged.get("brief") or {}).get("cards") or [])]
         if isinstance(merged.get("brief"), dict) else [],

@@ -21,7 +21,7 @@ from typing import Any, Callable
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
+from dasteam.platform.containment import PosixPgidBackend, UnitStats
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import dispatcher as dispatcher_mod
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
@@ -610,6 +610,27 @@ class TestEveryKind(unittest.TestCase):
             if start_events(h, "E"):
                 break
         self.assertEqual(start_events(h, "E")[-1]["est"]["src"], "model")
+
+    def test_7_b_a_shard_not_seen_yet_holds_its_place(self) -> None:
+        # A local shard whose processes the dispatcher does not see (just claimed, its command not
+        # yet started: a loaded host widens that window) runs until it is declared lost: the
+        # exclusive shard still waits for it.
+        h = self.harness()
+        flag = h.root / "flag"
+        h.submit("j-e", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c",
+                                                           f"import os, time\nwhile not os.path.exists({str(flag)!r}): time.sleep(0.02)\n"],
+                          "cores": 1, "mem_gib": 0.1, "expected_s": 30, "profile": "lng"}])
+        h.local_settled = lambda: True  # type: ignore[method-assign]  # L runs until the flag
+        h.tick()
+        h.submit("j-h", [{"id": "E", "kind": "build", "cmd": [sys.executable, "-c", "pass"], "cores": 1,
+                          "mem_gib": 0.1, "expected_s": 30, "pools": {"exclusive": 1}, "profile": "exc"}])
+        unseen = UnitStats(pids=[], mem_gib=0.0, cpu_s=0.0, alive=False)
+        with mock.patch.object(h.disp.containment, "unit_stats", return_value=unseen):
+            h.tick()
+        self.assertEqual(h.store.get_job("j-e")["shards"][0]["state"], "running")
+        self.assertIn("L", h.plans[-1]["running"])
+        self.assertEqual(h.store.get_job("j-h")["shards"][0]["state"], "ready")
+        flag.write_text("go")
 
     def test_7_c_aged_hold_with_backfill(self) -> None:
         h = self.harness(aging_s=0.0)

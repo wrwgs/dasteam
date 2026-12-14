@@ -20,6 +20,15 @@ from ..util import atomic_write_text, now_ts
 from . import mirror
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
+# The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
+# `shard_env`, the submitter here). They describe that shard alone: a shard never inherits them
+# from the process that runs the queue, which may itself run in a shard (a dispatcher under test
+# in a queued suite) and would otherwise hand its own job, token or worker name down.
+SHARD_ENV = (
+    "QUEUE_ID", "QUEUE_SHARD", "QUEUE_ATTEMPT", "QUEUE_JOBS", "QUEUE_TOKEN", "QUEUE_OUT", "QUEUE_WORKER",
+    "QUEUE_WHO", "VQ_ID", "VQ_SHARD", "VQ_JOBS", "VQ_OUT",
+)
+
 
 class RunSeries:
     """A run's resource use over time, in at most `cap` slots of `interval_s` seconds each.
@@ -160,8 +169,9 @@ def run_gate(argv: list[str]) -> int:
     os.chdir(cwd)
     cmd = _substitute_jobs(spec["cmd"], int(spec.get("cores", 1)))
     # The job is not the agent session that started the dispatcher: what it submits is credited to
-    # the job's submitter (a token from before the spec carried one has none to set).
-    env = without_agent_identity(os.environ)
+    # the job's submitter (a token from before the spec carried one has none to set). The shard's
+    # own queue variables come from its spec only (`SHARD_ENV`).
+    env = {k: v for k, v in without_agent_identity(os.environ).items() if k not in SHARD_ENV}
     if spec.get("who"):
         env["QUEUE_WHO"] = str(spec["who"])
     for k, v in (spec.get("env") or {}).items():

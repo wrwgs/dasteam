@@ -130,6 +130,7 @@ class Dispatcher:
         self.qcfg: QueueConfig = config.queue_config(queue_name)
         self.graph = graph
         self.containment = containment or select_containment_backend(
+            prefer_cgroup=config.local.host_cgroups,
             queue=queue_name,
             mem_limit_gib=self.qcfg.mem_limit_gib,
             mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
@@ -223,6 +224,37 @@ class Dispatcher:
         # Admission control state (`last_tick.busy`, see `_admission`); read from the last tick
         # published before this dispatcher started, so a restart keeps the episode and the counts.
         self._busy: dict[str, Any] | None = None
+        # Per worker, the ids of its restored limits (its state's `limits_restored`) already
+        # logged as events: each stays in its state until the worker sees it acknowledged.
+        self._limits_logged: dict[str, set[str]] = {}
+
+    def _restore_limits(self, now: float) -> None:
+        """Put back the queue's limits that something outside the queue changed
+        (`ContainmentBackend.restore_limits`): one log line and one `limits_restored` event each."""
+        for name, old, new in self.containment.restore_limits():
+            print(f"queue {self.queue_name}: {name} of the queue's cgroup was {old!r}, restored to {new!r}",
+                  file=sys.stderr, flush=True)
+            self.events.event("limits_restored", now, file=name, old=old, new=new)
+
+    def _worker_limits_restored(self, worker_states: dict[str, dict[str, Any]], now: float) -> dict[str, list[str]]:
+        """Log each limit a worker restored (its state's `limits_restored`, by id) as one
+        `limits_restored` event with the worker's name, once, and return the ids to acknowledge
+        to each worker (`ack_limits` of its command), after which it drops them."""
+        acks: dict[str, list[str]] = {}
+        for wname, wstate in worker_states.items():
+            restored = wstate.get("limits_restored") or {}
+            if not isinstance(restored, dict) or not restored:
+                continue
+            logged = self._limits_logged.get(wname, set())
+            for rid, r in restored.items():
+                if rid not in logged and isinstance(r, dict):
+                    self.events.event("limits_restored", now, worker=wname, file=r.get("file"), old=r.get("old"),
+                                      new=r.get("new"))
+            self._limits_logged[wname] = set(restored)
+            acks[wname] = sorted(restored)
+        for wname in [w for w in self._limits_logged if w not in acks]:
+            del self._limits_logged[wname]
+        return acks
 
     def _protected_busy_cores(self, now: float) -> float:
         """Cores used since the last tick by processes the kernel prefers to the shards."""
@@ -1039,6 +1071,7 @@ class Dispatcher:
         self._reap_runners()
         now = now_ts()
         self._write_lease()
+        self._restore_limits(now)
         metrics = self.sampler.sample(0.0)
         # The queue's own CPU and the protected CPU, over the same interval as the host's.
         sample_t = time.monotonic()
@@ -1643,8 +1676,10 @@ class Dispatcher:
                     self._preemptions.pop(key, None)
                     continue
 
-                # Cancel running shard if requested
-                if cancel_all or sid in cancel_shards:
+                # Cancel running shard if requested, once its runner has recorded the command's
+                # process group: before that there is nothing to stop, and the runner starts the
+                # command right after, so the cancel waits for the claim (or the runner's loss).
+                if (cancel_all or sid in cancel_shards) and pid and pgid:
                     self.events.event("cancel", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
                                       ran_s=round(now - float(sh.get("started_at") or now), 1))
                     backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=self.qcfg.reap_grace_s)
@@ -1681,6 +1716,31 @@ class Dispatcher:
                             self._preemptions.pop(key, None)
                         self._live_units.pop(key, None)
                         self._lost_since.pop(key, None)
+                        continue
+                    # Not seen (just claimed, its command not yet started, or between processes):
+                    # until it is declared lost it holds its place, its expected cores and its pools
+                    # (an exclusive shard waits for it), as a remote shard its worker has not yet
+                    # picked up does.
+                    running_views.append(
+                        RunningShardView(
+                            job_id=job["id"],
+                            shard_id=sid,
+                            who=job["who"],
+                            team=job.get("team", "default"),
+                            prio=effective_prio(job),
+                            writes=list(spec.get("writes") or []),
+                            pools=dict(spec.get("pools") or {}),
+                            bound_gib=bound_gib,
+                            typical_gib=typical_gib,
+                            mean_gib=mean_gib,
+                            mem_gib=0.0,
+                            counted_cores=est.cores,
+                            started_at=started_at,
+                            expected_s=est.expected_s,
+                            timeout_s=spec.get("timeout_s"),
+                            idempotent=bool(spec.get("idempotent")),
+                        )
+                    )
                     continue
                 self._lost_since.pop(key, None)
 
@@ -2288,12 +2348,14 @@ class Dispatcher:
         busy = self._admission(
             active_jobs, history, set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
 
+        limit_acks = self._worker_limits_restored(worker_states, now)
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)
         all_cmd_workers = set(worker_states.keys()) | set(prev_cmds.keys()) | set(next_runs.keys()) | set(next_kills.keys()) | set(next_acks.keys())
         for wname in sorted(all_cmd_workers):
             new_run = next_runs.get(wname, {})
             new_kill = sorted(next_kills.get(wname, set()))
             new_ack = sorted(next_acks.get(wname, set()))
+            new_limit_ack = limit_acks.get(wname, [])
             # A worker with host trees removes the trees of jobs not listed (and not running there).
             new_trees = sorted(tree_jobs[wname]) if wname in tree_jobs else None
             pcmd = prev_cmds.get(wname) or {}
@@ -2301,6 +2363,7 @@ class Dispatcher:
                 (pcmd.get("run") or {}) != new_run
                 or sorted(pcmd.get("kill") or []) != new_kill
                 or sorted(pcmd.get("ack_receipts") or []) != new_ack
+                or sorted(pcmd.get("ack_limits") or []) != new_limit_ack
                 or pcmd.get("tree_jobs") != new_trees
             ):
                 new_cmd: dict[str, Any] = {
@@ -2309,6 +2372,7 @@ class Dispatcher:
                     "run": new_run,
                     "kill": new_kill,
                     "ack_receipts": new_ack,
+                    "ack_limits": new_limit_ack,
                 }
                 if new_trees is not None:
                     new_cmd["tree_jobs"] = new_trees
