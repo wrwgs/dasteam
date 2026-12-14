@@ -34,7 +34,8 @@ class ShardQuery:
 @dataclass(frozen=True)
 class ShardNeed:
     """What one shard is expected to need over the next interval: memory (GiB) and CPU (cores)
-    at a typical and a high level, and the time it runs still (s), typical and late."""
+    at a typical and a high level, and the time it runs still (s), typical and late; and the peak
+    memory (GiB) it reaches over the rest of its run, typical and high: what admission plans with."""
 
     mem_gib: float
     mem_hi_gib: float
@@ -42,6 +43,8 @@ class ShardNeed:
     cores_hi: float
     remaining_s: float
     remaining_hi_s: float
+    peak_gib: float
+    peak_hi_gib: float
 
 
 class Predictor(Protocol):
@@ -56,7 +59,8 @@ class Predictor(Protocol):
 class DefaultPredictor:
     """Today's estimates from the measured history, the numbers admission plans with: memory
     at the level a run holds (its measured mean, else its typical peak) up to its reservation,
-    its mean cores, and its expected remaining time. Machine and neighbours do not enter."""
+    its mean cores, its expected remaining time, and as its peak its typical peak and its
+    reservation. Machine and neighbours do not enter."""
 
     name = "default"
 
@@ -75,7 +79,7 @@ class DefaultPredictor:
         exp_s, cores = self.history.shard_estimate(dict(spec))
         rem = expected_remaining_s(max(0.0, q.elapsed_s), exp_s, spec.get("timeout_s"))
         return ShardNeed(mem_gib=level, mem_hi_gib=hi, cores=cores, cores_hi=cores,
-                         remaining_s=rem, remaining_hi_s=rem)
+                         remaining_s=rem, remaining_hi_s=rem, peak_gib=typical, peak_hi_gib=hi)
 
 
 class ModelPredictor:

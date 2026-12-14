@@ -8,17 +8,18 @@ writes, when the shard ends, one line to the shadow log (`eventlog.QueueShadowLo
      "actual": [memory mean, memory peak, CPU, wall s],
      "model": P, "default": P}
 
-where a prediction P is [memory, memory high, CPU, CPU high, remaining s, remaining high s]:
-for the model, `ModelWeights.roll` (memory: the mean of its median over the run and the largest
-of its high quantile; CPU: the means of its median and high quantile; the remaining time at the
-start, median and high); for the default, `DefaultPredictor` at the start (memory at the level
-a run holds and its bound; its mean cores, also as the high value; its expected time, also as
-the high value). `steps` is the weights' training steps. Neither prediction enters `plan()`.
+where a prediction P is [memory, memory high, CPU, CPU high, remaining s, remaining high s,
+peak, peak high]: for the model, `ModelWeights.roll` (memory: the mean of its median over the
+run and the largest of its high quantile; CPU: the means of its median and high quantile; the
+remaining time and the peak memory over the run at the start, median and high); for the
+default, `DefaultPredictor` at the start (memory at the level a run holds and its bound; its
+mean cores, also as the high value; its expected time, also as the high value; its typical peak
+and its bound). `steps` is the weights' training steps. Neither prediction enters `plan()`.
 
 Work, from the construction: at a shard's start one `stat` of the weights file (mapped once per
 version), the model's roll (a token sum for each of the shards running on the machine, one first
-layer of `hidden x inputs` = 48 x 38 products, then 16 points of 48 + 6 x 48), and the default's
-history lookups; at its end one line of about 300 bytes. The predictions wait in a map of at most
+layer of `hidden x inputs` = 48 x 38 products, then 16 points of 48 + 8 x 48), and the default's
+history lookups; at its end one line of about 330 bytes. The predictions wait in a map of at most
 PENDING_MAX shards (a shard that never ends with a receipt is dropped oldest first). The log is
 bounded: SHADOW_ROTATE_BYTES and one previous file.
 """
@@ -63,7 +64,8 @@ class ShadowRecorder:
                 return
             model = weights.roll(tokens, spec.get("profile") or None, neighbours, machine)
             d = DefaultPredictor(history).shard_need(ShardQuery(spec, tuple(tokens), 0.0))
-            default = (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi, d.remaining_s, d.remaining_hi_s)
+            default = (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi, d.remaining_s, d.remaining_hi_s, d.peak_gib,
+                       d.peak_hi_gib)
         except Exception as e:  # never fail a tick over a shadow prediction
             if str(e) != self._failed:
                 print(f"queue: shadow prediction failed: {e!r}", file=sys.stderr, flush=True)
@@ -89,7 +91,7 @@ class ShadowRecorder:
 
 # --- the model's accuracy, scored from the shadow log ----------------------------------------
 
-METRICS = ("mem", "cpu", "rem")  # memory (GiB), CPU (cores), remaining time (s)
+METRICS = ("peak", "cpu", "rem")  # peak memory over the run (GiB), CPU (cores), remaining time (s)
 WINDOWS = (("hour", 3600.0), ("day", 86400.0))
 SCORED_STATES = frozenset({"done", "failed"})
 RECOMPUTE_S = 60.0
@@ -97,20 +99,23 @@ RECOMPUTE_S = 60.0
 
 def score_line(x: Mapping[str, Any]) -> tuple[float, str, tuple[float, ...], tuple[bool, ...]] | None:
     """A shadow line's errors: (t, machine, absolute errors, coverage), errors and coverage as
-    (model memory, CPU, remaining; default memory, CPU, remaining). Memory's error is against
-    the run's mean memory, its coverage whether the peak stayed at or below the high prediction;
-    CPU's against its mean cores, remaining time's against its wall time. None for a line not
-    scored (a cancelled run, or one without its outcome)."""
+    (model peak, CPU, remaining; default peak, CPU, remaining), each error that of the median
+    prediction and each coverage whether the outcome stayed at or below the high one: the peak
+    memory's against the run's peak, CPU's against its mean cores, remaining time's against its
+    wall time. None for a line not scored (a cancelled run, one without its outcome, or one
+    written before the predictions carried the peak, whose memory is another quantity)."""
     try:
         if x.get("state") not in SCORED_STATES:
             return None
-        mean, peak, cpu, wall = (float(v) for v in x["actual"])
+        _, peak, cpu, wall = (float(v) for v in x["actual"])
         errs: list[float] = []
         covs: list[bool] = []
         for name in ("model", "default"):
             p = [float(v) for v in x[name]]
-            errs += [abs(p[0] - mean), abs(p[2] - cpu), abs(p[4] - wall)]
-            covs += [peak <= p[1], cpu <= p[3], wall <= p[5]]
+            if len(p) < 8:
+                return None
+            errs += [abs(p[6] - peak), abs(p[2] - cpu), abs(p[4] - wall)]
+            covs += [peak <= p[7], cpu <= p[3], wall <= p[5]]
         return float(x["t"]), str(x.get("machine") or ""), tuple(errs), tuple(covs)
     except (KeyError, TypeError, ValueError):
         return None
@@ -213,11 +218,11 @@ class ShadowScore:
 
 
 def accuracy_text(win: Mapping[str, Any]) -> str:
-    """One window's scores for one group, model|default: `812 runs: mem 0.21|0.35G ≤hi 87|62% ·
+    """One window's scores for one group, model|default: `812 runs: peak 0.21|0.35G ≤hi 87|62% ·
     cpu 0.30|0.41c 91|40% · left 12|20s 88|55%` (median absolute error; share at or below the
     high prediction)."""
-    unit = {"mem": "G", "cpu": "c", "rem": "s"}
-    label = {"mem": "mem", "cpu": "cpu", "rem": "left"}
+    unit = {"peak": "G", "cpu": "c", "rem": "s"}
+    label = {"peak": "peak", "cpu": "cpu", "rem": "left"}
     parts = []
     for m in METRICS:
         a, b = win["model"][m], win["default"][m]

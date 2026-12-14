@@ -73,11 +73,11 @@ class TestWeightsFile(unittest.TestCase):
 
     def test_planned_sizes(self) -> None:
         d = Dims()
-        self.assertEqual((d.buckets, d.embed, d.hidden, d.outputs, d.inputs), (1024, 16, 48, 6, 38))
+        self.assertEqual((d.buckets, d.embed, d.hidden, d.outputs, d.inputs), (1024, 16, 48, 8, 38))
         self.assertEqual(dict(d.sections())["tokens"], 16384)
-        self.assertEqual(d.param_count, 19638)  # about 20,000 as planned
+        self.assertEqual(d.param_count, 19736)  # about 20,000 as planned (the peak output: 2 x (48 + 1) more)
         write_weights(self.path, d, [0.0] * d.param_count, written_at=NOW, steps=0)
-        self.assertEqual(self.path.stat().st_size, HEADER_SIZE + 4 * 19638)
+        self.assertEqual(self.path.stat().st_size, HEADER_SIZE + 4 * 19736)
 
     def test_forward_pass_follows_the_definition(self) -> None:
         p = _params(TINY, 1)
@@ -96,8 +96,9 @@ class TestWeightsFile(unittest.TestCase):
             pred = w.predict(shards, "mac1")
             for row, raw in zip(pred, w.raw_outputs(shards, "mac1")):
                 vals = [math.expm1(max(0.0, t)) for t in raw]
-                self.assertEqual(row[0:2], (min(vals[0:2]), max(vals[0:2])))
-                self.assertEqual(row[4:6], (min(vals[4:6]), max(vals[4:6])))
+                self.assertEqual(len(row), 8)  # memory, CPU, remaining time, peak over the remaining run
+                for i in range(0, 8, 2):
+                    self.assertEqual(row[i:i + 2], (min(vals[i:i + 2]), max(vals[i:i + 2])))
         finally:
             w.close()
 
@@ -123,6 +124,7 @@ class TestWeightsFile(unittest.TestCase):
         cases = [
             (lambda: self._corrupt(HEADER_SIZE + 40, b"\x7f\x7f"), "bad checksum"),
             (lambda: self._corrupt(8, struct.pack("<I", 1)), "unknown format version 1"),
+            (lambda: self._corrupt(8, struct.pack("<I", 2)), "unknown format version 2"),  # before the peak output
             (lambda: self._corrupt(48, struct.pack("<I", 2)), "unknown flags 0x2"),
             (lambda: self._corrupt(0, b"XXXXXXXX"), "not a weights file"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:-4]), "does not fit"),
@@ -187,7 +189,7 @@ class TestModelPredictorSwitch(unittest.TestCase):
         needs = pred.need([ShardQuery(spec, ("lake", "build"), 30.0), ShardQuery(spec, ("lake", "env"), 0.0)], "mac1")
         want = pred.weights.predict([(("lake", "build"), "lean", 30.0), (("lake", "env"), "lean", 0.0)], "mac1")
         self.assertEqual([tuple(vars(n).values()) for n in needs], want)
-        self.assertIn("model: weights v2 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
+        self.assertIn("model: weights v3 machine-generic, 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
         # a shard is known by its tokens and declared profile, not by its history key
         plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
                  for key in ("verex|lake build", "other|lake build --x")]
@@ -224,9 +226,25 @@ class TestModelPredictorSwitch(unittest.TestCase):
         sw = PredictorSwitch(QueueConfig(name="qm", predictor="model", predictor_per_machine=True), self.path, self.logged.append)
         try:
             self.assertIsInstance(sw.predictor(self.hist, NOW), ModelPredictor)
-            self.assertIn("v2 per machine", sw.status(NOW))
+            self.assertIn("v3 per machine", sw.status(NOW))
         finally:
             sw.close()
+
+
+    def test_weights_from_before_the_peak_output_are_invalid_until_retrained(self) -> None:
+        old = self.path.with_name("old")
+        write_weights(old, TINY, _params(TINY, 8), written_at=NOW, steps=3)
+        raw = bytearray(old.read_bytes())
+        raw[8:12] = struct.pack("<I", 2)  # a version 2 header (six outputs) as the trainer wrote before
+        old.write_bytes(bytes(raw))
+        os.replace(old, self.path)
+        for t in range(3):
+            self.assertIsInstance(self.sw.predictor(self.hist, NOW + t), DefaultPredictor)
+            self.assertIsNone(self.sw.shadow_weights(NOW + t))
+        self.assertEqual(self.logged, ["queue qm: predictor model: default applies (weights invalid: unknown format version 2)",
+                                       "queue qm: shadow predictions not logged (weights invalid: unknown format version 2)"])
+        write_weights(self.path, TINY, _params(TINY, 8), written_at=NOW, steps=4)  # the retrain
+        self.assertIsInstance(self.sw.predictor(self.hist, NOW + 4), ModelPredictor)
 
 
 if __name__ == "__main__":

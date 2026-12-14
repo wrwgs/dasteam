@@ -2,7 +2,8 @@
 
 The model (see the queue model plan): `f(shard, elapsed, machine, neighbours)` gives two
 quantiles each of a shard's memory (GiB), CPU (cores) and remaining time (s) over the next
-interval of its run.
+interval of its run, and of the peak memory (GiB) over the rest of its run: what admission
+plans with.
 
 Inputs, for each shard of a set running together on one machine:
 - shard vector: the sum of the learned vectors of its command's tokens (each token hashed into
@@ -13,8 +14,9 @@ Inputs, for each shard of a set running together on one machine:
   per machine (header flag `FLAG_PER_MACHINE`); a machine-generic model, the default, gives
   every machine the same vector, zero, as a job's memory and CPU do not differ between machines.
 These (`2 * embed + scalars + machine_dim` values) pass one hidden layer (`hidden`, ReLU) to
-`outputs` = 6 values: `log1p` of (memory, CPU, remaining time), each at quantile `q_lo` and
-`q_hi`. Quantiles commute with the monotone `log1p`, so the outputs are the quantiles.
+`outputs` = 8 values: `log1p` of (memory, CPU, remaining time, peak memory over the remaining
+run), each at quantile `q_lo` and `q_hi`. Quantiles commute with the monotone `log1p`, so the
+outputs are the quantiles.
 
 File (little-endian): a `HEADER_SIZE`-byte header (magic, format version, the dimensions,
 flags (`FLAG_PER_MACHINE`), quantile levels, when written, training steps, payload length,
@@ -23,8 +25,8 @@ the parameters as float32 in this order: token table `buckets x embed`, profile 
 `profiles x embed`, machine table `machines x machine_dim` (unused, zero, in a machine-generic
 model), `w1` (`hidden x inputs`, row per
 hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`. The dimensions are read from the header,
-so a resized model is a new file, not a code change. Format version 2 added the flags; a
-version 1 file (written before, per machine) is an unknown version, so the default applies
+so a resized model is a new file, not a code change. Format version 2 added the flags, version
+3 the peak output; a file of an older version is an unknown version, so the default applies
 until the trainer writes a new one. Readers map the file read-only; the
 trainer, its one writer, replaces it whole (`write_weights`: write, fsync, rename).
 """
@@ -42,14 +44,14 @@ from pathlib import Path
 from typing import Sequence
 
 MAGIC = b"DQMODELW"
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 HEADER_SIZE = 128
 # magic, version, header size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
 # outputs, flags, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
 _HEADER = struct.Struct("<8sIIIIIIIIIIIdddQQ32s")
 FLAG_PER_MACHINE = 1  # trained with a vector per machine (else one shared, zero, vector)
 SCALARS = 2  # log1p(elapsed_s), log1p(neighbours): the scalar inputs
-OUTPUTS = 6  # (memory, CPU, remaining time) x (q_lo, q_hi)
+OUTPUTS = 8  # (memory, CPU, remaining time, peak over the remaining run) x (q_lo, q_hi)
 
 
 class WeightsInvalid(Exception):
@@ -237,23 +239,20 @@ class ModelWeights:
         return out
 
     def predict(self, shards: Sequence[tuple[Sequence[str], str | None, float]],
-                machine: str) -> list[tuple[float, float, float, float, float, float]]:
-        """For each shard: (memory GiB, CPU cores, remaining s), each as (q_lo, q_hi) pairs in that
-        order, in their units; a pair is put in order when the network crossed it."""
-        res = []
-        for y in self.raw_outputs(shards, machine):
-            v = [math.expm1(max(0.0, t)) for t in y]
-            res.append((min(v[0], v[1]), max(v[0], v[1]), min(v[2], v[3]), max(v[2], v[3]),
-                        min(v[4], v[5]), max(v[4], v[5])))
-        return res
+                machine: str) -> list[tuple[float, ...]]:
+        """For each shard: (memory GiB, CPU cores, remaining s, peak memory GiB over the remaining
+        run), each as (q_lo, q_hi) pairs in that order, in their units; a pair is put in order when
+        the network crossed it."""
+        return [_pairs([math.expm1(max(0.0, t)) for t in y]) for y in self.raw_outputs(shards, machine)]
 
     def roll(self, tokens: Sequence[str], profile: str | None, neighbours: Sequence[Sequence[str]], machine: str,
-             points: int = 16) -> tuple[float, float, float, float, float, float]:
+             points: int = 16) -> tuple[float, ...]:
         """The model rolled forward over a shard's run from its start, with the shards running
         beside it then (`neighbours`, their token lists) as its neighbours throughout: the
-        remaining time at the start (q_lo, q_hi), and at `points` evenly spaced times over that
-        median remaining time the memory and CPU. Returns (memory: mean of q_lo, max of q_hi;
-        CPU: mean of q_lo, mean of q_hi; remaining time q_lo, q_hi), in their units.
+        remaining time and the peak memory over the run at the start (q_lo, q_hi), and at
+        `points` evenly spaced times over that median remaining time the memory and CPU. Returns
+        (memory: mean of q_lo, max of q_hi; CPU: mean of q_lo, mean of q_hi; remaining time q_lo,
+        q_hi; peak memory q_lo, q_hi), in their units.
 
         Work: a token sum per neighbour and one first layer (`hidden x inputs`); each point
         then only adds the elapsed time's column and takes the second layer (`hidden` +
@@ -281,6 +280,7 @@ class ModelWeights:
 
         first = at(0.0)
         rem_lo, rem_hi = min(first[4], first[5]), max(first[4], first[5])
+        peak_lo, peak_hi = min(first[6], first[7]), max(first[6], first[7])
         k = max(1, points)
         mem_lo = mem_hi = cpu_lo = cpu_hi = 0.0
         for i in range(k):
@@ -289,4 +289,12 @@ class ModelWeights:
             mem_hi = max(mem_hi, y[0], y[1])
             cpu_lo += min(y[2], y[3])
             cpu_hi += max(y[2], y[3])
-        return (mem_lo / k, mem_hi, cpu_lo / k, cpu_hi / k, rem_lo, rem_hi)
+        return (mem_lo / k, mem_hi, cpu_lo / k, cpu_hi / k, rem_lo, rem_hi, peak_lo, peak_hi)
+
+
+def _pairs(v: Sequence[float]) -> tuple[float, ...]:
+    """The outputs `v` (q_lo, q_hi of each quantity) with each pair put in order."""
+    out: list[float] = []
+    for i in range(0, len(v), 2):
+        out += [min(v[i], v[i + 1]), max(v[i], v[i + 1])]
+    return tuple(out)

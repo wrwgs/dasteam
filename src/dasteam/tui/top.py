@@ -333,7 +333,7 @@ def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
 
 
 def _model_text(model: dict[str, Any] | None, now: float, width: int) -> str | None:
-    """`  model: default · weights generic 1,467 steps 3m · last hour 812 runs: mem 0.21|0.35G ≤hi 87|62% · ...`:
+    """`  model: default · weights generic 1,467 steps 3m · last hour 812 runs: peak 0.21|0.35G ≤hi 87|62% · ...`:
     the predictor in force, the weights, and the model's accuracy against the default over the
     last hour (from the shadow log; model|default), cut to the width; None without a shadow log."""
     if not model or not model.get("accuracy"):
