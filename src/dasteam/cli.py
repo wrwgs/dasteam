@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import NoReturn
 
@@ -149,6 +150,31 @@ def build_parser() -> StrictMetaParser:
                      help="with --gc: remove trees unused this long (default: %(default)s)")
     pmr.add_argument("command", nargs=argparse.REMAINDER, help="-- <cmd> [args]")
 
+    # tree (writable per-job trees from the mirror store, and the collection of an artifact cache)
+    ptr = sub.add_parser("tree", help="writable trees of a workspace from the mirror store; artifact cache collection")
+    ptr_sub = ptr.add_subparsers(dest="tree_cmd", required=True)
+    pts = ptr_sub.add_parser(
+        "sync",
+        help="materialize a writable tree of a workspace (hard-linked read-only sources) at a destination",
+        description=(
+            "Snapshot the workspace's content (without "
+            f"{', '.join(sorted(mirror.TREE_EXCLUDE))}) into the mirror store and materialize it at DEST: "
+            "read-only hard links of the sources in writable directories. A DEST already synced from "
+            "the same workspace is reused as it is."
+        ),
+    )
+    pts.add_argument("workspace")
+    pts.add_argument("dest")
+    pts.add_argument("--root", help=f"mirror store (default: ${mirror.ROOT_ENV}); DEST must be on its filesystem")
+    pts.add_argument("--job", help="job id recorded with the tree")
+    ptg = ptr_sub.add_parser(
+        "gc",
+        help="remove artifact-cache files no tree links (link count 1) that were idle for --max-idle-hours",
+    )
+    ptg.add_argument("--cache", action="append", default=[], metavar="DIR", help="artifact cache directory (repeatable)")
+    ptg.add_argument("--max-idle-hours", type=float, default=mirror.DEFAULT_MAX_IDLE_HOURS,
+                     help="remove files idle this long (default: %(default)s)")
+
     # install
     pin = sub.add_parser("install", help="install tools, skills & Stop hooks (supports shared --prefix)")
     pin.add_argument("--prefix", help="shared installation point (<prefix>/{bin,lib,skills}; or $DASTEAM_PREFIX)")
@@ -176,6 +202,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         return run_subagent_hook_cli(args.hook_cmd, args.cli, config)
     if args.cmd == "mirror":  # needs no configuration: it must run wherever a shard runs
         return _run_mirror_cli(args)
+    if args.cmd == "tree":  # likewise
+        return _run_tree_cli(args)
 
     config = load_config(home=args.home, url=args.url)
 
@@ -370,6 +398,37 @@ def _run_mirror_cli(args: argparse.Namespace) -> int:
         print("dasteam: mirror needs --env VAR and -- <cmd> [args]", file=sys.stderr)
         return EX_USAGE
     return mirror.run_mirror(args.env, command, root=root)
+
+
+def _run_tree_cli(args: argparse.Namespace) -> int:
+    if args.tree_cmd == "sync":
+        root = args.root if args.root is not None else os.environ.get(mirror.ROOT_ENV, "")
+        if not root:
+            print(f"dasteam: tree sync needs --root or ${mirror.ROOT_ENV}", file=sys.stderr)
+            return EX_USAGE
+        t0 = time.monotonic()
+        try:
+            rec = mirror.ensure_tree(root, args.workspace, args.dest, job=args.job)
+        except (OSError, mirror.MirrorError) as e:
+            print(f"dasteam: tree sync: {e}", file=sys.stderr)
+            return 1
+        rec["sync_s"] = round(time.monotonic() - t0, 3)
+        if args.json:
+            print(json.dumps(rec))
+        else:
+            how = "reused" if rec["reused"] else "synced"
+            print(f"{os.path.abspath(args.dest)}: snapshot {rec['snapshot']} {how} in {rec['sync_s']:.2f}s")
+        return 0
+    if not args.cache:
+        print("dasteam: tree gc needs --cache DIR", file=sys.stderr)
+        return EX_USAGE
+    res = {d: mirror.collect_cache(d, args.max_idle_hours) for d in args.cache}
+    if args.json:
+        print(json.dumps(res))
+    else:
+        for d, r in res.items():
+            print(f"{d}: files={r['files']} bytes={r['bytes']}")
+    return 0
 
 
 def main() -> None:

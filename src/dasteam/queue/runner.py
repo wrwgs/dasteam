@@ -17,7 +17,11 @@ from ..adapters.base import without_agent_identity
 from ..platform.containment import ContainmentBackend, apply_process_nice, backend_for_unit
 from ..platform.metrics import NfsSampler, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
+from . import mirror
 from .scheduler import TIMEOUT_EXIT
+
+# Exit status of an attempt whose host tree could not be synced (EX_UNAVAILABLE).
+TREE_SYNC_EXIT = 69
 
 
 class RunSeries:
@@ -131,6 +135,18 @@ def run_gate(argv: list[str]) -> int:
     unit = spec.get("unit") or {}
     backend = _backend_from_unit(unit)
     backend.attach_current_process(unit)
+
+    tree = spec.get("tree")
+    if tree:
+        # A shard placed on a host tree: the worker's per-job copy of the workspace, synced by the
+        # job's first shard on this host (inside the attempt, so its time is the shard's).
+        try:
+            rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"))
+        except Exception as e:
+            print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
+            return TREE_SYNC_EXIT
+        print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {'reused' if rec['reused'] else 'synced'}",
+              flush=True)
 
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)

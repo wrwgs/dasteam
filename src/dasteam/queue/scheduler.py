@@ -15,6 +15,10 @@ Core invariants:
 - A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`); one
   admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
 - Priority-aware memory pressure victim selection & per-shard runaway cap
+- Per-host instances: a `per_host` build `B` may also run as an instance `B@H` in worker H's
+  per-job copy of the workspace (its host tree). A shard is eligible on H when its builds are
+  done at home or their instances on H are done; instances start only in a last backfill pass, on
+  their own host, and never decide a job's state
 """
 
 from __future__ import annotations
@@ -27,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import QueueConfig
-from .manifest import write_sets_overlap
+from .manifest import paths_inside, write_sets_overlap
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -40,6 +44,8 @@ def effective_prio(job: dict[str, Any]) -> str:
         return "medium"
     return prio
 TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
+# An instance of build `B` on worker `H` is the shard `B@H` (`@` is in no shard or worker name).
+INSTANCE_SEP = "@"
 MEMORY_KILL_EXIT = 3
 TIMEOUT_EXIT = 124
 # Queue cgroup reclaim rates that, together in one tick, count as reclaim thrash.
@@ -327,6 +333,8 @@ def waiting_core_s(jobs: list[dict[str, Any]], history: History,
             sid = sh["shard_id"]
             if sh["state"] not in ("pending", "ready") or sid in cancel_shards or (job["id"], sid) in started:
                 continue
+            if sh.get("instance_of"):  # optional work on idle cores: never makes the queue busy
+                continue
             exp_s, cores = history.shard_estimate(specs[sid])
             total += exp_s * cores
     return total
@@ -346,17 +354,130 @@ def busy_after(active: bool, waiting_core_h: float, cfg: QueueConfig) -> bool:
 # DAG Advancement & Memory Containment Policy
 # ------------------------------------------------------------------
 
+# ------------------------------------------------------------------
+# Per-host instances of per_host builds
+# ------------------------------------------------------------------
+
+def instance_id(base: str, host: str) -> str:
+    return f"{base}{INSTANCE_SEP}{host}"
+
+
+def instance_host(shard_id: str) -> str:
+    """The worker an instance's shard id names."""
+    return shard_id.rsplit(INSTANCE_SEP, 1)[1]
+
+
+def instance_spec(base: dict[str, Any], host: str) -> dict[str, Any]:
+    """The spec of the instance of the per_host build `base` on worker `host`: the same command,
+    run in that worker's host tree, after the instances of `base`'s prerequisites on the same host.
+    Its outputs land in its own per-job tree, so it writes nothing of the shared filesystem
+    (`writes` empty: it never conflicts). It learns its resources apart from the home build (its
+    keys carry ` @host`): a warm build on another host is another command for the history."""
+    spec = dict(base)
+    spec.update(
+        id=instance_id(base["id"], host),
+        instance_of=base["id"],
+        host=host,
+        after=[instance_id(a, host) for a in base.get("after") or []],
+        writes=[],
+        tree_writes=list(base.get("writes") or []),
+        always=False,
+        remote=True,
+        key_exact=f"{base['key_exact']} @host",
+        key_family=f"{base['key_family']} @host",
+        label=f"{base.get('label') or base['id']}{INSTANCE_SEP}{host}",
+    )
+    return spec
+
+
+def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Each of the job's shards by id: the manifest's, and the specs of its instance rows."""
+    specs = {s["id"]: s for s in job["manifest"]["shards"]}
+    for sh in job["shards"]:
+        base = sh.get("instance_of")
+        if base and base in specs:
+            specs[sh["shard_id"]] = instance_spec(specs[base], instance_host(sh["shard_id"]))
+    return specs
+
+
+def host_tree_users(manifest: dict[str, Any]) -> dict[str, tuple[frozenset[str], frozenset[str]]]:
+    """The shards that may run in a host tree, each with (its per_host ancestors, its other direct
+    prerequisites). A shard may when it is not per_host itself, does not refuse host trees
+    (`host_tree`), has a per_host ancestor, and no other ancestor is a build writing into the
+    workspace (that build's outputs are not in a host tree)."""
+    shards = manifest.get("shards") or []
+    if not any(s.get("per_host") for s in shards):
+        return {}
+    specs = {s["id"]: s for s in shards}
+    ws = str(manifest.get("workspace") or "")
+    ancestors: dict[str, set[str]] = {}
+    for s in shards:  # topological order
+        anc: set[str] = set()
+        for d in s.get("after") or []:
+            anc.add(d)
+            anc |= ancestors.get(d, set())
+        ancestors[s["id"]] = anc
+    users: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+    for s in shards:
+        if s.get("per_host") or not s.get("host_tree", True):
+            continue
+        anc = ancestors[s["id"]]
+        per_host = frozenset(a for a in anc if specs[a].get("per_host"))
+        if not per_host:
+            continue
+        if any(specs[a].get("kind") == "build" and not specs[a].get("per_host")
+               and any(paths_inside(w, ws) for w in specs[a].get("writes") or []) for a in anc):
+            continue
+        users[s["id"]] = (per_host, frozenset(d for d in s.get("after") or [] if not specs[d].get("per_host")))
+    return users
+
+
+def host_tree_hosts(
+    job: dict[str, Any], users: dict[str, tuple[frozenset[str], frozenset[str]]] | None = None
+) -> dict[str, tuple[frozenset[str], float]]:
+    """Per-host readiness: for each shard that may run in a host tree (`host_tree_users`) whose
+    other prerequisites are done, the workers on which every per_host build it depends on has a
+    done instance, with the time the last of them ended. On such a worker it may run in the host
+    tree whatever the home builds' states."""
+    users = host_tree_users(job["manifest"]) if users is None else users
+    if not users:
+        return {}
+    rows = {s["shard_id"]: s for s in job["shards"]}
+    done: dict[str, dict[str, float]] = {}  # build -> {host: ended_at} of its done instances
+    for s in job["shards"]:
+        if s.get("instance_of") and s["state"] == "done":
+            done.setdefault(s["instance_of"], {})[instance_host(s["shard_id"])] = float(s.get("ended_at") or 0.0)
+    out: dict[str, tuple[frozenset[str], float]] = {}
+    for sid, (per_host, other) in users.items():
+        if any((rows.get(d) or {}).get("state") != "done" for d in other):
+            continue
+        hosts: set[str] | None = None
+        for b in per_host:
+            on = set(done.get(b, {}))
+            hosts = on if hosts is None else hosts & on
+            if not hosts:
+                break
+        if hosts:
+            ended = [done[b][h] for b in per_host for h in hosts]
+            ended += [float((rows.get(d) or {}).get("ended_at") or 0.0) for d in other]
+            out[sid] = (frozenset(hosts), max(ended, default=0.0))
+    return out
+
+
 def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
-    """Advance pending shards to ready or skipped based on prerequisite states. Returns shard updates."""
-    spec_by_id = {s["id"]: s for s in job["manifest"]["shards"]}
+    """Advance pending shards to ready or skipped based on prerequisite states. Returns shard
+    updates. An instance's prerequisites are the instances of its build's prerequisites."""
+    spec_by_id = shard_specs(job)
     st_by_id = {s["shard_id"]: s for s in job["shards"]}
     updates: list[dict[str, Any]] = []
 
     for sid, sh in st_by_id.items():
-        if sh["state"] != "pending":
+        if sh["state"] != "pending" or sid not in spec_by_id:
             continue
         spec = spec_by_id[sid]
         deps = spec.get("after") or []
+        if any(d not in st_by_id for d in deps):  # an instance whose prerequisite has no instance there
+            continue
         dep_states = [st_by_id[d]["state"] for d in deps]
         if not all(s in TERMINAL_SHARD_STATES for s in dep_states):
             continue
@@ -373,8 +494,9 @@ def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
 
 
 def job_terminal_state(job: dict[str, Any]) -> str | None:
-    """Return terminal job state if all shards are terminal, else None."""
-    states = [s["state"] for s in job["shards"]]
+    """Return terminal job state if all shards are terminal, else None. Instances do not count:
+    only the manifest's own shards decide a job's state."""
+    states = [s["state"] for s in job["shards"] if not s.get("instance_of")]
     if not all(s in TERMINAL_SHARD_STATES for s in states):
         return None
     if any(s == "failed" for s in states):
@@ -574,6 +696,16 @@ class CandidateShard:
     typical_gib: float = 0.0
     worker: str | None = None
     mean_gib: float | None = None  # measured time-averaged memory of this command, if known
+    # The workers it may start on (None: any eligible one): an instance's own host, or the hosts
+    # whose trees let a shard not yet ready at home start (per-host readiness).
+    hosts: frozenset[str] | None = None
+    # The workers on which it runs in the host tree (its builds' instances are done there).
+    tree_hosts: frozenset[str] = frozenset()
+    tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
+
+    @property
+    def instance(self) -> bool:
+        return bool(self.spec.get("instance_of"))
 
     @property
     def mem_item(self) -> tuple[float, ...]:
@@ -808,8 +940,12 @@ class _WorkerState:
     starts: int = 0
 
     def eligible(self, cand: CandidateShard) -> bool:
+        if cand.hosts is not None and self.name not in cand.hosts:
+            return False
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
             return False
+        if cand.instance:  # pinned to its host, where it writes only its own tree
+            return True
         if not self.is_local and cand.spec.get("remote") is False:
             return False
         if self.accepts_any:
@@ -942,12 +1078,27 @@ def plan(
                 if sh["state"] == "ready":
                     res.blocked_reasons[(job["id"], sh["shard_id"])] = "hold"
             continue
-        spec_by_id = {s["id"]: s for s in job["manifest"]["shards"]}
+        spec_by_id = shard_specs(job)
         cancel_shards = set(job.get("cancel_shards") or [])
+        by_host = host_tree_hosts(job)
         for sh in job["shards"]:
-            if sh["state"] != "ready" or sh["shard_id"] in cancel_shards:
+            sid = sh["shard_id"]
+            if sid in cancel_shards or sid not in spec_by_id:
                 continue
-            spec = spec_by_id[sh["shard_id"]]
+            spec = spec_by_id[sid]
+            tree_hosts, host_ready_at = by_host.get(sid, (frozenset(), 0.0))
+            if spec.get("instance_of"):
+                hosts: frozenset[str] | None = frozenset({spec["host"]})
+                tree_hosts = hosts
+            else:
+                hosts = None
+            if sh["state"] == "ready":
+                ready_at = float(sh.get("ready_at") or job["created_at"])
+            elif sh["state"] == "pending" and tree_hosts and not spec.get("instance_of"):
+                hosts = tree_hosts  # not ready at home: only where its builds' instances are done
+                ready_at = host_ready_at or float(job["created_at"])
+            else:
+                continue
             if job.get("approval") == "pending" and (
                     job.get("busy_admission") == "admitted" or (spec.get("pools") or {}).get("exclusive", 0) > 0):
                 # An architect decides: on exclusive shards, and on every shard of a job admitted
@@ -964,17 +1115,22 @@ def plan(
                     team=job.get("team", "default"),
                     prio=effective_prio(job),
                     spec=spec,
-                    ready_at=float(sh.get("ready_at") or job["created_at"]),
+                    ready_at=ready_at,
                     bound_gib=bound,
                     typical_gib=typical,
                     peak_gib=history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0],
                     mean_gib=history.mem_mean_gib(spec["key_exact"], spec["key_family"]),
                     need_cores=need_cores,
                     expected_s=exp_s,
+                    hosts=hosts,
+                    tree_hosts=tree_hosts,
                 )
             )
 
-    if not candidates:
+    # Instances are placed apart, in the last pass (below)
+    inst_cands = [c for c in candidates if c.instance]
+    candidates = [c for c in candidates if not c.instance]
+    if not candidates and not inst_cands:
         return res
 
     # Exclusive drain: an approved exclusive shard runs only on an empty host, so while one waits
@@ -1120,6 +1276,7 @@ def plan(
     def _commit(c: CandidateShard, w: _WorkerState) -> None:
         nonlocal running_count
         c.worker = w.name
+        c.tree = "host" if (w.name is not None and w.name in c.tree_hosts) else "home"
         res.starts.append(c)
         w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
         w.active_mem_items.append(c.mem_item)
@@ -1240,6 +1397,26 @@ def plan(
             break
         _commit(picked[0], picked[1])
         remaining = [c for c in remaining if (c.job_id, c.shard_id) != (picked[0].job_id, picked[0].shard_id)]
+
+    # Last pass: instances, each on its own host, and only on a host no other candidate could use
+    # this tick. A shard still waiting that may run there wants its cores (or its starts), so an
+    # instance never takes a core a ready shard wants; a host without spare capacity starts none.
+    placed = {(c.job_id, c.shard_id) for c in res.starts}
+    waiting = [c for c in candidates if (c.job_id, c.shard_id) not in placed]
+    for c in sorted(inst_cands, key=lambda c: (PRIO_RANK[c.prio], c.ready_at, c.job_id, c.shard_id)):
+        key = (c.job_id, c.shard_id)
+        if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:
+            res.blocked_reasons[key] = "jobcap"
+            continue
+        hosts = [w for w in worker_states if w.eligible(c)]
+        if any(_usable(w, u) for w in hosts for u in waiting):
+            res.blocked_reasons[key] = "backfill"
+            continue
+        chosen, why = _pick_worker(c)
+        if chosen is None:
+            res.blocked_reasons[key] = why or "no-worker"
+            continue
+        _commit(c, chosen)
 
     return res
 

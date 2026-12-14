@@ -30,6 +30,7 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
+from . import mirror
 from .queue_cpu import QueueCpuMeter
 from .scheduler import MEMORY_KILL_EXIT, memory_short, reclaim_thrashing
 
@@ -51,6 +52,20 @@ def worker_state_key(name: str) -> str:
 
 def worker_cmd_key(name: str) -> str:
     return f"worker:{name}:cmd"
+
+
+def rewrite_run_spec(spec: dict[str, Any], workspace: str, tree: str) -> dict[str, Any]:
+    """`spec` for a run in the host tree `tree`: the workspace prefix replaced by the tree's path
+    (at path boundaries, `mirror.rewrite_prefix`) in its `cwd`, its env values and its command."""
+    def rw(v: str) -> str:
+        return mirror.rewrite_prefix(v, workspace, tree)
+
+    out = dict(spec)
+    out["cwd"] = rw(str(spec.get("cwd") or ""))
+    out["env"] = {str(k): rw(str(v)) for k, v in (spec.get("env") or {}).items()}
+    cmd = spec.get("cmd")
+    out["cmd"] = rw(cmd) if isinstance(cmd, str) else [rw(str(c)) for c in cmd or []]
+    return out
 
 
 def _read_log_tail(path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> str:
@@ -82,6 +97,9 @@ class QueueWorker:
         containment: ContainmentBackend | None = None,
         work_home: Path | None = None,
         stop_shards_on_exit: bool = False,
+        host_trees: str | Path | None = None,
+        mirror_root: str | None = None,
+        cache_dirs: list[str] | None = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -101,6 +119,19 @@ class QueueWorker:
         self.attempts_dir = self.work_home / "worker-attempts" / queue_name / self.name
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
         self.stop_shards_on_exit = stop_shards_on_exit
+        # Host trees: per-job copies of workspaces on this host's local disk, synced from the
+        # mirror store (`mirror_root`, on the same filesystem), where shards placed on a host tree
+        # run; `cache_dirs`: artifact caches on that volume, collected by the mirror's rule.
+        self.host_trees = Path(os.path.abspath(os.path.expanduser(str(host_trees)))) if host_trees else None
+        root = mirror_root if mirror_root is not None else os.environ.get(mirror.ROOT_ENV, "")
+        self.mirror_root = root or None
+        if self.host_trees is not None:
+            if not self.mirror_root:
+                raise UsageError(f"--host-trees needs a mirror store (--mirror-root or ${mirror.ROOT_ENV})")
+            self.host_trees.mkdir(parents=True, exist_ok=True)
+        self.cache_dirs = [str(d) for d in (cache_dirs or [])]
+        self._gc_thread: threading.Thread | None = None
+        self._gc_at = 0.0
 
         self.sampler = HostSampler()
         self.nfs_sampler = NfsSampler()
@@ -226,7 +257,23 @@ class QueueWorker:
         token_p, claim_p, receipt_p, wreceipt_p, local_log_p, local_out_dir = self._local_attempt_paths(
             job_id, shard_id, attempt_n, token
         )
-        if not Path(cwd).is_dir():
+        tree: dict[str, Any] | None = None
+        if spec.get("tree") == "host":
+            workspace = str(spec.get("workspace") or "")
+            if self.host_trees is None or not workspace:
+                why = "this worker has no host trees" if self.host_trees is None else "the run names no workspace"
+                self._receipts[token] = {
+                    "token": token, "exit_code": 127, "timed_out": False, "unit_oom": False, "oom_killed": False,
+                    "wall_s": 0.01, "peak_gib": 0.0, "cpu_s": 0.0, "ended_at": now,
+                    "log_tail": f"queue worker {self.name}: cannot run on a host tree: {why}\n",
+                }
+                self._done_tokens.add(token)
+                return
+            tree_path = str(mirror.job_tree_path(self.host_trees, job_id, workspace))
+            spec = rewrite_run_spec(spec, workspace, tree_path)
+            cwd = str(spec.get("cwd") or tree_path)
+            tree = {"root": self.mirror_root, "workspace": workspace, "path": tree_path, "job": job_id}
+        if tree is None and not Path(cwd).is_dir():
             self._receipts[token] = {
                 "token": token,
                 "exit_code": 127,
@@ -296,6 +343,8 @@ class QueueWorker:
             "log_path": str(log_p),
             "unit": unit,
         }
+        if tree is not None:
+            token_payload["tree"] = tree
         atomic_write_text(token_p, json.dumps(token_payload))
 
         spawn_env = dict(os.environ)
@@ -335,6 +384,7 @@ class QueueWorker:
             "started_at": now,
             "pid": None,
             "pgid": None,
+            "tree_path": tree["path"] if tree is not None else None,
         }
 
     def _kill_unit_entry(self, entry: dict[str, Any], *, grace_s: float | None = None) -> None:
@@ -420,6 +470,7 @@ class QueueWorker:
                     "started_at": started_at,
                     "pid": pid,
                     "pgid": pgid,
+                    "tree_path": (data.get("tree") or {}).get("path"),
                 }
             elif claim_p.is_file():
                 # Old dead claim without receipt: prevent re-spawn on stale cmd
@@ -469,6 +520,10 @@ class QueueWorker:
             self._receipts.pop(tok, None)
             self._unlink_quiet(self._receipt_files.pop(tok, []))
 
+        if self.host_trees is not None and "tree_jobs" in cmd:
+            self._remove_job_trees(set(cmd.get("tree_jobs") or []))
+        self._collect_host_volume(now)
+
         # 2. Reconcile running units: claims, receipts, runaway caps, live telemetry
         units_pub: dict[str, dict[str, Any]] = {}
         queue_ema_cores = 0.0  # the running units' CPU EMAs summed
@@ -502,6 +557,8 @@ class QueueWorker:
                 be.cleanup_unit(unit)
                 if not entry.get("shared_io"):
                     rec["log_tail"] = _read_log_tail(log_p)
+                if entry.get("tree_path"):
+                    rec["snapshot"] = (mirror.tree_record(entry["tree_path"]) or {}).get("snapshot")
                 self._receipts[tok] = rec
                 self._receipt_files[tok] = [
                     Path(entry["token_path"]),
@@ -751,8 +808,57 @@ class QueueWorker:
         }
         if nfs is not None:
             state["nfs"] = nfs
+        if self.host_trees is not None:
+            state["host_trees"] = str(self.host_trees)
+            state["trees"] = self._tree_snapshots()
         self.store.set_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name), value=state)
         return state
+
+    def _remove_job_trees(self, keep_jobs: set[str]) -> None:
+        """Remove the host trees of the jobs the dispatcher no longer lists (`tree_jobs`: their
+        jobs ended), unless a unit of the job still runs here."""
+        assert self.host_trees is not None
+        keep = {mirror.job_trees_dir(self.host_trees, j).name for j in keep_jobs}
+        keep |= {mirror.job_trees_dir(self.host_trees, str(e["job_id"])).name for e in self._units.values()}
+        for d in sorted(self.host_trees.iterdir()):
+            if d.name in keep or d.name.startswith(".") or not d.is_dir() or d.is_symlink():
+                continue
+            try:
+                mirror.remove_tree(d)
+            except OSError as e:
+                print(f"queue worker {self.name}: cannot remove host tree {d}: {e}", file=sys.stderr, flush=True)
+
+    def _tree_snapshots(self) -> dict[str, str]:
+        """The snapshot of each job's synced host tree, by job id (for the dispatcher's `start` events)."""
+        out: dict[str, str] = {}
+        assert self.host_trees is not None
+        for marker in sorted(self.host_trees.glob("*/*.json")):
+            rec = mirror.tree_record(marker.with_suffix(""))
+            if rec and rec.get("job") and rec.get("snapshot"):
+                out[str(rec["job"])] = str(rec["snapshot"])
+        return out
+
+    def _collect_host_volume(self, now: float) -> None:
+        """Every `mirror.GC_EVERY_S`, collect the mirror store and the artifact caches in the
+        background (the heartbeat does not wait for it)."""
+        if self.host_trees is None or now - self._gc_at < mirror.GC_EVERY_S:
+            return
+        if self._gc_thread is not None and self._gc_thread.is_alive():
+            return
+        self._gc_at = now
+        root, caches = self.mirror_root, list(self.cache_dirs)
+
+        def _collect() -> None:
+            try:
+                if root:
+                    mirror.MirrorStore(root).collect(wait=False)
+                for d in caches:
+                    mirror.collect_cache(d)
+            except Exception as e:
+                print(f"queue worker {self.name}: collection failed: {e}", file=sys.stderr, flush=True)
+
+        self._gc_thread = threading.Thread(target=_collect, name=f"worker-gc-{self.name}", daemon=True)
+        self._gc_thread.start()
 
     def _start_sse_watcher(self) -> None:
         if not isinstance(self.store, RemoteStore):

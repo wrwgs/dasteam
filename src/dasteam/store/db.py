@@ -38,7 +38,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 25
+SCHEMA_VERSION = 26
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -135,6 +135,8 @@ CREATE TABLE IF NOT EXISTS shards (
     attempt_pid INTEGER,
     attempt_pgid INTEGER,
     attempt_host TEXT,
+    instance_of TEXT,
+    tree        TEXT,
     PRIMARY KEY (job_id, shard_id)
 );
 
@@ -624,7 +626,10 @@ class LocalStore:
         adds `sessions.effort` and `sessions.level` (a session's reasoning effort and declared level),
         free slots by level (`sessions.free_levels`, `sessions.slot_limits`, `sessions.slot_level`,
         `status_history.free_levels`); a plain count stored before is dropped, its level unknown,
-        with one notice to its member (`_drop_plain_free`); and `tasks.level` (`msg task add --level`).
+        with one notice to its member (`_drop_plain_free`); and `tasks.level` (`msg task add --level`);
+        version 26 adds `shards.instance_of` (an instance `B@H` of the per_host build `B` on worker
+        `H`; null for a manifest's own shards) and `shards.tree` (the tree an attempt runs in:
+        `home`, the workspace, or `host`, a worker's per-job copy; null before it starts).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -701,6 +706,10 @@ class LocalStore:
             hookcols = {r[1] for r in conn.execute("PRAGMA table_info(stop_hook_state)").fetchall()}
             if "gave_up_ids" not in hookcols:  # version 23
                 conn.execute("ALTER TABLE stop_hook_state ADD COLUMN gave_up_ids TEXT")
+            shcols = {r[1] for r in conn.execute("PRAGMA table_info(shards)").fetchall()}
+            if "instance_of" not in shcols:  # version 26
+                conn.execute("ALTER TABLE shards ADD COLUMN instance_of TEXT")
+                conn.execute("ALTER TABLE shards ADD COLUMN tree TEXT")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -4197,6 +4206,23 @@ class LocalStore:
         joined = self._joined(conn, by_key, team)
         return bool(joined and joined["role"] in STAFFING_ROLES)
 
+    def add_instance_shards(self, *, job_id: str, instances: list[dict[str, Any]]) -> list[str]:
+        """Add instance rows (`shard_id` `B@H`, `instance_of` `B`) to a queued or running job,
+        `pending`; returns the ids added (one that exists already is left as it is)."""
+        added: list[str] = []
+        with self._tx(write=True) as conn:
+            row = conn.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if not row or row["state"] not in ("queued", "running"):
+                return added
+            for inst in instances:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO shards(job_id, shard_id, state, instance_of) VALUES (?, ?, 'pending', ?)",
+                    (job_id, str(inst["shard_id"]), str(inst["instance_of"])),
+                )
+                if cur.rowcount:
+                    added.append(str(inst["shard_id"]))
+        return added
+
     def update_job_state(
         self,
         *,
@@ -4245,6 +4271,7 @@ class LocalStore:
                     "attempt_pid",
                     "attempt_pgid",
                     "attempt_host",
+                    "tree",
                 ):
                     if col in sh:
                         sh_sets.append(f"{col} = ?")
