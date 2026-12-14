@@ -34,6 +34,9 @@ which holds the runs of the last CAL_WINDOW_S seconds (about 2,300 runs an hour 
 12-13). The window is read back from the log once, at its first use after the dispatcher starts
 (at most SHADOW_ROTATE_BYTES and one previous file, its lines of the last CAL_WINDOW_S seconds
 kept).
+The predictions made at a shard's start are recorded in its `start` event (`shadow`: `steps`,
+`model`, `raw`, `default`), so a restarted dispatcher reads them back (`Dispatcher._open_run_store`)
+and still writes the line of a shard that ends after the restart.
 The predictions wait in a map of at most PENDING_MAX shards (a shard that never ends with a
 receipt is dropped oldest first). The log is bounded: SHADOW_ROTATE_BYTES and one previous file.
 """
@@ -71,14 +74,17 @@ class ShadowRecorder:
                                                    list[float | None]]] = {}
         self._failed: str | None = None
 
-    def start(self, key: tuple[str, str], attempt: int, machine: str, spec: Mapping[str, Any],
-              tokens: Sequence[str], neighbours: Sequence[Sequence[str]], history: History, now: float) -> None:
+    def predict(self, machine: str, spec: Mapping[str, Any], tokens: Sequence[str],
+                neighbours: Sequence[Sequence[str]], history: History, now: float) -> dict[str, Any] | None:
+        """The shadow's predictions for a shard about to start on `machine` beside `neighbours`, as
+        its `start` event records them (`shadow`: `steps`, `model`, `raw`, `default`); None when
+        the shadow is off, without valid weights, or when the prediction fails (said once)."""
         if not self.cfg.predictor_shadow:
-            return
+            return None
         try:
             weights = self.switch.shadow_weights(now)
             if weights is None:
-                return
+                return None
             raw = weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
                                default_estimate(history, spec))
             model = self.calibrator.apply(raw, now)
@@ -89,10 +95,20 @@ class ShadowRecorder:
             if str(e) != self._failed:
                 print(f"queue: shadow prediction failed: {e!r}", file=sys.stderr, flush=True)
             self._failed = str(e)
+            return None
+        return {"steps": weights.steps, "model": [_r(v) for v in model], "raw": [_r(v) for v in raw],
+                "default": [_r(v) for v in default]}
+
+    def hold(self, key: tuple[str, str], attempt: int, machine: str, pred: Mapping[str, Any]) -> None:
+        """Keep `pred` (`predict`'s, or a `start` event's `shadow` read back after a restart) for
+        the shard's attempt on `machine` until it ends."""
+        try:
+            entry = (int(attempt), str(machine), int(pred["steps"]), [_r(v) for v in pred["model"]],
+                     [_r(v) for v in pred["raw"]], [_r(v) for v in pred["default"]])
+        except (KeyError, TypeError, ValueError):
             return
         self._pending.pop(key, None)
-        self._pending[key] = (attempt, machine, weights.steps, [_r(v) for v in model], [_r(v) for v in raw],
-                              [_r(v) for v in default])
+        self._pending[key] = entry
         while len(self._pending) > PENDING_MAX:
             del self._pending[next(iter(self._pending))]
 

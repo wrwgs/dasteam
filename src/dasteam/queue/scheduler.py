@@ -646,6 +646,52 @@ def expected_remaining_s(elapsed_s: float, expected_s: float, timeout_s: float |
     return max(5.0, total - elapsed_s)
 
 
+@dataclass(frozen=True)
+class PlanEstimate:
+    """What the scheduler plans a shard with, from the queue's predictor (`Predictor.plan_estimate`):
+    its typical and reserved (`bound_gib`) peak memory, the memory it holds averaged over its run
+    (None: unknown), its cores and its expected seconds; `src` names the source (`default`,
+    `model`, or `default (<why the model does not apply>)`) and `raw` is the model's raw roll
+    (`ModelWeights.roll`) it was made from, None for the default. A running shard keeps the one
+    made at its start (`Dispatcher._start_est`)."""
+
+    typical_gib: float
+    bound_gib: float
+    mean_gib: float | None
+    cores: float
+    expected_s: float
+    src: str = "default"
+    raw: tuple[float, ...] | None = None
+
+    def to_event(self) -> dict[str, Any]:
+        """As the `start` event's `est` records it."""
+        return {"src": self.src, "typical": self.typical_gib, "bound": self.bound_gib, "mean": self.mean_gib,
+                "cores": self.cores, "expected_s": self.expected_s,
+                "raw": None if self.raw is None else list(self.raw)}
+
+    @classmethod
+    def from_event(cls, est: Any) -> PlanEstimate | None:
+        """The estimate a `start` event's `est` recorded, None for one that does not parse."""
+        try:
+            mean, raw = est.get("mean"), est.get("raw")
+            return cls(typical_gib=float(est["typical"]), bound_gib=float(est["bound"]),
+                       mean_gib=None if mean is None else float(mean), cores=float(est["cores"]),
+                       expected_s=float(est["expected_s"]), src=str(est.get("src") or "default"),
+                       raw=None if raw is None else tuple(float(v) for v in raw))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+
+
+def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimate:
+    """The default predictor's plan estimate: the History lookups the scheduler has always planned
+    with (`shard_mem_profile_gib`, `mem_mean_gib`, `shard_estimate`)."""
+    typical, bound, _ = history.shard_mem_profile_gib(spec)
+    exp_s, cores = history.shard_estimate(spec)
+    return PlanEstimate(typical_gib=typical, bound_gib=bound,
+                        mean_gib=history.mem_mean_gib(spec["key_exact"], spec["key_family"]),
+                        cores=cores, expected_s=exp_s)
+
+
 @dataclass
 class RunningShardView:
     job_id: str
@@ -706,6 +752,7 @@ class CandidateShard:
     # A shard that may run in a host tree: on a remote worker only in that worker's tree.
     host_tree_user: bool = False
     tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
+    est: PlanEstimate | None = None  # the estimate its fields hold, which its start records
 
     @property
     def instance(self) -> bool:
@@ -715,6 +762,13 @@ class CandidateShard:
     def mem_item(self) -> tuple[float, ...]:
         """This shard, not yet started, for `committed_mem_gib`."""
         return (0.0, self.typical_gib, self.bound_gib, self.mean_gib)
+
+    def start_estimate(self, bound_gib: float) -> PlanEstimate:
+        """The estimate it starts with: its fields, reserving `bound_gib`, from the source of `est`."""
+        return PlanEstimate(typical_gib=self.typical_gib, bound_gib=bound_gib, mean_gib=self.mean_gib,
+                            cores=self.need_cores, expected_s=self.expected_s,
+                            src=self.est.src if self.est is not None else "default",
+                            raw=self.est.raw if self.est is not None else None)
 
 
 @dataclass
@@ -1110,8 +1164,7 @@ def plan(
                 # only because it asked for high while the queue was busy.
                 res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"
                 continue
-            typical, bound, _ = history.shard_mem_profile_gib(spec)
-            exp_s, need_cores = history.shard_estimate(spec)
+            est = default_plan_estimate(history, spec)
             candidates.append(
                 CandidateShard(
                     job_id=job["id"],
@@ -1121,12 +1174,13 @@ def plan(
                     prio=effective_prio(job),
                     spec=spec,
                     ready_at=ready_at,
-                    bound_gib=bound,
-                    typical_gib=typical,
+                    bound_gib=est.bound_gib,
+                    typical_gib=est.typical_gib,
                     peak_gib=history.mem_peak_gib(spec["key_exact"], spec["key_family"])[0],
-                    mean_gib=history.mem_mean_gib(spec["key_exact"], spec["key_family"]),
-                    need_cores=need_cores,
-                    expected_s=exp_s,
+                    mean_gib=est.mean_gib,
+                    need_cores=est.cores,
+                    expected_s=est.expected_s,
+                    est=est,
                     hosts=hosts,
                     tree_hosts=tree_hosts,
                     host_tree_user=sid in users,
