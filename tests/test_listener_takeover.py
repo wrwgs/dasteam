@@ -85,8 +85,9 @@ class TestQueuedWait(ListenerCase):
         a = self.start_wait("a", out)
         first = until(lambda: self.listeners(), "the first wait to listen")
         b = self.start_wait("b", out)
-        until(lambda: self.waiters(), "the second wait to queue")
-        self.assertIn("b-queued", out)  # told once, with the live listener
+        # Its place is visible (the waiter row) before its thread is told: wait for the telling.
+        until(lambda: "b-queued" in out, "the second wait to be told it queued")
+        self.assertEqual(len(self.waiters()), 1)  # told once, with the live listener
         self.assertEqual(out["b-queued"]["listener_id"], first[0])
         self.assertTrue(b.is_alive())
         self.assertEqual(self.listeners(), first)  # the queued wait is not a listener
