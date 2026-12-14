@@ -219,6 +219,7 @@ def _queue_behind(
     topics: list[str],
     mode: str,
     session_id: str | None,
+    joined: bool,
     listener_id: str,
     host: str,
     pid: int,
@@ -234,9 +235,8 @@ def _queue_behind(
     result))` when the wait ends first: the timeout (2), an orphaned process or a removed session
     (3), the queue taken by another waiter (4), a signal (130). Wakes like the wait for mail: the
     store is read when it changed (a released listener changes it), and at the heartbeat interval,
-    which also finds a listener that died without releasing and keeps the queue place alive."""
-    sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
-    joined = sess is not None and sess.get("state") == "active"
+    which also finds a listener that died without releasing and keeps the queue place alive.
+    `joined`: the wait belongs to a joined session, as read before it queued."""
     last_beat = time.monotonic()
     last_stamp: tuple[int, int, int, int] | None = None
     while not stopped():
@@ -342,7 +342,11 @@ def wait_for_mail(
     try:
         # One listener per session (also matching session-less `--as` listeners for the same agent):
         # a covering live listener keeps it and this wait queues behind it (see `claim_listener`);
-        # narrower listeners are superseded (e.g., direct -> manager/all).
+        # narrower listeners are superseded (e.g., direct -> manager/all). Whether the wait is a
+        # joined session's is read before it can queue: once its place in the queue is visible, the
+        # session may be removed before this thread runs on, and that must still end the wait.
+        sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
+        joined = sess is not None and sess.get("state") == "active"
         claim = store.claim_listener(
             listener_id=listener_id, agent=agent, topics=topics, mode=mode,
             session_id=session_id, host=my_host, pid=my_pid,
@@ -354,7 +358,7 @@ def wait_for_mail(
             if on_queued is not None:
                 on_queued(claim["listener"])
             claim, early = _queue_behind(
-                store, agent=agent, topics=topics, mode=mode, session_id=session_id,
+                store, agent=agent, topics=topics, mode=mode, session_id=session_id, joined=joined,
                 listener_id=listener_id, host=my_host, pid=my_pid, init_ppid=init_ppid,
                 stopped=lambda: stop_flag, start_mono=start_mono, timeout_s=timeout_s,
                 heartbeat_interval_s=heartbeat_interval_s, poll_interval_s=poll_interval_s,

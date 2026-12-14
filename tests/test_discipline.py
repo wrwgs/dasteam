@@ -12,10 +12,12 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+from dasteam.adapters.base import AGENT_IDENTITY_ENV
 from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.config import load_config
 from dasteam.daemon.monitor import TeamMonitor
@@ -27,6 +29,13 @@ from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import EX_TEMPFAIL, EX_USAGE, WAIT_SLICE_S, now_ts, wait_slice_s
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
+
+
+def in_session(session: str) -> "mock._patch_dict":
+    """The environment of a command an agent runs in `session`: it names no other identity (a
+    suite run as a queue job inherits its job's `QUEUE_WHO`, which `queue` would credit instead)."""
+    env = {k: v for k, v in os.environ.items() if k not in (*AGENT_IDENTITY_ENV, "QUEUE_WHO")}
+    return mock.patch.dict("os.environ", {**env, "CLAUDE_CODE_SESSION_ID": session}, clear=True)
 
 
 class TestDiscipline(unittest.TestCase):
@@ -53,7 +62,7 @@ class TestDiscipline(unittest.TestCase):
 
     def msg(self, *argv: str, session: str = "h-sid") -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
-        with redirect_stdout(out), redirect_stderr(err), mock.patch.dict("os.environ", {"CLAUDE_CODE_SESSION_ID": session}):
+        with redirect_stdout(out), redirect_stderr(err), in_session(session):
             rc = msg_cli(["--home", str(self.home), *argv])
         return rc, out.getvalue(), err.getvalue()
 
@@ -134,7 +143,7 @@ class TestDiscipline(unittest.TestCase):
         def submit(*extra: str) -> dict:
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(io.StringIO()), \
-                    mock.patch.dict("os.environ", {"CLAUDE_CODE_SESSION_ID": "h-sid"}):
+                    in_session("h-sid"):
                 rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--cwd", str(self.home),
                                 "--json", *extra, "--", "true"])
             self.assertEqual(rc, 0, out.getvalue())
@@ -719,7 +728,16 @@ class TestDiscipline(unittest.TestCase):
 
     # Local servers (outside the queue) -------------------------------------------------------
 
-    def start_local_server(self, d: str, mib: int, session: str = "h-sid") -> "subprocess.Popen[bytes]":
+    def local_sessions(self) -> tuple[str, str]:
+        """New sessions of Hector and Priam with ids unique to this run, as real ones are: a guard
+        owns the servers whose environment names its session anywhere on the host, so a concurrent
+        run of this suite, whose servers have the same name, must not share the ids."""
+        mine, theirs = f"h-{uuid.uuid4().hex}", f"p-{uuid.uuid4().hex}"
+        self.store.join_session(session_id=mine, agent="Hector", topics=["team-t"], role="developer", status="coding")
+        self.store.join_session(session_id=theirs, agent="Priam", topics=["team-t"], role="manager", status="managing")
+        return mine, theirs
+
+    def start_local_server(self, d: str, mib: int, session: str) -> "subprocess.Popen[bytes]":
         server = Path(d) / "beam-daemon"
         if not server.exists():
             server.symlink_to(sys.executable)
@@ -739,10 +757,12 @@ class TestDiscipline(unittest.TestCase):
     def test_a_listener_guards_its_own_local_servers(self) -> None:
         from dasteam.platform.local_guard import LocalServerGuard
         qcfg = self.local_qcfg()
+        mine, theirs = self.local_sessions()
         with tempfile.TemporaryDirectory() as d:
-            small, big, other = self.start_local_server(d, 50), self.start_local_server(d, 400), self.start_local_server(d, 400, "p-sid")
+            small, big, other = (self.start_local_server(d, 50, mine), self.start_local_server(d, 400, mine),
+                                 self.start_local_server(d, 400, theirs))
             try:
-                guard = LocalServerGuard(self.store, qcfg, session_id="h-sid")
+                guard = LocalServerGuard(self.store, qcfg, session_id=mine)
                 mem = guard.check()
                 self.assertGreater(mem["beam-daemon"], 0.03)
                 time.sleep(0.5)
@@ -754,7 +774,7 @@ class TestDiscipline(unittest.TestCase):
                 self.assertIn("of Hector: its memory grew to", alert["detail"])
                 mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
                 self.assertEqual([(m["to"], m["priority"]) for m in mail], [(["Hector"], "normal")])
-                [rep] = [r for r in self.store.current_services(prefix="local:") if r["session_id"] == "h-sid"]
+                [rep] = [r for r in self.store.current_services(prefix="local:") if r["session_id"] == mine]
                 self.assertGreater(rep["local_mem_gib"]["beam-daemon"], 0.03)
                 # Idle timers live in the report: a re-armed listener's new guard continues them.
                 guard.state[str(small.pid)][1] = now_ts() - 3600
@@ -774,10 +794,11 @@ class TestDiscipline(unittest.TestCase):
         from dasteam.platform.local_guard import LocalServerGuard
         from dasteam.queue.dispatcher import Dispatcher
         qcfg = self.local_qcfg(cap=10)
+        mine, theirs = self.local_sessions()
         with tempfile.TemporaryDirectory() as d:
-            idle, orphan = self.start_local_server(d, 20), self.start_local_server(d, 20, "p-sid")
+            idle, orphan = self.start_local_server(d, 20, mine), self.start_local_server(d, 20, theirs)
             try:
-                first = LocalServerGuard(self.store, qcfg, session_id="h-sid")
+                first = LocalServerGuard(self.store, qcfg, session_id=mine)
                 first.check()
                 first.state[str(idle.pid)][1] = now_ts() - 3600  # idle for an hour
                 first.check(now=now_ts())  # stops it ...
@@ -786,11 +807,11 @@ class TestDiscipline(unittest.TestCase):
                 fyi = [m for m in self.store.recent_messages(topics=["team-t"]) if "no CPU" in (m["subject"] or "")]
                 self.assertEqual([m["priority"] for m in fyi], ["fyi"])
                 # A fresh guard (re-armed listener) resumes from the report.
-                second = LocalServerGuard(self.store, qcfg, session_id="h-sid")
+                second = LocalServerGuard(self.store, qcfg, session_id=mine)
                 second.check()
                 self.assertIsNotNone(second.state)
                 # Priam's server: Priam has no listener, so the dispatcher guards it ...
-                self.store.register_listener(listener_id="lp", agent="Priam", topics=["team-t"], session_id="p-sid", pid=1)
+                self.store.register_listener(listener_id="lp", agent="Priam", topics=["team-t"], session_id=theirs, pid=1)
                 disp = Dispatcher(self.store, load_config(home=self.home, allow_unsafe_fs=True), queue_name="default")
                 disp._local_guard.check()
                 self.assertNotIn(str(orphan.pid), disp._local_guard.state)  # ... not while Priam's listener lives
@@ -940,7 +961,7 @@ class TestDiscipline(unittest.TestCase):
     def queue_job(self, *extra: str) -> dict:
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(io.StringIO()), \
-                mock.patch.dict("os.environ", {"CLAUDE_CODE_SESSION_ID": "h-sid"}):
+                in_session("h-sid"):
             rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--cwd", str(self.home),
                             "--json", *extra, "--", "true"])
         self.assertEqual(rc, 0, out.getvalue())

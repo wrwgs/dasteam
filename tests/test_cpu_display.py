@@ -163,9 +163,10 @@ class _QueueCase(unittest.TestCase):
                 break
             time.sleep(0.05)
 
-    def finish(self) -> None:
-        """Wait for the runners of the cancelled shards to end."""
-        for proc in list(self.disp._runner_procs):
+    def finish(self, worker: QueueWorker | None = None) -> None:
+        """Wait for the runners of the cancelled shards to end, the worker's too: a runner writes
+        its receipt in this test's directory, which `tearDown` removes."""
+        for proc in [*self.disp._runner_procs, *(worker._runner_procs if worker is not None else [])]:
             proc.wait(timeout=20)
         self.disp._reap_runners()
 
@@ -301,7 +302,9 @@ class TestRemoteShardCpu(_QueueCase):
             self.assertEqual(tick["job_cpu_by_host"], {"j": {"moderato": 0.0}})
             self.assertEqual(tick["workers"]["moderato"]["cpu_used"], 1.0)
             self.cancel("j", worker=self.worker)
-            self.finish()
+            self.finish(self.worker)
+            # The worker's runner writes its receipt in this test's directory: it has ended too.
+            self.assertEqual([p.poll() is None for p in self.worker._runner_procs], [False])
         finally:
             self.disp._release_lock()
 

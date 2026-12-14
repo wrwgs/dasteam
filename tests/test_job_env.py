@@ -93,6 +93,15 @@ class TestRunnerJobEnv(unittest.TestCase):
         self.assertEqual((job_env["CODEX_THREAD_ID"], job_env["QUEUE_WHO"]), ("mine", "Bob"))
         self.assertNotIn("CLAUDE_CODE_SESSION_ID", job_env)
 
+    def test_shard_gets_only_its_own_queue_variables(self) -> None:
+        # The process running the queue may itself run in a shard (a dispatcher under test in a
+        # queued suite): its job's variables are not this shard's, a worker's name least of all.
+        ambient = {k: f"ambient-{k.lower()}" for k in runner.SHARD_ENV}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, ambient):
+            job_env = self.run_job(Path(td), who="Alice", env={"QUEUE_ID": "j1", "QUEUE_OUT": "/out"})
+        self.assertEqual({k: v for k, v in job_env.items() if k in runner.SHARD_ENV},
+                         {"QUEUE_ID": "j1", "QUEUE_OUT": "/out", "QUEUE_WHO": "Alice"})
+
     def test_old_token_without_submitter_still_runs_and_sets_no_queue_who(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, AGENT_ENV):
             os.environ.pop("QUEUE_WHO", None)
