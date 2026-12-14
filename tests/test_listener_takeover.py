@@ -194,6 +194,35 @@ class TestQueuedWait(ListenerCase):
         self.assertEqual(out.get("rc"), 3)  # it does not take over for a removed session
         self.assertEqual(self.store.active_listeners(agent="Worker.sub"), [])
 
+    def test_a_queued_wait_ends_with_its_session_however_late_it_runs_on(self) -> None:
+        # Once its place in the queue is visible, the session may be removed before the waiting
+        # thread runs again (a loaded host): the wait still ends as a removed session's wait.
+        self.store.join_session(session_id="sub-1", agent="Worker.sub", topics=["t"])
+        self.store.register_listener(listener_id="sub-first", agent="Worker.sub", topics=["t"], session_id="sub-1",
+                                     host=socket.gethostname(), pid=os.getpid())
+        left = threading.Event()
+        get_session = self.store.get_session
+
+        def late_after_queueing(**kw: Any) -> Any:
+            if threading.current_thread() is th and self.waiters():
+                left.wait(DEADLINE_S)  # descheduled right after queueing, until the session is gone
+            return get_session(**kw)
+
+        out: dict[str, Any] = {}
+
+        def run() -> None:
+            out["rc"], _ = wait_for_mail(self.store, self.cfg, agent="Worker.sub", topics=["t"], session_id="sub-1",
+                                         heartbeat_interval_s=0.1, poll_interval_s=0.02, timeout_s=DEADLINE_S)
+
+        th = threading.Thread(target=run, daemon=True)
+        with mock.patch.object(self.store, "get_session", side_effect=late_after_queueing):
+            th.start()
+            until(lambda: self.waiters(), "queueing")
+            self.store.leave_session(session_id="sub-1", agent="Worker.sub")
+            left.set()
+            th.join(DEADLINE_S + 5)
+        self.assertEqual(out.get("rc"), 3)
+
     def test_an_orphaned_queued_wait_ends_without_taking_over(self) -> None:
         self.stand_in()
         with mock.patch("dasteam.msg.service.os.getppid", side_effect=[12345] + [1] * 1000):
