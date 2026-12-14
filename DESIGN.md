@@ -429,7 +429,7 @@ msg export --out DIR
 | **Stop Hook (`dasteam hook stop <cli>`)** | `~/.claude/settings.json` (`decision: "block"`) | `~/.gemini/config/hooks.json` (`decision: "continue"`, camelCase/nested payload support) | `~/.codex/hooks.json` (top-level `"hooks"` wrapper, `decision: "block"`) | `~/.grok/hooks/dasteam.json` (`decision: "block"` on `end_turn`) |
 | **Installer** | `dasteam install --cli claude` (or `--cli all`) | `dasteam install --cli agy` | `dasteam install --cli codex` | `dasteam install --cli grok` |
 
-All Stop hooks check the listener registry through SQLite or HTTP, fail open, and honor `DASTEAM_STOP_HOOK=off`. Their notices contain mail counts and fixed instructions. They give up after three blocks and record an alert. Grok may load the installed Claude hooks through its compatibility layer. Those handlers exit immediately when called from a Grok hook process.
+All Stop hooks check the listener registry through SQLite or HTTP, fail open, and honor `DASTEAM_STOP_HOOK=off`. Their notices contain mail counts and fixed instructions. After three blocks they record an alert and give up on the unread mail they blocked for (`stop_hook_state.gave_up_ids`: the same unread mail does not block again, new mail does). A missing listener and a stale status are never given up: a member without a listener is held at every turn end until one is armed (or `DASTEAM_STOP_HOOK=off`). Grok may load the installed Claude hooks through its compatibility layer. Those handlers exit immediately when called from a Grok hook process.
 
 ---
 

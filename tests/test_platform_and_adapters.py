@@ -252,11 +252,11 @@ class TestPlatformAndAdapters(unittest.TestCase):
         )
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "cl-1"}, self.cfg))
 
-        # Give-up after MAX_BLOCKS=3 writes structured alert
+        # Past MAX_BLOCKS=3 a structured alert is written; a missing listener still blocks
         evaluate_stop_hook("agy", {"conversationId": "ag-1"}, self.cfg)  # block 2
         evaluate_stop_hook("agy", {"conversationId": "ag-1"}, self.cfg)  # block 3
-        r_giveup = evaluate_stop_hook("agy", {"conversationId": "ag-1"}, self.cfg)  # block 4 -> allow + alert
-        self.assertIsNone(r_giveup)
+        r_giveup = evaluate_stop_hook("agy", {"conversationId": "ag-1"}, self.cfg)  # block 4 + alert
+        self.assertEqual(r_giveup["decision"], "continue")
         alerts = self.store.list_alerts(open_only=True)
         self.assertTrue(any(a["kind"] == "stop_hook_giveup" and a["agent"] == "carbon" for a in alerts))
 

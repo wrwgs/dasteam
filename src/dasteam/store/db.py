@@ -36,7 +36,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 22
+SCHEMA_VERSION = 23
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -333,7 +333,8 @@ CREATE TABLE IF NOT EXISTS stop_hook_state (
     blocks          INTEGER NOT NULL DEFAULT 0,
     prev_unread     INTEGER NOT NULL DEFAULT 0,
     prev_listener   INTEGER NOT NULL DEFAULT 0,
-    updated_at      REAL NOT NULL
+    updated_at      REAL NOT NULL,
+    gave_up_ids     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS alerts (
@@ -598,7 +599,8 @@ class LocalStore:
         version 20 adds `shard_history.mean_gib` (a run's memory averaged over its time; unknown
         for older rows); version 21 adds `jobs.busy_admission` (a job admitted, or refused after a
         denial, while the queue was busy) and the `queue_room_waiters` table (created by the schema
-        script); version 22 adds the `listener_waiters` table (created by the schema script).
+        script); version 22 adds the `listener_waiters` table (created by the schema script); version 23
+        adds `stop_hook_state.gave_up_ids` (the unread mail a Stop-hook give-up was about).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -657,6 +659,9 @@ class LocalStore:
             hcols = {r[1] for r in conn.execute("PRAGMA table_info(shard_history)").fetchall()}
             if "mean_gib" not in hcols:  # version 20
                 conn.execute("ALTER TABLE shard_history ADD COLUMN mean_gib REAL")
+            hookcols = {r[1] for r in conn.execute("PRAGMA table_info(stop_hook_state)").fetchall()}
+            if "gave_up_ids" not in hookcols:  # version 23
+                conn.execute("ALTER TABLE stop_hook_state ADD COLUMN gave_up_ids TEXT")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -3383,21 +3388,23 @@ class LocalStore:
             )
 
     def set_stop_hook_state(
-        self, session_id: str, blocks: int, prev_unread: int, prev_listener: int
+        self, session_id: str, blocks: int, prev_unread: int, prev_listener: int,
+        gave_up_ids: list[int] | None = None,
     ) -> None:
         ts = now_ts()
         with self._tx(write=True) as conn:
             conn.execute(
                 """
-                INSERT INTO stop_hook_state(session_id, blocks, prev_unread, prev_listener, updated_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO stop_hook_state(session_id, blocks, prev_unread, prev_listener, updated_at, gave_up_ids)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     blocks = excluded.blocks,
                     prev_unread = excluded.prev_unread,
                     prev_listener = excluded.prev_listener,
-                    updated_at = excluded.updated_at
+                    updated_at = excluded.updated_at,
+                    gave_up_ids = excluded.gave_up_ids
                 """,
-                (session_id, blocks, prev_unread, prev_listener, ts),
+                (session_id, blocks, prev_unread, prev_listener, ts, json.dumps(gave_up_ids) if gave_up_ids else None),
             )
 
     def clear_stop_hook_state(self, session_id: str) -> None:
