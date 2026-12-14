@@ -58,6 +58,11 @@ class NeighbourTracker:
         self._closed: dict[str, deque[_Interval]] = {}  # by machine, in end order
         self._machine_of: dict[tuple[str, str], str] = {}
         self._defaults: dict[tuple[str, str], tuple[float, float, float, float]] = {}  # in start order
+        self._gen: dict[str, int] = {}  # by machine: how often its running set changed
+
+    def generation(self, machine: str) -> int:
+        """A number that changes whenever a run starts or ends on `machine` (its running set)."""
+        return self._gen.get(machine, 0)
 
     def machine(self, worker: Any) -> str:
         return str(worker) if worker else self.local_name
@@ -76,6 +81,7 @@ class NeighbourTracker:
             opened = self._open.setdefault(m, {})
             opened[key] = _Interval(key, float(t), tuple(rec.get("tokens") or ()))
             self._machine_of[key] = m
+            self._gen[m] = self._gen.get(m, 0) + 1
             self._prune(m)
             self._defaults.pop(key, None)
             d = start_default(rec)
@@ -89,12 +95,14 @@ class NeighbourTracker:
             return
         iv = self._open[m].pop(key)
         iv.end = float(t)
+        self._gen[m] = self._gen.get(m, 0) + 1
         self._closed.setdefault(m, deque()).append(iv)
 
     def _drop_open(self, key: tuple[str, str]) -> None:
         m = self._machine_of.pop(key, None)
         if m is not None:
             self._open[m].pop(key, None)
+            self._gen[m] = self._gen.get(m, 0) + 1
 
     def _prune(self, m: str) -> None:
         closed = self._closed.get(m)
