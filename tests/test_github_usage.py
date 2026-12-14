@@ -53,7 +53,7 @@ class RequestLogTest(unittest.TestCase):
     def test_one_line_per_request_with_status_quota_and_watch(self) -> None:
         client = GitHubClient(log_dir=self.dir)
         client._token = "t"
-        client.serving = "pr o/r#7 Priam"
+        client.serving, client.watch_ids = "pr o/r#7 Priam", [3]
         with mock.patch("urllib.request.urlopen", return_value=response(200, 10)):
             client.get("/repos/o/r/pulls/7", None)
         with mock.patch("urllib.request.urlopen", side_effect=http_error(304, 10)):
@@ -69,6 +69,7 @@ class RequestLogTest(unittest.TestCase):
         self.assertEqual([(r["status"], r["conditional"], r["used"], r["remaining"]) for r in recs],
                          [(200, False, 10, 4990), (304, True, 10, 4990), (403, False, 5000, 0), (None, False, None, None)])
         self.assertEqual({r["serving"] for r in recs}, {"pr o/r#7 Priam"})
+        self.assertEqual([r["watches"] for r in recs], [[3]] * 4)
         self.assertEqual({r["reset"] for r in recs[:3]}, {RESET})
         self.assertNotIn("Bearer", call_log_file(self.dir).read_text())
 
@@ -86,26 +87,29 @@ class RequestLogTest(unittest.TestCase):
             self.assertEqual(client.get("/x", None)[0], 200)
         self.assertEqual(client.rate, (4998, float(RESET)))
 
-    def test_the_watcher_names_the_watch_each_request_serves(self) -> None:
+    def test_the_watcher_names_the_watches_each_request_serves(self) -> None:
         cfg = load_config(home=Path(self.tmp.name) / "home", allow_unsafe_fs=True)
         store = LocalStore(cfg)
         try:
             store.create_topic("team-t")
             store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"])
+            store.join_session(session_id="h-sid", agent="Hector", topics=["team-t"])
             store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+            store.add_pr_watch(repo="o/r", number=7, agent="Hector", topic="team-t")
+            ids = sorted(w["id"] for w in store.list_pr_watches())
             watcher = GitHubWatcher(store, interval_s=0.0, credentials=lambda: None, rate=lambda: None,
                                     call_log=self.dir)
-            seen: list[str] = []
+            seen: list[tuple[str, list[int]]] = []
 
             def fetch(path: str, etag: str | None) -> tuple[int, str | None, Any]:
-                seen.append(watcher.client.serving)
+                seen.append((watcher.client.serving, list(watcher.client.watch_ids)))
                 raise GitHubError("down")
 
             watcher.fetch = fetch
             _, errors = watcher.poll_once()
             self.assertEqual(len(errors), 1)
-            self.assertEqual(seen, ["pr o/r#7 Priam"])
-            self.assertEqual(watcher.client.serving, "")
+            self.assertEqual(seen, [("pr o/r#7 Priam,Hector", ids)])  # one read for both watches
+            self.assertEqual((watcher.client.serving, watcher.client.watch_ids), ("", []))
             self.assertEqual(watcher.client.log_file, call_log_file(self.dir))
         finally:
             store.close()
@@ -210,7 +214,7 @@ class UsageReportTest(unittest.TestCase):
         self.assertIn("gh invocations by hour and caller (5;", text)
         self.assertIn("Argus [Argus.sub-x] 1", text)
         self.assertIn("   2  gh pr view", text)
-        self.assertIn("counted by watch", text)
+        self.assertIn("counted by pull request", text)
         self.assertRegex(text, r"Used 151 at \d\d:\d\d \S+, daemon 3, others 148")
 
 

@@ -15,6 +15,9 @@ when one of these events happens:
 - all required checks passed: every check the base branch requires (branch protection or
   rulesets) passed on the head commit; without required checks, every check that ran
 
+A pull request is read once per poll however many members watch it: its watches are claimed
+together, and each gets the events since its own last snapshot.
+
 The events are the ones `gh event listen` can deliver or derive, so the polling can later be
 replaced by it. The first poll of a watch only records the current state: earlier events are
 not replayed. A merged or closed pull request ends its watches.
@@ -26,7 +29,7 @@ proportion, until the quota resets; with none left, not at all until then (`GitH
 With a call log directory (`[monitor] github_call_log`, or `GITHUB_CALL_LOG_DIR`) the client
 appends one JSON line per request to `daemon-<host>.jsonl` there: the path, the status (a `304`
 does not count against the quota), the quota's `Remaining`, `Used` and `Reset` as the response
-gave them, and the watch it serves. `dasteam github-usage` reads it beside the `gh` wrapper's
+gave them, and the pull request or run it serves with the ids of its watches. `dasteam github-usage` reads it beside the `gh` wrapper's
 `<host>.jsonl` files in the same directory.
 """
 
@@ -124,8 +127,10 @@ class GitHubClient:
         # response that carried them; None before the first.
         self.rate: tuple[int, float] | None = None
         self.log_file: Path | None = call_log_file(log_dir) if log_dir else None
-        # What the requests serve now (the watch being polled), logged with each request.
+        # What the requests serve now (the pull request or run being polled, and the ids of
+        # its watches), logged with each request.
         self.serving = ""
+        self.watch_ids: list[int] = []
 
     def _log(self, path: str, etag: str | None, status: int | None, headers: Any) -> None:
         if self.log_file is None:
@@ -141,6 +146,7 @@ class GitHubClient:
             "t": round(time.time(), 3), "host": socket.gethostname(), "path": path, "status": status,
             "conditional": etag is not None, "remaining": header("X-RateLimit-Remaining"),
             "used": header("X-RateLimit-Used"), "reset": header("X-RateLimit-Reset"), "serving": self.serving,
+            "watches": list(self.watch_ids),
         }
         try:
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -582,13 +588,36 @@ class GitHubWatcher:
             body=body,
         )
 
-    def _poll_watch(self, w: dict[str, Any]) -> list[dict[str, Any]]:
-        """Poll one watch; returns the mail sent."""
+    def _poll_pr(self, ws: list[dict[str, Any]], errors: list[str]) -> list[dict[str, Any]]:
+        """Poll one pull request for all its watches `ws`; returns the mail sent.
+
+        The pull request is read once, against the snapshot and ETags of one watch (any
+        snapshot serves: a part answered `304` equals that watch's part, so the result is the
+        current state either way); each watch then gets the events since its own last snapshot
+        and records the shared one, so after one poll all watches of a pull request hold the
+        same ETags. A watch's trouble is added to `errors` and does not stop the others."""
+        base = next((w for w in ws if (w["snapshot"] or {}).get("v") == SNAPSHOT_VERSION),
+                    next((w for w in ws if w["snapshot"]), ws[0]))
         try:
-            snap, etags = fetch_snapshot(self.fetch, w["repo"], w["number"], w["snapshot"], w["etags"])
+            snap, etags = fetch_snapshot(self.fetch, base["repo"], base["number"], base["snapshot"], base["etags"])
         except PullRequestNotFound:
-            self.store.delete_pr_watch(watch_id=w["id"])
-            return [m for m in [self._mail(w, "", ["not found or not visible with these credentials; watch removed"])] if m]
+            snap = None
+        sent: list[dict[str, Any]] = []
+        for w in ws:
+            try:
+                if snap is None:
+                    self.store.delete_pr_watch(watch_id=w["id"])
+                    sent.extend(m for m in [self._mail(w, "", ["not found or not visible with these credentials; watch removed"])] if m)
+                else:
+                    sent.extend(self._deliver_pr(w, snap, etags))
+            except StoreBusy:
+                raise
+            except Exception as e:  # one watch's trouble must not stop the others
+                errors.append(f"{w['repo']}#{w['number']} ({w['agent_disp']}): {type(e).__name__}: {e}")
+        return sent
+
+    def _deliver_pr(self, w: dict[str, Any], snap: dict[str, Any], etags: dict[str, str]) -> list[dict[str, Any]]:
+        """Mail watch `w` the events from its last snapshot to `snap` and record `snap`."""
         events, snap, closed = diff_events(w["snapshot"], snap)
         if w["snapshot"] is None and closed:
             events = [f"already {_label(snap['pr'])}; watch removed"]
@@ -670,19 +699,28 @@ class GitHubWatcher:
         # A watch due within half a monitor check counts as due now; otherwise timing jitter
         # would often push it to the next check and double the interval.
         due_s = max(0.0, interval - self.check_interval_s / 2)
-        for kind, poll in (("pr", self._poll_watch), ("run", self._poll_run)):
+        for kind in ("pr", "run"):
+            # The store claims every watch of a due pull request or run together.
+            groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
             for w in self.store.claim_github_watches(kind=kind, interval_s=due_s):
+                groups.setdefault((w["repo"], w["number"]), []).append(w)
+            for (repo, number), ws in groups.items():
                 if self.interval_now() is None:
                     return sent, errors  # the quota ran out: the rest waits for the reset
-                self.client.serving = f"{kind} {w['repo']}#{w['number']} {w['agent_disp']}"
+                self.client.serving = f"{kind} {repo}#{number} " + ",".join(w["agent_disp"] for w in ws)
+                self.client.watch_ids = [w["id"] for w in ws]
                 try:
-                    sent.extend(poll(w))
+                    if kind == "pr":
+                        sent.extend(self._poll_pr(ws, errors))
+                    else:
+                        for w in ws:
+                            sent.extend(self._poll_run(w))
                 except StoreBusy:
                     raise
-                except Exception as e:  # one watch's trouble must not stop the others
-                    errors.append(f"{w['repo']}#{w['number']}: {type(e).__name__}: {e}")
+                except Exception as e:  # one pull request's trouble must not stop the others
+                    errors.append(f"{repo}#{number}: {type(e).__name__}: {e}")
                 finally:
-                    self.client.serving = ""
+                    self.client.serving, self.client.watch_ids = "", []
         return sent, errors
 
 

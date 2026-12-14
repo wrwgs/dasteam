@@ -321,6 +321,37 @@ class TestGitHubWatches(unittest.TestCase):
         self.store.leave_session(session_id="p2", done_status="finished")
         self.assertEqual(self.store.list_pr_watches(), [])
 
+    def test_two_watches_of_one_pull_request_make_the_requests_of_one(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        w = GitHubWatcher(self.store, interval_s=60.0, fetch=self.gh.get)
+        w.poll_once()
+        one = list(self.gh.calls)  # the first read of the pull request for one watch
+        self.assertEqual(len(one), 6)
+        # A second watch, added later, is due at once; it takes the first along: one read for both.
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Hector", topic="team-t")
+        self.gh.calls.clear()
+        sent, errors = w.poll_once()
+        self.assertEqual((sent, errors), ([], []))
+        self.assertEqual(len(self.gh.calls), 6)
+        self.assertTrue(all(status == 304 for _, status in self.gh.calls), self.gh.calls)
+        # Then both are polled together, each with its own events, still by the requests of one.
+        self.gh.pr["draft"] = False
+        self.polled_ago(120)
+        self.gh.calls.clear()
+        sent, errors = w.poll_once()
+        self.assertEqual(errors, [])
+        self.assertEqual(sorted(m["to"][0] for m in sent), ["Hector", "Priam"])
+        self.assertEqual(len(self.gh.calls), 6)
+        self.assertEqual([st for _, st in self.gh.calls].count(200), 1)  # only the pull request changed
+        self.gh.calls.clear()
+        self.polled_ago(120)
+        self.assertEqual(w.poll_once(), ([], []))
+        self.assertEqual(len(self.gh.calls), 6)
+
+    def polled_ago(self, seconds: float) -> None:
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE pr_watches SET polled_at = strftime('%s','now') - ?", (seconds,))
+
     def test_claims_poll_each_watch_once_per_interval(self) -> None:
         self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
         self.assertEqual(len(self.store.claim_pr_watches(interval_s=60)), 1)

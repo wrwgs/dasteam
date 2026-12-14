@@ -6,11 +6,12 @@ The call log directory holds two kinds of JSON-lines files, one per host:
   `cwd`, `chain`, `claude_session`, `codex_session`, `queue_who`). An invocation may make several
   requests, REST or GraphQL; the wrapper cannot tell which.
 - `daemon-<host>.jsonl`, written by the monitor's `GitHubClient`: one line per REST request
-  (`t`, `path`, `status`, `remaining`, `used`, `reset`, `serving`). A `304` is free.
+  (`t`, `path`, `status`, `remaining`, `used`, `reset`, `serving`: the pull request or run and
+  its watchers, `watches`: their ids). A `304` is free.
 
 The report gives `gh` invocations per hour by caller (the member whose session ran it, from the
 sessions table, with the scratch tree it ran in; else the queue identity; else host and process
-chain), the top `gh` commands, the daemon's counted (not `304`) requests per hour by watch, and for
+chain), the top `gh` commands, the daemon's counted (not `304`) requests per hour by pull request, and for
 each quota window (by its reset) the quota's `Used` as the daemon last saw it beside the daemon's
 own counted requests up to then: the rest was spent by other clients of the account (`gh`, MCP
 servers, apps acting as the user).
@@ -168,7 +169,7 @@ def render(rep: dict[str, Any], *, directory: Path, since: float, top: int = 5) 
     if rep["gh_commands"]:
         lines.append("top gh commands:")
         lines.extend(f"  {n:4d}  gh {cmd}" for cmd, n in rep["gh_commands"].items())
-    lines.append("daemon REST requests by hour (counted = not 304), counted by watch:")
+    lines.append("daemon REST requests by hour (counted = not 304), counted by pull request and its watchers:")
     for h, v in rep["daemon_by_hour"].items():
         parts = [f"{w} {n}" for w, n in list(v["by_watch"].items())[:top]]
         more = f", +{len(v['by_watch']) - top} more" if len(v["by_watch"]) > top else ""
