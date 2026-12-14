@@ -132,21 +132,22 @@ def _exclusive_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return [s for s in manifest.get("shards", []) if (s.get("pools") or {}).get("exclusive", 0) > 0]
 
 
-def _approval(store: Any, args: argparse.Namespace, manifest: dict[str, Any], who: str, team: str,
-              prio: str) -> tuple[str | None, str | None]:
-    """(approval, approved_by) for a new job. An exclusive shard holds its host and a
-    `high` job runs ahead of everyone's, both of which the team's architect signs off (one
-    approval covers both): the request needs a reason, and stays pending until `queue approve`
-    unless the submitter is an architect of the job's team."""
+def _approval(store: Any, *, reason: str | None, exclusive_reason: str | None, manifest: dict[str, Any],
+              who: str, team: str, prio: str) -> tuple[str | None, str | None]:
+    """(approval, approved_by) for a job in class `prio`, asked by `who`: at submit, and when
+    `queue prio` raises a job to high. An exclusive shard holds its host and a `high` job runs
+    ahead of everyone's, both of which the team's architect signs off (one approval covers
+    both): the request needs a reason (`reason` for high, `exclusive_reason` for exclusive
+    shards), and stays pending until `queue approve` unless `who` is an architect of the team."""
     exclusive = bool(_exclusive_shards(manifest))
-    if args.exclusive and not exclusive:
+    if exclusive_reason and not exclusive:
         raise UsageError("--exclusive: the job has no exclusive shard (`pools = { exclusive = 1 }`)")
-    if exclusive and not (args.exclusive or "").strip():
+    if exclusive and not (exclusive_reason or "").strip():
         raise UsageError('exclusive shards hold their host and need an architect\'s approval: '
                          'say why with --exclusive "<reason>" (A/B comparisons interleaved in one job need no quiet machine)')
-    if args.reason is not None and prio != "high":
+    if reason is not None and prio != "high":
         raise UsageError("--reason: only for --prio high")
-    if prio == "high" and not (args.reason or "").strip():
+    if prio == "high" and not (reason or "").strip():
         raise UsageError('high priority needs an architect\'s approval: say why with --reason "<reason>" '
                          "(until approved the job runs as medium)")
     if not exclusive and prio != "high":
@@ -170,20 +171,22 @@ def _asked_words(job: dict[str, Any]) -> str:
     return " and ".join(w for w, on in (("high priority", high), ("a whole host", excl)) if on)
 
 
-def _request_approval(store: Any, queue_name: str, job: dict[str, Any]) -> None:
-    """Ask the team's architects to decide on `job`'s exclusive shards and/or its high priority."""
+def _request_approval(store: Any, queue_name: str, job: dict[str, Any], asker: str | None = None) -> None:
+    """Ask the team's architects to decide on `job`'s exclusive shards and/or its high priority,
+    on behalf of `asker` (default: the job's submitter; else whoever raised it with `queue prio`)."""
     team = job["team"]
+    asker = asker or job["who"]
     high, excl = _asks(job)
     reasons = job["manifest"].get("reasons") or {}
     shards = _exclusive_shards(job["manifest"]) if excl else job["manifest"].get("shards", [])
     minutes = sum(float(s.get("expected_s") or 0.0) for s in shards) / 60.0
     lines: list[str] = []
     if excl:
-        lines.append(f"{job['who']} asks for exclusive use of the machine for job {job['id']} ({job['label']}): "
+        lines.append(f"{asker} asks for exclusive use of the machine for job {job['id']} ({job['label']}): "
                      f"{len(shards)} exclusive shard(s), about {minutes:.0f} min in all, during which nothing else runs.")
     if high:
         until = (_BUSY_PENDING if job.get("busy_admission") == "admitted" else "until approved it runs as medium")
-        lines.append(f"{job['who']} asks for high priority for job {job['id']} ({job['label']}); {until}.")
+        lines.append(f"{asker} asks for high priority for job {job['id']} ({job['label']}); {until}.")
     for key, on in (("exclusive", excl), ("high", high)):
         if on:
             lines.append(f"Why{f' {key}' if high and excl else ''}: {flatten_one_line(str(reasons.get(key) or ''))}")
@@ -197,7 +200,7 @@ def _request_approval(store: Any, queue_name: str, job: dict[str, Any]) -> None:
         sender=f"queue.{queue_name}",
         to=route["to"],
         kind="approval",
-        subject=f"[queue] {job['who']} asks for {_asked_words(job)}: job {job['id']}",
+        subject=f"[queue] {asker} asks for {_asked_words(job)}: job {job['id']}",
         body="\n".join(lines),
     )
 
@@ -282,6 +285,50 @@ def _unpin(store: Any, queue_name: str, args: argparse.Namespace) -> int:
     return 0
 
 
+def _change_prio(store: Any, queue_name: str, args: argparse.Namespace) -> int:
+    """`queue prio`: move a queued or running job to another class. The dispatcher schedules the
+    job's shards that have not started in it from its next plan; running shards keep their nice
+    level. Raising to high asks the team's architect exactly as a submit with `--prio high` does
+    (`_approval`, `_request_approval`): until approved the job runs as medium. Lowering, and a
+    change between medium and low, need no approval. Who may change the job (its submitter, or
+    a manager or architect of its team) is checked by the store with the change."""
+    job = store.get_job(job_id=args.job_id)
+    if not job:
+        raise UsageError(f"job {args.job_id!r} not found")
+    me = _resolve_who(store, args.who)
+    jid, old, new = job["id"], job["prio"], args.prio
+    if job["state"] not in ("queued", "running"):
+        raise UsageError(f"job {jid} is {job['state']}: only a queued or running job changes class")
+    if new == old:
+        raise UsageError(f"job {jid} is {old} already")
+    if job.get("busy_admission") == "admitted" and job.get("approval") == "pending":
+        raise UsageError(f"job {jid} was admitted while the queue was busy because it asks for high: "
+                         "it keeps its class until an architect decides")
+    exclusive = bool(_exclusive_shards(job["manifest"]))
+    if new == "high":
+        if exclusive:
+            raise UsageError(f"job {jid} has exclusive shards, which their approval decides on: "
+                             "submit it with --prio high to ask for both")
+        approval, approved_by = _approval(store, reason=args.reason, exclusive_reason=None,
+                                          manifest=job["manifest"], who=me, team=job["team"], prio=new)
+    else:
+        if args.reason is not None:
+            raise UsageError("--reason: only for high")
+        # An exclusive job's approval stays: it decides on its exclusive shards. Else nothing of
+        # the job needs an approval any more.
+        approval, approved_by = (job.get("approval"), job.get("approved_by")) if exclusive else (None, None)
+    job = store.change_job_prio(job_id=jid, prio=new, old=old, by=me, approval=approval,
+                                approved_by=approved_by, reason=args.reason if new == "high" else None)
+    if approval == "pending" and new == "high":
+        _request_approval(store, queue_name, job, asker=me)
+    if args.json:
+        print(json.dumps(job, indent=2))
+    else:
+        pend = _pending_words(job) if approval == "pending" and new == "high" else ""
+        print(f"{jid} {old} -> {new}{pend}")
+    return 0
+
+
 def _rules_graph(args: argparse.Namespace, bg: QueueGraph | None, workspace: str) -> QueueGraph | None:
     """The queue.toml whose submit rules apply: --file, else the one found from the job's workspace."""
     if args.queue_file:
@@ -346,7 +393,8 @@ def _submit_manifest(
     if args.allow and not outcome.allowed:
         raise UsageError("--allow: no queue.toml submit rule refuses this job")
     prio = args.prio or outcome.prio or "medium"
-    approval, approved_by = _approval(store, args, manifest, who, team, prio)
+    approval, approved_by = _approval(store, reason=args.reason, exclusive_reason=args.exclusive,
+                                      manifest=manifest, who=who, team=team, prio=prio)
     # Admission control: while the queue is busy only a high job is admitted, at once when approved,
     # else to wait for the decision without starting (`busy_admission`); everything else is refused.
     busy = _busy_now(store, queue_name)
@@ -460,6 +508,8 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
             lines.append(f"  {key}: {reasons[key]}" + (f" ({status})" if status else ""))
     if reasons.get("allow"):
         lines.append(f"  allowed: {reasons['allow']}")
+    for ch in (job.get("manifest") or {}).get("prio_changes") or []:
+        lines.append(f"  prio: {ch['old']} -> {ch['new']} by {ch['by']}, {fmt_age(now_ts() - float(ch['t']))} ago")
     return lines
 
 
@@ -667,6 +717,18 @@ def build_parser() -> StrictQueueParser:
     pun.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
     pun.add_argument("--note", default="", help="a word for the submitter")
     pun.add_argument("--who", help="your identity (auto-detected from session)")
+
+    # prio
+    ppr = sub.add_parser("prio", help="move a queued or running job to another class",
+                         description="Change the class of a queued or running job: its shards that have not "
+                                     "started are scheduled in it from the next plan; running shards keep their "
+                                     "nice level. high needs --reason and an architect's approval, as at submit "
+                                     "(until then the job runs as medium). The job's submitter, or a manager or "
+                                     "architect of its team, may change it.")
+    ppr.add_argument("job_id")
+    ppr.add_argument("prio", choices=("high", "medium", "low"))
+    ppr.add_argument("--reason", metavar="WHY", help=REASON_HELP)
+    ppr.add_argument("--who", help="your identity (auto-detected from session)")
 
     # approve / deny (architects)
     pa = sub.add_parser("approve", help="architect: grant a job's exclusive shards or high priority")
@@ -1026,6 +1088,9 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "unpin":
             return _unpin(store, queue_name, args)
+
+        if args.cmd == "prio":
+            return _change_prio(store, queue_name, args)
 
         if args.cmd in ("approve", "deny"):
             return _decide(store, queue_name, args, approve=args.cmd == "approve")

@@ -121,6 +121,7 @@ queue list                           # jobs
 queue show <id>                      # inspect a job
 queue cancel <id>                    # cancel a runaway job
 queue unpin <id>[/<shard>]           # let its local-only shards run on remote workers too
+queue prio <id> high|medium|low     # move it to another class (high: --reason, approval)
 queue serve --drain                  # drain the queue before a reboot
 dasteam load --tier medium           # portable 1-line concurrency helper
 ```
@@ -166,7 +167,7 @@ To you, this means one rule: ask your own team's manager to pass things on ("ask
 
 Agents can wait on a pull request without polling it: `msg pr watch <PR URL>` mails the agent when the PR is merged, closed, reopened, marked ready or draft, pushed, gets a merge conflict or a review (including bots such as Cursor Bugbot), or when a check fails (marked required or optional) or all required checks pass. A merged or closed PR ends the watch.
 
-- **Setup:** run `dasteam monitor` where `gh` is logged in (`gh auth login`) or `GH_TOKEN` is set. The monitor checks this once at start and warns if there is no token; log in and restart it. One monitor serves every team on the same state directory, polling each watched PR every 30 seconds with conditional requests that do not count against GitHub's rate limit.
+- **Setup:** run `dasteam monitor` where `gh` is logged in (`gh auth login`) or `GH_TOKEN` is set. The monitor checks this once at start and warns if there is no token; log in and restart it. One monitor serves every team on the same state directory, polling each watched PR every 60 seconds (`--github-interval`) with conditional requests, of which an unchanged answer does not count against GitHub's rate limit. When the token's REST quota runs low (`--github-quota-floor`, 500 calls left), it polls less often until the reset, stops at zero, and raises one `github_quota_low` alert to the managers.
 - **Without it:** `msg pr watch` is refused with the reason, and agents check their PRs themselves at their natural steps.
 - `msg pr list --all` shows every watch and when it was last polled. `dasteam top` lists the watched PRs under the queue: bold numbers for ready PRs, grey ones with `ᵈ` for drafts, a green `✓` when all required checks passed, a red `✗` when one failed, a yellow `…` while they are pending, `↓` when stacked on another PR; each number links to its PR.
 

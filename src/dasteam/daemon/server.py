@@ -99,6 +99,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "active_queue_names",
     "request_cancel",
     "unpin_job",
+    "change_job_prio",
     "update_job_state",
     "record_shard_history",
     "load_shard_history",
@@ -125,6 +126,7 @@ NOTIFY_METHODS = frozenset({
     "update_job_state",
     "request_cancel",
     "unpin_job",
+    "change_job_prio",
     "set_queue_meta",
     "create_alert",
 })

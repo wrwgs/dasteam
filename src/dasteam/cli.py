@@ -16,7 +16,7 @@ from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
 from .daemon import recovery
-from .daemon.github import GitHubWatcher
+from .daemon.github import POLL_INTERVAL_S, QUOTA_FLOOR, GitHubWatcher
 from .daemon.monitor import TeamMonitor
 from .platform import singleton
 from .daemon.server import serve_daemon
@@ -89,7 +89,9 @@ def build_parser() -> StrictMetaParser:
     pm.add_argument("--subagent-idle-minutes", type=float, default=60.0, help="remove a sub-agent with no activity this long; 0: off")
     pm.add_argument("--member-idle-minutes", type=float, default=30.0, help="alert a team on a member idle this long; 0: off")
     pm.add_argument("--task-stuck-hours", type=float, default=4.0, help="alert the assigner on a task in progress without change this long; 0: off")
-    pm.add_argument("--github-interval", type=float, default=30.0, help="seconds between polls of a watched PR")
+    pm.add_argument("--github-interval", type=float, default=POLL_INTERVAL_S, help="seconds between polls of a watched PR")
+    pm.add_argument("--github-quota-floor", type=int, default=QUOTA_FLOOR,
+                    help="REST calls left below which watches are polled less often until the quota resets")
     pm.add_argument("--no-github", action="store_true", help="disable GitHub pull request and workflow run watches")
     pm.add_argument("--once", action="store_true")
 
@@ -291,7 +293,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 mem_alert_gib=args.mem_alert_gib,
                 listener_grace_s=args.listener_grace,
                 dispatcher_grace_s=args.dispatcher_grace,
-                github=None if args.no_github else GitHubWatcher(store, interval_s=args.github_interval),
+                github=None if args.no_github else GitHubWatcher(store, interval_s=args.github_interval,
+                                                                    quota_floor=args.github_quota_floor),
                 stall_s=max(0.0, args.stall_minutes) * 60.0,
                 subagent_idle_s=max(0.0, args.subagent_idle_minutes) * 60.0,
                 member_idle_s=max(0.0, args.member_idle_minutes) * 60.0,

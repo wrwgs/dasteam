@@ -7,11 +7,13 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from dasteam.cli import build_parser
 from dasteam.config import load_config
 from dasteam.daemon.github import GitHubClient, GitHubError, GitHubWatcher, parse_pr_ref
 from dasteam.daemon.monitor import TeamMonitor
@@ -161,6 +163,33 @@ class TestGitHubWatches(unittest.TestCase):
         self.gh.run(149, "job149", conclusion="failure")
         self.gh.reviews.append({"id": 500, "user": {"login": "late"}, "state": "APPROVED"})
         self.assertEqual(self.poll(), ["PR o/r#7 review by late: approved; required check failed: job149"])
+
+    def test_every_page_of_a_long_list_is_asked_with_its_etag(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        for i in range(250):
+            self.gh.run(i, f"job{i}")
+        self.gh.run(149, "job149", "in_progress", None)  # moves to the end: the third of three pages
+        self.gh.reviews = [{"id": i, "user": {"login": "r"}, "state": "COMMENTED"} for i in range(120)]
+        self.gh.reviews[110]["state"] = "PENDING"  # not kept, on the second page
+        self.assertEqual(self.poll(), [])
+        # Nothing changed: every page of every list answers 304 (no counted call).
+        self.gh.calls.clear()
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(len(self.gh.calls), 3 + 2 + 1 + 1 + 2)  # check runs, reviews, status, pr, required
+        self.assertTrue(all(status == 304 for _, status in self.gh.calls), self.gh.calls)
+        # One page changed: only it is read; the others come from the snapshot, in place.
+        self.gh.calls.clear()
+        self.gh.run(149, "job149", conclusion="failure")
+        self.assertEqual(self.poll(), ["PR o/r#7 required check failed: job149"])
+        self.assertEqual([p for p, st in self.gh.calls if st == 200], ["/repos/o/r/commits/" + "a" * 40 + "/check-runs?per_page=100&page=3"])
+        self.gh.calls.clear()
+        self.gh.run(250, "late")  # a fourth page appears; the list keeps its order
+        self.gh.run(250, "late", conclusion="failure")
+        self.assertEqual(self.poll(), ["PR o/r#7 required check failed: late"])
+        snap = self.store.list_pr_watches()[0]["snapshot"]
+        self.assertEqual([r["id"] for r in snap["checks"]["runs"]], [r["id"] for r in self.gh.runs["a" * 40]])
+        self.assertEqual(len(snap["checks"]["runs"]), 251)
+        self.assertEqual(len(snap["reviews"]), 119)
 
     def test_a_rerun_that_turns_green_reports_passed(self) -> None:
         self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
@@ -420,6 +449,119 @@ class TestGitHubWatches(unittest.TestCase):
         self.assertEqual(run("pr", "unwatch", "o/r#7", "--everyone")[1].strip(), "removed 1 watch(es)")
         rc, out = run("pr", "watch", "o/r")
         self.assertEqual(rc, 64, out)
+
+
+class TestGitHubQuota(unittest.TestCase):
+    """The poll interval and the guard on the token's REST quota."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("team-t")
+        self.store.join_session(session_id="m-sid", agent="Nestor", topics=["team-t"], role="manager")
+        self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"])
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.gh = FakeGitHub()
+        self.now = 1_800_000_000.0
+        self.left: tuple[int, float] | None = None
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def watcher(self, **kw: Any) -> GitHubWatcher:
+        return GitHubWatcher(self.store, fetch=self.gh.get, rate=lambda: self.left, clock=lambda: self.now, **kw)
+
+    def polled_ago(self, seconds: float) -> None:
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE pr_watches SET polled_at = strftime('%s','now') - ?", (seconds,))
+
+    def test_a_watch_is_polled_once_a_minute_by_default(self) -> None:
+        self.assertEqual(build_parser().parse_args(["monitor"]).github_interval, 60.0)
+        w = self.watcher()
+        self.assertEqual(w.interval_s, 60.0)
+        w.check_interval_s = 30.0
+        self.polled_ago(40)  # not due: 60 s less half a check is 45 s
+        w.poll_once()
+        self.assertEqual(self.gh.calls, [])
+        self.polled_ago(50)
+        w.poll_once()
+        self.assertEqual(len(self.gh.calls), 6)
+
+    def test_below_the_floor_watches_are_polled_less_often_and_at_zero_not_at_all(self) -> None:
+        w = self.watcher()
+        self.assertEqual(w.interval_now(), 60.0)  # quota unknown: the interval
+        self.left = (4000, self.now + 3600)
+        self.assertEqual((w.quota(), w.interval_now()), (None, 60.0))
+        self.left = (250, self.now + 3600)  # half the floor: twice the interval
+        self.assertEqual((w.quota(), w.interval_now()), ((250, self.now + 3600), 120.0))
+        self.left = (5, self.now + 600)  # 100 times the interval, but not past the reset
+        self.assertEqual(w.interval_now(), 600.0)
+        self.left = (0, self.now + 600)
+        self.assertIsNone(w.interval_now())
+        self.polled_ago(10_000)
+        self.assertEqual(w.poll_once(), ([], []))
+        self.assertEqual(self.gh.calls, [])  # paused: no call at all
+        self.now += 601  # the quota reset
+        self.assertEqual((w.quota(), w.interval_now()), (None, 60.0))
+        w.poll_once()
+        self.assertEqual(len(self.gh.calls), 6)
+
+    def test_running_out_during_a_poll_stops_the_rest_until_the_reset(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=8, agent="Priam", topic="team-t")
+        w = self.watcher()
+        get = self.gh.get
+
+        def last_calls(path: str, etag: str | None) -> tuple[int, str | None, Any]:
+            self.left = (0, self.now + 600)  # this response used the last call
+            return get(path, etag)
+
+        w.fetch = last_calls
+        self.polled_ago(10_000)
+        w.poll_once()
+        self.assertEqual(len(self.gh.calls), 6)  # #7's poll ran to its end
+        self.assertFalse([p for p, _ in self.gh.calls if "/pulls/8" in p])  # #8 waits for the reset
+        self.assertEqual(len(self.store.list_pr_watches()), 2)
+
+    def test_one_quota_alert_to_the_managers_in_the_configured_zone(self) -> None:
+        self.cfg.timezone = "America/Los_Angeles"
+        self.cfg.monitor["disk_alert_gib"] = 0
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=self.watcher())
+        reset = 1_800_003_540.0  # 2027-01-15 00:59 PST
+        self.left = (120, reset)
+        mon.check_once()
+        mon.check_once()
+        alerts = [a for a in self.store.list_alerts() if a["kind"] == "github_quota_low"]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["detail"], "GitHub REST quota low: 120 calls left, resets 00:59 PST; "
+                                              "pull request watches poll every 250s until then")
+        mail = [m for m in self.store.recent_messages(topics=["team-t"]) if "quota" in m["body"]]
+        self.assertEqual([m["to"] for m in mail], [["Nestor"]])
+        self.left = (4999, reset + 3600)  # reset: the alert resolves
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_quota_low"], [])
+
+    def test_client_reads_the_quota_from_every_response(self) -> None:
+        client = GitHubClient()
+        client._token = "t"
+        ok = mock.MagicMock()
+        ok.__enter__.return_value = ok
+        ok.status, ok.headers = 200, {"ETag": '"e"', "X-RateLimit-Remaining": "4321", "X-RateLimit-Reset": "1800000000"}
+        ok.read.return_value = b"{}"
+        with mock.patch("urllib.request.urlopen", return_value=ok):
+            client.get("/x", None)
+        self.assertEqual(client.rate, (4321, 1_800_000_000.0))
+        for code, left in ((304, "4321"), (403, "0")):
+            err = urllib.error.HTTPError("u", code, "m", {"X-RateLimit-Remaining": left, "X-RateLimit-Reset": "1800000600"}, None)
+            with mock.patch("urllib.request.urlopen", side_effect=err):
+                try:
+                    client.get("/x", '"e"')
+                except GitHubError:
+                    pass
+            self.assertEqual(client.rate, (int(left), 1_800_000_600.0))
+
 
 
 if __name__ == "__main__":
