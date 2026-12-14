@@ -30,7 +30,7 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import mirror
+from . import cache_prune, mirror
 from .queue_cpu import QueueCpuMeter
 from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, reclaim_thrashing
 
@@ -113,6 +113,7 @@ class QueueWorker:
         host_trees: str | Path | None = None,
         mirror_root: str | None = None,
         cache_dirs: list[str] | None = None,
+        cache_cap_gib: float = cache_prune.DEFAULT_CAP_GIB,
         tree_env: dict[str, str] | None = None,
     ) -> None:
         self.store = store
@@ -135,7 +136,7 @@ class QueueWorker:
         self.stop_shards_on_exit = stop_shards_on_exit
         # Host trees: per-job copies of workspaces on this host's local disk, synced from the
         # mirror store (`mirror_root`, on the same filesystem), where shards placed on a host tree
-        # run; `cache_dirs`: artifact caches on that volume, collected by the mirror's rule.
+        # run.
         self.host_trees = Path(os.path.abspath(os.path.expanduser(str(host_trees)))) if host_trees else None
         root = mirror_root if mirror_root is not None else os.environ.get(mirror.ROOT_ENV, "")
         self.mirror_root = root or None
@@ -143,7 +144,14 @@ class QueueWorker:
             if not self.mirror_root:
                 raise UsageError(f"--host-trees needs a mirror store (--mirror-root or ${mirror.ROOT_ENV})")
             self.host_trees.mkdir(parents=True, exist_ok=True)
+        # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
+        if not 0 <= cache_cap_gib < float("inf"):
+            raise UsageError("--cache-cap must be a nonnegative number of GiB")
+        self.cache_pruner = cache_prune.CachePruner(
+            self.cache_dirs, int(cache_cap_gib * cache_prune.GIB),
+            log_path=config.logs_dir / f"lake-cache-prune-{self.name}.log",
+            name=f"queue worker {self.name}") if self.cache_dirs else None
         # Environment for runs in a host tree only (a tool cache on the host-trees volume, which a
         # run in the workspace over the network could not hard-link into); it wins over the run's.
         self.tree_env = {str(k): str(v) for k, v in (tree_env or {}).items()}
@@ -561,6 +569,7 @@ class QueueWorker:
         if self.host_trees is not None and "tree_jobs" in cmd:
             self._remove_job_trees(set(cmd.get("tree_jobs") or []))
         self._collect_host_volume(now)
+        self._prune_caches()
 
         # 2. Reconcile running units: claims, receipts, runaway caps, live telemetry
         units_pub: dict[str, dict[str, Any]] = {}
@@ -897,26 +906,46 @@ class QueueWorker:
         return out
 
     def _collect_host_volume(self, now: float) -> None:
-        """Every `mirror.GC_EVERY_S`, collect the mirror store and the artifact caches in the
-        background (the heartbeat does not wait for it)."""
+        """Every `mirror.GC_EVERY_S`, collect the mirror store in the background (the heartbeat
+        does not wait for it)."""
         if self.host_trees is None or now - self._gc_at < mirror.GC_EVERY_S:
             return
         if self._gc_thread is not None and self._gc_thread.is_alive():
             return
         self._gc_at = now
-        root, caches = self.mirror_root, list(self.cache_dirs)
+        root = self.mirror_root
 
         def _collect() -> None:
             try:
                 if root:
                     mirror.MirrorStore(root).collect(wait=False)
-                for d in caches:
-                    mirror.collect_cache(d)
             except Exception as e:
                 print(f"queue worker {self.name}: collection failed: {e}", file=sys.stderr, flush=True)
 
         self._gc_thread = threading.Thread(target=_collect, name=f"worker-gc-{self.name}", daemon=True)
         self._gc_thread.start()
+
+    def _prune_caches(self) -> None:
+        """Start a pruning run of this host's Lake caches when one is due (on the pruner's thread),
+        and record the results of one that finished: one alert per cache it could not bring under
+        its cap, resolved by a run that does."""
+        if self.cache_pruner is None:
+            return
+        results = self.cache_pruner.poll()
+        if not results:
+            return
+        try:
+            open_alerts = {a.get("dedup_key"): a for a in self.store.list_alerts(open_only=True, limit=200)
+                           if a.get("kind") == cache_prune.ALERT_KIND}
+            for r in results:
+                key = f"{cache_prune.ALERT_KIND}:{self.name}:{r.cache}"
+                if r.over:
+                    self.store.create_alert(kind=cache_prune.ALERT_KIND, dedup_key=key,
+                                            detail=cache_prune.alert_detail(r, f" on {self.name}"))
+                elif r.error is None and key in open_alerts:
+                    self.store.resolve_alert(alert_id=open_alerts[key]["id"])
+        except Exception as e:  # the heartbeat goes on; the next run reports again
+            print(f"queue worker {self.name}: cannot record the cache pruning: {e}", file=sys.stderr, flush=True)
 
     def _start_sse_watcher(self) -> None:
         if not isinstance(self.store, RemoteStore):
