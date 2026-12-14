@@ -46,7 +46,10 @@ Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening 
 # Event alerts (swap_thrash, host_low_mem, mem_kill, ...) are resolved once this old; 0 keeps one.
 # alert_ttl_minutes = { swap_thrash = 5, mem_kill = 30 }
 # escalate_minutes = 30 # remind the managers of an alert still open after this, then after twice as long each time; 0 disables
+# lake_caches = ["/path/to/lake-cache"]  # Lake caches (LAKE_CACHE_DIR) of this host to prune under a cap
+# lake_cache_cap_gib = 200               # size cap of each one's artifacts
 ```
+Every 10 minutes the monitor prunes each of `lake_caches` under the cap: the least recently used artifacts that no tree links (link count 1) and that no build used in the last hour go first, each logged to `<DASTEAM_HOME>/logs/lake-cache-prune.log`; when the rest are in use, one `lake_cache_over_cap` alert says so until the cap is met again. A remote `queue worker` does the same for its own `--cache-dir` (cap `--cache-cap`, alert key with the worker's name).
 The dashboard shows free and total space on the filesystem containing `DASTEAM_HOME` before swap out. Below the disk limit, the monitor alerts active team managers once and resolves the alert when free space returns to the limit.
 
 Use **Clear** on an alert in the web dashboard (or `dasteam alerts --resolve ID`) to dismiss it. A dismissed alert stays hidden while its condition persists and is not raised again; it resolves when the condition clears, and a later recurrence alerts again. Alerts that only report an event resolve at once. An alert about something a member answers for (a stalled shard's job, a task they assigned, scratch trees they inherit) goes to that member first, or their stand-in when they are away; the rest go to the team's managers. An alert nobody resolves or dismisses goes to the team's managers after `escalate_minutes`, then again after twice as long each time; events that expire are not escalated.

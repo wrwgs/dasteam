@@ -14,6 +14,7 @@ from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
 from ..platform.metrics import DiskSpace, GIB, HostSampler
+from ..queue import cache_prune
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
 from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, now_ts, owner_name
@@ -100,6 +101,20 @@ class TeamMonitor:
                 raise ValueError
         except (TypeError, ValueError):
             raise UsageError("[monitor] escalate_minutes must be a nonnegative number") from None
+        # Lake caches pruned under a cap (`[monitor] lake_caches`, `lake_cache_cap_gib`; see
+        # `queue.cache_prune`), on the pruner's own thread.
+        caches = config.monitor.get("lake_caches") or []
+        if not isinstance(caches, list) or not all(isinstance(d, str) and d for d in caches):
+            raise UsageError("[monitor] lake_caches must be a list of directories")
+        try:
+            cap_gib = float(config.monitor.get("lake_cache_cap_gib", cache_prune.DEFAULT_CAP_GIB))
+            if not math.isfinite(cap_gib) or cap_gib < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise UsageError("[monitor] lake_cache_cap_gib must be a nonnegative number") from None
+        self.cache_pruner = cache_prune.CachePruner(
+            caches, int(cap_gib * cache_prune.GIB), log_path=config.logs_dir / "lake-cache-prune.log",
+            name="dasteam monitor") if caches else None
         ttl = dict(EVENT_ALERT_TTL_MIN)
         ttl.update({str(k): float(v) for k, v in (config.monitor.get("alert_ttl_minutes") or {}).items()})
         self.alert_ttl_s = {k: v * 60.0 for k, v in ttl.items() if v > 0}  # 0: kept until resolved by hand
@@ -656,6 +671,8 @@ class TeamMonitor:
                     )
                 )
 
+        fired.extend(self._prune_caches())
+
         disk = DiskSpace.sample(self.config.home)
         if disk and disk.free < self.disk_alert_gib * GIB:
             fired.append(self._emit_alert(
@@ -758,6 +775,24 @@ class TeamMonitor:
         self._escalate(ts)
         return fired
 
+    def _prune_caches(self) -> list[dict[str, Any]]:
+        """Start a pruning run of the Lake caches when one is due, and act on the results of one
+        that finished: one alert per cache the run could not bring under its cap, resolved by a
+        run that does."""
+        if self.cache_pruner is None:
+            return []
+        fired: list[dict[str, Any]] = []
+        for r in self.cache_pruner.poll():
+            key = f"{cache_prune.ALERT_KIND}:{r.cache}"
+            if r.over:
+                fired.append(self._emit_alert(kind=cache_prune.ALERT_KIND, dedup_key=key,
+                                              detail=cache_prune.alert_detail(r, "")))
+            elif r.error is None:
+                for a in self.store.list_alerts(open_only=True, limit=200):
+                    if a.get("dedup_key") == key:
+                        self.store.resolve_alert(alert_id=a["id"])
+        return fired
+
     def run(self, *, interval_s: float = 30.0, once: bool = False) -> int:
         if self.github is not None:
             self.github.check_interval_s = max(5.0, interval_s)
@@ -770,5 +805,8 @@ class TeamMonitor:
                     raise
                 print(f"dasteam monitor: store busy, retrying next check: {e}", file=sys.stderr, flush=True)
             if once:
+                if self.cache_pruner is not None:  # report the run this check started
+                    self.cache_pruner.join()
+                    self._prune_caches()
                 return 0
             time.sleep(max(5.0, interval_s))

@@ -92,11 +92,8 @@ first synced: a later change to the workspace is not seen there. The read-only s
 in use like those of a mirror. Job trees live under a worker's host-trees directory
 (`job_tree_path`) and are removed at job end by the worker.
 
-Cache collection (`dasteam tree gc --cache <dir>`, `collect_cache`). A tool's artifact cache on
-the same volume (restored outputs are hard links into it) is never pruned by the tool. A regular
-file of it whose link count is 1 (no tree links it) and that was not accessed, written or linked
-for `max_idle_hours` (the latest of its atime, mtime and ctime: linking or unlinking a file changes
-its ctime) is removed; the mirror's rule.
+A Lake cache on the same volume (restored outputs are hard links into it) is pruned under a cap
+by `cache_prune`, not here.
 """
 
 from __future__ import annotations
@@ -629,31 +626,6 @@ def remove_tree(path: str | Path) -> None:
     p = Path(path)
     if p.is_dir() and not p.is_symlink():
         _remove_tree(p)
-
-
-def collect_cache(cache_dir: str | Path, max_idle_hours: float = DEFAULT_MAX_IDLE_HOURS) -> dict[str, int]:
-    """Remove the files of an artifact cache that no tree links (link count 1) and that were not
-    accessed, written or linked for `max_idle_hours` (module docstring, Cache collection)."""
-    cutoff = time.time() - max_idle_hours * 3600.0
-    out = {"files": 0, "bytes": 0}
-    for dirpath, _, filenames in os.walk(cache_dir):
-        for name in filenames:
-            p = os.path.join(dirpath, name)
-            try:
-                st = os.lstat(p)
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
-                continue
-            if max(st.st_atime, st.st_mtime, st.st_ctime) >= cutoff:
-                continue
-            try:
-                os.unlink(p)
-            except FileNotFoundError:
-                continue
-            out["files"] += 1
-            out["bytes"] += st.st_size
-    return out
 
 
 def rewrite_prefix(value: str, old: str, new: str) -> str:

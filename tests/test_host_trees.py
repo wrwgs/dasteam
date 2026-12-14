@@ -169,31 +169,6 @@ class TestMirroredFile(TempDirCase):
         self.assertEqual(Path(env["LIB"]).read_bytes(), b"archive" * 100)
 
 
-class TestCacheCollection(TempDirCase):
-    def test_unlinked_files_idle_for_the_limit_go(self) -> None:
-        cache = self.tmp / "lake-cache"
-        (cache / "artifacts").mkdir(parents=True)
-        lone = cache / "artifacts" / "lone.olean"
-        linked = cache / "artifacts" / "linked.olean"
-        lone.write_bytes(b"x" * 100)
-        linked.write_bytes(b"y" * 50)
-        os.link(linked, self.tmp / "tree-file")  # a tree links it
-        now = time.time()
-        with mock.patch.object(mirror.time, "time", return_value=now + 3600.0):
-            self.assertEqual(mirror.collect_cache(cache, 24.0), {"files": 0, "bytes": 0})  # not idle yet
-        with mock.patch.object(mirror.time, "time", return_value=now + 25 * 3600.0):
-            self.assertEqual(mirror.collect_cache(cache, 24.0), {"files": 1, "bytes": 100})
-        self.assertFalse(lone.exists())
-        self.assertTrue(linked.exists())
-        os.unlink(self.tmp / "tree-file")  # its tree went: idle from now on
-        with mock.patch.object(mirror.time, "time", return_value=now + 3600.0):
-            self.assertEqual(mirror.collect_cache(cache, 24.0)["files"], 0)
-        buf = io.StringIO()
-        with mock.patch.object(mirror.time, "time", return_value=time.time() + 25 * 3600.0), redirect_stdout(buf):
-            self.assertEqual(dasteam_cli(["tree", "gc", "--cache", str(cache)]), 0)
-        self.assertEqual(buf.getvalue().strip(), f"{cache}: files=1 bytes=50")
-
-
 # ------------------------------------------------------------------
 # The worker's path rewrite
 # ------------------------------------------------------------------

@@ -23,7 +23,7 @@ from .platform import singleton
 from .daemon.server import serve_daemon
 from .daemon.watch import run_codex_watcher
 from .platform.metrics import HostSampler, recommend_concurrency
-from .queue import mirror
+from .queue import cache_prune, mirror
 from .store.client import open_store
 from .tui.top import run_top
 from .tui.web import lock_name as web_lock_name
@@ -151,7 +151,7 @@ def build_parser() -> StrictMetaParser:
     pmr.add_argument("command", nargs=argparse.REMAINDER, help="-- <cmd> [args]")
 
     # tree (writable per-job trees from the mirror store, and the collection of an artifact cache)
-    ptr = sub.add_parser("tree", help="writable trees of a workspace from the mirror store; artifact cache collection")
+    ptr = sub.add_parser("tree", help="writable trees of a workspace from the mirror store; Lake cache pruning")
     ptr_sub = ptr.add_subparsers(dest="tree_cmd", required=True)
     pts = ptr_sub.add_parser(
         "sync",
@@ -169,11 +169,11 @@ def build_parser() -> StrictMetaParser:
     pts.add_argument("--job", help="job id recorded with the tree")
     ptg = ptr_sub.add_parser(
         "gc",
-        help="remove artifact-cache files no tree links (link count 1) that were idle for --max-idle-hours",
+        help="prune Lake caches under a cap now: least recently used artifacts no tree links (link count 1) first",
     )
-    ptg.add_argument("--cache", action="append", default=[], metavar="DIR", help="artifact cache directory (repeatable)")
-    ptg.add_argument("--max-idle-hours", type=float, default=mirror.DEFAULT_MAX_IDLE_HOURS,
-                     help="remove files idle this long (default: %(default)s)")
+    ptg.add_argument("--cache", action="append", default=[], metavar="DIR", help="Lake cache directory (repeatable)")
+    ptg.add_argument("--cap", type=float, default=cache_prune.DEFAULT_CAP_GIB, metavar="GIB",
+                     help="size cap of each cache's artifacts in GiB (default: %(default)s)")
 
     # install
     pin = sub.add_parser("install", help="install tools, skills & Stop hooks (supports shared --prefix)")
@@ -422,13 +422,17 @@ def _run_tree_cli(args: argparse.Namespace) -> int:
     if not args.cache:
         print("dasteam: tree gc needs --cache DIR", file=sys.stderr)
         return EX_USAGE
-    res = {d: mirror.collect_cache(d, args.max_idle_hours) for d in args.cache}
+    if not 0 <= args.cap < float("inf"):
+        print("dasteam: tree gc --cap must be a nonnegative number of GiB", file=sys.stderr)
+        return EX_USAGE
+    results = [cache_prune.prune(d, int(args.cap * cache_prune.GIB)) for d in args.cache]
     if args.json:
-        print(json.dumps(res))
+        print(json.dumps({r.cache: {"size": r.size, "cap": r.cap, "removed": r.removed, "freed": r.freed,
+                                    "over": r.over, "error": r.error} for r in results}))
     else:
-        for d, r in res.items():
-            print(f"{d}: files={r['files']} bytes={r['bytes']}")
-    return 0
+        for r in results:
+            print(r.summary())
+    return 1 if any(r.error or r.over for r in results) else 0
 
 
 def main() -> None:
