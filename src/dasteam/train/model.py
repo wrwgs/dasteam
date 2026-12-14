@@ -121,6 +121,29 @@ class ShardModel(nn.Module):
         elapsed = torch.tensor([max(0.0, float(e)) for _, _, e in shards])
         return self.net(own, neigh, elapsed, torch.full((len(shards),), float(n_other)), machine)
 
+    def start_outputs(self, recs: Sequence[RunRecord]) -> torch.Tensor:
+        """Outputs (log1p scale) at each run's start, `[len(recs), outputs]`, with the runs then
+        running beside it (its neighbours started at or before it) as neighbours: what the shadow
+        asks of a shard it starts, and the first row of `run_loss`."""
+        if not recs:
+            return torch.zeros(0, self.dims.outputs)
+        shard = self.token_sums([r.tokens for r in recs])
+        for i, rec in enumerate(recs):
+            profile = key_profile(rec.key_exact)
+            if profile:
+                shard[i] = shard[i] + self.profiles[bucket(profile, self.dims.profiles)]
+        lists = [[nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0] for rec in recs]
+        counts = torch.tensor([float(len(x)) for x in lists])
+        neigh = torch.zeros(len(recs), self.dims.embed)
+        flat = [toks for x in lists for toks in x]
+        if flat:
+            owner = torch.tensor([i for i, x in enumerate(lists) for _ in x], dtype=torch.long)
+            neigh = neigh.index_add(0, owner, self.token_sums(flat)) / counts.clamp(min=1.0)[:, None]
+        rows = []  # the machine vector is per run
+        for i, rec in enumerate(recs):
+            rows.append(self.net(shard[i:i + 1], neigh[i:i + 1], torch.zeros(1), counts[i:i + 1], rec.machine))
+        return torch.cat(rows, 0)
+
     # --- training ---------------------------------------------------------------------
 
     def run_loss(self, rec: RunRecord) -> torch.Tensor | None:

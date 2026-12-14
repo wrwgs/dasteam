@@ -804,6 +804,18 @@ def build_parser() -> StrictQueueParser:
     pti.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
     pti.add_argument("--include-unmatched", action="store_true",
                      help="also learn from runs that started before the event log (with no neighbours)")
+    pte = sub.add_parser("train-eval", help="score a training setting on the most recent runs of the queue's logs, "
+                                            "read-only (needs the extra dasteam[train])")
+    pte.add_argument("--half-life", type=float, default=None,
+                     help="hours in which a run's weight halves (default: the queue's train_half_life_h; 0: none)")
+    pte.add_argument("--replay", type=int, default=None,
+                     help="older runs replayed per online step (default: the queue's train_replay; 0: none)")
+    pte.add_argument("--holdout", type=float, default=0.2, help="most recent fraction of runs scored (default: 0.2)")
+    pte.add_argument("--epochs", type=int, default=3, help="train-init passes (default: 3)")
+    pte.add_argument("--batch", type=int, default=32, help="train-init runs per step (default: 32)")
+    pte.add_argument("--shuffle", type=int, default=4096, help="train-init shuffle buffer (default: 4096)")
+    pte.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
+    pte.add_argument("--seed", type=int, default=0, help="seed of the model, the shuffle and the replay (default: 0)")
 
     # The global options work after the subcommand too (`queue show ID --json`).
     for action in p._actions:
@@ -1279,8 +1291,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                           f"peak {r['peak_gib']:.2f}-{r['peak_hi_gib']:.2f}G")
             return 0
 
-        if args.cmd in ("train-serve", "train-init"):
+        if args.cmd in ("train-serve", "train-init", "train-eval"):
             try:  # imports PyTorch: only here
+                from ..train.holdout import run_train_eval
                 from ..train.init import run_train_init
                 from ..train.serve import run_train_serve
             except ImportError as e:
@@ -1288,6 +1301,13 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return EX_UNAVAILABLE
             if args.cmd == "train-serve":
                 return run_train_serve(config.home, config.logs_dir, qcfg, interval_s=args.interval)
+            if args.cmd == "train-eval":
+                return run_train_eval(
+                    config.logs_dir, queue_name, config.queue_local_name, qcfg,
+                    half_life_h=qcfg.train_half_life_h if args.half_life is None else args.half_life,
+                    replay=qcfg.train_replay if args.replay is None else args.replay, holdout=args.holdout,
+                    epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
+                    as_json=bool(args.json))
             return run_train_init(config.home, config.logs_dir, queue_name, config.queue_local_name, qcfg,
                                   epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
                                   include_unmatched=args.include_unmatched)

@@ -86,7 +86,7 @@ class TestPredictorSwitch(unittest.TestCase):
                 load_config(home=home, allow_unsafe_fs=True)
 
     def test_train_half_life_setting(self) -> None:
-        self.assertEqual(QueueConfig().train_half_life_h, 24.0)
+        self.assertEqual(QueueConfig().train_half_life_h, 0.0)  # chosen on the history by `queue train-eval`
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
             (home / "config.toml").write_text('[queues.qm]\ntrain_half_life_h = 6\n[queues.qn]\ntrain_half_life_h = 0\n')

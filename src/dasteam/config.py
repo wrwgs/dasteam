@@ -114,9 +114,11 @@ class QueueConfig:
     # Held as machine -> epoch bound, None for all.
     train_exclude: dict[str, float | None] = field(default_factory=dict)
     # How fast old runs fade from the model, in hours: `queue train-init` weights each run's loss
-    # by 2^(-age / half-life), its age measured from the newest run's start in the logs. 0 means
-    # no fading (every run weighs 1).
-    train_half_life_h: float = 24.0
+    # by 2^(-age / half-life), its age measured from the newest run's start in the logs, and the
+    # online replay draws by the same weights. 0 means no fading (every run weighs 1): the default,
+    # since on the history of 12-13 (`queue train-eval`) no half-life of 6, 24 or 72 h predicted
+    # the most recent runs clearly better.
+    train_half_life_h: float = 0.0
     # Online, each step of `queue train-serve` takes the runs finished since the last one plus a
     # replay sample of this many older stored runs, drawn with the same fading weights, so rare
     # commands are not forgotten and the distant past does not dominate. 0: no replay (one step
