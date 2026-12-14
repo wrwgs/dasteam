@@ -20,7 +20,7 @@ from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import EX_BUSY, EX_TEMPFAIL, EX_UNAVAILABLE, EX_USAGE, UsageError, flatten_one_line, fmt_age, fmt_ts, now_ts, wait_slice_s
-from . import blocked, checks
+from . import blocked, cache_prune, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
@@ -760,7 +760,9 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--mirror-root", dest="mirror_root", metavar="DIR",
                      help="with --host-trees: the mirror store (default: $DASTEAM_MIRROR_ROOT)")
     pwk.add_argument("--cache-dir", dest="cache_dirs", action="append", default=[], metavar="DIR",
-                     help="with --host-trees: an artifact cache on that volume, collected hourly (repeatable)")
+                     help="a Lake cache of this host, pruned every 10 minutes under --cache-cap (repeatable)")
+    pwk.add_argument("--cache-cap", dest="cache_cap", type=float, default=cache_prune.DEFAULT_CAP_GIB, metavar="GIB",
+                     help="size cap of each --cache-dir's artifacts in GiB (default: %(default)s)")
     pwk.add_argument("--tree-env", dest="tree_env", action="append", default=[], metavar="NAME=VALUE",
                      help="with --host-trees: an environment variable set only for runs in a host tree (repeatable)")
 
@@ -1182,6 +1184,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 host_trees=args.host_trees,
                 mirror_root=args.mirror_root,
                 cache_dirs=args.cache_dirs,
+                cache_cap_gib=args.cache_cap,
                 tree_env=_parse_tree_env(args.tree_env),
             )
             try:
