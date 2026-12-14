@@ -20,8 +20,9 @@ Core invariants:
   an instance `B@H` in remote worker H's per-job copy of the workspace (its host tree). Each host
   uses only its own builds: a shard that may run in a host tree is eligible on a remote worker
   only once that worker's instances of its builds are done (and then runs in its tree), and on
-  the local host once the home builds are done. With `test_only_home` on, the shards of a
-  test-only job (`manifest.test_only_job`) run only on the local host (stage 2, off by default).
+  the local host once the home builds are done. With `test_only_home` on, a shard that reads
+  home build output (`reads_home_build_output`: a test-only job's, or one after a build into the
+  workspace that is not a host build) runs only on the local host (stage 2, off by default).
   Instances are planned like any shard, on their own host, and never decide a job's state
 """
 
@@ -446,6 +447,29 @@ def host_tree_users(manifest: dict[str, Any]) -> dict[str, tuple[frozenset[str],
     return users
 
 
+def reads_home_build_output(manifest: dict[str, Any]) -> frozenset[str]:
+    """The shards that read build output that exists only in the home workspace, so that on a
+    remote worker they would read it over the network filesystem (`test_only_home` keeps them on
+    the dispatcher host): every shard of a test-only job (`manifest.test_only_job`: its tests read
+    a tree built outside the queue), and every shard with an ancestor build writing into the
+    workspace that is not a host build (its outputs are in no host tree)."""
+    shards = manifest.get("shards") or []
+    if test_only_job(shards):
+        return frozenset(s["id"] for s in shards)
+    specs = {s["id"]: s for s in shards}
+    ws = str(manifest.get("workspace") or "")
+    home_built: dict[str, bool] = {}  # shard -> whether it or an ancestor is such a build
+    readers: set[str] = set()
+    for s in shards:  # topological order
+        deps = s.get("after") or []
+        if any(home_built[d] for d in deps):
+            readers.add(s["id"])
+        home_built[s["id"]] = any(home_built[d] for d in deps) or (
+            specs[s["id"]].get("kind") == "build" and not s.get("per_host")
+            and any(paths_inside(w, ws) for w in s.get("writes") or []))
+    return frozenset(readers)
+
+
 def host_tree_hosts(
     job: dict[str, Any], users: dict[str, tuple[frozenset[str], frozenset[str]]] | None = None
 ) -> dict[str, tuple[frozenset[str], float]]:
@@ -776,7 +800,8 @@ class CandidateShard:
     tree_hosts: frozenset[str] = frozenset()
     # A shard that may run in a host tree: on a remote worker only in that worker's tree.
     host_tree_user: bool = False
-    # A shard of a test-only job while `test_only_home` is on: on the dispatcher host only.
+    # A shard that reads home build output (`reads_home_build_output`) while `test_only_home` is
+    # on: on the dispatcher host only.
     home_only: bool = False
     tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
     est: PlanEstimate | None = None  # the estimate its fields hold, which its start records
@@ -1064,7 +1089,7 @@ class _WorkerState:
         if cand.instance:  # pinned to its host, where it writes only its own tree
             return True
         if cand.home_only and not self.is_local:
-            return False  # a test-only job's shard under `test_only_home`
+            return False  # it reads home build output, under `test_only_home`
         if cand.host_tree_user and not self.is_local and self.name not in cand.tree_hosts:
             return False  # each host uses only its own builds
         if self.accepts_any:
@@ -1206,7 +1231,7 @@ def plan(
         cancel_shards = set(job.get("cancel_shards") or [])
         users = host_tree_users(job["manifest"])
         by_host = host_tree_hosts(job, users)
-        home_only = cfg.test_only_home and test_only_job(job["manifest"]["shards"])
+        home_only = reads_home_build_output(job["manifest"]) if cfg.test_only_home else frozenset()
         for sh in job["shards"]:
             sid = sh["shard_id"]
             if sid in cancel_shards or sid not in spec_by_id:
@@ -1251,7 +1276,7 @@ def plan(
                     hosts=hosts,
                     tree_hosts=tree_hosts,
                     host_tree_user=sid in users,
-                    home_only=home_only,
+                    home_only=sid in home_only,
                 )
             )
 

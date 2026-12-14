@@ -2,8 +2,9 @@
 run and writing only inside the workspace, whose ancestors are host builds; `per_host` is
 ignored), and a test-only job (it names no build) gets a note at submit, the monitor's
 `test_only_jobs` alert and its share on the dashboard and in `queue status`, keeping its
-placement. Stage 2, off by default: with `test_only_home` its shards run only on the dispatcher
-host. Placement through the dispatcher's real ticks with a fake remote worker that has host
+placement. Stage 2, off by default: with `test_only_home` a shard that reads home build output
+(a test-only job's, or one after a build into the workspace that is not a host build) runs only
+on the dispatcher host. Placement through the dispatcher's real ticks with a fake remote worker that has host
 trees, under both positions of the switch."""
 
 from __future__ import annotations
@@ -132,6 +133,30 @@ class TestPlacement(_Case):
         self.assertEqual(rows["t"]["state"], "ready")
         rows = self.ticks(40, ROOMY, until_done=True)
         self.assert_home(rows["t"])
+        self.assertEqual(self.worker.started, [])
+
+    # G builds into the workspace but runs outside it, so it is no host build: U reads its output,
+    # which exists only at home
+    def home_built(self) -> list[dict]:
+        return [{"id": "G", "kind": "build", "cmd": PASS, "cwd": str(self.root), "outputs": [str(self.ws / "gen")],
+                 "mem_gib": 0.1, "expected_s": 30},
+                {"id": "U", "cmd": PASS, "after": ["G"], "mem_gib": 0.5, "expected_s": 30}]
+
+    def test_a_task_after_a_home_only_build_keeps_its_placement_with_test_only_home_off(self) -> None:
+        self.start()
+        self.submit(self.home_built())
+        rows = self.ticks(6, TIGHT)
+        self.assertEqual(self.worker.started, ["U"])
+        self.assertEqual((rows["U"]["tree"], rows["U"]["attempt_host"]), ("home", f"{REMOTE_HOST_PREFIX}mac2"))
+
+    def test_a_task_after_a_home_only_build_runs_only_at_home_with_test_only_home_on(self) -> None:
+        self.start(test_only_home=True)
+        self.submit(self.home_built())
+        rows = self.ticks(6, TIGHT)
+        self.assertEqual(self.worker.started, [])
+        self.assertEqual((rows["G"]["state"], rows["U"]["state"]), ("done", "ready"))
+        rows = self.ticks(40, ROOMY, until_done=True)
+        self.assert_home(rows["U"])
         self.assertEqual(self.worker.started, [])
 
     def test_test_only_home_leaves_a_job_with_a_build_alone(self) -> None:

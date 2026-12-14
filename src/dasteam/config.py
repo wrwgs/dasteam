@@ -94,9 +94,11 @@ class QueueConfig:
     # submit` and `queue run` refuse jobs (exit 76). 0 turns admission control off.
     busy_core_h: float = 0.0
     room_core_h: float | None = None
-    # Stage 2 of placing test-only jobs (`manifest.test_only_job`: the job names no build): when
-    # true, their shards run only on the dispatcher host; false (the default) keeps their placement
-    # on any worker, over the shared filesystem on a remote one. The owner switches it on.
+    # Stage 2 of the placement: when true, a shard that reads home build output
+    # (`scheduler.reads_home_build_output`: a test-only job's, or one after a build into the
+    # workspace that is not a host build) runs only on the dispatcher host; false (the default)
+    # keeps its placement on any worker, over the shared filesystem on a remote one. The owner
+    # switches it on.
     test_only_home: bool = False
     # What answers "what will this set of shards need on this machine over the next minutes"
     # (`dasteam.queue.predictor`): "default" (today's measured-history estimates) or "model"

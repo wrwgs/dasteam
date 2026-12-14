@@ -81,7 +81,7 @@ A dispatcher cannot see shards another container started: it refuses to start wh
 ```
 `dasteam_ctrl status web` prints the page's link again.
 
-Placement is the queue's: a remote worker with host trees runs a job's builds that run and write inside its workspace again in its own copy, and the shards that use them there. No worker can build for a job that names no build (test-only): `queue submit` says so, the monitor alerts its submitter once a day, the dashboard's Queue section shows the share of the last hour's jobs that are test-only, and `queue status` (without a job) today's share by hour. With `[queues.<q>] test_only_home = true` (off by default) such jobs run only on the dispatcher host.
+Placement is the queue's: a remote worker with host trees runs a job's builds that run and write inside its workspace again in its own copy, and the shards that use them there. No worker can build for a job that names no build (test-only): `queue submit` says so, the monitor alerts its submitter once a day, the dashboard's Queue section shows the share of the last hour's jobs that are test-only, and `queue status` (without a job) today's share by hour. With `[queues.<q>] test_only_home = true` (off by default) such jobs, and the shards after a build into the workspace that is not a host build, run only on the dispatcher host.
 
 The dashboard shows each job's CPU as measured, in cores (`8.6c`; a shard counts once the dispatcher or its worker has measured a rate), split by host when it runs on several, and a row per host: the dispatcher's own host first, then each remote worker, with running shards, measured CPU against the host's budget and memory. The dispatcher's host is named by its short host name, or:
 ```toml
