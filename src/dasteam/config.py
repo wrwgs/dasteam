@@ -239,6 +239,13 @@ class DasteamConfig:
             return self.queues[name]
         return QueueConfig(name=name)
 
+    @property
+    def is_host_home(self) -> bool:
+        """Whether this is the host's own home (`host_home`): only its dispatcher and workers may
+        take the host's queue cgroups (`dasteam/work/<queue>`), which one home owns. Any other
+        home (a test's, a second home) leaves them alone and runs its shards without cgroups."""
+        return self.home.expanduser().resolve() == host_home().expanduser().resolve()
+
     def resolve_artifact_path(self, rel_or_abs: str) -> Path:
         p = Path(rel_or_abs)
         if not p.is_absolute():
@@ -393,6 +400,29 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     return qc
 
 
+def _user_config() -> dict[str, Any]:
+    """`~/.config/dasteam/config.toml` (or under `$XDG_CONFIG_HOME`)."""
+    return _load_toml(Path(
+        os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
+    ).expanduser() / "dasteam" / "config.toml")
+
+
+def _resolve_home(home: str | Path | None, raw: dict[str, Any]) -> Path:
+    if home is not None:
+        return Path(home).expanduser()
+    if os.environ.get("DASTEAM_HOME"):
+        return Path(os.environ["DASTEAM_HOME"]).expanduser()
+    if "home" in raw:
+        return Path(str(raw["home"])).expanduser()
+    return default_home()
+
+
+def host_home() -> Path:
+    """The home this environment names when none is given: `$DASTEAM_HOME`, the user config's
+    `home`, or the default (as `load_config()` resolves it)."""
+    return _resolve_home(None, _user_config())
+
+
 def load_config(
     *,
     home: str | Path | None = None,
@@ -402,19 +432,8 @@ def load_config(
 ) -> DasteamConfig:
     # Load user config (~/.config/dasteam/config.toml) first so a `home = ...` setting there
     # takes effect before reading `<home>/config.toml` (e.g. under non-login `docker exec`).
-    user_cfg_path = Path(
-        os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))
-    ).expanduser() / "dasteam" / "config.toml"
-    raw = _load_toml(user_cfg_path)
-
-    if home is not None:
-        resolved_home = Path(home).expanduser()
-    elif os.environ.get("DASTEAM_HOME"):
-        resolved_home = Path(os.environ["DASTEAM_HOME"]).expanduser()
-    elif "home" in raw:
-        resolved_home = Path(str(raw["home"])).expanduser()
-    else:
-        resolved_home = default_home()
+    raw = _user_config()
+    resolved_home = _resolve_home(home, raw)
 
     home_raw = _load_toml(resolved_home / "config.toml")
     merged = {**raw, **home_raw}
