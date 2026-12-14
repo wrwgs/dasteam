@@ -1,4 +1,4 @@
-"""Per-host local builds: writable host trees (`dasteam tree sync`/`gc`), `per_host` builds and
+"""Per-host local builds: writable host trees (`dasteam tree sync`/`gc`), host builds and
 their instances `B@H` (per-host readiness, the backfill-only placement, the fallback when an
 instance fails), the worker's path rewrite and tree removal, and schema 26."""
 
@@ -24,7 +24,7 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import mirror
 from dasteam.queue.dispatcher import INSTANCE_FAIL_ALERT, LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
-from dasteam.queue.manifest import validate_manifest
+from dasteam.queue.manifest import REMOTE_IGNORED, validate_manifest
 from dasteam.queue.mirror import MirrorStore
 from dasteam.queue.scheduler import (
     Accounts,
@@ -208,30 +208,54 @@ class TestPerHostManifest(TempDirCase):
 
     def test_valid_chain_and_flags(self) -> None:
         m = self.manifest([
-            {"id": "lib", "kind": "build", "cmd": "make", "outputs": ["out/lib"], "per_host": True},
-            {"id": "tests", "kind": "build", "cmd": "make t", "outputs": ["out/t"], "per_host": True, "after": ["lib"]},
+            {"id": "lib", "kind": "build", "cmd": "make", "outputs": ["out/lib"]},
+            {"id": "tests", "kind": "build", "cmd": "make t", "outputs": ["out/t"], "after": ["lib"]},
             {"id": "t1", "cmd": "check", "after": ["tests"]},
             {"id": "ub", "cmd": "UB=1 check", "after": ["tests"], "host_tree": False},
         ])
         flags = {s["id"]: (s["per_host"], s["host_tree"]) for s in m["shards"]}
         self.assertEqual(flags, {"lib": (True, True), "tests": (True, True), "t1": (False, True), "ub": (False, False)})
 
-    def test_rules(self) -> None:
+    def test_the_queue_derives_host_builds(self) -> None:
+        """A build is a host build when it writes only inside the workspace, may run in a host
+        tree, and its ancestors are host builds; `per_host` in a manifest changes nothing."""
         cases = [
-            ([{"id": "t", "cmd": "x", "per_host": True}], "'per_host' is for a build"),
-            ([{"id": "b", "kind": "build", "cmd": "x", "outputs": ["/elsewhere/out"], "per_host": True}],
-             "outputs must lie in the workspace"),
-            ([{"id": "a", "kind": "build", "cmd": "x", "outputs": ["out/a"]},
-              {"id": "b", "kind": "build", "cmd": "y", "outputs": ["out/b"], "per_host": True, "after": ["a"]}],
-             "its ancestor 'a' is not per_host"),
-            ([{"id": "b", "kind": "build", "cmd": "x", "outputs": ["out/b"], "per_host": True, "host_tree": False}],
-             "drop 'host_tree = false'"),
-            ([{"id": "b", "kind": "build", "cmd": "x", "outputs": ["out/b"], "per_host": "yes"}],
-             "'per_host' must be true or false"),
+            ("a task", [{"id": "x", "cmd": "x", "per_host": True}], {"x": False}),
+            ("an output outside", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["/elsewhere/out"]}],
+             {"x": False}),
+            ("a default output (the workspace)", [{"id": "x", "kind": "build", "cmd": "x"}], {"x": True}),
+            ("one output outside of two", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["out/a", "/elsewhere/b"]}],
+             {"x": False}),
+            ("after a build that stays home",
+             [{"id": "a", "kind": "build", "cmd": "x", "outputs": ["/elsewhere/a"]},
+              {"id": "x", "kind": "build", "cmd": "y", "outputs": ["out/b"], "after": ["a"], "per_host": True}],
+             {"a": False, "x": False}),
+            ("after a task", [{"id": "a", "cmd": "x"}, {"id": "x", "kind": "build", "cmd": "y", "outputs": ["out/b"],
+                                                       "after": ["a"]}], {"a": False, "x": False}),
+            ("run outside the workspace", [{"id": "x", "kind": "build", "cmd": "x", "cwd": "/elsewhere",
+                                            "outputs": [str(self.tmp / "out/b")]}], {"x": False}),
+            ("host_tree = false", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["out/b"], "host_tree": False}],
+             {"x": False}),
+            ("per_host = false is ignored", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["out/b"],
+                                              "per_host": False}], {"x": True}),
+            ("per_host of any value is ignored", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["out/b"],
+                                                   "per_host": "yes"}], {"x": True}),
         ]
-        for shards, msg in cases:
-            with self.subTest(msg=msg), self.assertRaisesRegex(UsageError, msg):
-                self.manifest(shards)
+        for what, shards, want in cases:
+            with self.subTest(what):
+                self.assertEqual({s["id"]: s["per_host"] for s in self.manifest(shards)["shards"]}, want)
+
+    def test_per_host_gets_the_one_line_of_remote(self) -> None:
+        (self.tmp / "out").mkdir(exist_ok=True)
+        for shard, noted in ((({"id": "b", "kind": "build", "cmd": "x", "outputs": ["out/b"], "per_host": True}), True),
+                             (({"id": "b", "kind": "build", "cmd": "x", "outputs": ["out/b"]}), False)):
+            _, warns = validate_manifest({"workspace": str(self.tmp), "shards": [shard]}, base_dir=self.tmp,
+                                         check_paths=False)
+            self.assertEqual(REMOTE_IGNORED in warns, noted)
+        _, warns = validate_manifest({"workspace": str(self.tmp), "defaults": {"per_host": True},
+                                      "shards": [{"id": "b", "kind": "build", "cmd": "x"}]},
+                                     base_dir=self.tmp, check_paths=False)
+        self.assertEqual(warns.count(REMOTE_IGNORED), 1)
 
 
 # ------------------------------------------------------------------
@@ -250,8 +274,8 @@ class TestSchema(TempDirCase):
         conn.close()
         store = LocalStore(cfg)  # migrates
         try:
-            self.assertEqual(SCHEMA_VERSION, 26)
-            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], 26)
+            self.assertGreaterEqual(SCHEMA_VERSION, 26)
+            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
             cols = {r["name"] for r in store.query_sql("PRAGMA table_info(shards)")}
             self.assertLessEqual({"instance_of", "tree"}, cols)
             manifest = {"workspace": "/w", "shards": [{"id": "b", "cmd": "x"}]}
@@ -469,7 +493,7 @@ class TestEndToEndHostTrees(TempDirCase):
             "workspace": str(self.ws),
             "env": {"FLAG": str(self.flag), "WS_ROOT": str(self.ws), **env},
             "shards": [
-                {"id": "B", "kind": "build", "per_host": True, "cmd": [sys.executable, "-c", BUILD],
+                {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD],
                  "outputs": ["out"], "cores": 1, "mem_gib": 0.5, "expected_s": 30},
                 {"id": "T", "kind": "task", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
                  "cmd": [sys.executable, "-c", TASK, str(self.ws / "out" / "x")]},

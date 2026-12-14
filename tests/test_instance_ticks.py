@@ -255,9 +255,9 @@ class TestInstanceTicks(unittest.TestCase):
                     for w in workers.values():
                         w.tick()  # online, with host trees, before the job
                     raw = {"workspace": str(ws), "env": {"FLAG": str(flag)}, "shards": [
-                        {"id": "B1", "kind": "build", "per_host": True, "idempotent": True, "outputs": ["out1"],
+                        {"id": "B1", "kind": "build", "idempotent": True, "outputs": ["out1"],
                          "cmd": [sys.executable, "-c", self.BUILD], "cores": 1, "mem_gib": 0.5, "expected_s": 30},
-                        {"id": "B2", "kind": "build", "per_host": True, "idempotent": True, "outputs": ["out2"],
+                        {"id": "B2", "kind": "build", "idempotent": True, "outputs": ["out2"],
                          "after": ["B1"], "cmd": [sys.executable, "-c", "pass"], "cores": 1, "mem_gib": 0.5,
                          "expected_s": 30},
                         {"id": "T", "kind": "task", "after": ["B2"], "cmd": [sys.executable, "-c", "pass"],

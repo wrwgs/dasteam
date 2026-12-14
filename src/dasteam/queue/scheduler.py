@@ -15,11 +15,15 @@ Core invariants:
 - A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`); one
   admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
 - Priority-aware memory pressure victim selection & per-shard runaway cap
-- Per-host instances: a `per_host` build `B` also runs as an instance `B@H` in remote worker H's
-  per-job copy of the workspace (its host tree). Each host uses only its own builds: a shard that
-  may run in a host tree is eligible on a remote worker only once that worker's instances of its
-  builds are done (and then runs in its tree), and on the local host once the home builds are
-  done. Instances are planned like any shard, on their own host, and never decide a job's state
+- Per-host instances: a host build `B` (`manifest.host_build`: a build run and writing only inside
+  the workspace whose ancestors are host builds; `per_host` in the normalized manifest) also runs as
+  an instance `B@H` in remote worker H's per-job copy of the workspace (its host tree). Each host
+  uses only its own builds: a shard that may run in a host tree is eligible on a remote worker
+  only once that worker's instances of its builds are done (and then runs in its tree), and on
+  the local host once the home builds are done. With `test_only_home` on, a shard that reads
+  home build output (`reads_home_build_output`: a test-only job's, or one after a build into the
+  workspace that is not a host build) runs only on the local host (stage 2, off by default).
+  Instances are planned like any shard, on their own host, and never decide a job's state
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import QueueConfig
-from .manifest import paths_inside, write_sets_overlap
+from .manifest import paths_inside, test_only_job, write_sets_overlap
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -411,10 +415,11 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def host_tree_users(manifest: dict[str, Any]) -> dict[str, tuple[frozenset[str], frozenset[str]]]:
-    """The shards that may run in a host tree, each with (its per_host ancestors, its other direct
-    prerequisites). A shard may when it is not per_host itself, does not refuse host trees
-    (`host_tree`), has a per_host ancestor, and no other ancestor is a build writing into the
-    workspace (that build's outputs are not in a host tree)."""
+    """The shards that may run in a host tree, each with (its host-build ancestors, its other direct
+    prerequisites). A shard may when it is not a host build itself (`per_host`), does not refuse
+    host trees (`host_tree`), has a host-build ancestor, and no other ancestor is a build writing
+    into the workspace (that build's outputs are not in a host tree). An ancestor build writing
+    only outside the workspace does not prevent it: its outputs are read where they lie."""
     shards = manifest.get("shards") or []
     if not any(s.get("per_host") for s in shards):
         return {}
@@ -440,6 +445,44 @@ def host_tree_users(manifest: dict[str, Any]) -> dict[str, tuple[frozenset[str],
             continue
         users[s["id"]] = (per_host, frozenset(d for d in s.get("after") or [] if not specs[d].get("per_host")))
     return users
+
+
+def reads_home_build_output(manifest: dict[str, Any]) -> frozenset[str]:
+    """The shards that read build output that exists only in the home workspace, so that on a
+    remote worker they would read it over the network filesystem (`test_only_home` keeps them on
+    the dispatcher host): every shard of a test-only job (`manifest.test_only_job`: its tests read
+    a tree built outside the queue), and every shard with an ancestor build writing into the
+    workspace that is not a host build (its outputs are in no host tree)."""
+    shards = manifest.get("shards") or []
+    if test_only_job(shards):
+        return frozenset(s["id"] for s in shards)
+    specs = {s["id"]: s for s in shards}
+    ws = str(manifest.get("workspace") or "")
+
+    # Decided over each shard's ancestors in an order of `after` built here, not by list position
+    deps = {sid: [d for d in s.get("after") or [] if d in specs] for sid, s in specs.items()}
+    waiting = {sid: len(ds) for sid, ds in deps.items()}
+    children: dict[str, list[str]] = {sid: [] for sid in specs}
+    for sid, ds in deps.items():
+        for d in ds:
+            children[d].append(sid)
+    ready = [sid for sid, n in waiting.items() if n == 0]
+    # Whether a shard, or one of its ancestors, is a build into the workspace that is not a host build
+    home_built: dict[str, bool] = {}
+    readers: set[str] = set()
+    while ready:
+        sid = ready.pop()
+        s = specs[sid]
+        upstream = any(home_built[d] for d in deps[sid])
+        if upstream:
+            readers.add(sid)
+        home_built[sid] = upstream or (s.get("kind") == "build" and not s.get("per_host")
+                                       and any(paths_inside(w, ws) for w in s.get("writes") or []))
+        for c in children[sid]:
+            waiting[c] -= 1
+            if waiting[c] == 0:
+                ready.append(c)
+    return frozenset(readers)
 
 
 def host_tree_hosts(
@@ -772,6 +815,9 @@ class CandidateShard:
     tree_hosts: frozenset[str] = frozenset()
     # A shard that may run in a host tree: on a remote worker only in that worker's tree.
     host_tree_user: bool = False
+    # A shard that reads home build output (`reads_home_build_output`) while `test_only_home` is
+    # on: on the dispatcher host only.
+    home_only: bool = False
     tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
     est: PlanEstimate | None = None  # the estimate its fields hold, which its start records
     # The estimate on each worker (by name), asked lazily at its first use and kept for the plan:
@@ -1057,6 +1103,8 @@ class _WorkerState:
             return False
         if cand.instance:  # pinned to its host, where it writes only its own tree
             return True
+        if cand.home_only and not self.is_local:
+            return False  # it reads home build output, under `test_only_home`
         if cand.host_tree_user and not self.is_local and self.name not in cand.tree_hosts:
             return False  # each host uses only its own builds
         if self.accepts_any:
@@ -1198,6 +1246,7 @@ def plan(
         cancel_shards = set(job.get("cancel_shards") or [])
         users = host_tree_users(job["manifest"])
         by_host = host_tree_hosts(job, users)
+        home_only = reads_home_build_output(job["manifest"]) if cfg.test_only_home else frozenset()
         for sh in job["shards"]:
             sid = sh["shard_id"]
             if sid in cancel_shards or sid not in spec_by_id:
@@ -1242,6 +1291,7 @@ def plan(
                     hosts=hosts,
                     tree_hosts=tree_hosts,
                     host_tree_user=sid in users,
+                    home_only=sid in home_only,
                 )
             )
 

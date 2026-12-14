@@ -14,6 +14,7 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
 | One short command (under 5 minutes) | `queue submit --cores <n> --cwd <dir> [--writes <path> \| --no-writes] --label "<what>" -- <cmd...>` |
 | Several independent items (fixtures, modules, files, seeds, sweep points, bisect candidates) | One manifest, **one shard per item**: `queue submit --manifest <file\|->` |
 | A build, then checks that use it | One manifest: the build shard, then one shard per check with `"after": ["build"]` |
+| Tests of a tree you already built | Still one manifest with the builds the tests need as its first shards (seconds when built): no worker can build for a job that names no build, `queue submit` says so and the monitor alerts its author |
 | The same check on several trees or commits | One manifest or several jobs, **submitted together**, not one after the other |
 
 ### Manifest (JSON or TOML)

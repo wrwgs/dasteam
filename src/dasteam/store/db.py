@@ -39,7 +39,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 26
+SCHEMA_VERSION = 27
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -117,6 +117,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     archived    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_queue_state ON jobs(queue_name, state, archived);
+
+-- One row per job submitted since version 27: what the monitor and the dashboard count per day
+-- and hour, without reading the jobs' manifests.
+CREATE TABLE IF NOT EXISTS job_submits (
+    job_id      TEXT PRIMARY KEY,
+    created_at  REAL NOT NULL,
+    who         TEXT NOT NULL,
+    team        TEXT NOT NULL,
+    test_only   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_job_submits_created ON job_submits(created_at);
 
 CREATE TABLE IF NOT EXISTS shards (
     job_id      TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -630,7 +641,9 @@ class LocalStore:
         with one notice to its member (`_drop_plain_free`); and `tasks.level` (`msg task add --level`);
         version 26 adds `shards.instance_of` (an instance `B@H` of the per_host build `B` on worker
         `H`; null for a manifest's own shards) and `shards.tree` (the tree an attempt runs in:
-        `home`, the workspace, or `host`, a worker's per-job copy; null before it starts).
+        `home`, the workspace, or `host`, a worker's per-job copy; null before it starts); version 27
+        adds the `job_submits` table (created by the schema script; a row per job submitted since,
+        with whether it is test-only).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -3998,6 +4011,11 @@ class LocalStore:
                     ts,
                 ),
             )
+            if "test_only" in manifest:  # a validated manifest records it
+                conn.execute(
+                    "INSERT INTO job_submits(job_id, created_at, who, team, test_only) VALUES (?, ?, ?, ?, ?)",
+                    (job_id, ts, who, team, int(bool(manifest["test_only"]))),
+                )
             for sh in manifest.get("shards", []):
                 st = "ready" if not sh.get("after") else "pending"
                 conn.execute(
@@ -4097,6 +4115,16 @@ class LocalStore:
                 if j:
                     out.append(j)
             return out
+
+    def jobs_since(self, since: float) -> list[dict[str, Any]]:
+        """The jobs submitted at or after `since` (`job_submits`), oldest first: `id`, `who`, `team`,
+        `created_at` and `test_only` (0 or 1)."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT job_id AS id, who, team, created_at, test_only FROM job_submits "
+                "WHERE created_at >= ? ORDER BY created_at", (float(since),)
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def request_cancel(self, job_id: str, shard_id: str | None = None) -> dict[str, Any]:
         with self._tx(write=True) as conn:

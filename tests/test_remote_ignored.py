@@ -24,7 +24,7 @@ from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
 from test_instance_ticks import FakeTreeWorker
 
-NOTICE = "remote/--local-only are ignored: workers are equivalent"
+NOTICE = "remote/per_host/--local-only are ignored: placement is the queue's"
 # The dispatcher host under swap backpressure: nothing starts there
 SWAPPING = HostMetrics(
     cores_total=8, cores_effective=8.0, cpu_busy_pct=10.0, cpu_idle_pct=90.0, runq=1, mem_total_gib=64.0,
@@ -109,7 +109,7 @@ class TestPlacement(_Base):
     def test_a_job_queued_with_remote_false_is_placed_on_a_remote_worker(self) -> None:
         """A manifest stored before `remote` was ignored: its per_host build gets its instance."""
         manifest, _ = validate_manifest(
-            {"shards": [{"id": "B", "cmd": ["true"], "outputs": ["out"], "per_host": True, "mem_gib": 0.5},
+            {"shards": [{"id": "B", "cmd": ["true"], "outputs": ["out"], "mem_gib": 0.5},
                         {"id": "T", "cmd": ["true"], "outputs": [], "after": ["B"], "mem_gib": 0.5}]},
             base_dir=self.ws, queue_cfg=self.cfg.queue_config("default"))
         for sh in manifest["shards"]:

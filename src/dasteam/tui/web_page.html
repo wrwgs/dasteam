@@ -1035,12 +1035,26 @@ function renderJobs(s) {
   }
   // Standard shard-seconds delivered over the trailing window; the unrated part in the hover.
   const d = s.queue.delivered;
+  let delivered = null;
   if (d) {
     const n = v => Math.round(v).toLocaleString("en-US");
     const per = d.window_s == null ? "" : d.window_s % 60 === 0 ? ` / ${d.window_s / 60} min` : ` / ${d.window_s} s`;
-    replace("qextra", el("span", {
+    delivered = el("span", {
       title: `standard shard-seconds delivered${per ? " in the last" + per.slice(2) : ""}; ${n(d.unrated_s)} s more by commands without standards (unrated)`,
-      text: ` · delivered ${n(d.rated_s)} s${per}` }));
+      text: ` · delivered ${n(d.rated_s)} s${per}` });
+  }
+  // The share of the last hour's jobs that are test-only: they name no build, so no worker can
+  // build for their tests.
+  const to = s.queue.test_only;
+  let testOnly = null;
+  if (to && to.jobs) {
+    testOnly = el("span", {
+      class: to.test_only ? "yellow" : "",
+      title: `jobs submitted in the last ${Math.round(to.window_s / 60)} min that name no build (no worker can build for their tests): ${to.test_only} of ${to.jobs}`,
+      text: ` · test-only ${Math.round(100 * to.test_only / to.jobs)}% (${to.test_only}/${to.jobs}) / ${Math.round(to.window_s / 60)} min` });
+  }
+  if (delivered || testOnly) {
+    replace("qextra", delivered, testOnly);
   } else {
     setText("qextra", "");
   }

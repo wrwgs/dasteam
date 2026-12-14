@@ -513,7 +513,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     # Worker registers itself first
                     worker.tick()
 
-                    # Submit DAG: build (must run locally) -> task (routes to mac2)
+                    # Submit DAG: build (must run locally: it writes outside the workspace, so it is no
+                    # host build) -> task (routes to mac2)
                     raw = {
                         "label": "build-then-task",
                         "shards": [
@@ -524,7 +525,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                 "cwd": str(work_dir),
                                 "cores": 1,
                                 "mem_gib": 0.5,
-                                "no_writes": True,
+                                "outputs": [str(root / "built")],
                             },
                             {
                                 "id": "task1",
