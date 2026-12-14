@@ -325,13 +325,14 @@ def waiting_core_s(jobs: list[dict[str, Any]], history: History,
                    started: set[tuple[str, str]] | frozenset[tuple[str, str]] = frozenset()) -> float:
     """The work admitted jobs have not started, in core-seconds: expected seconds x cores
     (`History.shard_estimate`) summed over every shard of a queued or running job that waits on
-    `after` (`pending`) or is `ready`. Shards in `started` (begun this tick), cancelled shards
-    and the shards of a job being cancelled do not count."""
+    `after` (`pending`) or is `ready`, instances with the spec `shard_specs` gives them. Shards
+    in `started` (begun this tick), cancelled shards and the shards of a job being cancelled do
+    not count."""
     total = 0.0
     for job in jobs:
         if job["state"] not in ("queued", "running") or job.get("cancel_requested"):
             continue
-        specs = {s["id"]: s for s in job["manifest"]["shards"]}
+        specs = shard_specs(job)
         cancel_shards = set(job.get("cancel_shards") or [])
         for sh in job["shards"]:
             sid = sh["shard_id"]
