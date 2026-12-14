@@ -406,7 +406,10 @@ class TestDiscipline(unittest.TestCase):
         for text in ("# Hector.scout: task #1 on team team-t (sub-agent of Hector)", "- Done when: table of 14 rows",
                      "- Time cap: 90m.", "- Tree: /s/Hector.scout-x at abc", "- Result to: Hector",
                      '`msg join --as Hector.scout --topic team-t --status "Classify failures"`',
-                     "`Hector.scout-<purpose>` under `/s`", "## Project\nPin the roots."):
+                     "`Hector.scout-<purpose>` under `/s`", "## Project\nPin the roots.",
+                     "| A command with long output (a build, a test run, a log) | Write it to a file and search it "
+                     "with `grep`, `head` or `tail` | Read it whole |",
+                     "| The done-criterion is met | Finish (below) at once |"):
             self.assertIn(text, out)
         self.assertNotIn("{", out)  # every placeholder filled
         # A member's task prints as a brief without the sub-agent card.
