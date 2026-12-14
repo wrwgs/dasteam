@@ -210,11 +210,13 @@ class TestPlacementFields(TempDirCase):
 # ------------------------------------------------------------------
 
 class TestSchema(TempDirCase):
-    def test_upgrade_from_27_adds_the_job_host(self) -> None:
+    def test_upgrade_from_27_adds_the_placement_columns(self) -> None:
         cfg = load_config(home=self.tmp / "home")
         LocalStore(cfg).close()
         conn = sqlite3.connect(cfg.db_path)
         conn.execute("ALTER TABLE jobs DROP COLUMN host")
+        conn.execute("ALTER TABLE jobs DROP COLUMN placed_core_s")
+        conn.execute("ALTER TABLE shards DROP COLUMN start_core_s")
         conn.execute("PRAGMA user_version = 27")
         conn.commit()
         conn.close()
@@ -225,9 +227,10 @@ class TestSchema(TempDirCase):
             store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
                              label="x", manifest=manifest)
             self.assertIsNone(store.get_job("j1")["host"])
-            store.update_job_state(job_id="j1", state="running", host="mac2",
-                                   shards=[{"shard_id": "b", "state": "running"}])
-            self.assertEqual(store.get_job("j1")["host"], "mac2")
+            store.update_job_state(job_id="j1", state="running", host="mac2", placed_core_s=120.0,
+                                   shards=[{"shard_id": "b", "state": "running", "start_core_s": 60.0}])
+            job = store.get_job("j1")
+            self.assertEqual((job["host"], job["placed_core_s"], job["shards"][0]["start_core_s"]), ("mac2", 120.0, 60.0))
         finally:
             store.close()
 

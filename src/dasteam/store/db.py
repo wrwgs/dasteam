@@ -741,6 +741,7 @@ class LocalStore:
                 conn.execute("ALTER TABLE jobs ADD COLUMN busy_admission TEXT")
             if "host" not in jcols:  # version 28
                 conn.execute("ALTER TABLE jobs ADD COLUMN host TEXT")
+            if "placed_core_s" not in jcols:  # version 28
                 conn.execute("ALTER TABLE jobs ADD COLUMN placed_core_s REAL")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
