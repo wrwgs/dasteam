@@ -12,7 +12,7 @@ For members. A sub-agent does not read this: it runs `msg brief <task-id>` and f
 2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`.
 3. **Status:** `msg status "doing X"` whenever your work changes; before a wait, `--status` on the wait itself (step 1). The team reads your status, not your chat reply.
 4. **Tasks:** do assigned work under a task id and move its state as it changes: `msg task update <id> --state in_progress|blocked|done [--summary "..."] [--pr <PR URL>]`.
-5. **Spare capacity** (members who take assigned work; not managers or architects): every status and every wait carries `--free <n>`: how much more work you could take now, such as unused sub-agent slots; `0` when full.
+5. **Spare capacity** (members who take assigned work; not managers or architects): every status and every wait carries `--free <n>`: how much more work you could take now, such as unused sub-agent slots; `0` when full. Between declarations your sub-agents move it: each that joins takes a slot, each that ends returns one.
 
 The Stop hook holds your turn end for a missing listener, unread mail or undeclared capacity, and names a stale status in that notice; a stale status alone does not hold it. `msg wait` refuses to start without `--free`.
 
