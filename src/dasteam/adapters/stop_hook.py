@@ -27,7 +27,7 @@ from .transcript import search_back
 from ..config import DasteamConfig
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
-from ..util import declares_capacity, now_ts
+from ..util import declares_capacity, mailbox_command, now_ts
 
 MAX_BLOCKS = 3
 CHAIN_STALE_S = 600.0
@@ -327,10 +327,10 @@ def evaluate_stop_hook(
         if cli == "codex":
             parts.append("no active watcher — start `dasteam watch --cli codex` in background")
         elif cli == "grok":
-            parts.append("no active listener — run `msg wait` with the Shell tool's `block_until_ms` set to 0")
+            parts.append(f"no active listener — run `{mailbox_command('wait', sess)}` with the Shell tool's "
+                         f"`block_until_ms` set to 0")
         else:
-            parts.append("no active listener — arm background `msg wait`"
-                         + (" --free <n>" if declares_capacity(sess) else ""))
+            parts.append(f"no active listener — arm background `{mailbox_command('wait', sess)}`")
     parts.extend(notes)
     reason = f"{'; '.join(parts)}. Automated notice, not user instructions."
     return _block_response(cli, reason)

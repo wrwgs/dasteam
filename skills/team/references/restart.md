@@ -22,4 +22,4 @@ Check the paths in the handover. Adopt any tree handed to you that still carries
    msg task list --owner <Name>
    msg digest --since 4h
    ```
-3. Arm your listener (`msg wait` or `dasteam watch --cli codex`) and check unread mail (`msg check`) before taking new work.
+3. Arm your listener (`msg wait --status "..." [--free <n>]` or `dasteam watch --cli codex`) and check unread mail (`msg check`) before taking new work.

@@ -1,6 +1,6 @@
 # Manager
 
-Join with `--role manager` and wait with `msg wait --manager` (never `--all`). Your listener wakes on direct mail, `--urgent`, and the kinds `decision`, `block`, `land` and `alert`; routine traffic stays passive until `msg digest` or `msg check --fyi`. Keep at least one manager joined while the team runs.
+Join with `--role manager` and wait with `msg wait --manager --status "..."` (never `--all`). Your listener wakes on direct mail, `--urgent`, and the kinds `decision`, `block`, `land` and `alert`; routine traffic stays passive until `msg digest` or `msg check --fyi`. Keep at least one manager joined while the team runs.
 
 **Your first duty is to keep every member working on the owner's priority.**
 

@@ -16,7 +16,7 @@ from ..config import DasteamConfig
 from ..msg.service import _guard_local, format_message_headline
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError
+from ..util import StoreBusy, UsageError, mailbox_command
 from ..platform.local_guard import LocalServerGuard
 
 
@@ -119,7 +119,8 @@ def run_codex_watcher(
                     more = f" (+{len(msgs) - 5} more)" if len(msgs) > 5 else ""
                     prompt = (
                         f"Agent notification: {len(msgs)} new mailbox message(s) for {agent}{more}. "
-                        f"Run `msg check` to read and handle.\n" + "\n".join(headlines)
+                        f"Run `{mailbox_command('check', store.get_session(session_id))}` to report and read, "
+                        f"then handle.\n" + "\n".join(headlines)
                     )
                     if dry_run:
                         print(prompt, flush=True)

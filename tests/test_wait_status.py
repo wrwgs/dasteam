@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.config import load_config
+from dasteam.daemon.watch import run_codex_watcher
 from dasteam.msg.cli import run_cli
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_TEMPFAIL, EX_USAGE, now_ts
@@ -116,7 +117,7 @@ class TestWaitStatus(StatusCase):
         # A member that takes assigned work still waits with --free; refused, nothing is set.
         rc, _, err = self.msg("wait", "--status", "waiting on X", "--timeout", "0.05")
         self.assertEqual(rc, EX_USAGE)
-        self.assertIn("add --free <n>", err)
+        self.assertIn("msg wait needs --free <n>", err)
         self.assertEqual(self.session()["status"], "coding")
         # An empty status, and a finish, are refused before any wait.
         self.assertEqual(self.msg("wait", "--status", " ", "--free", "0", "--timeout", "0.05")[0], EX_USAGE)
@@ -138,10 +139,28 @@ class TestWaitStatus(StatusCase):
                               agent="Worker.scout", session="ws-1")
         self.assertEqual(rc, EX_USAGE)
         self.assertIn("parent's to declare", err)
-        # Without --status nothing about the status changes.
+        # Without --status a member's wait is refused, and nothing about the status changes.
         before = self.session()["status_at"]
-        self.assertEqual(self.msg("wait", "--free", "0", "--timeout", "0.05")[0], 2)
+        rc, _, err = self.msg("wait", "--free", "0", "--timeout", "0.05")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn('msg wait needs --status "<what you are waiting on>"', err)
         self.assertEqual((self.session()["status"], self.session()["status_at"]), ("coding", before))
+
+
+class TestWakeTexts(StatusCase):
+    """What wakes or holds a root member names the command with the flags it needs."""
+
+    def test_the_codex_wake_and_the_stop_hook_name_status_and_capacity(self) -> None:
+        for agent, sid, flags in (("Worker", "w-1", ' --status "..." --free <n>'), ("Lead", "m-1", ' --status "..."')):
+            self.mail(agent)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                run_codex_watcher(self.store, self.cfg, agent=agent, topics=["t"], session_id=sid, thread_id="x",
+                                  once=True, dry_run=True, debounce_s=0)
+            self.assertIn(f"Run `msg check{flags}` to report and read, then handle.", out.getvalue())
+            self.store.check_inbox(agent=agent, topics=["t"], session_id=sid)
+            reason = evaluate_stop_hook("claude", {"session_id": sid}, self.cfg)["reason"]
+            self.assertIn(f"no active listener — arm background `msg wait{flags}`", reason)
 
 
 class TestCheckStatus(StatusCase):

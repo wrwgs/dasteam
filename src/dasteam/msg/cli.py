@@ -400,6 +400,23 @@ def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: li
                                topic=topics[0] if topics else None, free=free)
 
 
+def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free: int | None) -> None:
+    """What `msg wait` refuses to start without, for a joined top-level session (member, manager or
+    architect): `--status` (what it waits on), and for a member that takes assigned work
+    (`declares_capacity`) also `--free`. A sub-agent's wait comes back in slices and is run again
+    unchanged, so it needs neither. The refusal names the missing flags and a correct command."""
+    if not sess or sess.get("parent_agent") or "." in str(sess.get("agent") or ""):
+        return
+    capacity = declares_capacity(sess)
+    missing = [f for f, gone in (("--status", status is None), ("--free", capacity and free is None)) if gone]
+    if not missing:
+        return
+    example = 'msg wait --status "waiting on review of #12"' + (" --free 0" if capacity else "")
+    what = {"--status": "--status \"<what you are waiting on>\"",
+            "--free": "--free <n> (how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"}
+    raise UsageError(f"msg wait needs {' and '.join(what[f] for f in missing)}: {example}")
+
+
 def _status_first(store: Any, config: DasteamConfig, agent: str | None, topics: list[str], sid: str | None,
                   text: str, free: int | None, cmd: str) -> None:
     """`msg wait --status`, `msg check --status`: set the status before reading mail, as `msg status`
@@ -569,7 +586,8 @@ def build_parser() -> StrictParser:
                          "Required for members that take assigned work")
     pw.add_argument("--status", metavar="TEXT",
                     help="set your status first, as `msg status` does (what you are waiting on): "
-                         "one command instead of `msg status` and `msg wait`")
+                         "one command instead of `msg status` and `msg wait`. Required for members, "
+                         "managers and architects (not sub-agents)")
 
     # unread
     pu = sub.add_parser("unread", help="read-only unread probe")
@@ -1092,11 +1110,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             )
             mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
             sess = store.get_session(session_id=sid) if sid else None
-            if args.free is None and sess and declares_capacity(sess):
-                raise UsageError(
-                    "a member that takes assigned work waits with its spare capacity: add --free <n> "
-                    "(how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"
-                )
+            _require_wait_flags(sess, status=args.status, free=args.free)
             if args.status is not None:
                 # Set as `msg status` sets it, before the wait starts: one command instead of two.
                 _status_first(store, config, agent, topics, sid, args.status, args.free, "wait")
