@@ -432,25 +432,14 @@ def normalize_cmd_keys(
     return exact, family
 
 
-# The one line for a submit that names `remote`, `per_host` or `--local-only` (and for `queue unpin`)
-REMOTE_IGNORED = "remote/per_host/--local-only are ignored: placement is the queue's"
+# The one line for a submit that names `remote`, `per_host`, `host_tree` or `--local-only` (and for
+# `queue unpin`)
+REMOTE_IGNORED = "remote/per_host/host_tree/--local-only are ignored: placement is the queue's"
+# The manifest fields of placement that the queue accepts and ignores
+PLACEMENT_FIELDS = ("remote", "per_host", "host_tree")
 # The one line for a submit of a test-only job (`test_only`)
 TEST_ONLY_NOTE = ("this job names no build: no worker can build for its tests; "
                   "add the builds they need as its first shards (seconds when built)")
-
-
-def host_build(spec: dict[str, Any], ancestors: list[dict[str, Any]], workspace: str) -> bool:
-    """Whether a shard is a host build: a build that each remote worker with host trees may also
-    run, as an instance `B@H`, in its own per-job copy of the workspace (its host tree). It is one
-    when it is a build (`kind`), may run in a host tree (`host_tree`), runs inside the workspace
-    (`cwd`: a command run elsewhere is not in the copy) and writes only inside it (an output
-    outside, such as a target directory elsewhere, keeps it home), and each of its ancestors is a
-    host build (the whole chain runs on one host). The queue decides this from the manifest
-    alone; authors name no host and no host build."""
-    return (spec["kind"] == "build" and spec["host_tree"]
-            and paths_inside(spec["cwd"], workspace)
-            and all(paths_inside(w, workspace) for w in spec["writes"])
-            and all(a["per_host"] for a in ancestors))
 
 
 def test_only_job(shards: list[dict[str, Any]]) -> bool:
@@ -458,7 +447,7 @@ def test_only_job(shards: list[dict[str, Any]]) -> bool:
     submit note (TEST_ONLY_NOTE), the monitor's `test_only_jobs` alert, the shares on the
     dashboard and in `queue status`, and the placement under `test_only_home` read this one
     predicate."""
-    return not any(s["kind"] == "build" for s in shards)
+    return not any(s.get("kind") == "build" for s in shards)
 
 
 def single_shard_manifest(
@@ -593,7 +582,7 @@ def validate_manifest(
     raw_shards = raw.get("shards")
     if not isinstance(raw_shards, list) or not raw_shards:
         raise UsageError("manifest 'shards' must be a non-empty list")
-    if any(k in d for d in (top_defaults, *raw_shards) if isinstance(d, dict) for k in ("remote", "per_host")):
+    if any(k in d for d in (top_defaults, *raw_shards) if isinstance(d, dict) for k in PLACEMENT_FIELDS):
         warnings.append(REMOTE_IGNORED)  # accepted, not copied: placement is the scheduler's alone
 
     max_cores = cores_budget if cores_budget is not None else max(
@@ -729,11 +718,6 @@ def validate_manifest(
                 raise UsageError(f"shard {sid}: 'profile' must be a non-empty string")
             profile = profile.strip()
 
-        # `host_tree = false`: a shard that must not run in a worker's per-job copy of the workspace
-        # (it writes into the workspace itself)
-        host_tree = merged.get("host_tree", True)
-        if not isinstance(host_tree, bool):
-            raise UsageError(f"shard {sid}: 'host_tree' must be true or false")
 
         shard_env = {str(k): str(v) for k, v in top_env.items()}
         for k, v in (rsh.get("env") or {}).items():
@@ -784,8 +768,6 @@ def validate_manifest(
             "mem_gib": mem_decl,
             "profile": profile,
             "pools": pools,
-            "per_host": False,  # derived below (`host_build`)
-            "host_tree": host_tree,
             "env": shard_env,
             "label": str(merged.get("label") or sid),
             "key_exact": key_exact,
@@ -827,12 +809,6 @@ def validate_manifest(
             anc.add(dep)
             anc.update(ancestors[dep])
         ancestors[sid] = anc
-
-    # The queue's host builds (`per_host` in the normalized manifest), in topological order so that
-    # each shard's ancestors are decided first
-    for sid in topo:
-        sh = shards_by_id[sid]
-        sh["per_host"] = host_build(sh, [shards_by_id[a] for a in ancestors[sid]], str(workspace))
 
     # Two shards may have overlapping writes iff one is a transitive ancestor of the other
     for i, a_id in enumerate(topo):

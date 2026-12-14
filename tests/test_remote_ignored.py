@@ -22,9 +22,9 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
-from test_instance_ticks import FakeTreeWorker
+from test_job_placement import FakeTreeWorker
 
-NOTICE = "remote/per_host/--local-only are ignored: placement is the queue's"
+NOTICE = "remote/per_host/host_tree/--local-only are ignored: placement is the queue's"
 # The dispatcher host under swap backpressure: nothing starts there
 SWAPPING = HostMetrics(
     cores_total=8, cores_effective=8.0, cpu_busy_pct=10.0, cpu_idle_pct=90.0, runq=1, mem_total_gib=64.0,
@@ -107,7 +107,7 @@ class TestPlacement(_Base):
         self.assert_on_worker()
 
     def test_a_job_queued_with_remote_false_is_placed_on_a_remote_worker(self) -> None:
-        """A manifest stored before `remote` was ignored: its per_host build gets its instance."""
+        """A manifest stored before `remote` was ignored: the job is placed on the worker, whole."""
         manifest, _ = validate_manifest(
             {"shards": [{"id": "B", "cmd": ["true"], "outputs": ["out"], "mem_gib": 0.5},
                         {"id": "T", "cmd": ["true"], "outputs": [], "after": ["B"], "mem_gib": 0.5}]},
@@ -116,7 +116,7 @@ class TestPlacement(_Base):
             sh["remote"] = False
         self.store.submit_job(job_id="j-old", queue_name="default", who="Hector", team="t", prio="medium",
                               label="old", manifest=manifest)
-        self.assertEqual(self.started_on_worker({"B@mac2": [(9, None)]}), ["B@mac2"])
+        self.assertEqual(self.started_on_worker({"B": [(1, {})], "T": [(9, None)]}), ["B", "T"])
 
 
 class TestNotice(_Base):

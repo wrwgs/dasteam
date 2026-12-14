@@ -39,7 +39,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 27
+SCHEMA_VERSION = 28
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     created_at  REAL NOT NULL,
     started_at  REAL,
     ended_at    REAL,
-    archived    INTEGER NOT NULL DEFAULT 0
+    archived    INTEGER NOT NULL DEFAULT 0,
+    host        TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_queue_state ON jobs(queue_name, state, archived);
 
@@ -643,7 +644,9 @@ class LocalStore:
         `H`; null for a manifest's own shards) and `shards.tree` (the tree an attempt runs in:
         `home`, the workspace, or `host`, a worker's per-job copy; null before it starts); version 27
         adds the `job_submits` table (created by the schema script; a row per job submitted since,
-        with whether it is test-only).
+        with whether it is test-only); version 28 adds `jobs.host` (the host a job is placed on, at
+        its first start; null before). Since version 28 nothing writes `shards.instance_of`: it
+        marks the instance rows of jobs from before, which nothing runs.
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -730,6 +733,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approved_by TEXT")
             if "busy_admission" not in jcols:  # version 21
                 conn.execute("ALTER TABLE jobs ADD COLUMN busy_admission TEXT")
+            if "host" not in jcols:  # version 28
+                conn.execute("ALTER TABLE jobs ADD COLUMN host TEXT")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
                 "WHERE origin_topic IS NOT NULL"
@@ -4200,23 +4205,6 @@ class LocalStore:
         joined = self._joined(conn, by_key, team)
         return bool(joined and joined["role"] in STAFFING_ROLES)
 
-    def add_instance_shards(self, *, job_id: str, instances: list[dict[str, Any]]) -> list[str]:
-        """Add instance rows (`shard_id` `B@H`, `instance_of` `B`) to a queued or running job,
-        `pending`; returns the ids added (one that exists already is left as it is)."""
-        added: list[str] = []
-        with self._tx(write=True) as conn:
-            row = conn.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if not row or row["state"] not in ("queued", "running"):
-                return added
-            for inst in instances:
-                cur = conn.execute(
-                    "INSERT OR IGNORE INTO shards(job_id, shard_id, state, instance_of) VALUES (?, ?, 'pending', ?)",
-                    (job_id, str(inst["shard_id"]), str(inst["instance_of"])),
-                )
-                if cur.rowcount:
-                    added.append(str(inst["shard_id"]))
-        return added
-
     def update_job_state(
         self,
         *,
@@ -4226,10 +4214,16 @@ class LocalStore:
         ended_at: float | None = None,
         archived: bool | None = None,
         shards: list[dict[str, Any]] | None = None,
+        host: str | None = None,
     ) -> None:
+        """Update a job and its shards in one transaction. `host`: the host the job is placed on
+        (written with its first start, or when it moves home)."""
         with self._tx(write=True) as conn:
             sets: list[str] = []
             params: list[Any] = []
+            if host is not None:
+                sets.append("host = ?")
+                params.append(host)
             if state is not None:
                 sets.append("state = ?")
                 params.append(state)

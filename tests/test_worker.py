@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-import socket
+import os
 import tempfile
 import threading
 import time
@@ -468,7 +468,7 @@ class TestWorkerMemoryPressure(unittest.TestCase):
 class TestEndToEndRemoteWorker(unittest.TestCase):
     def test_e2e_http_worker_shared_remote_dir_dag_and_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(os.path.realpath(td))
             home1 = root / "home1"
             home2 = root / "home2"
             remote_dir = root / "shared-remote"
@@ -503,6 +503,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
                     containment=PosixPgidBackend(),
                     work_home=home2,
+                    host_trees=root / "trees",
+                    mirror_root=str(root / "mirror"),
                 )
 
                 with mock.patch.object(
@@ -513,19 +515,19 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     # Worker registers itself first
                     worker.tick()
 
-                    # Submit DAG: build (must run locally: it writes outside the workspace, so it is no
-                    # host build) -> task (routes to mac2)
+                    # Submit DAG: build -> task; the job is placed on mac2 (it has more free cores) and
+                    # runs there whole, in mac2's copy of the workspace
                     raw = {
                         "label": "build-then-task",
+                        "workspace": str(work_dir),
                         "shards": [
                             {
                                 "id": "build1",
                                 "kind": "build",
-                                "cmd": ["python3", "-c", "print('built locally')"],
+                                "cmd": ["python3", "-c", "print('built')"],
                                 "cwd": str(work_dir),
                                 "cores": 1,
                                 "mem_gib": 0.5,
-                                "outputs": [str(root / "built")],
                             },
                             {
                                 "id": "task1",
@@ -589,14 +591,13 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertEqual(job["state"], "done")
                     bsh = next(s for s in job["shards"] if s["shard_id"] == "build1")
                     tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
-                    self.assertEqual(bsh["attempt_host"], socket.gethostname())
-                    self.assertEqual(tsh["attempt_host"], f"{REMOTE_HOST_PREFIX}mac2")
+                    self.assertEqual((job["host"], bsh["attempt_host"], tsh["attempt_host"]),
+                                     ("mac2", f"{REMOTE_HOST_PREFIX}mac2", f"{REMOTE_HOST_PREFIX}mac2"))
                     self.assertTrue(saw_remote_running)
                     self.assertTrue(saw_cpu_used)
-                    # Both machines delivered (unrated: the commands have no standards yet)
+                    # mac2 delivered (unrated: the commands have no standards yet)
                     delivered = store1.get_queue_meta("default", "last_tick")["delivered"]
                     self.assertGreater(delivered["by_worker"]["mac2"]["unrated_s"], 0.0)
-                    self.assertGreater(delivered["by_worker"]["local"]["unrated_s"], 0.0)
                     # Shared remote_dir log is directly readable on dispatcher host
                     self.assertTrue(str(tsh["log_path"]).startswith(str(remote_dir)))
                     self.assertIn("ran on mac2", Path(tsh["log_path"]).read_text(encoding="utf-8"))
@@ -631,6 +632,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertEqual(snap["queue"]["delivered"]["window_s"], 300.0)
                     self.assertIn("delivered 0 s / 5 min (+", frame)
             finally:
+                if worker._trash_thread is not None:
+                    worker._trash_thread.join(30.0)
                 worker._release_lock()
                 disp._release_lock()
                 srv.shutdown()

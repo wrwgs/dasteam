@@ -1,0 +1,273 @@
+"""One host per job (#2555), through the dispatcher's real ticks with a fake remote worker that
+has host trees: a job is placed at its first start, on the host with the most free cores less
+the work placed there (a tie goes to the dispatcher host), and all its shards run there; a job
+with a build outside the workspace or an exclusive shard is placed home; a test-only job may go
+to the worker (in the shared workspace) unless `test_only_home`; the placement survives a
+dispatcher restart; a job whose worker is lost moves home, its done builds run again there and
+its done tasks stay done."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from dasteam.config import QueueConfig, load_config
+from dasteam.platform.containment import PosixPgidBackend
+from dasteam.platform.metrics import HostMetrics
+from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.manifest import validate_manifest
+from dasteam.queue.scheduler import LOCAL_HOST
+from dasteam.queue.worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
+from dasteam.store.db import LocalStore
+from dasteam.util import now_ts
+
+QUEUE = "default"
+PASS = [sys.executable, "-c", "pass"]
+
+
+def _metrics(headroom_gib: float = 38.0) -> HostMetrics:
+    return HostMetrics(
+        cores_total=16, cores_effective=16.0, cpu_busy_pct=5.0, cpu_idle_pct=95.0,
+        runq=1, mem_total_gib=64.0, mem_avail_gib=40.0, mem_used_gib=24.0, swap_total_gib=0.0,
+        swap_used_gib=0.0, swap_out_mib_s=0.0, pressure_level="normal", boot_id="test-boot",
+        is_container=False, mem_slab_gib=0.0, mem_headroom_gib=headroom_gib,
+    )
+
+
+class FakeTreeWorker:
+    """A remote worker with host trees, driven by a script: for each shard id, one entry per
+    attempt, `(ticks, receipt)`: the attempt runs (an alive unit) for `ticks` of the worker's
+    ticks after the one that started it, then ends with `receipt` (None: runs until killed); a
+    shard the script does not name ends after one tick. It reads the dispatcher's command and
+    publishes its state as `queue worker` does."""
+
+    def __init__(self, store: LocalStore, name: str, script: dict[str, list[tuple[int, dict | None]]] | None = None,
+                 *, cpu_budget: float = 8.0, accepts: tuple[str, ...] = ("task",)) -> None:
+        self.store, self.name, self.script = store, name, script or {}
+        self.cpu_budget, self.accepts = cpu_budget, accepts
+        self.units: dict[str, dict[str, Any]] = {}  # token -> {shard, left, receipt}
+        self.receipts: dict[str, dict[str, Any]] = {}
+        self.seen: set[str] = set()
+        self.attempts: dict[str, int] = {}
+        self.started: list[str] = []
+        self.runs: list[dict[str, Any]] = []
+        self.killed: list[str] = []
+
+    def tick(self) -> None:
+        cmd = self.store.get_queue_meta(QUEUE, worker_cmd_key(self.name)) or {}
+        for tok in cmd.get("ack_receipts") or []:
+            self.receipts.pop(tok, None)
+        for tok in cmd.get("kill") or []:
+            if tok in self.units:
+                self.killed.append(self.units.pop(tok)["shard"])
+        for tok in list(self.units):
+            u = self.units[tok]
+            if u["receipt"] is None:
+                continue
+            u["left"] -= 1
+            if u["left"] <= 0:
+                self.receipts[tok] = {"exit_code": 0, "wall_s": 2.0, "peak_gib": 0.1, "cpu_s": 1.0, **u["receipt"]}
+                del self.units[tok]
+        for tok, run in sorted((cmd.get("run") or {}).items(), key=lambda kv: kv[1]["shard_id"]):
+            if tok in self.seen:
+                continue
+            self.seen.add(tok)
+            sid = str(run["shard_id"])
+            n = self.attempts.get(sid, 0)
+            self.attempts[sid] = n + 1
+            ticks, receipt = (self.script.get(sid) or [(1, {})] * (n + 1))[n]
+            self.units[tok] = {"shard": sid, "left": ticks, "receipt": receipt}
+            self.started.append(sid)
+            self.runs.append(run)
+        self.store.set_queue_meta(QUEUE, worker_state_key(self.name), {
+            "name": self.name, "t": time.time(), "seen_cmd_t": float(cmd.get("t") or 0.0),
+            "accepts": list(self.accepts), "containment": "fake", "cpu_budget": self.cpu_budget,
+            "mem_avail_gib": 20.0, "avail_room_gib": 20.0, "backpressure": None, "max_starts_per_tick": 4,
+            "units": {tok: {"alive": True, "mem_gib": 0.1, "cpu_s": 0.5, "ema_cores": 1.0} for tok in self.units},
+            "receipts": dict(self.receipts), "host_trees": f"/trees/{self.name}", "trees": {},
+        })
+
+
+class _Case(unittest.TestCase):
+    """A dispatcher (its host limited to `local_cores`) and the worker mac2 (`mac2_cores`)."""
+
+    local_cores = 2.0
+    mac2_cores = 8.0
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.tmp.name))
+        self.ws = self.root / "ws"
+        self.ws.mkdir()
+        self.cfg = load_config(home=self.root / "home", allow_unsafe_fs=True)
+        self.cfg.queues[QUEUE] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8,
+                                             cpu_limit_cores=self.local_cores)
+        self.store = LocalStore(self.cfg)
+        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        self.worker = FakeTreeWorker(self.store, "mac2", cpu_budget=self.mac2_cores)
+        self.worker.tick()  # online, with host trees
+
+    def tearDown(self) -> None:
+        self.disp._release_lock()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def submit(self, job_id: str, shards: list[dict]) -> None:
+        manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
+                                        queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+        self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
+                              label=job_id, manifest=manifest)
+
+    def local_settled(self, job_id: str) -> bool:
+        job = self.store.get_job(job_id)
+        return all(self.disp._attempt_paths(job_id, s["shard_id"], int(s["attempts"]))[2].is_file()
+                   for s in job["shards"]
+                   if s["state"] == "running" and not str(s.get("attempt_host") or "").startswith(REMOTE_HOST_PREFIX))
+
+    def ticks(self, job_id: str, n: int = 40, *, worker: bool = True) -> dict:
+        """Rounds of a dispatcher tick then a worker tick, each after the local shards have ended,
+        until the job ends (at most `n`)."""
+        for _ in range(n):
+            deadline = time.time() + 30.0
+            while not self.local_settled(job_id):
+                self.assertLess(time.time(), deadline, "a local shard did not end")
+                time.sleep(0.02)
+            with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()):
+                self.disp.tick()
+            if worker:
+                self.worker.tick()
+            if self.store.get_job(job_id)["state"] in ("done", "failed", "cancelled"):
+                break
+        return self.store.get_job(job_id)
+
+    @staticmethod
+    def rows(job: dict) -> dict[str, dict]:
+        return {s["shard_id"]: s for s in job["shards"]}
+
+    def events(self, ev: str) -> list[dict]:
+        return [e for e in (json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()) if e["ev"] == ev]
+
+    def on_mac2(self, row: dict) -> bool:
+        return str(row.get("attempt_host") or "").startswith(f"{REMOTE_HOST_PREFIX}mac2")
+
+
+BUILD_JOB = [{"id": "B", "kind": "build", "cmd": PASS, "outputs": ["out"], "cores": 1, "expected_s": 30},
+             {"id": "T1", "cmd": PASS, "after": ["B"], "cores": 1, "expected_s": 30},
+             {"id": "T2", "cmd": PASS, "after": ["B"], "cores": 1, "expected_s": 30}]
+
+
+class TestPlacement(_Case):
+    def test_every_shard_of_a_job_runs_on_its_host_in_its_tree(self) -> None:
+        self.submit("j", BUILD_JOB)
+        job = self.ticks("j")
+        self.assertEqual((job["state"], job["host"]), ("done", "mac2"))
+        self.assertEqual(sorted(self.worker.started), ["B", "T1", "T2"])  # the build once, on mac2
+        for sid, r in self.rows(job).items():
+            self.assertEqual((self.on_mac2(r), r["tree"]), (True, "host"), sid)
+        # The first shard syncs the job's tree; after B finished in it, T1 and T2 use that tree
+        self.assertEqual([(r["shard_id"], r["tree"], r["tree_sync"]) for r in self.worker.runs],
+                         [("B", "host", True), ("T1", "host", False), ("T2", "host", False)])
+        [placed] = self.events("job_placed")
+        self.assertEqual((placed["job"], placed["host"], placed["core_s"]), ("j", "mac2", 90.0))
+        self.assertEqual(set(placed["scores"]), {"mac2", self.cfg.queue_local_name})
+
+    def test_a_job_with_a_build_outside_the_workspace_is_placed_home(self) -> None:
+        shards = [dict(BUILD_JOB[0], outputs=[str(self.root / "target")]), *BUILD_JOB[1:]]
+        self.submit("j", shards)
+        job = self.ticks("j")
+        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
+        self.assertEqual(self.events("job_placed")[0]["scores"], {self.cfg.queue_local_name: 2.0})
+
+    def test_a_job_with_an_exclusive_shard_is_placed_home(self) -> None:
+        shards = [*BUILD_JOB, {"id": "E", "cmd": PASS, "after": ["B"], "pools": {"exclusive": 1}, "expected_s": 30}]
+        self.submit("j", shards)
+        job = self.ticks("j")
+        self.assertEqual((job["host"], self.worker.started), (LOCAL_HOST, []))
+
+    def test_a_test_only_job_may_go_to_the_worker_in_the_shared_workspace(self) -> None:
+        self.submit("j", [{"id": "t", "cmd": PASS, "cores": 1, "expected_s": 30}])
+        job = self.ticks("j")
+        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", "mac2", ["t"]))
+        self.assertEqual(self.rows(job)["t"]["tree"], "home")
+        self.assertNotIn("tree", self.worker.runs[0])
+
+    def test_with_test_only_home_a_test_only_job_is_placed_home(self) -> None:
+        """A job with a build is not affected: it is placed on mac2 as before."""
+        self.disp._release_lock()
+        self.cfg.queues[QUEUE].test_only_home = True
+        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        self.submit("j", [{"id": "t", "cmd": PASS, "cores": 1, "expected_s": 30}])
+        job = self.ticks("j")
+        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
+        self.submit("k", BUILD_JOB)
+        job = self.ticks("k")
+        self.assertEqual((job["state"], job["host"], sorted(self.worker.started)), ("done", "mac2", ["B", "T1", "T2"]))
+
+    def test_the_placement_survives_a_dispatcher_restart(self) -> None:
+        self.worker.script = {"B": [(1, {})], "T1": [(0, None)], "T2": [(0, None)]}
+        self.submit("j", BUILD_JOB[:2])
+        self.ticks("j", 4)
+        self.assertEqual(self.store.get_job("j")["host"], "mac2")
+        self.disp._release_lock()
+        self.cfg.queues[QUEUE].cpu_limit_cores = 64.0  # now the dispatcher's host has more room
+        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        self.submit("k", BUILD_JOB[:1])
+        self.ticks("k", 6)
+        self.assertEqual(self.store.get_job("k")["host"], LOCAL_HOST)  # a new job goes to the roomier host
+        self.assertEqual(self.store.get_job("j")["host"], "mac2")
+        self.assertEqual(self.worker.started, ["B", "T1"])
+
+
+class TestTie(_Case):
+    local_cores = 8.0
+    mac2_cores = 8.0
+
+    def test_a_tie_goes_to_the_dispatcher_host(self) -> None:
+        self.submit("j", BUILD_JOB)
+        job = self.ticks("j")
+        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
+        [placed] = self.events("job_placed")
+        self.assertEqual(placed["scores"], {"mac2": 8.0, self.cfg.queue_local_name: 8.0})
+
+
+class TestLostWorker(_Case):
+    def test_a_job_moves_home_when_its_worker_is_lost(self) -> None:
+        """B and T1 are done on mac2, T2 runs there when mac2 goes away: the job moves home, B runs
+        again here, T1 stays done, T2 (idempotent) runs again here after B."""
+        shards = [BUILD_JOB[0], BUILD_JOB[1], dict(BUILD_JOB[2], after=["T1"], idempotent=True)]
+        self.worker.script = {"T2": [(0, None)]}
+        self.submit("j", shards)
+        self.ticks("j", 8)
+        rows = self.rows(self.store.get_job("j"))
+        self.assertEqual({s: rows[s]["state"] for s in rows}, {"B": "done", "T1": "done", "T2": "running"})
+        # mac2 goes away: no more ticks, and its state ages past the stale limit
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE queue_meta SET updated_at = ? WHERE queue_name = ? AND key = ?",
+                         (now_ts() - (WORKER_STALE_S + 10.0), QUEUE, worker_state_key("mac2")))
+        lost = self.disp._lost_since
+        for _ in range(3):  # the lost-shard grace runs out (simulated)
+            for key in list(lost):
+                lost[key] = now_ts() - 6.0
+            self.ticks("j", 1, worker=False)
+        job = self.ticks("j", worker=False)
+        rows = self.rows(job)
+        self.assertEqual((job["state"], job["host"]), ("done", LOCAL_HOST))
+        self.assertTrue(self.on_mac2(rows["T1"]))  # done on mac2, kept
+        for sid in ("B", "T2"):
+            self.assertFalse(self.on_mac2(rows[sid]), sid)
+            self.assertEqual((rows[sid]["state"], rows[sid]["tree"]), ("done", "home"), sid)
+        self.assertEqual(rows["B"]["attempts"], 2)
+        [moved] = self.events("job_moved")
+        self.assertEqual((moved["host_from"], moved["host"], moved["why"], moved["rebuilt"]),
+                         ("mac2", self.cfg.queue_local_name, "worker offline", ["B"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
