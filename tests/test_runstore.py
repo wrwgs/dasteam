@@ -276,7 +276,8 @@ class TestRecordsFromLogs(unittest.TestCase):
     def scenario(self) -> list[tuple[str, dict]]:
         ev = TestNeighbours.ev
         return [
-            ("ev", {**ev("start", 100.0, "a", tokens=["make", "a", "--full", "x1"]), "job": "j1", "attempt": 1}),
+            ("ev", {**ev("start", 100.0, "a", tokens=["make", "a", "--full", "x1"]), "job": "j1", "attempt": 1,
+                    "typical_gib": 0.8, "bound_gib": 1.25, "need_cores": 0.9, "expected_s": 7.5}),
             ("ev", {**ev("start", 101.0, "b", tokens=["make", "b"]), "job": "j1", "attempt": 1}),
             ("ev", {**ev("start", 101.5, "r", worker="w1", tokens=["make", "r"]), "job": "j1", "attempt": 1}),
             ("ev", {**ev("end", 103.0, "b"), "job": "j1"}),
@@ -299,6 +300,9 @@ class TestRecordsFromLogs(unittest.TestCase):
         self.assertEqual(a.tokens, ("make", "a", "--full", "x1"))
         self.assertEqual(a.neighbours, (Neighbour(("make", "b"), 1.0), Neighbour(("make", "c"), 3.0)))
         self.assertEqual((a.start, a.wall_s, a.interval_s, a.mem_gib, a.cpu_cores), (100.0, 8.0, 1.0, (0.5, 1.0), (1.0, 0.5)))
+        # the default's estimate its start event recorded; none where the event has none
+        self.assertEqual((a.default, b.default), ((0.8, 1.25, 0.9, 7.5), None))
+        self.assertEqual(decode(encode(a)), a)
         self.assertEqual(self.from_logs(), live)
         path = Path(self.tmp.name) / "queue-q-runs.bin"
         self.assertEqual(rebuild(path, log_files(self.logs / "queue-q.jsonl", self.logs / "archive"),
@@ -346,7 +350,7 @@ class TestRecordsFromLogs(unittest.TestCase):
         self.assertEqual((a.peak_gib, a.peak_at_s, b.peak_at_s), (1.0, 2.5, 1.5))
         self.assertEqual(decode(encode(a)), a)
         old = json.loads(zlib.decompress(encode(a)))
-        del old["peak_gib"], old["peak_at_s"]  # a record stored before the fields existed
+        del old["peak_gib"], old["peak_at_s"], old["default"]  # a record stored before the fields existed
         self.assertEqual(decode(zlib.compress(json.dumps(old).encode())), replace(a, peak_gib=None, peak_at_s=None))
 
     def test_rebuild_is_refused_while_the_writer_holds_the_file(self) -> None:

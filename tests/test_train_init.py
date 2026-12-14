@@ -46,7 +46,8 @@ def write_logs(logs: Path) -> None:
         kind = ("cargo", "build", f"p{i % 3}") if i % 2 else ("cargo", "test", f"p{i % 3}")
         wall = 40.0 if i % 2 else 10.0
         if logged:
-            events.event("start", start, job="j", shard=f"s{i}", attempt=1, worker=worker, tokens=list(kind))
+            events.event("start", start, job="j", shard=f"s{i}", attempt=1, worker=worker, tokens=list(kind),
+                         typical_gib=3.0, bound_gib=6.5, need_cores=3.0, expected_s=25.0)
             events.event("end", start + wall, job="j", shard=f"s{i}", worker=worker)
         n = int(wall // 2)
         level = 6.0 if i % 2 else 1.0

@@ -836,7 +836,13 @@ def build_parser() -> StrictQueueParser:
                      help="hours in which a run's weight halves (default: the queue's train_half_life_h; 0: none)")
     pte.add_argument("--replay", type=int, default=None,
                      help="older runs replayed per online step (default: the queue's train_replay; 0: none)")
-    pte.add_argument("--holdout", type=float, default=0.2, help="most recent fraction of runs scored (default: 0.2)")
+    pte.add_argument("--holdout", type=float, default=0.2,
+                     help="without --cutoff: the most recent fraction of runs scored (default: 0.2)")
+    pte.add_argument("--cutoff", default=None,
+                     help="score the runs started at or after this time (ISO 8601 with offset, or epoch seconds), "
+                          "train on the earlier ones")
+    pte.add_argument("--logs", default=None,
+                     help="read the event and series logs from this directory (a frozen copy) instead of the queue's")
     pte.add_argument("--epochs", type=int, default=3, help="train-init passes (default: 3)")
     pte.add_argument("--batch", type=int, default=32, help="train-init runs per step (default: 32)")
     pte.add_argument("--shuffle", type=int, default=4096, help="train-init shuffle buffer (default: 4096)")
@@ -849,6 +855,21 @@ def build_parser() -> StrictQueueParser:
             for sp in dict.fromkeys(action.choices.values()):
                 _add_global_options(sp, suppress=True)
     return p
+
+
+def _time_arg(flag: str, text: str) -> float:
+    """A time option: epoch seconds, or ISO 8601 with its offset (a time without one is refused)."""
+    try:
+        return float(text)
+    except ValueError:
+        pass
+    try:
+        t = datetime.fromisoformat(text)
+    except ValueError:
+        raise UsageError(f"{flag} takes epoch seconds or an ISO 8601 time with offset, not {text!r}") from None
+    if t.tzinfo is None:
+        raise UsageError(f"{flag} needs an offset (e.g. 2026-12-13T20:00:00-08:00), not {text!r}")
+    return t.timestamp()
 
 
 def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) -> int:
@@ -1339,9 +1360,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return run_train_serve(config.home, config.logs_dir, qcfg, interval_s=args.interval)
             if args.cmd == "train-eval":
                 return run_train_eval(
-                    config.logs_dir, queue_name, config.queue_local_name, qcfg,
+                    Path(args.logs) if args.logs else config.logs_dir, queue_name, config.queue_local_name, qcfg,
                     half_life_h=qcfg.train_half_life_h if args.half_life is None else args.half_life,
-                    replay=qcfg.train_replay if args.replay is None else args.replay, holdout=args.holdout,
+                    replay=qcfg.train_replay if args.replay is None else args.replay,
+                    cutoff=None if args.cutoff is None else _time_arg("--cutoff", args.cutoff), holdout=args.holdout,
                     epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
                     as_json=bool(args.json))
             return run_train_init(config.home, config.logs_dir, queue_name, config.queue_local_name, qcfg,

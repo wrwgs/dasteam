@@ -9,7 +9,9 @@ previous file, current file) merged by time, a series line before the events of 
 time, as the dispatcher writes a run's series line right after its `end` event.
 
 Neighbours of a run: the other runs on its machine whose time overlaps it, at most
-`NEIGHBOURS_MAX`, those with the longest overlap (ties: earlier start first).
+`NEIGHBOURS_MAX`, those with the longest overlap (ties: earlier start first). A run's default
+estimate (`RunRecord.default`) is its `start` event's, which the tracker keeps until the run's
+record is built (at most `DEFAULTS_MAX` runs, oldest dropped first).
 """
 
 from __future__ import annotations
@@ -25,10 +27,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .runrecord import Neighbour, RunRecord
+from .runrecord import Neighbour, RunRecord, start_default
 from .runstore import RunStoreError, RunStoreWriter
 
 NEIGHBOURS_MAX = 128
+DEFAULTS_MAX = 65536
 START_EV = "start"
 CLOSE_EVS = frozenset({"end", "cancel", "lost", "kill", "preempt"})
 _EV_MARKS = tuple(f'"ev":"{e}"'.encode() for e in (START_EV, *sorted(CLOSE_EVS)))
@@ -54,6 +57,7 @@ class NeighbourTracker:
         self._open: dict[str, dict[tuple[str, str], _Interval]] = {}  # by machine, in start order
         self._closed: dict[str, deque[_Interval]] = {}  # by machine, in end order
         self._machine_of: dict[tuple[str, str], str] = {}
+        self._defaults: dict[tuple[str, str], tuple[float, float, float, float]] = {}  # in start order
 
     def machine(self, worker: Any) -> str:
         return str(worker) if worker else self.local_name
@@ -73,6 +77,12 @@ class NeighbourTracker:
             opened[key] = _Interval(key, float(t), tuple(rec.get("tokens") or ()))
             self._machine_of[key] = m
             self._prune(m)
+            self._defaults.pop(key, None)
+            d = start_default(rec)
+            if d is not None:
+                self._defaults[key] = d
+                if len(self._defaults) > DEFAULTS_MAX:
+                    del self._defaults[next(iter(self._defaults))]
             return
         m = self._machine_of.pop(key, None)
         if m is None:
@@ -100,6 +110,10 @@ class NeighbourTracker:
         dispatcher ran, replayed from the log without its end)."""
         for key in [k for k in self._machine_of if k not in running]:
             self._drop_open(key)
+
+    def take_default(self, key: tuple[str, str]) -> tuple[float, float, float, float] | None:
+        """The default's estimate the run's `start` event recorded, forgotten as it is taken."""
+        return self._defaults.pop(key, None)
 
     def running(self, machine: str, key: tuple[str, str]) -> list[tuple[str, ...]]:
         """The token lists of the runs running on `machine` other than `key`."""
@@ -156,6 +170,7 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
         neighbours=tracker.neighbours(key, machine, start, end),
         peak_gib=float(peak) if isinstance(peak, (int, float)) else None,
         peak_at_s=float(peak_at) if isinstance(peak_at, (int, float)) else None,
+        default=tracker.take_default(key),
     )
 
 
