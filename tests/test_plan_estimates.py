@@ -41,9 +41,10 @@ X_RECEIPT = {"exit_code": 0, "wall_s": 100.0, "cpu_s": 400.0, "peak_gib": 3.0, "
 
 def metrics(headroom_gib: float = 1.6) -> HostMetrics:
     """The dispatcher's host: with `mem_reserve_gib` 1.0, 0.6 GiB of room, so it starts only a
-    shard declaring less (the home build), never a task of unknown memory."""
+    shard declaring less (the home build), never a task of unknown memory; and fewer free cores
+    (4) than a worker (8), so a job that may run on a worker is placed there."""
     return HostMetrics(
-        cores_total=16, cores_effective=16.0, cpu_busy_pct=5.0, cpu_idle_pct=95.0,
+        cores_total=4, cores_effective=4.0, cpu_busy_pct=5.0, cpu_idle_pct=95.0,
         runq=1, mem_total_gib=64.0, mem_avail_gib=40.0, mem_used_gib=24.0, swap_total_gib=0.0,
         swap_used_gib=0.0, swap_out_mib_s=0.0, pressure_level="normal", boot_id="test-boot",
         is_container=False, mem_slab_gib=0.0, mem_headroom_gib=headroom_gib,
@@ -496,21 +497,25 @@ class TestRolls(unittest.TestCase):
                     return real(self, *a, **k)
 
                 with mock.patch.object(ModelWeights, "roll", counted):
-                    h.tick()  # tasks on both workers, builds on the dispatcher's host only: all wait on mem
+                    # Each job is placed first (the tasks on w1, which has more free cores; the
+                    # builds on the dispatcher's host), and its work weighed there: one roll per
+                    # shard on its host only. Admission then asks the same pairs: memo hits. All
+                    # wait on mem.
+                    h.tick()
                     est = tick_events(h)[-1]["est"]
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2 * n + n, 3 * n, 0))
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2 * n, 2 * n, 2 * n))
                     calls.clear()
                     h.tick()  # nothing started or ended
                     est = tick_events(h)[-1]["est"]
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (0, 0, 3 * n))
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (0, 0, 2 * n))
                     h.submit("j-x", [{"id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
                     calls.clear()
                     h.tick()  # S starts on w1 (the host has room for 0.6 GiB only): its rolls, none at its start
                     est = tick_events(h)[-1]["est"]
                     self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")
-                    # One more memo hit: S's start places its job, whose work is weighed by the
-                    # same estimate (S on w1, from the memo)
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2, 2, 3 * n + 1))
+                    # S's job is placed on w1 (one roll, its work there), and S's admission there
+                    # takes the same estimate from the memo
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (1, 1, 2 * n + 1))
                     w1 = h.workers["w1"]
                     tok = next(t for t, u in w1.units.items() if u["shard"] == "S")
                     w1.units[tok].update(left=1, receipt=X_RECEIPT)

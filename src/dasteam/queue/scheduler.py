@@ -15,15 +15,15 @@ Core invariants:
 - A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`); one
   admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
 - Priority-aware memory pressure victim selection & per-shard runaway cap
-- One host per job: a job is placed when its first shard starts (`job_host`, persisted as
-  `jobs.host`), on the eligible host with the most free cores less the work already placed there
-  and not started (by the plan's estimate, spread over PLACEMENT_HORIZON_S; a tie goes to the
-  local host), and all its
-  shards run there. On a remote worker a job with builds runs in that worker's per-job copy of
-  the workspace (its host tree, one snapshot per job), so its builds run once, there; a
-  test-only job runs in the shared workspace. `home_reason` keeps a job on the local host: a
-  test-only job under `test_only_home`, one with an exclusive shard, one with a build outside the
-  workspace
+- One host per job: a job is placed the first tick it may start a shard (`job_host`, persisted
+  as `jobs.host`), on the eligible host with the most free cores less the work already placed
+  there and not started (by the plan's estimate, spread over PLACEMENT_HORIZON_S; a tie goes to
+  the local host), whether or not that host admits the shard this tick, and all its shards run
+  there, each when that host admits it. On a remote worker a job with builds runs in that
+  worker's per-job copy of the workspace (its host tree, one snapshot per job), so its builds run
+  once, there; a test-only job runs in the shared workspace. `home_reason` keeps a job on the
+  local host: a test-only job under `test_only_home`, one with an exclusive shard, one with a
+  build outside the workspace
 """
 
 from __future__ import annotations
@@ -693,8 +693,8 @@ class CandidateShard:
     typical_gib: float = 0.0
     worker: str | None = None
     mean_gib: float | None = None  # measured time-averaged memory of this command, if known
-    # The host its job is placed on (LOCAL_HOST or a worker's name); None: not placed yet, its
-    # start places the job.
+    # The host its job is placed on (LOCAL_HOST or a worker's name); None: not placed yet (the plan
+    # places it before it picks any start).
     job_host: str | None = None
     # Its job may be placed only on the local host (`home_reason`).
     home_only: bool = False
@@ -774,7 +774,8 @@ class PlanResult:
     committed_tail_gib: float = 0.0
     # The hosts (worker names) draining for a waiting exclusive shard this tick.
     draining: list[str | None] = field(default_factory=list)
-    # The jobs placed this tick: job id -> {"host", "scores" (each eligible host's), "core_s"}.
+    # The jobs placed this tick, whether or not a shard of theirs starts in it: job id -> {"host",
+    # "scores" (each eligible host's), "core_s"}.
     placements: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -1127,7 +1128,7 @@ def plan(
     def job_core_s(job: dict[str, Any], host: str) -> float:
         """The work of `job` not started yet on `host`, in core-seconds, by the estimate the plan
         uses (`estimate`, else the default's): expected seconds x cores of each pending or ready
-        shard. Asked once per job, at its placement (`placed_core_s`)."""
+        shard. Asked once per job, at its placement (`placed_core_s`), on its host only."""
         specs = shard_specs(job)
         total = 0.0
         for sh in job["shards"]:
@@ -1214,11 +1215,6 @@ def plan(
     for c in candidates:
         by_job.setdefault(c.job_id, []).append(c)
 
-    def _placement_score(w: _WorkerState) -> float:
-        """A host's room for a job not placed yet: its free cores less the work placed on it and not
-        started, spread over PLACEMENT_HORIZON_S."""
-        return w.cpu_avail - pinned.get(w.host, 0.0) / PLACEMENT_HORIZON_S
-
     # Exclusive drain: an approved exclusive shard runs only on an empty host, so while one waits
     # nothing of its own class or a lower one starts on a host that may run it (`draining`);
     # otherwise a busy host never empties and the shard waits forever. Such shards still start on
@@ -1267,6 +1263,44 @@ def plan(
     running_count = len(running)
     totals = accounts.totals(now)
     provisional: dict[str, float] = {}
+
+    def _fair_order(c: CandidateShard) -> tuple[Any, ...]:
+        """Stage 3's order: lower usage/weight ratio first, then priority, then ready_at."""
+        return (
+            accounts.fair_key(team=c.team, prio=c.prio, who=c.who, cfg=cfg, totals=totals, provisional=provisional),
+            PRIO_RANK[c.prio],
+            c.ready_at,
+        )
+
+    def _placement_score(w: _WorkerState, c: CandidateShard) -> float:
+        """A host's room for `c`'s job, not placed yet: its free cores less the work placed on it
+        and not started, spread over PLACEMENT_HORIZON_S. A host that an exclusive shard holds
+        (running there, or the host draining for one of `c`'s class or a higher one) has no free
+        cores for it: an exclusive shard runs alone."""
+        free = 0.0 if (w.exclusive_running > 0 or not _usable(w, c)) else w.cpu_avail
+        return free - pinned.get(w.host, 0.0) / PLACEMENT_HORIZON_S
+
+    # Placement: a job not placed yet that may start a shard this tick (it passed stage 1) is placed
+    # now, in stage 3's order, on the best placement score among the hosts eligible for its ready
+    # shards (a tie goes to the local host), whether or not that host admits one of them this tick.
+    # Its shards then wait there by the admission rules (aging and EASY included), as every shard
+    # of a placed job does.
+    for c in sorted(pool_cands, key=_fair_order):
+        if c.job_host is not None:
+            continue
+        mine = by_job[c.job_id]
+        hosts = [w for w in worker_states if all(w.eligible(o) for o in mine)]
+        if not hosts:
+            continue
+        scores = {w.host: _placement_score(w, c) for w in hosts}
+        best = max(hosts, key=lambda w: (round(scores[w.host], 6), w.is_local))
+        core_s = job_core_s(jobs_by_id[c.job_id], best.host)
+        res.placements[c.job_id] = {
+            "host": best.host, "core_s": round(core_s, 1), "scores": {h: round(v, 2) for h, v in scores.items()},
+        }
+        pinned[best.host] = pinned.get(best.host, 0.0) + core_s
+        for o in mine:
+            o.job_host = best.host
 
     def _pick_worker(
         cand: CandidateShard,
@@ -1354,8 +1388,6 @@ def plan(
                 reasons.append(why)
 
         if admitting:
-            if cand.job_host is None:  # its start places the job: on a tie the local host
-                return max(admitting, key=lambda w: (round(_placement_score(w), 6), w.is_local)), None
             best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, cfg))
             return best, None
         for pref in ("aged-hold", "mem", "cpu", "pace"):
@@ -1365,15 +1397,6 @@ def plan(
 
     def _commit(c: CandidateShard, w: _WorkerState) -> None:
         nonlocal running_count
-        if c.job_host is None:  # the job's first start places it, with every shard of it
-            core_s = job_core_s(jobs_by_id[c.job_id], w.host)
-            res.placements[c.job_id] = {
-                "host": w.host, "core_s": round(core_s, 1),
-                "scores": {x.host: round(_placement_score(x), 2) for x in worker_states if x.may_host(c)},
-            }
-            pinned[w.host] = pinned.get(w.host, 0.0) + core_s
-            for o in by_job[c.job_id]:
-                o.job_host = w.host
         c.place(w.name)
         c.worker = w.name
         c.tree = "host" if (not w.is_local and c.in_tree) else "home"
@@ -1460,15 +1483,7 @@ def plan(
     remaining = list(pool_cands)
     while remaining:
         # Re-rank by fair-share deficit (lower usage/weight ratio first, then priority, then ready_at)
-        remaining.sort(
-            key=lambda c: (
-                accounts.fair_key(
-                    team=c.team, prio=c.prio, who=c.who, cfg=cfg, totals=totals, provisional=provisional
-                ),
-                PRIO_RANK[c.prio],
-                c.ready_at,
-            )
-        )
+        remaining.sort(key=_fair_order)
         picked: tuple[CandidateShard, _WorkerState] | None = None
         for c in remaining:
             if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:

@@ -520,10 +520,8 @@ class Dispatcher:
         return shard_env
 
     def _spawn_shard(self, job: dict[str, Any], cand: CandidateShard, bound_gib: float, now: float,
-                     shadow: dict[str, Any] | None, default: dict[str, Any], *, host: str | None = None,
-                     placed_core_s: float | None = None) -> None:
-        """Start a shard on the local host. `host`, `placed_core_s`: the job's placement, written
-        with this start when it places the job."""
+                     shadow: dict[str, Any] | None, default: dict[str, Any]) -> None:
+        """Start a shard on the local host."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
@@ -613,8 +611,6 @@ class Dispatcher:
             job_id=job["id"],
             state="running",
             started_at=now,
-            host=host,
-            placed_core_s=placed_core_s,
             shards=[{
                 "shard_id": cand.shard_id,
                 "state": "running",
@@ -639,12 +635,8 @@ class Dispatcher:
         now: float,
         shadow: dict[str, Any] | None,
         default: dict[str, Any],
-        *,
-        host: str | None = None,
-        placed_core_s: float | None = None,
     ) -> dict[str, Any]:
-        """Assign a shard to a remote `queue worker` and return its declarative `run` spec. `host`,
-        `placed_core_s`: the job's placement, written with this start when it places the job."""
+        """Assign a shard to a remote `queue worker` and return its declarative `run` spec."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
@@ -720,8 +712,6 @@ class Dispatcher:
             job_id=job["id"],
             state="running",
             started_at=now,
-            host=host,
-            placed_core_s=placed_core_s,
             shards=[{
                 "shard_id": cand.shard_id,
                 "state": "running",
@@ -2258,6 +2248,17 @@ class Dispatcher:
             mem_detail.update(cg_bd)
 
         jobs_by_id = {j["id"]: j for j in active_jobs}
+        # A job placed this tick is pinned to its host now, whether or not a shard of it starts
+        # in this tick: its shards wait there.
+        for job_id, place in plan_res.placements.items():
+            j = jobs_by_id[job_id]
+            if j.get("host"):
+                continue
+            j["host"], j["placed_core_s"] = place["host"], place["core_s"]
+            self.store.update_job_state(job_id=job_id, host=place["host"], placed_core_s=place["core_s"])
+            self.events.event(
+                "job_placed", now, job=job_id, who=j["who"], host=self._host_label(place["host"]),
+                scores={self._host_label(h): v for h, v in place["scores"].items()}, core_s=place["core_s"])
         started_n = 0
         if not skip_starts:
             for cand in plan_res.starts:
@@ -2272,23 +2273,11 @@ class Dispatcher:
                                               self._neighbours.running(machine, key), history, now,
                                               raw=cand.est.raw if cand.est is not None else None)
                 default = self._default_event(history, cand.spec)
-                # The job's first start places it: on this start's host, with every shard of it
-                place = plan_res.placements.get(cand.job_id)
-                host = placed_core_s = None
-                if place is not None and not j.get("host"):
-                    host = j["host"] = place["host"]
-                    placed_core_s = j["placed_core_s"] = place["core_s"]
-                    self.events.event(
-                        "job_placed", now, job=j["id"], who=j["who"], host=self._host_label(host),
-                        scores={self._host_label(h): v for h, v in place["scores"].items()}, core_s=place["core_s"])
                 if local:
-                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, host=host,
-                                      placed_core_s=placed_core_s)
+                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default)
                 else:
                     spec_run = self._dispatch_remote_shard(
-                        j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default, host=host,
-                        placed_core_s=placed_core_s,
-                    )
+                        j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default)
                     next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                     if cand.tree == "host" and machine in tree_jobs:
                         tree_jobs[machine].add(j["id"])

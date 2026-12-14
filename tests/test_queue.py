@@ -1132,12 +1132,13 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             self.assertEqual((tick["started"], tick["mem_room_gib"], tick["mem_slab_gib"]), (0, 0.5, 32.0))
             self.assertEqual(store.get_job("job-slab")["shards"][0]["blocked_why"], "mem")
             evs = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
-            ev = evs[0]
+            ev = evs[1]
             self.assertEqual((ev["ev"], ev["waits"], ev["mem_room_gib"], ev["headroom_gib"]), ("tick", {"mem": 1}, 0.5, 16.0))
             # Each change of a shard's wait reason is logged once.
             waits = [(e["job"], e["shard"], e["old"], e["new"]) for e in evs if e["ev"] == "wait"]
             self.assertEqual(waits, [("job-slab", "s", None, "mem")])
-            self.assertEqual([e["ev"] for e in evs], ["tick", "wait", "tick"])
+            # The job is placed in the first tick although its shard waits there.
+            self.assertEqual([e["ev"] for e in evs], ["job_placed", "tick", "wait", "tick"])
 
     def test_memory_kill_floor_does_not_count_reclaimable_slab(self) -> None:
         # A running shard; then 48 GiB "available" of which 46 GiB is reclaimable slab: headroom
