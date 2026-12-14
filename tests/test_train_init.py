@@ -46,7 +46,8 @@ def write_logs(logs: Path) -> None:
         kind = ("cargo", "build", f"p{i % 3}") if i % 2 else ("cargo", "test", f"p{i % 3}")
         wall = 40.0 if i % 2 else 10.0
         if logged:
-            events.event("start", start, job="j", shard=f"s{i}", attempt=1, worker=worker, tokens=list(kind))
+            events.event("start", start, job="j", shard=f"s{i}", attempt=1, worker=worker, tokens=list(kind),
+                         typical_gib=3.0, bound_gib=6.5, need_cores=3.0, expected_s=25.0)
             events.event("end", start + wall, job="j", shard=f"s{i}", worker=worker)
         n = int(wall // 2)
         level = 6.0 if i % 2 else 1.0
@@ -115,7 +116,9 @@ class TestTrainInit(unittest.TestCase):
     def test_runs_before_the_event_log_on_request(self) -> None:
         rc, err = self.init(include_unmatched=True)
         self.assertEqual(rc, 0, err)
-        self.assertIn("allegro: 46 used, 0 before the event log", err)
+        # they pass the event-log bound, but without a start event they have no default's estimate
+        self.assertIn("allegro: 40 used, 0 before the event log, 0 excluded, 1 cancelled or without series, "
+                      "6 without the default's estimate", err)
 
     def test_refused_while_a_trainer_runs(self) -> None:
         with TrainerLock(lock_path(self.home, "qm")):
@@ -159,7 +162,8 @@ class TestTrainInit(unittest.TestCase):
             wall = (100.0 if old else 10.0) * rng.uniform(0.95, 1.05)
             start = newest - (5 * 86400.0 if old else rng.uniform(0.0, 3600.0))
             n = int(wall // 2)
-            return RunRecord(tokens, "p|x", "allegro", start, wall, "done", 0, 2.0, (1.0,) * n, (1.0,) * n, ())
+            return RunRecord(tokens, "p|x", "allegro", start, wall, "done", 0, 2.0, (1.0,) * n, (1.0,) * n, (),
+                             default=(1.0, 1.0, 1.0, 30.0))
 
         runs = [run(i % 2 == 0) for i in range(200)]
 
@@ -172,7 +176,7 @@ class TestTrainInit(unittest.TestCase):
             train_init(trainer, records, 0.0, QueueTrainLog(self.logs, "qm"), epochs=8, batch=4, shuffle=16,
                        half_life_h=half_life_h)
             with torch.no_grad():
-                return float(torch.expm1(trainer.model.forward_set([(tokens, None, 0.0)], "allegro")[0][5]))
+                return float(torch.expm1(trainer.model.forward_set([(tokens, None, 0.0, (1.0, 1.0, 1.0, 30.0))], "allegro")[0][5]))
 
         self.assertLess(high_remaining(6.0), 30.0)
         self.assertGreater(high_remaining(0.0), 60.0)
