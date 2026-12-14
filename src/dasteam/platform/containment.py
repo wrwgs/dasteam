@@ -73,6 +73,14 @@ class ContainmentBackend:
         then leaves CPU for whatever runs beside it."""
         return None
 
+    def restore_limits(self) -> list[tuple[str, str, str]]:
+        """Write back each limit of the queue's shards together that no longer holds the value
+        the backend set (cgroup v2: `cpu.max`, `memory.max`, `memory.high`), and return
+        `(file, old, new)` for each one written. The dispatcher and each worker call it every
+        tick: a process outside the queue can rewrite the queue's cgroup, and the limits are
+        only the queue's while it keeps them. Nothing to restore here."""
+        return []
+
     def queue_mem_room_gib(self) -> float | None:
         """Memory left under the kernel's limit for all the queue's shards together, or None
         where there is no such limit."""
@@ -132,6 +140,9 @@ class CgroupV2Backend(ContainmentBackend):
         self.mem_limit_gib: float | None = None
         self.mem_high_margin_gib = 2.0
         self.cpu_limit_cores: float | None = None
+        # The value each queue limit file was set to (`set_mem_limit`, `set_cpu_limit`), as the
+        # kernel reads it back: what `restore_limits` keeps there.
+        self._limits: dict[str, str] = {}
 
     def protected_cpu_s(self) -> float | None:
         """The usage of `dasteam`'s sibling cgroups weighted above it (`init`, with the agents,
@@ -209,13 +220,12 @@ class CgroupV2Backend(ContainmentBackend):
         """Cap the memory of all this queue's shards together (None: no cap), without swap.
         Also sets `memory.high` (`gib - min(high_margin_gib, 2.0)`) as a clean-cache reclaim
         cushion close to `memory.max` (keeping wider `high_margin_gib` for admission headroom)."""
-        (self.root / "memory.max").write_text(str(int(gib * GIB)) if gib else "max", encoding="utf-8")
+        eff_margin = min(float(high_margin_gib), 2.0)
+        self._limits["memory.max"] = _mem_value(gib)
+        self._limits["memory.high"] = _mem_value(gib - eff_margin if gib and eff_margin > 0 and gib > eff_margin else None)
+        (self.root / "memory.max").write_text(self._limits["memory.max"], encoding="utf-8")
         try:
-            eff_margin = min(float(high_margin_gib), 2.0)
-            if gib and eff_margin > 0 and gib > eff_margin:
-                (self.root / "memory.high").write_text(str(int((gib - eff_margin) * GIB)), encoding="utf-8")
-            else:
-                (self.root / "memory.high").write_text("max", encoding="utf-8")
+            (self.root / "memory.high").write_text(self._limits["memory.high"], encoding="utf-8")
         except OSError:
             pass
         _no_swap(self.root)
@@ -225,16 +235,30 @@ class CgroupV2Backend(ContainmentBackend):
     def set_cpu_limit(self, cores: float | None) -> None:
         """Hard kernel CPU quota for all this queue's shards together (`cpu.max`, 100ms period; None: unlimited)."""
         period = 100_000
+        limit = float(cores) if cores and cores > 0 else None
+        quota = "max" if limit is None else str(max(1000, int(round(limit * period))))
+        self._limits["cpu.max"] = f"{quota} {period}"
         try:
-            if cores and cores > 0:
-                quota = max(1000, int(round(float(cores) * period)))
-                (self.root / "cpu.max").write_text(f"{quota} {period}", encoding="utf-8")
-                self.cpu_limit_cores = float(cores)
-            else:
-                (self.root / "cpu.max").write_text(f"max {period}", encoding="utf-8")
-                self.cpu_limit_cores = None
+            (self.root / "cpu.max").write_text(self._limits["cpu.max"], encoding="utf-8")
+            self.cpu_limit_cores = limit
         except OSError:
             self.cpu_limit_cores = None
+
+    def restore_limits(self) -> list[tuple[str, str, str]]:
+        """Each tick reads the limit files the backend set (three small reads) and writes only one
+        whose value differs from the one set; a file it cannot read or write is left as it is."""
+        restored: list[tuple[str, str, str]] = []
+        for name, want in self._limits.items():
+            path = self.root / name
+            try:
+                have = path.read_text(encoding="utf-8").strip()
+                if have == want:
+                    continue
+                path.write_text(want, encoding="utf-8")
+            except OSError:
+                continue
+            restored.append((name, have, want))
+        return restored
 
     def queue_mem_priv_gib(self) -> float | None:
         try:
@@ -248,12 +272,9 @@ class CgroupV2Backend(ContainmentBackend):
         if not self.mem_limit_gib:
             return None
         try:
+            # The limit in force, at most the configured one (`restore_limits` puts that back).
             raw = (self.root / "memory.max").read_text(encoding="utf-8").strip()
-            limit = self.mem_limit_gib
-            if raw == "max" or int(raw) > int(limit * GIB):
-                self.set_mem_limit(limit, high_margin_gib=self.mem_high_margin_gib)
-            else:
-                limit = int(raw) / GIB
+            limit = self.mem_limit_gib if raw == "max" else min(self.mem_limit_gib, int(raw) / GIB)
             ws = _working_set_gib(self.root)
         except (OSError, ValueError):
             return None
@@ -609,6 +630,15 @@ def _working_set_gib(cg: Path) -> float:
     swap = cg / "memory.swap.current"
     swap_b = int(swap.read_text(encoding="utf-8").strip()) if swap.is_file() else 0
     return (int(stat.get("anon", 0)) + int(stat.get("shmem", 0)) + int(stat.get("file_mapped", 0)) + swap_b) / GIB
+
+
+def _mem_value(gib: float | None) -> str:
+    """A cgroup memory limit of `gib` (None: no limit) as the kernel reads it back: in bytes,
+    rounded down to whole pages, as the kernel stores it."""
+    if not gib:
+        return "max"
+    page = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
+    return str(int(gib * GIB) // page * page)
 
 
 def _no_swap(cg: Path) -> None:

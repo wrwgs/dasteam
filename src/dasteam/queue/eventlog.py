@@ -33,6 +33,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `cancel`, `lost` (its processes are gone without a receipt), `kill` (`reason`: `cap`, the
   shard's memory cap; `host_floor`/`cgroup_floor`/`cgroup_psi` when non-idempotent or out of
   preemptions).
+- `limits_restored`: a limit of the queue's cgroup (`file`: `cpu.max`, `memory.max` or
+  `memory.high`) held another value than the queue set (`old`) and was written back (`new`), by
+  the dispatcher or by a worker (`worker`, its name; logged when the dispatcher reads its state).
 
 The series log `<logs>/queue-<name>-series.jsonl` has one line per finished shard run whose
 receipt carries a series, to model how each command uses resources over its run: `t`, `job`,

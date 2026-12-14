@@ -2,8 +2,8 @@
 
 Connects to the authoritative dispatcher's store (typically over `DASTEAM_URL` HTTP/SSE
 against `dasteam daemon`), publishes local host + cgroup capacity & running-unit telemetry
-to `worker:<name>:state`, and executes declarative `run` / `kill` / `ack_receipts`
-instructions from `worker:<name>:cmd`.
+to `worker:<name>:state`, and executes declarative `run` / `kill` / `ack_receipts` /
+`ack_limits` instructions from `worker:<name>:cmd`.
 
 The dispatcher remains the single scheduler and SQLite writer; workers never mutate
 job/shard tables directly.
@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -115,7 +116,10 @@ class QueueWorker:
         cache_dirs: list[str] | None = None,
         cache_cap_gib: float = cache_prune.DEFAULT_CAP_GIB,
         tree_env: dict[str, str] | None = None,
+        host_cgroups: bool = False,
     ) -> None:
+        """`host_cgroups` (`queue worker --host-cgroups`): this worker owns its host's queue
+        cgroups, as `[local] host_cgroups` in its home's config says (either suffices)."""
         self.store = store
         self.config = config
         self.name = validate_worker_name(name or socket.gethostname())
@@ -125,6 +129,7 @@ class QueueWorker:
             raise UsageError("worker must accept at least one shard kind (e.g. task)")
         self.qcfg: QueueConfig = qcfg_override or config.queue_config(queue_name)
         self.containment = containment or select_containment_backend(
+            prefer_cgroup=host_cgroups or config.local.host_cgroups,
             queue=f"{queue_name}-w-{self.name}",
             mem_limit_gib=self.qcfg.mem_limit_gib,
             mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
@@ -190,6 +195,11 @@ class QueueWorker:
         self._last_thrash_evict_t: float = 0.0
         self._protected_prev: tuple[float, float] | None = None
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
+        # Limits of this worker's queue cgroup it restored, by id, until the dispatcher, which logs
+        # them as events, acknowledges them (`ack_limits`); ids are unique across restarts.
+        self._limits_restored: dict[str, dict[str, str]] = {}
+        self._limits_run = uuid.uuid4().hex[:8]
+        self._limits_n = 0
         self._stop = False
         self._wake = threading.Event()
         self._sse_thread: threading.Thread | None = None
@@ -523,10 +533,21 @@ class QueueWorker:
                 self._done_tokens.add(token)
                 self._unlink_quiet(ctrl_files)
 
+    def _restore_limits(self) -> None:
+        """Put back the limits of this worker's queue cgroup that something outside the queue
+        changed (`ContainmentBackend.restore_limits`): one log line each, and each kept in the
+        state for the dispatcher to log as a `limits_restored` event."""
+        for name, old, new in self.containment.restore_limits():
+            print(f"queue worker {self.name}: {name} of the queue's cgroup was {old!r}, restored to {new!r}",
+                  file=sys.stderr, flush=True)
+            self._limits_n += 1
+            self._limits_restored[f"{self._limits_run}.{self._limits_n}"] = {"file": name, "old": old, "new": new}
+
     def tick(self) -> dict[str, Any]:
         """Run one worker reconciliation & heartbeat tick and publish `worker:<name>:state`."""
         self._runner_procs = [p for p in self._runner_procs if p.poll() is None]
         now = now_ts()
+        self._restore_limits()
         metrics = self.sampler.sample(0.0)
         # The queue's own CPU and the protected CPU, over the same interval as the host's.
         sample_t = time.monotonic()
@@ -544,6 +565,8 @@ class QueueWorker:
             self._receipts.pop(tok, None)
             self._unlink_quiet(self._receipt_files.pop(tok, []))
             self._done_tokens.add(tok)
+        for rid in cmd.get("ack_limits") or []:
+            self._limits_restored.pop(str(rid), None)
 
         kill_tokens = set(cmd.get("kill") or [])
         for tok in kill_tokens:
@@ -852,6 +875,7 @@ class QueueWorker:
             "max_starts_per_tick": self.qcfg.start_limit(queue_mem_room),
             "units": units_pub,
             "receipts": dict(self._receipts),
+            "limits_restored": dict(self._limits_restored),
         }
         if nfs is not None:
             state["nfs"] = nfs
@@ -970,6 +994,7 @@ class QueueWorker:
 
     def serve(self, *, interval_s: float = 2.0, once: bool = False) -> int:
         self._acquire_lock()
+        print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
         self._rehydrate_existing()
         if not once:
             self._start_sse_watcher()

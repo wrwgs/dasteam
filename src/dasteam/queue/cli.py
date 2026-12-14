@@ -798,6 +798,8 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--interval", type=float, default=2.0, help="heartbeat interval in seconds (default: 2.0)")
     pwk.add_argument("--once", action="store_true", help="run one worker tick and exit")
     pwk.add_argument("--stop-shards", action="store_true", help="kill running shards on worker exit")
+    pwk.add_argument("--host-cgroups", dest="host_cgroups", action="store_true",
+                     help="this worker owns its host's queue cgroups (as `[local] host_cgroups = true` in its home's config)")
     pwk.add_argument("--host-trees", dest="host_trees", metavar="DIR",
                      help="run instances of the jobs' host builds, and the shards that use them, in per-job copies of "
                           "the workspace under DIR (on the mirror store's filesystem)")
@@ -1237,6 +1239,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 cache_dirs=args.cache_dirs,
                 cache_cap_gib=args.cache_cap,
                 tree_env=_parse_tree_env(args.tree_env),
+                host_cgroups=bool(args.host_cgroups),
             )
             try:
                 return wk.serve(interval_s=args.interval, once=args.once)
