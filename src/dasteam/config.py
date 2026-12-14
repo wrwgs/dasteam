@@ -6,6 +6,7 @@ import os
 import socket
 import sys
 import tomllib
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -103,6 +104,11 @@ class QueueConfig:
     # the default: a job's memory and CPU do not differ between machines). The weights file
     # records how it was trained; a file trained the other way is invalid (the default applies).
     predictor_per_machine: bool = False
+    # Runs the trainer does not learn from, in its first pass and online alike, by machine (a
+    # worker's name, or `[queue] local_name` for the dispatcher's host): `{ <machine> = "all" }`
+    # or `{ <machine> = "before <ISO-8601 time with its UTC offset>" }` (runs started before it).
+    # Held as machine -> epoch bound, None for all.
+    train_exclude: dict[str, float | None] = field(default_factory=dict)
 
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
@@ -234,6 +240,39 @@ def _load_toml(path: Path) -> dict[str, Any]:
         return tomllib.load(f)
 
 
+def _train_exclude(queue: str, raw: Any) -> dict[str, float | None]:
+    """`train_exclude`: machine -> "all" | "before <ISO-8601 time with UTC offset>"."""
+    usage = (f'queues.{queue}.train_exclude takes {{ <machine> = "all" }} or '
+             f'{{ <machine> = "before <ISO-8601 time with UTC offset>" }}')
+    if not isinstance(raw, dict):
+        raise ValueError(usage)
+    out: dict[str, float | None] = {}
+    for machine, spec in raw.items():
+        text = str(spec).strip()
+        if text == "all":
+            out[str(machine)] = None
+            continue
+        if not text.startswith("before "):
+            raise ValueError(f"{usage}, not {machine} = {spec!r}")
+        try:
+            at = datetime.fromisoformat(text[len("before "):].strip())
+        except ValueError:
+            raise ValueError(f"{usage}, not {machine} = {spec!r}") from None
+        if at.tzinfo is None:
+            raise ValueError(f"{usage}: {machine} = {spec!r} has no UTC offset")
+        out[str(machine)] = at.timestamp()
+    return out
+
+
+def exclusion_text(exclude: dict[str, float | None]) -> str:
+    """`train_exclude` as one line: `moderato before 2026-12-13T09:03:22Z, mac2 all`."""
+    def bound(t: float | None) -> str:
+        if t is None:
+            return "all"
+        return "before " + datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return ", ".join(f"{m} {bound(t)}" for m, t in sorted(exclude.items()))
+
+
 def _bool(queue: str, key: str, value: Any) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"queues.{queue}.{key} must be true or false, not {value!r}")
@@ -282,6 +321,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
             raise ValueError(f"queues.{name}.predictor must be one of {', '.join(PREDICTORS)}, not {raw['predictor']!r}")
     if "predictor_max_age_s" in raw:
         qc.predictor_max_age_s = float(raw["predictor_max_age_s"])
+    if "train_exclude" in raw:
+        qc.train_exclude = _train_exclude(name, raw["train_exclude"])
     if "predictor_per_machine" in raw:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "remote_dir" in raw:

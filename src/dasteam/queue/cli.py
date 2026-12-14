@@ -1264,7 +1264,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 print(f"queue: train-serve needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
                 return EX_UNAVAILABLE
             return run_train_serve(config.home, queue_name, per_machine=qcfg.predictor_per_machine,
-                                   interval_s=args.interval)
+                                   exclude=qcfg.train_exclude, interval_s=args.interval)
 
     except UsageError as e:
         print(f"queue: {e}", file=sys.stderr)

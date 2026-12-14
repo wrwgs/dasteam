@@ -140,6 +140,17 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual((again.steps, again.model.dims), (400, Dims()))
         self.assertEqual(again.model.params(), trainer.model.params())
 
+    def test_excluded_runs_take_no_step(self) -> None:
+        rng = random.Random(4)
+        trainer = Trainer(self.path, exclude={"moderato": NOW, "mac2": None}, seed=0)
+        before = trainer.model.params()
+        excluded = [replace(_run("build", rng), machine="moderato", start=NOW - 1.0),
+                    replace(_run("build", rng), machine="mac2", start=NOW + 100.0)]
+        self.assertEqual(trainer.consume(excluded), 0)
+        self.assertEqual(trainer.model.params(), before)
+        self.assertEqual(trainer.consume([replace(_run("build", rng), machine="moderato", start=NOW),
+                                          replace(_run("build", rng), machine="allegro", start=0.0)]), 2)
+
     def test_a_run_is_known_by_tokens_and_declared_profile_not_its_key(self) -> None:
         model = ShardModel(Dims())
         with torch.no_grad():

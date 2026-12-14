@@ -8,8 +8,9 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Mapping
 
+from ..config import exclusion_text
 from ..queue.predictor import weights_path
 from ..queue.runrecord import RunRecord
 from ..queue.runstore import RunStoreReader, runs_path
@@ -102,21 +103,23 @@ class StoreFollower:
             self._reader = None
 
 
-def run_train_serve(home: Path, queue_name: str, *, per_machine: bool = False, interval_s: float = 10.0) -> int:
+def run_train_serve(home: Path, queue_name: str, *, per_machine: bool = False,
+                    exclude: Mapping[str, float | None] | None = None, interval_s: float = 10.0) -> int:
     """`queue train-serve`: under the queue's lock, train on the runs as they finish and write the
     weights file. A trainer starting afresh learns from every stored run first; one resuming
     from its weights follows the runs that finish from now on. Stops on SIGTERM or SIGINT."""
     try:
         with TrainerLock(lock_path(home, queue_name)):
             wpath = weights_path(home, queue_name)
-            trainer = Trainer(wpath, per_machine=per_machine)
+            trainer = Trainer(wpath, per_machine=per_machine, exclude=exclude)
             follower = StoreFollower(runs_path(home, queue_name))
             if trainer.steps > 0:
                 follower.seq = follower.last_seq()
             stopping: list[int] = []
             for sig in (signal.SIGTERM, signal.SIGINT):
                 signal.signal(sig, lambda signum, _frame: stopping.append(signum))
-            print(f"queue {queue_name}: trainer: {trainer.resume_note}; weights {wpath}", file=sys.stderr)
+            excluded = f"; excluding {exclusion_text(trainer.exclude)}" if trainer.exclude else ""
+            print(f"queue {queue_name}: trainer: {trainer.resume_note}; weights {wpath}{excluded}", file=sys.stderr)
             try:
                 serve(trainer, follower, interval_s=interval_s, stop=lambda: bool(stopping))
             finally:

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -131,13 +131,17 @@ def read_params(path: Path) -> tuple[Dims, list[float], int]:
 
 class Trainer:
     """Online training: one gradient step per finished run (Adam, its norm clipped to bound
-    each step), the weights file written by `save`. Without `dims` it resumes from a valid
-    weights file at `weights_path` (dimensions, parameters and step count) trained the same way
-    (`per_machine`), else starts afresh with the planned dimensions."""
+    each step), the weights file written by `save`; the runs `exclude` names take none (a
+    machine's runs started before its bound, all of them for a bound None: the queue's
+    `train_exclude`). Without `dims` it resumes from a valid weights file at `weights_path`
+    (dimensions, parameters and step count) trained the same way (`per_machine`), else starts
+    afresh with the planned dimensions."""
 
     def __init__(self, weights_path: Path, dims: Dims | None = None, *, per_machine: bool = False,
-                 lr: float = 1e-3, max_grad_norm: float = 1.0, seed: int = 0) -> None:
+                 exclude: Mapping[str, float | None] | None = None, lr: float = 1e-3,
+                 max_grad_norm: float = 1.0, seed: int = 0) -> None:
         torch.manual_seed(seed)
+        self.exclude = dict(exclude or {})
         self.weights_path = Path(weights_path)
         self.steps = 0
         resumed = None
@@ -160,9 +164,20 @@ class Trainer:
         self.opt = torch.optim.Adam(self.model.parameters(), lr=lr)
         self.max_grad_norm = max_grad_norm
 
+    def trains_on(self, rec: RunRecord) -> bool:
+        """Whether a run is learned from: a finished one (not cancelled), not excluded."""
+        return rec.status in TRAINED_STATUSES and not self.excluded(rec)
+
+    def excluded(self, rec: RunRecord) -> bool:
+        """Whether `exclude` names the run: its machine's, started before the machine's bound."""
+        if rec.machine not in self.exclude:
+            return False
+        bound = self.exclude[rec.machine]
+        return bound is None or rec.start < bound
+
     def step(self, rec: RunRecord) -> float | None:
         """One gradient step on a finished run; its loss before the step, None when skipped."""
-        if rec.status not in TRAINED_STATUSES:
+        if not self.trains_on(rec):
             return None
         loss = self.model.run_loss(rec)
         if loss is None or not math.isfinite(float(loss.detach())):
