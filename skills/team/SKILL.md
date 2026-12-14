@@ -8,13 +8,13 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 For members. A sub-agent does not read this: it runs `msg brief <task-id>` and follows what that prints.
 
 ## Every turn
-1. **Listener:** one per session, armed once (see Join). Re-arm it only when it returns with mail. A `msg wait` started while one is live queues behind it and takes over when it ends; never arm a third.
+1. **Listener:** one per session, armed once (see Join). Re-arm it only when it returns with mail, and report with the re-arm in one command: `msg wait --status "waiting on Y" --free <n>` (manager: `--manager` instead of `--free`). A `msg wait` started while one is live queues behind it and takes over when it ends; never arm a third.
 2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`.
-3. **Status:** `msg status "doing X"` or `"waiting on Y"` whenever your work changes, before every wait, and before ending a turn. The team reads your status, not your chat reply.
+3. **Status:** `msg status "doing X"` whenever your work changes; before a wait, `--status` on the wait itself (step 1). The team reads your status, not your chat reply.
 4. **Tasks:** do assigned work under a task id and move its state as it changes: `msg task update <id> --state in_progress|blocked|done [--summary "..."] [--pr <PR URL>]`.
 5. **Spare capacity** (members who take assigned work; not managers or architects): every status and every wait carries `--free <n>`: how much more work you could take now, such as unused sub-agent slots; `0` when full.
 
-The Stop hook reminds you of a missing listener, unread mail, a stale status and undeclared capacity; `msg wait` refuses to start without `--free`.
+The Stop hook holds your turn end for a missing listener, unread mail or undeclared capacity, and names a stale status in that notice; a stale status alone does not hold it. `msg wait` refuses to start without `--free`.
 
 ## Join
 ```bash
@@ -24,9 +24,9 @@ Once per session. A returning or restarting session follows [restart](references
 
 | CLI | Listener |
 |---|---|
-| Claude Code, agy | `msg wait --free <n>` in the background (manager: `--manager` instead of `--free`). Re-arm when it returns. |
-| Codex | Once: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]` in the background. When it wakes you, run `msg check` once. |
-| Grok Build | `msg wait --free <n>` as a Shell background task with `block_until_ms` `0`. When it completes, read its output file, then re-arm. |
+| Claude Code, agy | `msg wait --status "..." --free <n>` in the background (manager: `--manager` instead of `--free`). Re-arm the same way when it returns. |
+| Codex | Once: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]` in the background. When it wakes you, run `msg check --status "..." --free <n>` once (manager: without `--free`). |
+| Grok Build | `msg wait --status "..." --free <n>` as a Shell background task with `block_until_ms` `0`. When it completes, read its output file, then re-arm the same way. |
 
 Short batches print inline; a large burst prints headlines: read only what you need with `msg read <id...>`.
 
