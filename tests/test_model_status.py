@@ -85,9 +85,11 @@ class TestPanel(unittest.TestCase):
         self.assertEqual((rem["model"]["error"], rem["default"]["error"]), ("12 s", "24 s"))
         self.assertTrue(rem["reading"].startswith("Model is 2x closer than the default"))
         self.assertEqual(list(p["windows"]["day"]["groups"][0]["rows"][0]["model"]), ["error", "share", "pct", "verdict", "word"])
-        self.assertEqual(p["chip"]["text"], "Model · shadowing · peak 79% · CPU 91% · time 82%")
+        # The page's chip names no state (its dot does, and the hover title); the terminal line keeps the word.
+        self.assertEqual(p["chip"]["text"], "Model · peak 79% · CPU 91% · time 82%")
+        self.assertEqual(p["chip"]["terminal"], "Model · shadowing · peak 79% · CPU 91% · time 82%")
         self.assertEqual(p["chip"]["compact"], "Model 79 · 91 · 82%")
-        self.assertTrue(p["chip"]["title"].startswith("The model predicts every job; the default estimator still decides."))
+        self.assertTrue(p["chip"]["title"].startswith("Shadowing: The model predicts every job; the default estimator still decides."))
         self.assertEqual([r["label"] for r in p["trend"]["rows"]], ["Peak memory", "CPU", "Remaining time"])
         self.assertEqual(p["trend"]["rows"][1]["model"][-1], 0.9)
         self.assertIsNone(p["trend"]["rows"][1]["default"][0])

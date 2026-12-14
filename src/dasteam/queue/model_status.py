@@ -201,9 +201,12 @@ def panel(info: Mapping[str, Any] | None, summary: Mapping[str, Any] | None, hou
         rows = windows[win]["groups"][0]["rows"]
         shares = " · ".join(f"{name} {r['model']['pct']}" for name, r in zip(("peak", "CPU", "time"), rows))
         tag = "" if win == "hour" else " (day)"
-        chip = {"text": f"Model · {st.replace('-', ' ')} · {shares}{tag}",
+        word = st.replace("-", " ")
+        # The page's chip shows the state by its dot and names it in the hover title; the terminal has no dot,
+        # so its line (`top_line`, `queue predictor`) keeps the word.
+        chip = {"text": f"Model · {shares}{tag}", "terminal": f"Model · {word} · {shares}{tag}",
                 "compact": "Model " + " · ".join(r["model"]["pct"].rstrip("%") for r in rows) + "%" + tag,
-                "title": f"{sentence} Share of runs within the model's high estimate (target {pct(TARGET)}), "
+                "title": f"{word.capitalize()}: {sentence} Share of runs within the model's high estimate (target {pct(TARGET)}), "
                          f"{WINDOW_NAMES[win].lower()}: peak memory, CPU, remaining time. Click for the Model card.",
                 "verdicts": [r["model"]["verdict"] for r in rows]}
     details = [["predictor setting", str(info.get("setting", "–"))], ["in force", str(info.get("predictor", "–"))],
@@ -259,9 +262,9 @@ def text_lines(p: Mapping[str, Any], *, window: str = "hour", machines: bool = F
 
 
 def top_line(p: Mapping[str, Any]) -> str | None:
-    """One line for `dasteam top`: the chip's text and the runs scored; None without scores."""
+    """One line for `dasteam top`: the chip's terminal text (with the state word) and the runs scored; None without scores."""
     chip = p.get("chip")
     if not chip:
         return None
     w = p["windows"].get("hour") or p["windows"].get("day")
-    return f"  {chip['text']} within the high estimate (target {pct(p['target'])}) · {w['n']:,} runs scored"
+    return f"  {chip['terminal']} within the high estimate (target {pct(p['target'])}) · {w['n']:,} runs scored"

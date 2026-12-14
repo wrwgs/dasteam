@@ -223,6 +223,11 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .modelchip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
   padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .modelchip[hidden] { display: none; }
+/* Where the chip is shown is decided here, once: on a wide page it is the first line of the Queue section, above
+   the workers bar (the modelrow); on a narrow page (the 760px breakpoint below) it stays in the header. */
+header .modelchip { display: none; }
+.modelrow { padding: 5px 12px; border-bottom: 1px solid var(--line); }
+.modelrow[hidden] { display: none; }
 .modelchip.on { border-color: var(--accent); }
 /* The model's state: shadowing, active, not ready, off (the chip's dot and the card's badge). */
 .st-shadowing { --st: var(--yellow); } .st-active { --st: var(--green); } .st-not-ready { --st: var(--red); } .st-off { --st: var(--faint); }
@@ -352,6 +357,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px;
     font: inherit; cursor: pointer; }
   .queuebtn[hidden] { display: none; }
+  header .modelchip:not([hidden]) { display: inline-block; }
+  .modelrow { display: none; }
   .modelchip { order: 5; min-height: 48px; padding: 6px 12px; border-radius: 10px; font-size: 13px; }
   body[data-popup="model"] #modelcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
     max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
@@ -596,7 +603,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="tasks"></div></section>
   </div>
   <div class="col" id="area-right">
-    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></section>
+    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></section>
     <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="alerts"></div></section>
     <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="messages"></div></section>
   </div>
@@ -774,12 +781,16 @@ function trendSvg(lines, top, target) {
 const keySwatch = (cls, dash) => { const s = svgEl("svg", { width: "18", height: "6" }); s.append(svgEl("line", { x1: "0", x2: "18", y1: "3", y2: "3",
   style: `stroke:var(--${cls})`, "stroke-width": "2", ...(dash ? { "stroke-dasharray": dash } : {}) })); return s; };
 function renderModelChip(s) {
-  const m = s.queue.model, p = m && m.panel, chip = document.getElementById("modelchip");
-  chip.hidden = !(p && p.chip);
+  // One chip in two places; CSS shows the header's on a narrow page and the Queue section's on a wide one.
+  const m = s.queue.model, p = m && m.panel, chip = document.getElementById("modelchip"), row = document.getElementById("modelrow"),
+    wide = document.getElementById("modelchipq");
+  chip.hidden = row.hidden = !(p && p.chip);
   if (chip.hidden) return;
-  chip.className = "modelchip st-" + p.state + (activePopup === "model" ? " on" : "");
-  chip.replaceChildren(el("span", { class: "mdot" }), narrowLayout() ? p.chip.compact : p.chip.text);
-  chip.title = p.chip.title;
+  for (const [c, text] of [[chip, p.chip.compact], [wide, p.chip.text]]) {
+    c.className = "modelchip st-" + p.state + (activePopup === "model" ? " on" : "");
+    c.replaceChildren(el("span", { class: "mdot" }), text);
+    c.title = p.chip.title;
+  }
 }
 function renderModelCard(s) {
   const m = s.queue.model, p = m && m.panel;
