@@ -3844,15 +3844,21 @@ class LocalStore:
             return [self._watch_dict(r) for r in rows]
 
     def claim_github_watches(self, *, kind: str = "pr", interval_s: float, limit: int = 100) -> list[dict[str, Any]]:
-        """Watches not polled for `interval_s`, marked polled now in the same transaction, so
-        concurrent monitors never poll the same watch twice in one interval."""
+        """Every watch of each pull request (or run) that has a watch not polled for
+        `interval_s`, up to `limit` pull requests, marked polled now in the same transaction, so
+        concurrent monitors never poll the same watch twice in one interval and the watches of
+        one pull request are polled together (one read serves them all)."""
         table = self._watch_table(kind)
         ts = now_ts()
         with self._tx(write=True) as conn:
-            rows = conn.execute(
-                f"SELECT * FROM {table} WHERE polled_at <= ? ORDER BY polled_at LIMIT ?",
+            due = conn.execute(
+                f"SELECT repo, number, MIN(polled_at) AS since FROM {table} WHERE polled_at <= ? "
+                "GROUP BY repo, number ORDER BY since LIMIT ?",
                 (ts - float(interval_s), int(limit)),
             ).fetchall()
+            rows = [r for d in due for r in conn.execute(
+                f"SELECT * FROM {table} WHERE repo = ? AND number = ? ORDER BY id", (d["repo"], d["number"])
+            ).fetchall()]
             conn.executemany(
                 f"UPDATE {table} SET polled_at = ? WHERE id = ?", [(ts, r["id"]) for r in rows]
             )

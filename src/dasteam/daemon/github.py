@@ -15,6 +15,9 @@ when one of these events happens:
 - all required checks passed: every check the base branch requires (branch protection or
   rulesets) passed on the head commit; without required checks, every check that ran
 
+A pull request or run is read once per poll however many members watch it: its watches are
+claimed together, and each gets the events since its own last snapshot.
+
 The events are the ones `gh event listen` can deliver or derive, so the polling can later be
 replaced by it. The first poll of a watch only records the current state: earlier events are
 not replayed. A merged or closed pull request ends its watches.
@@ -22,6 +25,12 @@ not replayed. A merged or closed pull request ends its watches.
 Every response carries the token's REST quota (`X-RateLimit-Remaining`, `-Reset`), which other
 users of the token share. Below `quota_floor` calls left the watches are polled less often, in
 proportion, until the quota resets; with none left, not at all until then (`GitHubWatcher.quota`).
+
+With a call log directory (`[monitor] github_call_log`, or `GITHUB_CALL_LOG_DIR`) the client
+appends one JSON line per request to `daemon-<host>.jsonl` there: the path, the status (a `304`
+does not count against the quota), the quota's `Remaining`, `Used` and `Reset` as the response
+gave them, and the pull request or run it serves with the ids of its watches. `dasteam github-usage` reads it beside the `gh` wrapper's
+`<host>.jsonl` files in the same directory.
 """
 
 from __future__ import annotations
@@ -35,6 +44,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from ..store.client import RemoteStore
@@ -99,15 +109,51 @@ def pr_url(repo: str, number: int) -> str:
     return f"https://github.com/{repo}/pull/{number}"
 
 
-class GitHubClient:
-    """Minimal REST client over `urllib`; the token comes from `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token`."""
+def call_log_file(log_dir: str | Path) -> Path:
+    """The file this host's daemon requests are logged to in `log_dir`."""
+    return Path(log_dir) / f"daemon-{socket.gethostname()}.jsonl"
 
-    def __init__(self, *, timeout_s: float = 20.0) -> None:
+
+class GitHubClient:
+    """Minimal REST client over `urllib`; the token comes from `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token`.
+
+    With `log_dir`, each request appends one line to `call_log_file(log_dir)` (a failed write is
+    ignored: logging never changes a request)."""
+
+    def __init__(self, *, timeout_s: float = 20.0, log_dir: str | Path | None = None) -> None:
         self.timeout_s = timeout_s
         self._token: str | None = None
         # (calls left, epoch seconds of the reset) of the token's REST quota, from the last
         # response that carried them; None before the first.
         self.rate: tuple[int, float] | None = None
+        self.log_file: Path | None = call_log_file(log_dir) if log_dir else None
+        # What the requests serve now (the pull request or run being polled, and the ids of
+        # its watches), logged with each request.
+        self.serving = ""
+        self.watch_ids: list[int] = []
+
+    def _log(self, path: str, etag: str | None, status: int | None, headers: Any) -> None:
+        if self.log_file is None:
+            return
+
+        def header(name: str) -> int | None:
+            try:
+                return int(headers.get(name)) if headers is not None and headers.get(name) is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        rec = {
+            "t": round(time.time(), 3), "host": socket.gethostname(), "path": path, "status": status,
+            "conditional": etag is not None, "remaining": header("X-RateLimit-Remaining"),
+            "used": header("X-RateLimit-Used"), "reset": header("X-RateLimit-Reset"), "serving": self.serving,
+            "watches": list(self.watch_ids),
+        }
+        try:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_file.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+        except OSError:
+            pass
 
     def _note_rate(self, headers: Any) -> None:
         remaining, reset = headers.get("X-RateLimit-Remaining"), headers.get("X-RateLimit-Reset")
@@ -151,18 +197,24 @@ class GitHubClient:
         req.add_header("Authorization", f"Bearer {self._get_token()}")
         if etag:
             req.add_header("If-None-Match", etag)
+        answered = False
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                answered = True
                 self._note_rate(resp.headers)
+                self._log(path, etag, resp.status, resp.headers)
                 return resp.status, resp.headers.get("ETag"), json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.headers is not None:
                 self._note_rate(e.headers)
+            self._log(path, etag, e.code, e.headers)
             e.close()
             if e.code == 304:
                 return 304, etag, None
             raise GitHubError(f"GitHub {e.code} for {path}", code=e.code) from e
         except (urllib.error.URLError, OSError, ValueError) as e:
+            if not answered:
+                self._log(path, etag, None, None)  # no answer: not known to count
             raise GitHubError(f"GitHub request failed for {path}: {e}") from e
 
 
@@ -479,10 +531,12 @@ class GitHubWatcher:
         rate: Callable[[], "tuple[int, float] | None"] | None = None,
         quota_floor: int = QUOTA_FLOOR,
         clock: Callable[[], float] = time.time,
+        call_log: str | Path | None = None,
     ) -> None:
         self.store = store
         self.interval_s = float(interval_s)
-        client = GitHubClient()
+        client = GitHubClient(log_dir=call_log)
+        self.client = client
         self.fetch: Fetch = fetch or client.get
         # The token's REST quota as the last response gave it (`GitHubClient.rate`).
         self.rate: Callable[[], tuple[int, float] | None] = rate or ((lambda: None) if fetch else (lambda: client.rate))
@@ -534,13 +588,36 @@ class GitHubWatcher:
             body=body,
         )
 
-    def _poll_watch(self, w: dict[str, Any]) -> list[dict[str, Any]]:
-        """Poll one watch; returns the mail sent."""
+    def _poll_pr(self, ws: list[dict[str, Any]], errors: list[str]) -> list[dict[str, Any]]:
+        """Poll one pull request for all its watches `ws`; returns the mail sent.
+
+        The pull request is read once, against the snapshot and ETags of one watch (any
+        snapshot serves: a part answered `304` equals that watch's part, so the result is the
+        current state either way); each watch then gets the events since its own last snapshot
+        and records the shared one, so after one poll all watches of a pull request hold the
+        same ETags. A watch's trouble is added to `errors` and does not stop the others."""
+        base = next((w for w in ws if (w["snapshot"] or {}).get("v") == SNAPSHOT_VERSION),
+                    next((w for w in ws if w["snapshot"]), ws[0]))
         try:
-            snap, etags = fetch_snapshot(self.fetch, w["repo"], w["number"], w["snapshot"], w["etags"])
+            snap, etags = fetch_snapshot(self.fetch, base["repo"], base["number"], base["snapshot"], base["etags"])
         except PullRequestNotFound:
-            self.store.delete_pr_watch(watch_id=w["id"])
-            return [m for m in [self._mail(w, "", ["not found or not visible with these credentials; watch removed"])] if m]
+            snap = None
+        sent: list[dict[str, Any]] = []
+        for w in ws:
+            try:
+                if snap is None:
+                    self.store.delete_pr_watch(watch_id=w["id"])
+                    sent.extend(m for m in [self._mail(w, "", ["not found or not visible with these credentials; watch removed"])] if m)
+                else:
+                    sent.extend(self._deliver_pr(w, snap, etags))
+            except StoreBusy:
+                raise
+            except Exception as e:  # one watch's trouble must not stop the others
+                errors.append(f"{w['repo']}#{w['number']} ({w['agent_disp']}): {type(e).__name__}: {e}")
+        return sent
+
+    def _deliver_pr(self, w: dict[str, Any], snap: dict[str, Any], etags: dict[str, str]) -> list[dict[str, Any]]:
+        """Mail watch `w` the events from its last snapshot to `snap` and record `snap`."""
         events, snap, closed = diff_events(w["snapshot"], snap)
         if w["snapshot"] is None and closed:
             events = [f"already {_label(snap['pr'])}; watch removed"]
@@ -560,26 +637,50 @@ class GitHubWatcher:
             self.store.save_pr_watch(watch_id=w["id"], snapshot=snap, etags=etags)
         return sent
 
-    def _poll_run(self, w: dict[str, Any]) -> list[dict[str, Any]]:
-        repo, run_id = w["repo"], w["number"]
+    def _poll_runs(self, ws: list[dict[str, Any]], errors: list[str]) -> list[dict[str, Any]]:
+        """Poll one workflow run for all its watches `ws`; returns the mail sent.
+
+        The run is read once, with the ETag of a watch that holds one: a `304` means the run
+        is as that watch last saw it, still running (a completed run's watches are gone). Each
+        watch then records the shared state, or gets the completion mail; a watch's trouble
+        is added to `errors` and does not stop the others."""
+        base = next((w for w in ws if w["etags"].get("run")), ws[0])
+        repo, run_id = base["repo"], base["number"]
         url = f"https://github.com/{repo}/actions/runs/{run_id}"
+        snapshot: dict[str, Any] | None = None
+        etags: dict[str, str] = {}
+        result: str | None = None
         try:
-            status, etag, run = self.fetch(f"/repos/{repo}/actions/runs/{run_id}", w["etags"].get("run"))
+            status, etag, run = self.fetch(f"/repos/{repo}/actions/runs/{run_id}", base["etags"].get("run"))
         except GitHubError as e:
             if e.code != 404:
                 raise
             result = f"run {run_id} not found or inaccessible"
         else:
             if status == 304:
-                return []
-            if run["id"] != run_id:
+                snapshot, etags = base["snapshot"], base["etags"]
+            elif run["id"] != run_id:
                 raise GitHubError(f"unexpected workflow run ID for {url}")
-            if run["status"] != "completed" or not run.get("conclusion"):
-                self.store.save_github_watch(kind="run", watch_id=w["id"], snapshot={"status": run["status"]},
-                                             etags={"run": etag} if etag else {})
-                return []
-            result = (f"{run.get('name') or 'Workflow'} run {run_id}: {run['conclusion']} "
-                      f"({run.get('head_branch') or 'detached'} @ {run['head_sha'][:8]})")
+            elif run["status"] != "completed" or not run.get("conclusion"):
+                snapshot, etags = {"status": run["status"]}, ({"run": etag} if etag else {})
+            else:
+                result = (f"{run.get('name') or 'Workflow'} run {run_id}: {run['conclusion']} "
+                          f"({run.get('head_branch') or 'detached'} @ {run['head_sha'][:8]})")
+        sent: list[dict[str, Any]] = []
+        for w in ws:
+            try:
+                if result is not None:
+                    sent.extend(self._deliver_run(w, result, url))
+                elif snapshot is not None and (w["snapshot"], w["etags"]) != (snapshot, etags):
+                    self.store.save_github_watch(kind="run", watch_id=w["id"], snapshot=snapshot, etags=etags)
+            except StoreBusy:
+                raise
+            except Exception as e:  # one watch's trouble must not stop the others
+                errors.append(f"{repo}#{run_id} ({w['agent_disp']}): {type(e).__name__}: {e}")
+        return sent
+
+    def _deliver_run(self, w: dict[str, Any], result: str, url: str) -> list[dict[str, Any]]:
+        """Mail watch `w` the run's end; the mail removes the watch (once: a stale claim cannot deliver twice)."""
         to = self.store.route_recipients(topic=w["topic"], agents=[w["agent_disp"]])["to"]
         if not to:
             raise GitHubError(f"no recipient for {w['agent_disp']} in {w['topic']}")
@@ -622,16 +723,25 @@ class GitHubWatcher:
         # A watch due within half a monitor check counts as due now; otherwise timing jitter
         # would often push it to the next check and double the interval.
         due_s = max(0.0, interval - self.check_interval_s / 2)
-        for kind, poll in (("pr", self._poll_watch), ("run", self._poll_run)):
+        for kind in ("pr", "run"):
+            # The store claims every watch of a due pull request or run together.
+            groups: dict[tuple[str, int], list[dict[str, Any]]] = {}
             for w in self.store.claim_github_watches(kind=kind, interval_s=due_s):
+                groups.setdefault((w["repo"], w["number"]), []).append(w)
+            for (repo, number), ws in groups.items():
                 if self.interval_now() is None:
                     return sent, errors  # the quota ran out: the rest waits for the reset
+                self.client.serving = f"{kind} {repo}#{number} " + ",".join(w["agent_disp"] for w in ws)
+                self.client.watch_ids = [w["id"] for w in ws]
                 try:
-                    sent.extend(poll(w))
+                    poll = self._poll_pr if kind == "pr" else self._poll_runs
+                    sent.extend(poll(ws, errors))
                 except StoreBusy:
                     raise
-                except Exception as e:  # one watch's trouble must not stop the others
-                    errors.append(f"{w['repo']}#{w['number']}: {type(e).__name__}: {e}")
+                except Exception as e:  # one pull request's trouble must not stop the others
+                    errors.append(f"{repo}#{number}: {type(e).__name__}: {e}")
+                finally:
+                    self.client.serving, self.client.watch_ids = "", []
         return sent, errors
 
 

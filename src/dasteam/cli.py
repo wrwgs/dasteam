@@ -17,6 +17,7 @@ from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_hook import run_subagent_hook_cli
 from .config import load_config
 from .daemon import recovery
+from . import github_usage
 from .daemon.github import POLL_INTERVAL_S, QUOTA_FLOOR, GitHubWatcher
 from .daemon.monitor import TeamMonitor
 from .platform import singleton
@@ -125,6 +126,11 @@ def build_parser() -> StrictMetaParser:
     psq = sub.add_parser("sql", help="run a read-only SQL query against state.db")
     psq.add_argument("query")
     psq.add_argument("--limit", type=int, default=100)
+
+    # github-usage
+    pgu = sub.add_parser("github-usage", help="who spends the GitHub quota: gh wrapper and monitor call logs by caller")
+    pgu.add_argument("--since", default="1h", help="how far back: 30m, 1h, 2d (default: %(default)s)")
+    pgu.add_argument("--dir", help=f"call log directory (default: ${github_usage.LOG_DIR_ENV}, else [monitor] github_call_log)")
 
     # alerts
     pal = sub.add_parser("alerts", help="list or dismiss open alerts")
@@ -321,8 +327,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 mem_alert_gib=args.mem_alert_gib,
                 listener_grace_s=args.listener_grace,
                 dispatcher_grace_s=args.dispatcher_grace,
-                github=None if args.no_github else GitHubWatcher(store, interval_s=args.github_interval,
-                                                                    quota_floor=args.github_quota_floor),
+                github=None if args.no_github else GitHubWatcher(
+                    store, interval_s=args.github_interval, quota_floor=args.github_quota_floor,
+                    call_log=os.environ.get(github_usage.LOG_DIR_ENV) or config.monitor.get("github_call_log")),
                 stall_s=max(0.0, args.stall_minutes) * 60.0,
                 subagent_idle_s=max(0.0, args.subagent_idle_minutes) * 60.0,
                 member_idle_s=max(0.0, args.member_idle_minutes) * 60.0,
@@ -355,6 +362,15 @@ def run_cli(argv: list[str] | None = None) -> int:
         if args.cmd == "sql":
             rows = store.query_sql(sql=args.query, limit=args.limit)
             print(json.dumps(rows, indent=2, default=str))
+            return 0
+
+        if args.cmd == "github-usage":
+            directory = github_usage.log_dir(args.dir, config.monitor)
+            since = time.time() - github_usage.parse_since(args.since)
+            gh, daemon = github_usage.read_logs(directory, since)
+            sessions = store.query_sql(sql="SELECT session_id, thread_id, agent_disp FROM sessions", limit=1_000_000)
+            rep = github_usage.report(gh, daemon, github_usage.Callers(sessions, config.scratch_root))
+            print(json.dumps(rep, indent=2) if args.json else github_usage.render(rep, directory=directory, since=since))
             return 0
 
         if args.cmd == "alerts":
