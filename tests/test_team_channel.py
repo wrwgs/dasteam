@@ -56,6 +56,7 @@ class TestTeamChannel(unittest.TestCase):
         # Wakes the destination manager's ordinary manager-mode listener; counts for its Stop hook.
         self.assertEqual(s.unread(agent="Loki", topics=["rust"], mode="manager")["actionable_count"], 1)
         s.register_listener(listener_id="l-loki", agent="Loki", topics=["rust"], session_id="loki", pid=os.getpid())
+        s.declare_free(agent="Loki", free=0, session_id="loki")  # a manager declares its free slots too
         self.assertEqual(evaluate_stop_hook("claude", {"session_id": "loki"}, self.cfg)["decision"], "block")
         got = s.check_inbox(agent="Loki", topics=["rust"], mode="manager", session_id="loki")
         self.assertEqual([x["id"] for x in got["messages"]], [m["id"]])

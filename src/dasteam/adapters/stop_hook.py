@@ -139,7 +139,8 @@ def unfit_tasks(tasks: list[dict[str, Any]], roster: list[dict[str, Any]]) -> li
 def _staffing_part(store: Any, topics: list[str]) -> str | None:
     """For a manager: the members of its teams whose free slots nobody has answered yet (open
     `member_capacity` alerts), by name and free levels, and how to answer; with them, the open
-    backlog tasks of its teams that no free slot can take (`unfit_tasks`)."""
+    backlog tasks of its teams that no free slot can take (`unfit_tasks`). A manager's own free
+    slots are answered by the architect of its team, so managers are left out."""
     waiting: dict[str, str] = {}
     for a in store.list_alerts(open_only=True, limit=200, topics=topics, include_dismissed=False):
         if a.get("kind") != "member_capacity" or not a.get("topic") or not a.get("agent"):
@@ -148,6 +149,11 @@ def _staffing_part(store: Any, topics: list[str]) -> str | None:
     if not waiting:
         return None
     roster = store.who(topic=None)
+    for r in roster:  # a manager's slots are answered by the architect of its team
+        if r.get("role") == "manager":
+            waiting.pop(r["agent_key"], None)
+    if not waiting:
+        return None
     names = {r["agent_key"]: r["agent"] for r in roster}
     who = ", ".join(f"{names.get(k, k)} ({c})" for k, c in sorted(waiting.items()))
     text = (f"free slots waiting for your answer: {who} — assign work (`msg task add --to <member>`; a slot takes "

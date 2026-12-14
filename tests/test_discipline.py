@@ -350,11 +350,20 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(rc, EX_USAGE)
         self.assertIn("msg wait needs --free L6=1", err)
         self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
-        for sid in ("p-sid", "a-sid"):
-            rc, _, err = self.msg("wait", "--timeout", "0.1", session=sid)
-            self.assertEqual((rc, err.strip()), (EX_USAGE, (
-                'msg: msg wait needs --status "<what you are waiting on>": msg wait --status "waiting on review of #12"')))
-            self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--status", "waiting on Hector", session=sid)[0], EX_USAGE)
+        # A manager declares its free slots like a member; an architect runs no sub-agents and does not.
+        rc, _, err = self.msg("wait", "--timeout", "0.1", session="p-sid")
+        self.assertEqual((rc, err.strip()), (EX_USAGE, (
+            'msg: msg wait needs --status "<what you are waiting on>" and --free L6=1 (your free slots by level, '
+            'e.g. unused sub-agent slots: L7=1,L6=2; 0 if none): msg wait --status "waiting on review of #12" --free 0')))
+        rc, _, err = self.msg("wait", "--timeout", "0.1", "--status", "waiting on Hector", session="p-sid")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("msg wait needs --free L6=1", err)
+        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--status", "waiting on Hector", "--free", "0",
+                                     session="p-sid")[0], EX_USAGE)
+        rc, _, err = self.msg("wait", "--timeout", "0.1", session="a-sid")
+        self.assertEqual((rc, err.strip()), (EX_USAGE, (
+            'msg: msg wait needs --status "<what you are waiting on>": msg wait --status "waiting on review of #12"')))
+        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--status", "waiting on Hector", session="a-sid")[0], EX_USAGE)
         self.store.join_session(session_id="hs-sid", agent="Hector.scout", topics=["team-t"], status="scouting")
         self.assertNotEqual(self.msg("--as", "Hector.scout", "wait", "--timeout", "0.1")[0], EX_USAGE)
         self.store.leave_session(session_id="hs-sid")
@@ -439,7 +448,7 @@ class TestDiscipline(unittest.TestCase):
     def test_standby_is_the_managers_and_silences_the_idle_alert(self) -> None:
         rc, _, err = self.msg("standby", "Priam")
         self.assertEqual(rc, EX_USAGE)
-        self.assertIn("only a manager puts a member on standby", err)
+        self.assertIn("only a manager or architect puts a member on standby", err)
         self.store.join_session(session_id="hs-sid", agent="Hector.scout", topics=["team-t"], status="scouting")
         rc, _, err = self.msg("--as", "Hector.scout", "status", "--free", "L6=1", "idle")
         self.assertEqual(rc, EX_USAGE)

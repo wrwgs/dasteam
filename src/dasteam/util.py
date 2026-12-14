@@ -53,15 +53,19 @@ VALID_TASK_KINDS = ("task", "bug", "feature", "chore")
 # Team roles. Only `manager` behaves differently (other teams' mail, manager wakes); the rest
 # say what a member does and behave like `member`.
 VALID_ROLES = ("member", "manager", "architect", "developer", "reviewer", "operator")
-# Roles that staff others rather than take assigned work: they declare no spare capacity.
+# Roles that staff others rather than take assigned work.
 STAFFING_ROLES = ("manager", "architect")
+# Roles that declare no spare capacity: architects run no sub-agents. A manager declares its free
+# slots like a member (its capacity alert goes to the architect of its team, not to itself).
+CAPACITY_EXEMPT_ROLES = ("architect",)
 
 
 def declares_capacity(session: dict[str, Any]) -> bool:
     """Whether the member of `session` keeps its spare capacity declared (`msg wait --free`,
-    `msg status --free`): a top-level member that takes assigned work."""
+    `msg status --free`): a top-level member or manager, one that can run sub-agents (not an
+    architect, not a sub-agent)."""
     return not session.get("parent_agent") and "." not in str(session.get("agent") or "") and (
-        (session.get("role") or "member") not in STAFFING_ROLES)
+        (session.get("role") or "member") not in CAPACITY_EXEMPT_ROLES)
 
 
 def mailbox_command(cmd: str, session: dict[str, Any] | None) -> str:
