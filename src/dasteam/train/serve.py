@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import IO, Any, Callable, Iterable
 
 import torch
 
 from ..config import QueueConfig, exclusion_text
 from ..queue.eventlog import QueueTrainLog
-from ..queue.predictor import weights_path
+from ..platform import singleton
+from ..queue.predictor import train_lock_path, weights_path
 from ..queue.runrecord import RunRecord
 from ..queue.runstore import RunStoreReader, runs_path
 from .model import Trainer
@@ -26,33 +26,29 @@ class TrainerRunning(Exception):
 
 def lock_path(home: Path, queue_name: str) -> Path:
     """The lock that keeps one trainer per queue, in the state directory."""
-    return Path(home) / f"queue-{queue_name}-train.lock"
+    return train_lock_path(home, queue_name)
 
 
 class TrainerLock:
-    """Held for as long as the trainer runs (`flock`, released by the kernel when its process
-    ends); a second trainer for the same queue gets `TrainerRunning`."""
+    """Held for as long as the trainer runs (`platform.singleton`: a `flock` released by the
+    kernel when its process ends, naming its host and pid); a second trainer for the same queue
+    gets `TrainerRunning`."""
 
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
-        self._fd: int | None = None
+        self._fh: IO[str] | None = None
 
     def __enter__(self) -> "TrainerLock":
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            os.close(fd)
-            raise TrainerRunning(f"another trainer holds {self.path}") from None
-        os.ftruncate(fd, 0)
-        os.write(fd, f"{os.getpid()}\n".encode())
-        self._fd = fd
+            self._fh = singleton.acquire(self.path)
+        except singleton.AlreadyRunning as e:
+            where = f" (pid {e.holder.get('pid')} on {e.holder.get('host')})" if e.holder else ""
+            raise TrainerRunning(f"another trainer holds {self.path}{where}") from None
         return self
 
     def __exit__(self, *exc: Any) -> None:
-        if self._fd is not None:
-            os.close(self._fd)
-            self._fd = None
+        singleton.release(self._fh)
+        self._fh = None
 
 
 def limit_resources(qcfg: QueueConfig) -> None:

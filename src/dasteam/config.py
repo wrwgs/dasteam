@@ -116,6 +116,10 @@ class QueueConfig:
     # PyTorch threads of the queue's trainer (`queue train-init`, `queue train-serve`), which
     # also runs at the niceness of the queue's low class (`nice_by_prio`).
     train_threads: int = 2
+    # Hosts (`socket.gethostname()`) on which `dasteam_ctrl up` runs the queue's trainer
+    # (`queue train-serve`, daemon `trainer`); none by default, so a host without PyTorch or
+    # without the wish to train starts none.
+    train_hosts: list[str] = field(default_factory=list)
 
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
@@ -329,6 +333,10 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
             raise ValueError(f"queues.{name}.predictor must be one of {', '.join(PREDICTORS)}, not {raw['predictor']!r}")
     if "predictor_max_age_s" in raw:
         qc.predictor_max_age_s = float(raw["predictor_max_age_s"])
+    if "train_hosts" in raw:
+        if not isinstance(raw["train_hosts"], list):
+            raise ValueError(f"queues.{name}.train_hosts must be a list of host names")
+        qc.train_hosts = [str(x).strip() for x in raw["train_hosts"] if str(x).strip()]
     if "train_exclude" in raw:
         qc.train_exclude = _train_exclude(name, raw["train_exclude"])
     if "predictor_shadow" in raw:

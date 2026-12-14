@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import os
 import socket
@@ -88,6 +89,36 @@ class TestCtrl(unittest.TestCase):
             self.assertIn("web: running", self.run_ctrl("status")[1])
         finally:
             self.assertEqual(self.run_ctrl("down", "web")[0], 0)
+
+    def test_trainer_runs_only_on_its_train_hosts(self) -> None:
+        rc, out = self.run_ctrl("up", "trainer", "--queue", "q")
+        self.assertEqual(rc, 1)
+        self.assertIn(f"trainer: {socket.gethostname()} is not in train_hosts under [queues.q]", out)
+        self.assertNotIn("trainer", self.run_ctrl("status", "--queue", "q")[1])  # unnamed: not on this host
+        (self.home / "config.toml").write_text(f'[queues.q]\ntrain_hosts = ["{socket.gethostname()}"]\n', encoding="utf-8")
+        c = ctrl.Ctrl(load_config(home=self.home, allow_unsafe_fs=True), "q")
+        self.assertEqual(c.command("trainer")[-3:], ["--queue", "q", "train-serve"])
+        self.assertEqual(c.lock_path("trainer"), self.home / "queue-q-train.lock")
+        self.assertIn("trainer: not running", self.run_ctrl("status", "--queue", "q")[1])
+        fh = singleton.acquire(c.lock_path("trainer"))  # as `queue train-serve` holds it
+        try:
+            self.assertIn(f"trainer: running, pid {os.getpid()} on {socket.gethostname()} (here)",
+                          self.run_ctrl("status", "trainer", "--queue", "q")[1])
+        finally:
+            singleton.release(fh)
+
+    @unittest.skipUnless(importlib.util.find_spec("torch") is not None, "PyTorch is not installed (extra dasteam[train])")
+    def test_trainer_up_and_down(self) -> None:
+        (self.home / "config.toml").write_text(f'[queues.q]\ntrain_hosts = ["{socket.gethostname()}"]\n', encoding="utf-8")
+        with mock.patch.object(ctrl, "START_WAIT_S", 60.0):  # importing PyTorch takes its time
+            rc, out = self.run_ctrl("up", "trainer", "--queue", "q")
+        try:
+            self.assertEqual(rc, 0, out)
+            self.assertIn("trainer: started, pid", out)
+        finally:
+            rc, out = self.run_ctrl("down", "trainer", "--queue", "q")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("trainer: stopped pid", out)
 
     def test_down_elsewhere_and_monitor_config(self) -> None:
         with mock.patch("dasteam.ctrl.singleton.holder", return_value={"host": "other", "pid": 7}):
