@@ -22,6 +22,7 @@ from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog, QueueShadowLog
 from .manifest import normalize_cmd_tokens
 from .rundata import NeighbourTracker, log_files, record_from_series, replay
+from .calibration import Calibrator
 from .predictor import PredictorSwitch, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
@@ -169,9 +170,12 @@ class Dispatcher:
         self.run_store: RunStoreWriter | None = None
         self._run_store_failed = False
         # The model's predictions beside the default's, logged with each outcome (`shadow.py`).
+        # One calibrator for both: the shadow adds the runs it scores, both apply its margins.
+        shadow_log = QueueShadowLog(config.logs_dir, queue_name)
         self._predictor_switch = PredictorSwitch(self.qcfg, weights_path(config.home, queue_name),
-                                                 lambda line: print(line, file=sys.stderr, flush=True))
-        self._shadow = ShadowRecorder(self.qcfg, self._predictor_switch, QueueShadowLog(config.logs_dir, queue_name))
+                                                 lambda line: print(line, file=sys.stderr, flush=True),
+                                                 Calibrator(source=shadow_log.path))
+        self._shadow = ShadowRecorder(self.qcfg, self._predictor_switch, shadow_log)
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None

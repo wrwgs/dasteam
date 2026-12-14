@@ -2,8 +2,10 @@
 
 A queue's `predictor` setting picks the implementation: `default` answers from the measured
 history exactly as the scheduler estimates today (`History`), `model` from the learned model's
-weights file (`model_weights`), with the default applying while there are no valid weights.
-The scheduler does not consult a predictor yet; `plan()` keeps its own estimates.
+weights file (`model_weights`), with the default applying while there are no valid weights;
+the model's high estimates calibrated by the margins of the queue's one `Calibrator`
+(`calibration.py`), the same the shadow applies. The scheduler does not consult a predictor
+yet; `plan()` keeps its own estimates.
 
 Stdlib only: the core never imports the trainer or PyTorch.
 """
@@ -16,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..config import QueueConfig
+from .calibration import Calibrator, calibrated
 from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid
 from .scheduler import History, expected_remaining_s
 
@@ -98,19 +101,27 @@ class ModelPredictor:
     """The learned model's answer (`ModelWeights.predict`): each shard with the others of the
     set as its neighbours, the vector of its declared `profile`, if any (none otherwise: a shard
     is known by its command tokens alone, never by its history key), and the default's estimate
-    for it from `history` (`default_estimate`)."""
+    for it from `history` (`default_estimate`); its high estimates of the peak, the CPU and the
+    remaining time moved by `calibrator`'s margins at `now` (`calibration.calibrated`), the
+    margins the shadow applies at that time (none before the calibrator has enough runs).
+
+    Work beyond the forward pass, per call: the margins (cached by the calibrator, recomputed
+    only when its window changed), then per shard three `log1p` and three `expm1`."""
 
     name = "model"
 
-    def __init__(self, weights: ModelWeights, history: History) -> None:
+    def __init__(self, weights: ModelWeights, history: History, calibrator: Calibrator, now: float) -> None:
         self.weights = weights
         self.history = history
+        self.calibrator = calibrator
+        self.now = now
 
     def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
         rows = self.weights.predict(
             [(q.tokens, q.spec.get("profile") or None, q.elapsed_s, default_estimate(self.history, q.spec))
              for q in shards], machine)
-        return [ShardNeed(*r) for r in rows]
+        margins = self.calibrator.margins(self.now)
+        return [ShardNeed(*calibrated(r, margins)) for r in rows]
 
 
 @dataclass
@@ -119,11 +130,15 @@ class PredictorSwitch:
     in force for a tick's history. With `model` the weights file is mapped once per version of
     it (one `stat` per call to see a new one); without valid weights (absent, stale, bad
     checksum, unknown format version, trained per machine for a machine-generic queue or the
-    other way round) the default applies, and each change of that reason is logged (`log`) once."""
+    other way round) the default applies, and each change of that reason is logged (`log`) once.
+    `calibrator` is the queue's one calibrator (`calibration.py`): the model predictor applies its
+    margins and the shadow (`shadow.ShadowRecorder`) both applies them and adds the runs it scores;
+    given the shadow log as its source it reads its window back from it at its first use."""
 
     cfg: QueueConfig
     weights_path: Path
     log: Callable[[str], None]
+    calibrator: Calibrator = field(default_factory=Calibrator)
     _reason: str | None = field(default=None, init=False)
     _stamp: tuple[int, int, int] | None = field(default=None, init=False)
     _weights: ModelWeights | None = field(default=None, init=False)
@@ -138,7 +153,7 @@ class PredictorSwitch:
             self._note(reason)
             return DefaultPredictor(history)
         self._note(None)
-        return ModelPredictor(weights, history)
+        return ModelPredictor(weights, history, self.calibrator, now)
 
     def shadow_weights(self, now: float) -> ModelWeights | None:
         """The valid weights for shadow predictions (`shadow.py`), whatever predictor is in force;

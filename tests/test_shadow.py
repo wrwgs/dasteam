@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import astuple
 from pathlib import Path
 
 from unittest import mock
@@ -23,15 +24,15 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.platform.metrics import HostSampler
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.eventlog import QueueShadowLog
-from dasteam.queue.shadow import (CAL_LEVEL, CAL_MIN_RUNS, CAL_WINDOW_S, Calibrator, ShadowScore, accuracy_lines,
-                                  calibrated)
+from dasteam.queue.calibration import CAL_LEVEL, CAL_MIN_RUNS, CAL_OUTPUTS, CAL_WINDOW_S, Calibrator, calibrated
+from dasteam.queue.shadow import ShadowScore, accuracy_lines
 from dasteam.queue.train_status import TrainStatus, status_path
 from dasteam.tui import top
 from dasteam.tui.snapshot import collect
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
-from dasteam.queue.predictor import DefaultPredictor, ShardQuery, default_estimate, weights_path
+from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, ShardQuery, default_estimate, weights_path
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.scheduler import History
@@ -127,12 +128,14 @@ class TestCalibrator(unittest.TestCase):
 
 
 class TestShadowLog(unittest.TestCase):
-    def run_two(self, td: str, *, shadow: bool, weights: bool,
-                shards: list[dict] | None = None, version: int | None = None) -> tuple[Path, list[dict], dict, str]:
+    def run_two(self, td: str, *, shadow: bool, weights: bool, shards: list[dict] | None = None,
+                version: int | None = None, predictor: str = "default") -> tuple[Path, list[dict], dict, str]:
+        """Real ticks of a dispatcher until the job is done; the dispatcher stays as `self.disp`."""
         ws = Path(td) / "ws"
         ws.mkdir()
         cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
-        qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, predictor_shadow=shadow)
+        qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, predictor_shadow=shadow,
+                           predictor=predictor)
         cfg.queues["testq"] = qcfg
         if weights:
             cfg.home.mkdir(parents=True, exist_ok=True)
@@ -150,7 +153,7 @@ class TestShadowLog(unittest.TestCase):
         store.submit_job(job_id="job-shadow", queue_name="testq", who="Alice", team="default", prio="medium",
                          label="run", manifest=m)
         err = io.StringIO()
-        disp = Dispatcher(store, cfg, queue_name="testq")
+        disp = self.disp = Dispatcher(store, cfg, queue_name="testq")
         with contextlib.redirect_stderr(err):
             disp._acquire_lock()
             try:
@@ -277,6 +280,85 @@ class TestShadowLog(unittest.TestCase):
                     want = max(x["raw"][hi - 1], math.expm1(math.log1p(x["raw"][hi]) + m))
                     self.assertAlmostEqual(x["model"][hi], want, delta=2e-4)
                 self.assertEqual(x["model"][0::2], x["raw"][0::2])
+
+    @staticmethod
+    def calibration_window(td: str, now: float) -> list[float]:
+        """A shadow log of CAL_MIN_RUNS + 10 runs scored in the last minutes whose raw high
+        estimates (1) missed every outcome (2 G, 3 cores, 4 s): the margins of that window."""
+        log = QueueShadowLog(Path(td) / "home" / "logs", "testq")
+        for i in range(CAL_MIN_RUNS + 10):
+            log.line(now - 300.0 + i, job="w", shard=f"w{i}", attempt=1, machine="m", state="done", steps=1,
+                     actual=[0.1, 2.0, 3.0, 4.0], model=_p(9.0), raw=_p(1.0), default=_p(1.0))
+        return [math.log1p(v) - math.log1p(1.0) for v in (2.0, 3.0, 4.0)]
+
+    def test_the_model_predictor_applies_the_shadows_margins(self) -> None:
+        # real ticks with predictor = model and the shadow on: the dispatcher's predictor is the
+        # model, and its high estimates are the raw forward pass moved by the margins of the one
+        # calibrator the shadow applies and adds to: for each run, at its start, the margin of its
+        # shadow line; after the runs, the window's (whose two new runs do not move the quantile)
+        with tempfile.TemporaryDirectory() as td:
+            margin = self.calibration_window(td, time.time())
+            home, lines, m, err = self.run_two(td, shadow=True, weights=True, predictor="model")
+            lines = [x for x in lines if x["job"] == "job-shadow"]
+            self.assertNotIn("failed", err)
+            self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
+            switch = self.disp._predictor_switch
+            self.assertIs(self.disp._shadow.calibrator, switch.calibrator)
+            self.assertEqual(len(switch.calibrator), CAL_MIN_RUNS + 10 + 2)
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            evs = [json.loads(x) for x in (cfg.logs_dir / "queue-testq.jsonl").read_text().splitlines()]
+            start_t = {e["shard"]: e["t"] for e in evs if e.get("ev") == "start"}
+            specs = {s["id"]: s for s in m["shards"]}
+            machine = cfg.queue_local_name
+            w = ModelWeights(weights_path(home, "testq"))
+            try:
+                def needs(spec: dict, t: float) -> tuple[tuple[float, ...], tuple[float, ...]]:
+                    toks = tuple(normalize_cmd_tokens(spec["cmd"]))
+                    pred = switch.predictor(History([]), t)
+                    self.assertIsInstance(pred, ModelPredictor)
+                    got = astuple(pred.need([ShardQuery(spec, toks, 0.0)], machine)[0])
+                    raw = w.predict([(toks, None, 0.0, default_estimate(History([]), spec))], machine)[0]
+                    return got, raw
+
+                for x in lines:
+                    got, raw = needs(specs[x["shard"]], start_t[x["shard"]])
+                    self.assertEqual(got[0::2], raw[0::2])  # the typical estimates are not calibrated
+                    self.assertEqual(got[1], raw[1])  # nor the memory's high one
+                    for _, hi, _ in CAL_OUTPUTS:  # the margin of the shadow line of the same run
+                        self.assertAlmostEqual(math.log1p(got[hi]) - math.log1p(raw[hi]),
+                                               math.log1p(x["model"][hi]) - math.log1p(x["raw"][hi]), delta=1e-3)
+                got, raw = needs(specs["s0"], time.time())
+                for (_, hi, _), mg in zip(CAL_OUTPUTS, margin):
+                    self.assertAlmostEqual(got[hi], max(raw[hi - 1], math.expm1(math.log1p(raw[hi]) + mg)), places=9)
+                # a restarted dispatcher reads the window back from the shadow log at its first use
+                cfg.queues["testq"] = self.disp.qcfg
+                again = Dispatcher(LocalStore(cfg), cfg, queue_name="testq")
+                pred = again._predictor_switch.predictor(History([]), time.time())
+                toks = tuple(normalize_cmd_tokens(specs["s0"]["cmd"]))
+                self.assertEqual(astuple(pred.need([ShardQuery(specs["s0"], toks, 0.0)], machine)[0]), got)
+                self.assertEqual(len(again._predictor_switch.calibrator), CAL_MIN_RUNS + 10 + 2)
+            finally:
+                w.close()
+
+    def test_the_model_predictor_without_calibration_data_is_the_raw_model(self) -> None:
+        # real ticks with predictor = model, the shadow off: no run is scored, no margins, no failure
+        with tempfile.TemporaryDirectory() as td:
+            home, lines, m, err = self.run_two(td, shadow=False, weights=True, predictor="model")
+            self.assertEqual(lines, [])
+            self.assertNotIn("failed", err)
+            switch = self.disp._predictor_switch
+            self.assertEqual(len(switch.calibrator), 0)
+            pred = switch.predictor(History([]), time.time())
+            self.assertIsInstance(pred, ModelPredictor)
+            spec = m["shards"][0]
+            toks = tuple(normalize_cmd_tokens(spec["cmd"]))
+            machine = load_config(home=home, allow_unsafe_fs=True).queue_local_name
+            w = ModelWeights(weights_path(home, "testq"))
+            try:
+                self.assertEqual(astuple(pred.need([ShardQuery(spec, toks, 5.0)], machine)[0]),
+                                 w.predict([(toks, None, 5.0, default_estimate(History([]), spec))], machine)[0])
+            finally:
+                w.close()
 
     def test_nothing_is_logged_without_weights_or_with_the_switch_off(self) -> None:
         with tempfile.TemporaryDirectory() as td:
