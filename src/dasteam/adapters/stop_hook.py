@@ -25,9 +25,10 @@ from .base import MODEL_NAME_RE
 from .grok import session_model as grok_session_model
 from .transcript import search_back
 from ..config import DasteamConfig
-from ..levels import clean_effort
+from ..levels import clean_effort, fits, normalize_free
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
+from ..store.db import LIVE_STATES
 from ..util import declares_capacity, mailbox_command, now_ts
 
 MAX_BLOCKS = 3
@@ -121,21 +122,42 @@ def transcript_model(path: str) -> str | None:
     return transcript_model_effort(path)[0]
 
 
+def unfit_tasks(tasks: list[dict[str, Any]], roster: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The open backlog tasks among `tasks` that no free slot can take: each has a level and no
+    live member of its team has a free slot at that level or above (`levels.fits`)."""
+    out = []
+    for t in tasks:
+        if t.get("state") != "backlog" or t.get("level") is None:
+            continue
+        slots = [lv for r in roster if not r.get("parent") and r.get("state") in LIVE_STATES
+                 and t["topic"] in (r.get("topics") or []) for lv in normalize_free(r.get("free_levels"))]
+        if not any(fits(lv, int(t["level"])) for lv in slots):
+            out.append(t)
+    return out
+
+
 def _staffing_part(store: Any, topics: list[str]) -> str | None:
-    """For a manager: the members of its teams whose declared spare capacity nobody has answered
-    yet (open `member_capacity` alerts), by name and count, and how to answer."""
-    waiting: dict[str, int] = {}
+    """For a manager: the members of its teams whose free slots nobody has answered yet (open
+    `member_capacity` alerts), by name and free levels, and how to answer; with them, the open
+    backlog tasks of its teams that no free slot can take (`unfit_tasks`)."""
+    waiting: dict[str, str] = {}
     for a in store.list_alerts(open_only=True, limit=200, topics=topics, include_dismissed=False):
         if a.get("kind") != "member_capacity" or not a.get("topic") or not a.get("agent"):
             continue
-        count = str(a.get("dedup_key") or "").rsplit(":", 1)[-1]
-        waiting[str(a["agent"])] = int(count) if count.isdigit() else 0
+        waiting[str(a["agent"])] = str(a.get("dedup_key") or "").rsplit(":", 1)[-1]
     if not waiting:
         return None
-    names = {r["agent_key"]: r["agent"] for r in store.who(topic=None)}
+    roster = store.who(topic=None)
+    names = {r["agent_key"]: r["agent"] for r in roster}
     who = ", ".join(f"{names.get(k, k)} ({c})" for k, c in sorted(waiting.items()))
-    return (f"spare capacity waiting for your answer: {who} — assign work (`msg task add --to <member>`) or, "
-            f"when there is none, `msg standby <member>`; keeping the team busy is your job")
+    text = (f"free slots waiting for your answer: {who} — assign work (`msg task add --to <member>`; a slot takes "
+            f"a task of its level or below) or, when there is none, `msg standby <member>`; keeping the team busy "
+            f"is your job")
+    backlog = [t for topic in topics for t in store.list_tasks(topic=topic, states=["backlog"])]
+    unfit = unfit_tasks(backlog, roster)
+    if unfit:
+        text += "; open tasks no free slot can take: " + ", ".join(f"#{t['id']} (L{t['level']})" for t in unfit)
+    return text
 
 
 _THREAD_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")

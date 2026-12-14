@@ -269,7 +269,8 @@ def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
     lines = [
         f"# {name}: task #{t['id']} on team {t['topic']}" + (f" (sub-agent of {parent})" if sub else ""),
         "",
-        f"**{t['title']}** ({t['kind']}, {t['priority']} priority" + (f", PR {t['pr']}" if t.get("pr") else "") + ")",
+        f"**{t['title']}** ({t['kind']}, {t['priority']} priority" + (f", level L{t['level']}" if t.get("level") is not None else "")
+        + (f", PR {t['pr']}" if t.get("pr") else "") + ")",
         "",
         f"- Goal: {brief['goal']}",
         f"- Done when: {brief['done']}",
@@ -437,10 +438,16 @@ def _pr_ref(ref: str | None) -> str | None:
     return f"{repo}#{number}"
 
 
+def _level_s(t: dict[str, Any]) -> str:
+    """` L6` for a task with a level (the least level of a free slot that can take it), else ``."""
+    return f" L{t['level']}" if t.get("level") is not None else ""
+
+
 def _task_line(t: dict[str, Any]) -> str:
     kind = "" if t["kind"] == "task" else f"{t['kind']}: "
     pr = f"  ({t['pr']})" if t.get("pr") else ""
-    return f"#{t['id']} [{t['state']:<11} {t['priority']:<6}] {t['owner_disp'] or '-':<14} {kind}{t['title']}{pr}"
+    prio = f"{t['priority']}{_level_s(t)}"
+    return f"#{t['id']} [{t['state']:<11} {prio:<6}] {t['owner_disp'] or '-':<14} {kind}{t['title']}{pr}"
 
 
 def build_parser() -> StrictParser:
@@ -629,6 +636,8 @@ def build_parser() -> StrictParser:
     ptka.add_argument("--kind", choices=VALID_TASK_KINDS, default="task")
     ptka.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
     ptka.add_argument("--pr", help="pull request URL or owner/name#N; its merge (if watched) marks the task done")
+    ptka.add_argument("--level", metavar="L<n>",
+                      help="manager/architect: the least level of a free slot that can take it (e.g. L6)")
     ptka.add_argument("--ack-min", type=float, default=10.0)
     ptka.add_argument("--summary", default="")
     ptka.add_argument("--no-notify", action="store_true")
@@ -642,6 +651,8 @@ def build_parser() -> StrictParser:
     ptku.add_argument("--title")
     ptku.add_argument("--pr", help="link a pull request (URL or owner/name#N)")
     ptku.add_argument("--no-pr", action="store_true", help="remove the pull request link")
+    ptku.add_argument("--level", metavar="L<n>",
+                      help="manager/architect: the least level of a free slot that can take it (e.g. L6)")
     ptku.add_argument("--summary")
     ptku.add_argument("--ack-min", type=float, default=10.0, help="ACK deadline when this assigns the task")
     _add_brief_options(ptku)
@@ -1269,13 +1280,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                     kind=args.kind,
                     pr=_pr_ref(args.pr),
                     brief=_brief_args(args),
+                    level=args.level,
                 )
                 if args.json:
                     _emit_json(res)
                 else:
                     msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
                     who_s = res["owner_disp"] or "backlog"
-                    print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}]{msg_s}")
+                    print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}{_level_s(res)}]{msg_s}")
                 _warn_over_limit(res.get("over_limit"))
                 return 0
             if args.task_cmd == "update":
@@ -1294,6 +1306,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     actor=agent,
                     ack_minutes=args.ack_min,
                     brief=_brief_args(args),
+                    level=args.level,
                 )
                 if args.json:
                     _emit_json(res)

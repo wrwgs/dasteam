@@ -96,7 +96,7 @@ class TestSubagentCapacity(unittest.TestCase):
         self.assertEqual(self.msg("status", "--as", "Hector.f", "[DONE] green")[0], 0)  # a [DONE] status too
         self.assertEqual(self.free(), 3)
         self.monitor().check_once()
-        self.assertEqual(self.capacity_alerts(), ["member_capacity:hector:3"])
+        self.assertEqual(self.capacity_alerts(), ["member_capacity:hector:L6=3"])
 
     def test_a_declaration_resets_the_count_and_the_limit(self) -> None:
         self.store.declare_free(agent="Hector", free={6: 1}, session_id="h-sid")

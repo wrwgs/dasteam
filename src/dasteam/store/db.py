@@ -76,7 +76,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at  REAL NOT NULL,
     kind        TEXT NOT NULL DEFAULT 'task',
     pr          TEXT,
-    brief       TEXT
+    brief       TEXT,
+    -- The least level of a free slot that can take it (`msg task add --level`); NULL: any.
+    level       INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_topic_state ON tasks(topic, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner, state);
@@ -622,7 +624,7 @@ class LocalStore:
         adds `sessions.effort` and `sessions.level` (a session's reasoning effort and declared level),
         free slots by level (`sessions.free_levels`, `sessions.slot_limits`, `sessions.slot_level`,
         `status_history.free_levels`); a plain count stored before is dropped, its level unknown,
-        with one notice to its member (`_drop_plain_free`).
+        with one notice to its member (`_drop_plain_free`); and `tasks.level` (`msg task add --level`).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -646,6 +648,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN pr TEXT")
             if "brief" not in tcols:  # version 17
                 conn.execute("ALTER TABLE tasks ADD COLUMN brief TEXT")
+            if "level" not in tcols:  # version 25
+                conn.execute("ALTER TABLE tasks ADD COLUMN level INTEGER")
             # Version 7: the `lead` role is now `architect`.
             conn.execute("UPDATE sessions SET role = 'architect' WHERE role = 'lead'")
             if "status_at" not in scols:
@@ -3351,10 +3355,20 @@ class LocalStore:
         kind = "" if task["kind"] == "task" else f"{task['kind']} "
         return f"[task #{task['id']} {kind}{task['priority']}]"
 
+    def _task_level(self, conn: sqlite3.Connection, level: Any, actor_key: str, topic_slug: str) -> int | None:
+        """A task's level (`L6`, or None for any), which only a manager or architect of its team sets."""
+        if level is None or level == "":
+            return None
+        lv = self.config.levels.parse_level(f"L{level}" if isinstance(level, int) else str(level))
+        row = self._joined(conn, actor_key, topic_slug)
+        if not row or row["role"] not in STAFFING_ROLES:
+            raise UsageError(f"only a manager or architect of {topic_slug} sets a task's level")
+        return lv
+
     def _insert_task(
         self, conn: sqlite3.Connection, *, slug: str, title: str, owner: tuple[str, str], assigner: tuple[str, str],
         priority: str, ack_due: float | None, summary: str, kind: str, pr: str | None, ts: float,
-        brief: dict[str, str] | None = None,
+        brief: dict[str, str] | None = None, level: int | None = None,
     ) -> int:
         """Insert a task (state `assigned`, or `backlog` without an owner) with its creation event."""
         (owner_key, owner_disp), (assigner_key, assigner_disp) = owner, assigner
@@ -3362,20 +3376,20 @@ class LocalStore:
             """
             INSERT INTO tasks(
                 topic, title, owner, owner_disp, assigner, assigner_disp,
-                priority, state, ack_due_at, summary, created_at, updated_at, kind, pr, brief
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                priority, state, ack_due_at, summary, created_at, updated_at, kind, pr, brief, level
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 slug, flatten_one_line(title), owner_key, owner_disp, assigner_key, assigner_disp,
                 priority, "assigned" if owner_key else "backlog", ack_due, flatten_one_line(summary), ts, ts, kind,
-                pr or None, json.dumps(brief) if brief else None,
+                pr or None, json.dumps(brief) if brief else None, level,
             ),
         )
         task_id = int(cur.lastrowid)
         self._task_event(
             conn, task_id, assigner_disp,
-            f"created ({kind}, {priority})" + (f", assigned to {owner_disp}" if owner_key else ", backlog")
-            + (f", PR {pr}" if pr else ""),
+            f"created ({kind}, {priority}" + (f", L{level}" if level is not None else "") + ")"
+            + (f", assigned to {owner_disp}" if owner_key else ", backlog") + (f", PR {pr}" if pr else ""),
         )
         if owner_key and owner_key != assigner_key:
             self._reset_capacity(conn, owner_key, ts)
@@ -3417,9 +3431,11 @@ class LocalStore:
         kind: str = "task",
         pr: str | None = None,
         brief: dict[str, Any] | None = None,
+        level: Any = None,
     ) -> dict[str, Any]:
         """A task for `owner`, or without one a backlog item (state `backlog`, no ACK deadline).
-        `brief`: what the owner must know to start (`util.BRIEF_FIELDS`)."""
+        `brief`: what the owner must know to start (`util.BRIEF_FIELDS`); `level` (`L6`): the least
+        level of a free slot that can take it, set by a manager or architect of the team."""
         brief = clean_brief(brief)
         slug, _ = validate_topic(topic)
         owner_key, owner_disp = validate_agent(owner) if owner else ("", "")
@@ -3439,9 +3455,10 @@ class LocalStore:
         with self._tx(write=True) as conn:
             if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
                 raise UsageError(f"topic {slug!r} does not exist")
+            lv = self._task_level(conn, level, assigner_key, slug)
             task_id = self._insert_task(
                 conn, slug=slug, title=title, owner=(owner_key, owner_disp), assigner=(assigner_key, assigner_disp),
-                priority=prio, ack_due=ack_due, summary=summary, kind=kind, pr=pr, ts=ts, brief=brief,
+                priority=prio, ack_due=ack_due, summary=summary, kind=kind, pr=pr, ts=ts, brief=brief, level=lv,
             )
             task = self._task_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
             over = self._over_limit(conn, slug, owner_key) if owner_key else None
@@ -3466,10 +3483,11 @@ class LocalStore:
         ack_minutes: float | None = 10.0,
         notify: bool = True,
         brief: dict[str, Any] | None = None,
+        level: Any = None,
     ) -> dict[str, Any]:
         """Change a task and record it. Giving a backlog task an owner assigns it: the ACK
         deadline starts and the owner is mailed. `pr=""` removes the PR link. `brief` sets the
-        given brief fields (an empty value removes one)."""
+        given brief fields (an empty value removes one). `level` (`L6`): see `add_task`."""
         brief = clean_brief(brief)
         ts = now_ts()
         actor_disp = validate_agent(actor)[1] if actor else "?"
@@ -3498,6 +3516,11 @@ class LocalStore:
                     changes.append(f"state {old['state']} -> {st}")
                     if st == "assigned":
                         new["ack_due_at"] = (ts + ack_minutes * 60.0) if ack_minutes and ack_minutes > 0 else None
+            if level is not None:
+                lv = self._task_level(conn, level, validate_agent(actor)[0] if actor else "", old["topic"])
+                if lv != old["level"]:
+                    new["level"] = lv
+                    changes.append(f"level {'L' + str(old['level']) if old['level'] is not None else '-'} -> L{lv}")
             if kind is not None:
                 k = kind.strip().lower()
                 if k not in VALID_TASK_KINDS:

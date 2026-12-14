@@ -297,7 +297,7 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(alert["agent"], "hector")
         mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
         self.assertEqual([m["to"] for m in mail], [["Priam"]])
-        self.assertIn("Hector could take 2 more work items", mail[0]["body"])
+        self.assertIn("Hector has free slots L6=2: a slot takes a task of its level or below", mail[0]["body"])
         # The same capacity again is the same alert: no new mail.
         self.msg("status", "--free", "L6=2", "still two")
         self.monitor().check_once()
@@ -325,7 +325,7 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(self.capacity_alerts(), [])
         self.msg("status", "--free", "L6=3", "three now")
         self.monitor().check_once()
-        self.assertEqual([a["dedup_key"] for a in self.capacity_alerts()], ["member_capacity:hector:3"])
+        self.assertEqual([a["dedup_key"] for a in self.capacity_alerts()], ["member_capacity:hector:L6=3"])
 
         # Assigning work answers it too: the member declares what is left once it has taken it on.
         self.store.add_task(topic="team-t", title="port the walker", owner="Hector", assigner="Priam")
@@ -376,7 +376,7 @@ class TestDiscipline(unittest.TestCase):
         self.monitor().check_once()
         self.store.check_inbox(agent="Priam", topics=["team-t"], mode="manager")
         resp = evaluate_stop_hook("claude", {"session_id": "p-sid"}, self.cfg)
-        self.assertIn("spare capacity waiting for your answer: Hector (1)", resp["reason"])
+        self.assertIn("free slots waiting for your answer: Hector (L6=1)", resp["reason"])
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "p-sid", "stop_hook_active": True}, self.cfg))
         self.msg("standby", "Hector", session="p-sid")
         self.store.check_inbox(agent="Priam", topics=["team-t"], mode="manager")
