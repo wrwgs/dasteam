@@ -24,12 +24,13 @@ Core invariants:
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..config import QueueConfig
 from .manifest import paths_inside, write_sets_overlap
@@ -66,6 +67,20 @@ BENIGN_RE = re.compile(
 # ------------------------------------------------------------------
 # Online Resource History Learner
 # ------------------------------------------------------------------
+
+def declared_mem_gib(typical: float, upper: float, source: str, declared: Any) -> tuple[float, float, str]:
+    """A shard's (typical, upper, source) memory after its declared `mem_gib`, if any: a measured
+    estimate (`source` `exact`, `family` or `model`) is capped by the declaration; any other
+    (`global-dist`, `cold-default`) is replaced by it. The floors of the estimate come before, so a
+    declaration may go below them."""
+    if declared is None:
+        return typical, upper, source
+    decl = float(declared)
+    measured = source.startswith(("exact", "family", "model"))
+    if measured and upper <= decl:
+        return typical, upper, source
+    return (min(typical, decl) if measured else decl), decl, "declared"
+
 
 class History:
     """Learns memory bounds, mean cores, and median wall durations from measured runs."""
@@ -173,14 +188,7 @@ class History:
         """Return (typical_gib, upper_gib, source_tag) for a shard, honoring declared `mem_gib`
         when it is lower than a noisy family/cold estimate."""
         typical, upper, source = self.mem_profile_gib(spec["key_exact"], spec["key_family"])
-        declared = spec.get("mem_gib")
-        if declared is None:
-            return typical, upper, source
-        decl = float(declared)
-        measured = source.startswith(("exact", "family"))
-        if measured and upper <= decl:
-            return typical, upper, source
-        return (min(typical, decl) if measured else decl), decl, "declared"
+        return declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
 
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
         """Median wall time of the last successful runs of this command, else of its family
@@ -682,6 +690,19 @@ class PlanEstimate:
             return None
 
 
+def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any]) -> PlanEstimate:
+    """The plan estimate from the model's calibrated roll `pred` (a P: memory, memory high, CPU, CPU
+    high, remaining s, remaining high s, peak, peak high) made of its raw roll `raw`: the typical
+    peak P[6] and the calibrated high peak P[7] as the reservation, floored as History floors them
+    (typical >= 0.25, reservation >= max(0.5, typical)), then the declaration (`declared_mem_gib`,
+    a measured estimate); the mean memory P[0], the cores P[2] and the expected seconds P[4]."""
+    typical = max(0.25, float(pred[6]))
+    bound = max(0.5, typical, float(pred[7]))
+    typical, bound, _ = declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
+    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=float(pred[0]), cores=float(pred[2]),
+                        expected_s=float(pred[4]), src="model", raw=tuple(float(v) for v in raw))
+
+
 def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimate:
     """The default predictor's plan estimate: the History lookups the scheduler has always planned
     with (`shard_mem_profile_gib`, `mem_mean_gib`, `shard_estimate`)."""
@@ -753,6 +774,10 @@ class CandidateShard:
     host_tree_user: bool = False
     tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
     est: PlanEstimate | None = None  # the estimate its fields hold, which its start records
+    # The estimate on each worker (by name), asked lazily at its first use and kept for the plan:
+    # None, the one `est` for every worker.
+    estimator: Callable[[str | None], PlanEstimate] | None = field(default=None, repr=False, compare=False)
+    _on: dict[str | None, PlanEstimate] = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def instance(self) -> bool:
@@ -762,6 +787,28 @@ class CandidateShard:
     def mem_item(self) -> tuple[float, ...]:
         """This shard, not yet started, for `committed_mem_gib`."""
         return (0.0, self.typical_gib, self.bound_gib, self.mean_gib)
+
+    def est_on(self, worker: str | None) -> PlanEstimate:
+        """Its estimate on `worker`."""
+        if self.estimator is None:
+            assert self.est is not None
+            return self.est
+        got = self._on.get(worker)
+        if got is None:
+            got = self._on[worker] = self.estimator(worker)
+        return got
+
+    def item_on(self, worker: str | None) -> tuple[float, ...]:
+        """This shard, not yet started on `worker`, for `committed_mem_gib`."""
+        e = self.est_on(worker)
+        return (0.0, e.typical_gib, e.bound_gib, e.mean_gib)
+
+    def place(self, worker: str | None) -> None:
+        """Hold its estimate on `worker` in its fields: it starts there."""
+        e = self.est_on(worker)
+        self.est = e
+        self.typical_gib, self.bound_gib, self.mean_gib = e.typical_gib, e.bound_gib, e.mean_gib
+        self.need_cores, self.expected_s = e.cores, e.expected_s
 
     def start_estimate(self, bound_gib: float) -> PlanEstimate:
         """The estimate it starts with: its fields, reserving `bound_gib`, from the source of `est`."""
@@ -841,7 +888,9 @@ def _check_admission(
     cfg: QueueConfig,
     worker_running_count: int | None = None,
     worker_exclusive: int = 0,
+    worker: str | None = None,
 ) -> str | None:
+    """Why `cand` may not start on `worker` (its estimate there), None when it may."""
     w_count = total_running_count if worker_running_count is None else worker_running_count
     pool_why = _pool_conflict(
         cand.spec.get("pools") or {},
@@ -857,7 +906,7 @@ def _check_admission(
             if write_sets_overlap(cand.spec["writes"], ws):
                 return "writes"
     new_committed, _, _ = committed_mem_gib(
-        [*active_mem_items, cand.mem_item],
+        [*active_mem_items, cand.item_on(worker)],
         pending_factor=cfg.mem_pending_factor,
         tail_k=cfg.mem_tail_k,
     )
@@ -869,7 +918,7 @@ def _check_admission(
         )
         if (avail_room_gib - cur_committed) < 1.0:
             return "mem"
-    if cand.need_cores > cpu_avail and w_count > 0:
+    if cand.est_on(worker).cores > cpu_avail and w_count > 0:
         return "cpu"
     return None
 
@@ -885,23 +934,25 @@ def _fits_beside(
     worker_running_count: int,
     worker_exclusive: int,
     cfg: QueueConfig,
+    worker: str | None = None,
 ) -> bool:
-    """Whether `held` would still find its CPU, memory and pools on this worker with `cand` running
-    there (`worker_running_count` / `worker_exclusive`: the worker's running shards and exclusive units)."""
+    """Whether `held` would still find its CPU, memory and pools on this worker (`worker`, by which
+    both are estimated) with `cand` running there (`worker_running_count` / `worker_exclusive`: the
+    worker's running shards and exclusive units)."""
     pools_after = dict(running_pools)
     for name, need in (cand.spec.get("pools") or {}).items():
         pools_after[name] = pools_after.get(name, 0) + need
     both_committed, _, _ = committed_mem_gib(
         [
             *active_mem_items,
-            cand.mem_item,
-            held.mem_item,
+            cand.item_on(worker),
+            held.item_on(worker),
         ],
         pending_factor=cfg.mem_pending_factor,
         tail_k=cfg.mem_tail_k,
     )
     return (
-        cand.need_cores + held.need_cores <= cpu_avail
+        cand.est_on(worker).cores + held.est_on(worker).cores <= cpu_avail
         and both_committed <= avail_room_gib
         and _pool_conflict(
             held.spec.get("pools") or {},
@@ -922,9 +973,11 @@ def _shadow_time(
     cpu_avail_raw: float,
     avail_room_gib: float,
     cfg: QueueConfig,
+    worker: str | None = None,
 ) -> float:
-    """EASY shadow time: how long until enough running shards have ended for `held` to start,
-    using unclamped CPU/memory deficits and the same statistical commitment model as admission."""
+    """EASY shadow time: how long until enough running shards have ended for `held` to start on
+    `worker` (its estimate there), using unclamped CPU/memory deficits and the same statistical
+    commitment model as admission."""
     if not running:
         return 30.0
     pending = sorted(running, key=lambda r: r.remaining_s(now))
@@ -933,12 +986,12 @@ def _shadow_time(
     for i, r in enumerate(pending):
         rem_items = [p.mem_item for p in pending[i:]]
         need_committed, _, _ = committed_mem_gib(
-            [*rem_items, held.mem_item],
+            [*rem_items, held.item_on(worker)],
             pending_factor=cfg.mem_pending_factor,
             tail_k=cfg.mem_tail_k,
         )
         if (
-            held.need_cores <= cpu
+            held.est_on(worker).cores <= cpu
             and need_committed <= room
             and not any(held_writes and write_sets_overlap(p.writes, held_writes) for p in pending[i:])
         ):
@@ -1018,10 +1071,10 @@ def _exclusive_units(running: list[RunningShardView]) -> int:
 
 def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueConfig) -> tuple[float, float, int]:
     """Higher score = better host to place `cand` (balances proportional CPU & RAM slack)."""
-    cpu_after = max(0.0, ws.cpu_avail - cand.need_cores)
+    cpu_after = max(0.0, ws.cpu_avail - cand.est_on(ws.name).cores)
     cpu_ratio = cpu_after / max(1.0, ws.cpu_budget)
     new_comm, _, _ = committed_mem_gib(
-        [*ws.active_mem_items, cand.mem_item],
+        [*ws.active_mem_items, cand.item_on(ws.name)],
         pending_factor=cfg.mem_pending_factor,
         tail_k=cfg.mem_tail_k,
     )
@@ -1045,11 +1098,16 @@ def plan(
     hold_allow: set[str] | None = None,
     queue_mem_room_gib: float | None = None,
     workers: list[WorkerView] | None = None,
+    estimate: Callable[[CandidateShard, str | None], PlanEstimate] | None = None,
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
     `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any.
     `workers`: optional per-worker capacity views (local + remote `queue worker`s); when omitted,
-    plans against the single local host described by the scalar arguments."""
+    plans against the single local host described by the scalar arguments.
+    `estimate`: a candidate's estimate on a worker (by name), the queue's predictor's
+    (`Predictor.plan_estimate`), asked at its first use for that pair; when omitted, the default's
+    from `history` (`default_plan_estimate`), one for every worker. `history` also gives the
+    measured peak a started shard's kill cap is set from (containment, not planning)."""
     worker_states: list[_WorkerState] = []
     if workers is None:
         cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
@@ -1164,7 +1222,7 @@ def plan(
                 # only because it asked for high while the queue was busy.
                 res.blocked_reasons[(job["id"], sh["shard_id"])] = "approval"
                 continue
-            est = default_plan_estimate(history, spec)
+            est = default_plan_estimate(history, spec) if estimate is None else PlanEstimate(0.0, 0.0, None, 0.0, 0.0)
             candidates.append(
                 CandidateShard(
                     job_id=job["id"],
@@ -1180,7 +1238,7 @@ def plan(
                     mean_gib=est.mean_gib,
                     need_cores=est.cores,
                     expected_s=est.expected_s,
-                    est=est,
+                    est=est if estimate is None else None,
                     hosts=hosts,
                     tree_hosts=tree_hosts,
                     host_tree_user=sid in users,
@@ -1189,6 +1247,9 @@ def plan(
 
     if not candidates:
         return res
+    if estimate is not None:
+        for c in candidates:
+            c.estimator = functools.partial(estimate, c)
 
     # Exclusive drain: an approved exclusive shard runs only on an empty host, so while one waits
     # nothing of its own class or a lower one starts on a host that may run it (`draining`);
@@ -1290,7 +1351,7 @@ def plan(
                 and (cand.job_id, cand.shard_id) != (held_cand.job_id, held_cand.shard_id)
                 and PRIO_RANK[cand.prio] >= PRIO_RANK[held_cand.prio]
                 and _usable(w, held_cand)
-                and cand.expected_s > held_shadow
+                and cand.est_on(w.name).expected_s > held_shadow
                 and not _fits_beside(
                     cand,
                     held_cand,
@@ -1301,6 +1362,7 @@ def plan(
                     worker_running_count=w.running_count,
                     worker_exclusive=w.exclusive_running,
                     cfg=cfg,
+                    worker=w.name,
                 )
             ):
                 reasons.append("aged-hold")
@@ -1316,6 +1378,7 @@ def plan(
                 worker_running_count=w.running_count,
                 worker_exclusive=w.exclusive_running,
                 cfg=cfg,
+                worker=w.name,
             )
             if why is None:
                 admitting.append(w)
@@ -1332,6 +1395,7 @@ def plan(
 
     def _commit(c: CandidateShard, w: _WorkerState) -> None:
         nonlocal running_count
+        c.place(w.name)
         c.worker = w.name
         c.tree = "host" if (w.name is not None and w.name in c.tree_hosts) else "home"
         res.starts.append(c)
@@ -1372,6 +1436,7 @@ def plan(
                     cpu_avail_raw=w.cpu_avail_raw,
                     avail_room_gib=w.avail_room_gib,
                     cfg=cfg,
+                    worker=w.name,
                 ),
             )
             for w in elig

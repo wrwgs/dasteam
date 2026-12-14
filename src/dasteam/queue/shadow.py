@@ -15,7 +15,9 @@ remaining time and the peak memory over the run at the start, median and high; t
 estimate at the start, `predictor.default_estimate`, among its inputs); for the
 default, `DefaultPredictor` at the start (memory at the level a run holds and its bound; its
 mean cores, also as the high value; its expected time, also as the high value; its typical peak
-and its bound). `steps` is the weights' training steps. Neither prediction enters `plan()`.
+and its bound). `steps` is the weights' training steps. With `predictor = model` the model's roll
+is the one the scheduler planned the start with (`Dispatcher._plan_estimator`), taken, not rolled
+again; else the shadow rolls (its neighbours then also the shards started earlier in the tick).
 
 Calibration (`calibration.Calibrator`, split conformal on a trailing window): `raw` is the
 model's roll, and `model` the same with each high estimate of the peak, the CPU and the remaining
@@ -25,7 +27,7 @@ predictor applies too: the shadow adds a run to it when the run's line is writte
 its window back from this log at its first use.
 
 Work, from the construction: at a shard's start one `stat` of the weights file (mapped once per
-version), the model's roll (a token sum for each of the shards running on the machine, one first
+version), the model's roll unless the scheduler planned with it (a token sum for each of the shards running on the machine, one first
 layer of `hidden x inputs` = 48 x 42 products, then 16 points of 48 + 8 x 48), the default's
 history lookups (for its prediction and for the model's input), and the margins: three sorts of
 the window's scores, once per change of the window (runs added or aged out), else three
@@ -75,18 +77,21 @@ class ShadowRecorder:
         self._failed: str | None = None
 
     def predict(self, machine: str, spec: Mapping[str, Any], tokens: Sequence[str],
-                neighbours: Sequence[Sequence[str]], history: History, now: float) -> dict[str, Any] | None:
+                neighbours: Sequence[Sequence[str]], history: History, now: float,
+                raw: Sequence[float] | None = None) -> dict[str, Any] | None:
         """The shadow's predictions for a shard about to start on `machine` beside `neighbours`, as
         its `start` event records them (`shadow`: `steps`, `model`, `raw`, `default`); None when
-        the shadow is off, without valid weights, or when the prediction fails (said once)."""
+        the shadow is off, without valid weights, or when the prediction fails (said once). `raw`:
+        the model's roll the scheduler planned the start with, taken instead of a second roll."""
         if not self.cfg.predictor_shadow:
             return None
         try:
             weights = self.switch.shadow_weights(now)
             if weights is None:
                 return None
-            raw = weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
-                               default_estimate(history, spec))
+            if raw is None:
+                raw = weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
+                                   default_estimate(history, spec))
             model = self.calibrator.apply(raw, now)
             d = DefaultPredictor(history).shard_need(ShardQuery(spec, tuple(tokens), 0.0))
             default = (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi, d.remaining_s, d.remaining_hi_s, d.peak_gib,

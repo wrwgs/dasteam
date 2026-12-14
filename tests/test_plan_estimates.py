@@ -9,6 +9,7 @@ import contextlib
 import functools
 import io
 import json
+import math
 import random
 import struct
 import sys
@@ -24,9 +25,11 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import dispatcher as dispatcher_mod
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
-from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.model_weights import Dims, write_weights
-from dasteam.queue.predictor import weights_path
+from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
+from dasteam.queue.model_weights import Dims, ModelWeights, bucket, write_weights
+from dasteam.queue.predictor import default_estimate, weights_path
+from dasteam.queue.runrecord import start_default
+from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 
@@ -324,6 +327,311 @@ class TestRestart(unittest.TestCase):
             finally:
                 h.close()
 
+
+
+# ------------------------------------------------------------------
+# The model plans (step 2): weights whose answer a marker token decides
+# ------------------------------------------------------------------
+
+BIG, SHORT = "zzbigpeak", "zzshortrun"
+# The model's answer without a marker: memory 0.3 GiB, 1 core, 30 s, peak 1 GiB (typical and high):
+# more than the dispatcher's host has room for (0.6 GiB), so such a shard runs on a fake worker.
+BASE = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 1.0, 1.0)
+MARK_DIMS = Dims(buckets=64, embed=2, profiles=2, machines=2, machine_dim=1, hidden=2)
+
+
+def marker_weights(markers: dict[str, dict[int, float]], *, age_s: float = 0.0) -> Callable[[Path], None]:
+    """Weights of a model that answers `BASE` for every shard, but for a shard whose command holds
+    a marker token the outputs (index of P) its entry names: the marker's token row is one-hot on
+    its own hidden unit, which moves only those outputs."""
+    d = MARK_DIMS
+    b2 = [math.log1p(v) for v in BASE]
+    tokens, w1, w2 = [0.0] * (d.buckets * d.embed), [0.0] * (d.hidden * d.inputs), [0.0] * (d.outputs * d.hidden)
+    for k, (name, outs) in enumerate(markers.items()):
+        tokens[bucket(name, d.buckets) * d.embed + k] = 1.0
+        w1[k * d.inputs + k] = 1.0
+        for o, v in outs.items():
+            w2[o * d.hidden + k] = math.log1p(v) - b2[o]
+    flat = tokens + [0.0] * (d.profiles * d.embed + d.machines * d.machine_dim) + w1 + [0.0] * d.hidden + w2 + b2
+
+    def write(path: Path) -> None:
+        write_weights(path, d, flat, written_at=time.time() - age_s, steps=7)
+    return write
+
+
+def cmd(*words: str) -> list[str]:
+    """A command never run (remote workers are fake), whose tokens hit no marker's bucket but
+    its own marker's."""
+    toks = normalize_cmd_tokens(["tool", *words])
+    for t in toks:
+        if t not in (BIG, SHORT):
+            assert bucket(t, MARK_DIMS.buckets) not in (bucket(BIG, 64), bucket(SHORT, 64)), t
+    return ["tool", *words]
+
+
+def calibrate(h: Harness, runs: int = 50) -> None:
+    """A shadow log whose last `runs` scored runs give the calibrator margins of 0 (outcome = the
+    raw high estimate): the model's high estimates are its raw ones."""
+    p = h.cfg.logs_dir / f"queue-{QUEUE}-shadow.jsonl"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    t = time.time() - 60.0
+    p.write_text("".join(json.dumps({"t": t, "state": "done", "raw": [1.0] * 8, "actual": [1.0] * 4}) + "\n"
+                         for _ in range(runs)))
+
+
+def model_harness(root: Path, predictor: str, markers: dict[str, dict[int, float]], *, shadow: bool = False,
+                  runs: int = 50, age_s: float = 0.0, **cfg: Any) -> Harness:
+    h = Harness(root, QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, predictor=predictor,
+                                  predictor_shadow=shadow, **cfg), write=marker_weights(markers, age_s=age_s))
+    calibrate(h, runs)
+    return h
+
+
+def filled(h: Harness, *, room_gib: float = 20.0) -> None:
+    """Worker w1 (20 GiB of room) running filler F (1 GiB declared) until the end; the dispatcher's
+    host has room only for shards declaring less than 0.6 GiB."""
+    h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (10**6, None), room_gib=room_gib, trees=True)
+    h.workers["w1"].tick()
+    h.submit("j-f", [{"id": "F", "kind": "task", "cmd": cmd("filler"), "cores": 1, "expected_s": 240, "mem_gib": 1.0}])
+    h.tick()
+    assert h.store.get_job("j-f")["shards"][0]["state"] == "running"
+
+
+def a_history(h: Harness, job: str, gib: float, runs: int = 1) -> dict:
+    """The spec of `job`'s shard A, with `runs` runs of its command at `gib` peak in the history."""
+    spec = h.store.get_job(job)["manifest"]["shards"][0]
+    for _ in range(runs):
+        h.store.record_shard_history(queue_name=QUEUE, key_exact=spec["key_exact"], key_family=spec["key_family"],
+                                     anon_gib=gib, mean_cores=1.0, wall_s=30.0, exit_code=0)
+    return spec
+
+
+def start_events(h: Harness, sid: str) -> list[dict]:
+    return [e for e in h.events() if e["ev"] == "start" and e["shard"] == sid]
+
+
+def tick_events(h: Harness) -> list[dict]:
+    return [e for e in h.events() if e["ev"] == "tick"]
+
+
+class TestSourceDecides(unittest.TestCase):
+    def run_a(self, predictor: str, *, model_gib: float, history_gib: float) -> tuple[Harness, dict]:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        h = model_harness(Path(td.name), predictor, {BIG: {7: model_gib}})
+        self.addCleanup(h.close)
+        filled(h)
+        h.submit("j-a", [{"id": "A", "kind": "task", "cmd": cmd("a", BIG), "cores": 1, "expected_s": 30}])
+        a_history(h, "j-a", history_gib)
+        h.tick()
+        return h, h.store.get_job("j-a")["shards"][0]
+
+    def test_1_the_predictor_setting_decides_what_admission_plans_with(self) -> None:
+        """Command A: the model's high peak 30 GiB, the history's 1 GiB, 20 GiB of room beside the
+        filler: the model keeps A waiting on memory, the default starts it; and the reverse."""
+        h, a = self.run_a("model", model_gib=30.0, history_gib=1.0)
+        self.assertEqual((a["state"], a.get("blocked_why")), ("ready", "mem"))
+        self.assertEqual(tick_events(h)[-1]["est"]["src"], "model")
+        h, a = self.run_a("default", model_gib=30.0, history_gib=1.0)
+        self.assertEqual(a["state"], "running")
+        h, a = self.run_a("model", model_gib=1.0, history_gib=30.0)
+        self.assertEqual(a["state"], "running")
+        h, a = self.run_a("default", model_gib=1.0, history_gib=30.0)
+        self.assertEqual((a["state"], a.get("blocked_why")), ("ready", "mem"))
+
+    def test_3_the_start_event_records_the_default_and_the_model(self) -> None:
+        """In model mode the start event's default fields are the default's estimate (the model's
+        training input), its `est` the model's."""
+        h, a = self.run_a("model", model_gib=1.0, history_gib=30.0)
+        self.assertEqual(a["state"], "running")
+        ev = start_events(h, "A")[-1]
+        spec = h.store.get_job("j-a")["manifest"]["shards"][0]
+        history = History(h.store.load_shard_history(queue_name=QUEUE))
+        self.assertEqual(start_default(ev), default_estimate(history, spec))
+        self.assertEqual(start_default(ev), (30.0, 37.5, 1.0, 30.0))
+        est = ev["est"]
+        self.assertEqual(est["src"], "model")
+        self.assertAlmostEqual(est["bound"], 1.0, places=4)
+        self.assertAlmostEqual(est["typical"], 1.0, places=4)
+        self.assertEqual(len(est["raw"]), 8)
+        self.assertAlmostEqual(est["raw"][7], 1.0, places=4)
+
+
+class TestDeclaredMemory(unittest.TestCase):
+    def test_the_floors_come_before_the_declaration_in_both_sources(self) -> None:
+        """`mem_gib` 0.1 gives 0.1/0.1 as today; the model's estimate is capped by a declaration."""
+        spec = {"key_exact": "p|tool x", "key_family": "p|tool", "mem_gib": 0.1, "expected_s": 30.0, "cores": 1}
+        d = default_plan_estimate(History(), spec)
+        self.assertEqual((d.typical_gib, d.bound_gib), (0.1, 0.1))
+        m = model_plan_estimate(BASE, BASE, spec)
+        self.assertEqual((m.typical_gib, m.bound_gib, m.src), (0.1, 0.1, "model"))
+        big = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 3.0, 9.0)
+        m = model_plan_estimate(big, big, {**spec, "mem_gib": 4.0})
+        self.assertEqual((m.typical_gib, m.bound_gib), (3.0, 4.0))  # measured: capped
+        m = model_plan_estimate(BASE, BASE, {**spec, "mem_gib": None})
+        self.assertEqual((m.typical_gib, m.bound_gib, m.mean_gib, m.cores, m.expected_s), (1.0, 1.0, 0.3, 1.0, 30.0))
+        tiny = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 0.1, 0.2)
+        m = model_plan_estimate(tiny, tiny, {**spec, "mem_gib": None})
+        self.assertEqual((m.typical_gib, m.bound_gib), (0.25, 0.5))  # the floors
+
+
+class TestRolls(unittest.TestCase):
+    def test_4_one_roll_per_candidate_and_worker_memoized(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            h = model_harness(Path(td), "model", {BIG: {7: 30.0}}, shadow=True)
+            try:
+                filled(h)
+                n = 3
+                h.submit("j-a", [{"id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
+                                  "expected_s": 30} for i in range(n)])
+                h.submit("j-b", [{"id": f"L{i}", "kind": "build", "cmd": cmd(f"l{i}", BIG), "cores": 1,
+                                  "expected_s": 30, "outputs": [f"o{i}"]} for i in range(n)])
+                calls: list[Any] = []
+                real = ModelWeights.roll
+
+                def counted(self: ModelWeights, *a: Any, **k: Any) -> Any:
+                    calls.append(a[0])
+                    return real(self, *a, **k)
+
+                with mock.patch.object(ModelWeights, "roll", counted):
+                    h.tick()  # tasks on both workers, builds on the dispatcher's host only: all wait on mem
+                    est = tick_events(h)[-1]["est"]
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2 * n + n, 3 * n, 0))
+                    calls.clear()
+                    h.tick()  # nothing started or ended
+                    est = tick_events(h)[-1]["est"]
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (0, 0, 3 * n))
+                    h.submit("j-x", [{"id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
+                    calls.clear()
+                    h.tick()  # S starts on w1 (the host has room for 0.6 GiB only): its rolls, none at its start
+                    est = tick_events(h)[-1]["est"]
+                    self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2, 2, 3 * n))
+                    w1 = h.workers["w1"]
+                    tok = next(t for t, u in w1.units.items() if u["shard"] == "S")
+                    w1.units[tok].update(left=1, receipt=X_RECEIPT)
+                    h.tick()
+                    h.tick()
+                ev = start_events(h, "S")[-1]
+                line = next(x for x in h.shadow_lines() if x.get("shard") == "S")
+                self.assertEqual(line["raw"], [round(v, 4) for v in ev["est"]["raw"]])
+                self.assertEqual(ev["shadow"]["raw"], line["raw"])
+            finally:
+                h.close()
+
+
+class TestNoPrediction(unittest.TestCase):
+    def run_a(self, **kw: Any) -> Harness:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        h = model_harness(Path(td.name), "model", {BIG: {7: 30.0}}, **kw)
+        self.addCleanup(h.close)
+        filled(h)
+        h.submit("j-a", [{"id": "A", "kind": "task", "cmd": cmd("a", BIG), "cores": 1, "expected_s": 30}])
+        a_history(h, "j-a", 1.0)
+        h.tick()
+        return h
+
+    def test_6_each_tick_completes_on_the_default_and_says_why(self) -> None:
+        h = self.run_a(age_s=3 * 86400.0)
+        self.assertTrue(tick_events(h)[-1]["est"]["src"].startswith("default (weights stale"), tick_events(h)[-1]["est"])
+        self.assertEqual(start_events(h, "A")[-1]["est"]["src"], tick_events(h)[-1]["est"]["src"])
+        h = self.run_a(runs=49)
+        self.assertEqual(tick_events(h)[-1]["est"]["src"], "default (uncalibrated: 49 of 50 runs)")
+        self.assertEqual(h.store.get_job("j-a")["shards"][0]["state"], "running")
+        self.assertIn("the scheduler plans on the default (uncalibrated: 49 of 50 runs)", h.err.getvalue())
+        with mock.patch.object(ModelWeights, "roll", side_effect=RuntimeError("boom")):
+            h = self.run_a()
+        self.assertEqual(tick_events(h)[-1]["est"]["src"], "model")
+        self.assertEqual(start_events(h, "A")[-1]["est"]["src"], "default (error)")
+        self.assertEqual(h.store.get_job("j-a")["shards"][0]["state"], "running")
+        self.assertIn("model estimate failed, the default applies: RuntimeError('boom')", h.err.getvalue())
+
+
+class TestEveryKind(unittest.TestCase):
+    """Test 7: every kind of candidate through real ticks in model mode."""
+
+    def harness(self, **cfg: Any) -> Harness:
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        h = model_harness(Path(td.name), "model", {BIG: {7: 30.0}, SHORT: {4: 5.0, 5: 5.0}}, **cfg)
+        self.addCleanup(h.close)
+        return h
+
+    def test_7_a_remote_worker_and_instances(self) -> None:
+        h = self.harness()
+        h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, {}), trees=True)
+        h.workers["w1"].tick()
+        h.submit("j-b", [
+            {"id": "B", "kind": "build", "per_host": True, "idempotent": True, "outputs": ["out"],
+             "cmd": [sys.executable, "-c", "pass"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "profile": "bld"},
+            {"id": "T", "kind": "task", "after": ["B"], "cmd": cmd("t"), "cores": 1, "expected_s": 30}])
+        for _ in range(12):
+            h.tick()
+            if h.store.get_job("j-b")["state"] == "done":
+                break
+        self.assertEqual(h.store.get_job("j-b")["state"], "done")
+        for sid in ("B", "B@w1", "T"):
+            self.assertEqual(start_events(h, sid)[-1]["est"]["src"], "model", sid)
+        self.assertEqual(start_events(h, "B@w1")[-1]["worker"], "w1")
+
+    def test_7_b_exclusive_drain(self) -> None:
+        h = self.harness()
+        flag = h.root / "flag"
+        h.submit("j-e", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c",
+                                                           f"import os, time\nwhile not os.path.exists({str(flag)!r}): time.sleep(0.02)\n"],
+                          "cores": 1, "mem_gib": 0.1, "expected_s": 30, "profile": "lng"}])
+        h.local_settled = lambda: True  # type: ignore[method-assign]  # L runs until the flag
+        h.tick()
+        claim = h.disp._attempt_paths("j-e", "L", 1)[1]
+        deadline = time.time() + 30.0
+        while not claim.is_file():  # L runs (its runner claimed it)
+            self.assertLess(time.time(), deadline)
+            time.sleep(0.02)
+        h.submit("j-h", [{"id": "E", "kind": "build", "cmd": [sys.executable, "-c", "pass"], "cores": 1,
+                          "mem_gib": 0.1, "expected_s": 30, "pools": {"exclusive": 1}, "profile": "exc"}])
+        summary = h.tick()
+        self.assertTrue(summary["local"]["draining"])
+        self.assertEqual(h.store.get_job("j-h")["shards"][0]["state"], "ready")
+        flag.write_text("go")
+        for _ in range(200):
+            time.sleep(0.05)
+            h.tick()
+            if start_events(h, "E"):
+                break
+        self.assertEqual(start_events(h, "E")[-1]["est"]["src"], "model")
+
+    def test_7_c_aged_hold_with_backfill(self) -> None:
+        h = self.harness(aging_s=0.0)
+        filled(h)
+        h.submit("j-a", [{"id": "H", "kind": "task", "cmd": cmd("h", BIG), "cores": 1, "expected_s": 30}])
+        h.submit("j-x", [{"id": "S", "kind": "task", "cmd": cmd("s", SHORT), "cores": 1, "expected_s": 30}])
+        h.tick()
+        tick = tick_events(h)[-1]
+        self.assertEqual(tick["aged_hold"], ["j-a", "H"])
+        self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")  # ends before the shadow time
+        ev = start_events(h, "S")[-1]
+        self.assertEqual((ev["est"]["src"], round(ev["est"]["expected_s"], 3)), ("model", 5.0))
+
+
+class TestBusy(unittest.TestCase):
+    def test_8_waiting_core_hours_are_the_same_under_both_settings(self) -> None:
+        got = {}
+        for predictor in ("default", "model"):
+            with tempfile.TemporaryDirectory() as td:
+                h = model_harness(Path(td), predictor, {BIG: {7: 30.0}})
+                try:
+                    filled(h)
+                    h.submit("j-a", [{"id": f"A{i}", "kind": "task", "cmd": cmd("a", BIG), "cores": 2,
+                                      "expected_s": 240} for i in range(4)])
+                    a_history(h, "j-a", 30.0)  # too large for the room under both settings
+                    h.tick()
+                    tick = tick_events(h)[-1]
+                    got[predictor] = (tick["waiting_core_h"], tick["est"]["src"])
+                finally:
+                    h.close()
+        self.assertEqual(got["default"][0], got["model"][0])
+        self.assertEqual((got["default"][1], got["model"][1]), ("default", "model"))
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--dump-trace"]:  # write main's decisions (run against main's source)

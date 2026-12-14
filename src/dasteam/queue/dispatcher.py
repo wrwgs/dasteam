@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import selectors
@@ -23,7 +24,7 @@ from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog, QueueShadowLog
 from .manifest import normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, NeighbourTracker, log_files, record_from_series, run_events
 from .calibration import Calibrator
-from .predictor import PredictorSwitch, weights_path
+from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
 from .queue_cpu import QueueCpuMeter
@@ -64,6 +65,8 @@ from .scheduler import (
 from .worker import WORKER_STALE_S, worker_cmd_key
 
 LOCAL_WORKER_NAME = "__local__"
+# A tick whose estimates (the model's rolls) take longer than this raises one alert.
+EST_ALERT_MS = 1000.0
 REMOTE_HOST_PREFIX = "worker:"
 
 DEFAULT_THREAD_ENV_VARS = (
@@ -190,6 +193,10 @@ class Dispatcher:
         # `shadow`) of that start; None when nothing was read back.
         self._restored: dict[tuple[str, str], tuple[int, str, PlanEstimate | None, dict[str, Any] | None]] | None = None
         self._est_found = 0  # of the running shards the first tick after the read-back met, how many it restored
+        # The model's raw rolls by (weights version, job, shard, attempt, machine, generation of the
+        # machine's running set, the default's estimate): kept from tick to tick while used.
+        self._roll_memo: dict[tuple[Any, ...], tuple[float, ...]] = {}
+        self._roll_failed: str | None = None
         # Runners this dispatcher started -> the read end of each one's exit pipe, until it is
         # found at its end (see `_rest`).
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
@@ -521,7 +528,7 @@ class Dispatcher:
         return shard_env
 
     def _spawn_shard(self, job: dict[str, Any], cand: CandidateShard, bound_gib: float, now: float,
-                     shadow: dict[str, Any] | None = None) -> None:
+                     shadow: dict[str, Any] | None, default: dict[str, Any]) -> None:
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
@@ -587,10 +594,8 @@ class Dispatcher:
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
             team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
-            need_cores=round(cand.need_cores, 2), typical_gib=round(cand.typical_gib, 2),
-            mean_gib=cand.mean_gib,
-            bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
-            expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
+            **default, cap_gib=round(cap_gib, 2),
+            waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=self.containment.name,
             tokens=self._tokens(cand.spec), tree="home", **self._start_fields(cand, bound_gib, attempt_n, shadow),
         )
@@ -634,7 +639,8 @@ class Dispatcher:
         worker_name: str,
         worker_state: dict[str, Any],
         now: float,
-        shadow: dict[str, Any] | None = None,
+        shadow: dict[str, Any] | None,
+        default: dict[str, Any],
     ) -> dict[str, Any]:
         """Assign a shard to a remote `queue worker` and return its declarative `run` spec."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
@@ -686,10 +692,8 @@ class Dispatcher:
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
             team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
-            need_cores=round(cand.need_cores, 2), typical_gib=round(cand.typical_gib, 2),
-            mean_gib=cand.mean_gib,
-            bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2),
-            expected_s=round(cand.expected_s, 1), waited_s=round(max(0.0, now - cand.ready_at), 1),
+            **default, cap_gib=round(cap_gib, 2),
+            waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
             tokens=self._tokens(cand.spec), tree=cand.tree, snapshot=snapshot,
             **self._start_fields(cand, bound_gib, attempt_n, shadow),
@@ -722,6 +726,73 @@ class Dispatcher:
             }],
         )
         return run_spec
+
+    @staticmethod
+    def _default_event(history: History, spec: dict[str, Any]) -> dict[str, Any]:
+        """The `start` event's fields of the default's estimate for `spec`, whatever the scheduler
+        planned with: the model's training input (`RunRecord.default`, `predictor.default_estimate`)."""
+        typical, bound, cores, exp_s = default_estimate(history, spec)
+        return {"need_cores": cores, "typical_gib": typical, "bound_gib": bound, "expected_s": exp_s,
+                "mean_gib": history.mem_mean_gib(spec["key_exact"], spec["key_family"])}
+
+    def _plan_estimator(self, pred: Predictor, src: str, history: History, attempts: dict[tuple[str, str], int],
+                        stats: dict[str, Any]) -> Any:
+        """The estimate of a candidate on a worker for `plan()` this tick, from `pred` (source
+        `src`). The default is the same on every worker: once per candidate. The model rolls once
+        per (candidate, worker) at its first use, beside the shards running on the worker when the
+        tick began (not those it starts), the raw roll memoized from tick to tick under the weights'
+        version, the attempt, the machine's running-set generation and the default's estimate, its
+        margins applied after the memo. A roll that raises gives that candidate the default's
+        estimate (`default (error)`), said once. `stats` counts the rolls, the memo's hits and the
+        milliseconds the rolls took."""
+        local_name = self.config.queue_local_name
+        defaults: dict[tuple[str, str], PlanEstimate] = {}
+        neighbours: dict[str, list[tuple[str, ...]]] = {}
+        memo_in, memo_out = self._roll_memo, {}
+        self._roll_memo = memo_out
+        stamp = self._predictor_switch.weights_stamp
+
+        def default_of(cand: CandidateShard, why: str) -> PlanEstimate:
+            key = (cand.job_id, cand.shard_id)
+            got = defaults.get(key)
+            if got is None:
+                got = default_plan_estimate(history, cand.spec)
+                if why != "default":
+                    got = dataclasses.replace(got, src=why)
+                defaults[key] = got
+            return got
+
+        if not isinstance(pred, ModelPredictor):
+            return lambda cand, worker: default_of(cand, src)
+
+        def estimate(cand: CandidateShard, worker: str | None) -> PlanEstimate:
+            machine = local_name if worker in (None, LOCAL_WORKER_NAME) else str(worker)
+            if machine not in neighbours:
+                neighbours[machine] = self._neighbours.running(machine, ("", ""))
+            key = (cand.job_id, cand.shard_id)
+            try:
+                d = default_estimate(history, cand.spec)
+                mkey = (stamp, *key, attempts.get(key, 1), machine, self._neighbours.generation(machine), d)
+                raw = memo_out.get(mkey) or memo_in.get(mkey)
+                if raw is None:
+                    t0 = time.perf_counter()
+                    try:
+                        raw = pred.roll(cand.spec, self._tokens(cand.spec), machine, neighbours[machine], d)
+                    finally:
+                        stats["rolls"] += 1
+                        stats["ms"] += (time.perf_counter() - t0) * 1000.0
+                else:
+                    stats["memo_hits"] += 1
+                memo_out[mkey] = raw
+                return pred.from_roll(raw, cand.spec)
+            except Exception as e:  # never fail a tick over a prediction
+                if str(e) != self._roll_failed:
+                    print(f"queue {self.queue_name}: model estimate failed, the default applies: {e!r}",
+                          file=sys.stderr, flush=True)
+                self._roll_failed = str(e)
+                return default_of(cand, "default (error)")
+
+        return estimate
 
     def _start_fields(self, cand: CandidateShard, bound_gib: float, attempt: int,
                       shadow: dict[str, Any] | None) -> dict[str, Any]:
@@ -2177,6 +2248,10 @@ class Dispatcher:
                 else:
                     plan_jobs.append(j)
             preempted_keys.update(self._pending_remote_kills.keys())
+        # The tick plans on one source (`PredictorSwitch.plan_predictor`).
+        predictor, est_src = self._predictor_switch.plan_predictor(history, now)
+        est_stats: dict[str, Any] = {"src": est_src, "rolls": 0, "memo_hits": 0, "ms": 0.0}
+        plan_attempts = {(j["id"], s["shard_id"]): int(s["attempts"]) + 1 for j in plan_jobs for s in j["shards"]}
         plan_res = plan(
             jobs=plan_jobs,
             running=running_views,
@@ -2190,7 +2265,14 @@ class Dispatcher:
             hold_allow=hold_allow if not drain else set(),
             queue_mem_room_gib=queue_mem_room,
             workers=worker_views,
+            estimate=self._plan_estimator(predictor, est_src, history, plan_attempts, est_stats),
         )
+        est_stats["ms"] = round(est_stats["ms"], 1)
+        if est_stats["ms"] > EST_ALERT_MS:
+            self.store.create_alert(
+                kind="est_slow", dedup_key=f"est_slow:{self.queue_name}",
+                detail=(f"queue {self.queue_name}: the model's estimates took {est_stats['ms']:.0f} ms in one tick "
+                        f"({est_stats['rolls']} rolls)"))
 
         skip_starts = drain
         waits: dict[str, int] = {}
@@ -2213,14 +2295,17 @@ class Dispatcher:
                 key = (j["id"], cand.shard_id)
                 local = cand.worker in (None, LOCAL_WORKER_NAME)
                 machine = local_name if local else str(cand.worker)
-                # The shadow predicts before the start event, which records its predictions.
+                # The shadow predicts before the start event, which records its predictions; the
+                # model's roll the shard was planned with is its own (no second roll).
                 shadow = self._shadow.predict(machine, cand.spec, self._tokens(cand.spec),
-                                              self._neighbours.running(machine, key), history, now)
+                                              self._neighbours.running(machine, key), history, now,
+                                              raw=cand.est.raw if cand.est is not None else None)
+                default = self._default_event(history, cand.spec)
                 if local:
-                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow)
+                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default)
                 else:
                     spec_run = self._dispatch_remote_shard(
-                        j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow
+                        j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default
                     )
                     next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                 if shadow is not None:
@@ -2333,6 +2418,7 @@ class Dispatcher:
             "drain": drain,
             "waiting_core_h": busy["waiting_core_h"],
             "busy": busy["active"],
+            "est": est_stats,
         }
         if backpressure is not None:
             tick_ev["backpressure"] = backpressure

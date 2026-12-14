@@ -4,8 +4,8 @@ A queue's `predictor` setting picks the implementation: `default` answers from t
 history exactly as the scheduler estimates today (`History`), `model` from the learned model's
 weights file (`model_weights`), with the default applying while there are no valid weights;
 the model's high estimates calibrated by the margins of the queue's one `Calibrator`
-(`calibration.py`), the same the shadow applies. The scheduler does not consult a predictor
-yet; `plan()` keeps its own estimates.
+(`calibration.py`), the same the shadow applies. `plan()` plans with the predictor's `plan_estimate` (`PlanEstimate`),
+per shard and worker; `PredictorSwitch.plan_predictor` gives the one a tick plans on.
 
 Stdlib only: the core never imports the trainer or PyTorch.
 """
@@ -20,7 +20,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from ..config import QueueConfig
 from .calibration import Calibrator, calibrated
 from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid
-from .scheduler import History, expected_remaining_s
+from .scheduler import History, PlanEstimate, default_plan_estimate, expected_remaining_s, model_plan_estimate
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,12 @@ class Predictor(Protocol):
         minutes; one answer per shard, in order."""
         ...
 
+    def plan_estimate(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
+                      neighbours: Sequence[Sequence[str]], now: float) -> PlanEstimate:
+        """What the scheduler plans a shard of `spec` (command `tokens`) with when it would start
+        on `machine` beside `neighbours` (the token lists of the shards running there)."""
+        ...
+
 
 def default_estimate(history: History, spec: Mapping[str, Any]) -> tuple[float, float, float, float]:
     """The default predictor's estimate for a shard from `history` (the runs finished so far):
@@ -84,6 +90,12 @@ class DefaultPredictor:
 
     def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
         return [self.shard_need(q) for q in shards]
+
+    def plan_estimate(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
+                      neighbours: Sequence[Sequence[str]], now: float) -> PlanEstimate:
+        """The History lookups the scheduler has always planned with; machine and neighbours do
+        not enter."""
+        return default_plan_estimate(self.history, dict(spec))
 
     def shard_need(self, q: ShardQuery) -> ShardNeed:
         spec = q.spec
@@ -123,6 +135,23 @@ class ModelPredictor:
         margins = self.calibrator.margins(self.now)
         return [ShardNeed(*calibrated(r, margins)) for r in rows]
 
+    def roll(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
+             neighbours: Sequence[Sequence[str]], default: Sequence[float] | None = None) -> tuple[float, ...]:
+        """The model's raw roll for a shard starting on `machine` beside `neighbours`
+        (`ModelWeights.roll`, with the default's estimate `default`, else from the history, among
+        its inputs): what the calibrator is fitted on and the shadow scores."""
+        return self.weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
+                                 default_estimate(self.history, spec) if default is None else default)
+
+    def from_roll(self, raw: Sequence[float], spec: Mapping[str, Any]) -> PlanEstimate:
+        """The plan estimate from a raw roll: calibrated by the margins at `now`
+        (`model_plan_estimate`)."""
+        return model_plan_estimate(calibrated(raw, self.calibrator.margins(self.now)), raw, dict(spec))
+
+    def plan_estimate(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
+                      neighbours: Sequence[Sequence[str]], now: float) -> PlanEstimate:
+        return self.from_roll(self.roll(spec, tokens, machine, neighbours), spec)
+
 
 @dataclass
 class PredictorSwitch:
@@ -144,6 +173,7 @@ class PredictorSwitch:
     _weights: ModelWeights | None = field(default=None, init=False)
     _invalid: str | None = field(default=None, init=False)  # why the file of `_stamp` is unusable
     _shadow_reason: str | None = field(default="", init=False)
+    _plan_reason: str | None = field(default=None, init=False)  # why a valid model does not plan (uncalibrated)
 
     def predictor(self, history: History, now: float) -> Predictor:
         if self.cfg.predictor != "model":
@@ -154,6 +184,31 @@ class PredictorSwitch:
             return DefaultPredictor(history)
         self._note(None)
         return ModelPredictor(weights, history, self.calibrator, now)
+
+    def plan_predictor(self, history: History, now: float) -> tuple[Predictor, str]:
+        """The predictor a tick plans on and its source as the tick event records it (`est.src`):
+        the model with valid weights and a calibrated high estimate (`model`); else the default,
+        `default` when the setting is `default`, `default (<why>)` otherwise (no valid weights, or
+        a calibrator with fewer runs in its window than it needs: an uncalibrated high estimate is
+        not the 90% one the reservation is designed around)."""
+        pred = self.predictor(history, now)
+        if not isinstance(pred, ModelPredictor):
+            return pred, ("default" if self.cfg.predictor != "model" else f"default ({self._reason})")
+        if self.calibrator.margins(now) is None:
+            why = f"uncalibrated: {len(self.calibrator)} of {self.calibrator.min_runs} runs"
+            if why != self._plan_reason:
+                self.log(f"queue {self.cfg.name}: predictor model: the scheduler plans on the default ({why})")
+            self._plan_reason = why
+            return DefaultPredictor(history), f"default ({why})"
+        if self._plan_reason is not None:
+            self.log(f"queue {self.cfg.name}: predictor model: the scheduler plans on the model")
+        self._plan_reason = None
+        return pred, "model"
+
+    @property
+    def weights_stamp(self) -> tuple[int, int, int] | None:
+        """The version of the weights file in use (inode, mtime, size), None without one."""
+        return self._stamp
 
     def shadow_weights(self, now: float) -> ModelWeights | None:
         """The valid weights for shadow predictions (`shadow.py`), whatever predictor is in force;
