@@ -432,6 +432,10 @@ def normalize_cmd_keys(
     return exact, family
 
 
+# The one line for a submit that names `remote` or `--local-only` (and for `queue unpin`)
+REMOTE_IGNORED = "remote/--local-only are ignored: workers are equivalent"
+
+
 def single_shard_manifest(
     *,
     cmd: list[str] | str,
@@ -449,7 +453,6 @@ def single_shard_manifest(
     pools: dict[str, int] | None = None,
     env: dict[str, str] | None = None,
     label: str = "",
-    local_only: bool = False,
 ) -> dict[str, Any]:
     cwd_p = Path(cwd).expanduser().resolve()
     if no_writes:
@@ -484,8 +487,6 @@ def single_shard_manifest(
         shard["profile"] = str(profile)
     if pools:
         shard["pools"] = dict(pools)
-    if local_only:
-        shard["remote"] = False
     if env:
         shard["env"] = dict(env)
 
@@ -567,6 +568,8 @@ def validate_manifest(
     raw_shards = raw.get("shards")
     if not isinstance(raw_shards, list) or not raw_shards:
         raise UsageError("manifest 'shards' must be a non-empty list")
+    if any("remote" in d for d in (top_defaults, *raw_shards) if isinstance(d, dict)):
+        warnings.append(REMOTE_IGNORED)  # accepted, not copied: placement is the scheduler's alone
 
     max_cores = cores_budget if cores_budget is not None else max(
         1, int(math.floor(qcfg.target_cpu * (os.cpu_count() or 1)))
@@ -701,11 +704,6 @@ def validate_manifest(
                 raise UsageError(f"shard {sid}: 'profile' must be a non-empty string")
             profile = profile.strip()
 
-        # `remote = false` keeps the shard off remote workers (e.g. timing runs over a slow mount)
-        remote = merged.get("remote", True)
-        if not isinstance(remote, bool):
-            raise UsageError(f"shard {sid}: 'remote' must be true or false")
-
         # `per_host = true`: a build whose outputs lie in the workspace, which each remote worker with
         # host trees may also run in its own per-job copy of the workspace (an instance, `B@H`);
         # `host_tree = false`: a shard that must not run in such a copy (it writes into the workspace)
@@ -775,7 +773,6 @@ def validate_manifest(
             "mem_gib": mem_decl,
             "profile": profile,
             "pools": pools,
-            "remote": remote,
             "per_host": per_host,
             "host_tree": host_tree,
             "env": shard_env,
