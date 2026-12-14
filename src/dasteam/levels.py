@@ -147,10 +147,10 @@ def format_free(free: Mapping[Any, Any] | None) -> str:
     return ",".join(f"{level_name(lv)}={f[lv]}" for lv in sorted(f, reverse=True)) or "0"
 
 
-def free_json(free: Mapping[int, int]) -> str | None:
-    """The stored form of free slots (JSON object, string keys), None when none."""
+def free_json(free: Mapping[Any, Any] | None) -> str:
+    """The stored form of free slots: a JSON object with string keys (`{}` when none)."""
     f = normalize_free(free)
-    return json.dumps({str(lv): f[lv] for lv in sorted(f, reverse=True)}) if f else None
+    return json.dumps({str(lv): f[lv] for lv in sorted(f, reverse=True)})
 
 
 def load_free(text: str | None) -> dict[int, int]:

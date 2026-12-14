@@ -393,7 +393,7 @@ def _warn_if_status_stale(store: Any, agent: str | None, session_id: str | None)
 
 
 def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: list[str], sid: str | None,
-                text: str, free: int | None) -> dict[str, Any]:
+                text: str, free: dict[int, int] | None) -> dict[str, Any]:
     """Set the caller's status (`msg status`, `msg wait --status`), with its spare capacity when given."""
     if _is_done(text):
         _kept_trees(store, config, agent or "", [])
@@ -401,7 +401,7 @@ def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: li
                                topic=topics[0] if topics else None, free=free)
 
 
-def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free: int | None) -> None:
+def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free: dict[int, int] | None) -> None:
     """What `msg wait` refuses to start without, for a joined top-level session (member, manager or
     architect): `--status` (what it waits on), and for a member that takes assigned work
     (`declares_capacity`) also `--free`. A sub-agent's wait comes back in slices and is run again
@@ -414,12 +414,12 @@ def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free
         return
     example = 'msg wait --status "waiting on review of #12"' + (" --free 0" if capacity else "")
     what = {"--status": "--status \"<what you are waiting on>\"",
-            "--free": "--free <n> (how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"}
+            "--free": "--free L6=1 (your free slots by level, e.g. unused sub-agent slots: L7=1,L6=2; 0 if none)"}
     raise UsageError(f"msg wait needs {' and '.join(what[f] for f in missing)}: {example}")
 
 
 def _status_first(store: Any, config: DasteamConfig, agent: str | None, topics: list[str], sid: str | None,
-                  text: str, free: int | None, cmd: str) -> None:
+                  text: str, free: dict[int, int] | None, cmd: str) -> None:
     """`msg wait --status`, `msg check --status`: set the status before reading mail, as `msg status`
     does; a finish is not set this way (`msg retire`)."""
     if not text.strip():
@@ -504,8 +504,8 @@ def build_parser() -> StrictParser:
 
     pst = sub.add_parser("status", help="update presence status without sending mail")
     pst.add_argument("text", nargs="*", help="the status (with --history: the member, default you)")
-    pst.add_argument("--free", type=int, metavar="N",
-                     help="how much more work you could take now (e.g. unused sub-agent slots); 0: none")
+    pst.add_argument("--free", metavar="L<n>=<k>,...",
+                     help="your free slots by level, e.g. L6=1 or L7=1,L6=2 (unused sub-agent slots); 0: none")
     pst.add_argument("--history", action="store_true", help="print a member's status changes instead")
     pst.add_argument("--since", default="24h", help="with --history: how far back (e.g. 24h, 7d)")
 
@@ -571,9 +571,9 @@ def build_parser() -> StrictParser:
     pc.add_argument("--wake-all", action="store_true", help="ignore cold-context deferral")
     pc.add_argument("--status", metavar="TEXT",
                     help="set your status first, as `msg status` does: one command instead of two")
-    pc.add_argument("--free", type=int, metavar="N",
-                    help="with --status: how much more work you could take now; 0: none. Required with --status "
-                         "for members that take assigned work")
+    pc.add_argument("--free", metavar="L<n>=<k>,...",
+                    help="with --status: your free slots by level, e.g. L6=1 or L7=1,L6=2; 0: none. Required with "
+                         "--status for members that take assigned work")
 
     # wait
     pw = sub.add_parser("wait", help="wait for actionable mail (0 idle LLM turns, in-process heartbeat)")
@@ -587,8 +587,8 @@ def build_parser() -> StrictParser:
     pw.add_argument("--slice", type=float, metavar="S",
                     help="return after S seconds without mail (exit 75: run the same command again); "
                          "default for a sub-agent, whose CLI cuts long foreground commands; 0: never")
-    pw.add_argument("--free", type=int, metavar="N",
-                    help="how much more work you could take now (e.g. unused sub-agent slots); 0: none. "
+    pw.add_argument("--free", metavar="L<n>=<k>,...",
+                    help="your free slots by level, e.g. L6=1 or L7=1,L6=2 (unused sub-agent slots); 0: none. "
                          "Required for members that take assigned work")
     pw.add_argument("--status", metavar="TEXT",
                     help="set your status first, as `msg status` does (what you are waiting on): "
@@ -705,6 +705,9 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     try:
         cmd = args.cmd
+        if getattr(args, "free", None) is not None:
+            # Free slots by level (`L7=1,L6=2`, `0`): a plain number is refused before anything starts.
+            args.free = config.levels.parse_free(args.free)
 
         if cmd == "topic":
             if args.topic_cmd == "create":
@@ -933,8 +936,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             note = " ".join(args.note).strip()
             body = (
                 (note + "\n\n" if note else "")
-                + f"No work for your spare capacity now ({res['free']} free): stand by. "
-                "Declare more capacity with `msg status --free N` when you have it; new work comes as a task."
+                + f"No work for your free slots now (free {res['free']}): stand by. "
+                "Declare more with `msg status --free L6=1` when you have it; new work comes as a task."
             )
             # Passive: seen at the member's next check (and in `msg who`), it wakes no one.
             sent = store.send_message(topic=topic, sender=agent or "", to=[res["agent"]], kind="standby", priority="fyi",
@@ -1076,12 +1079,12 @@ def run_cli(argv: list[str] | None = None) -> int:
                 sess = store.get_session(session_id=sid) if sid else None
                 if args.free is None and sess and declares_capacity(sess):
                     raise UsageError(
-                        "a member that takes assigned work sets its status with its spare capacity: add --free <n> "
-                        "(how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"
+                        "a member that takes assigned work sets its status with its free slots: add --free L6=1 "
+                        "(your free slots by level, e.g. unused sub-agent slots: L7=1,L6=2; 0 if none)"
                     )
                 _status_first(store, config, agent, topics, sid, args.status, args.free, "check")
             elif args.free is not None:
-                raise UsageError("--free goes with --status: msg check --status \"...\" --free <n>")
+                raise UsageError("--free goes with --status: msg check --status \"...\" --free L6=1")
             res = store.check_inbox(
                 agent=agent or "",
                 topics=topics,

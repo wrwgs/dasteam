@@ -51,8 +51,8 @@ class TestSubagentCapacity(unittest.TestCase):
     def free(self, agent: str = "Hector") -> int:
         return next(r for r in self.store.who(topic="team-t", include_all=True) if r["agent"] == agent)["free"]
 
-    def join(self, name: str) -> None:
-        self.store.join_session(session_id=f"s-{name}", agent=name, topics=[], status="working")
+    def join(self, name: str, model: str = "claude-opus-5-5") -> None:
+        self.store.join_session(session_id=f"s-{name}", agent=name, topics=[], status="working", model=model)
 
     def monitor(self) -> TeamMonitor:
         self.cfg.monitor["disk_alert_gib"] = 0
@@ -63,7 +63,7 @@ class TestSubagentCapacity(unittest.TestCase):
         return [a["dedup_key"] for a in self.store.list_alerts() if a["kind"] == "member_capacity"]
 
     def test_every_end_returns_the_slot_a_join_took_up_to_the_declared_limit(self) -> None:
-        self.store.declare_free(agent="Hector", free=3, session_id="h-sid")
+        self.store.declare_free(agent="Hector", free={6: 3}, session_id="h-sid")
         self.join("Hector.a")
         self.join("Hector.b")
         self.assertEqual(self.free(), 1)
@@ -99,12 +99,12 @@ class TestSubagentCapacity(unittest.TestCase):
         self.assertEqual(self.capacity_alerts(), ["member_capacity:hector:3"])
 
     def test_a_declaration_resets_the_count_and_the_limit(self) -> None:
-        self.store.declare_free(agent="Hector", free=1, session_id="h-sid")
+        self.store.declare_free(agent="Hector", free={6: 1}, session_id="h-sid")
         self.join("Hector.a")
         self.join("Hector.b")
         self.assertEqual(self.free(), 0)
         # Declared with two sub-agents live: 2 free now, a limit of 4.
-        self.assertEqual(self.msg("status", "--free", "2", "two more slots")[0], 0)
+        self.assertEqual(self.msg("status", "--free", "L6=2", "two more slots")[0], 0)
         self.assertEqual(self.free(), 2)
         self.store.leave_session(session_id="s-Hector.a")
         self.store.leave_session(session_id="s-Hector.b")
@@ -117,12 +117,12 @@ class TestSubagentCapacity(unittest.TestCase):
         self.assertEqual(self.free(), 1)
 
     def test_the_wip_limit_caps_a_return(self) -> None:
-        self.store.declare_free(agent="Hector", free=3, session_id="h-sid")
+        self.store.declare_free(agent="Hector", free={6: 3}, session_id="h-sid")
         self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
         self.store.set_wip_limit(topic="team-t", agent="Hector", by="Ada", limit=2)
         t = self.store.add_task(topic="team-t", title="t", owner="Hector", assigner="Priam")
         self.store.update_task(task_id=t["id"], state="in_progress", actor="Hector")
-        self.store.declare_free(agent="Hector", free=3, session_id="h-sid")
+        self.store.declare_free(agent="Hector", free={6: 3}, session_id="h-sid")
         self.join("Hector.a")
         self.join("Hector.b")
         self.assertEqual(self.free(), 1)

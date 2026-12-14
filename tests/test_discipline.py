@@ -290,8 +290,8 @@ class TestDiscipline(unittest.TestCase):
         return [a for a in self.store.list_alerts() if a["kind"] == "member_capacity"]
 
     def test_spare_capacity_alerts_the_managers_until_one_answers(self) -> None:
-        rc, out, _ = self.msg("status", "--free", "2", "two sub-agent slots unused")
-        self.assertEqual((rc, out.strip()), (0, "status Hector: [free 2] two sub-agent slots unused"))
+        rc, out, _ = self.msg("status", "--free", "L6=2", "two sub-agent slots unused")
+        self.assertEqual((rc, out.strip()), (0, "status Hector: [free L6=2] two sub-agent slots unused"))
         self.monitor().check_once()
         [alert] = self.capacity_alerts()
         self.assertEqual(alert["agent"], "hector")
@@ -299,7 +299,7 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual([m["to"] for m in mail], [["Priam"]])
         self.assertIn("Hector could take 2 more work items", mail[0]["body"])
         # The same capacity again is the same alert: no new mail.
-        self.msg("status", "--free", "2", "still two")
+        self.msg("status", "--free", "L6=2", "still two")
         self.monitor().check_once()
         self.assertEqual(len([m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]), 1)
 
@@ -320,10 +320,10 @@ class TestDiscipline(unittest.TestCase):
         self.assertIn("[free 2, standby] still two", out)
 
         # Less capacity keeps the standby; more than when it was given ends it.
-        self.assertIn("[free 1, standing by]", self.msg("status", "--free", "1", "one busy")[1])
+        self.assertIn("[free L6=1, standing by]", self.msg("status", "--free", "L6=1", "one busy")[1])
         self.monitor().check_once()
         self.assertEqual(self.capacity_alerts(), [])
-        self.msg("status", "--free", "3", "three now")
+        self.msg("status", "--free", "L6=3", "three now")
         self.monitor().check_once()
         self.assertEqual([a["dedup_key"] for a in self.capacity_alerts()], ["member_capacity:hector:3"])
 
@@ -341,14 +341,14 @@ class TestDiscipline(unittest.TestCase):
         # what is missing and a correct command.
         rc, _, err = self.msg("wait", "--timeout", "0.1")
         self.assertEqual((rc, err.strip()), (EX_USAGE, (
-            'msg: msg wait needs --status "<what you are waiting on>" and --free <n> (how much more work you '
-            'could take now, e.g. unused sub-agent slots; 0 if none): msg wait --status "waiting on review of #12" --free 0')))
-        rc, _, err = self.msg("wait", "--timeout", "0.1", "--free", "2")
+            'msg: msg wait needs --status "<what you are waiting on>" and --free L6=1 (your free slots by level, '
+            'e.g. unused sub-agent slots: L7=1,L6=2; 0 if none): msg wait --status "waiting on review of #12" --free 0')))
+        rc, _, err = self.msg("wait", "--timeout", "0.1", "--free", "L6=2")
         self.assertEqual((rc, err.strip()), (EX_USAGE, (
             'msg: msg wait needs --status "<what you are waiting on>": msg wait --status "waiting on review of #12" --free 0')))
         rc, _, err = self.msg("wait", "--timeout", "0.1", "--status", "waiting on CI")
         self.assertEqual(rc, EX_USAGE)
-        self.assertIn("msg wait needs --free <n>", err)
+        self.assertIn("msg wait needs --free L6=1", err)
         self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
         for sid in ("p-sid", "a-sid"):
             rc, _, err = self.msg("wait", "--timeout", "0.1", session=sid)
@@ -358,7 +358,7 @@ class TestDiscipline(unittest.TestCase):
         self.store.join_session(session_id="hs-sid", agent="Hector.scout", topics=["team-t"], status="scouting")
         self.assertNotEqual(self.msg("--as", "Hector.scout", "wait", "--timeout", "0.1")[0], EX_USAGE)
         self.store.leave_session(session_id="hs-sid")
-        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--status", "waiting on CI", "--free", "2")[0], EX_USAGE)
+        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--status", "waiting on CI", "--free", "L6=2")[0], EX_USAGE)
         self.assertEqual(next(r for r in self.store.who(topic="team-t") if r["agent"] == "Hector")["free"], 2)
 
         # Stop hook: a status newer than the declared capacity asks for it once per stop.
@@ -368,7 +368,7 @@ class TestDiscipline(unittest.TestCase):
         resp = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)
         self.assertIn("declare your spare capacity with your status: add `--free <n>`", resp["reason"])
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid", "stop_hook_active": True}, self.cfg))
-        self.msg("status", "--free", "1", "reviewing #12")
+        self.msg("status", "--free", "L6=1", "reviewing #12")
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg))
 
         # The manager is asked to answer spare capacity nobody has answered yet, once per stop.
@@ -441,9 +441,9 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(rc, EX_USAGE)
         self.assertIn("only a manager puts a member on standby", err)
         self.store.join_session(session_id="hs-sid", agent="Hector.scout", topics=["team-t"], status="scouting")
-        rc, _, err = self.msg("--as", "Hector.scout", "status", "--free", "1", "idle")
+        rc, _, err = self.msg("--as", "Hector.scout", "status", "--free", "L6=1", "idle")
         self.assertEqual(rc, EX_USAGE)
-        self.assertIn("a sub-agent's spare capacity is its parent's to declare (hector)", err)
+        self.assertIn("a sub-agent's free slots are its parent's to declare (hector)", err)
         self.store.leave_session(session_id="hs-sid")
 
         # An idle member told to stand by is not flagged idle; new work ends the standby.
@@ -671,14 +671,14 @@ class TestDiscipline(unittest.TestCase):
 
     def test_status_history_records_each_change(self) -> None:
         self.sql("DELETE FROM status_history")
-        self.store.update_status(agent="Hector", session_id="h-sid", status="porting the walker", free=1)
+        self.store.update_status(agent="Hector", session_id="h-sid", status="porting the walker", free={6: 1})
         self.sql("UPDATE status_history SET at = at - 600")
         self.store.update_status(agent="Hector", session_id="h-sid", status="waiting on the gate")
         self.store.join_session(session_id="h2", agent="Hector", topics=["team-t"], role="developer", status="back")
         self.store.leave_session(session_id="h2")
         rows = self.store.status_history(agent="Hector")
         self.assertEqual([(r["status"], r["free"]) for r in rows],
-                         [("porting the walker", 1), ("waiting on the gate", None), ("back", None), ("[LEFT]", None)])
+                         [("porting the walker", "L6=1"), ("waiting on the gate", None), ("back", None), ("[LEFT]", None)])
         self.assertIsNone(rows[0]["prev_age_s"])
         self.assertGreaterEqual(rows[1]["prev_age_s"], 600)
         self.assertEqual((rows[2]["session_id"], rows[2]["topics"]), ("h2", ["team-t"]))
@@ -687,7 +687,7 @@ class TestDiscipline(unittest.TestCase):
         lines = out.splitlines()
         self.assertEqual(rc, 0)
         self.assertEqual(len(lines), 4)
-        self.assertRegex(lines[0], r"first +\[free 1\] porting the walker$")
+        self.assertRegex(lines[0], r"first +\[free L6=1\] porting the walker$")
         self.assertRegex(lines[1], r"after 10m +waiting on the gate$")
         self.assertEqual(self.msg("status", "--history", "A", "B")[0], EX_USAGE)
         self.assertEqual(self.msg("status")[0], EX_USAGE)
