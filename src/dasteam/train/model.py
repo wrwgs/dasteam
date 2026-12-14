@@ -48,6 +48,16 @@ def peak_target(rec: RunRecord, n: int) -> list[float]:
     return out
 
 
+def start_weights(n: int) -> list[float]:
+    """The weight of each of a run's `n` slots in the loss of what is predicted at a run's start
+    (remaining time, peak over the remaining run): the start counts as much as all the other
+    slots together, so every run's start counts the same however long the run (with uniform
+    weights a run of `n` slots gives its start `1/n`, and the start's quantiles lean to short runs)."""
+    if n <= 1:
+        return [1.0] * n
+    return [0.5] + [0.5 / (n - 1)] * (n - 1)
+
+
 class ShardModel(nn.Module):
     """Parameters named and shaped as the weights file's blocks (`Dims.sections`)."""
 
@@ -106,10 +116,12 @@ class ShardModel(nn.Module):
     # --- training ---------------------------------------------------------------------
 
     def run_loss(self, rec: RunRecord) -> torch.Tensor | None:
-        """Mean quantile loss of predicting each sample of the run's series from the time it
-        starts at: memory (`memory_target`) and CPU of the slot, the time the run went on from
-        there, and the peak memory over the rest of the run (`peak_target`). The neighbours at a
-        slot are the overlapping runs started by then. None for a run without a series."""
+        """Quantile loss of predicting each sample of the run's series from the time it starts
+        at: memory (`memory_target`) and CPU of the slot, the time the run went on from there, and
+        the peak memory over the rest of the run (`peak_target`), the mean over the outputs of
+        each output's weighted mean over the slots: uniform for the slot's memory and CPU,
+        `start_weights` for the remaining time and the peak. The neighbours at a slot are the
+        overlapping runs started by then. None for a run without a series."""
         n = min(len(rec.mem_gib), len(rec.cpu_cores))
         if n == 0 or rec.interval_s <= 0:
             return None
@@ -138,7 +150,10 @@ class ShardModel(nn.Module):
         q = torch.tensor([self.dims.q_lo, self.dims.q_hi])
         err = target.repeat_interleave(2, dim=1) - y  # [n, 8]: each quantity at q_lo, q_hi
         qq = q.repeat(4)
-        return torch.maximum(qq * err, (qq - 1.0) * err).mean()
+        uniform = torch.full((n,), 1.0 / n)
+        start = torch.tensor(start_weights(n), dtype=torch.float32)
+        w = torch.stack([uniform, uniform, start, start], 1).repeat_interleave(2, dim=1)  # [n, 8], columns sum to 1
+        return (torch.maximum(qq * err, (qq - 1.0) * err) * w).sum() / w.shape[1]
 
     # --- the weights file -------------------------------------------------------------
 
