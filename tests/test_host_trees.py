@@ -1,6 +1,6 @@
-"""Per-host local builds: writable host trees (`dasteam tree sync`/`gc`), host builds and
-their instances `B@H` (per-host readiness, the backfill-only placement, the fallback when an
-instance fails), the worker's path rewrite and tree removal, and schema 26."""
+"""Host trees: writable per-job copies of the workspace (`dasteam tree sync`/`gc`), a job placed on
+a worker running there whole in one snapshot, the placement fields the queue ignores, the
+worker's path rewrite and tree removal, and schema 28."""
 
 from __future__ import annotations
 
@@ -23,18 +23,9 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import mirror
-from dasteam.queue.dispatcher import INSTANCE_FAIL_ALERT, LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import REMOTE_IGNORED, validate_manifest
 from dasteam.queue.mirror import MirrorStore
-from dasteam.queue.scheduler import (
-    Accounts,
-    History,
-    WorkerView,
-    advance_dag,
-    host_tree_hosts,
-    job_terminal_state,
-    plan,
-)
 from dasteam.queue.worker import QueueWorker, rewrite_run_spec, worker_cmd_key
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import UsageError
@@ -197,280 +188,84 @@ class TestPathRewrite(unittest.TestCase):
 
 
 # ------------------------------------------------------------------
-# Manifest: per_host and host_tree
+# Manifest: the placement fields are ignored
 # ------------------------------------------------------------------
 
-class TestPerHostManifest(TempDirCase):
-    def manifest(self, shards: list[dict]) -> dict:
-        (self.tmp / "out").mkdir(exist_ok=True)
-        raw = {"workspace": str(self.tmp), "shards": shards}
-        return validate_manifest(raw, base_dir=self.tmp, check_paths=False)[0]
-
-    def test_valid_chain_and_flags(self) -> None:
-        m = self.manifest([
-            {"id": "lib", "kind": "build", "cmd": "make", "outputs": ["out/lib"]},
-            {"id": "tests", "kind": "build", "cmd": "make t", "outputs": ["out/t"], "after": ["lib"]},
-            {"id": "t1", "cmd": "check", "after": ["tests"]},
-            {"id": "ub", "cmd": "UB=1 check", "after": ["tests"], "host_tree": False},
-        ])
-        flags = {s["id"]: (s["per_host"], s["host_tree"]) for s in m["shards"]}
-        self.assertEqual(flags, {"lib": (True, True), "tests": (True, True), "t1": (False, True), "ub": (False, False)})
-
-    def test_the_queue_derives_host_builds(self) -> None:
-        """A build is a host build when it writes only inside the workspace, may run in a host
-        tree, and its ancestors are host builds; `per_host` in a manifest changes nothing."""
-        cases = [
-            ("a task", [{"id": "x", "cmd": "x", "per_host": True}], {"x": False}),
-            ("an output outside", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["/elsewhere/out"]}],
-             {"x": False}),
-            ("a default output (the workspace)", [{"id": "x", "kind": "build", "cmd": "x"}], {"x": True}),
-            ("one output outside of two", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["out/a", "/elsewhere/b"]}],
-             {"x": False}),
-            ("after a build that stays home",
-             [{"id": "a", "kind": "build", "cmd": "x", "outputs": ["/elsewhere/a"]},
-              {"id": "x", "kind": "build", "cmd": "y", "outputs": ["out/b"], "after": ["a"], "per_host": True}],
-             {"a": False, "x": False}),
-            ("after a task", [{"id": "a", "cmd": "x"}, {"id": "x", "kind": "build", "cmd": "y", "outputs": ["out/b"],
-                                                       "after": ["a"]}], {"a": False, "x": False}),
-            ("run outside the workspace", [{"id": "x", "kind": "build", "cmd": "x", "cwd": "/elsewhere",
-                                            "outputs": [str(self.tmp / "out/b")]}], {"x": False}),
-            ("host_tree = false", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["out/b"], "host_tree": False}],
-             {"x": False}),
-            ("per_host = false is ignored", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["out/b"],
-                                              "per_host": False}], {"x": True}),
-            ("per_host of any value is ignored", [{"id": "x", "kind": "build", "cmd": "x", "outputs": ["out/b"],
-                                                   "per_host": "yes"}], {"x": True}),
-        ]
-        for what, shards, want in cases:
-            with self.subTest(what):
-                self.assertEqual({s["id"]: s["per_host"] for s in self.manifest(shards)["shards"]}, want)
-
-    def test_per_host_gets_the_one_line_of_remote(self) -> None:
-        (self.tmp / "out").mkdir(exist_ok=True)
-        for shard, noted in ((({"id": "b", "kind": "build", "cmd": "x", "outputs": ["out/b"], "per_host": True}), True),
-                             (({"id": "b", "kind": "build", "cmd": "x", "outputs": ["out/b"]}), False)):
-            _, warns = validate_manifest({"workspace": str(self.tmp), "shards": [shard]}, base_dir=self.tmp,
-                                         check_paths=False)
-            self.assertEqual(REMOTE_IGNORED in warns, noted)
-        _, warns = validate_manifest({"workspace": str(self.tmp), "defaults": {"per_host": True},
-                                      "shards": [{"id": "b", "kind": "build", "cmd": "x"}]},
+class TestPlacementFields(TempDirCase):
+    def test_remote_per_host_and_host_tree_get_one_line_and_are_not_kept(self) -> None:
+        for field, value in (("per_host", True), ("host_tree", False), ("remote", False), ("per_host", "yes")):
+            with self.subTest(field=field):
+                m, warns = validate_manifest({"workspace": str(self.tmp), "shards": [
+                    {"id": "b", "kind": "build", "cmd": "x", "outputs": ["out"], field: value}]},
+                    base_dir=self.tmp, check_paths=False)
+                self.assertEqual(warns.count(REMOTE_IGNORED), 1)
+                self.assertFalse({"per_host", "host_tree", "remote"} & set(m["shards"][0]))
+        _, warns = validate_manifest({"workspace": str(self.tmp), "shards": [{"id": "b", "kind": "build", "cmd": "x"}]},
                                      base_dir=self.tmp, check_paths=False)
-        self.assertEqual(warns.count(REMOTE_IGNORED), 1)
+        self.assertNotIn(REMOTE_IGNORED, warns)
 
 
 # ------------------------------------------------------------------
-# Schema 26 (instance_of, tree)
+# Schema 28 (jobs.host); instance rows from before
 # ------------------------------------------------------------------
 
 class TestSchema(TempDirCase):
-    def test_upgrade_from_25_adds_instance_columns(self) -> None:
+    def test_upgrade_from_27_adds_the_placement_columns(self) -> None:
         cfg = load_config(home=self.tmp / "home")
         LocalStore(cfg).close()
         conn = sqlite3.connect(cfg.db_path)
-        conn.execute("ALTER TABLE shards DROP COLUMN instance_of")
-        conn.execute("ALTER TABLE shards DROP COLUMN tree")
-        conn.execute("PRAGMA user_version = 25")
+        conn.execute("ALTER TABLE jobs DROP COLUMN host")
+        conn.execute("ALTER TABLE jobs DROP COLUMN placed_core_s")
+        conn.execute("ALTER TABLE shards DROP COLUMN start_core_s")
+        conn.execute("PRAGMA user_version = 27")
         conn.commit()
         conn.close()
         store = LocalStore(cfg)  # migrates
         try:
-            self.assertGreaterEqual(SCHEMA_VERSION, 26)
-            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-            cols = {r["name"] for r in store.query_sql("PRAGMA table_info(shards)")}
-            self.assertLessEqual({"instance_of", "tree"}, cols)
+            self.assertEqual((SCHEMA_VERSION, store.query_sql("PRAGMA user_version")[0]["user_version"]), (28, 28))
             manifest = {"workspace": "/w", "shards": [{"id": "b", "cmd": "x"}]}
             store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
                              label="x", manifest=manifest)
-            added = store.add_instance_shards(job_id="j1", instances=[{"shard_id": "b@mac2", "instance_of": "b"}] * 2)
-            self.assertEqual(added, ["b@mac2"])
-            store.update_job_state(job_id="j1", shards=[{"shard_id": "b@mac2", "tree": "host"}])
-            row = next(s for s in store.get_job("j1")["shards"] if s["shard_id"] == "b@mac2")
-            self.assertEqual((row["instance_of"], row["state"], row["tree"]), ("b", "pending", "host"))
+            self.assertIsNone(store.get_job("j1")["host"])
+            store.update_job_state(job_id="j1", state="running", host="mac2", placed_core_s=120.0,
+                                   shards=[{"shard_id": "b", "state": "running", "start_core_s": 60.0}])
+            job = store.get_job("j1")
+            self.assertEqual((job["host"], job["placed_core_s"], job["shards"][0]["start_core_s"]), ("mac2", 120.0, 60.0))
         finally:
             store.close()
 
 
 # ------------------------------------------------------------------
-# Scheduling: per-host readiness, backfill-only placement, the fallback
-# ------------------------------------------------------------------
-
-def _spec(sid: str, *, kind: str = "task", after: list[str] | None = None, cores: int = 2,
-          per_host: bool = False, writes: list[str] | None = None) -> dict:
-    return {"id": sid, "kind": kind, "cmd": ["run", sid], "cwd": "/w", "cores": cores, "expected_s": 60.0,
-            "mem_gib": 1.0, "writes": writes or [], "pools": {}, "after": after or [], "per_host": per_host,
-            "host_tree": True, "key_exact": f"cmd:{sid}", "key_family": f"fam:{sid}"}
-
-
-def _job(jid: str, specs: list[dict], rows: list[dict]) -> dict:
-    return {"id": jid, "state": "running", "prio": "medium", "who": "alice", "team": "default",
-            "created_at": 100.0, "manifest": {"workspace": "/w", "shards": specs}, "shards": rows}
-
-
-def _build_job(jid: str = "j1", *, home: str = "running", inst: str | None = None) -> dict:
-    rows = [{"shard_id": "B", "state": home, "ended_at": 150.0 if home == "done" else None},
-            {"shard_id": "T", "state": "ready" if home == "done" else "pending", "ready_at": 150.0}]
-    if inst is not None:
-        rows.append({"shard_id": "B@mac2", "state": inst, "instance_of": "B", "ready_at": 101.0,
-                     "ended_at": 140.0 if inst in ("done", "failed") else None})
-    return _job(jid, [_spec("B", kind="build", per_host=True, writes=["/w/out"]), _spec("T", after=["B"])], rows)
-
-
-def _workers(*, local_bp: str | None = None, mac2_bp: str | None = None, mac2_budget: float = 8.0) -> list[WorkerView]:
-    """The local host and mac2; a host under backpressure starts nothing (an empty host admits any
-    one shard whatever its cores, so a full host is modelled by backpressure)."""
-    return [
-        WorkerView(name=LOCAL_WORKER_NAME, accepts=frozenset({"build", "task"}), allow_exclusive=True, is_local=True,
-                   cpu_budget=8.0, cpu_used=0.0, avail_room_gib=20.0, backpressure=local_bp),
-        WorkerView(name="mac2", accepts=frozenset({"task"}), is_local=False, cpu_budget=mac2_budget,
-                   cpu_used=0.0, avail_room_gib=20.0, backpressure=mac2_bp),
-    ]
-
-
-def _plan(jobs: list[dict], workers: list[WorkerView]):
-    return plan(jobs=jobs, running=[], cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=20.0,
-                accounts=Accounts(), history=History(), cfg=QueueConfig(max_starts_per_tick=8), now=200.0,
-                workers=workers)
-
-
-class TestPerHostReadiness(unittest.TestCase):
-    def test_a_task_is_eligible_on_the_host_whose_instances_are_done(self) -> None:
-        job = _build_job(inst="done")  # the home build still runs
-        self.assertEqual(host_tree_hosts(job), {"T": (frozenset({"mac2"}), 140.0)})
-        res = _plan([job], _workers())
-        placed = {(c.shard_id, c.worker, c.tree) for c in res.starts}
-        self.assertEqual(placed, {("T", "mac2", "host")})
-
-    def test_not_eligible_at_home_nor_before_its_instance_is_done(self) -> None:
-        for inst in (None, "running", "failed"):
-            with self.subTest(inst=inst):
-                res = _plan([_build_job(inst=inst)], _workers())
-                self.assertEqual([c.shard_id for c in res.starts], [])
-        # Only mac2's tree holds the build's outputs: with mac2 unable to take it, T waits
-        res = _plan([_build_job(inst="done")], _workers(mac2_bp="swap_out"))
-        self.assertEqual(res.starts, [])
-        self.assertEqual(res.blocked_reasons[("j1", "T")], "swap_out")
-
-    def test_never_on_a_remote_host_before_its_instance_is_done_even_with_the_home_build_done(self) -> None:
-        # Each host uses only its own builds: with the home build done, the task runs on the local
-        # host; on mac2 only in mac2's tree, after mac2's instance
-        for inst in (None, "ready", "running"):
-            with self.subTest(inst=inst):
-                res = _plan([_build_job(home="done", inst=inst)], _workers(local_bp="swap_out"))
-                self.assertNotIn("T", [c.shard_id for c in res.starts])
-                self.assertEqual(res.blocked_reasons[("j1", "T")], "swap_out")
-        res = _plan([_build_job(home="done", inst="done")], _workers(local_bp="swap_out"))
-        self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("T", "mac2", "host")})
-        res = _plan([_build_job(home="done", inst="running")], _workers())
-        self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("T", LOCAL_WORKER_NAME, "home")})
-
-    def test_an_instance_failure_moves_its_tasks_home(self) -> None:
-        res = _plan([_build_job(home="done", inst="failed")], _workers())
-        self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("T", LOCAL_WORKER_NAME, "home")})
-        res = _plan([_build_job(home="done", inst="failed")], _workers(local_bp="swap_out"))
-        self.assertEqual(res.starts, [])  # never to mac2 against the home build's outputs
-        res = _plan([_build_job(home="running", inst="failed")], _workers())
-        self.assertEqual(res.starts, [])  # and on the local host only once the home build is done
-
-    def test_instance_prerequisites_are_its_builds_instances_on_the_same_host(self) -> None:
-        specs = [_spec("A", kind="build", per_host=True, writes=["/w/a"]),
-                 _spec("B", kind="build", per_host=True, writes=["/w/b"], after=["A"]), _spec("T", after=["B"])]
-        rows = [{"shard_id": "A", "state": "running"}, {"shard_id": "B", "state": "pending"},
-                {"shard_id": "T", "state": "pending"},
-                {"shard_id": "A@mac2", "state": "done", "instance_of": "A"},
-                {"shard_id": "B@mac2", "state": "pending", "instance_of": "B"},
-                {"shard_id": "B@mac3", "state": "pending", "instance_of": "B"}]
-        job = _job("j1", specs, rows)
-        ups = {u["shard_id"]: u["state"] for u in advance_dag(job, 200.0)}
-        self.assertEqual(ups, {"B@mac2": "ready"})  # B@mac3 waits for A@mac3; B waits for A at home
-
-
-class TestInstancePlanning(unittest.TestCase):
-    def test_an_instance_is_planned_while_its_host_is_busy_by_priority(self) -> None:
-        inst_job = _build_job("j1", inst="ready")  # medium
-        low = _job("j2", [_spec("R1", cores=6), _spec("R2", cores=6)],
-                   [{"shard_id": "R1", "state": "ready", "ready_at": 90.0},
-                    {"shard_id": "R2", "state": "ready", "ready_at": 90.0}])
-        low["prio"] = "low"
-        # mac2 has 8 cores and the low job's tasks would fill it: the instance (medium, 2 cores)
-        # goes first, and only one low task fits beside it
-        res = _plan([inst_job, low], _workers(local_bp="swap_out"))
-        placed = {(c.job_id, c.shard_id, c.worker) for c in res.starts}
-        self.assertIn(("j1", "B@mac2", "mac2"), placed)
-        self.assertEqual(len([c for c in res.starts if c.job_id == "j2"]), 1)
-        self.assertEqual(sorted(res.blocked_reasons.values()), ["cpu"])
-
-    def test_on_its_own_host_only(self) -> None:
-        res = _plan([_build_job("j1", inst="ready")], _workers())
-        self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("B@mac2", "mac2", "host")})
-        res = _plan([_build_job("j1", inst="ready")], _workers(mac2_bp="swap_out"))  # mac2 starts nothing
-        self.assertEqual(res.starts, [])  # never on the local host, which has room
-        self.assertEqual(res.blocked_reasons[("j1", "B@mac2")], "swap_out")
-
-    def test_its_writes_never_conflict(self) -> None:
-        # The home build of another job writes /w/out; the instance writes only its own tree
-        other = _job("j0", [_spec("B", kind="build", writes=["/w/out"])], [{"shard_id": "B", "state": "ready",
-                                                                            "ready_at": 100.0}])
-        res = _plan([other, _build_job("j1", inst="ready")], _workers())
-        self.assertEqual({(c.job_id, c.shard_id) for c in res.starts}, {("j0", "B"), ("j1", "B@mac2")})
-
-
-class TestInstanceFallback(unittest.TestCase):
-    def test_instances_never_decide_the_job_state(self) -> None:
-        job = _build_job(home="done", inst="failed")
-        job["shards"][1]["state"] = "done"
-        self.assertEqual(job_terminal_state(job), "done")
-        job["shards"][2]["state"] = "running"
-        self.assertEqual(job_terminal_state(job), "done")
-
-    def test_three_failures_in_a_row_on_a_host_raise_one_alert(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            cfg = load_config(home=td)
-            store = LocalStore(cfg)
-            disp = Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
-            job = {"id": "j1"}
-            for i in range(INSTANCE_FAIL_ALERT + 1):
-                disp._instance_ended(job, {"shard_id": "B@mac2", "instance_of": "B", "state": "failed", "exit_code": 2}, 1.0)
-            alerts = [a for a in store.list_alerts() if a["kind"] == "instance_failed"]
-            self.assertEqual(len(alerts), 1)
-            self.assertIn("worker mac2", alerts[0]["detail"])
-            disp._instance_ended(job, {"shard_id": "B@mac2", "instance_of": "B", "state": "done"}, 2.0)
-            self.assertNotIn("mac2", disp._instance_fail_streak)
-            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
-            failed = [e for e in events if e["ev"] == "instance_failed"]
-            self.assertEqual([e["streak"] for e in failed], [1, 2, 3, 4])
-            store.close()
-
-
-# ------------------------------------------------------------------
-# End to end: dispatcher + worker with host trees
+# End to end: a job placed on a worker with host trees runs there whole
 # ------------------------------------------------------------------
 
 BUILD = (
-    "import os, pathlib, sys, time\n"
-    "if os.environ.get('QUEUE_WORKER'):\n"
-    "    if os.environ.get('FAIL_ON_WORKER'): sys.exit(5)\n"
-    "else:\n"
-    "    while not os.path.exists(os.environ['FLAG']): time.sleep(0.05)\n"
+    "import os, pathlib\n"
     "pathlib.Path('out').mkdir(exist_ok=True)\n"
-    "pathlib.Path('out/x').write_text('built in ' + os.getcwd())\n"
+    "pathlib.Path('out/x').write_text('built from ' + open('src.txt').read() + ' in ' + os.getcwd())\n"
 )
 TASK = (
     "import os, sys\n"
     "print('cwd', os.getcwd())\n"
     "print('root', os.environ['WS_ROOT'])\n"
+    "print('src', open('src.txt').read())\n"
     "print('read', open(sys.argv[1]).read())\n"
 )
 
 
-class TestEndToEndHostTrees(TempDirCase):
+class TestEndToEndJobTree(TempDirCase):
+    """A job of a build B and tasks T1, T2 after it, placed on mac2: all three run in mac2's
+    copy of the workspace, one snapshot of it; the home workspace is not touched."""
+
     def setUp(self) -> None:
         super().setUp()
         self.ws = self.tmp / "ws"
         self.ws.mkdir()
-        (self.ws / "src.txt").write_text("source")
-        self.flag = self.tmp / "flag"
+        (self.ws / "src.txt").write_text("v1")
         self.cfg = load_config(home=self.tmp / "home1")
-        self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
+        # One core here, sixteen on mac2: the job is placed there
+        self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
+                                                 cpu_limit_cores=1.0)
         self.store = LocalStore(self.cfg)
         self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
         self.trees = self.tmp / "trees"
@@ -488,15 +283,16 @@ class TestEndToEndHostTrees(TempDirCase):
         self.store.close()
         super().tearDown()
 
-    def submit(self, env: dict[str, str]) -> None:
+    def submit(self) -> None:
+        task = [sys.executable, "-c", TASK, str(self.ws / "out" / "x")]
         raw = {
             "workspace": str(self.ws),
-            "env": {"FLAG": str(self.flag), "WS_ROOT": str(self.ws), **env},
+            "env": {"WS_ROOT": str(self.ws)},
             "shards": [
-                {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD],
+                {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": ".",
                  "outputs": ["out"], "cores": 1, "mem_gib": 0.5, "expected_s": 30},
-                {"id": "T", "kind": "task", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
-                 "cmd": [sys.executable, "-c", TASK, str(self.ws / "out" / "x")]},
+                {"id": "T1", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "cmd": task},
+                {"id": "T2", "after": ["T1"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "cmd": task},
             ],
         }
         manifest, _ = validate_manifest(raw, base_dir=self.ws, queue_cfg=self.cfg.queue_config("default"))
@@ -521,54 +317,34 @@ class TestEndToEndHostTrees(TempDirCase):
     def events(self) -> list[dict]:
         return [json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()]
 
-    def test_task_starts_on_the_host_tree_before_the_home_build_ends(self) -> None:
+    def test_the_whole_job_runs_in_one_snapshot_of_its_tree(self) -> None:
         with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
                 mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
-            self.submit({})
-            job = self.tick_until(lambda j: self.row(j, "T")["state"] == "done", "the task on the host tree")
-            self.assertEqual(self.row(job, "B")["state"], "running")  # the home build waits for the flag
-            self.flag.write_text("go")
+            self.submit()
+            self.tick_until(lambda j: self.row(j, "T1")["state"] == "done", "T1")
+            (self.ws / "src.txt").write_text("v2")  # a change after the job's snapshot
             job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job")
             self.disp.tick()
-            self.worker.tick()  # the dispatcher no longer lists the job's trees: the worker removes them
-        self.assertEqual(job["state"], "done")
-        b, t, inst = self.row(job, "B"), self.row(job, "T"), self.row(job, "B@mac2")
-        self.assertEqual((b["state"], b["tree"], b["attempt_host"].startswith(REMOTE_HOST_PREFIX)), ("done", "home", False))
-        self.assertEqual((inst["state"], inst["tree"], inst["instance_of"]), ("done", "host", "B"))
-        self.assertEqual((t["tree"], t["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}mac2"))
+            self.worker.tick()  # the job ended: the worker removes its tree
+        self.assertEqual((job["state"], job["host"]), ("done", "mac2"))
         tree = mirror.job_tree_path(self.trees, "j-ht", str(self.ws))
-        log = Path(t["log_path"]).read_text()
-        self.assertIn(f"cwd {tree}\n", log)
-        self.assertIn(f"root {tree}\n", log)
-        self.assertIn(f"read built in {tree}\n", log)  # the instance's output, in the job's tree
-        self.assertEqual((self.ws / "out" / "x").read_text(), f"built in {self.ws}")  # the home build's
+        for sid in ("B", "T1", "T2"):
+            r = self.row(job, sid)
+            self.assertEqual((r["tree"], r["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}mac2"), sid)
+        for sid in ("T1", "T2"):
+            log = Path(self.row(job, sid)["log_path"]).read_text()
+            self.assertIn(f"cwd {tree}\n", log)
+            self.assertIn(f"root {tree}\n", log)
+            self.assertIn("src v1\n", log)  # the snapshot taken at placement, also after the change
+            self.assertIn(f"read built from v1 in {tree}\n", log)  # B's output, built once, in the tree
+        self.assertFalse((self.ws / "out").exists())  # nothing ran in the home workspace
         starts = {e["shard"]: e for e in self.events() if e["ev"] == "start"}
-        self.assertEqual(starts["B"]["tree"], "home")
-        self.assertEqual(starts["B@mac2"]["tree"], "host")
-        self.assertEqual(starts["T"]["tree"], "host")
-        ends = {e["shard"]: e for e in self.events() if e["ev"] == "end"}
-        self.assertTrue(starts["T"]["snapshot"])
-        self.assertEqual(ends["B@mac2"]["snapshot"], starts["T"]["snapshot"])
+        self.assertEqual({starts[s]["snapshot"] for s in ("T1", "T2")} - {None}, {starts["T2"]["snapshot"]})
+        [placed] = [e for e in self.events() if e["ev"] == "job_placed"]
+        self.assertEqual((placed["job"], placed["host"]), ("j-ht", "mac2"))
+        self.assertGreater(placed["scores"]["mac2"], placed["scores"][self.cfg.queue_local_name])
         self.assertFalse(mirror.job_trees_dir(self.trees, "j-ht").exists())
-
-    def test_a_failed_instance_leaves_the_job_to_the_home_build(self) -> None:
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
-            self.worker.tick()
-            self.submit({"FAIL_ON_WORKER": "1"})
-            job = self.tick_until(lambda j: any(s["shard_id"] == "B@mac2" and s["state"] == "failed"
-                                                for s in j["shards"]), "the instance to fail")
-            self.assertEqual(job["state"], "running")
-            self.assertEqual(self.row(job, "T")["state"], "pending")
-            self.flag.write_text("go")
-            job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job")
-        self.assertEqual(job["state"], "done")
-        t = self.row(job, "T")
-        self.assertEqual((t["state"], t["tree"]), ("done", "home"))
-        self.assertIn(f"read built in {self.ws}\n", Path(t["log_path"]).read_text())
-        failed = [e for e in self.events() if e["ev"] == "instance_failed"]
-        self.assertEqual([(e["shard"], e["worker"], e["exit"]) for e in failed], [("B@mac2", "mac2", 5)])
 
 
 class TestWorkerTreeEnv(TempDirCase):
