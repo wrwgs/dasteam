@@ -722,6 +722,24 @@ class TeamMonitor:
                 for open_a in self.store.list_alerts(open_only=True, limit=200):
                     if open_a.get("kind") == "github_unavailable":
                         self.store.resolve_alert(alert_id=open_a["id"])
+            # The token's REST quota below the floor: one alert to the managers, resolved once
+            # the quota is back (the watcher polls less often, or not at all, until the reset).
+            low = self.github.quota()
+            if low is not None:
+                remaining, reset = low
+                interval = self.github.interval_now()
+                pace = (f"pull request watches poll every {interval:.0f}s until then" if interval is not None
+                        else "pull request watches are paused until then")
+                fired.append(self._emit_alert(
+                    kind="github_quota_low",
+                    dedup_key="github_quota_low",
+                    detail=(f"GitHub REST quota low: {remaining} calls left, resets "
+                            f"{fmt_ts(reset, self.config.timezone, include_date=False)}; {pace}"),
+                ))
+            else:
+                for open_a in self.store.list_alerts(open_only=True, limit=200):
+                    if open_a.get("kind") == "github_quota_low":
+                        self.store.resolve_alert(alert_id=open_a["id"])
 
         # 6. Remind the managers of alerts nobody has resolved or dismissed.
         self._escalate(ts)

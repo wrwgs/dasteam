@@ -18,6 +18,10 @@ when one of these events happens:
 The events are the ones `gh event listen` can deliver or derive, so the polling can later be
 replaced by it. The first poll of a watch only records the current state: earlier events are
 not replayed. A merged or closed pull request ends its watches.
+
+Every response carries the token's REST quota (`X-RateLimit-Remaining`, `-Reset`), which other
+users of the token share. Below `quota_floor` calls left the watches are polled less often, in
+proportion, until the quota resets; with none left, not at all until then (`GitHubWatcher.quota`).
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ import re
 import socket
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from typing import Any, Callable
@@ -39,6 +44,7 @@ from ..util import ServiceUnavailable, StoreBusy, UsageError, validate_repo
 API = "https://api.github.com"
 PAGE = 100  # items per page, GitHub's maximum
 POLL_INTERVAL_S = 60.0  # seconds between polls of a watch, by default
+QUOTA_FLOOR = 500  # REST calls left below which the watches are polled less often, by default
 SENDER = "dasteam.github"
 # Check outcomes as GitHub counts them for required checks: these pass, these fail; anything
 # else (queued, in progress, cancelled, stale, pending) is neither.
@@ -99,6 +105,18 @@ class GitHubClient:
     def __init__(self, *, timeout_s: float = 20.0) -> None:
         self.timeout_s = timeout_s
         self._token: str | None = None
+        # (calls left, epoch seconds of the reset) of the token's REST quota, from the last
+        # response that carried them; None before the first.
+        self.rate: tuple[int, float] | None = None
+
+    def _note_rate(self, headers: Any) -> None:
+        remaining, reset = headers.get("X-RateLimit-Remaining"), headers.get("X-RateLimit-Reset")
+        if remaining is None or reset is None:
+            return
+        try:
+            self.rate = (int(remaining), float(reset))
+        except ValueError:
+            pass
 
     def _get_token(self) -> str:
         if self._token:
@@ -135,8 +153,11 @@ class GitHubClient:
             req.add_header("If-None-Match", etag)
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                self._note_rate(resp.headers)
                 return resp.status, resp.headers.get("ETag"), json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
+            if e.headers is not None:
+                self._note_rate(e.headers)
             e.close()
             if e.code == 304:
                 return 304, etag, None
@@ -455,11 +476,18 @@ class GitHubWatcher:
         interval_s: float = POLL_INTERVAL_S,
         fetch: Fetch | None = None,
         credentials: Callable[[], str | None] | None = None,
+        rate: Callable[[], "tuple[int, float] | None"] | None = None,
+        quota_floor: int = QUOTA_FLOOR,
+        clock: Callable[[], float] = time.time,
     ) -> None:
         self.store = store
         self.interval_s = float(interval_s)
         client = GitHubClient()
         self.fetch: Fetch = fetch or client.get
+        # The token's REST quota as the last response gave it (`GitHubClient.rate`).
+        self.rate: Callable[[], tuple[int, float] | None] = rate or ((lambda: None) if fetch else (lambda: client.rate))
+        self.quota_floor = int(quota_floor)
+        self.clock = clock
         # Decided once at start: without a token this monitor never polls (restart it after logging in).
         self.credentials_error: str | None = (credentials or ((lambda: None) if fetch else client.credentials_error))()
         self.check_interval_s = 30.0  # how often the monitor calls poll_once; set by TeamMonitor.run
@@ -559,6 +587,28 @@ class GitHubWatcher:
                                        subject=result, body=f"{result}\n{url}", run_watch_id=w["id"])
         return [mail] if mail else []
 
+    def quota(self) -> tuple[int, float] | None:
+        """(calls left, reset) of the token's REST quota while it is below the floor and resets
+        later; None otherwise (also before the first response)."""
+        rate = self.rate()
+        if rate is None:
+            return None
+        remaining, reset = rate
+        return rate if remaining < self.quota_floor and reset > self.clock() else None
+
+    def interval_now(self) -> float | None:
+        """Seconds between polls of a watch now; None: paused until the quota resets. Below the
+        floor the interval grows as the calls left shrink (`interval * floor / left`), never
+        past the reset, after which the full quota is back."""
+        low = self.quota()
+        if low is None:
+            return self.interval_s
+        remaining, reset = low
+        if remaining <= 0:
+            return None
+        stretched = self.interval_s * self.quota_floor / remaining
+        return max(self.interval_s, min(stretched, reset - self.clock()))
+
     def poll_once(self) -> tuple[list[dict[str, Any]], list[str]]:
         """(messages sent, errors). Errors leave the watch to the next interval."""
         sent: list[dict[str, Any]] = []
@@ -566,11 +616,16 @@ class GitHubWatcher:
         self._report()
         if self.credentials_error:
             return sent, errors
+        interval = self.interval_now()
+        if interval is None:
+            return sent, errors
         # A watch due within half a monitor check counts as due now; otherwise timing jitter
         # would often push it to the next check and double the interval.
-        due_s = max(0.0, self.interval_s - self.check_interval_s / 2)
+        due_s = max(0.0, interval - self.check_interval_s / 2)
         for kind, poll in (("pr", self._poll_watch), ("run", self._poll_run)):
             for w in self.store.claim_github_watches(kind=kind, interval_s=due_s):
+                if self.interval_now() is None:
+                    return sent, errors  # the quota ran out: the rest waits for the reset
                 try:
                     sent.extend(poll(w))
                 except StoreBusy:
