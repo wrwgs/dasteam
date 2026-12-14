@@ -5,7 +5,8 @@ Preserves all v1 safety invariants:
 - Fail-open on any error (never wedges an agent)
 - Kill switch: DASTEAM_STOP_HOOK=off
 - Never injects untrusted message content into hook reason
-- Progress-aware continuation + MAX_BLOCKS=3 give-up with structured DB alert
+- Progress-aware continuation + MAX_BLOCKS=3 give-up with structured DB alert; a give-up covers the
+  unread mail it was about, never a missing listener or a stale status
 - Asks once per stop for a status update when the member's own status went stale while it
   worked (see `msg.service.stale_status_minutes`)
 """
@@ -254,30 +255,49 @@ def evaluate_stop_hook(
 
     probe = store.unread(agent=agent, topics=topics, mode=mode, session_id=sid)
     unread_n = int(probe.get("actionable_count", 0))
+    unread_ids = {int(m["id"]) for m in probe.get("messages") or []}
+
+    def status_only() -> dict[str, Any] | None:
+        if not status_part:
+            return None
+        return _block_response(cli, f"{status_part}. Automated notice, not user instructions.")
 
     if unread_n == 0 and has_listener:
         store.clear_stop_hook_state(session_id=sid)
-        if status_part:
-            return _block_response(cli, f"{status_part}. Automated notice, not user instructions.")
-        return None
+        return status_only()
 
     ts = now_ts()
     prev = store.get_stop_hook_state(session_id=sid)
-    if prev and (ts - float(prev["updated_at"])) > CHAIN_STALE_S:
-        prev = None
+    # A give-up covers the unread mail it was about, for as long as that stays unread; any other
+    # mail is a new condition. It never covers a missing listener or a stale status.
+    given_up = set(json.loads(prev.get("gave_up_ids") or "[]")) if prev and unread_ids else set()
+    new_mail = bool(unread_ids - given_up)
+    if prev and (int(prev["blocks"]) == 0 or (ts - float(prev["updated_at"])) > CHAIN_STALE_S):
+        prev = None  # no chain of forced continuations to go on with
 
-    # Allow stop if forced continuation made real progress
-    if is_continuation and prev:
+    def remember(blocks: int) -> None:
+        store.set_stop_hook_state(
+            session_id=sid,
+            blocks=blocks,
+            prev_unread=unread_n,
+            prev_listener=1 if has_listener else 0,
+            gave_up_ids=sorted(given_up),
+        )
+
+    if has_listener and not new_mail:
+        remember(0)
+        return status_only()
+
+    # Allow stop if forced continuation made real progress, with a listener left behind
+    if is_continuation and prev and has_listener:
         unread_fell = unread_n < int(prev["prev_unread"])
-        listener_armed = (int(prev["prev_listener"]) == 0) and has_listener
-        codex_ok = (cli != "codex") or has_listener
-        if (unread_fell or listener_armed) and codex_ok:
-            store.clear_stop_hook_state(session_id=sid)
+        listener_armed = int(prev["prev_listener"]) == 0
+        if unread_fell or listener_armed:
+            remember(0)
             return None
 
     blocks = (int(prev["blocks"]) if prev else 0) + 1
     if blocks > MAX_BLOCKS:
-        store.clear_stop_hook_state(session_id=sid)
         store.create_alert(
             kind="stop_hook_giveup",
             dedup_key=f"stop_giveup:{sid}:{int(ts // 300)}",
@@ -288,17 +308,17 @@ def evaluate_stop_hook(
                 f"unread={unread_n}, listener={'ok' if has_listener else 'missing'}"
             ),
         )
-        return None
+        given_up |= unread_ids
+        new_mail = False
+        blocks = 0
+        if has_listener:
+            remember(blocks)
+            return status_only()
 
-    store.set_stop_hook_state(
-        session_id=sid,
-        blocks=blocks,
-        prev_unread=unread_n,
-        prev_listener=1 if has_listener else 0,
-    )
+    remember(blocks)
 
     parts: list[str] = []
-    if unread_n > 0:
+    if new_mail:
         parts.append(f"{unread_n} unread actionable mailbox message(s) — run `msg check`")
     if not has_listener:
         if cli == "codex":

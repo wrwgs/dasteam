@@ -12,11 +12,11 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..config import DasteamConfig
 from ..store.client import RemoteStore
-from ..store.db import LocalStore
+from ..store.db import LocalStore, classify_peer_listeners
 from ..platform.local_guard import LocalServerGuard
 from ..util import StoreBusy, fmt_age, fmt_ts, now_ts, validate_topic
 
@@ -161,9 +161,6 @@ def _guard_local(guard: LocalServerGuard) -> None:
         pass
 
 
-_MODE_RANK = {"direct": 0, "manager": 1, "all": 2}
-
-
 def _stdout_pipe_closed() -> bool:
     """True when stdout is a pipe (FIFO) whose read end is closed so no caller can read output."""
     if not hasattr(select, "poll"):
@@ -206,47 +203,70 @@ def _db_wal_stamp(store: Any) -> tuple[int, int, int, int] | None:
     return (d_m, d_s, w_m, w_s)
 
 
-def _classify_peer_listeners(
-    live: list[dict[str, Any]],
+def _queue_behind(
+    store: LocalStore | RemoteStore,
     *,
-    listener_id: str,
-    session_id: str | None,
-    mode: str,
+    agent: str,
     topics: list[str],
-    allow_newer_covering: bool = False,
-) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    """Classify other live listeners of this session/agent.
-
-    Returns `(covering_listener, narrower_listeners)`:
-    - `covering_listener`: the oldest live listener that already covers `mode` and `topics`
-      (strictly older than `listener_id`, or any covering listener when `allow_newer_covering=True`).
-    - `narrower_listeners`: live listeners strictly narrower than `(mode, topics)` to supersede.
-    """
-    same_sess = [l for l in live if l.get("session_id") in (session_id, None, "")] if session_id else live
-    mine = next((float(l.get("started_at") or 0.0) for l in same_sess if l["listener_id"] == listener_id), float("inf"))
-    my_rank = _MODE_RANK.get(mode, 0)
-    my_topics = set(topics)
-
-    covering: list[dict[str, Any]] = []
-    narrower: list[dict[str, Any]] = []
-    for l in same_sess:
-        if l["listener_id"] == listener_id:
-            continue
-        l_rank = _MODE_RANK.get(str(l.get("mode") or "direct"), 0)
-        l_topics = set(l.get("topics") or [])
-        covers_me = l_rank >= my_rank and my_topics <= l_topics
-        if covers_me:
-            if allow_newer_covering or (float(l.get("started_at") or 0.0), l["listener_id"]) < (mine, listener_id):
-                covering.append(l)
-        elif my_rank >= l_rank and l_topics <= my_topics:
-            narrower.append(l)
-
-    oldest = (
-        min(covering, key=lambda l: (float(l.get("started_at") or 0.0), l["listener_id"]))
-        if covering
-        else None
-    )
-    return oldest, narrower
+    mode: str,
+    session_id: str | None,
+    listener_id: str,
+    host: str,
+    pid: int,
+    init_ppid: int,
+    stopped: Callable[[], bool],
+    start_mono: float,
+    timeout_s: float,
+    heartbeat_interval_s: float,
+    poll_interval_s: float,
+) -> tuple[dict[str, Any] | None, tuple[int, dict[str, Any]] | None]:
+    """Wait without consuming mail until no live listener covers this wait, then claim the
+    listener (atomically, see `claim_listener`). Returns `(claim, None)`, or `(None, (exit code,
+    result))` when the wait ends first: the timeout (2), an orphaned process or a removed session
+    (3), the queue taken by another waiter (4), a signal (130). Wakes like the wait for mail: the
+    store is read when it changed (a released listener changes it), and at the heartbeat interval,
+    which also finds a listener that died without releasing and keeps the queue place alive."""
+    sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
+    joined = sess is not None and sess.get("state") == "active"
+    last_beat = time.monotonic()
+    last_stamp: tuple[int, int, int, int] | None = None
+    while not stopped():
+        try:
+            if _is_orphaned(init_ppid):
+                return None, (3, {"messages": [], "passive_pending": 0, "orphaned": True})
+            now = time.monotonic()
+            if timeout_s > 0 and now - start_mono >= timeout_s:
+                return None, (2, {"messages": [], "passive_pending": 0})
+            beat = now - last_beat >= heartbeat_interval_s
+            stamp = _db_wal_stamp(store)
+            if beat or stamp is None or stamp != last_stamp:
+                last_stamp = stamp
+                covering, _ = classify_peer_listeners(
+                    store.active_listeners(agent=agent), listener_id=listener_id, session_id=session_id,
+                    mode=mode, topics=topics, allow_newer_covering=True,
+                )
+                if covering is None or beat:
+                    claim = store.claim_listener(
+                        listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+                        session_id=session_id, host=host, pid=pid, require_session=joined,
+                    )
+                    if claim["status"] == "claimed":
+                        return claim, None
+                    if claim["status"] == "gone":
+                        return None, (3, {"messages": [], "passive_pending": 0, "deregistered": True})
+                    if claim["status"] == "full":
+                        return None, (4, {"messages": [], "passive_pending": 0, "listener": claim["listener"],
+                                          "queue_full": True})
+                    last_beat = now
+            rem = timeout_s - (time.monotonic() - start_mono) if timeout_s > 0 else float("inf")
+            if isinstance(store, RemoteStore):
+                for _ev in store.stream_events(timeout=max(0.5, min(heartbeat_interval_s, rem))):
+                    break
+            else:
+                time.sleep(max(0.0, min(poll_interval_s, rem)))
+        except StoreBusy:
+            time.sleep(poll_interval_s)  # transient: the store stayed locked past its busy timeout
+    return None, (130, {"messages": [], "passive_pending": 0})
 
 
 def wait_for_mail(
@@ -264,12 +284,19 @@ def wait_for_mail(
     heartbeat_interval_s: float = 20.0,
     guard_interval_s: float = 60.0,
     poll_interval_s: float = 1.0,
+    on_queued: Callable[[dict[str, Any]], None] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Wait indefinitely (or until timeout_s) for actionable mail with in-process heartbeats and burst coalescing.
 
+    A member has one listener. When a live listener already covers this wait, it queues behind it
+    (`on_queued` is called once with that listener) without consuming mail, and becomes the
+    listener the moment the live one is gone; `timeout_s` counts the time queued. Only one wait
+    may queue.
+
     Returns (exit_code, result_dict): exit 0 on mail arrival, 2 on timeout, 3 once the session
     was removed (a deregistered sub-agent) or the listener was orphaned, 4 at once when the
-    session already has a covering live listener (`result["listener"]`: that one), 130 on signal.
+    session has a covering live listener and another wait is already queued behind it (`result["listener"]`:
+    the live one, `result["queue_full"]`), or when this listener was superseded by a covering one, 130 on signal.
     """
     deb = config.wait_debounce_s if debounce_s is None else float(debounce_s)
     max_deb = config.wait_max_debounce_s if max_debounce_s is None else float(max_debounce_s)
@@ -294,37 +321,39 @@ def wait_for_mail(
     except ValueError:
         pass  # non-main thread (e.g., unit tests)
 
-    store.register_listener(
-        listener_id=listener_id,
-        agent=agent,
-        topics=topics,
-        mode=mode,
-        session_id=session_id,
-        host=my_host,
-        pid=my_pid,
-    )
-
-    start_mono = time.monotonic()
+    start_mono = time.monotonic()  # the timeout counts the time queued behind another listener
     last_hb = start_mono
     last_guard = start_mono
     first_seen_at: float | None = None
     last_seen_count = 0
     last_change_at: float | None = None
     last_db_stamp: tuple[int, int, int, int] | None = None
+    queued = False
 
     try:
         # One listener per session (also matching session-less `--as` listeners for the same agent):
-        # keep an older covering listener; supersede narrower listeners (e.g., direct -> manager/all).
-        covering, narrower = _classify_peer_listeners(
-            store.active_listeners(agent=agent),
-            listener_id=listener_id,
-            session_id=session_id,
-            mode=mode,
-            topics=topics,
+        # a covering live listener keeps it and this wait queues behind it (see `claim_listener`);
+        # narrower listeners are superseded (e.g., direct -> manager/all).
+        claim = store.claim_listener(
+            listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+            session_id=session_id, host=my_host, pid=my_pid,
         )
-        if covering is not None:
-            return 4, {"messages": [], "passive_pending": 0, "listener": covering}
-        for l in narrower:
+        if claim["status"] == "full":
+            return 4, {"messages": [], "passive_pending": 0, "listener": claim["listener"], "queue_full": True}
+        if claim["status"] == "queued":
+            queued = True
+            if on_queued is not None:
+                on_queued(claim["listener"])
+            claim, early = _queue_behind(
+                store, agent=agent, topics=topics, mode=mode, session_id=session_id,
+                listener_id=listener_id, host=my_host, pid=my_pid, init_ppid=init_ppid,
+                stopped=lambda: stop_flag, start_mono=start_mono, timeout_s=timeout_s,
+                heartbeat_interval_s=heartbeat_interval_s, poll_interval_s=poll_interval_s,
+            )
+            if early is not None:
+                return early
+            last_hb = time.monotonic()
+        for l in claim["narrower"]:
             if l.get("host") == my_host and l.get("pid") and int(l["pid"]) != my_pid:
                 try:
                     os.kill(int(l["pid"]), signal.SIGTERM)
@@ -353,7 +382,7 @@ def wait_for_mail(
                         sess = store.get_session(session_id=session_id) if session_id else store.get_session(agent=agent)
                         if sess is None or sess.get("state") != "active":
                             return 3, {"messages": [], "passive_pending": 0, "deregistered": True}
-                        sup, _ = _classify_peer_listeners(
+                        sup, _ = classify_peer_listeners(
                             store.active_listeners(agent=agent),
                             listener_id=listener_id,
                             session_id=session_id,
@@ -444,6 +473,11 @@ def wait_for_mail(
             store.unregister_listener(listener_id=listener_id)
         except Exception:
             pass
+        if queued:
+            try:
+                store.release_listener_waiter(waiter_id=listener_id)
+            except Exception:
+                pass
         try:
             signal.signal(signal.SIGTERM, prev_sigterm)
             signal.signal(signal.SIGINT, prev_sigint)

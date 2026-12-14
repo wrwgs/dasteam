@@ -18,6 +18,7 @@ You are low-traffic (`[quiet]` in `msg who`): `msg send` refuses you `note` mail
 | A merge or ready decision | Queue failures and alerts: the member they concern |
 | Anything the owner must decide | |
 | A request to approve an exclusive or `high` queue job | |
+| `listener_dead` of a manager (`block` from the monitor): it cannot act on it; get it to re-arm, or tell the owner | |
 
 One mail per item, with the diff and the question.
 

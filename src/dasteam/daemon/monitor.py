@@ -15,7 +15,7 @@ from ..config import DasteamConfig
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
-from ..util import StoreBusy, UsageError, fmt_age, fmt_ts, now_ts
+from ..util import StoreBusy, UsageError, fmt_age, fmt_ts, now_ts, owner_name
 from .github import GitHubWatcher
 
 
@@ -201,16 +201,48 @@ class TeamMonitor:
                                         items=items)
         if alert.get("deduplicated"):
             return alert
-        self._notify(kind, detail, teams, owner=owner)
+        self._notify(kind, detail, teams, owner=owner, agent=agent)
         return alert
 
+    def _manager_name(self, key: str) -> str | None:
+        """The name of member `key` if it is a manager, else None."""
+        return next((str(r["agent"]) for r in self.store.who(topic=None, include_all=False)
+                     if r["agent_key"] == key and r.get("role") == "manager"), None)
+
+    def _notify_about_manager(self, label: str, detail: str, teams: list[str], manager: str) -> None:
+        """Mail about manager `manager` (its name) who has no listener, so cannot act on it: in
+        each of its teams to the architects, or without one to the owner (`[web] as`), with kind
+        `block`, which reaches a low-traffic member; the team's other managers get it as any alert.
+        A team with nobody else to tell mails the manager, who reads it when it listens again."""
+        try:
+            owner = owner_name(self.config.web["as"]) if self.config.web.get("as") else None
+        except UsageError:
+            owner = None  # `ui_settings` reports the bad value when the dashboard starts
+        for team in teams:
+            def others(names: list[str]) -> list[str]:
+                return [n for n in names if n.lower() != manager.lower()]
+
+            above = others(self.store.team_architects(topic=team)) or others([owner] if owner else [])
+            peers = others(self.store.route_recipients(topic=team, agents=[], managers=True)["to"])
+            sent = self._send_alert(team, above, label, detail, mail_kind="block")
+            sent |= self._send_alert(team, peers, label, detail)
+            if not sent:
+                print(f"dasteam monitor: manager {manager} of {team} has no listener, the team has no architect and "
+                      f"[web] as names no owner: {detail[:160]}", file=sys.stderr, flush=True)
+                self._send_alert(team, [manager], label, detail)
+
     def _notify(self, kind: str, detail: str, teams: list[str], *, owner: str | None = None,
-                subject_kind: str | None = None) -> None:
+                agent: str | None = None, subject_kind: str | None = None) -> None:
         """Mail an alert to its `owner` in each team (or the owner's stand-in, see
         `route_recipients`), else to each team's managers; without teams, the managers of every
-        active team; when none of them is there, the monitor's own manager."""
+        active team; when none of them is there, the monitor's own manager. `agent`: who the alert
+        is about; a manager without a listener is reported above itself."""
         live = False
         label = subject_kind or kind
+        manager = self._manager_name(agent) if kind == "listener_dead" and agent and teams else None
+        if manager:
+            self._notify_about_manager(label, detail, teams, manager)
+            return
         owner = owner if teams else None  # a machine-wide alert has no team to find its owner in
         for team in teams or self._active_teams():
             route = self.store.route_recipients(topic=team, agents=[owner] if owner else [], managers=not owner)
@@ -243,7 +275,7 @@ class TeamMonitor:
                 f"-- dismiss it on the dashboard or with `dasteam alerts --resolve {a['id']}` once handled"
             )
             self._notify(a["kind"], detail, [a["topic"]] if a.get("topic") else [],
-                         subject_kind=f"{a['kind']} escalated")
+                         agent=a.get("agent"), subject_kind=f"{a['kind']} escalated")
 
     def _active_teams(self) -> list[str]:
         """Teams with a member who has not left or retired (a finished team has none)."""
@@ -252,7 +284,7 @@ class TeamMonitor:
             if r["state"] not in ("done", "retired") for t in (r.get("topics") or [])
         })
 
-    def _send_alert(self, topic: str, to: list[str], kind: str, detail: str) -> bool:
+    def _send_alert(self, topic: str, to: list[str], kind: str, detail: str, *, mail_kind: str = "alert") -> bool:
         if not to:
             return False
         try:
@@ -260,7 +292,7 @@ class TeamMonitor:
                 topic=topic,
                 sender="dasteam.monitor",
                 to=to,
-                kind="alert",
+                kind=mail_kind,
                 priority="urgent",
                 subject=f"[monitor:{kind}] {detail[:100]}",
                 body=detail,

@@ -29,7 +29,7 @@ from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError, fmt_ts, validate_agent
+from ..util import StoreBusy, UsageError, fmt_ts, owner_name, validate_agent
 from .snapshot import collect, parse_pr_links
 
 PING_S = 15.0
@@ -85,14 +85,9 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         bad("pr_links", "github, graphite, or a table of repository = github | graphite")
     if web.get("as"):
         try:
-            _, name = validate_agent(str(web["as"]))
+            ui["as"] = owner_name(web["as"])
         except UsageError as e:
             bad("as", str(e))
-        else:
-            if "." in name:
-                bad("as", "a member name, not a sub-agent's (no '.')")
-            else:
-                ui["as"] = name
     if "layout" in web:
         raw = web["layout"]
         if not isinstance(raw, dict) or not all(isinstance(v, list) for v in raw.values()):
