@@ -14,7 +14,9 @@ from ..daemon.github import pr_display_state, pr_url
 from ..msg.service import down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
 from ..queue import blocked
+from ..queue.eventlog import shadow_log_path
 from ..queue.scheduler import effective_prio
+from ..queue.shadow import ShadowScore
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import fmt_ts, now_ts
@@ -66,6 +68,22 @@ def _add_delivered(acc: dict[str, Any] | None, last_tick: dict[str, Any], now: f
         return {"window_s": window_s, "rated_s": rated, "unrated_s": unrated}
     return {"window_s": acc["window_s"] if acc["window_s"] == window_s else None,
             "rated_s": acc["rated_s"] + rated, "unrated_s": acc["unrated_s"] + unrated}
+
+
+# The shadow log's scores of each queue, kept between snapshots of a long-running view (the
+# dashboard, `dasteam top`) so a refresh reads only what was appended (see `ShadowScore`).
+_SCORES: dict[str, ShadowScore] = {}
+
+
+def model_accuracy(config: DasteamConfig, queue_name: str, now: float) -> dict[str, Any] | None:
+    """The model's accuracy from the queue's shadow log (`shadow.summarize`), None while it has
+    scored nothing in the last day."""
+    path = shadow_log_path(config.logs_dir, queue_name)
+    score = _SCORES.get(str(path))
+    if score is None:
+        score = _SCORES[str(path)] = ShadowScore(path)
+    summary = score.summary(now)
+    return summary if any(summary.values()) else None
 
 
 def mem_used_gib(m: HostMetrics) -> float:
@@ -233,6 +251,7 @@ def collect(
     local_shards_gib: float | None = None
     workers: list[dict[str, Any]] = []
     delivered: dict[str, Any] | None = None
+    model: dict[str, Any] | None = None
     qnames = {str(j.get("queue") or "default") for j in jobs}
     qnames.add(queue_name or "default")
     for qn in sorted(qnames):
@@ -255,8 +274,12 @@ def collect(
                 if isinstance(wst, dict):
                     workers.append({"name": str(wname), "queue": qn, **wst, "local": False})
             delivered = _add_delivered(delivered, lt, now)
+            if qn == (queue_name or "default") and isinstance(lt.get("model"), dict):
+                model = dict(lt["model"])
         except Exception:
             pass
+    if model is not None:
+        model["accuracy"] = model_accuracy(config, queue_name or "default", now)
     # Local servers as reported by every container's guards (listeners and the dispatcher).
     try:
         local_gib = sum(
@@ -327,6 +350,7 @@ def collect(
             "mem": mem,
             "workers": workers,
             "delivered": delivered,
+            "model": model,
         },
         "jobs": [j for *_, j in ranked],
         "prs": pr_groups(watches, config.web.get("pr_links", "github")),

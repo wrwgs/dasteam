@@ -114,6 +114,12 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wtag { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 5px; vertical-align: baseline; white-space: nowrap; }
 .workersbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--hover) 55%, transparent); }
 .workersbar[hidden] { display: none; }
+.modelbar { padding: 4px 12px; border-bottom: 1px solid var(--line); font-size: 12px; }
+.modelbar[hidden] { display: none; }
+.modelbar .mhead { cursor: pointer; }
+.modelbar table { border-collapse: collapse; margin-top: 4px; }
+.modelbar th, .modelbar td { padding: 1px 8px 1px 0; text-align: right; white-space: nowrap; }
+.modelbar th:first-child, .modelbar td:first-child { text-align: left; }
 .wchip { display: inline-flex; gap: 5px; align-items: baseline; font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--chip); border-radius: 5px; padding: 1px 6px; }
 .wchip .wn { color: var(--accent); font-weight: 600; }
 .wchip .wbp { color: var(--yellow); }
@@ -526,7 +532,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
     <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="tasks"></div></section>
   </div>
   <div class="col" id="area-right">
-    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></section>
+    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="workersbar" id="qworkers" hidden></div><div class="modelbar" id="qmodel" hidden></div><div class="body" id="jobs"></div></section>
     <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="alerts"></div></section>
     <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="messages"></div></section>
   </div>
@@ -539,7 +545,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 const HIST = 180;
 let LIST_MAX = 20;  // messages shown, after filtering: [web] list_max
 const more = n => n > 0 ? el("div", { class: "more faint", text: `+${n} more` }) : null;
-const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0 };
+const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0, modelOpen: false };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -641,6 +647,39 @@ const inTopic = topic => !ui.topic || topic === ui.topic;
 const rosterInTopic = r => !ui.topic || (r.topics || []).includes(ui.topic);
 function replace(id, ...nodes) { document.getElementById(id).replaceChildren(...nodes.flat().filter(n => n != null)); }
 function setText(id, t) { document.getElementById(id).textContent = t; }
+
+// The learned model beside the default predictor, scored from the shadow log: per metric the
+// median absolute error and the share of outcomes at or below the high prediction (the model's
+// 0.9 quantile), model | default, over the last hour and day, for all machines and each one.
+const MODEL_METRICS = [["mem", "memory", v => v.toFixed(2) + "G"], ["cpu", "CPU", v => v.toFixed(2) + "c"],
+  ["rem", "remaining", v => v.toFixed(0) + "s"]];
+function renderModel(s) {
+  const m = s.queue.model, box = document.getElementById("qmodel");
+  box.hidden = !(m && m.accuracy);
+  if (box.hidden) return replace("qmodel");
+  const acc = m.accuracy, pct = v => (100 * v).toFixed(0) + "%";
+  const weights = m.steps != null ? `${m.steps.toLocaleString("en-US")} steps, written ${age(s.t - m.written_at)} ago` : (m.reason || "no weights");
+  const head = ["hour", "day"].map(w => acc[w] && acc[w].all
+    ? `${w}: ${acc[w].all.n} runs · ` + MODEL_METRICS.map(([k, n, f]) =>
+        `${n} ${f(acc[w].all.model[k].median)}|${f(acc[w].all.default[k].median)} ≤hi ${pct(acc[w].all.model[k].cov)}|${pct(acc[w].all.default[k].cov)}`).join(" · ")
+    : null).filter(x => x).join("  ·  ");
+  const kids = [el("div", { class: "mhead", onclick: () => { ui.modelOpen = !ui.modelOpen; render(); },
+    title: "model | default: median absolute error; ≤hi: share of outcomes at or below the high prediction (should be near 90% for the model). Click for each machine.",
+    text: `${ui.modelOpen ? "▾" : "▸"} model (${m.per_machine ? "per machine" : "machine-generic"}; ${weights}); predictor in force: ${m.predictor} · ${head}` })];
+  if (ui.modelOpen) {
+    const rows = [el("tr", {}, el("th", { text: "machine" }), el("th", { text: "window" }), el("th", { text: "runs" }),
+      ...MODEL_METRICS.flatMap(([, n]) => [el("th", { text: `${n} error` }), el("th", { text: "≤hi" })]))];
+    for (const w of ["hour", "day"]) {
+      for (const [g, r] of Object.entries(acc[w] || {})) {
+        rows.push(el("tr", {}, el("td", { text: g }), el("td", { text: w }), el("td", { text: String(r.n) }),
+          ...MODEL_METRICS.flatMap(([k, , f]) => [el("td", { text: `${f(r.model[k].median)} | ${f(r.default[k].median)}` }),
+            el("td", { text: `${pct(r.model[k].cov)} | ${pct(r.default[k].cov)}` })])));
+      }
+    }
+    kids.push(el("table", {}, ...rows));
+  }
+  replace("qmodel", ...kids);
+}
 
 // Hover cards (desktop) / tap cards (touch). An entry built with `card: [key, fn]` shows fn()'s
 // nodes (or a promise of them); the card follows the entry with the same key on redraws.
@@ -837,6 +876,7 @@ function renderJobs(s) {
   } else {
     replace("qworkers");
   }
+  renderModel(s);
   if (!jobs.length) return replace("jobs", el("div", { class: "empty", text: "no active jobs" }));
   const rows = [];
   for (const j of jobs) {

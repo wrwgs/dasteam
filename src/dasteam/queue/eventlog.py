@@ -71,6 +71,8 @@ from typing import Any
 
 ROTATE_BYTES = 64 * 1024 * 1024
 SERIES_ROTATE_BYTES = 256 * 1024 * 1024
+TRAIN_ROTATE_BYTES = 4 * 1024 * 1024
+SHADOW_ROTATE_BYTES = 32 * 1024 * 1024
 
 
 class LogArchive:
@@ -218,3 +220,39 @@ class QueueSeriesLog(_JsonlLog):
     def run(self, t: float, **fields: Any) -> dict[str, Any]:
         """One finished run (see the module docstring for its fields); returns the line's record."""
         return self._append({"t": round(t, 3), **fields})
+
+
+class QueueTrainLog(_JsonlLog):
+    """The trainer's log `<logs>/queue-<name>-train.jsonl` (written by `queue train-init` and
+    `queue train-serve`, never by the dispatcher): `t`, `phase` (`init`, `online`), and the loss
+    over time: `epoch` (init), `runs` and `steps` so far, `loss` (mean quantile loss of the runs
+    since the previous line); a `phase` line with `event` marks a start, an end and its counts.
+    Rotated at TRAIN_ROTATE_BYTES, one previous file kept, no archive."""
+
+    def __init__(self, logs_dir: Path, queue_name: str) -> None:
+        super().__init__(logs_dir / f"queue-{queue_name}-train.jsonl")
+
+    def _rotate_bytes(self) -> int:
+        return TRAIN_ROTATE_BYTES
+
+    def line(self, t: float, **fields: Any) -> dict[str, Any]:
+        return self._append({"t": round(t, 3), **fields})
+
+
+class QueueShadowLog(_JsonlLog):
+    """The shadow log `<logs>/queue-<name>-shadow.jsonl` (`shadow.py`): per shard run that ended,
+    the model's and the default predictor's predictions made at its start next to its outcome.
+    Rotated at SHADOW_ROTATE_BYTES, one previous file kept, no archive."""
+
+    def __init__(self, logs_dir: Path, queue_name: str) -> None:
+        super().__init__(shadow_log_path(logs_dir, queue_name))
+
+    def _rotate_bytes(self) -> int:
+        return SHADOW_ROTATE_BYTES
+
+    def line(self, t: float, **fields: Any) -> dict[str, Any]:
+        return self._append({"t": round(t, 3), **fields})
+
+
+def shadow_log_path(logs_dir: Path, queue_name: str) -> Path:
+    return logs_dir / f"queue-{queue_name}-shadow.jsonl"

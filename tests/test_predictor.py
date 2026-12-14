@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from dasteam.config import QueueConfig, load_config
+from dasteam.config import QueueConfig, exclusion_text, load_config
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.predictor import DefaultPredictor, PredictorSwitch, ShardQuery, ShardNeed, weights_path
 from dasteam.queue.scheduler import Accounts, History, RunningShardView, plan
@@ -69,6 +69,18 @@ class TestPredictorSwitch(unittest.TestCase):
             self.assertEqual(cfg.queue_config("qm").predictor, "model")
             self.assertEqual(cfg.queue_config("qd").predictor, "default")
             self.assertEqual(cfg.queue_config("unnamed").predictor, "default")
+            self.assertFalse(cfg.queue_config("qm").predictor_per_machine)
+            self.assertEqual(cfg.queue_config("qm").train_exclude, {})
+            (home / "config.toml").write_text('[queues.qm]\npredictor_per_machine = true\n'
+                                              'train_exclude = { moderato = "before 2026-12-13T01:03:22-08:00", mac2 = "all" }\n')
+            qm = load_config(home=home, allow_unsafe_fs=True).queue_config("qm")
+            self.assertTrue(qm.predictor_per_machine)
+            self.assertEqual(qm.train_exclude, {"moderato": 1797152602.0, "mac2": None})
+            self.assertEqual(exclusion_text(qm.train_exclude), "mac2 all, moderato before 2026-12-13T09:03:22Z")
+            for bad in ('"since 2026-12-13T01:03:22-08:00"', '"before 2026-12-13T01:03:22"', '["moderato"]'):
+                (home / "config.toml").write_text(f'[queues.qm]\ntrain_exclude = {{ moderato = {bad} }}\n')
+                with self.assertRaisesRegex(ValueError, "train_exclude takes"):
+                    load_config(home=home, allow_unsafe_fs=True)
             (home / "config.toml").write_text('[queues.qm]\npredictor = "learned"\n')
             with self.assertRaisesRegex(ValueError, "predictor must be one of default, model"):
                 load_config(home=home, allow_unsafe_fs=True)

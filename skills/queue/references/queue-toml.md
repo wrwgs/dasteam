@@ -125,6 +125,13 @@ max_shard_mem_cap_gib = 24.0
 # predictor = "default"        # "model": the learned model's weights (`queue train-serve`) answer `queue predictor`;
                                # the default applies without valid weights. The scheduler does not use it yet
 # predictor_max_age_s = 86400  # weights written longer ago are stale (the default applies)
+# predictor_per_machine = false # true: the model takes a vector per machine; false: one shared (zero) vector
+# predictor_shadow = false     # true: the dispatcher logs the model's prediction beside the default's and the
+                               # outcome of each shard (<logs>/queue-<name>-shadow.jsonl); deciding nothing
+# train_exclude = { moderato = "before 2026-12-13T01:03:22-08:00" }  # runs the trainer skips: by machine,
+                               # "all" or "before <ISO-8601 time with UTC offset>"
+# train_threads = 2            # PyTorch threads of `queue train-init` / `queue train-serve` (run at the low nice)
+# train_hosts = ["myhost"]     # hosts on which `dasteam_ctrl up` runs the queue's trainer (none by default)
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
                                # memory (with what they run) as `services`; accounting only
 

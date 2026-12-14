@@ -1,0 +1,230 @@
+"""Shadow predictions: the model's roll over a run, and the dispatcher logging the model's and the
+default's predictions next to each outcome, deciding nothing."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import random
+import struct
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from unittest import mock
+
+from dasteam.config import QueueConfig, load_config
+from dasteam.platform.metrics import HostSampler
+from dasteam.queue import cli as queue_cli
+from dasteam.queue.eventlog import QueueShadowLog
+from dasteam.queue.shadow import ShadowScore, accuracy_lines
+from dasteam.tui import top
+from dasteam.tui.snapshot import collect
+from dasteam.queue.dispatcher import Dispatcher
+from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
+from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
+from dasteam.queue.predictor import DefaultPredictor, ShardQuery, weights_path
+from dasteam.queue.scheduler import History
+from dasteam.store.db import LocalStore
+
+TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
+
+
+def _params(dims: Dims, seed: int) -> list[float]:
+    rng = random.Random(seed)
+    return [struct.unpack("<f", struct.pack("<f", rng.uniform(-0.5, 0.5)))[0] for _ in range(dims.param_count)]
+
+
+class TestRoll(unittest.TestCase):
+    def test_roll_is_the_forward_pass_along_the_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "w.bin"
+            # biases high enough that the outputs are positive (expm1 of a clamped 0 says nothing)
+            p = _params(TINY, 8)
+            write_weights(path, TINY, p, written_at=0.0, steps=1)
+            w = ModelWeights(path)
+            try:
+                me, nbs = ("cargo", "build", "-p", "<N>"), [("lake", "build"), ("make",)]
+                got = w.roll(me, "rust", nbs, "allegro", points=4)
+                sets = lambda t: [(me, "rust", t), *[(nb, None, 0.0) for nb in nbs]]  # noqa: E731
+                first = w.predict(sets(0.0), "allegro")[0]
+                self.assertEqual(got[4:6], first[4:6])
+                rows = [w.predict(sets(first[4] * i / 4), "allegro")[0] for i in range(4)]
+                want = (sum(r[0] for r in rows) / 4, max(r[1] for r in rows), sum(r[2] for r in rows) / 4,
+                        sum(r[3] for r in rows) / 4)
+                for a, b in zip(got[:4], want):
+                    self.assertAlmostEqual(a, b, places=12)
+                alone = w.roll(me, None, [], "allegro", points=1)
+                self.assertEqual(alone[4:6], w.predict([(me, None, 0.0)], "allegro")[0][4:6])
+            finally:
+                w.close()
+
+
+class TestShadowLog(unittest.TestCase):
+    def run_two(self, td: str, *, shadow: bool, weights: bool) -> tuple[Path, list[dict], dict, str]:
+        ws = Path(td) / "ws"
+        ws.mkdir()
+        cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+        qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, predictor_shadow=shadow)
+        cfg.queues["testq"] = qcfg
+        if weights:
+            cfg.home.mkdir(parents=True, exist_ok=True)
+            write_weights(weights_path(cfg.home, "testq"), TINY, _params(TINY, 9), written_at=time.time(), steps=11)
+        shards = [{"id": f"s{i}", "kind": "task", "cmd": [sys.executable, "-c", f"import time; time.sleep(1.{i})"],
+                   "cores": 1, "expected_s": 2.0} for i in range(2)]
+        m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": shards}, queue_cfg=qcfg)
+        store = LocalStore(cfg)
+        store.submit_job(job_id="job-shadow", queue_name="testq", who="Alice", team="default", prio="medium",
+                         label="run", manifest=m)
+        err = io.StringIO()
+        disp = Dispatcher(store, cfg, queue_name="testq")
+        with contextlib.redirect_stderr(err):
+            disp._acquire_lock()
+            try:
+                for _ in range(100):
+                    disp.tick()
+                    if store.get_job("job-shadow")["state"] == "done":
+                        break
+                    time.sleep(0.2)
+            finally:
+                disp._release_lock()
+        path = cfg.logs_dir / "queue-testq-shadow.jsonl"
+        lines = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
+        return cfg.home, lines, m, err.getvalue()
+
+    def test_each_outcome_is_logged_next_to_both_predictions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, lines, m, err = self.run_two(td, shadow=True, weights=True)
+            self.assertIn("queue testq: shadow predictions logged", err)
+            self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
+            w = ModelWeights(weights_path(home, "testq"))
+            try:
+                specs = {s["id"]: s for s in m["shards"]}
+                cfg = load_config(home=home, allow_unsafe_fs=True)
+                for x in lines:
+                    self.assertEqual((x["job"], x["attempt"], x["machine"], x["state"], x["steps"]),
+                                     ("job-shadow", 1, cfg.queue_local_name, "done", 11))
+                    self.assertEqual(len(x["actual"]), 4)
+                    self.assertGreater(x["actual"][3], 1.0)  # wall seconds
+                    toks = normalize_cmd_tokens(specs[x["shard"]]["cmd"])
+                    # alone, or beside the other when it started while the other ran
+                    nbs = [normalize_cmd_tokens(specs[o]["cmd"]) for o in specs if o != x["shard"]]
+                    rolls = [[round(v, 4) for v in w.roll(toks, None, n, cfg.queue_local_name)] for n in ([], nbs)]
+                    self.assertIn(x["model"], rolls)
+                    d = DefaultPredictor(History([])).shard_need(ShardQuery(specs[x["shard"]], tuple(toks), 0.0))
+                    self.assertEqual(x["default"], [round(v, 4) for v in (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi,
+                                                                          d.remaining_s, d.remaining_hi_s)])
+            finally:
+                w.close()
+
+    def test_nothing_is_logged_without_weights_or_with_the_switch_off(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, lines, _, err = self.run_two(td, shadow=True, weights=False)
+            self.assertEqual(lines, [])
+            self.assertEqual(err.count("shadow predictions not logged (weights absent"), 1)
+        with tempfile.TemporaryDirectory() as td:
+            _, lines, _, err = self.run_two(td, shadow=False, weights=True)
+            self.assertEqual(lines, [])
+            self.assertNotIn("shadow", err)
+
+
+NOW = 2_000_000.0
+
+
+def shadow_line(log: QueueShadowLog, t: float, machine: str, actual: list[float], model: list[float],
+                default: list[float], state: str = "done") -> None:
+    log.line(t, job="j", shard="s", attempt=1, machine=machine, state=state, steps=5, actual=actual, model=model,
+             default=default)
+
+
+class TestAccuracy(unittest.TestCase):
+    """The model's accuracy from a synthetic shadow log: actual [mem mean, peak, cpu, wall];
+    predictions [mem, mem hi, cpu, cpu hi, rem, rem hi]."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.home = Path(self._td.name)
+        self.logs = self.home / "logs"
+        self.log = QueueShadowLog(self.logs, "qm")
+        m = [2.0, 4.0, 1.0, 2.0, 100.0, 200.0]
+        d = [1.0, 3.0, 2.0, 2.0, 50.0, 50.0]
+        # last hour, allegro: errors of the model's memory 0, 1, 3 -> median 1; the default's 1, 0, 4 -> 1
+        shadow_line(self.log, NOW - 60, "allegro", [2.0, 3.5, 1.0, 100.0], m, d)
+        shadow_line(self.log, NOW - 120, "allegro", [1.0, 5.0, 1.5, 150.0], m, d)
+        shadow_line(self.log, NOW - 180, "allegro", [5.0, 6.0, 3.0, 250.0], m, d)
+        shadow_line(self.log, NOW - 200, "allegro", [9.0, 9.0, 9.0, 9.0], m, d, state="cancelled")  # not scored
+        shadow_line(self.log, NOW - 7200, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # the day only
+        shadow_line(self.log, NOW - 2 * 86400, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # older than a day
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_errors_and_coverage_per_window_and_machine(self) -> None:
+        acc = ShadowScore(self.log.path).summary(NOW)
+        self.assertEqual(list(acc["hour"]), ["all", "allegro"])
+        self.assertEqual(list(acc["day"]), ["all", "allegro", "moderato"])
+        hour = acc["hour"]["all"]
+        self.assertEqual(hour["n"], 3)
+        self.assertEqual(hour["model"]["mem"], {"median": 1.0, "mean": 1.3333, "cov": 0.3333})  # peaks 3.5, 5, 6 vs 4
+        self.assertEqual(hour["default"]["mem"], {"median": 1.0, "mean": 1.6667, "cov": 0.0})
+        self.assertEqual(hour["model"]["cpu"], {"median": 0.5, "mean": 0.8333, "cov": 0.6667})
+        self.assertEqual(hour["default"]["cpu"], {"median": 1.0, "mean": 0.8333, "cov": 0.6667})
+        self.assertEqual(hour["model"]["rem"], {"median": 50.0, "mean": 66.6667, "cov": 0.6667})
+        self.assertEqual(hour["default"]["rem"], {"median": 100.0, "mean": 116.6667, "cov": 0.0})
+        self.assertEqual(acc["day"]["all"]["n"], 4)
+        self.assertEqual(acc["day"]["moderato"]["model"]["mem"], {"median": 0.0, "mean": 0.0, "cov": 1.0})
+        lines = accuracy_lines(acc)
+        self.assertEqual(lines[0], "all: hour 3 runs: mem 1.00|1.00G ≤hi 33|0% · cpu 0.50|1.00c ≤hi 67|67% · "
+                                   "left 50|100s ≤hi 67|0%; day 4 runs: mem 0.50|1.00G ≤hi 50|25% · "
+                                   "cpu 0.25|1.00c ≤hi 75|75% · left 25|75s ≤hi 75|0%")
+        self.assertTrue(lines[2].startswith("moderato: day 1 runs: mem 0.00|1.00G"))
+
+    def test_reads_only_what_was_appended_through_a_rotation(self) -> None:
+        score = ShadowScore(self.log.path)
+        self.assertEqual(score.summary(NOW)["hour"]["all"]["n"], 3)
+        m = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        shadow_line(self.log, NOW - 10, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        self.assertEqual(score.summary(NOW + 1)["hour"]["all"]["n"], 3)  # recomputed at most once a minute
+        self.assertEqual(score.summary(NOW + 1, max_age_s=0)["hour"]["all"]["n"], 4)
+        shadow_line(self.log, NOW - 5, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        os.replace(self.log.path, self.log.path.with_name(self.log.path.name + ".1"))  # as a rotation does
+        shadow_line(self.log, NOW - 1, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        self.assertEqual(score.summary(NOW + 2, max_age_s=0)["hour"]["all"]["n"], 6)
+        self.assertEqual(ShadowScore(self.log.path).summary(NOW + 2)["hour"]["all"]["n"], 6)  # a fresh reader agrees
+        later = score.summary(NOW + 3661)  # the windows move on without new lines
+        self.assertEqual((later["hour"], later["day"]["all"]["n"]), ({}, 7))
+
+    def test_shown_by_queue_predictor_the_dashboard_and_top(self) -> None:
+        (self.home / "config.toml").write_text('[queues.qm]\npredictor_shadow = true\n')
+        out = io.StringIO()
+        with mock.patch("dasteam.queue.cli.now_ts", return_value=NOW), contextlib.redirect_stdout(out):
+            self.assertEqual(queue_cli.run_cli(["--home", str(self.home), "--queue", "qm", "predictor"]), 0)
+        text = out.getvalue().splitlines()
+        self.assertEqual(text[0], "queue qm: predictor default")
+        self.assertIn("model (machine-generic; weights absent", text[1])
+        self.assertTrue(text[2].strip().startswith("all: hour 3 runs: mem 1.00|1.00G"))
+        self.assertTrue(text[4].strip().startswith("moderato: day 1 runs"))
+
+        cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        store = LocalStore(cfg)
+        try:
+            store.set_queue_meta("qm", "last_tick", {"t": NOW, "model": {"predictor": "default", "per_machine": False,
+                                                                          "shadow": True, "steps": 1467, "written_at": NOW - 180}})
+            with mock.patch("dasteam.tui.snapshot.now_ts", return_value=NOW):
+                snap = collect(store, cfg, HostSampler(), queue_name="qm")
+        finally:
+            store.close()
+        model = snap["queue"]["model"]
+        self.assertEqual((model["steps"], model["accuracy"]["hour"]["all"]["n"]), (1467, 3))
+        self.assertEqual(top._model_text(model, NOW, 200),
+                         "  model: default · weights generic 1,467 steps 3m · last hour 3 runs: mem 1.00|1.00G ≤hi 33|0% · "
+                         "cpu 0.50|1.00c ≤hi 67|67% · left 50|100s ≤hi 67|0%")
+        self.assertIsNone(top._model_text({**model, "accuracy": None}, NOW, 200))
+
+
+if __name__ == "__main__":
+    unittest.main()

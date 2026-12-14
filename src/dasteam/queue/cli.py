@@ -24,7 +24,9 @@ from . import blocked, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, normalize_cmd_tokens, single_shard_manifest, validate_manifest
+from .eventlog import shadow_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
+from .shadow import ShadowScore, accuracy_lines
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
 from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines
@@ -794,6 +796,14 @@ def build_parser() -> StrictQueueParser:
     sub.add_parser("predictor", help="the queue's predictor in force, and what it predicts for the running shards")
     pts = sub.add_parser("train-serve", help="run the queue's model trainer (needs the extra dasteam[train])")
     pts.add_argument("--interval", type=float, default=10.0, help="seconds between looks for finished runs")
+    pti = sub.add_parser("train-init", help="train the queue's model afresh on its logs and write the weights "
+                                            "(needs the extra dasteam[train]; refused while train-serve runs)")
+    pti.add_argument("--epochs", type=int, default=3, help="passes over the runs (default: 3)")
+    pti.add_argument("--batch", type=int, default=32, help="runs per gradient step (default: 32)")
+    pti.add_argument("--shuffle", type=int, default=4096, help="runs held to shuffle the order (default: 4096)")
+    pti.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
+    pti.add_argument("--include-unmatched", action="store_true",
+                     help="also learn from runs that started before the event log (with no neighbours)")
 
     # The global options work after the subcommand too (`queue show ID --json`).
     for action in p._actions:
@@ -1242,28 +1252,44 @@ def run_cli(argv: list[str] | None = None) -> int:
             switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None)  # status says why
             try:
                 status = switch.status(now)
+                info = switch.info(now)
                 pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name)), now)
                 rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
                                       config.queue_local_name)
             finally:
                 switch.close()
+            accuracy = ShadowScore(shadow_log_path(config.logs_dir, queue_name)).summary(now)
+            mode = "per machine" if qcfg.predictor_per_machine else "machine-generic"
+            weights = (f"{info['steps']} steps, written {fmt_age(max(0.0, now - info['written_at']))} ago"
+                       if "steps" in info else info.get("reason", ""))
             if args.json:
-                print(json.dumps({"queue": queue_name, "predictor": status, "running": rows}, indent=2))
+                print(json.dumps({"queue": queue_name, "predictor": status, "model": info, "accuracy": accuracy,
+                                  "running": rows}, indent=2))
             else:
                 print(f"queue {queue_name}: predictor {status}")
+                if any(accuracy.values()) or qcfg.predictor_shadow:
+                    print(f"  model ({mode}; {weights}) against the default, from the shadow log: "
+                          f"model|default median absolute error, share at or below the high prediction")
+                    for line in accuracy_lines(accuracy) or ["nothing scored in the last day"]:
+                        print(f"    {line}")
                 for r in rows:
                     print(f"  {r['job']}/{r['shard']} on {r['machine']} at {r['elapsed_s']:.0f}s: "
                           f"mem {r['mem_gib']:.2f}-{r['mem_hi_gib']:.2f}G cpu {r['cores']:.1f}-{r['cores_hi']:.1f}c "
                           f"left {r['remaining_s']:.0f}-{r['remaining_hi_s']:.0f}s")
             return 0
 
-        if args.cmd == "train-serve":
-            try:
-                from ..train.serve import run_train_serve  # imports PyTorch: only here
+        if args.cmd in ("train-serve", "train-init"):
+            try:  # imports PyTorch: only here
+                from ..train.init import run_train_init
+                from ..train.serve import run_train_serve
             except ImportError as e:
-                print(f"queue: train-serve needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
+                print(f"queue: {args.cmd} needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
                 return EX_UNAVAILABLE
-            return run_train_serve(config.home, queue_name, interval_s=args.interval)
+            if args.cmd == "train-serve":
+                return run_train_serve(config.home, config.logs_dir, qcfg, interval_s=args.interval)
+            return run_train_init(config.home, config.logs_dir, queue_name, config.queue_local_name, qcfg,
+                                  epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
+                                  include_unmatched=args.include_unmatched)
 
     except UsageError as e:
         print(f"queue: {e}", file=sys.stderr)

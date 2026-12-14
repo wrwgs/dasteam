@@ -19,10 +19,12 @@ from ..platform.containment import ContainmentBackend, backend_for_unit, select_
 from .checks import result_hints
 from .delivered import LOCAL as DELIVERED_LOCAL
 from .delivered import DeliveredWindows, ShardCredit
-from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog
+from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog, QueueShadowLog
 from .manifest import normalize_cmd_tokens
 from .rundata import NeighbourTracker, log_files, record_from_series, replay
+from .predictor import PredictorSwitch, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
+from .shadow import ShadowRecorder
 from .queue_cpu import QueueCpuMeter
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
@@ -157,6 +159,10 @@ class Dispatcher:
         self.series_log = QueueSeriesLog(config.logs_dir, queue_name, self.log_archive)
         self.run_store: RunStoreWriter | None = None
         self._run_store_failed = False
+        # The model's predictions beside the default's, logged with each outcome (`shadow.py`).
+        self._predictor_switch = PredictorSwitch(self.qcfg, weights_path(config.home, queue_name),
+                                                 lambda line: print(line, file=sys.stderr, flush=True))
+        self._shadow = ShadowRecorder(self.qcfg, self._predictor_switch, QueueShadowLog(config.logs_dir, queue_name))
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None
@@ -1061,6 +1067,8 @@ class Dispatcher:
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
                         )
+                        self._shadow.end((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
+                                          mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=now)
                         self._log_series(now, job, sh, spec, att_n, rec, worker=wname, rc=rc, state=final_sh_state, wall_s=wall_s,
                                          peak_gib=peak_gib)
                         sh["state"] = final_sh_state
@@ -1377,6 +1385,8 @@ class Dispatcher:
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         backend=unit.get("backend", "posix"), **_nfs_fields(rec),
                     )
+                    self._shadow.end((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
+                                      mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=now)
                     self._log_series(now, job, sh, spec, att_n, rec, worker=None, rc=rc, state=final_sh_state, wall_s=wall_s,
                                      peak_gib=peak_gib)
                     sh["state"] = final_sh_state
@@ -1990,14 +2000,20 @@ class Dispatcher:
         if not skip_starts:
             for cand in plan_res.starts:
                 j = jobs_by_id[cand.job_id]
+                attempt_n = int(next(s for s in j["shards"] if s["shard_id"] == cand.shard_id)["attempts"]) + 1
                 if cand.worker in (None, LOCAL_WORKER_NAME):
                     self._spawn_shard(j, cand, cand.bound_gib, now)
+                    machine = local_name
                 else:
                     wname = str(cand.worker)
                     spec_run = self._dispatch_remote_shard(
                         j, cand, cand.bound_gib, wname, online_workers[wname], now
                     )
                     next_runs.setdefault(wname, {})[spec_run["token"]] = spec_run
+                    machine = wname
+                key = (j["id"], cand.shard_id)
+                self._shadow.start(key, attempt_n, machine, cand.spec, self._tokens(cand.spec),
+                                   self._neighbours.running(machine, key), history, now)
                 accounts.aged_dispatches += 1
                 started_n += 1
         busy = self._admission(
@@ -2174,6 +2190,7 @@ class Dispatcher:
             "services_mem_gib": self._services_mem_gib(table, shard_pgids),
             "delivered": delivered,
             "busy": busy,
+            "model": self._predictor_switch.info(now),
         }
         if workers_summary:
             tick_summary["workers"] = workers_summary

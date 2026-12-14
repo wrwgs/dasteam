@@ -99,8 +99,8 @@ class PredictorSwitch:
     """A queue's `predictor` setting, held for as long as its holder runs: gives the predictor
     in force for a tick's history. With `model` the weights file is mapped once per version of
     it (one `stat` per call to see a new one); without valid weights (absent, stale, bad
-    checksum, unknown format version) the default applies, and each change of that reason is
-    logged (`log`) once."""
+    checksum, unknown format version, trained per machine for a machine-generic queue or the
+    other way round) the default applies, and each change of that reason is logged (`log`) once."""
 
     cfg: QueueConfig
     weights_path: Path
@@ -109,6 +109,7 @@ class PredictorSwitch:
     _stamp: tuple[int, int, int] | None = field(default=None, init=False)
     _weights: ModelWeights | None = field(default=None, init=False)
     _invalid: str | None = field(default=None, init=False)  # why the file of `_stamp` is unusable
+    _shadow_reason: str | None = field(default="", init=False)
 
     def predictor(self, history: History, now: float) -> Predictor:
         if self.cfg.predictor != "model":
@@ -120,6 +121,30 @@ class PredictorSwitch:
         self._note(None)
         return ModelPredictor(weights)
 
+    def shadow_weights(self, now: float) -> ModelWeights | None:
+        """The valid weights for shadow predictions (`shadow.py`), whatever predictor is in force;
+        None without them, each change of the reason logged once."""
+        weights, reason = self._current(now)
+        why = None if weights is not None else reason
+        if why != self._shadow_reason:
+            self._shadow_reason = why
+            self.log(f"queue {self.cfg.name}: shadow predictions " + ("logged" if why is None else f"not logged ({why})"))
+        return weights
+
+    def info(self, now: float) -> dict[str, Any]:
+        """The predictor in force and its weights, as plain data (the dispatcher's last tick):
+        `predictor` (`default`, or `model` when valid weights apply), `setting`, `per_machine`,
+        `shadow`, and the weights' `steps`, `written_at` and `weights_per_machine`, or `reason`."""
+        weights, reason = self._current(now)
+        out: dict[str, Any] = {"setting": self.cfg.predictor, "per_machine": self.cfg.predictor_per_machine,
+                               "shadow": self.cfg.predictor_shadow,
+                               "predictor": "model" if self.cfg.predictor == "model" and weights is not None else "default"}
+        if weights is None:
+            out["reason"] = reason
+        else:
+            out.update(steps=weights.steps, written_at=weights.written_at, weights_per_machine=weights.dims.per_machine)
+        return out
+
     def status(self, now: float) -> str:
         """One line: the predictor in force and, for `model`, its weights or why the default applies."""
         if self.cfg.predictor != "model":
@@ -128,7 +153,7 @@ class PredictorSwitch:
         if weights is None:
             return f"model: default applies ({reason})"
         d = weights.dims
-        return (f"model: weights v{FORMAT_VERSION} {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
+        return (f"model: weights v{FORMAT_VERSION} {_kind(d.per_machine)}, {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
                 f"{d.param_count} parameters, {weights.steps} steps, written {max(0.0, now - weights.written_at):.0f}s ago")
 
     def close(self) -> None:
@@ -157,6 +182,9 @@ class PredictorSwitch:
                 self._stamp, self._invalid = None, f"unreadable: {e}"
         if self._weights is None:
             return None, f"weights invalid: {self._invalid}"
+        if self._weights.dims.per_machine != self.cfg.predictor_per_machine:
+            return None, (f"weights invalid: trained {_kind(self._weights.dims.per_machine)}, "
+                          f"the queue predicts {_kind(self.cfg.predictor_per_machine)}")
         age = now - self._weights.written_at
         if age > self.cfg.predictor_max_age_s:
             return None, f"weights stale: written more than {self.cfg.predictor_max_age_s:.0f}s ago"
@@ -172,7 +200,17 @@ class PredictorSwitch:
             self.log(f"queue {self.cfg.name}: predictor model: default applies ({reason})")
 
 
+def _kind(per_machine: bool) -> str:
+    return "per machine" if per_machine else "machine-generic"
+
+
 def weights_path(home: Path, queue_name: str) -> Path:
     """The queue's weights file, in the state directory (the trainer its one writer)."""
     return Path(home) / f"queue-{queue_name}-weights.bin"
+
+
+def train_lock_path(home: Path, queue_name: str) -> Path:
+    """The lock that keeps one trainer per queue (`queue train-serve`, `queue train-init`), in the
+    state directory; it names its holder (`platform.singleton`), so `dasteam_ctrl` sees it."""
+    return Path(home) / f"queue-{queue_name}-train.lock"
 

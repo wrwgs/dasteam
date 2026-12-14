@@ -9,17 +9,23 @@ Inputs, for each shard of a set running together on one machine:
   one of `buckets`), plus the vector of its declared profile (hashed into `profiles`), if any;
 - neighbour vector: the mean of the other shards' token sums (zero when it runs alone);
 - scalars: `log1p(elapsed_s)` and `log1p(number of neighbours)`;
-- machine vector: the learned vector of the machine (hashed into `machines`).
+- machine vector: the learned vector of the machine (hashed into `machines`) for a model trained
+  per machine (header flag `FLAG_PER_MACHINE`); a machine-generic model, the default, gives
+  every machine the same vector, zero, as a job's memory and CPU do not differ between machines.
 These (`2 * embed + scalars + machine_dim` values) pass one hidden layer (`hidden`, ReLU) to
 `outputs` = 6 values: `log1p` of (memory, CPU, remaining time), each at quantile `q_lo` and
 `q_hi`. Quantiles commute with the monotone `log1p`, so the outputs are the quantiles.
 
 File (little-endian): a `HEADER_SIZE`-byte header (magic, format version, the dimensions,
-quantile levels, when written, training steps, payload length, SHA-256 of the payload), then
+flags (`FLAG_PER_MACHINE`), quantile levels, when written, training steps, payload length,
+SHA-256 of the payload), then
 the parameters as float32 in this order: token table `buckets x embed`, profile table
-`profiles x embed`, machine table `machines x machine_dim`, `w1` (`hidden x inputs`, row per
+`profiles x embed`, machine table `machines x machine_dim` (unused, zero, in a machine-generic
+model), `w1` (`hidden x inputs`, row per
 hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`. The dimensions are read from the header,
-so a resized model is a new file, not a code change. Readers map the file read-only; the
+so a resized model is a new file, not a code change. Format version 2 added the flags; a
+version 1 file (written before, per machine) is an unknown version, so the default applies
+until the trainer writes a new one. Readers map the file read-only; the
 trainer, its one writer, replaces it whole (`write_weights`: write, fsync, rename).
 """
 
@@ -36,12 +42,13 @@ from pathlib import Path
 from typing import Sequence
 
 MAGIC = b"DQMODELW"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 HEADER_SIZE = 128
 # magic, version, header size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
-# outputs, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
-_HEADER = struct.Struct("<8sIIIIIIIIIIdddQQ32s")
-SCALARS = 2  # log1p(elapsed_s), log1p(neighbours): the scalar inputs of format version 1
+# outputs, flags, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
+_HEADER = struct.Struct("<8sIIIIIIIIIIIdddQQ32s")
+FLAG_PER_MACHINE = 1  # trained with a vector per machine (else one shared, zero, vector)
+SCALARS = 2  # log1p(elapsed_s), log1p(neighbours): the scalar inputs
 OUTPUTS = 6  # (memory, CPU, remaining time) x (q_lo, q_hi)
 
 
@@ -63,6 +70,11 @@ class Dims:
     outputs: int = OUTPUTS
     q_lo: float = 0.5
     q_hi: float = 0.9
+    per_machine: bool = False  # a vector per machine (`FLAG_PER_MACHINE`); else zero for every machine
+
+    @property
+    def flags(self) -> int:
+        return FLAG_PER_MACHINE if self.per_machine else 0
 
     @property
     def inputs(self) -> int:
@@ -106,7 +118,7 @@ def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at
         raise ValueError(f"{len(params)} parameters for dimensions needing {dims.param_count}")
     payload = struct.pack(f"<{len(params)}f", *params)
     header = _HEADER.pack(MAGIC, FORMAT_VERSION, HEADER_SIZE, dims.buckets, dims.embed, dims.profiles,
-                          dims.machines, dims.machine_dim, dims.scalars, dims.hidden, dims.outputs,
+                          dims.machines, dims.machine_dim, dims.scalars, dims.hidden, dims.outputs, dims.flags,
                           dims.q_lo, dims.q_hi, float(written_at), int(steps), len(payload),
                           hashlib.sha256(payload).digest())
     path = Path(path)
@@ -143,13 +155,16 @@ class ModelWeights:
 
     def _parse(self, size: int) -> None:
         (magic, version, header_size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
-         outputs, q_lo, q_hi, written_at, steps, payload_len, digest) = _HEADER.unpack_from(self._map, 0)
+         outputs, flags, q_lo, q_hi, written_at, steps, payload_len, digest) = _HEADER.unpack_from(self._map, 0)
         if magic != MAGIC:
             raise WeightsInvalid("not a weights file")
         if version != FORMAT_VERSION:
             raise WeightsInvalid(f"unknown format version {version}")
         dims = Dims(buckets=buckets, embed=embed, profiles=profiles, machines=machines, machine_dim=machine_dim,
-                    scalars=scalars, hidden=hidden, outputs=outputs, q_lo=q_lo, q_hi=q_hi)
+                    scalars=scalars, hidden=hidden, outputs=outputs, q_lo=q_lo, q_hi=q_hi,
+                    per_machine=bool(flags & FLAG_PER_MACHINE))
+        if flags & ~FLAG_PER_MACHINE:
+            raise WeightsInvalid(f"unknown flags {flags:#x}")
         if (header_size != HEADER_SIZE or scalars != SCALARS or outputs != OUTPUTS
                 or min(buckets, embed, profiles, machines, machine_dim, hidden) < 1):
             raise WeightsInvalid(f"bad dimensions {dims}")
@@ -194,6 +209,13 @@ class ModelWeights:
                 acc[k] += row[k]
         return acc
 
+    def machine_vector(self, machine: str) -> tuple[float, ...]:
+        """The machine's input vector: its learned row per machine, zero in a machine-generic model."""
+        d = self.dims
+        if not d.per_machine:
+            return (0.0,) * d.machine_dim
+        return self._mrow.unpack_from(self._map, self._mach_off + 4 * d.machine_dim * bucket(machine, d.machines))
+
     def raw_outputs(self, shards: Sequence[tuple[Sequence[str], str | None, float]], machine: str) -> list[list[float]]:
         """The network's outputs (log1p scale, unclamped) for each shard of a set running together
         on `machine`, a shard given as (tokens, declared profile or None, elapsed seconds)."""
@@ -201,7 +223,7 @@ class ModelWeights:
         sums = [self.token_sum(toks) for toks, _, _ in shards]
         total = [sum(col) for col in zip(*sums)] if sums else []
         n_other = len(shards) - 1
-        mvec = self._mrow.unpack_from(self._map, self._mach_off + 4 * d.machine_dim * bucket(machine, d.machines))
+        mvec = self.machine_vector(machine)
         out: list[list[float]] = []
         for (_, profile, elapsed), own in zip(shards, sums):
             shard = list(own)
@@ -224,3 +246,47 @@ class ModelWeights:
             res.append((min(v[0], v[1]), max(v[0], v[1]), min(v[2], v[3]), max(v[2], v[3]),
                         min(v[4], v[5]), max(v[4], v[5])))
         return res
+
+    def roll(self, tokens: Sequence[str], profile: str | None, neighbours: Sequence[Sequence[str]], machine: str,
+             points: int = 16) -> tuple[float, float, float, float, float, float]:
+        """The model rolled forward over a shard's run from its start, with the shards running
+        beside it then (`neighbours`, their token lists) as its neighbours throughout: the
+        remaining time at the start (q_lo, q_hi), and at `points` evenly spaced times over that
+        median remaining time the memory and CPU. Returns (memory: mean of q_lo, max of q_hi;
+        CPU: mean of q_lo, mean of q_hi; remaining time q_lo, q_hi), in their units.
+
+        Work: a token sum per neighbour and one first layer (`hidden x inputs`); each point
+        then only adds the elapsed time's column and takes the second layer (`hidden` +
+        `outputs x hidden`): only the elapsed time varies along the roll."""
+        d = self.dims
+        shard = self.token_sum(tokens)
+        if profile:
+            prow = self._row.unpack_from(self._map, self._prof_off + 4 * d.embed * bucket(profile, d.profiles))
+            shard = [a + b for a, b in zip(shard, prow)]
+        n = len(neighbours)
+        neigh = [0.0] * d.embed
+        for toks in neighbours:
+            neigh = [a + b for a, b in zip(neigh, self.token_sum(toks))]
+        if n:
+            neigh = [v / n for v in neigh]
+        x = [*shard, *neigh, 0.0, math.log1p(n), *self.machine_vector(machine)]
+        e_col = 2 * d.embed  # the input log1p(elapsed_s)
+        base = [b + sum(w * v for w, v in zip(row, x)) for row, b in zip(self.w1, self.b1)]
+        col = [row[e_col] for row in self.w1]
+
+        def at(t: float) -> list[float]:
+            le = math.log1p(max(0.0, t))
+            h = [max(0.0, z + w * le) for z, w in zip(base, col)]
+            return [math.expm1(max(0.0, b + sum(w * v for w, v in zip(row, h)))) for row, b in zip(self.w2, self.b2)]
+
+        first = at(0.0)
+        rem_lo, rem_hi = min(first[4], first[5]), max(first[4], first[5])
+        k = max(1, points)
+        mem_lo = mem_hi = cpu_lo = cpu_hi = 0.0
+        for i in range(k):
+            y = first if i == 0 else at(rem_lo * i / k)
+            mem_lo += min(y[0], y[1])
+            mem_hi = max(mem_hi, y[0], y[1])
+            cpu_lo += min(y[2], y[3])
+            cpu_hi += max(y[2], y[3])
+        return (mem_lo / k, mem_hi, cpu_lo / k, cpu_hi / k, rem_lo, rem_hi)

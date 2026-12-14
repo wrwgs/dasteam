@@ -1,4 +1,4 @@
-"""`dasteam_ctrl up|down|restart|status [monitor|dispatcher|web|recovery]`: run the team daemons on this host.
+"""`dasteam_ctrl up|down|restart|status [monitor|dispatcher|web|recovery|trainer]`: run the team daemons on this host.
 
 One monitor serves every team and one dispatcher runs each queue; each holds a lock file in
 `$DASTEAM_HOME` that names its host and pid (`platform/singleton.py`), so a second one, in any
@@ -7,7 +7,8 @@ detached, with this shell's environment less the agent session and identity (sha
 `down` stops the ones running here. There is a dispatcher for each queue configured in
 `config.toml` (`[queues.<name>]`; `default` when none is), or for `--queue`. The web dashboard (`dasteam top --http`) runs on `[web] listen` (default
 DEFAULT_LISTEN) unless `[web] enabled = false`, one per container (its page is reachable only
-from there).
+from there). A queue's model trainer (`queue train-serve`, daemon `trainer`, one per queue) runs on
+the hosts its `train_hosts` names, and on no host by default.
 """
 
 from __future__ import annotations
@@ -26,10 +27,12 @@ from .adapters.base import without_agent_identity
 from .config import DasteamConfig, load_config
 from .daemon.recovery import lock_path as recovery_lock
 from .platform import singleton
+from .queue.predictor import train_lock_path
 from .tui.web import lock_name, page_url, parse_listen, terminal_link
 from .util import EX_USAGE
 
-DAEMONS = ("monitor", "dispatcher", "web", "recovery")
+DAEMONS = ("monitor", "dispatcher", "web", "recovery", "trainer")
+PER_QUEUE = ("dispatcher", "trainer")
 DEFAULT_LISTEN = "127.0.0.1:8765"
 STOP_WAIT_S = 30.0
 START_WAIT_S = 5.0
@@ -48,13 +51,19 @@ class Ctrl:
         self.host = socket.gethostname()
 
     def name(self, daemon: str) -> str:
-        return f"dispatcher {self.queue}" if daemon == "dispatcher" and self.named else daemon
+        return f"{daemon} {self.queue}" if daemon in PER_QUEUE and self.named else daemon
+
+    def trains_here(self) -> bool:
+        """Whether this host is one of the queue's `train_hosts`."""
+        return self.host in self.config.queue_config(self.queue).train_hosts
 
     def lock_path(self, daemon: str) -> Path:
         if daemon == "recovery":
             return recovery_lock(self.config)
         if daemon == "dispatcher":
             return self.config.home / f"dispatcher-{self.queue}.lock"
+        if daemon == "trainer":
+            return train_lock_path(self.config.home, self.queue)
         if daemon == "web":
             return self.config.home / lock_name()  # one per container: the page is local to it
         return self.config.home / f"{daemon}.lock"
@@ -77,6 +86,8 @@ class Ctrl:
             return [_bin("dasteam"), *home, "monitor"]
         if daemon == "web":
             return [_bin("dasteam"), *home, "top", "--http", self.listen() or ""]
+        if daemon == "trainer":
+            return [_bin("queue"), *home, "--queue", self.queue, "train-serve"]
         return [_bin("queue"), *home, "--queue", self.queue, "serve"]
 
     def describe(self, daemon: str, h: dict[str, Any]) -> str:
@@ -105,9 +116,13 @@ class Ctrl:
         if daemon == "web" and not self.listen():
             print("web: disabled by `enabled = false` under [web] in config.toml", file=sys.stderr)
             return 1
+        if daemon == "trainer" and not self.trains_here():
+            print(f"{self.name(daemon)}: {self.host} is not in train_hosts under [queues.{self.queue}] in config.toml",
+                  file=sys.stderr)
+            return 1
         logs = self.config.logs_dir
         logs.mkdir(parents=True, exist_ok=True)
-        log = logs / {"dispatcher": f"dispatcher-{self.queue}.log", "web": f"web-{self.host}.log", "recovery": f"recovery-{self.host}.log"}.get(daemon, f"{daemon}.log")
+        log = logs / {"dispatcher": f"dispatcher-{self.queue}.log", "trainer": f"trainer-{self.queue}.log", "web": f"web-{self.host}.log", "recovery": f"recovery-{self.host}.log"}.get(daemon, f"{daemon}.log")
         with log.open("a", encoding="utf-8") as fh:
             fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S %Z')} dasteam_ctrl up on {self.host}\n")
             fh.flush()
@@ -157,8 +172,8 @@ class Ctrl:
 def run_cli(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="dasteam_ctrl", description=__doc__.split("\n\n")[0])
     p.add_argument("action", choices=["up", "down", "restart", "status"])
-    p.add_argument("daemons", nargs="*", metavar="monitor|dispatcher|web|recovery",
-                   help="default: all daemons (web unless [web] enabled = false)")
+    p.add_argument("daemons", nargs="*", metavar="monitor|dispatcher|web|recovery|trainer",
+                   help="default: all daemons (web unless [web] enabled = false; a queue's trainer only on its train_hosts)")
     p.add_argument("--queue", help="one dispatcher's queue (default: every queue in config.toml, else `default`)")
     p.add_argument("--home", help="DASTEAM_HOME override")
     try:
@@ -167,15 +182,18 @@ def run_cli(argv: list[str] | None = None) -> int:
         return EX_USAGE if e.code else 0
     bad = [d for d in args.daemons if d not in DAEMONS]
     if bad:
-        print(f"dasteam_ctrl: unknown daemon {bad[0]!r} (monitor, dispatcher, web or recovery)", file=sys.stderr)
+        print(f"dasteam_ctrl: unknown daemon {bad[0]!r} (monitor, dispatcher, web, recovery or trainer)", file=sys.stderr)
         return EX_USAGE
     config = load_config(home=args.home)
     queues = [args.queue] if args.queue else sorted(config.queues) or ["default"]
     ctrls = [Ctrl(config, q, named=len(queues) > 1) for q in queues]
+    named = bool(args.daemons)
     daemons = list(dict.fromkeys(args.daemons)) or [d for d in DAEMONS if d != "web" or ctrls[0].listen()]
     rc = 0
     for d in daemons:
-        for ctrl in ctrls if d == "dispatcher" else ctrls[:1]:
+        for ctrl in ctrls if d in PER_QUEUE else ctrls[:1]:
+            if d == "trainer" and not named and not ctrl.trains_here():
+                continue  # unnamed: only the trainers of this host's train_hosts
             if args.action == "restart":
                 r = ctrl.down(d)
                 rc = max(rc, r if r else ctrl.up(d))

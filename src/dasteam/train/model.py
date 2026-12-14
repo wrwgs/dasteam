@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 import torch
 from torch import nn
@@ -39,11 +39,24 @@ class ShardModel(nn.Module):
         idx = torch.tensor([bucket(t, self.dims.buckets) for t in tokens])
         return self.tokens[idx].sum(0)
 
+    def token_sums(self, lists: Sequence[Sequence[str]]) -> torch.Tensor:
+        """`token_sum` of each token list, `[len(lists), embed]`, in one gather (an empty list: zero)."""
+        idx = [bucket(t, self.dims.buckets) for toks in lists for t in toks]
+        offsets, at = [], 0
+        for toks in lists:
+            offsets.append(at)
+            at += len(toks)
+        return nn.functional.embedding_bag(torch.tensor(idx, dtype=torch.long), self.tokens,
+                                           torch.tensor(offsets, dtype=torch.long), mode="sum")
+
     def net(self, shard: torch.Tensor, neigh: torch.Tensor, elapsed: torch.Tensor, n_neigh: torch.Tensor,
             machine: str) -> torch.Tensor:
         """Outputs (log1p scale) for rows of inputs: shard and neighbour vectors `[n, embed]`,
         elapsed seconds and neighbour counts `[n]`."""
-        mvec = self.machines[bucket(machine, self.dims.machines)].expand(shard.shape[0], -1)
+        if self.dims.per_machine:
+            mvec = self.machines[bucket(machine, self.dims.machines)].expand(shard.shape[0], -1)
+        else:  # machine-generic: one shared vector, zero, for every machine
+            mvec = torch.zeros(shard.shape[0], self.dims.machine_dim)
         x = torch.cat([shard, neigh, torch.log1p(elapsed)[:, None], torch.log1p(n_neigh)[:, None], mvec], 1)
         return torch.relu(x @ self.w1.T + self.b1) @ self.w2.T + self.b2
 
@@ -76,7 +89,7 @@ class ShardModel(nn.Module):
             shard = shard + self.profiles[bucket(profile, self.dims.profiles)]
         shard = shard.expand(n, -1)
         if rec.neighbours:
-            nvecs = torch.stack([self.token_sum(nb.tokens) for nb in rec.neighbours])
+            nvecs = self.token_sums([nb.tokens for nb in rec.neighbours])
             offs = torch.tensor([float(nb.offset_s) for nb in rec.neighbours])
             mask = (offs[None, :] <= t[:, None]).float()
             count = mask.sum(1)
@@ -128,13 +141,17 @@ def read_params(path: Path) -> tuple[Dims, list[float], int]:
 
 class Trainer:
     """Online training: one gradient step per finished run (Adam, its norm clipped to bound
-    each step), the weights file written by `save`. Without `dims` it resumes from a valid
-    weights file at `weights_path` (dimensions, parameters and step count), else starts afresh
-    with the planned dimensions."""
+    each step), the weights file written by `save`; the runs `exclude` names take none (a
+    machine's runs started before its bound, all of them for a bound None: the queue's
+    `train_exclude`). Without `dims` it resumes from a valid weights file at `weights_path`
+    (dimensions, parameters and step count) trained the same way (`per_machine`), else starts
+    afresh with the planned dimensions."""
 
-    def __init__(self, weights_path: Path, dims: Dims | None = None, *, lr: float = 1e-3,
+    def __init__(self, weights_path: Path, dims: Dims | None = None, *, per_machine: bool = False,
+                 exclude: Mapping[str, float | None] | None = None, lr: float = 1e-3,
                  max_grad_norm: float = 1.0, seed: int = 0) -> None:
         torch.manual_seed(seed)
+        self.exclude = dict(exclude or {})
         self.weights_path = Path(weights_path)
         self.steps = 0
         resumed = None
@@ -145,7 +162,11 @@ class Trainer:
                 dims = resumed[0]
             except WeightsInvalid as e:  # replaced by the first save
                 self.resume_note = f"weights invalid ({e}): starting afresh"
-        self.model = ShardModel(dims or Dims())
+            if resumed is not None and resumed[0].per_machine != per_machine:
+                trained = "per machine" if resumed[0].per_machine else "machine-generic"
+                resumed = dims = None
+                self.resume_note = f"weights trained {trained}: starting afresh"
+        self.model = ShardModel(dims or Dims(per_machine=per_machine))
         if resumed is not None:
             self.model.load_params(resumed[1])
             self.steps = resumed[2]
@@ -153,13 +174,39 @@ class Trainer:
         self.opt = torch.optim.Adam(self.model.parameters(), lr=lr)
         self.max_grad_norm = max_grad_norm
 
+    def trains_on(self, rec: RunRecord) -> bool:
+        """Whether a run is learned from: a finished one (not cancelled), not excluded."""
+        return rec.status in TRAINED_STATUSES and not self.excluded(rec)
+
+    def excluded(self, rec: RunRecord) -> bool:
+        """Whether `exclude` names the run: its machine's, started before the machine's bound."""
+        if rec.machine not in self.exclude:
+            return False
+        bound = self.exclude[rec.machine]
+        return bound is None or rec.start < bound
+
     def step(self, rec: RunRecord) -> float | None:
         """One gradient step on a finished run; its loss before the step, None when skipped."""
-        if rec.status not in TRAINED_STATUSES:
+        if not self.trains_on(rec):
             return None
         loss = self.model.run_loss(rec)
         if loss is None or not math.isfinite(float(loss.detach())):
             return None
+        self.opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+        self.opt.step()
+        self.steps += 1
+        return float(loss.detach())
+
+    def step_batch(self, recs: Sequence[RunRecord]) -> float | None:
+        """One gradient step on the mean loss of a batch of finished runs (those it trains on and
+        that have a series); that mean before the step, None when none of them counts."""
+        losses = [x for x in (self.model.run_loss(r) for r in recs if self.trains_on(r))
+                  if x is not None and math.isfinite(float(x.detach()))]
+        if not losses:
+            return None
+        loss = torch.stack(losses).mean()
         self.opt.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
