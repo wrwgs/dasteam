@@ -24,6 +24,7 @@ from . import blocked, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, normalize_cmd_tokens, single_shard_manifest, validate_manifest
+from .calibration import Calibrator
 from .eventlog import shadow_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
 from .model_status import panel, text_lines
@@ -1312,7 +1313,8 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "predictor":
             now = now_ts()
-            switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None)  # status says why
+            switch = PredictorSwitch(qcfg, weights_path(config.home, queue_name), lambda _line: None,  # status says why
+                                     Calibrator(source=shadow_log_path(config.logs_dir, queue_name)))
             try:
                 status = switch.status(now)
                 info = switch.info(now)

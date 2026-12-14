@@ -18,7 +18,7 @@ from dasteam.queue.model_weights import Dims
 from dasteam.queue.predictor import weights_path
 from dasteam.queue.runrecord import RunRecord
 from dasteam.queue.runstore import runs_path
-from dasteam.queue.shadow import Calibrator, calibrated
+from dasteam.queue.calibration import Calibrator, calibrated
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
 if HAVE_TORCH:
