@@ -48,7 +48,8 @@ FAIL_STATUS_STATES = frozenset({"failure", "error"})
 # Version of the CI bookkeeping in a watch's snapshot; another version is re-recorded silently.
 CI_VERSION = 2
 # Version of the parts a snapshot holds; a snapshot of another version is read again in full.
-SNAPSHOT_VERSION = 3
+# Version 4 records the page sizes of each list (`pages`).
+SNAPSHOT_VERSION = 4
 
 _PR_URL_RE = re.compile(r"^https?://(?:www\.)?github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)(?:[/?#].*)?$")
 _PR_SHORT_RE = re.compile(r"^([^/\s#]+/[^/\s#]+)#(\d+)$")
@@ -151,45 +152,79 @@ def fetch_snapshot(
     base branch's required checks, asking only for what changed.
 
     A part GitHub answers `304` for is taken from `old`; an ETag is sent only for a part
-    `old` holds, so a first poll always reads everything."""
+    `old` holds, so a first poll always reads everything. A list is read page by page, each
+    page with its own ETag (`checks`, `checks:2`, ...); the snapshot records each page's size
+    (`pages`), so a page answered `304` is taken from the old list and an unchanged long list
+    costs no counted call."""
     old = old or {}
     # Parts kept by older code lack fields: read everything again (the old parts still serve
     # as the previous state for events).
     have_parts = old.get("v") == SNAPSHOT_VERSION
     etags = dict(etags) if have_parts else {}
+    old_pages: dict[str, Any] = dict(old.get("pages") or {}) if have_parts else {}
+    new_pages: dict[str, Any] = {}
 
-    def part(key: str, path: str, have: Any, distill: Callable[[Any, list[Any]], Any], rest: Callable[[Any], list[Any]] | None = None) -> Any:
-        """One resource; `rest` fetches the pages after the first. A resource spanning pages
-        keeps no ETag: an unchanged first page does not prove the later ones unchanged."""
+    def part(key: str, path: str, have: Any, distill: Callable[[Any], Any]) -> Any:
+        """One resource of a single page."""
         have = have if have_parts else None
         status, tag, body = get(path, etags.get(key) if have is not None else None)
         if status == 304 and have is not None:
             return have
-        more = rest(body) if rest else []
-        if tag and not more:
+        if tag:
             etags[key] = tag
         else:
             etags.pop(key, None)
-        return distill(body, more)
+        return distill(body)
 
-    def pages(path: str, first: list[Any], total: int | None, items: Callable[[Any], list[Any]]) -> list[Any]:
+    def listing(key: str, path: str, have: list[Any] | None, raw: Callable[[Any], list[Any]],
+                total_of: Callable[[Any], int | None], keep: Callable[[list[Any]], list[Any]]) -> list[Any]:
+        """A list resource, page by page: `raw` gives a page's items, `keep` what is kept of
+        them, `total_of` the item count the first page states (None: read until a short page).
+        A page answered `304` is taken from `have` (the list kept last time) by the recorded
+        page sizes (`[raw items, kept items]` each)."""
+        rec = old_pages.get(key) if have is not None and have_parts else None
+        sizes_old: list[list[int]] = list((rec or {}).get("sizes") or [])
+        if sum(k for _, k in sizes_old) != len(have or []):
+            sizes_old = []  # not a record of this list: read it in full
         out: list[Any] = []
-        page = 2
-        while len(first) + len(out) < (total if total is not None else float("inf")) and page <= 30:
-            if total is None and len(first) + len(out) < PAGE * (page - 1):
-                break  # a short page was the last one
-            _, _, body = get(f"{path}&page={page}", None)
-            got = items(body)
-            if not got:
-                break
+        sizes: list[list[int]] = []
+        total: int | None = None
+        page = 1
+        while page <= 30:
+            tag_key = key if page == 1 else f"{key}:{page}"
+            cached = page <= len(sizes_old)
+            status, tag, body = get(path if page == 1 else f"{path}&page={page}",
+                                    etags.get(tag_key) if cached else None)
+            if status == 304 and cached:
+                raw_n, kept_n = sizes_old[page - 1]
+                at = sum(k for _, k in sizes_old[: page - 1])
+                got = list((have or [])[at:at + kept_n])
+                if page == 1:
+                    total = (rec or {}).get("total")
+            else:
+                items = raw(body)
+                raw_n, got = len(items), keep(items)
+                if page == 1:
+                    total = total_of(body)
+            if tag:
+                etags[tag_key] = tag
+            else:
+                etags.pop(tag_key, None)
             out.extend(got)
+            sizes.append([raw_n, len(got)])
+            seen = sum(r for r, _ in sizes)
+            if raw_n == 0 or (seen >= total if total is not None else raw_n < PAGE):
+                break
             page += 1
+        for stale in [k for k in etags if k.startswith(f"{key}:") and int(k.split(":", 1)[1]) > page]:
+            etags.pop(stale)
+        new_pages[key] = {"total": total, "sizes": sizes}
         return out
 
-    def of_pr(key: str, path: str, have: Any, distill: Callable[[Any, list[Any]], Any], rest: Callable[[Any], list[Any]] | None = None) -> Any:
+    def of_pr(read: Callable[[], Any]) -> Any:
         """A part of the pull request itself: a 404 means the PR is gone or invisible."""
         try:
-            return part(key, path, have, distill, rest)
+            return read()
         except GitHubError as e:
             if e.code == 404:
                 raise PullRequestNotFound(f"{repo}#{number}", code=404) from e
@@ -200,11 +235,11 @@ def fetch_snapshot(
         have = old.get(key)
         return have if (have or {}).get(field) == value else None
 
-    pr = of_pr(
+    pr = of_pr(lambda: part(
         "pr",
         f"/repos/{repo}/pulls/{number}",
         old.get("pr"),
-        lambda d, _: {
+        lambda d: {
             "state": d["state"],
             "merged": bool(d.get("merged") or d.get("merged_at")),
             "draft": bool(d.get("draft")),
@@ -216,53 +251,46 @@ def fetch_snapshot(
             "mergeable_state": d.get("mergeable_state"),
             "title": str(d.get("title") or ""),
         },
-    )
-    reviews_path = f"/repos/{repo}/pulls/{number}/reviews?per_page={PAGE}"
-    reviews = of_pr(
+    ))
+    reviews = of_pr(lambda: listing(
         "reviews",
-        reviews_path,
-        old.get("reviews"),
-        lambda d, more: [
+        f"/repos/{repo}/pulls/{number}/reviews?per_page={PAGE}",
+        old.get("reviews") if have_parts else None,
+        lambda b: b,
+        lambda _: None,
+        lambda items: [
             {"id": r["id"], "user": (r.get("user") or {}).get("login", "?"), "state": r.get("state", "")}
-            for r in [*d, *more]
+            for r in items
             if r.get("state") != "PENDING"
         ],
-        lambda d: pages(reviews_path, d, None, lambda b: b) if len(d) >= PAGE else [],
-    )
+    ))
     head, base = pr["head"], pr["base"]
-    checks_path = f"/repos/{repo}/commits/{head}/check-runs?per_page={PAGE}"
-    checks = of_pr(
+    have_checks = same("checks", "sha", head)
+    checks = {"sha": head, "runs": of_pr(lambda: listing(
         "checks",
-        checks_path,
-        same("checks", "sha", head),
-        lambda d, more: {
-            "sha": head,
-            "runs": [
-                {"id": r["id"], "name": r.get("name", "?"), "status": r.get("status"), "conclusion": r.get("conclusion")}
-                for r in [*d.get("check_runs", []), *more]
-            ],
-        },
-        lambda d: pages(checks_path, d.get("check_runs", []), int(d.get("total_count") or 0), lambda b: b.get("check_runs", [])),
-    )
-    statuses_path = f"/repos/{repo}/commits/{head}/status?per_page={PAGE}"
-    statuses = of_pr(
+        f"/repos/{repo}/commits/{head}/check-runs?per_page={PAGE}",
+        have_checks["runs"] if have_checks else None,
+        lambda b: b.get("check_runs", []),
+        lambda b: int(b.get("total_count") or 0),
+        lambda items: [
+            {"id": r["id"], "name": r.get("name", "?"), "status": r.get("status"), "conclusion": r.get("conclusion")}
+            for r in items
+        ],
+    ))}
+    have_statuses = same("statuses", "sha", head)
+    statuses = {"sha": head, "items": of_pr(lambda: listing(
         "statuses",
-        statuses_path,
-        same("statuses", "sha", head),
-        lambda d, more: {
-            "sha": head,
-            "items": [
-                {"id": st["id"], "context": st.get("context", "?"), "state": st.get("state")}
-                for st in [*d.get("statuses", []), *more]
-            ],
-        },
-        lambda d: pages(statuses_path, d.get("statuses", []), int(d.get("total_count") or 0), lambda b: b.get("statuses", [])),
-    )
+        f"/repos/{repo}/commits/{head}/status?per_page={PAGE}",
+        have_statuses["items"] if have_statuses else None,
+        lambda b: b.get("statuses", []),
+        lambda b: int(b.get("total_count") or 0),
+        lambda items: [{"id": st["id"], "context": st.get("context", "?"), "state": st.get("state")} for st in items],
+    ))}
 
     def required_part(key: str, path: str, names: Callable[[Any], list[str]]) -> dict[str, Any]:
         """Required check names from one source; a source the token cannot read requires none."""
         try:
-            return part(key, path, same(key, "base", base), lambda d, _: {"base": base, "names": sorted(set(names(d)))})
+            return part(key, path, same(key, "base", base), lambda d: {"base": base, "names": sorted(set(names(d)))})
         except GitHubError as e:
             if e.code in (403, 404):
                 etags.pop(key, None)
@@ -286,7 +314,7 @@ def fetch_snapshot(
     )
     return {
         "v": SNAPSHOT_VERSION, "pr": pr, "reviews": reviews, "checks": checks, "statuses": statuses,
-        "protection": protection, "rules": rules, "ci": old.get("ci"),
+        "protection": protection, "rules": rules, "pages": new_pages, "ci": old.get("ci"),
     }, etags
 
 

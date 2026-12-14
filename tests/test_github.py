@@ -163,6 +163,33 @@ class TestGitHubWatches(unittest.TestCase):
         self.gh.reviews.append({"id": 500, "user": {"login": "late"}, "state": "APPROVED"})
         self.assertEqual(self.poll(), ["PR o/r#7 review by late: approved; required check failed: job149"])
 
+    def test_every_page_of_a_long_list_is_asked_with_its_etag(self) -> None:
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        for i in range(250):
+            self.gh.run(i, f"job{i}")
+        self.gh.run(149, "job149", "in_progress", None)  # moves to the end: the third of three pages
+        self.gh.reviews = [{"id": i, "user": {"login": "r"}, "state": "COMMENTED"} for i in range(120)]
+        self.gh.reviews[110]["state"] = "PENDING"  # not kept, on the second page
+        self.assertEqual(self.poll(), [])
+        # Nothing changed: every page of every list answers 304 (no counted call).
+        self.gh.calls.clear()
+        self.assertEqual(self.poll(), [])
+        self.assertEqual(len(self.gh.calls), 3 + 2 + 1 + 1 + 2)  # check runs, reviews, status, pr, required
+        self.assertTrue(all(status == 304 for _, status in self.gh.calls), self.gh.calls)
+        # One page changed: only it is read; the others come from the snapshot, in place.
+        self.gh.calls.clear()
+        self.gh.run(149, "job149", conclusion="failure")
+        self.assertEqual(self.poll(), ["PR o/r#7 required check failed: job149"])
+        self.assertEqual([p for p, st in self.gh.calls if st == 200], ["/repos/o/r/commits/" + "a" * 40 + "/check-runs?per_page=100&page=3"])
+        self.gh.calls.clear()
+        self.gh.run(250, "late")  # a fourth page appears; the list keeps its order
+        self.gh.run(250, "late", conclusion="failure")
+        self.assertEqual(self.poll(), ["PR o/r#7 required check failed: late"])
+        snap = self.store.list_pr_watches()[0]["snapshot"]
+        self.assertEqual([r["id"] for r in snap["checks"]["runs"]], [r["id"] for r in self.gh.runs["a" * 40]])
+        self.assertEqual(len(snap["checks"]["runs"]), 251)
+        self.assertEqual(len(snap["reviews"]), 119)
+
     def test_a_rerun_that_turns_green_reports_passed(self) -> None:
         self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
         self.gh.run(1, "build", conclusion="failure")
