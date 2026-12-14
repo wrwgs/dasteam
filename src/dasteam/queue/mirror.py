@@ -4,8 +4,9 @@
 
 For each variable named by `--env` (a path list, split on `os.pathsep`), every absolute entry
 that is a directory on a network filesystem (`platform.fstype.is_network_fs`, from `statfs`) is
-replaced by a local, read-only mirror of that directory; other entries (local, missing, relative,
-empty) stay as they are. Then `<cmd>` is
+replaced by a local, read-only mirror of that directory, and every entry that is a regular file
+there by the same name in the mirror of its directory (a prebuilt artifact, read from local disk);
+other entries (local, missing, relative, empty) stay as they are. Then `<cmd>` is
 exec'd, so its exit status and signals are its own. Without a mirror root
 (`$DASTEAM_MIRROR_ROOT` unset or empty, and no `--root`) nothing is changed: a host whose
 directories are local runs the same script unchanged.
@@ -214,7 +215,12 @@ class MirrorStore:
 
     def resolve(self, entry: str, job: str | None) -> str:
         """The path to use for `entry`: its mirror tree when it is a directory on a network
-        filesystem, else `entry`. Call with `resolving()` held."""
+        filesystem, its name in the mirror of its directory when it is a regular file there, else
+        `entry`. Call with `resolving()` held."""
+        if os.path.isfile(entry) and fstype.is_network_fs(entry):
+            parent = os.path.dirname(os.path.normpath(entry))
+            tree = self.resolve(parent, job)
+            return entry if tree == parent else os.path.join(tree, os.path.basename(entry))
         rec_path = self.jobs / _safe_name(job) / _hash(entry) if job else None
         if rec_path is not None:
             hit = self._job_record(rec_path, entry)

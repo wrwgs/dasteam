@@ -151,6 +151,24 @@ class TestTreeSync(TempDirCase):
         self.assertEqual((rc, json.loads(buf.getvalue())["reused"]), (0, True))
 
 
+class TestMirroredFile(TempDirCase):
+    def test_a_file_on_a_network_filesystem_is_read_from_the_mirror_of_its_directory(self) -> None:
+        net = self.tmp / "net"
+        (net / "artifacts" / "out").mkdir(parents=True)
+        lib = net / "artifacts" / "out" / "libx.a"
+        lib.write_bytes(b"archive" * 100)
+        local = self.tmp / "local.a"
+        local.write_bytes(b"local")
+        with mock.patch.object(mirror.fstype, "is_network_fs",
+                               lambda p: os.path.realpath(p).startswith(str(net) + os.sep)):
+            store = MirrorStore(self.tmp / "root", boot="b1")
+            env = mirror.mirror_env({"LIB": str(lib), "OTHER": str(local)}, ["LIB", "OTHER"], store, "j1")
+        self.assertEqual(env["OTHER"], str(local))
+        self.assertTrue(env["LIB"].startswith(str(self.tmp / "root") + os.sep), env["LIB"])
+        self.assertEqual(os.path.basename(env["LIB"]), "libx.a")
+        self.assertEqual(Path(env["LIB"]).read_bytes(), b"archive" * 100)
+
+
 class TestCacheCollection(TempDirCase):
     def test_unlinked_files_idle_for_the_limit_go(self) -> None:
         cache = self.tmp / "lake-cache"
