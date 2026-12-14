@@ -132,6 +132,8 @@ max_shard_mem_cap_gib = 24.0
                                # "all" or "before <ISO-8601 time with UTC offset>"
 # train_half_life_h = 24       # hours in which a run's weight in `queue train-init` halves, its age taken
                                # from the newest run in the logs (0: no fading)
+# train_replay = 4             # online, each step of `queue train-serve` takes the new runs plus this many
+                               # older stored runs drawn with the same fading weights (0: a step per run)
 # train_threads = 2            # PyTorch threads of `queue train-init` / `queue train-serve` (run at the low nice)
 # train_hosts = ["myhost"]     # hosts on which `dasteam_ctrl up` runs the queue's trainer (none by default)
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their

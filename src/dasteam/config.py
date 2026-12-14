@@ -117,6 +117,11 @@ class QueueConfig:
     # by 2^(-age / half-life), its age measured from the newest run's start in the logs. 0 means
     # no fading (every run weighs 1).
     train_half_life_h: float = 24.0
+    # Online, each step of `queue train-serve` takes the runs finished since the last one plus a
+    # replay sample of this many older stored runs, drawn with the same fading weights, so rare
+    # commands are not forgotten and the distant past does not dominate. 0: no replay (one step
+    # per finished run).
+    train_replay: int = 4
     # PyTorch threads of the queue's trainer (`queue train-init`, `queue train-serve`), which
     # also runs at the niceness of the queue's low class (`nice_by_prio`).
     train_threads: int = 2
@@ -316,6 +321,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "reap_grace_s",
         "max_attempts",
         "train_threads",
+        "train_replay",
     ):
         if k in raw:
             setattr(qc, k, type(getattr(qc, k))(raw[k]))
@@ -348,6 +354,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         if not qc.train_half_life_h >= 0.0 or qc.train_half_life_h == float("inf"):
             raise ValueError(f"queues.{name}.train_half_life_h must be a number of hours >= 0 (0: no fading), "
                              f"not {raw['train_half_life_h']!r}")
+    if qc.train_replay < 0:
+        raise ValueError(f"queues.{name}.train_replay must be a number of runs >= 0 (0: no replay)")
     if "predictor_shadow" in raw:
         qc.predictor_shadow = _bool(name, "predictor_shadow", raw["predictor_shadow"])
     if "predictor_per_machine" in raw:

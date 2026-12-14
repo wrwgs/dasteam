@@ -98,6 +98,16 @@ class TestPredictorSwitch(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "train_half_life_h must be"):
                     load_config(home=home, allow_unsafe_fs=True)
 
+    def test_train_replay_setting(self) -> None:
+        self.assertEqual(QueueConfig().train_replay, 4)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config.toml").write_text('[queues.qm]\ntrain_replay = 0\n')
+            self.assertEqual(load_config(home=home, allow_unsafe_fs=True).queue_config("qm").train_replay, 0)
+            (home / "config.toml").write_text('[queues.qm]\ntrain_replay = -1\n')
+            with self.assertRaisesRegex(ValueError, "train_replay must be"):
+                load_config(home=home, allow_unsafe_fs=True)
+
     def test_plan_decisions_are_todays_whatever_the_switch(self) -> None:
         # The decisions main made on this scenario before the predictor existed.
         expected = (["lint", "test1", "test2"], {"big": "mem", "build2": "writes"}, None)
