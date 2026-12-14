@@ -76,6 +76,12 @@ class TestDiscipline(unittest.TestCase):
         reason = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)["reason"]
         self.assertIn("no active listener", reason)
         self.assertIn("your `msg status` is", reason)
+        # A status set with the read (`msg check --status`, as Codex does when woken; `msg wait --status`
+        # likewise) is current: only the listener is asked for.
+        self.assertEqual(self.msg("check", "--status", "answering Priam", "--free", "0")[0], 0)
+        reason = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)["reason"]
+        self.assertIn("no active listener", reason)
+        self.assertNotIn("msg status", reason)
 
     # No ACK mail, --body, check ------------------------------------------------------------
 

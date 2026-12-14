@@ -195,6 +195,7 @@ The installed `team` and `queue` skills teach agents these commands; they are li
 ```bash
 msg join --as Alice --topic sprint-1
 msg wait                                   # 0 idle LLM turns (in-process heartbeats)
+msg wait --status "waiting on Bob"        # sets the status and arms the listener in one command
 msg send --to Bob --kind review "Check PR #42"
 msg send --team rust-sprint --kind question "Is the API frozen?"  # to another team's manager(s)
 msg send --re 7 "Yes, until Friday"       # a reply to team mail returns to the origin team's manager
