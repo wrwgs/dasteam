@@ -12,7 +12,10 @@ Inputs, for each shard of a set running together on one machine:
 - scalars: `log1p(elapsed_s)`, `log1p(number of neighbours)`, and the default predictor's
   estimate at the shard's start (`default_inputs`: `log1p` of its typical and high peak memory,
   cores and expected seconds, from the history of the runs finished before the start, as the
-  dispatcher's `start` event records it), so the model learns its correction on top of it;
+  dispatcher's `start` event records it), so the model learns its correction on top of it,
+  and the size of the shard's named inputs taken at its submit (`size_scalars`: `log1p` of how
+  many it names and of their MiB, and an indicator that is 1 for a shard without a size, which
+  names no inputs or was recorded before sizes were taken, with both logs 0);
 - machine vector: the learned vector of the machine (hashed into `machines`) for a model trained
   per machine (header flag `FLAG_PER_MACHINE`); a machine-generic model, the default, gives
   every machine the same vector, zero, as a job's memory and CPU do not differ between machines.
@@ -29,8 +32,10 @@ the parameters as float32 in this order: token table `buckets x embed`, profile 
 model), `w1` (`hidden x inputs`, row per
 hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`. The dimensions are read from the header,
 so a resized model is a new file, not a code change. Format version 2 added the flags, version
-3 the peak output, version 4 the default's estimate as input; a file of an older version is an
-unknown version, so the default applies until the trainer writes a new one. Readers map the file read-only; the
+3 the peak output, version 4 the default's estimate as input, version 5 the input size as input
+(`SCALARS` 6 to 9); a file of another version is refused as an unknown version before any
+dimension is read from it, so a version 4 file is never read with version 5 inputs, and the
+default applies until the trainer writes a new one. Readers map the file read-only; the
 trainer, its one writer, replaces it whole (`write_weights`: write, fsync, rename).
 """
 
@@ -44,23 +49,32 @@ import struct
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Mapping, Sequence
 
 MAGIC = b"DQMODELW"
-FORMAT_VERSION = 4
+FORMAT_VERSION = 5
 HEADER_SIZE = 128
 # magic, version, header size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
 # outputs, flags, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
 _HEADER = struct.Struct("<8sIIIIIIIIIIIdddQQ32s")
 FLAG_PER_MACHINE = 1  # trained with a vector per machine (else one shared, zero, vector)
-SCALARS = 6  # log1p(elapsed_s), log1p(neighbours), the default's estimate (`default_inputs`): the scalar inputs
 DEFAULT_INPUTS = 4  # the default's estimate: typical peak GiB, high peak GiB, cores, expected s
+SIZE_SCALARS = 3  # the input size (`size_scalars`): log1p(files), log1p(MiB), missing-size indicator
+# The scalar inputs: log1p(elapsed_s), log1p(neighbours), the default's estimate (`default_inputs`)
+# and the input size (`size_scalars`).
+SCALARS = 2 + DEFAULT_INPUTS + SIZE_SCALARS
+MIB = float(1 << 20)
 OUTPUTS = 8  # (memory, CPU, remaining time, peak over the remaining run) x (q_lo, q_hi)
 
 
+# The size of a shard's named inputs taken at its submit: (files, bytes) (`input_size`); None
+# without one.
+InputSize = tuple[int, int] | None
+
 # A shard of a set asked about: its command tokens, its declared profile or None, the seconds it
-# has run, and the default predictor's estimate at its start (`default_inputs`).
-Shard = tuple[Sequence[str], str | None, float, Sequence[float]]
+# has run, the default predictor's estimate at its start (`default_inputs`) and its input size
+# (`size_scalars`).
+Shard = tuple[Sequence[str], str | None, float, Sequence[float], InputSize]
 
 
 class WeightsInvalid(Exception):
@@ -129,6 +143,27 @@ def default_inputs(default: Sequence[float]) -> list[float]:
     if len(default) != DEFAULT_INPUTS:
         raise ValueError(f"the default's estimate has {DEFAULT_INPUTS} values, not {len(default)}")
     return [math.log1p(max(0.0, float(v))) for v in default]
+
+
+def input_size(raw: Any) -> InputSize:
+    """The (files, bytes) of an `inputs_size` entry as a shard's spec and its series line carry it
+    (`manifest.inputs_size`), None when absent or when either is not a count."""
+    if not isinstance(raw, Mapping):
+        return None
+    files, nbytes = raw.get("files"), raw.get("bytes")
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (files, nbytes)):
+        return None
+    return (files, nbytes)
+
+
+def size_scalars(size: InputSize) -> list[float]:
+    """The model's inputs for a shard's input size (`InputSize`): `log1p` of the number of named
+    inputs and of their MiB, and a missing-size indicator, 0 with a size; without one (no named
+    inputs, or a run recorded before sizes were taken) the indicator is 1 and both logs 0."""
+    if size is None:
+        return [0.0, 0.0, 1.0]
+    files, nbytes = size
+    return [math.log1p(max(0, files)), math.log1p(max(0, nbytes) / MIB), 0.0]
 
 
 def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at: float, steps: int) -> None:
@@ -239,20 +274,21 @@ class ModelWeights:
     def raw_outputs(self, shards: Sequence[Shard], machine: str) -> list[list[float]]:
         """The network's outputs (log1p scale, unclamped) for each shard of a set running together
         on `machine`, a shard given as (tokens, declared profile or None, elapsed seconds, the
-        default's estimate at its start)."""
+        default's estimate at its start, its input size)."""
         d = self.dims
         sums = [self.token_sum(sh[0]) for sh in shards]
         total = [sum(col) for col in zip(*sums)] if sums else []
         n_other = len(shards) - 1
         mvec = self.machine_vector(machine)
         out: list[list[float]] = []
-        for (_, profile, elapsed, default), own in zip(shards, sums):
+        for (_, profile, elapsed, default, size), own in zip(shards, sums):
             shard = list(own)
             if profile:
                 prow = self._row.unpack_from(self._map, self._prof_off + 4 * d.embed * bucket(profile, d.profiles))
                 shard = [a + b for a, b in zip(shard, prow)]
             neigh = [(t - o) / n_other for t, o in zip(total, own)] if n_other > 0 else [0.0] * d.embed
-            x = [*shard, *neigh, math.log1p(max(0.0, elapsed)), math.log1p(n_other), *default_inputs(default), *mvec]
+            x = [*shard, *neigh, math.log1p(max(0.0, elapsed)), math.log1p(n_other), *default_inputs(default),
+                 *size_scalars(size), *mvec]
             h = [max(0.0, b + sum(w * v for w, v in zip(row, x))) for row, b in zip(self.w1, self.b1)]
             out.append([b + sum(w * v for w, v in zip(row, h)) for row, b in zip(self.w2, self.b2)])
         return out
@@ -264,10 +300,11 @@ class ModelWeights:
         return [_pairs([math.expm1(max(0.0, t)) for t in y]) for y in self.raw_outputs(shards, machine)]
 
     def roll(self, tokens: Sequence[str], profile: str | None, neighbours: Sequence[Sequence[str]], machine: str,
-             default: Sequence[float], points: int = 16) -> tuple[float, ...]:
+             default: Sequence[float], size: InputSize, points: int = 16) -> tuple[float, ...]:
         """The model rolled forward over a shard's run from its start, with the shards running
-        beside it then (`neighbours`, their token lists) as its neighbours throughout and the
-        default's estimate at its start (`default`, as `default_inputs` takes it): the
+        beside it then (`neighbours`, their token lists) as its neighbours throughout, the
+        default's estimate at its start (`default`, as `default_inputs` takes it) and its input
+        size (`size`, as `size_scalars` takes it): the
         remaining time and the peak memory over the run at the start (q_lo, q_hi), and at
         `points` evenly spaced times over that median remaining time the memory and CPU. Returns
         (memory: mean of q_lo, max of q_hi; CPU: mean of q_lo, mean of q_hi; remaining time q_lo,
@@ -287,7 +324,8 @@ class ModelWeights:
             neigh = [a + b for a, b in zip(neigh, self.token_sum(toks))]
         if n:
             neigh = [v / n for v in neigh]
-        x = [*shard, *neigh, 0.0, math.log1p(n), *default_inputs(default), *self.machine_vector(machine)]
+        x = [*shard, *neigh, 0.0, math.log1p(n), *default_inputs(default), *size_scalars(size),
+             *self.machine_vector(machine)]
         e_col = 2 * d.embed  # the input log1p(elapsed_s)
         base = [b + sum(w * v for w, v in zip(row, x)) for row, b in zip(self.w1, self.b1)]
         col = [row[e_col] for row in self.w1]

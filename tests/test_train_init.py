@@ -176,7 +176,7 @@ class TestTrainInit(unittest.TestCase):
             train_init(trainer, records, 0.0, QueueTrainLog(self.logs, "qm"), epochs=8, batch=4, shuffle=16,
                        half_life_h=half_life_h)
             with torch.no_grad():
-                return float(torch.expm1(trainer.model.forward_set([(tokens, None, 0.0, (1.0, 1.0, 1.0, 30.0))], "allegro")[0][5]))
+                return float(torch.expm1(trainer.model.forward_set([(tokens, None, 0.0, (1.0, 1.0, 1.0, 30.0), None)], "allegro")[0][5]))
 
         self.assertLess(high_remaining(6.0), 30.0)
         self.assertGreater(high_remaining(0.0), 60.0)

@@ -12,7 +12,8 @@ where a prediction P is [memory, memory high, CPU, CPU high, remaining s, remain
 peak, peak high]: for the model, `ModelWeights.roll` (memory: the mean of its median over the
 run and the largest of its high quantile; CPU: the means of its median and high quantile; the
 remaining time and the peak memory over the run at the start, median and high; the default's
-estimate at the start, `predictor.default_estimate`, among its inputs); for the
+estimate at the start, `predictor.default_estimate`, and the shard's input size from its
+spec, `model_weights.input_size`, among its inputs); for the
 default, `DefaultPredictor` at the start (memory at the level a run holds and its bound; its
 mean cores, also as the high value; its expected time, also as the high value; its typical peak
 and its bound). `steps` is the weights' training steps. With `predictor = model` the model's roll
@@ -28,7 +29,7 @@ its window back from this log at its first use.
 
 Work, from the construction: at a shard's start one `stat` of the weights file (mapped once per
 version), the model's roll unless the scheduler planned with it (a token sum for each of the shards running on the machine, one first
-layer of `hidden x inputs` = 48 x 42 products, then 16 points of 48 + 8 x 48), the default's
+layer of `hidden x inputs` = 48 x 45 products, then 16 points of 48 + 8 x 48), the default's
 history lookups (for its prediction and for the model's input), and the margins: three sorts of
 the window's scores, once per change of the window (runs added or aged out), else three
 additions; at its end one line of about 400 bytes and one entry of three scores in the window,
@@ -54,6 +55,7 @@ from typing import Any, Mapping, Sequence
 from ..config import QueueConfig
 from .calibration import SCORED_STATES
 from .eventlog import QueueShadowLog
+from .model_weights import input_size
 from .predictor import DefaultPredictor, PredictorSwitch, ShardQuery, default_estimate
 from .scheduler import History
 
@@ -91,7 +93,7 @@ class ShadowRecorder:
                 return None
             if raw is None:
                 raw = weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
-                                   default_estimate(history, spec))
+                                   default_estimate(history, spec), input_size(spec.get("inputs_size")))
             model = self.calibrator.apply(raw, now)
             d = DefaultPredictor(history).shard_need(ShardQuery(spec, tuple(tokens), 0.0))
             default = (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi, d.remaining_s, d.remaining_hi_s, d.peak_gib,

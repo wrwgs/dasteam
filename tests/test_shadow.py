@@ -30,7 +30,7 @@ from dasteam.queue.train_status import TrainStatus, status_path
 from dasteam.tui import top
 from dasteam.tui.snapshot import collect
 from dasteam.queue.dispatcher import Dispatcher
-from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
+from dasteam.queue.manifest import normalize_cmd_tokens, size_inputs, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
 from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, ShardQuery, default_estimate, weights_path
 from dasteam.queue.runrecord import start_default
@@ -57,8 +57,8 @@ class TestRoll(unittest.TestCase):
             w = ModelWeights(path)
             try:
                 me, nbs = ("cargo", "build", "-p", "<N>"), [("lake", "build"), ("make",)]
-                got = w.roll(me, "rust", nbs, "allegro", D, points=4)
-                sets = lambda t: [(me, "rust", t, D), *[(nb, None, 0.0, (0.0,) * 4) for nb in nbs]]  # noqa: E731
+                got = w.roll(me, "rust", nbs, "allegro", D, (4, 1 << 20), points=4)
+                sets = lambda t: [(me, "rust", t, D, (4, 1 << 20)), *[(nb, None, 0.0, (0.0,) * 4, None) for nb in nbs]]  # noqa: E731
                 first = w.predict(sets(0.0), "allegro")[0]
                 self.assertEqual(got[4:8], first[4:8])  # remaining time and peak over the run: at the start
                 rows = [w.predict(sets(first[4] * i / 4), "allegro")[0] for i in range(4)]
@@ -66,8 +66,8 @@ class TestRoll(unittest.TestCase):
                         sum(r[3] for r in rows) / 4)
                 for a, b in zip(got[:4], want):
                     self.assertAlmostEqual(a, b, places=12)
-                alone = w.roll(me, None, [], "allegro", D, points=1)
-                self.assertEqual(alone[4:6], w.predict([(me, None, 0.0, D)], "allegro")[0][4:6])
+                alone = w.roll(me, None, [], "allegro", D, None, points=1)
+                self.assertEqual(alone[4:6], w.predict([(me, None, 0.0, D, None)], "allegro")[0][4:6])
             finally:
                 w.close()
 
@@ -149,6 +149,7 @@ class TestShadowLog(unittest.TestCase):
             shards = [{"id": f"s{i}", "kind": "task", "cmd": [sys.executable, "-c", f"import time; time.sleep(1.{i})"],
                        "cores": 1, "expected_s": 2.0} for i in range(2)]
         m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": shards}, queue_cfg=qcfg)
+        size_inputs(m)  # as `queue submit` does
         store = LocalStore(cfg)
         store.submit_job(job_id="job-shadow", queue_name="testq", who="Alice", team="default", prio="medium",
                          label="run", manifest=m)
@@ -189,7 +190,7 @@ class TestShadowLog(unittest.TestCase):
                     d_in = default_estimate(History([]), specs[x["shard"]])
                     self.assertEqual(starts[x["shard"]], d_in)
                     nbs = [normalize_cmd_tokens(specs[o]["cmd"]) for o in specs if o != x["shard"]]
-                    rolls = [[round(v, 4) for v in w.roll(toks, None, n, cfg.queue_local_name, d_in)] for n in ([], nbs)]
+                    rolls = [[round(v, 4) for v in w.roll(toks, None, n, cfg.queue_local_name, d_in, None)] for n in ([], nbs)]
                     self.assertIn(x["model"], rolls)
                     d = DefaultPredictor(History([])).shard_need(ShardQuery(specs[x["shard"]], tuple(toks), 0.0))
                     self.assertEqual(x["default"], [round(v, 4) for v in (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi,
@@ -240,7 +241,8 @@ class TestShadowLog(unittest.TestCase):
             try:
                 toks = normalize_cmd_tokens(sleep)
                 for x in lines:
-                    rolls = [[round(v, 4) for v in w.roll(toks, None, [toks] * k, cfg.queue_local_name, starts[x["shard"]])]
+                    rolls = [[round(v, 4) for v in w.roll(toks, None, [toks] * k, cfg.queue_local_name, starts[x["shard"]],
+                                                          None)]
                              for k in range(4)]
                     self.assertIn(x["model"], rolls)
             finally:
@@ -248,10 +250,48 @@ class TestShadowLog(unittest.TestCase):
 
     def test_weights_of_the_previous_format_log_nothing_and_fail_no_tick(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            _, lines, _, err = self.run_two(td, shadow=True, weights=True, version=3)  # no default's estimate as input
+            _, lines, _, err = self.run_two(td, shadow=True, weights=True, version=4)  # no input size as input
             self.assertEqual(lines, [])
-            self.assertEqual(err.count("shadow predictions not logged (weights invalid: unknown format version 3)"), 1)
+            self.assertEqual(err.count("shadow predictions not logged (weights invalid: unknown format version 4)"), 1)
             self.assertNotIn("shadow prediction failed", err)
+
+    def test_the_shadow_rolls_with_the_input_size_taken_at_submit(self) -> None:
+        # real ticks: a shard naming inputs is rolled with their size from its spec (files,
+        # bytes), a shard naming none with the missing-size indicator
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td) / "data"
+            data.mkdir()
+            (data / "a.bin").write_bytes(b"a" * (3 << 20))
+            (data / "b.bin").write_bytes(b"b" * 1000)
+            shards = [{"id": "s0", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.0)"],
+                       "cores": 1, "expected_s": 2.0, "inputs": [str(data / "a.bin"), str(data / "b.bin")]},
+                      {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.1)"],
+                       "cores": 1, "expected_s": 2.0}]
+            home, lines, m, err = self.run_two(td, shadow=True, weights=True, shards=shards)
+            self.assertNotIn("failed", err)
+            specs = {s["id"]: s for s in m["shards"]}
+            self.assertEqual(specs["s0"]["inputs_size"], {"files": 2, "bytes": (3 << 20) + 1000, "unknown": 0})
+            self.assertNotIn("inputs_size", specs["s1"])
+            self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
+            machine = load_config(home=home, allow_unsafe_fs=True).queue_local_name
+            w = ModelWeights(weights_path(home, "testq"))
+            try:
+                for x in lines:
+                    spec = specs[x["shard"]]
+                    toks = normalize_cmd_tokens(spec["cmd"])
+                    d_in = default_estimate(History([]), spec)
+                    nbs = [normalize_cmd_tokens(specs[o]["cmd"]) for o in specs if o != x["shard"]]
+
+                    def rolls(size: tuple[int, int] | None) -> list[list[float]]:
+                        return [[round(v, 4) for v in w.roll(toks, None, n, machine, d_in, size)] for n in ([], nbs)]
+
+                    if x["shard"] == "s0":
+                        self.assertIn(x["model"], rolls((2, (3 << 20) + 1000)))
+                        self.assertNotIn(x["model"], rolls(None))
+                    else:
+                        self.assertIn(x["model"], rolls(None))
+            finally:
+                w.close()
 
     def test_the_dispatcher_calibrates_on_the_window_it_reads_from_the_log(self) -> None:
         # real ticks: a shadow log of CAL_MIN_RUNS + 10 runs scored in the last minutes whose raw
@@ -317,7 +357,7 @@ class TestShadowLog(unittest.TestCase):
                     pred = switch.predictor(History([]), t)
                     self.assertIsInstance(pred, ModelPredictor)
                     got = astuple(pred.need([ShardQuery(spec, toks, 0.0)], machine)[0])
-                    raw = w.predict([(toks, None, 0.0, default_estimate(History([]), spec))], machine)[0]
+                    raw = w.predict([(toks, None, 0.0, default_estimate(History([]), spec), None)], machine)[0]
                     return got, raw
 
                 for x in lines:
@@ -356,7 +396,7 @@ class TestShadowLog(unittest.TestCase):
             w = ModelWeights(weights_path(home, "testq"))
             try:
                 self.assertEqual(astuple(pred.need([ShardQuery(spec, toks, 5.0)], machine)[0]),
-                                 w.predict([(toks, None, 5.0, default_estimate(History([]), spec))], machine)[0])
+                                 w.predict([(toks, None, 5.0, default_estimate(History([]), spec), None)], machine)[0])
             finally:
                 w.close()
 
