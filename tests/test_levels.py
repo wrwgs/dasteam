@@ -26,14 +26,15 @@ os.environ["DASTEAM_CGROUP"] = "off"
 class TestLevelTable(unittest.TestCase):
     def test_default_table_matches_the_model_by_substring_case_ignored(self) -> None:
         t = LevelTable.from_config(None)
-        self.assertEqual(t.levels(), [8, 7, 6, 5])
+        self.assertEqual(t.levels(), [8, 7, 6, 5, 4])
         self.assertEqual(t.level_of("claude-fable-5-2"), 8)
         self.assertEqual(t.level_of("gpt-6.3-ASTRA"), 7)
         self.assertEqual(t.level_of("Claude-Opus-5-5", "high"), 6)
         self.assertEqual(t.level_of("Gemini 4 Neon (Medium)"), 6)
-        self.assertEqual(t.level_of("kimi-k3.1"), 6)
-        self.assertEqual(t.level_of("claude-sonnet-5-5"), 5)
-        self.assertEqual(t.level_of("terra-2"), 5)
+        self.assertEqual(t.level_of("kimi-k3.1"), 5)
+        self.assertEqual(t.level_of("gpt-6.2-sol"), 5)
+        self.assertEqual(t.level_of("claude-sonnet-5-5"), 4)
+        self.assertEqual(t.level_of("terra-2"), 4)
         self.assertIsNone(t.level_of("claude-haiku-5-5"))  # unknown: no level
         self.assertIsNone(t.level_of(None))
 
@@ -105,10 +106,10 @@ class TestSessionLevels(unittest.TestCase):
         self.assertEqual(self.row("Hector")["level"], 6)
         # The table is authoritative: a model it knows has the table's level, whatever was declared.
         self.store.touch_turn(session_id="h-sid", model="claude-sonnet-5-5")
-        self.assertEqual(self.row("Hector")["level"], 5)
+        self.assertEqual(self.row("Hector")["level"], 4)
         rc, _, err = self.msg("join", "--as", "Hector", "--topic", "team-t", "--level", "L9")
         self.assertNotEqual(rc, 0)
-        self.assertIn("'L9' is no level: the levels are L8, L7, L6, L5", err)
+        self.assertIn("'L9' is no level: the levels are L8, L7, L6, L5, L4", err)
 
     def test_effort_from_join_shown_in_who_and_used_for_the_level(self) -> None:
         (self.home / "config.toml").write_text('[levels]\nL6 = ["opus"]\nL7 = ["opus@max"]\n', encoding="utf-8")
@@ -174,8 +175,9 @@ class TestLevelTexts(unittest.TestCase):
         self.assertNotIn("L5 senior", manager)
         for row in ("| L8 | Fable | architecture, soundness, the hardest diagnosis |",
                     "| L7 | Astra | difficult implementation and review |",
-                    "| L6 | Opus, Neon, Kimi | specified implementation and tests |",
-                    "| L5 | Sonnet, Terra | mechanical, well-specified work: runs, gates, ports, tables |"):
+                    "| L6 | Opus, Neon | specified implementation and tests |",
+                    "| L5 | Kimi, Sol | well-designed, bounded implementation tasks and tests |",
+                    "| L4 | Sonnet, Terra | mechanical, well-specified work: runs, gates, ports, tables |"):
             self.assertIn(row, manager)
         self.assertIn("Roles are separate from levels.", manager)
         skill = (self.ROOT / "skills" / "team" / "SKILL.md").read_text(encoding="utf-8")
