@@ -12,7 +12,8 @@ written to a run-data file in a temporary directory (the store the replay draws 
 the runs of the history already finished) and learned from with the given replay. Each scored
 run is scored at its start as the shadow log scores a shard the dispatcher starts
 (`shadow.ShadowRecorder`): the model by `ModelWeights.roll` on the weights written at the last
-poll before it, with the runs then running on its machine as its neighbours, and the default by
+poll before it, with the runs then running on its machine as its neighbours, calibrated by
+`shadow.Calibrator` on the scored runs that ended before its start (`raw`: uncalibrated), and the default by
 the estimate its `start` event recorded (`RunRecord.default`: what the history of the runs
 finished before it gave). Scores, for the model and the default, of the peak memory over the run,
 the CPU (the run's mean cores) and the remaining time at the start: coverage of the high estimate
@@ -22,12 +23,15 @@ command the model had learned from online before the run's start.
 
 Cost: the used runs of the logs in memory (as many as train-init's first pass uses), a model and
 its training as in train-init and train-serve, the weights written once per poll in which the
-model stepped before a scored run's start, and one roll per scored run (a token sum per
-neighbour, one first layer, 16 points).
+model stepped before a scored run's start, one roll per scored run (a token sum per
+neighbour, one first layer, 16 points), and the calibration's margins (three sorts of the
+window, at most once per scored run; the window holds the scored runs of the last
+`CAL_WINDOW_S` seconds).
 """
 
 from __future__ import annotations
 
+import heapq
 import json
 import random
 import sys
@@ -46,6 +50,7 @@ from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
 from ..queue.runstore import RunStoreWriter
 from ..queue.scheduler import expected_remaining_s
+from ..queue.shadow import Calibrator
 from .init import BATCH, EPOCHS, SHUFFLE, selected, train_init
 from .model import Trainer
 from .serve import ReplayPool, StoreFollower, limit_resources, serve
@@ -58,7 +63,7 @@ SEEN_BINS: tuple[tuple[int, int | None, str], ...] = ((0, 0, "0"), (1, 1, "1"), 
 # A prediction P, as the shadow log's: memory, memory high, CPU, CPU high, remaining s, remaining
 # high s, peak, peak high. The metrics scored: (name, index of the typical value in P, unit).
 METRICS: tuple[tuple[str, int, str], ...] = (("peak", 6, "G"), ("cpu", 2, "c"), ("rem", 4, "s"))
-PREDICTORS = ("model", "default")
+PREDICTORS = ("model", "raw", "default")  # raw: the model before calibration
 
 
 @dataclass(frozen=True)
@@ -70,9 +75,10 @@ class Scored:
     wall_s: float
     peak_gib: float
     cores: float  # the run's mean cores
-    model: tuple[float, ...]
+    model: tuple[float, ...]  # calibrated
     default: tuple[float, ...] | None  # None: its start event recorded no default estimate
     seen: int | None  # runs of its command learned from online before it; None: known at train-init
+    raw: tuple[float, ...] | None = None  # the model before calibration
 
     def actual(self, metric: str) -> float:
         return {"peak": self.peak_gib, "cpu": self.cores, "rem": self.wall_s}[metric]
@@ -117,11 +123,12 @@ def model_prediction(weights: ModelWeights, rec: RunRecord) -> tuple[float, ...]
 def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half_life_h: float, replay: int,
              cutoff: float | None = None, holdout: float = HOLDOUT, epochs: int = EPOCHS, batch: int = BATCH,
              shuffle: int = SHUFFLE, seed: int = 0, interval_s: float = INTERVAL_S,
-             say: Callable[[str], None] = lambda _l: None) -> list[Scored]:
+             calibrator: Calibrator | None = None, say: Callable[[str], None] = lambda _l: None) -> list[Scored]:
     """Train `trainer` as train-init at the cutoff (`cutoff`, else the start of the most recent
     `holdout` fraction of the runs), follow the history as train-serve with `replay`, and score
     the runs started at or after the cutoff (see the module docstring). `runs` are the runs
-    train-init would use; `workdir` is a temporary directory for the store and weights."""
+    train-init would use; `workdir` is a temporary directory for the store and weights;
+    `calibrator` has the live one's settings (`shadow.Calibrator()`) unless given."""
     order = sorted(runs, key=lambda r: r.start)
     if cutoff is None:
         cutoff = order[min(len(order) - 1, int(len(order) * (1.0 - holdout)))].start
@@ -148,6 +155,19 @@ def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half
     scored: list[Scored] = []
     learned: Counter[str] = Counter()
     current: dict[str, Any] = {"weights": None, "steps": -1}
+    cal = calibrator if calibrator is not None else Calibrator()
+    ended: list[tuple[float, int, tuple[float, ...], tuple[float, float, float]]] = []  # heap by end
+
+    def score_at_start(w: ModelWeights, rec: RunRecord) -> Scored:
+        """The run scored at its start; the scored runs that ended by then enter the window first."""
+        while ended and ended[0][0] <= rec.start:
+            t_end, _, raw_p, outcome = heapq.heappop(ended)
+            cal.add(t_end, raw_p, outcome)
+        raw = model_prediction(w, rec)
+        got = Scored(rec.machine, rec.start, rec.wall_s, actual_peak(rec), mean_cores(rec), cal.apply(raw, rec.start),
+                     default_prediction(rec), None if rec.key_exact in known else learned[rec.key_exact], raw)
+        heapq.heappush(ended, (rec.start + rec.wall_s, len(scored), raw, (got.peak_gib, got.cores, got.wall_s)))
+        return got
 
     def weights_at(t: float) -> ModelWeights:
         """The weights as train-serve would have written them by `t` (written once per step count)."""
@@ -175,9 +195,7 @@ def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half
             if j > i:
                 w = weights_at(t - interval_s)
                 for rec in held[i:j]:
-                    scored.append(Scored(rec.machine, rec.start, rec.wall_s, actual_peak(rec), mean_cores(rec),
-                                         model_prediction(w, rec), default_prediction(rec),
-                                         None if rec.key_exact in known else learned[rec.key_exact]))
+                    scored.append(score_at_start(w, rec))
                 state["held"] = j
             k = int(state["later"])
             while k < len(later) and later[k].start + later[k].wall_s <= t:
@@ -216,8 +234,8 @@ def _median(v: list[float]) -> float | None:
 
 
 def score(rows: Sequence[Scored]) -> dict[str, Any]:
-    """`n`, and for the model and the default (over the runs with its estimate: `n` of its own)
-    per metric (`METRICS`) the coverage of the high estimate `cov` (%) and the median absolute
+    """`n`, and for the model (calibrated), the raw model and the default (each over the runs
+    with its prediction: `n` of its own) per metric (`METRICS`) the coverage of the high estimate `cov` (%) and the median absolute
     error of the typical one `err`."""
 
     def metrics(pairs: list[tuple[Scored, tuple[float, ...]]]) -> dict[str, Any]:
@@ -230,6 +248,7 @@ def score(rows: Sequence[Scored]) -> dict[str, Any]:
         return out
 
     return {"n": len(rows), "model": metrics([(r, r.model) for r in rows]),
+            "raw": metrics([(r, r.raw) for r in rows if r.raw is not None]),
             "default": metrics([(r, r.default) for r in rows if r.default is not None])}
 
 
@@ -247,8 +266,8 @@ def summary(rows: Sequence[Scored]) -> dict[str, Any]:
 
 
 def summary_lines(s: dict[str, Any]) -> list[str]:
-    """A row per group: n, then per metric the model's and the default's coverage of the high
-    estimate and median error (model|default)."""
+    """A row per group: n, then per metric the model's (calibrated), the raw model's and the
+    default's coverage of the high estimate and median error (model|raw|default)."""
 
     def fmt(v: float | None, spec: str) -> str:
         return "-" if v is None else format(v, spec)
@@ -256,12 +275,12 @@ def summary_lines(s: dict[str, Any]) -> list[str]:
     def row(name: str, x: dict[str, Any]) -> str:
         parts = []
         for metric, _, unit in METRICS:
-            m, d = x["model"][metric], x["default"][metric]
-            parts.append(f"{metric} ≤hi {fmt(m['cov'], '.1f')}|{fmt(d['cov'], '.1f')}% "
-                         f"err {fmt(m['err'], '.3g')}|{fmt(d['err'], '.3g')}{unit}")
+            got = [x[pred][metric] for pred in PREDICTORS]
+            parts.append(f"{metric} ≤hi {'|'.join(fmt(g['cov'], '.1f') for g in got)}% "
+                         f"err {'|'.join(fmt(g['err'], '.3g') for g in got)}{unit}")
         return f"{name:<14} n {x['n']:>6}  " + " · ".join(parts)
 
-    out = [f"{'':<14} {'':>8}  model|default"]
+    out = [f"{'':<14} {'':>8}  model|raw|default"]
     out += [row("all", s["all"])] + [row(m, x) for m, x in s["machines"].items()]
     out.append(row("new commands", s["new_commands"]))
     out += [row(f"  seen {label}", x) for label, x in s["new_by_seen"].items()]

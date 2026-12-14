@@ -18,6 +18,7 @@ from dasteam.queue.model_weights import Dims
 from dasteam.queue.predictor import weights_path
 from dasteam.queue.runrecord import RunRecord
 from dasteam.queue.runstore import runs_path
+from dasteam.queue.shadow import Calibrator, calibrated
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
 if HAVE_TORCH:
@@ -91,6 +92,32 @@ class TestTrainEval(unittest.TestCase):
         self.assertEqual(s["default"]["rem"], {"cov": 100.0, "err": 10.0})
         self.assertEqual(default_prediction(runs[30]), (2.0, 3.0, 0.5, 0.5, 20.0, 20.0, 2.0, 3.0))
         self.assertIsNone(default_prediction(_run(A, 0.0, 10.0, 1.0, None)))
+
+    def test_the_high_estimates_are_calibrated_on_the_scored_runs_that_ended_before_the_start(self) -> None:
+        # 40 runs of 10 s train; 40 scored, one every 5 s, each 12 s long: a run's window holds the
+        # scored runs that ended by its start (two fewer than started), as the shadow's would
+        rng = random.Random(9)
+        runs = [_run(A, 100.0 * i, 10.0, 1.0) for i in range(40)]
+        runs += [_run(A, 5000.0 + 5.0 * i, 12.0, 1.0 + rng.random()) for i in range(40)]
+        work = self.home / "w"
+        work.mkdir()
+        trainer = Trainer(work / "weights.bin", Dims(), lr=3e-3, seed=0)
+        rows = evaluate(runs, trainer, work, half_life_h=0.0, replay=0, cutoff=5000.0, epochs=1, batch=8, shuffle=16,
+                        calibrator=Calibrator(window_s=3600.0, min_runs=5))
+        self.assertEqual(len(rows), 40)
+        cal = Calibrator(window_s=3600.0, min_runs=5)
+        done: list[tuple[float, int]] = []
+        for i, r in enumerate(sorted(rows, key=lambda r: r.start)):
+            ended = sorted((x.start + x.wall_s, j) for j, x in enumerate(rows) if x.start + x.wall_s <= r.start)
+            for t, j in ended:
+                if (t, j) not in done:
+                    done.append((t, j))
+                    cal.add(t, rows[j].raw, (rows[j].peak_gib, rows[j].cores, rows[j].wall_s))
+            self.assertEqual(len(cal), max(0, i - 2))  # runs i - 3 and earlier ended 12 s after their start
+            self.assertEqual(r.model, calibrated(r.raw, cal.margins(r.start)))
+        self.assertNotEqual([r.model for r in rows[-10:]], [r.raw for r in rows[-10:]])
+        s = summary(rows)["all"]
+        self.assertEqual((s["raw"]["n"], s["model"]["n"]), (40, 40))
 
     def test_mean_cores_weights_the_partial_last_slot(self) -> None:
         rec = RunRecord(A, "p|a", "allegro", 0.0, 5.0, "done", 0, 2.0, (1.0,) * 3, (1.0, 2.0, 4.0), ())

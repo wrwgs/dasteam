@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import os
 import random
 import statistics
@@ -22,7 +23,8 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.platform.metrics import HostSampler
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.eventlog import QueueShadowLog
-from dasteam.queue.shadow import ShadowScore, accuracy_lines
+from dasteam.queue.shadow import (CAL_LEVEL, CAL_MIN_RUNS, CAL_WINDOW_S, Calibrator, ShadowScore, accuracy_lines,
+                                  calibrated)
 from dasteam.queue.train_status import TrainStatus, status_path
 from dasteam.tui import top
 from dasteam.tui.snapshot import collect
@@ -67,6 +69,61 @@ class TestRoll(unittest.TestCase):
                 self.assertEqual(alone[4:6], w.predict([(me, None, 0.0, D)], "allegro")[0][4:6])
             finally:
                 w.close()
+
+
+def _p(hi: float, lo: float = 0.1) -> list[float]:
+    """A prediction P whose high peak, CPU and remaining time are all `hi`, typical all `lo`."""
+    return [lo, hi, lo, hi, lo, hi, lo, hi]
+
+
+class TestCalibrator(unittest.TestCase):
+    def test_the_margin_covers_the_level_of_the_window_in_log1p_units(self) -> None:
+        cal = Calibrator(window_s=100.0, min_runs=9, level=0.9)
+        # outcomes 1..10 against a raw high of 1: scores log1p(k) - log1p(1); ceil(11 * 0.9) = 10:
+        # the 10th smallest, the largest; per output (peak from the outcome's first, CPU second,
+        # remaining time third)
+        for k in range(1, 11):
+            cal.add(float(k), _p(1.0), (float(k), 2.0 * k, 3.0 * k))
+        m = cal.margins(10.0)
+        assert m is not None
+        want = [math.log1p(10.0) - math.log1p(1.0), math.log1p(20.0) - math.log1p(1.0), math.log1p(30.0) - math.log1p(1.0)]
+        for a, b in zip(m, want):
+            self.assertAlmostEqual(a, b)
+        got = cal.apply(_p(1.0), 10.0)
+        self.assertAlmostEqual(got[7], 10.0)  # peak high: covers every outcome of the window
+        self.assertAlmostEqual(got[3], 20.0)
+        self.assertAlmostEqual(got[5], 30.0)
+        self.assertEqual(got[0::2], (0.1,) * 4)  # typical values untouched
+        # 20 runs: ceil(21 * 0.9) = 19th smallest; an over-covering raw high gets a negative margin
+        cal = Calibrator(window_s=1000.0, min_runs=9, level=0.9)
+        for k in range(1, 21):
+            cal.add(float(k), _p(100.0), (float(k),) * 3)
+        m = cal.margins(20.0)
+        assert m is not None
+        self.assertAlmostEqual(m[0], math.log1p(19.0) - math.log1p(100.0))
+        self.assertAlmostEqual(cal.apply(_p(100.0), 20.0)[7], 19.0)
+        covered = sum(1 for k in range(1, 21) if k <= cal.apply(_p(100.0), 20.0)[7] + 1e-9)
+        self.assertEqual(covered, 19)  # the level, over the window
+
+    def test_only_runs_ended_by_now_and_inside_the_window_count(self) -> None:
+        cal = Calibrator(window_s=100.0, min_runs=3, level=0.5)
+        for t in (10.0, 20.0, 30.0):
+            cal.add(t, _p(1.0), (1.0, 1.0, 1.0))  # score 0
+        cal.add(40.0, _p(1.0), (99.0, 99.0, 99.0))  # ends at 40: not known at 35
+        self.assertEqual(cal.margins(35.0), (0.0, 0.0, 0.0))
+        self.assertEqual(cal.margins(39.999), (0.0, 0.0, 0.0))
+        m = cal.margins(40.0)  # 4 runs, ceil(5 * 0.5) = 3rd smallest: still 0; level 0.9 would take 99's
+        self.assertEqual(m, (0.0, 0.0, 0.0))
+        self.assertEqual(cal.margins(115.0), (0.0, 0.0, 0.0))  # 10 aged out: 20, 30, 40 left
+        self.assertIsNone(cal.margins(125.0))  # 20 aged out too: 2 runs left, fewer than 3
+        self.assertEqual(len(cal), 2)
+        self.assertEqual(calibrated(_p(1.0), None), tuple(_p(1.0)))
+        self.assertIsNone(Calibrator(min_runs=CAL_MIN_RUNS).margins(0.0))
+        self.assertEqual((CAL_WINDOW_S, CAL_LEVEL), (7200.0, 0.9))
+
+    def test_a_high_estimate_is_never_moved_below_the_typical_one(self) -> None:
+        self.assertEqual(calibrated([0.5, 1.0, 0.5, 1.0, 0.5, 1.0, 0.5, 1.0], (-5.0, -5.0, -5.0))[1::2],
+                         (1.0, 0.5, 0.5, 0.5))  # memory (index 1) is not calibrated
 
 
 class TestShadowLog(unittest.TestCase):
@@ -192,6 +249,34 @@ class TestShadowLog(unittest.TestCase):
             self.assertEqual(lines, [])
             self.assertEqual(err.count("shadow predictions not logged (weights invalid: unknown format version 3)"), 1)
             self.assertNotIn("shadow prediction failed", err)
+
+    def test_the_dispatcher_calibrates_on_the_window_it_reads_from_the_log(self) -> None:
+        # real ticks: a shadow log of CAL_MIN_RUNS + 10 runs scored in the last minutes whose raw
+        # high estimates (1) missed every outcome (2 G, 3 cores, 4 s); the dispatcher's lines carry
+        # the raw roll and the model calibrated by the margin of that window; a line older than the
+        # window and a cancelled run do not count
+        with tempfile.TemporaryDirectory() as td:
+            logs = Path(td) / "home" / "logs"
+            log = QueueShadowLog(logs, "testq")
+            now = time.time()
+            log.line(now - CAL_WINDOW_S - 60.0, job="old", shard="o", attempt=1, machine="m", state="done", steps=1,
+                     actual=[0.1, 500.0, 500.0, 500.0], model=_p(1.0), default=_p(1.0))
+            log.line(now - 30.0, job="c", shard="c", attempt=1, machine="m", state="cancelled", steps=1,
+                     actual=[0.1, 500.0, 500.0, 500.0], model=_p(1.0), raw=_p(1.0), default=_p(1.0))
+            for i in range(CAL_MIN_RUNS + 10):
+                log.line(now - 300.0 + i, job="w", shard=f"w{i}", attempt=1, machine="m", state="done", steps=1,
+                         actual=[0.1, 2.0, 3.0, 4.0], model=_p(9.0), raw=_p(1.0), default=_p(1.0))
+            _, lines, _, err = self.run_two(td, shadow=True, weights=True)
+            lines = [x for x in lines if x["job"] == "job-shadow"]
+            self.assertNotIn("failed", err)
+            self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
+            margin = [math.log1p(v) - math.log1p(1.0) for v in (2.0, 3.0, 4.0)]
+            for x in lines:
+                self.assertEqual(len(x["raw"]), 8)
+                for (_, hi, _), m in zip([("peak", 7, 0), ("cpu", 3, 1), ("rem", 5, 2)], margin):
+                    want = max(x["raw"][hi - 1], math.expm1(math.log1p(x["raw"][hi]) + m))
+                    self.assertAlmostEqual(x["model"][hi], want, delta=2e-4)
+                self.assertEqual(x["model"][0::2], x["raw"][0::2])
 
     def test_nothing_is_logged_without_weights_or_with_the_switch_off(self) -> None:
         with tempfile.TemporaryDirectory() as td:
