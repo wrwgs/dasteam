@@ -19,12 +19,26 @@ from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
-from ..util import EX_BUSY, EX_TEMPFAIL, EX_UNAVAILABLE, EX_USAGE, UsageError, flatten_one_line, fmt_age, fmt_ts, now_ts, wait_slice_s
+from ..util import (
+    EX_BUSY,
+    EX_TEMPFAIL,
+    EX_UNAVAILABLE,
+    EX_USAGE,
+    UsageError,
+    day_start,
+    flatten_one_line,
+    fmt_age,
+    fmt_ts,
+    hour_of,
+    now_ts,
+    wait_slice_s,
+)
 from . import blocked, cache_prune, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
     REMOTE_IGNORED,
+    TEST_ONLY_NOTE,
     load_manifest_data,
     normalize_cmd_tokens,
     single_shard_manifest,
@@ -401,6 +415,8 @@ def _submit_manifest(
               "queue has room: then submit it once, with anything else you held back", file=sys.stderr)
         return EX_BUSY
     notes = [REMOTE_IGNORED] if remote_ignored else []
+    if manifest.get("test_only"):
+        notes.append(TEST_ONLY_NOTE)
     notes += outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
     notes += checks.write_overlaps(manifest, store.list_jobs(queue_name=queue_name, active_only=True, limit=200))
     serial = checks.serial_hint(
@@ -505,6 +521,29 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
     for ch in (job.get("manifest") or {}).get("prio_changes") or []:
         lines.append(f"  prio: {ch['old']} -> {ch['new']} by {ch['by']}, {fmt_age(now_ts() - float(ch['t']))} ago")
     return lines
+
+
+def test_only_by_hour(store: Any, now: float, tz_name: str | None) -> dict[str, Any]:
+    """Today's jobs (in `tz_name`) by hour of submission: how many, and how many test-only
+    (`manifest.test_only_job`, as `job_submits` records it)."""
+    day, day_t = day_start(now, tz_name)
+    hours: dict[int, list[int]] = {}
+    for j in store.jobs_since(day_t):
+        h = hours.setdefault(hour_of(float(j["created_at"]), tz_name), [0, 0])
+        h[0] += 1
+        h[1] += int(bool(j["test_only"]))
+    return {"day": day, "hours": [{"hour": h, "jobs": n, "test_only": t} for h, (n, t) in sorted(hours.items())]}
+
+
+def format_test_only_by_hour(rows: dict[str, Any]) -> str:
+    def share(t: int, n: int) -> str:
+        return f"{t}/{n} ({round(100 * t / n)}%)" if n else "0/0"
+
+    lines = [f"test-only jobs (they name no build) on {rows['day']}, by hour of submission:"]
+    lines += [f"  {r['hour']:02d}  {share(r['test_only'], r['jobs'])}" for r in rows["hours"]]
+    total = [sum(r["test_only"] for r in rows["hours"]), sum(r["jobs"] for r in rows["hours"])]
+    lines.append(f"  day {share(*total)}")
+    return "\n".join(lines)
 
 
 def _format_job_oneline(job: dict[str, Any]) -> str:
@@ -689,8 +728,9 @@ def build_parser() -> StrictQueueParser:
     psh.add_argument("--tail", type=int, default=8)
 
     # status
-    pst = sub.add_parser("status", help="single-line job status")
-    pst.add_argument("job_id")
+    pst = sub.add_parser("status", help="single-line job status; without a job, the queue's: today's share of "
+                                         "test-only jobs by hour")
+    pst.add_argument("job_id", nargs="?")
 
     # wait
     pw = sub.add_parser("wait", help="wait for job completion")
@@ -755,7 +795,7 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--once", action="store_true", help="run one worker tick and exit")
     pwk.add_argument("--stop-shards", action="store_true", help="kill running shards on worker exit")
     pwk.add_argument("--host-trees", dest="host_trees", metavar="DIR",
-                     help="run instances of per_host builds, and the shards that use them, in per-job copies of "
+                     help="run instances of the jobs' host builds, and the shards that use them, in per-job copies of "
                           "the workspace under DIR (on the mirror store's filesystem)")
     pwk.add_argument("--mirror-root", dest="mirror_root", metavar="DIR",
                      help="with --host-trees: the mirror store (default: $DASTEAM_MIRROR_ROOT)")
@@ -1114,6 +1154,13 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "status":
+            if args.job_id is None:
+                rows = test_only_by_hour(store, now_ts(), config.timezone)
+                if args.json:
+                    print(json.dumps(rows, indent=2))
+                else:
+                    print(format_test_only_by_hour(rows))
+                return 0
             job = store.get_job(job_id=args.job_id)
             if not job:
                 raise UsageError(f"job {args.job_id!r} not found")

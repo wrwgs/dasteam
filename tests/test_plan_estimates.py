@@ -235,7 +235,7 @@ def mixed_trace(root: Path, detail: list[Any] | None = None) -> list[Any]:
             w.tick()
         build = [sys.executable, "-c", "pass"]
         h.submit("j-mix", [
-            {"id": "B", "kind": "build", "per_host": True, "idempotent": True, "outputs": ["out"], "cmd": build,
+            {"id": "B", "kind": "build", "idempotent": True, "outputs": ["out"], "cmd": build,
              "cores": 1, "mem_gib": 0.5, "expected_s": 30, "profile": "bld"},
             {"id": "T", "kind": "task", "after": ["B"], "cmd": [sys.executable, "-c", "t = 1"], "cores": 1,
              "mem_gib": 2.0, "expected_s": 30, "profile": "tst"},
@@ -563,7 +563,7 @@ class TestEveryKind(unittest.TestCase):
         h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, {}), trees=True)
         h.workers["w1"].tick()
         h.submit("j-b", [
-            {"id": "B", "kind": "build", "per_host": True, "idempotent": True, "outputs": ["out"],
+            {"id": "B", "kind": "build", "idempotent": True, "outputs": ["out"],
              "cmd": [sys.executable, "-c", "pass"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "profile": "bld"},
             {"id": "T", "kind": "task", "after": ["B"], "cmd": cmd("t"), "cores": 1, "expected_s": 30}])
         for _ in range(12):
