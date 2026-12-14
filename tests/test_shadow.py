@@ -52,7 +52,7 @@ class TestRoll(unittest.TestCase):
                 got = w.roll(me, "rust", nbs, "allegro", points=4)
                 sets = lambda t: [(me, "rust", t), *[(nb, None, 0.0) for nb in nbs]]  # noqa: E731
                 first = w.predict(sets(0.0), "allegro")[0]
-                self.assertEqual(got[4:6], first[4:6])
+                self.assertEqual(got[4:8], first[4:8])  # remaining time and peak over the run: at the start
                 rows = [w.predict(sets(first[4] * i / 4), "allegro")[0] for i in range(4)]
                 want = (sum(r[0] for r in rows) / 4, max(r[1] for r in rows), sum(r[2] for r in rows) / 4,
                         sum(r[3] for r in rows) / 4)
@@ -117,7 +117,9 @@ class TestShadowLog(unittest.TestCase):
                     self.assertIn(x["model"], rolls)
                     d = DefaultPredictor(History([])).shard_need(ShardQuery(specs[x["shard"]], tuple(toks), 0.0))
                     self.assertEqual(x["default"], [round(v, 4) for v in (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi,
-                                                                          d.remaining_s, d.remaining_hi_s)])
+                                                                          d.remaining_s, d.remaining_hi_s, d.peak_gib,
+                                                                          d.peak_hi_gib)])
+                    self.assertEqual(len(x["model"]), 8)
             finally:
                 w.close()
 
@@ -143,20 +145,21 @@ def shadow_line(log: QueueShadowLog, t: float, machine: str, actual: list[float]
 
 class TestAccuracy(unittest.TestCase):
     """The model's accuracy from a synthetic shadow log: actual [mem mean, peak, cpu, wall];
-    predictions [mem, mem hi, cpu, cpu hi, rem, rem hi]."""
+    predictions [mem, mem hi, cpu, cpu hi, rem, rem hi, peak, peak hi]."""
 
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         self.home = Path(self._td.name)
         self.logs = self.home / "logs"
         self.log = QueueShadowLog(self.logs, "qm")
-        m = [2.0, 4.0, 1.0, 2.0, 100.0, 200.0]
-        d = [1.0, 3.0, 2.0, 2.0, 50.0, 50.0]
-        # last hour, allegro: errors of the model's memory 0, 1, 3 -> median 1; the default's 1, 0, 4 -> 1
+        m = [2.0, 4.0, 1.0, 2.0, 100.0, 200.0, 4.0, 5.0]
+        d = [1.0, 3.0, 2.0, 2.0, 50.0, 50.0, 3.0, 3.0]
+        # last hour, allegro: errors of the model's peak 0.5, 1, 2 -> median 1; the default's 0.5, 2, 3 -> 2
         shadow_line(self.log, NOW - 60, "allegro", [2.0, 3.5, 1.0, 100.0], m, d)
         shadow_line(self.log, NOW - 120, "allegro", [1.0, 5.0, 1.5, 150.0], m, d)
         shadow_line(self.log, NOW - 180, "allegro", [5.0, 6.0, 3.0, 250.0], m, d)
         shadow_line(self.log, NOW - 200, "allegro", [9.0, 9.0, 9.0, 9.0], m, d, state="cancelled")  # not scored
+        shadow_line(self.log, NOW - 210, "allegro", [9.0, 9.0, 9.0, 9.0], m[:6], d[:6])  # before the peak: not scored
         shadow_line(self.log, NOW - 7200, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # the day only
         shadow_line(self.log, NOW - 2 * 86400, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # older than a day
 
@@ -169,24 +172,24 @@ class TestAccuracy(unittest.TestCase):
         self.assertEqual(list(acc["day"]), ["all", "allegro", "moderato"])
         hour = acc["hour"]["all"]
         self.assertEqual(hour["n"], 3)
-        self.assertEqual(hour["model"]["mem"], {"median": 1.0, "mean": 1.3333, "cov": 0.3333})  # peaks 3.5, 5, 6 vs 4
-        self.assertEqual(hour["default"]["mem"], {"median": 1.0, "mean": 1.6667, "cov": 0.0})
+        self.assertEqual(hour["model"]["peak"], {"median": 1.0, "mean": 1.1667, "cov": 0.6667})  # peaks 3.5, 5, 6 vs 4|5
+        self.assertEqual(hour["default"]["peak"], {"median": 2.0, "mean": 1.8333, "cov": 0.0})
         self.assertEqual(hour["model"]["cpu"], {"median": 0.5, "mean": 0.8333, "cov": 0.6667})
         self.assertEqual(hour["default"]["cpu"], {"median": 1.0, "mean": 0.8333, "cov": 0.6667})
         self.assertEqual(hour["model"]["rem"], {"median": 50.0, "mean": 66.6667, "cov": 0.6667})
         self.assertEqual(hour["default"]["rem"], {"median": 100.0, "mean": 116.6667, "cov": 0.0})
         self.assertEqual(acc["day"]["all"]["n"], 4)
-        self.assertEqual(acc["day"]["moderato"]["model"]["mem"], {"median": 0.0, "mean": 0.0, "cov": 1.0})
+        self.assertEqual(acc["day"]["moderato"]["model"]["peak"], {"median": 2.0, "mean": 2.0, "cov": 1.0})
         lines = accuracy_lines(acc)
-        self.assertEqual(lines[0], "all: hour 3 runs: mem 1.00|1.00G ≤hi 33|0% · cpu 0.50|1.00c ≤hi 67|67% · "
-                                   "left 50|100s ≤hi 67|0%; day 4 runs: mem 0.50|1.00G ≤hi 50|25% · "
+        self.assertEqual(lines[0], "all: hour 3 runs: peak 1.00|2.00G ≤hi 67|0% · cpu 0.50|1.00c ≤hi 67|67% · "
+                                   "left 50|100s ≤hi 67|0%; day 4 runs: peak 1.50|1.50G ≤hi 75|25% · "
                                    "cpu 0.25|1.00c ≤hi 75|75% · left 25|75s ≤hi 75|0%")
-        self.assertTrue(lines[2].startswith("moderato: day 1 runs: mem 0.00|1.00G"))
+        self.assertTrue(lines[2].startswith("moderato: day 1 runs: peak 2.00|1.00G"))
 
     def test_reads_only_what_was_appended_through_a_rotation(self) -> None:
         score = ShadowScore(self.log.path)
         self.assertEqual(score.summary(NOW)["hour"]["all"]["n"], 3)
-        m = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        m = [1.0] * 8
         shadow_line(self.log, NOW - 10, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
         self.assertEqual(score.summary(NOW + 1)["hour"]["all"]["n"], 3)  # recomputed at most once a minute
         self.assertEqual(score.summary(NOW + 1, max_age_s=0)["hour"]["all"]["n"], 4)
@@ -206,7 +209,7 @@ class TestAccuracy(unittest.TestCase):
         text = out.getvalue().splitlines()
         self.assertEqual(text[0], "queue qm: predictor default")
         self.assertIn("model (machine-generic; weights absent", text[1])
-        self.assertTrue(text[2].strip().startswith("all: hour 3 runs: mem 1.00|1.00G"))
+        self.assertTrue(text[2].strip().startswith("all: hour 3 runs: peak 1.00|2.00G"))
         self.assertTrue(text[4].strip().startswith("moderato: day 1 runs"))
 
         cfg = load_config(home=self.home, allow_unsafe_fs=True)
@@ -221,7 +224,7 @@ class TestAccuracy(unittest.TestCase):
         model = snap["queue"]["model"]
         self.assertEqual((model["steps"], model["accuracy"]["hour"]["all"]["n"]), (1467, 3))
         self.assertEqual(top._model_text(model, NOW, 200),
-                         "  model: default · weights generic 1,467 steps 3m · last hour 3 runs: mem 1.00|1.00G ≤hi 33|0% · "
+                         "  model: default · weights generic 1,467 steps 3m · last hour 3 runs: peak 1.00|2.00G ≤hi 67|0% · "
                          "cpu 0.50|1.00c ≤hi 67|67% · left 50|100s ≤hi 67|0%")
         self.assertIsNone(top._model_text({**model, "accuracy": None}, NOW, 200))
 

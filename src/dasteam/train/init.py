@@ -19,7 +19,7 @@ memory and CPU and at most `NEIGHBOURS_MAX` neighbours, whose token tuples it sh
 neighbour tracker), the rebuild's state (the tracker's retained runs and a map of the series
 lines without token lists), the model (about 20,000 parameters, with gradients and Adam's two
 moments four times that) and one batch's graph (`batch` runs x at most 240 slots x the network's
-88 activations). Threads: the queue's `train_threads`; niceness: its low class's.
+activations: 38 inputs, 2 x 48 hidden, 8 outputs). Threads: the queue's `train_threads`; niceness: its low class's.
 """
 
 from __future__ import annotations

@@ -102,14 +102,14 @@ class TestPredictorSwitch(unittest.TestCase):
              ShardQuery(test, (), 80.0), ShardQuery(new)], "mac1")
         typ, bound, _ = hist.shard_mem_profile_gib(build)
         self.assertEqual((typ, bound), (11.0, 15.0))
-        # the measured mean is the level, the reservation the high level
-        self.assertEqual(needs[0], ShardNeed(4.5, 15.0, 6.0, 6.0, 300.0, 300.0))
+        # the measured mean is the level, the reservation the high level; the peak: typical peak and reservation
+        self.assertEqual(needs[0], ShardNeed(4.5, 15.0, 6.0, 6.0, 300.0, 300.0, 11.0, 15.0))
         # past its expected time: as long again as it has run so far
         self.assertEqual(needs[1].remaining_s, 400.0)
         # never past its timeout (and at least 5 s)
         self.assertEqual(needs[2].remaining_s, 20.0)
         # without history: the declaration, its typical peak the level
-        self.assertEqual(needs[3], ShardNeed(5.0, 5.0, 3.0, 3.0, 90.0, 90.0))
+        self.assertEqual(needs[3], ShardNeed(5.0, 5.0, 3.0, 3.0, 90.0, 90.0, 5.0, 5.0))
 
     def test_switch_gives_the_default_and_logs_a_fallback_once(self) -> None:
         logged: list[str] = []
@@ -147,7 +147,7 @@ class TestPredictorCommand(unittest.TestCase):
 
             def need(self, shards: list[ShardQuery], machine: str) -> list[ShardNeed]:
                 asked.append((machine, list(shards)))
-                return [ShardNeed(1.0, 2.0, 1.0, 1.0, 10.0, 20.0) for _ in shards]
+                return [ShardNeed(1.0, 2.0, 1.0, 1.0, 10.0, 20.0, 3.0, 4.0) for _ in shards]
 
         def job(jid: str, hosts: list[str | None]) -> dict:
             return {"id": jid, "manifest": {"shards": [

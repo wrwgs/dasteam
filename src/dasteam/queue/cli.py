@@ -1275,7 +1275,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 for r in rows:
                     print(f"  {r['job']}/{r['shard']} on {r['machine']} at {r['elapsed_s']:.0f}s: "
                           f"mem {r['mem_gib']:.2f}-{r['mem_hi_gib']:.2f}G cpu {r['cores']:.1f}-{r['cores_hi']:.1f}c "
-                          f"left {r['remaining_s']:.0f}-{r['remaining_hi_s']:.0f}s")
+                          f"left {r['remaining_s']:.0f}-{r['remaining_hi_s']:.0f}s "
+                          f"peak {r['peak_gib']:.2f}-{r['peak_hi_gib']:.2f}G")
             return 0
 
         if args.cmd in ("train-serve", "train-init"):

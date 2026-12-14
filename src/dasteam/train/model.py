@@ -30,6 +30,24 @@ def memory_target(rec: RunRecord, n: int) -> list[float]:
     return mem
 
 
+def peak_target(rec: RunRecord, n: int) -> list[float]:
+    """The peak memory over the remaining run the model learns at each of the run's first `n`
+    slots, at elapsed `t` (the slot's start): the largest slot value from `t` on, and the run's
+    peak where it was reached at or after `t` (always where `peak_at_s` is unknown)."""
+    out = [0.0] * n
+    tail = 0.0
+    mem = [float(v) for v in rec.mem_gib]
+    for k in range(len(mem) - 1, -1, -1):
+        tail = max(tail, mem[k])
+        if k < n:
+            out[k] = tail
+    if rec.peak_gib is not None:
+        for k in range(n):
+            if rec.peak_at_s is None or rec.peak_at_s >= k * rec.interval_s:
+                out[k] = max(out[k], float(rec.peak_gib))
+    return out
+
+
 class ShardModel(nn.Module):
     """Parameters named and shaped as the weights file's blocks (`Dims.sections`)."""
 
@@ -89,10 +107,9 @@ class ShardModel(nn.Module):
 
     def run_loss(self, rec: RunRecord) -> torch.Tensor | None:
         """Mean quantile loss of predicting each sample of the run's series from the time it
-        starts at: memory (`memory_target`) and CPU of the slot, and the time the run went on
-        from there. The
-        neighbours at a slot are the overlapping runs started by then. None for a run without
-        a series."""
+        starts at: memory (`memory_target`) and CPU of the slot, the time the run went on from
+        there, and the peak memory over the rest of the run (`peak_target`). The neighbours at a
+        slot are the overlapping runs started by then. None for a run without a series."""
         n = min(len(rec.mem_gib), len(rec.cpu_cores))
         if n == 0 or rec.interval_s <= 0:
             return None
@@ -116,10 +133,11 @@ class ShardModel(nn.Module):
             torch.tensor(memory_target(rec, n), dtype=torch.float32).clamp(min=0.0),
             torch.tensor(rec.cpu_cores[:n], dtype=torch.float32).clamp(min=0.0),
             (float(rec.wall_s) - t).clamp(min=0.0),
-        ], 1))  # [n, 3]
+            torch.tensor(peak_target(rec, n), dtype=torch.float32).clamp(min=0.0),
+        ], 1))  # [n, 4]
         q = torch.tensor([self.dims.q_lo, self.dims.q_hi])
-        err = target.repeat_interleave(2, dim=1) - y  # [n, 6]: each quantity at q_lo, q_hi
-        qq = q.repeat(3)
+        err = target.repeat_interleave(2, dim=1) - y  # [n, 8]: each quantity at q_lo, q_hi
+        qq = q.repeat(4)
         return torch.maximum(qq * err, (qq - 1.0) * err).mean()
 
     # --- the weights file -------------------------------------------------------------
