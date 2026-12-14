@@ -23,7 +23,14 @@ from ..util import EX_BUSY, EX_TEMPFAIL, EX_UNAVAILABLE, EX_USAGE, UsageError, f
 from . import blocked, cache_prune, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
-from .manifest import load_manifest_data, normalize_cmd_tokens, single_shard_manifest, size_inputs, validate_manifest
+from .manifest import (
+    REMOTE_IGNORED,
+    load_manifest_data,
+    normalize_cmd_tokens,
+    single_shard_manifest,
+    size_inputs,
+    validate_manifest,
+)
 from .eventlog import shadow_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
 from .model_status import panel, text_lines
@@ -268,38 +275,6 @@ def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool
     return 0
 
 
-def _unpin(store: Any, queue_name: str, args: argparse.Namespace) -> int:
-    """`queue unpin`: lift `remote = false` from a queued job's shards; no authorization, as for
-    `queue cancel`. The job's submitter is told without waking a cold session (`fyi`)."""
-    jid, sid = (args.target.split("/", 1) + [None])[:2]
-    job = store.get_job(job_id=jid)
-    if not job:
-        raise UsageError(f"job {jid!r} not found")
-    me = _resolve_who(store, args.who)
-    res = store.unpin_job(job_id=jid, shard_id=sid, by=me)
-    n = len(res["unpinned"])
-    shards = f"{n} shard{'' if n == 1 else 's'}"
-    note = args.note.strip()
-    try:  # the shards are unpinned: a mail that cannot be sent does not undo that
-        route = store.route_recipients(topic=job["team"], agents=[job["notify_to"] or job["who"]])
-        if route["to"]:
-            store.send_message(
-                topic=job["notify_topic"] or job["team"],
-                sender=f"queue.{queue_name}",
-                to=route["to"],
-                kind="queue-unpin",
-                priority="fyi",
-                subject=f"[queue] job {jid} unpinned by {me}",
-                body=f"{me} unpinned {shards} of job {jid} ({job['label']}) from the local host"
-                + (f": {note}" if note else "."),
-                job_id=jid,
-            )
-    except UsageError as e:
-        print(f"queue: note: {job['who']} not told: {e}", file=sys.stderr)
-    print(json.dumps(res) if args.json else f"{jid} unpinned {shards}")
-    return 0
-
-
 def _change_prio(store: Any, queue_name: str, args: argparse.Namespace) -> int:
     """`queue prio`: move a queued or running job to another class. The dispatcher schedules the
     job's shards that have not started in it from its next plan; running shards keep their nice
@@ -393,6 +368,7 @@ def _submit_manifest(
     label: str | None,
     hist: History,
     rules_graph: QueueGraph | None,
+    remote_ignored: bool,
 ) -> int:
     """Check and queue a validated manifest (`queue run`, `queue submit`): the project's submit
     rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print."""
@@ -423,7 +399,8 @@ def _submit_manifest(
         print(f"queue busy: {_busy_words(busy)}; the job is not queued. You get one queue_room mail when the "
               "queue has room: then submit it once, with anything else you held back", file=sys.stderr)
         return EX_BUSY
-    notes = outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
+    notes = [REMOTE_IGNORED] if remote_ignored else []
+    notes += outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
     notes += checks.write_overlaps(manifest, store.list_jobs(queue_name=queue_name, active_only=True, limit=200))
     serial = checks.serial_hint(
         store.list_jobs(queue_name=queue_name, who=who, include_archived=True, limit=50),
@@ -653,6 +630,7 @@ def build_parser() -> StrictQueueParser:
     pr.add_argument("--each-result", action="store_true", help=EACH_RESULT_HELP)
     pr.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP)
     pr.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
+    pr.add_argument("--local-only", action="store_true", help=argparse.SUPPRESS)  # accepted, ignored
 
     # submit
     ps = sub.add_parser("submit", help="submit a Job Manifest or single command")
@@ -675,7 +653,7 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--long", dest="long_reason")
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
     ps.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP + "; for a single command, its shard is exclusive")
-    ps.add_argument("--local-only", action="store_true", help="for a single command: never run it on a remote worker (e.g. timing runs)")
+    ps.add_argument("--local-only", action="store_true", help=argparse.SUPPRESS)  # accepted, ignored
     ps.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
     ps.add_argument("--wait", action="store_true")
     ps.add_argument("--notify", help="agent(s) to mail the result to (default: you, unless --wait)")
@@ -725,14 +703,11 @@ def build_parser() -> StrictQueueParser:
     pc = sub.add_parser("cancel", help="request cancellation of job or shard")
     pc.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
 
-    # unpin
-    pun = sub.add_parser("unpin", help="let a queued job's local-only (remote = false) shards run on remote workers",
-                         description="Set remote = true on the job's shards (or the one named) that have not "
-                                     "started; running, finished and cancelled shards are left as they are. Anyone "
-                                     "may unpin a job, as anyone may cancel one; its submitter is told who did.")
+    # unpin: no effect since every shard may run on every worker; accepted for old scripts, not listed
+    pun = sub.add_parser("unpin", description=REMOTE_IGNORED)
     pun.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
-    pun.add_argument("--note", default="", help="a word for the submitter")
-    pun.add_argument("--who", help="your identity (auto-detected from session)")
+    pun.add_argument("--note", default="")
+    pun.add_argument("--who")
 
     # prio
     ppr = sub.add_parser("prio", help="move a queued or running job to another class",
@@ -851,6 +826,8 @@ def build_parser() -> StrictQueueParser:
     pte.add_argument("--shuffle", type=int, default=4096, help="train-init shuffle buffer (default: 4096)")
     pte.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
     pte.add_argument("--seed", type=int, default=0, help="seed of the model, the shuffle and the replay (default: 0)")
+
+    sub.metavar = "{" + ",".join(name for name in sub.choices if name != "unpin") + "}"
 
     # The global options work after the subcommand too (`queue show ID --json`).
     for action in p._actions:
@@ -1009,7 +986,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             if not bg:
                 raise UsageError("no queue.toml found (pass --file PATH)")
             hist = History(store.load_shard_history(queue_name=queue_name))
-            manifest, _warns = bg.compile_target(
+            manifest, warns = bg.compile_target(
                 args.target,
                 params=_parse_kv_params(args.param),
                 queue_cfg=qcfg,
@@ -1018,13 +995,12 @@ def run_cli(argv: list[str] | None = None) -> int:
             return _submit_manifest(
                 store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
                 label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
+                remote_ignored=args.local_only or REMOTE_IGNORED in warns,
             )
 
         if args.cmd == "submit":
             hist = History(store.load_shard_history(queue_name=queue_name))
             if args.manifest:
-                if args.local_only:
-                    raise UsageError("--local-only is for a single command; set remote = false on the manifest's shards")
                 raw, base = load_manifest_data(args.manifest)
             else:
                 cmd = list(args.command or [])
@@ -1050,7 +1026,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     profile=args.profile,
                     pools=pools or None,
                     label=args.label,
-                    local_only=args.local_only,
                 )
                 base = Path(args.cwd).expanduser().resolve()
 
@@ -1059,11 +1034,13 @@ def run_cli(argv: list[str] | None = None) -> int:
             )
             if args.verbose:
                 for w in warns:
-                    print(f"note: {w}", file=sys.stderr)
+                    if w != REMOTE_IGNORED:  # `_submit_manifest` prints it
+                        print(f"note: {w}", file=sys.stderr)
             return _submit_manifest(
                 store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
                 label=args.label or manifest.get("label"), hist=hist,
                 rules_graph=_rules_graph(args, bg, manifest["workspace"]),
+                remote_ignored=args.local_only or REMOTE_IGNORED in warns,
             )
 
         if args.cmd == "list":
@@ -1159,7 +1136,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "unpin":
-            return _unpin(store, queue_name, args)
+            print(f"queue: {REMOTE_IGNORED}", file=sys.stderr)
+            return 0
 
         if args.cmd == "prio":
             return _change_prio(store, queue_name, args)
