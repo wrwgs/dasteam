@@ -19,7 +19,8 @@ finished before it gave). Scores, for the model and the default, of the peak mem
 the CPU (the run's mean cores) and the remaining time at the start: coverage of the high estimate
 (the share of runs at or below it) and the median absolute error of the typical one; for all
 machines, per machine, and for the commands no training run had, by how many runs of the
-command the model had learned from online before the run's start.
+command the model had learned from online before the run's start; and the owner's switch rule
+on all machines (`switch_rule`): whether the model is better than the default.
 
 Cost: the used runs of the logs in memory (as many as train-init's first pass uses), a model and
 its training as in train-init and train-serve, the weights written once per poll in which the
@@ -64,6 +65,7 @@ SEEN_BINS: tuple[tuple[int, int | None, str], ...] = ((0, 0, "0"), (1, 1, "1"), 
 # high s, peak, peak high. The metrics scored: (name, index of the typical value in P, unit).
 METRICS: tuple[tuple[str, int, str], ...] = (("peak", 6, "G"), ("cpu", 2, "c"), ("rem", 4, "s"))
 PREDICTORS = ("model", "raw", "default")  # raw: the model before calibration
+SWITCH_COVERAGE = 90.0  # the switch rule's coverage of the high estimate, %
 
 
 @dataclass(frozen=True)
@@ -113,11 +115,11 @@ def default_prediction(rec: RunRecord) -> tuple[float, ...] | None:
 
 def model_prediction(weights: ModelWeights, rec: RunRecord) -> tuple[float, ...]:
     """The model's P at the run's start as the shadow log has it (`ModelWeights.roll`), with the
-    runs running beside it then (started at or before it) as its neighbours and the default's
-    estimate its start event recorded (the runs train-init uses all have one)."""
+    runs running beside it then (started at or before it) as its neighbours, the default's
+    estimate its start event recorded (the runs train-init uses all have one) and its input size."""
     nbs = [nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0]
     assert rec.default is not None
-    return weights.roll(rec.tokens, key_profile(rec.key_exact), nbs, rec.machine, rec.default)
+    return weights.roll(rec.tokens, key_profile(rec.key_exact), nbs, rec.machine, rec.default, rec.input_size)
 
 
 def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half_life_h: float, replay: int,
@@ -265,6 +267,24 @@ def summary(rows: Sequence[Scored]) -> dict[str, Any]:
             "new_commands": score(new), "new_by_seen": bins}
 
 
+def switch_rule(x: dict[str, Any]) -> dict[str, Any]:
+    """The owner's switch rule on scores (`score`): the queue moves to the model only when it is
+    better than the default, which is, on every metric (`METRICS`), the calibrated model's
+    coverage of the high estimate at least `SWITCH_COVERAGE` and its error of the typical
+    estimate at most the default's. `better`, and `fails`: each condition that does not hold
+    (a metric without a score fails it)."""
+    fails: list[str] = []
+    for metric, _, unit in METRICS:
+        m, d = x["model"][metric], x["default"][metric]
+        if m["cov"] is None or m["cov"] < SWITCH_COVERAGE:
+            fails.append(f"{metric} coverage {'-' if m['cov'] is None else format(m['cov'], '.1f')}% < "
+                         f"{SWITCH_COVERAGE:g}%")
+        if m["err"] is None or d["err"] is None or m["err"] > d["err"]:
+            fails.append(f"{metric} error {'-' if m['err'] is None else format(m['err'], '.3g')}{unit} > the default's "
+                         f"{'-' if d['err'] is None else format(d['err'], '.3g')}{unit}")
+    return {"better": not fails, "fails": fails}
+
+
 def summary_lines(s: dict[str, Any]) -> list[str]:
     """A row per group: n, then per metric the model's (calibrated), the raw model's and the
     default's coverage of the high estimate and median error (model|raw|default)."""
@@ -284,6 +304,9 @@ def summary_lines(s: dict[str, Any]) -> list[str]:
     out += [row("all", s["all"])] + [row(m, x) for m, x in s["machines"].items()]
     out.append(row("new commands", s["new_commands"]))
     out += [row(f"  seen {label}", x) for label, x in s["new_by_seen"].items()]
+    rule = switch_rule(s["all"])
+    out.append("switch rule (on every metric: coverage >= 90%, error <= the default's): model "
+               + ("better than the default" if rule["better"] else "not better: " + "; ".join(rule["fails"])))
     return out
 
 
@@ -321,6 +344,7 @@ def run_train_eval(logs_dir: Path, queue_name: str, local_name: str, qcfg: Queue
                       f"started {_when(t_cut)} .. {_when(last)}"}
     result = {"half_life_h": half_life_h, "replay": replay, "holdout": None if cutoff is not None else holdout,
               "epochs": epochs, "batch": batch, "seed": seed, "window": window, **summary(rows)}
+    result["switch"] = switch_rule(result["all"])
     if as_json:
         print(json.dumps(result, indent=2))
     else:

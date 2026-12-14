@@ -54,6 +54,14 @@ class RunRecord:
     # history of the runs finished before it); None when the event has none.
     default: tuple[float, float, float, float] | None = None
 
+    @property
+    def input_size(self) -> tuple[int, int] | None:
+        """(files, bytes) of the run's named inputs at its submit, the model's input size
+        (`model_weights.size_scalars`); None without both."""
+        if self.input_files is None or self.input_bytes is None:
+            return None
+        return (self.input_files, self.input_bytes)
+
 
 # The `start` event's fields that hold the default predictor's estimate (`RunRecord.default`).
 DEFAULT_FIELDS = ("typical_gib", "bound_gib", "need_cores", "expected_s")

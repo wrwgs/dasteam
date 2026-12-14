@@ -19,7 +19,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..config import QueueConfig
 from .calibration import Calibrator, calibrated
-from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid
+from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid, input_size
 from .scheduler import History, PlanEstimate, default_plan_estimate, expected_remaining_s, model_plan_estimate
 
 
@@ -112,8 +112,9 @@ class DefaultPredictor:
 class ModelPredictor:
     """The learned model's answer (`ModelWeights.predict`): each shard with the others of the
     set as its neighbours, the vector of its declared `profile`, if any (none otherwise: a shard
-    is known by its command tokens alone, never by its history key), and the default's estimate
-    for it from `history` (`default_estimate`); its high estimates of the peak, the CPU and the
+    is known by its command tokens alone, never by its history key), the default's estimate
+    for it from `history` (`default_estimate`) and the size of its named inputs its spec carries
+    from its submit (`inputs_size`; `model_weights.input_size`); its high estimates of the peak, the CPU and the
     remaining time moved by `calibrator`'s margins at `now` (`calibration.calibrated`), the
     margins the shadow applies at that time (none before the calibrator has enough runs).
 
@@ -130,18 +131,20 @@ class ModelPredictor:
 
     def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
         rows = self.weights.predict(
-            [(q.tokens, q.spec.get("profile") or None, q.elapsed_s, default_estimate(self.history, q.spec))
-             for q in shards], machine)
+            [(q.tokens, q.spec.get("profile") or None, q.elapsed_s, default_estimate(self.history, q.spec),
+              input_size(q.spec.get("inputs_size"))) for q in shards], machine)
         margins = self.calibrator.margins(self.now)
         return [ShardNeed(*calibrated(r, margins)) for r in rows]
 
     def roll(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
              neighbours: Sequence[Sequence[str]], default: Sequence[float] | None = None) -> tuple[float, ...]:
         """The model's raw roll for a shard starting on `machine` beside `neighbours`
-        (`ModelWeights.roll`, with the default's estimate `default`, else from the history, among
-        its inputs): what the calibrator is fitted on and the shadow scores."""
+        (`ModelWeights.roll`, with the default's estimate `default`, else from the history, and
+        the spec's input size among its inputs): what the calibrator is fitted on and the shadow
+        scores."""
         return self.weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
-                                 default_estimate(self.history, spec) if default is None else default)
+                                 default_estimate(self.history, spec) if default is None else default,
+                                 input_size(spec.get("inputs_size")))
 
     def from_roll(self, raw: Sequence[float], spec: Mapping[str, Any]) -> PlanEstimate:
         """The plan estimate from a raw roll: calibrated by the margins at `now`
