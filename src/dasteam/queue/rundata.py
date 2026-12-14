@@ -150,13 +150,22 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
     tokens = tuple(line.get("tokens") or key_tokens(key_exact))
     status = line.get("state") or ("done" if exit_code == 0 else "failed")
     peak, peak_at = line.get("peak_gib"), line.get("peak_at_s")
+    inputs = line.get("inputs_size")
+    inputs = inputs if isinstance(inputs, dict) else {}
     return RunRecord(
         tokens=tokens, key_exact=key_exact, machine=machine, start=start, wall_s=wall_s, status=str(status),
         exit_code=exit_code, interval_s=interval_s, mem_gib=mem, cpu_cores=cpu,
         neighbours=tracker.neighbours(key, machine, start, end),
         peak_gib=float(peak) if isinstance(peak, (int, float)) else None,
         peak_at_s=float(peak_at) if isinstance(peak_at, (int, float)) else None,
+        input_files=_count(inputs.get("files")), input_bytes=_count(inputs.get("bytes")),
+        input_unknown=_count(inputs.get("unknown")),
     )
+
+
+def _count(v: Any) -> int | None:
+    """A series line's count (an `inputs_size` entry), None when absent or not a count."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
 # --- reading the logs ---------------------------------------------------------------------
