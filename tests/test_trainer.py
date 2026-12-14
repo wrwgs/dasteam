@@ -38,6 +38,9 @@ NOW = 1_000_000.0
 TOLERANCE = 1e-5
 
 BUILD = ("cargo", "build", "--release", "-p", "<N>")
+# The default's estimate the runs' start events record: the cold default for a shard declaring
+# 60 s on 1 core (`default_estimate(History([]), ...)`), what a prediction below asks with.
+DFLT = (2.0, 4.0, 1.0, 60.0)
 TEST = ("cargo", "test", "-p", "<N>")
 
 
@@ -52,7 +55,8 @@ def _run(kind: str, rng: random.Random, *, status: str = "done", neighbours: tup
     return RunRecord(tokens=tokens, key_exact="p|" + " ".join(tokens), machine="mac1", start=NOW, wall_s=wall,
                      status=status, exit_code=0 if status == "done" else 1, interval_s=2.0,
                      mem_gib=tuple(mem * min(1.0, (i + 1) / 5) * rng.uniform(0.9, 1.1) for i in range(n)),
-                     cpu_cores=tuple(cores * rng.uniform(0.8, 1.0) for _ in range(n)), neighbours=neighbours)
+                     cpu_cores=tuple(cores * rng.uniform(0.8, 1.0) for _ in range(n)), neighbours=neighbours,
+                     default=DFLT)
 
 
 @unittest.skipUnless(HAVE_TORCH, "PyTorch is not installed (extra dasteam[train])")
@@ -76,9 +80,9 @@ class TestTrainer(unittest.TestCase):
             w = ModelWeights(self.path)
             try:
                 sets = [
-                    [(BUILD, None, 0.0)],
-                    [(BUILD, "rust", 35.0), (TEST, None, 4.0), ((), None, 0.0)],
-                    [(("lake", "build", "VerexIR"), "lean", 600.0), (TEST, "rust", 1.5)],
+                    [(BUILD, None, 0.0, DFLT)],
+                    [(BUILD, "rust", 35.0, (6.0, 9.5, 6.0, 120.0)), (TEST, None, 4.0, DFLT), ((), None, 0.0, (0.0,) * 4)],
+                    [(("lake", "build", "VerexIR"), "lean", 600.0, (12.0, 14.0, 1.0, 900.0)), (TEST, "rust", 1.5, DFLT)],
                 ]
                 for machine in ("mac1", "moderato"):
                     for shards in sets:
@@ -100,8 +104,8 @@ class TestTrainer(unittest.TestCase):
         trainer.save(NOW)
         self.assertEqual(float(trainer.model.machines.detach().abs().sum()), 0.0)  # no machine vector is learned
         with torch.no_grad():
-            self.assertEqual(trainer.model.forward_set([(BUILD, None, 3.0)], "allegro").tolist(),
-                             trainer.model.forward_set([(BUILD, None, 3.0)], "moderato").tolist())
+            self.assertEqual(trainer.model.forward_set([(BUILD, None, 3.0, DFLT)], "allegro").tolist(),
+                             trainer.model.forward_set([(BUILD, None, 3.0, DFLT)], "moderato").tolist())
         self.assertEqual(Trainer(self.path).steps, 10)
         other = Trainer(self.path, per_machine=True)
         self.assertEqual((other.steps, other.model.dims.per_machine), (0, True))
@@ -123,9 +127,10 @@ class TestTrainer(unittest.TestCase):
         runs = [_run(rng.choice(["build", "test"]), rng, neighbours=nb if i % 3 == 0 else ()) for i in range(400)]
         self.assertEqual(trainer.consume(runs), 400)
         self.assertLess(loss(), before / 3)
-        # cancelled runs and runs without a series take no step
-        empty = RunRecord(BUILD, "p|x", "mac1", NOW, 1.0, "done", 0, 1.0, (), (), ())
-        self.assertEqual(trainer.consume([_run("build", rng, status="cancelled"), empty]), 0)
+        # cancelled runs, runs without a series and runs without the default's estimate take no step
+        empty = RunRecord(BUILD, "p|x", "mac1", NOW, 1.0, "done", 0, 1.0, (), (), (), default=DFLT)
+        self.assertEqual(trainer.consume([_run("build", rng, status="cancelled"), empty,
+                                          replace(_run("build", rng), default=None)]), 0)
         trainer.save(NOW)
 
         sw = PredictorSwitch(QueueConfig(name="qm", predictor="model"), self.path, lambda _: None)
@@ -171,7 +176,7 @@ class TestTrainer(unittest.TestCase):
         runs = [replace(_run("test", rng), peak_gib=8.0, peak_at_s=4.0) for _ in range(300)]
         trainer.consume(runs)
         with torch.no_grad():
-            y = trainer.model.forward_set([(TEST, None, 4.0)], "mac1")[0]
+            y = trainer.model.forward_set([(TEST, None, 4.0, DFLT)], "mac1")[0]
         self.assertGreater(float(torch.expm1(y[1])), 4.0)  # memory at q_hi, near the 8 GiB peak
         self.assertLess(float(torch.expm1(y[0])), 2.0)  # the median stays at the slot level, ~1 GiB
 
@@ -191,7 +196,7 @@ class TestTrainer(unittest.TestCase):
         runs = [replace(_run("test", rng), peak_gib=8.0, peak_at_s=10.0) for _ in range(300)]
         trainer.consume(runs)
         with torch.no_grad():
-            y = trainer.model.forward_set([(TEST, None, 0.0)], "mac1")[0]
+            y = trainer.model.forward_set([(TEST, None, 0.0, DFLT)], "mac1")[0]
         self.assertGreater(float(torch.expm1(y[6])), 6.0)  # peak at q_lo
         self.assertGreater(float(torch.expm1(y[7])), 6.0)  # peak at q_hi
         self.assertLess(float(torch.expm1(y[1])), 2.0)  # the slot's memory at q_hi
@@ -208,12 +213,12 @@ class TestTrainer(unittest.TestCase):
             wall = (200.0 if long else 10.0) * rng.uniform(0.95, 1.05)
             n = int(wall // 2)
             return RunRecord(TEST, "p|x", "mac1", NOW, wall, "done", 0, 2.0, (1.0,) * n, (1.0,) * n, (),
-                             peak_gib=8.0 if long else 1.0, peak_at_s=wall / 2)
+                             peak_gib=8.0 if long else 1.0, peak_at_s=wall / 2, default=DFLT)
 
         trainer = Trainer(self.path, lr=3e-3, seed=0)
         trainer.consume([run(rng.random() < 0.3) for _ in range(300)])
         with torch.no_grad():
-            y = [float(v) for v in torch.expm1(trainer.model.forward_set([(TEST, None, 0.0)], "mac1")[0])]
+            y = [float(v) for v in torch.expm1(trainer.model.forward_set([(TEST, None, 0.0, DFLT)], "mac1")[0])]
         self.assertLess(y[4], 40.0)  # remaining time at q_lo: a short run's
         self.assertGreater(y[5], 100.0)  # remaining time at q_hi: a long run's
         self.assertLess(y[6], 3.0)  # peak at q_lo: a short run's

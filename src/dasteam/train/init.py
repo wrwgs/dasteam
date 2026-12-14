@@ -14,9 +14,11 @@ the weights do not depend on when train-init runs; a half-life of 0 weighs every
 loss logged over time is the runs' unweighted mean.
 
 Runs used: finished (`done`, `failed`), with a series, not excluded by the queue's
-`train_exclude`, and started at or after the first record of the event log read: a run that
+`train_exclude`, with the default's estimate its `start` event recorded (an input of the model),
+and started at or after the first record of the event log read: a run that
 started before it has neighbours the log does not show and would be learned as if it ran alone.
-`include_unmatched` takes those runs too, with no neighbours. (The series lines also carry each
+`include_unmatched` lets those runs pass the bound, with no neighbours; without a start event
+they have no default's estimate either, so they are counted under it and not learned from. (The series lines also carry each
 run's start, end and worker, so the older runs' neighbours could be rebuilt from overlapping
 intervals; not done here.)
 
@@ -25,7 +27,7 @@ memory and CPU and at most `NEIGHBOURS_MAX` neighbours, whose token tuples it sh
 neighbour tracker), the rebuild's state (the tracker's retained runs and a map of the series
 lines without token lists), the model (about 20,000 parameters, with gradients and Adam's two
 moments four times that) and one batch's graph (`batch` runs x at most 240 slots x the network's
-activations: 38 inputs, 2 x 48 hidden, 8 outputs). Threads: the queue's `train_threads`; niceness: its low class's.
+activations: 42 inputs, 2 x 48 hidden, 8 outputs). Threads: the queue's `train_threads`; niceness: its low class's.
 """
 
 from __future__ import annotations
@@ -63,20 +65,23 @@ class Counts:
     unmatched: Counter[str] = field(default_factory=Counter)  # started before the event log
     excluded: Counter[str] = field(default_factory=Counter)  # by train_exclude
     unfinished: Counter[str] = field(default_factory=Counter)  # cancelled, or without a series
+    no_default: Counter[str] = field(default_factory=Counter)  # its start event recorded no default estimate
     key_tokens: int = 0  # runs of the logs without a full token list (key_exact's eight tokens)
     first_start: float | None = None  # the earliest and latest start of a run used
     last_start: float | None = None
     loss: float | None = None  # the mean loss of the last pass's last stretch (its last loss line)
 
     def summary(self) -> str:
-        machines = sorted(set(self.used) | set(self.unmatched) | set(self.excluded) | set(self.unfinished))
+        machines = sorted(set(self.used) | set(self.unmatched) | set(self.excluded) | set(self.unfinished)
+                          | set(self.no_default))
         parts = [f"{m}: {self.used[m]} used, {self.unmatched[m]} before the event log, {self.excluded[m]} excluded, "
-                 f"{self.unfinished[m]} cancelled or without series" for m in machines]
+                 f"{self.unfinished[m]} cancelled or without series, {self.no_default[m]} without the default's "
+                 f"estimate" for m in machines]
         return "; ".join(parts) + f"; {self.key_tokens} runs of the logs with key_exact's eight tokens only"
 
     def as_dict(self) -> dict[str, object]:
         return {"used": dict(self.used), "unmatched": dict(self.unmatched), "excluded": dict(self.excluded),
-                "unfinished": dict(self.unfinished), "key_tokens": self.key_tokens}
+                "unfinished": dict(self.unfinished), "no_default": dict(self.no_default), "key_tokens": self.key_tokens}
 
 
 def selected(records: Iterator[RunRecord], trainer: Trainer, covered_from: float | None, include_unmatched: bool,
@@ -89,6 +94,8 @@ def selected(records: Iterator[RunRecord], trainer: Trainer, covered_from: float
             reason = "unfinished"
         elif not include_unmatched and (covered_from is None or rec.start < covered_from):
             reason = "unmatched"
+        elif rec.default is None:
+            reason = "no_default"
         else:
             reason = "used"
         if counts is not None:

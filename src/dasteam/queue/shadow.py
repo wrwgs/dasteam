@@ -11,15 +11,16 @@ writes, when the shard ends, one line to the shadow log (`eventlog.QueueShadowLo
 where a prediction P is [memory, memory high, CPU, CPU high, remaining s, remaining high s,
 peak, peak high]: for the model, `ModelWeights.roll` (memory: the mean of its median over the
 run and the largest of its high quantile; CPU: the means of its median and high quantile; the
-remaining time and the peak memory over the run at the start, median and high); for the
+remaining time and the peak memory over the run at the start, median and high; the default's
+estimate at the start, `predictor.default_estimate`, among its inputs); for the
 default, `DefaultPredictor` at the start (memory at the level a run holds and its bound; its
 mean cores, also as the high value; its expected time, also as the high value; its typical peak
 and its bound). `steps` is the weights' training steps. Neither prediction enters `plan()`.
 
 Work, from the construction: at a shard's start one `stat` of the weights file (mapped once per
 version), the model's roll (a token sum for each of the shards running on the machine, one first
-layer of `hidden x inputs` = 48 x 38 products, then 16 points of 48 + 8 x 48), and the default's
-history lookups; at its end one line of about 330 bytes. The predictions wait in a map of at most
+layer of `hidden x inputs` = 48 x 42 products, then 16 points of 48 + 8 x 48), and the default's
+history lookups (for its prediction and for the model's input); at its end one line of about 330 bytes. The predictions wait in a map of at most
 PENDING_MAX shards (a shard that never ends with a receipt is dropped oldest first). The log is
 bounded: SHADOW_ROTATE_BYTES and one previous file.
 """
@@ -34,7 +35,7 @@ from typing import Any, Mapping, Sequence
 
 from ..config import QueueConfig
 from .eventlog import QueueShadowLog
-from .predictor import DefaultPredictor, PredictorSwitch, ShardQuery
+from .predictor import DefaultPredictor, PredictorSwitch, ShardQuery, default_estimate
 from .scheduler import History
 
 PENDING_MAX = 4096
@@ -62,7 +63,8 @@ class ShadowRecorder:
             weights = self.switch.shadow_weights(now)
             if weights is None:
                 return
-            model = weights.roll(tokens, spec.get("profile") or None, neighbours, machine)
+            model = weights.roll(tokens, spec.get("profile") or None, neighbours, machine,
+                                 default_estimate(history, spec))
             d = DefaultPredictor(history).shard_need(ShardQuery(spec, tuple(tokens), 0.0))
             default = (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi, d.remaining_s, d.remaining_hi_s, d.peak_gib,
                        d.peak_hi_gib)

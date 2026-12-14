@@ -56,6 +56,18 @@ class Predictor(Protocol):
         ...
 
 
+def default_estimate(history: History, spec: Mapping[str, Any]) -> tuple[float, float, float, float]:
+    """The default predictor's estimate for a shard from `history` (the runs finished so far):
+    its typical and high peak memory (GiB), its mean cores and its expected seconds, rounded as
+    the dispatcher's `start` event records them (`typical_gib`, `bound_gib`, `need_cores`,
+    `expected_s`; `runrecord.DEFAULT_FIELDS`), which the scheduler computes by the same calls.
+    The model takes it as an input (`model_weights.default_inputs`): at a shard's start in the
+    dispatcher from this, in training from the start event of each run."""
+    typical, bound, _ = history.shard_mem_profile_gib(dict(spec))
+    exp_s, cores = history.shard_estimate(dict(spec))
+    return (round(typical, 2), round(max(bound, typical), 2), round(cores, 2), round(exp_s, 1))
+
+
 class DefaultPredictor:
     """Today's estimates from the measured history, the numbers admission plans with: memory
     at the level a run holds (its measured mean, else its typical peak) up to its reservation,
@@ -84,17 +96,20 @@ class DefaultPredictor:
 
 class ModelPredictor:
     """The learned model's answer (`ModelWeights.predict`): each shard with the others of the
-    set as its neighbours, and the vector of its declared `profile`, if any (none otherwise: a
-    shard is known by its command tokens alone, never by its history key)."""
+    set as its neighbours, the vector of its declared `profile`, if any (none otherwise: a shard
+    is known by its command tokens alone, never by its history key), and the default's estimate
+    for it from `history` (`default_estimate`)."""
 
     name = "model"
 
-    def __init__(self, weights: ModelWeights) -> None:
+    def __init__(self, weights: ModelWeights, history: History) -> None:
         self.weights = weights
+        self.history = history
 
     def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
         rows = self.weights.predict(
-            [(q.tokens, q.spec.get("profile") or None, q.elapsed_s) for q in shards], machine)
+            [(q.tokens, q.spec.get("profile") or None, q.elapsed_s, default_estimate(self.history, q.spec))
+             for q in shards], machine)
         return [ShardNeed(*r) for r in rows]
 
 
@@ -123,7 +138,7 @@ class PredictorSwitch:
             self._note(reason)
             return DefaultPredictor(history)
         self._note(None)
-        return ModelPredictor(weights)
+        return ModelPredictor(weights, history)
 
     def shadow_weights(self, now: float) -> ModelWeights | None:
         """The valid weights for shadow predictions (`shadow.py`), whatever predictor is in force;

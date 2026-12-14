@@ -8,6 +8,7 @@ import io
 import json
 import os
 import random
+import statistics
 import struct
 import sys
 import tempfile
@@ -28,11 +29,14 @@ from dasteam.tui.snapshot import collect
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
-from dasteam.queue.predictor import DefaultPredictor, ShardQuery, weights_path
+from dasteam.queue.predictor import DefaultPredictor, ShardQuery, default_estimate, weights_path
+from dasteam.queue.runrecord import start_default
+from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.scheduler import History
 from dasteam.store.db import LocalStore
 
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
+D = (1.5, 3.0, 2.0, 40.0)  # a default's estimate: typical and high peak GiB, cores, expected s
 
 
 def _params(dims: Dims, seed: int) -> list[float]:
@@ -50,8 +54,8 @@ class TestRoll(unittest.TestCase):
             w = ModelWeights(path)
             try:
                 me, nbs = ("cargo", "build", "-p", "<N>"), [("lake", "build"), ("make",)]
-                got = w.roll(me, "rust", nbs, "allegro", points=4)
-                sets = lambda t: [(me, "rust", t), *[(nb, None, 0.0) for nb in nbs]]  # noqa: E731
+                got = w.roll(me, "rust", nbs, "allegro", D, points=4)
+                sets = lambda t: [(me, "rust", t, D), *[(nb, None, 0.0, (0.0,) * 4) for nb in nbs]]  # noqa: E731
                 first = w.predict(sets(0.0), "allegro")[0]
                 self.assertEqual(got[4:8], first[4:8])  # remaining time and peak over the run: at the start
                 rows = [w.predict(sets(first[4] * i / 4), "allegro")[0] for i in range(4)]
@@ -59,14 +63,15 @@ class TestRoll(unittest.TestCase):
                         sum(r[3] for r in rows) / 4)
                 for a, b in zip(got[:4], want):
                     self.assertAlmostEqual(a, b, places=12)
-                alone = w.roll(me, None, [], "allegro", points=1)
-                self.assertEqual(alone[4:6], w.predict([(me, None, 0.0)], "allegro")[0][4:6])
+                alone = w.roll(me, None, [], "allegro", D, points=1)
+                self.assertEqual(alone[4:6], w.predict([(me, None, 0.0, D)], "allegro")[0][4:6])
             finally:
                 w.close()
 
 
 class TestShadowLog(unittest.TestCase):
-    def run_two(self, td: str, *, shadow: bool, weights: bool) -> tuple[Path, list[dict], dict, str]:
+    def run_two(self, td: str, *, shadow: bool, weights: bool,
+                shards: list[dict] | None = None, version: int | None = None) -> tuple[Path, list[dict], dict, str]:
         ws = Path(td) / "ws"
         ws.mkdir()
         cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
@@ -74,9 +79,15 @@ class TestShadowLog(unittest.TestCase):
         cfg.queues["testq"] = qcfg
         if weights:
             cfg.home.mkdir(parents=True, exist_ok=True)
-            write_weights(weights_path(cfg.home, "testq"), TINY, _params(TINY, 9), written_at=time.time(), steps=11)
-        shards = [{"id": f"s{i}", "kind": "task", "cmd": [sys.executable, "-c", f"import time; time.sleep(1.{i})"],
-                   "cores": 1, "expected_s": 2.0} for i in range(2)]
+            path = weights_path(cfg.home, "testq")
+            write_weights(path, TINY, _params(TINY, 9), written_at=time.time(), steps=11)
+            if version is not None:  # a file as an older trainer wrote it
+                raw = bytearray(path.read_bytes())
+                raw[8:12] = struct.pack("<I", version)
+                path.write_bytes(bytes(raw))
+        if shards is None:
+            shards = [{"id": f"s{i}", "kind": "task", "cmd": [sys.executable, "-c", f"import time; time.sleep(1.{i})"],
+                       "cores": 1, "expected_s": 2.0} for i in range(2)]
         m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": shards}, queue_cfg=qcfg)
         store = LocalStore(cfg)
         store.submit_job(job_id="job-shadow", queue_name="testq", who="Alice", team="default", prio="medium",
@@ -106,15 +117,19 @@ class TestShadowLog(unittest.TestCase):
             try:
                 specs = {s["id"]: s for s in m["shards"]}
                 cfg = load_config(home=home, allow_unsafe_fs=True)
+                starts = self.start_defaults(cfg.logs_dir)
                 for x in lines:
                     self.assertEqual((x["job"], x["attempt"], x["machine"], x["state"], x["steps"]),
                                      ("job-shadow", 1, cfg.queue_local_name, "done", 11))
                     self.assertEqual(len(x["actual"]), 4)
                     self.assertGreater(x["actual"][3], 1.0)  # wall seconds
                     toks = normalize_cmd_tokens(specs[x["shard"]]["cmd"])
-                    # alone, or beside the other when it started while the other ran
+                    # alone, or beside the other when it started while the other ran; the default's
+                    # estimate as input, as its start event records it for training
+                    d_in = default_estimate(History([]), specs[x["shard"]])
+                    self.assertEqual(starts[x["shard"]], d_in)
                     nbs = [normalize_cmd_tokens(specs[o]["cmd"]) for o in specs if o != x["shard"]]
-                    rolls = [[round(v, 4) for v in w.roll(toks, None, n, cfg.queue_local_name)] for n in ([], nbs)]
+                    rolls = [[round(v, 4) for v in w.roll(toks, None, n, cfg.queue_local_name, d_in)] for n in ([], nbs)]
                     self.assertIn(x["model"], rolls)
                     d = DefaultPredictor(History([])).shard_need(ShardQuery(specs[x["shard"]], tuple(toks), 0.0))
                     self.assertEqual(x["default"], [round(v, 4) for v in (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi,
@@ -123,6 +138,60 @@ class TestShadowLog(unittest.TestCase):
                     self.assertEqual(len(x["model"]), 8)
             finally:
                 w.close()
+
+    @staticmethod
+    def start_defaults(logs: Path) -> dict[str, tuple[float, ...] | None]:
+        """The default's estimate each shard's start event recorded, by shard."""
+        out = {}
+        for raw in (logs / "queue-testq.jsonl").read_text().splitlines():
+            ev = json.loads(raw)
+            if ev.get("ev") == "start":
+                out[ev["shard"]] = start_default(ev)
+        return out
+
+    def test_the_default_estimate_as_input_is_the_history_before_the_start(self) -> None:
+        # real ticks: a and b (the same command) start together, c after a, d after c. Each start's
+        # estimate knows exactly the runs of the command that ended before the tick it started in
+        # (the history the tick plans with), never its own run nor one ending later: a's and b's
+        # the declared 9 s, d's at least a's and b's; the model's input at the start is that
+        # estimate, and the stored run carries it for training
+        sleep = [sys.executable, "-c", "import time; time.sleep(1.2)"]
+        spec = {"kind": "task", "cmd": sleep, "cores": 1, "expected_s": 9.0}
+        shards = [{"id": "a", **spec}, {"id": "b", **spec}, {"id": "c", **spec, "after": ["a"]},
+                  {"id": "d", **spec, "after": ["c"]}]
+        with tempfile.TemporaryDirectory() as td:
+            home, lines, m, err = self.run_two(td, shadow=True, weights=True, shards=shards)
+            self.assertEqual(sorted(x["shard"] for x in lines), ["a", "b", "c", "d"])
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            starts = self.start_defaults(cfg.logs_dir)
+            evs = [json.loads(x) for x in (cfg.logs_dir / "queue-testq.jsonl").read_text().splitlines()]
+            start_t = {e["shard"]: e["t"] for e in evs if e.get("ev") == "start"}
+            ends = [(e["t"], e["wall_s"]) for e in evs if e.get("ev") == "end"]
+            for shard, t in start_t.items():
+                before = sorted(w for te, w in ends if te < t)
+                want = 9.0 if not before else max(1.0, statistics.median(before))
+                self.assertAlmostEqual(starts[shard][3], want, delta=0.1, msg=shard)
+            self.assertEqual(starts["a"][3], 9.0)
+            self.assertLess(starts["d"][3], 9.0)  # learned from a's and b's runs
+            with RunStoreReader(runs_path(home, "testq")) as rd:
+                stored = sorted(r.default for r in rd)
+            self.assertEqual(stored, sorted(starts.values()))
+            w = ModelWeights(weights_path(home, "testq"))
+            try:
+                toks = normalize_cmd_tokens(sleep)
+                for x in lines:
+                    rolls = [[round(v, 4) for v in w.roll(toks, None, [toks] * k, cfg.queue_local_name, starts[x["shard"]])]
+                             for k in range(4)]
+                    self.assertIn(x["model"], rolls)
+            finally:
+                w.close()
+
+    def test_weights_of_the_previous_format_log_nothing_and_fail_no_tick(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, lines, _, err = self.run_two(td, shadow=True, weights=True, version=3)  # no default's estimate as input
+            self.assertEqual(lines, [])
+            self.assertEqual(err.count("shadow predictions not logged (weights invalid: unknown format version 3)"), 1)
+            self.assertNotIn("shadow prediction failed", err)
 
     def test_nothing_is_logged_without_weights_or_with_the_switch_off(self) -> None:
         with tempfile.TemporaryDirectory() as td:

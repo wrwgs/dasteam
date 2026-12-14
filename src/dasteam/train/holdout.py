@@ -107,9 +107,11 @@ def default_prediction(rec: RunRecord) -> tuple[float, ...] | None:
 
 def model_prediction(weights: ModelWeights, rec: RunRecord) -> tuple[float, ...]:
     """The model's P at the run's start as the shadow log has it (`ModelWeights.roll`), with the
-    runs running beside it then (started at or before it) as its neighbours."""
+    runs running beside it then (started at or before it) as its neighbours and the default's
+    estimate its start event recorded (the runs train-init uses all have one)."""
     nbs = [nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0]
-    return weights.roll(rec.tokens, key_profile(rec.key_exact), nbs, rec.machine)
+    assert rec.default is not None
+    return weights.roll(rec.tokens, key_profile(rec.key_exact), nbs, rec.machine, rec.default)
 
 
 def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half_life_h: float, replay: int,

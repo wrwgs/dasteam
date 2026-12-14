@@ -35,7 +35,7 @@ B = ("lake", "build", "B")
 
 
 def _run(tokens: tuple[str, ...], start: float, wall: float, mem: float,
-         default: tuple[float, float, float, float] | None = None) -> RunRecord:
+         default: tuple[float, float, float, float] | None = (1.0, 2.0, 1.0, 15.0)) -> RunRecord:
     n = max(1, int(wall // 2))
     return RunRecord(tokens, "p|" + " ".join(tokens), "allegro" if int(start) % 2 else "moderato", start, wall,
                      "done", 0, 2.0, (mem,) * n, (1.0,) * n, (), peak_gib=mem, default=default)
@@ -67,7 +67,7 @@ class TestTrainEval(unittest.TestCase):
         self.assertEqual(sum(x["n"] for x in s["machines"].values()), 20)
         self.assertEqual(sorted(r.wall_s for r in rows), [10.0] * 10 + [20.0] * 10)
         self.assertTrue(all(r.model[4] <= r.model[5] and r.model[6] <= r.model[7] for r in rows))
-        self.assertEqual(s["all"]["default"]["n"], 0)  # no run recorded a default estimate
+        self.assertEqual(s["all"]["default"]["n"], 20)  # every run recorded the default's estimate
         # new commands by how many of their runs the model learned from online before their start
         self.assertEqual(s["new_commands"]["n"], 10)  # B's runs; A was known at train-init
         self.assertEqual([s["new_by_seen"][k]["n"] for k in ("0", "1", "2-4", "5-16", "17+")], [1, 1, 3, 5, 0])
@@ -76,8 +76,8 @@ class TestTrainEval(unittest.TestCase):
 
     def test_a_cutoff_in_time_splits_and_the_default_is_scored_from_its_start_estimate(self) -> None:
         # 60 runs of A one every 100 s, each 10 s at 1 G on 1 core; the default's estimate at the
-        # start says 2 G typical, 3 G high, 0.5 cores, 20 s for the runs from t 3000 on (none before)
-        runs = [_run(A, 100.0 * i, 10.0, 1.0, (2.0, 3.0, 0.5, 20.0) if i >= 30 else None) for i in range(60)]
+        # start says 2 G typical, 3 G high, 0.5 cores, 20 s
+        runs = [_run(A, 100.0 * i, 10.0, 1.0, (2.0, 3.0, 0.5, 20.0)) for i in range(60)]
         work = self.home / "w"
         work.mkdir()
         trainer = Trainer(work / "weights.bin", Dims(), lr=3e-3, seed=0)
@@ -90,7 +90,7 @@ class TestTrainEval(unittest.TestCase):
         self.assertEqual(s["default"]["cpu"], {"cov": 0.0, "err": 0.5})
         self.assertEqual(s["default"]["rem"], {"cov": 100.0, "err": 10.0})
         self.assertEqual(default_prediction(runs[30]), (2.0, 3.0, 0.5, 0.5, 20.0, 20.0, 2.0, 3.0))
-        self.assertIsNone(default_prediction(runs[0]))
+        self.assertIsNone(default_prediction(_run(A, 0.0, 10.0, 1.0, None)))
 
     def test_mean_cores_weights_the_partial_last_slot(self) -> None:
         rec = RunRecord(A, "p|a", "allegro", 0.0, 5.0, "done", 0, 2.0, (1.0,) * 3, (1.0, 2.0, 4.0), ())
