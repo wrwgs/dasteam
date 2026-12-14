@@ -358,6 +358,26 @@ class TestBestScoreWaits(_Case):
         self.start_filler()
         self.place_waiting(6)
 
+    def test_a_job_placed_on_a_worker_that_goes_away_before_any_start_moves_home(self) -> None:
+        """J is placed on mac2 and B waits there; then mac2 goes away (its state ages past the
+        stale limit) before anything of J has started. The next tick moves J home by the lost-host
+        rule (`job_moved`, nothing to rebuild), and the whole job runs here."""
+        self.start_filler()
+        self.submit("j", [dict(BUILD_JOB[0], cores=6), *BUILD_JOB[1:]], cores_budget=16)
+        job = self.ticks("j", 1)
+        self.assertEqual((job["host"], self.rows(job)["B"]["state"]), ("mac2", "ready"))
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE queue_meta SET updated_at = ? WHERE queue_name = ? AND key = ?",
+                         (now_ts() - (WORKER_STALE_S + 10.0), QUEUE, worker_state_key("mac2")))
+        job = self.ticks("j", worker=False)
+        self.assertEqual((job["state"], job["host"]), ("done", LOCAL_HOST))
+        for sid, r in self.rows(job).items():
+            self.assertEqual((self.on_mac2(r), r["tree"], r["attempts"]), (False, "home", 1), sid)
+        self.assertEqual(self.worker.started, ["F"])
+        [moved] = [e for e in self.events("job_moved") if e["job"] == "j"]  # the filler's job moves too
+        self.assertEqual((moved["host_from"], moved["host"], moved["why"], moved["rebuilt"]),
+                         ("mac2", self.cfg.queue_local_name, "worker offline", []))
+
     def test_a_need_above_the_hosts_whole_budget_still_starts_there(self) -> None:
         """B needs 12 cores, more than mac2's whole budget of 8: it starts on mac2 once nothing
         runs there, as admission admits any need on an empty host."""
