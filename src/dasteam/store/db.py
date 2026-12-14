@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..config import DasteamConfig, assert_sqlite_safe_fs
+from ..levels import clean_effort, level_fields
 from ..util import (
     ESCALATED_KINDS,
     OPEN_TASK_STATES,
@@ -37,7 +38,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -253,6 +254,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     joined_at       REAL,
     status_at       REAL,
     model           TEXT,
+    -- The reasoning effort it runs at (its CLI's report at each turn end, else `msg join --effort`)
+    -- and the level it declared (`msg join --level`), which counts where the level table has none
+    -- for its model (`session_level`).
+    effort          TEXT,
+    level           INTEGER,
     wait_deliveries INTEGER NOT NULL DEFAULT 0,
     -- Spare capacity: how much more work the member says it could take (`msg status --free`),
     -- and a manager's answer that there is none for now (`msg standby`) at that capacity.
@@ -605,7 +611,8 @@ class LocalStore:
         denial, while the queue was busy) and the `queue_room_waiters` table (created by the schema
         script); version 22 adds the `listener_waiters` table (created by the schema script); version 23
         adds `stop_hook_state.gave_up_ids` (the unread mail a Stop-hook give-up was about); version 24
-        adds `sessions.slot_limit` (the total a member's last capacity declaration implies).
+        adds `sessions.slot_limit` (the total a member's last capacity declaration implies); version 25
+        adds `sessions.effort` and `sessions.level` (a session's reasoning effort and declared level).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -653,6 +660,9 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN parent_session TEXT")
             if "slot_limit" not in scols:  # version 24
                 conn.execute("ALTER TABLE sessions ADD COLUMN slot_limit INTEGER")
+            if "effort" not in scols:  # version 25
+                conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT")
+                conn.execute("ALTER TABLE sessions ADD COLUMN level INTEGER")
             acols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()}
             if "dismissed_at" not in acols:
                 conn.execute("ALTER TABLE alerts ADD COLUMN dismissed_at REAL")
@@ -755,8 +765,12 @@ class LocalStore:
         create_topics: bool = False,
         proxy: bool = False,
         model: str | None = None,
+        effort: str | None = None,
+        level: int | None = None,
     ) -> dict[str, Any]:
         """Register a session. A dotted name `<member>.<name>` is a sub-agent of `<member>`.
+        `model` and `effort`: what it runs on and at, when known; `level`: the level it declares,
+        which counts where the level table has none for its model (`session_level`).
 
         A sub-agent needs its parent to be an active top-level member, joins as a plain
         member, and inherits the parent's topics when none are given. With `proxy` its
@@ -771,6 +785,11 @@ class LocalStore:
             raise UsageError("--proxy applies only to a sub-agent (<member>.<name>)")
         if parent_agent is not None and role == "manager":
             raise UsageError("a sub-agent cannot be a manager")
+        if effort is not None and clean_effort(effort) is None:
+            raise UsageError(f"invalid effort {effort!r} (expected low|medium|high|xhigh|max)")
+        effort = clean_effort(effort)
+        if level is not None:
+            level = self.config.levels.parse_level(f"L{level}" if isinstance(level, int) else str(level))
 
         canon_topics: list[str] = []
         for t in topics:
@@ -847,8 +866,8 @@ class LocalStore:
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
                     thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model, joined_at,
-                    parent_session
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?)
+                    parent_session, effort, level
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     joined_at = excluded.joined_at,
                     agent = excluded.agent,
@@ -868,6 +887,8 @@ class LocalStore:
                     retired_at = NULL,
                     proxy = excluded.proxy,
                     model = COALESCE(excluded.model, sessions.model),
+                    effort = COALESCE(excluded.effort, sessions.effort),
+                    level = COALESCE(excluded.level, sessions.level),
                     wait_deliveries = 0,
                     parent_session = excluded.parent_session
                 """,
@@ -890,6 +911,8 @@ class LocalStore:
                     model,
                     ts,
                     parent_session,
+                    effort,
+                    level,
                 ),
             )
             if status:
@@ -1563,17 +1586,18 @@ class LocalStore:
 
     def touch_turn(
         self, *, session_id: str | None = None, agent: str | None = None, model: str | None = None,
-        transcript: str | None = None,
+        transcript: str | None = None, effort: str | None = None,
     ) -> None:
-        """A turn ended: activity now; `model` is the one the session ran it on, `transcript` the
-        path of its CLI's transcript, when known."""
+        """A turn ended: activity now; `model` is the one the session ran it on and `effort` its
+        reasoning effort, `transcript` the path of its CLI's transcript, when known."""
         ts = now_ts()
         with self._tx(write=True) as conn:
             if session_id:
                 conn.execute(
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model), "
-                    "transcript_path = COALESCE(?, transcript_path), wait_deliveries = 0 WHERE session_id = ?",
-                    (ts, ts, model, transcript, session_id),
+                    "effort = COALESCE(?, effort), transcript_path = COALESCE(?, transcript_path), "
+                    "wait_deliveries = 0 WHERE session_id = ?",
+                    (ts, ts, model, clean_effort(effort), transcript, session_id),
                 )
             elif agent:
                 agent_key, _ = validate_agent(agent)
@@ -1786,11 +1810,11 @@ class LocalStore:
 
     def subagent_sessions(self, *, parent: str) -> list[dict[str, Any]]:
         """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`,
-        `cli`, `model`, `joined_at`."""
+        `cli`, `model`, `effort`, `joined_at`."""
         parent_key, _ = validate_agent(parent)
         with self._tx(write=False) as conn:
             rows = conn.execute(
-                "SELECT session_id, agent_disp AS agent, cli, model, joined_at FROM sessions "
+                "SELECT session_id, agent_disp AS agent, cli, model, effort, joined_at FROM sessions "
                 "WHERE parent_agent = ? AND state = 'active'",
                 (parent_key,),
             ).fetchall()
@@ -1826,12 +1850,15 @@ class LocalStore:
                                "topics": json.loads(r["topics_json"] or "[]"), "state": r["state"]}
         return list(out.values())
 
-    def set_session_models(self, *, models: dict[str, str]) -> int:
-        """Record the model each session (by id) runs on, without counting it as activity."""
+    def set_session_models(self, *, models: dict[str, str], efforts: dict[str, str] | None = None) -> int:
+        """Record the model each session (by id) runs on, and the effort where `efforts` names one,
+        without counting it as activity."""
+        efforts = efforts or {}
         with self._tx(write=True) as conn:
             n = 0
             for sid, model in models.items():
-                n += conn.execute("UPDATE sessions SET model = ? WHERE session_id = ?", (str(model), str(sid))).rowcount
+                n += conn.execute("UPDATE sessions SET model = ?, effort = COALESCE(?, effort) WHERE session_id = ?",
+                                  (str(model), clean_effort(efforts.get(sid)), str(sid))).rowcount
             return n
 
     def register_listener(
@@ -2175,6 +2202,7 @@ class LocalStore:
                 "status": sd["status"],
                 "status_at": sd.get("status_at"),
                 "model": sd.get("model"),
+                **level_fields(self.config.levels, sd),
                 "age_s": round(age, 1),
                 "heartbeat_at": sd["heartbeat_at"],
                 "last_turn_at": sd["last_turn_at"],
@@ -2232,6 +2260,7 @@ class LocalStore:
                         "listening": True,
                         "status": "(listener active)",
                         "status_at": None,
+                        "model": None, "effort": None, "level": None, "model_label": None,
                         "age_s": round(age, 1),
                         "heartbeat_at": freshest["heartbeat_at"],
                         "last_turn_at": last_t,

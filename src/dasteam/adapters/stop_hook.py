@@ -25,6 +25,7 @@ from .base import MODEL_NAME_RE
 from .grok import session_model as grok_session_model
 from .transcript import search_back
 from ..config import DasteamConfig
+from ..levels import clean_effort
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
 from ..util import declares_capacity, mailbox_command, now_ts
@@ -67,26 +68,32 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
 _ENTRY_RE = re.compile(rb'"type"\s*:\s*"(?:assistant|turn_context)"')
 
 
-def turn_model(payload: dict[str, Any], *, grok_session_id: str | None = None) -> str | None:
-    """The model the turn ran on: the one that answered, from the transcript (see
-    `transcript_model`), else the hook input's own (`model`; agy: `modelName`, also under
-    `common`), which may be an alias. Grok can also report its selection through local session metadata."""
+def turn_model_effort(payload: dict[str, Any], *, grok_session_id: str | None = None) -> tuple[str | None, str | None]:
+    """The model the turn ran on and its reasoning effort: the ones of the reply, from the
+    transcript (see `transcript_model_effort`), else the hook input's model (`model`; agy:
+    `modelName`, also under `common`, which carries agy's effort in the name), which may be an
+    alias, with no effort. Grok can also report its selection through local session metadata."""
     path = payload.get("transcript_path") or payload.get("transcriptPath")
-    model = transcript_model(path) if isinstance(path, str) and path else None
+    model, effort = transcript_model_effort(path) if isinstance(path, str) and path else (None, None)
     if model:
-        return model
+        return model, effort
     common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
     for model in (payload.get("model"), payload.get("modelName"), common.get("modelName")):
         if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model.strip()):
-            return model.strip()
-    return grok_session_model(grok_session_id) if grok_session_id else None
+            return model.strip(), None
+    return (grok_session_model(grok_session_id) if grok_session_id else None), None
 
 
-def _entry_model(line: bytes) -> str | None:
-    """The model of one transcript entry that records which model answered: a Claude reply
-    (`type: assistant`, `message.model`) or a Codex turn (`type: turn_context`, `payload.model`).
-    Other entries name models too (a request's `params.model` is the model asked for), so they
-    do not count."""
+def turn_model(payload: dict[str, Any], *, grok_session_id: str | None = None) -> str | None:
+    """The model of `turn_model_effort`."""
+    return turn_model_effort(payload, grok_session_id=grok_session_id)[0]
+
+
+def _entry_model(line: bytes) -> tuple[str, str | None] | None:
+    """The model and reasoning effort of one transcript entry that records which model answered:
+    a Claude reply (`type: assistant`, `message.model`, the entry's `effort`) or a Codex turn
+    (`type: turn_context`, `payload.model` and `payload.effort`). Other entries name models too
+    (a request's `params.model` is the model asked for), so they do not count."""
     if b'"assistant"' not in line and b'"turn_context"' not in line:
         return None
     try:
@@ -97,14 +104,21 @@ def _entry_model(line: bytes) -> str | None:
         return None
     holder = d.get("message") if d.get("type") == "assistant" else d.get("payload") if d.get("type") == "turn_context" else None
     model = holder.get("model") if isinstance(holder, dict) else None
-    return model if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model) else None
+    if not (isinstance(model, str) and MODEL_NAME_RE.fullmatch(model)):
+        return None
+    return model, clean_effort((d if d.get("type") == "assistant" else holder).get("effort"))
+
+
+def transcript_model_effort(path: str) -> tuple[str | None, str | None]:
+    """The model and effort of the newest reply in a JSONL transcript (see `_entry_model`);
+    (None, None) when there is none. Codex records its model only where a turn starts, which in
+    a long turn can be far back: `search_back` costs what that distance costs, not the file's size."""
+    return search_back(path, _ENTRY_RE, _entry_model) or (None, None)
 
 
 def transcript_model(path: str) -> str | None:
-    """The model of the newest reply in a JSONL transcript (see `_entry_model`); None when there
-    is none. Codex records its model only where a turn starts, which in a long turn can be far
-    back: `search_back` costs what that distance costs, not the file's size."""
-    return search_back(path, _ENTRY_RE, _entry_model)
+    """The model of `transcript_model_effort`."""
+    return transcript_model_effort(path)[0]
 
 
 def _staffing_part(store: Any, topics: list[str]) -> str | None:
@@ -144,11 +158,11 @@ def _codex_rollout(transcript: str, sub: dict[str, Any]) -> str | None:
     return None
 
 
-def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcript: str) -> dict[str, str]:
-    """Models of `parent`'s active sub-agents of this CLI that changed, read from their own
-    transcripts: Claude's `<parent transcript dir>/<session>/subagents/agent-<sub-agent id>.jsonl`,
-    Codex's own rollout (`_codex_rollout`)."""
-    out: dict[str, str] = {}
+def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcript: str) -> dict[str, tuple[str, str | None]]:
+    """Models and efforts of `parent`'s active sub-agents of this CLI where either changed, read
+    from their own transcripts: Claude's `<parent transcript dir>/<session>/subagents/agent-<sub-agent
+    id>.jsonl`, Codex's own rollout (`_codex_rollout`)."""
+    out: dict[str, tuple[str, str | None]] = {}
     for sub in store.subagent_sessions(parent=parent):
         if sub.get("cli") != cli:
             continue
@@ -157,9 +171,9 @@ def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcri
                                             f"agent-{sub['session_id']}.jsonl")
         else:
             path = _codex_rollout(transcript, sub)
-        model = transcript_model(path) if path else None
-        if model and model != sub.get("model"):
-            out[sub["session_id"]] = model
+        model, effort = transcript_model_effort(path) if path else (None, None)
+        if model and (model != sub.get("model") or (effort and effort != sub.get("effort"))):
+            out[sub["session_id"]] = (model, effort)
     return out
 
 
@@ -193,9 +207,9 @@ def evaluate_stop_hook(
         # These CLIs run sub-agents in their own conversations.
         subs = [sub for sub in store.conversation_sessions(conversation=sid) if sub.get("cli") == cli]
         if subs:
-            model = turn_model(payload, grok_session_id=grok_sid)
+            model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
             for sub in subs:
-                store.touch_turn(session_id=sub["session_id"], model=model)
+                store.touch_turn(session_id=sub["session_id"], model=model, effort=effort)
         return None
     if not sess or sess.get("state") != "active":
         return None
@@ -203,22 +217,24 @@ def evaluate_stop_hook(
         return None
     if sess.get("parent_agent"):
         if cli == "grok":
-            store.touch_turn(session_id=sid, model=turn_model(payload, grok_session_id=sid))
+            model, effort = turn_model_effort(payload, grok_session_id=sid)
+            store.touch_turn(session_id=sid, model=model, effort=effort)
         return None  # sub-agents are never stop-hook gated
 
     topics: list[str] = list(sess.get("topics") or [])
     if not topics:
         return None
     # A turn end is activity: it keeps the warm/cold mark and status staleness honest.
-    model = turn_model(payload, grok_session_id=grok_sid)
+    model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
     transcript = payload.get("transcript_path")
     readable = cli in ("claude", "codex") and isinstance(transcript, str) and bool(transcript)
     # Its transcript tells the monitor when the session stops on a failure (`session_outage`).
-    store.touch_turn(session_id=sid, model=model, transcript=transcript if readable else None)
+    store.touch_turn(session_id=sid, model=model, effort=effort, transcript=transcript if readable else None)
     if readable:
         models = subagent_models(store, cli, sess["agent_disp"], sid, transcript)
         if models:
-            store.set_session_models(models=models)
+            store.set_session_models(models={k: m for k, (m, _) in models.items()},
+                                     efforts={k: e for k, (_, e) in models.items() if e})
     # The member's own status, stale while it kept working: named once per stop (not on a
     # continuation) in a notice given for another reason. Alone it forces no turn: that turn
     # would cost a full-context request for a status, which `msg wait --status` sets anyway.

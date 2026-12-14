@@ -16,6 +16,7 @@ from ..adapters.base import detect_cli_session
 from ..adapters.grok import session_model as grok_session_model
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..config import DasteamConfig, load_config
+from ..levels import EFFORTS, level_fields
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import (
@@ -471,6 +472,11 @@ def build_parser() -> StrictParser:
     pj.add_argument("--subagent-id", help="the CLI's sub-agent id (from the SubagentStart notice)")
     pj.add_argument("--proxy", action="store_true", help="sub-agent cannot listen: also deliver its mail to the parent")
     pj.add_argument("--model", help="the model this session runs on (the SubagentStart notice gives a sub-agent its own)")
+    pj.add_argument("--effort", metavar="|".join(EFFORTS),
+                    help="the reasoning effort it runs at, where its CLI does not report it (the SubagentStart "
+                         "notice gives a sub-agent its own)")
+    pj.add_argument("--level", metavar="L<n>",
+                    help="the level of this session (e.g. L6), for a model the level table does not know")
     pj.add_argument("--from-now", action="store_true", help="start cursor at latest message")
     pj.add_argument("--create", action="store_true", help="create missing topic(s)")
     pj.add_argument("--status", help="initial status line (required for a sub-agent: its task)")
@@ -794,6 +800,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 create_topics=args.create,
                 proxy=args.proxy,
                 model=model,
+                effort=args.effort,
+                level=args.level,
             )
             if not is_sub:
                 _save_local_default(config, res["agent_disp"], res["topics"], args.role)
@@ -801,10 +809,15 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.json:
                 _emit_json({"session": res, "open_tasks": open_tasks})
             else:
+                me = level_fields(config.levels, res)
+                label = f", {me['model_label']}" if me.get("model_label") else ""
                 print(
-                    f"joined as {res['agent_disp']} ({args.role}, cli={ctx.cli}) "
+                    f"joined as {res['agent_disp']} ({args.role}, cli={ctx.cli}{label}) "
                     f"topics={','.join(res['topics'])} open_tasks={len(open_tasks)}"
                 )
+                if res.get("model") and me.get("level") is None:
+                    print(f"  no level: the level table has none for {res['model']}; declare one with "
+                          f"`msg join --level L<n>`")
                 for t in open_tasks[:5]:
                     print(f"  task #{t['id']} [{t['state']}/{t['priority']}]: {t['title']}")
             return 0
@@ -1369,13 +1382,15 @@ def run_cli(argv: list[str] | None = None) -> int:
                 name_w = min(24, max(12, max(len(str(r["agent"])) + (2 if r.get("parent") else 0) for r in rows)))
                 tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in rows]
                 tag_w = max(len(t) for t in tags)
-                for r, tag in zip(rows, tags):
+                labels = [str(r.get("model_label") or "-") for r in rows]
+                label_w = max(len(x) for x in labels)
+                for r, tag, label in zip(rows, tags, labels):
                     ag = ("  " if r.get("parent") else "") + str(r["agent"])  # sub-agents under their parent
                     if len(ag) > name_w:
                         ag = ag[: name_w - 1] + "~"
                     print(
                         f"{ag:<{name_w}} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
-                        f"{tag:<{tag_w}}  {format_status(r, now_ts(), config.timezone)}"
+                        f"{tag:<{tag_w}} {label:<{label_w}}  {format_status(r, now_ts(), config.timezone)}"
                     )
             return 0
 
