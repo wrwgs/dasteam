@@ -58,6 +58,14 @@ def start_weights(n: int) -> list[float]:
     return [0.5] + [0.5 / (n - 1)] * (n - 1)
 
 
+def decay_weight(age_s: float, half_life_h: float) -> float:
+    """The weight of a run `age_s` seconds older than the newest: 2^(-age / half-life), 1 for a
+    half-life of 0 (no fading) and for a run not older than the newest."""
+    if half_life_h <= 0.0 or age_s <= 0.0:
+        return 1.0
+    return 2.0 ** (-age_s / (half_life_h * 3600.0))
+
+
 class ShardModel(nn.Module):
     """Parameters named and shaped as the weights file's blocks (`Dims.sections`)."""
 
@@ -246,20 +254,30 @@ class Trainer:
         self.steps += 1
         return float(loss.detach())
 
-    def step_batch(self, recs: Sequence[RunRecord]) -> float | None:
+    def step_batch(self, recs: Sequence[RunRecord], weights: Sequence[float] | None = None) -> float | None:
         """One gradient step on the mean loss of a batch of finished runs (those it trains on and
-        that have a series); that mean before the step, None when none of them counts."""
-        losses = [x for x in (self.model.run_loss(r) for r in recs if self.trains_on(r))
-                  if x is not None and math.isfinite(float(x.detach()))]
+        that have a series), each run's loss times its weight in `weights` (1 without); the
+        runs' unweighted mean loss before the step (so the loss logged over time does not move
+        with the weights), None when none of them counts."""
+        losses: list[torch.Tensor] = []
+        ws: list[float] = []
+        for i, rec in enumerate(recs):
+            if not self.trains_on(rec):
+                continue
+            x = self.model.run_loss(rec)
+            if x is not None and math.isfinite(float(x.detach())):
+                losses.append(x)
+                ws.append(1.0 if weights is None else float(weights[i]))
         if not losses:
             return None
-        loss = torch.stack(losses).mean()
+        stacked = torch.stack(losses)
+        loss = (stacked * torch.tensor(ws)).mean() if weights is not None else stacked.mean()
         self.opt.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
         self.opt.step()
         self.steps += 1
-        return float(loss.detach())
+        return float(stacked.detach().mean())
 
     def consume(self, records: Iterable[RunRecord]) -> int:
         """A step on each run of `records`; the number of steps taken."""

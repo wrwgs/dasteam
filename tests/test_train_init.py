@@ -14,9 +14,11 @@ import warnings
 from pathlib import Path
 
 from dasteam.config import QueueConfig
-from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog
-from dasteam.queue.model_weights import ModelWeights
+from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog, QueueTrainLog
+from dasteam.queue.model_weights import Dims, ModelWeights
 from dasteam.queue.predictor import weights_path
+from dasteam.queue.rundata import log_files, records_from_logs
+from dasteam.queue.runrecord import RunRecord
 from dasteam.queue.runstore import runs_path
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
@@ -25,7 +27,8 @@ if HAVE_TORCH:
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch  # noqa: F401
     from dasteam.queue.cli import run_cli
-    from dasteam.train.init import run_train_init
+    from dasteam.train.init import run_train_init, train_init
+    from dasteam.train.model import Trainer, decay_weight
     from dasteam.train.serve import TrainerLock, lock_path
 
 BOUND = 5000.0  # moderato's runs started before this are excluded
@@ -123,6 +126,51 @@ class TestTrainInit(unittest.TestCase):
         self.assertEqual(rc, 0, err.getvalue())
         self.assertIn("moderato: 10 used, 0 before the event log, 10 excluded", err.getvalue())
         self.assertTrue(weights_path(self.home, "qm").exists())
+
+    def test_the_logs_give_the_newest_start_before_the_first_record(self) -> None:
+        stats: dict[str, float] = {}
+        records = records_from_logs(log_files(self.logs / "queue-qm.jsonl", self.logs / "archive"),
+                                    log_files(self.logs / "queue-qm-series.jsonl", self.logs / "archive"),
+                                    "allegro", stats)
+        next(records)
+        self.assertEqual(stats["newest_start"], BOUND + 450.0)  # the last moderato run's
+
+    def test_old_runs_fade_by_their_half_life(self) -> None:
+        self.assertEqual(decay_weight(0.0, 6.0), 1.0)
+        self.assertEqual(decay_weight(-5.0, 6.0), 1.0)
+        self.assertAlmostEqual(decay_weight(6 * 3600.0, 6.0), 0.5)
+        self.assertAlmostEqual(decay_weight(18 * 3600.0, 6.0), 0.125)
+        self.assertEqual(decay_weight(1e9, 0.0), 1.0)  # half-life 0: no fading
+        # The same command took 100 s five days ago and takes 10 s now, as many runs of each: with a
+        # half-life of 6 h the old runs weigh 2^-20 and the high quantile of the remaining time
+        # at the start is the new runs'; without fading it is the old runs'.
+        newest = 1_000_000.0
+        tokens = ("cargo", "test", "-p", "x")
+        rng = random.Random(7)
+
+        def run(old: bool) -> RunRecord:
+            wall = (100.0 if old else 10.0) * rng.uniform(0.95, 1.05)
+            start = newest - (5 * 86400.0 if old else rng.uniform(0.0, 3600.0))
+            n = int(wall // 2)
+            return RunRecord(tokens, "p|x", "allegro", start, wall, "done", 0, 2.0, (1.0,) * n, (1.0,) * n, ())
+
+        runs = [run(i % 2 == 0) for i in range(200)]
+
+        def records(stats: dict[str, float]):  # type: ignore[no-untyped-def]
+            stats["newest_start"] = newest
+            return iter(runs)
+
+        def high_remaining(half_life_h: float) -> float:
+            trainer = Trainer(self.home / f"w{half_life_h}.bin", Dims(), lr=3e-3, seed=0)
+            train_init(trainer, records, 0.0, QueueTrainLog(self.logs, "qm"), epochs=8, batch=4, shuffle=16,
+                       half_life_h=half_life_h)
+            with torch.no_grad():
+                return float(torch.expm1(trainer.model.forward_set([(tokens, None, 0.0)], "allegro")[0][5]))
+
+        self.assertLess(high_remaining(6.0), 30.0)
+        self.assertGreater(high_remaining(0.0), 60.0)
+        line = json.loads((self.logs / "queue-qm-train.jsonl").read_text().splitlines()[0])
+        self.assertEqual((line["event"], line["half_life_h"]), ("start", 6.0))
 
 
 if __name__ == "__main__":

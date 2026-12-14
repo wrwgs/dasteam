@@ -239,20 +239,37 @@ def first_t(files: Iterable[Path]) -> float | None:
     return None
 
 
+def _line_start(line: dict[str, Any]) -> float | None:
+    """A series line's run start (`record_from_series`'s), None when it has none."""
+    started = line.get("started_at")
+    if isinstance(started, (int, float)):
+        return float(started)
+    wall = line.get("wall_s")
+    return float(line["t"]) - float(wall) if isinstance(wall, (int, float)) else None
+
+
 def records_from_logs(event_files: list[Path], series_files: list[Path], local_name: str,
-                      stats: dict[str, int] | None = None) -> Iterator[RunRecord]:
+                      stats: dict[str, float] | None = None) -> Iterator[RunRecord]:
     """Every run record the logs hold, in the order the dispatcher wrote them. With `stats`, it
     counts under `key_tokens` the records whose series line has no full token list (written
-    before lines carried `tokens`), which take the first eight tokens `key_exact` holds."""
+    before lines carried `tokens`), which take the first eight tokens `key_exact` holds, and
+    puts under `newest_start` the latest start of a run in the series log, before it yields
+    the first record (it reads the series log once before the records)."""
     # Start events written before they carried `tokens` take the series line's (key_exact) ones;
     # series lines written before they carried `peak_at_s` take their `end` event's.
     old_tokens: dict[tuple[str, str, Any], tuple[str, ...]] = {}
     old_peak_at = False
+    newest: float | None = None
     for line in series_lines(series_files):
         if "tokens" not in line and "key_exact" in line:
             old_tokens[(str(line.get("job")), str(line.get("shard")), line.get("attempt"))] = key_tokens(
                 str(line["key_exact"]))
         old_peak_at = old_peak_at or "peak_at_s" not in line
+        start = _line_start(line)
+        if start is not None and (newest is None or start > newest):
+            newest = start
+    if stats is not None and newest is not None:
+        stats["newest_start"] = newest
     peak_at: dict[tuple[str, str, Any], Any] = {}
     if old_peak_at:
         for ev in run_events(event_files):

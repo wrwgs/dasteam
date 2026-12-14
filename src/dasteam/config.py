@@ -113,6 +113,10 @@ class QueueConfig:
     # or `{ <machine> = "before <ISO-8601 time with its UTC offset>" }` (runs started before it).
     # Held as machine -> epoch bound, None for all.
     train_exclude: dict[str, float | None] = field(default_factory=dict)
+    # How fast old runs fade from the model, in hours: `queue train-init` weights each run's loss
+    # by 2^(-age / half-life), its age measured from the newest run's start in the logs. 0 means
+    # no fading (every run weighs 1).
+    train_half_life_h: float = 24.0
     # PyTorch threads of the queue's trainer (`queue train-init`, `queue train-serve`), which
     # also runs at the niceness of the queue's low class (`nice_by_prio`).
     train_threads: int = 2
@@ -339,6 +343,11 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.train_hosts = [str(x).strip() for x in raw["train_hosts"] if str(x).strip()]
     if "train_exclude" in raw:
         qc.train_exclude = _train_exclude(name, raw["train_exclude"])
+    if "train_half_life_h" in raw:
+        qc.train_half_life_h = float(raw["train_half_life_h"])
+        if not qc.train_half_life_h >= 0.0 or qc.train_half_life_h == float("inf"):
+            raise ValueError(f"queues.{name}.train_half_life_h must be a number of hours >= 0 (0: no fading), "
+                             f"not {raw['train_half_life_h']!r}")
     if "predictor_shadow" in raw:
         qc.predictor_shadow = _bool(name, "predictor_shadow", raw["predictor_shadow"])
     if "predictor_per_machine" in raw:
