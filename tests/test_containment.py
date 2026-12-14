@@ -8,12 +8,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from dasteam.config import load_config
 from dasteam.platform.containment import (
     GIB,
     CgroupV2Backend,
     PosixPgidBackend,
     backend_for_unit,
 )
+from dasteam.queue.dispatcher import Dispatcher
+from dasteam.queue.worker import QueueWorker
+from dasteam.store.db import LocalStore
 
 
 class TestContainment(unittest.TestCase):
@@ -34,6 +38,29 @@ class TestContainment(unittest.TestCase):
             self.assertTrue((self.mount / "dasteam" / "work").is_dir())
         with mock.patch.dict(os.environ, {"DASTEAM_CGROUP": "off"}):
             self.assertIsNone(CgroupV2Backend.detect(self.mount))
+
+    def test_only_the_host_home_takes_the_host_cgroups(self) -> None:
+        # The host's queue cgroups belong to the host's home: a dispatcher or worker of any other
+        # home (a test's) never looks for them, so it cannot move itself into them or rewrite
+        # their limits, whatever the environment says about cgroups.
+        host, other = self.mount / "host", self.mount / "other"
+        with mock.patch.dict(os.environ, {"DASTEAM_HOME": str(host), "DASTEAM_CGROUP": ""}), \
+                mock.patch.object(CgroupV2Backend, "detect", return_value=None) as detect:
+            cfg = load_config(home=other, allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            try:
+                Dispatcher(store, cfg, queue_name="q")
+                QueueWorker(store, cfg, name="w", queue_name="q", work_home=self.mount / "w")
+            finally:
+                store.close()
+            detect.assert_not_called()
+            cfg = load_config(home=host, allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            try:
+                Dispatcher(store, cfg, queue_name="q")
+            finally:
+                store.close()
+            detect.assert_called_once()
 
     def test_unit_cpu_share_memory_cap_and_private_memory(self) -> None:
         work = self.mount / "dasteam" / "work"

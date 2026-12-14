@@ -136,6 +136,7 @@ class Dispatcher:
         self.qcfg: QueueConfig = config.queue_config(queue_name)
         self.graph = graph
         self.containment = containment or select_containment_backend(
+            prefer_cgroup=config.is_host_home,
             queue=queue_name,
             mem_limit_gib=self.qcfg.mem_limit_gib,
             mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,

@@ -125,6 +125,7 @@ class QueueWorker:
             raise UsageError("worker must accept at least one shard kind (e.g. task)")
         self.qcfg: QueueConfig = qcfg_override or config.queue_config(queue_name)
         self.containment = containment or select_containment_backend(
+            prefer_cgroup=config.is_host_home,
             queue=f"{queue_name}-w-{self.name}",
             mem_limit_gib=self.qcfg.mem_limit_gib,
             mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
