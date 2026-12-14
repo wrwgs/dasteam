@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import random
 import struct
 import sys
@@ -14,7 +15,15 @@ import time
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from dasteam.config import QueueConfig, load_config
+from dasteam.platform.metrics import HostSampler
+from dasteam.queue import cli as queue_cli
+from dasteam.queue.eventlog import QueueShadowLog
+from dasteam.queue.shadow import ShadowScore, accuracy_lines
+from dasteam.tui import top
+from dasteam.tui.snapshot import collect
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
@@ -121,6 +130,100 @@ class TestShadowLog(unittest.TestCase):
             _, lines, _, err = self.run_two(td, shadow=False, weights=True)
             self.assertEqual(lines, [])
             self.assertNotIn("shadow", err)
+
+
+NOW = 2_000_000.0
+
+
+def shadow_line(log: QueueShadowLog, t: float, machine: str, actual: list[float], model: list[float],
+                default: list[float], state: str = "done") -> None:
+    log.line(t, job="j", shard="s", attempt=1, machine=machine, state=state, steps=5, actual=actual, model=model,
+             default=default)
+
+
+class TestAccuracy(unittest.TestCase):
+    """The model's accuracy from a synthetic shadow log: actual [mem mean, peak, cpu, wall];
+    predictions [mem, mem hi, cpu, cpu hi, rem, rem hi]."""
+
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.home = Path(self._td.name)
+        self.logs = self.home / "logs"
+        self.log = QueueShadowLog(self.logs, "qm")
+        m = [2.0, 4.0, 1.0, 2.0, 100.0, 200.0]
+        d = [1.0, 3.0, 2.0, 2.0, 50.0, 50.0]
+        # last hour, allegro: errors of the model's memory 0, 1, 3 -> median 1; the default's 1, 0, 4 -> 1
+        shadow_line(self.log, NOW - 60, "allegro", [2.0, 3.5, 1.0, 100.0], m, d)
+        shadow_line(self.log, NOW - 120, "allegro", [1.0, 5.0, 1.5, 150.0], m, d)
+        shadow_line(self.log, NOW - 180, "allegro", [5.0, 6.0, 3.0, 250.0], m, d)
+        shadow_line(self.log, NOW - 200, "allegro", [9.0, 9.0, 9.0, 9.0], m, d, state="cancelled")  # not scored
+        shadow_line(self.log, NOW - 7200, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # the day only
+        shadow_line(self.log, NOW - 2 * 86400, "moderato", [2.0, 2.0, 1.0, 100.0], m, d)  # older than a day
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_errors_and_coverage_per_window_and_machine(self) -> None:
+        acc = ShadowScore(self.log.path).summary(NOW)
+        self.assertEqual(list(acc["hour"]), ["all", "allegro"])
+        self.assertEqual(list(acc["day"]), ["all", "allegro", "moderato"])
+        hour = acc["hour"]["all"]
+        self.assertEqual(hour["n"], 3)
+        self.assertEqual(hour["model"]["mem"], {"median": 1.0, "mean": 1.3333, "cov": 0.3333})  # peaks 3.5, 5, 6 vs 4
+        self.assertEqual(hour["default"]["mem"], {"median": 1.0, "mean": 1.6667, "cov": 0.0})
+        self.assertEqual(hour["model"]["cpu"], {"median": 0.5, "mean": 0.8333, "cov": 0.6667})
+        self.assertEqual(hour["default"]["cpu"], {"median": 1.0, "mean": 0.8333, "cov": 0.6667})
+        self.assertEqual(hour["model"]["rem"], {"median": 50.0, "mean": 66.6667, "cov": 0.6667})
+        self.assertEqual(hour["default"]["rem"], {"median": 100.0, "mean": 116.6667, "cov": 0.0})
+        self.assertEqual(acc["day"]["all"]["n"], 4)
+        self.assertEqual(acc["day"]["moderato"]["model"]["mem"], {"median": 0.0, "mean": 0.0, "cov": 1.0})
+        lines = accuracy_lines(acc)
+        self.assertEqual(lines[0], "all: hour 3 runs: mem 1.00|1.00G ≤hi 33|0% · cpu 0.50|1.00c ≤hi 67|67% · "
+                                   "left 50|100s ≤hi 67|0%; day 4 runs: mem 0.50|1.00G ≤hi 50|25% · "
+                                   "cpu 0.25|1.00c ≤hi 75|75% · left 25|75s ≤hi 75|0%")
+        self.assertTrue(lines[2].startswith("moderato: day 1 runs: mem 0.00|1.00G"))
+
+    def test_reads_only_what_was_appended_through_a_rotation(self) -> None:
+        score = ShadowScore(self.log.path)
+        self.assertEqual(score.summary(NOW)["hour"]["all"]["n"], 3)
+        m = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        shadow_line(self.log, NOW - 10, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        self.assertEqual(score.summary(NOW + 1)["hour"]["all"]["n"], 3)  # recomputed at most once a minute
+        self.assertEqual(score.summary(NOW + 1, max_age_s=0)["hour"]["all"]["n"], 4)
+        shadow_line(self.log, NOW - 5, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        os.replace(self.log.path, self.log.path.with_name(self.log.path.name + ".1"))  # as a rotation does
+        shadow_line(self.log, NOW - 1, "allegro", [1.0, 1.0, 1.0, 1.0], m, m)
+        self.assertEqual(score.summary(NOW + 2, max_age_s=0)["hour"]["all"]["n"], 6)
+        self.assertEqual(ShadowScore(self.log.path).summary(NOW + 2)["hour"]["all"]["n"], 6)  # a fresh reader agrees
+        later = score.summary(NOW + 3661)  # the windows move on without new lines
+        self.assertEqual((later["hour"], later["day"]["all"]["n"]), ({}, 7))
+
+    def test_shown_by_queue_predictor_the_dashboard_and_top(self) -> None:
+        (self.home / "config.toml").write_text('[queues.qm]\npredictor_shadow = true\n')
+        out = io.StringIO()
+        with mock.patch("dasteam.queue.cli.now_ts", return_value=NOW), contextlib.redirect_stdout(out):
+            self.assertEqual(queue_cli.run_cli(["--home", str(self.home), "--queue", "qm", "predictor"]), 0)
+        text = out.getvalue().splitlines()
+        self.assertEqual(text[0], "queue qm: predictor default")
+        self.assertIn("model (machine-generic; weights absent", text[1])
+        self.assertTrue(text[2].strip().startswith("all: hour 3 runs: mem 1.00|1.00G"))
+        self.assertTrue(text[4].strip().startswith("moderato: day 1 runs"))
+
+        cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        store = LocalStore(cfg)
+        try:
+            store.set_queue_meta("qm", "last_tick", {"t": NOW, "model": {"predictor": "default", "per_machine": False,
+                                                                          "shadow": True, "steps": 1467, "written_at": NOW - 180}})
+            with mock.patch("dasteam.tui.snapshot.now_ts", return_value=NOW):
+                snap = collect(store, cfg, HostSampler(), queue_name="qm")
+        finally:
+            store.close()
+        model = snap["queue"]["model"]
+        self.assertEqual((model["steps"], model["accuracy"]["hour"]["all"]["n"]), (1467, 3))
+        self.assertEqual(top._model_text(model, NOW, 200),
+                         "  model: default · weights generic 1,467 steps 3m · last hour 3 runs: mem 1.00|1.00G ≤hi 33|0% · "
+                         "cpu 0.50|1.00c ≤hi 67|67% · left 50|100s ≤hi 67|0%")
+        self.assertIsNone(top._model_text({**model, "accuracy": None}, NOW, 200))
 
 
 if __name__ == "__main__":

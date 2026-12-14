@@ -131,6 +131,20 @@ class PredictorSwitch:
             self.log(f"queue {self.cfg.name}: shadow predictions " + ("logged" if why is None else f"not logged ({why})"))
         return weights
 
+    def info(self, now: float) -> dict[str, Any]:
+        """The predictor in force and its weights, as plain data (the dispatcher's last tick):
+        `predictor` (`default`, or `model` when valid weights apply), `setting`, `per_machine`,
+        `shadow`, and the weights' `steps`, `written_at` and `weights_per_machine`, or `reason`."""
+        weights, reason = self._current(now)
+        out: dict[str, Any] = {"setting": self.cfg.predictor, "per_machine": self.cfg.predictor_per_machine,
+                               "shadow": self.cfg.predictor_shadow,
+                               "predictor": "model" if self.cfg.predictor == "model" and weights is not None else "default"}
+        if weights is None:
+            out["reason"] = reason
+        else:
+            out.update(steps=weights.steps, written_at=weights.written_at, weights_per_machine=weights.dims.per_machine)
+        return out
+
     def status(self, now: float) -> str:
         """One line: the predictor in force and, for `model`, its weights or why the default applies."""
         if self.cfg.predictor != "model":

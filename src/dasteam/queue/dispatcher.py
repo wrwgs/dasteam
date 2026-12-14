@@ -2190,6 +2190,7 @@ class Dispatcher:
             "services_mem_gib": self._services_mem_gib(table, shard_pgids),
             "delivered": delivered,
             "busy": busy,
+            "model": self._predictor_switch.info(now),
         }
         if workers_summary:
             tick_summary["workers"] = workers_summary

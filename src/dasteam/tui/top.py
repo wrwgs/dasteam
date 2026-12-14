@@ -16,6 +16,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..msg.service import capacity_tag
 from ..platform.metrics import HostMetrics, HostSampler, nfs_meta_overall
+from ..queue.shadow import accuracy_text
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, fmt_age, fmt_age_short
@@ -331,6 +332,23 @@ def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
     return "  workers: " + " | ".join(parts)
 
 
+def _model_text(model: dict[str, Any] | None, now: float, width: int) -> str | None:
+    """`  model: default · weights generic 1,467 steps 3m · last hour 812 runs: mem 0.21|0.35G ≤hi 87|62% · ...`:
+    the predictor in force, the weights, and the model's accuracy against the default over the
+    last hour (from the shadow log; model|default), cut to the width; None without a shadow log."""
+    if not model or not model.get("accuracy"):
+        return None
+    mode = "per machine" if model.get("per_machine") else "generic"
+    weights = (f"{int(model['steps']):,} steps {fmt_age_short(now - float(model['written_at']))}"
+               if "steps" in model else "none")
+    acc = model["accuracy"]
+    win = next(((wname, acc[wname]["all"]) for wname in ("hour", "day") if acc.get(wname, {}).get("all")), None)
+    text = f"  model: {model.get('predictor', 'default')} · weights {mode} {weights}"
+    if win is not None:
+        text += f" · last {win[0]} {accuracy_text(win[1])}"
+    return text[:width - 1]
+
+
 def _delivered_text(d: dict[str, Any]) -> str:
     """`delivered 1,240 s / 5 min (+80 s unrated)`: standard shard-seconds over the trailing window."""
     w = d.get("window_s")
@@ -393,7 +411,8 @@ def render_frame(
     q = snap["queue"]
     workers = q.get("workers") or []
     worker_rows = 1 if workers else 0
-    fixed = len(header) + 1 + 1 + worker_rows + 2 + (2 if alerts else 0) + 2
+    model_line = _model_text(q.get("model"), now, w)
+    fixed = len(header) + 1 + 1 + worker_rows + (1 if model_line else 0) + 2 + (2 if alerts else 0) + 2
     rows = _allocate_rows(
         {"jobs": len(jobs) + pr_rows, "team": len(roster), "alerts": len(alerts), "messages": len(msgs)},
         SECTION_WEIGHTS,
@@ -417,6 +436,8 @@ def render_frame(
     )
     if workers:
         lines.append(_format_workers_line(workers, st))
+    if model_line:
+        lines.append(model_line)
 
     shown_jobs = jobs[:n_jobs]
     if shown_jobs:

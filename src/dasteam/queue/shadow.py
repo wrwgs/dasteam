@@ -25,7 +25,10 @@ bounded: SHADOW_ROTATE_BYTES and one previous file.
 
 from __future__ import annotations
 
+import json
 import sys
+from collections import deque
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..config import QueueConfig
@@ -82,3 +85,157 @@ class ShadowRecorder:
 
     def pending(self) -> int:
         return len(self._pending)
+
+
+# --- the model's accuracy, scored from the shadow log ----------------------------------------
+
+METRICS = ("mem", "cpu", "rem")  # memory (GiB), CPU (cores), remaining time (s)
+WINDOWS = (("hour", 3600.0), ("day", 86400.0))
+SCORED_STATES = frozenset({"done", "failed"})
+RECOMPUTE_S = 60.0
+
+
+def score_line(x: Mapping[str, Any]) -> tuple[float, str, tuple[float, ...], tuple[bool, ...]] | None:
+    """A shadow line's errors: (t, machine, absolute errors, coverage), errors and coverage as
+    (model memory, CPU, remaining; default memory, CPU, remaining). Memory's error is against
+    the run's mean memory, its coverage whether the peak stayed at or below the high prediction;
+    CPU's against its mean cores, remaining time's against its wall time. None for a line not
+    scored (a cancelled run, or one without its outcome)."""
+    try:
+        if x.get("state") not in SCORED_STATES:
+            return None
+        mean, peak, cpu, wall = (float(v) for v in x["actual"])
+        errs: list[float] = []
+        covs: list[bool] = []
+        for name in ("model", "default"):
+            p = [float(v) for v in x[name]]
+            errs += [abs(p[0] - mean), abs(p[2] - cpu), abs(p[4] - wall)]
+            covs += [peak <= p[1], cpu <= p[3], wall <= p[5]]
+        return float(x["t"]), str(x.get("machine") or ""), tuple(errs), tuple(covs)
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _median(v: list[float]) -> float:
+    s = sorted(v)
+    n = len(s)
+    return s[n // 2] if n % 2 else (s[n // 2 - 1] + s[n // 2]) / 2.0
+
+
+def summarize(entries: Sequence[tuple[float, str, tuple[float, ...], tuple[bool, ...]]], now: float) -> dict[str, Any]:
+    """Per window (`WINDOWS`) and per machine (and `all`): the number of runs scored and, for the
+    model and the default, per metric the median and mean absolute error and the coverage of the
+    high prediction (the share of outcomes at or below it; near its quantile, 0.9, for the model)."""
+    out: dict[str, Any] = {}
+    for wname, span in WINDOWS:
+        groups: dict[str, list[tuple[tuple[float, ...], tuple[bool, ...]]]] = {}
+        for t, machine, errs, covs in entries:
+            if t >= now - span:
+                groups.setdefault("all", []).append((errs, covs))
+                groups.setdefault(machine, []).append((errs, covs))
+        win: dict[str, Any] = {}
+        for g, rows in sorted(groups.items(), key=lambda kv: (kv[0] != "all", kv[0])):
+            res: dict[str, Any] = {"n": len(rows)}
+            for i, pred in enumerate(("model", "default")):
+                res[pred] = {}
+                for j, metric in enumerate(METRICS):
+                    k = 3 * i + j
+                    errs = [r[0][k] for r in rows]
+                    res[pred][metric] = {"median": round(_median(errs), 4), "mean": round(sum(errs) / len(errs), 4),
+                                         "cov": round(sum(1 for r in rows if r[1][k]) / len(rows), 4)}
+            win[g] = res
+        out[wname] = win
+    return out
+
+
+class ShadowScore:
+    """The model's accuracy from the shadow log at `path`, kept current by reading only what was
+    appended since the last call (following a rotation into the previous file): the scored runs
+    of the last `keep_s` seconds are held (a tuple of 14 numbers each), and `summary`
+    recomputes the windows at most every RECOMPUTE_S seconds (sorting each window's errors).
+    The first call reads the log whole (at most SHADOW_ROTATE_BYTES and one previous file)."""
+
+    def __init__(self, path: Path, keep_s: float = WINDOWS[-1][1]) -> None:
+        self.path = Path(path)
+        self.keep_s = keep_s
+        self._entries: deque[tuple[float, str, tuple[float, ...], tuple[bool, ...]]] = deque()
+        self._ino: int | None = None
+        self._off = 0
+        self._summary: dict[str, Any] | None = None
+        self._at = 0.0
+
+    def _consume(self, p: Path, off: int) -> int:
+        """Score the complete lines of `p` from byte `off`; the offset after the last of them."""
+        try:
+            with p.open("rb") as f:
+                f.seek(off)
+                data = f.read()
+        except OSError:
+            return off
+        end = data.rfind(b"\n") + 1
+        for raw in data[:end].splitlines():
+            try:
+                x = json.loads(raw)
+            except ValueError:
+                continue
+            got = score_line(x) if isinstance(x, dict) else None
+            if got is not None:
+                self._entries.append(got)
+        return off + end
+
+    def refresh(self, now: float) -> None:
+        prev = self.path.with_name(self.path.name + ".1")
+        try:
+            ino: int | None = self.path.stat().st_ino
+        except OSError:
+            ino = None
+        if ino is None or ino != self._ino:
+            try:
+                prev_ino: int | None = prev.stat().st_ino
+            except OSError:
+                prev_ino = None
+            if self._ino is None and prev_ino is not None:
+                self._consume(prev, 0)  # first read: the previous file whole
+            elif self._ino is not None and prev_ino == self._ino:
+                self._consume(prev, self._off)  # rotated since: the rest of what was current
+            self._ino, self._off = ino, 0
+        if ino is not None:
+            self._off = self._consume(self.path, self._off)
+        while self._entries and self._entries[0][0] < now - self.keep_s:
+            self._entries.popleft()
+
+    def summary(self, now: float, *, max_age_s: float = RECOMPUTE_S) -> dict[str, Any]:
+        self.refresh(now)
+        if self._summary is None or now - self._at >= max_age_s:
+            self._summary = summarize(self._entries, now)
+            self._at = now
+        return self._summary
+
+
+def accuracy_text(win: Mapping[str, Any]) -> str:
+    """One window's scores for one group, model|default: `812 runs: mem 0.21|0.35G ≤hi 87|62% ·
+    cpu 0.30|0.41c 91|40% · left 12|20s 88|55%` (median absolute error; share at or below the
+    high prediction)."""
+    unit = {"mem": "G", "cpu": "c", "rem": "s"}
+    label = {"mem": "mem", "cpu": "cpu", "rem": "left"}
+    parts = []
+    for m in METRICS:
+        a, b = win["model"][m], win["default"][m]
+        fmt = "{:.0f}" if m == "rem" else "{:.2f}"
+        parts.append(f"{label[m]} {fmt.format(a['median'])}|{fmt.format(b['median'])}{unit[m]} "
+                     f"≤hi {a['cov'] * 100:.0f}|{b['cov'] * 100:.0f}%")
+    return f"{win['n']} runs: " + " · ".join(parts)
+
+
+def accuracy_lines(summary: Mapping[str, Any]) -> list[str]:
+    """The model's accuracy as lines: all machines, then each machine, each with its last hour
+    and last day (model|default: median absolute error, share at or below the high prediction)."""
+    groups: list[str] = []
+    for w in summary.values():
+        groups += [g for g in w if g not in groups]
+    lines = []
+    for g in groups:
+        parts = [f"{wname} {accuracy_text(summary[wname][g])}" for wname, _ in WINDOWS
+                 if g in summary.get(wname, {})]
+        lines.append(f"{g}: " + "; ".join(parts))
+    return lines
