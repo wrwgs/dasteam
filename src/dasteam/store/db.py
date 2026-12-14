@@ -646,8 +646,8 @@ class LocalStore:
         `H`; null for a manifest's own shards) and `shards.tree` (the tree an attempt runs in:
         `home`, the workspace, or `host`, a worker's per-job copy; null before it starts); version 27
         adds the `job_submits` table (created by the schema script; a row per job submitted since,
-        with whether it is test-only); version 28 adds `jobs.host` (the host a job is placed on, at
-        its first start; null before), `jobs.placed_core_s` (the job's work on that host, in
+        with whether it is test-only); version 28 adds `jobs.host` (the host a job is placed on;
+        null before), `jobs.placed_core_s` (the job's work on that host, in
         core-seconds, estimated at placement) and `shards.start_core_s` (a start's estimate,
         expected seconds x cores; overwritten by each start). Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -4232,7 +4232,7 @@ class LocalStore:
         placed_core_s: float | None = None,
     ) -> None:
         """Update a job and its shards in one transaction. `host`: the host the job is placed on
-        (written with its first start, or when it moves home), with `placed_core_s`, its work
+        (written when it is placed, or when it moves home), with `placed_core_s`, its work
         there as estimated at placement."""
         with self._tx(write=True) as conn:
             sets: list[str] = []
