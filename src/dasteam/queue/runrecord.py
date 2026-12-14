@@ -43,6 +43,12 @@ class RunRecord:
     # reached (seconds from the start); None when the line has none.
     peak_gib: float | None = None
     peak_at_s: float | None = None
+    # The size of the shard's named inputs (`manifest.inputs_size`), taken once at its submit:
+    # how many it names, the total bytes of those that were regular files then, and how many were
+    # not (unknown); None when it names none, or the record was written before the fields existed.
+    input_files: int | None = None
+    input_bytes: int | None = None
+    input_unknown: int | None = None
     # The default predictor's estimate at the run's start, as its `start` event recorded it
     # (`DEFAULT_FIELDS`: typical and high peak memory GiB, cores, expected seconds, from the
     # history of the runs finished before it); None when the event has none.

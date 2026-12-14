@@ -23,7 +23,7 @@ from ..util import EX_BUSY, EX_TEMPFAIL, EX_UNAVAILABLE, EX_USAGE, UsageError, f
 from . import blocked, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
-from .manifest import load_manifest_data, normalize_cmd_tokens, single_shard_manifest, validate_manifest
+from .manifest import load_manifest_data, normalize_cmd_tokens, single_shard_manifest, size_inputs, validate_manifest
 from .eventlog import shadow_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
 from .model_status import panel, text_lines
@@ -438,6 +438,7 @@ def _submit_manifest(
     reasons = {k: flatten_one_line(v) for k, v in reasons.items() if v}
     if reasons:
         manifest["reasons"] = reasons
+    size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
     job = store.submit_job(
         job_id=jid,
         queue_name=queue_name,

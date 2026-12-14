@@ -104,6 +104,7 @@ def encode(rec: RunRecord) -> bytes:
         "mem_gib": list(rec.mem_gib), "cpu_cores": list(rec.cpu_cores),
         "neighbours": [[list(n.tokens), n.offset_s] for n in rec.neighbours],
         "peak_gib": rec.peak_gib, "peak_at_s": rec.peak_at_s,
+        "input_files": rec.input_files, "input_bytes": rec.input_bytes, "input_unknown": rec.input_unknown,
         "default": None if rec.default is None else list(rec.default),
     }
     return zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"), 6)
@@ -117,6 +118,8 @@ def decode(payload: bytes) -> RunRecord:
         mem_gib=tuple(obj["mem_gib"]), cpu_cores=tuple(obj["cpu_cores"]),
         neighbours=tuple(Neighbour(tokens=tuple(t), offset_s=o) for t, o in obj["neighbours"]),
         peak_gib=obj.get("peak_gib"), peak_at_s=obj.get("peak_at_s"),  # absent in records stored before
+        input_files=obj.get("input_files"), input_bytes=obj.get("input_bytes"),  # likewise
+        input_unknown=obj.get("input_unknown"),
         default=_default(obj.get("default")),  # absent in records stored before
     )
 

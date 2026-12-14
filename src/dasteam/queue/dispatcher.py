@@ -450,6 +450,7 @@ class Dispatcher:
             wall_s=round(wall_s, 3), exit=rc, state=state, peak_gib=round(peak_gib, 4), mean_gib=rec.get("mean_gib"),
             peak_at_s=rec.get("peak_at_s"),
             started_at=sh.get("started_at"), series=series, tokens=self._tokens(spec), **_nfs_fields(rec),
+            **({"inputs_size": spec["inputs_size"]} if spec.get("inputs_size") else {}),
         )
         self._store_run(line)
 
