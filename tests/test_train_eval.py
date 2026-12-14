@@ -49,7 +49,7 @@ class TestTrainEval(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
-    def test_held_out_runs_are_scored_at_their_start(self) -> None:
+    def test_held_out_runs_are_scored_at_their_start_and_new_commands_by_runs_seen(self) -> None:
         rng = random.Random(4)
         # 80 runs of A, then 20 held out: 10 of A and 10 of B, a command no earlier run had; one
         # run starts every 100 s and takes 10 s (A) or 20 s (B), so each B run follows the last
@@ -66,6 +66,10 @@ class TestTrainEval(unittest.TestCase):
         self.assertEqual(sum(x["n"] for x in s["machines"].values()), 20)
         self.assertEqual(sorted(r.wall_s for r in rows), [10.0] * 10 + [20.0] * 10)
         self.assertTrue(all(r.rem <= r.rem_hi and r.peak <= r.peak_hi for r in rows))
+        # new commands by how many of their runs the model learned from online before their start
+        self.assertEqual(s["new_commands"]["n"], 10)  # B's runs; A was known at train-init
+        self.assertEqual([s["new_by_seen"][k]["n"] for k in ("0", "1", "2-4", "5-16", "17+")], [1, 1, 3, 5, 0])
+        self.assertEqual([r.seen for r in rows if r.seen is not None], list(range(10)))
         self.assertFalse(runs_path(self.home, "qm").exists())
 
     def test_cli_reads_the_logs_and_writes_nothing_of_the_queue(self) -> None:

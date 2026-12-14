@@ -11,7 +11,9 @@ holding the runs of the history already finished) and learned from with the give
 held-out run is scored at its start, as the shadow log scores a shard the dispatcher starts,
 with the weights of the last poll before it: the remaining time and the peak memory over the
 run, median error of the 0.5 quantile and coverage of the 0.9 quantile, for all machines and
-per machine (an evaluation split; the model is one model).
+per machine (an evaluation split; the model is one model). A held-out run whose command (its
+`key_exact`: project and first eight tokens) no train-init run had is also counted by how many
+runs of its command the model had learned from online before its start.
 
 Cost: the used runs of the logs in memory (as many as train-init's first pass uses), a model and
 its training as in train-init and train-serve, one forward pass per held-out run.
@@ -24,7 +26,7 @@ import random
 import sys
 import tempfile
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -44,6 +46,9 @@ from .serve import ReplayPool, StoreFollower, limit_resources, serve
 
 HOLDOUT = 0.2
 INTERVAL_S = 10.0
+# Runs of a new command learned from before a held-out run's start, as table rows.
+SEEN_BINS: tuple[tuple[int, int | None, str], ...] = ((0, 0, "0"), (1, 1, "1"), (2, 4, "2-4"), (5, 16, "5-16"),
+                                                      (17, None, "17+"))
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,7 @@ class Scored:
     rem_hi: float
     peak: float  # peak memory over the run, 0.5 and 0.9 quantiles
     peak_hi: float
+    seen: int | None  # runs of its command learned from online before it; None: known at train-init
 
 
 def actual_peak(rec: RunRecord) -> float:
@@ -91,6 +97,7 @@ def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half
     by_end = sorted(order, key=lambda r: r.start + r.wall_s)
     initial = [r for r in by_end if r.start + r.wall_s <= t_cut]
     later = [r for r in by_end if r.start + r.wall_s > t_cut]
+    known = {r.key_exact for r in initial}
     newest = max((r.start for r in initial), default=t_cut)
     say(f"{len(order)} runs: train-init on {len(initial)} finished by "
         f"{time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(t_cut))}, {len(held)} held out")
@@ -107,6 +114,7 @@ def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half
     pool = (ReplayPool(lambda r: trainer.trains_on(r) and bool(r.mem_gib) and bool(r.cpu_cores), half_life_h,
                        random.Random(seed)) if replay > 0 else None)
     scored: list[Scored] = []
+    learned: Counter[str] = Counter()
     with RunStoreWriter(store) as writer:
         for rec in initial:
             writer.append(rec)
@@ -123,7 +131,8 @@ def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half
                 j += 1
             if j > i:
                 for rec, p in zip(held[i:j], predict_at_start(trainer, held[i:j])):
-                    scored.append(Scored(rec.machine, rec.wall_s, actual_peak(rec), *p))
+                    scored.append(Scored(rec.machine, rec.wall_s, actual_peak(rec), *p,
+                                         None if rec.key_exact in known else learned[rec.key_exact]))
                 state["held"] = j
             k = int(state["later"])
             while k < len(later) and later[k].start + later[k].wall_s <= t:
@@ -132,7 +141,11 @@ def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half
             if k > state["later"]:
                 writer.flush()
                 state["later"] = k
-            return follower()
+            new = follower()
+            for rec in new:
+                if trainer.trains_on(rec):
+                    learned[rec.key_exact] += 1
+            return new
 
         try:
             serve(trainer, poll, interval_s=interval_s, stop=lambda: state["held"] >= len(held),
@@ -173,11 +186,16 @@ def score(rows: Sequence[Scored]) -> dict[str, Any]:
 
 
 def summary(rows: Sequence[Scored]) -> dict[str, Any]:
-    """The scores for all held-out runs and per machine."""
+    """The scores for all held-out runs, per machine, and the new commands' by runs seen."""
     machines: dict[str, list[Scored]] = defaultdict(list)
     for r in rows:
         machines[r.machine].append(r)
-    return {"all": score(rows), "machines": {m: score(v) for m, v in sorted(machines.items())}}
+    new = [r for r in rows if r.seen is not None]
+    bins = {}
+    for lo, hi, label in SEEN_BINS:
+        bins[label] = score([r for r in new if r.seen is not None and r.seen >= lo and (hi is None or r.seen <= hi)])
+    return {"all": score(rows), "machines": {m: score(v) for m, v in sorted(machines.items())},
+            "new_commands": score(new), "new_by_seen": bins}
 
 
 def summary_lines(s: dict[str, Any]) -> list[str]:
@@ -185,7 +203,10 @@ def summary_lines(s: dict[str, Any]) -> list[str]:
         return (f"{name:<14} n {x['n']:>6}  remaining cov {x['rem_cov']}% err {x['rem_err_s']} s  "
                 f"peak cov {x['peak_cov']}% err {x['peak_err_gib']} G")
 
-    return [row("all", s["all"])] + [row(m, x) for m, x in s["machines"].items()]
+    out = [row("all", s["all"])] + [row(m, x) for m, x in s["machines"].items()]
+    out.append(row("new commands", s["new_commands"]))
+    out += [row(f"  seen {label}", x) for label, x in s["new_by_seen"].items()]
+    return out
 
 
 def run_train_eval(logs_dir: Path, queue_name: str, local_name: str, qcfg: QueueConfig, *, half_life_h: float,
