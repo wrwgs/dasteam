@@ -34,6 +34,7 @@ from ..util import (
     validate_repo,
     validate_topic,
 )
+from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
 SCHEMA_VERSION = 23
@@ -3856,6 +3857,61 @@ class LocalStore:
                 raise UsageError(f"{what} shard waiting to start with remote = false")
             conn.execute("UPDATE jobs SET manifest = ? WHERE id = ?", (json.dumps(manifest), job_id))
             return {"job_id": job_id, "shard_id": shard_id, "unpinned": unpinned}
+
+    def change_job_prio(self, *, job_id: str, prio: str, old: str, by: str, approval: str | None,
+                        approved_by: str | None, reason: str | None = None) -> dict[str, Any]:
+        """Move a queued or running job from class `old` to `prio` on behalf of `by`, with the
+        approval the caller decided (`queue prio`: `_approval` when raising to high). `reason` is
+        why it asks for high; any earlier high reason is dropped with the class. Only the job's
+        submitter, or a manager or architect of its team, changes it; a job no longer in `old`
+        (changed meanwhile) is refused. The change is appended to the manifest's `prio_changes`
+        (`t`, `by`, `old`, `new`, `approval`) for `queue show`, and logged as a `prio` event in the
+        queue's event log. Returns the job."""
+        if prio not in VALID_QUEUE_PRIOS:
+            raise UsageError(f"invalid prio {prio!r} (expected one of {', '.join(VALID_QUEUE_PRIOS)})")
+        if approval not in (None, "pending", "approved", "denied"):
+            raise UsageError(f"invalid approval {approval!r}")
+        by_key, by_disp = validate_agent(by)
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            row = conn.execute("SELECT queue_name, who, team, prio, state, manifest FROM jobs WHERE id = ?",
+                               (job_id,)).fetchone()
+            if not row:
+                raise UsageError(f"job {job_id!r} not found")
+            if row["state"] not in ("queued", "running"):
+                raise UsageError(f"job {job_id} is {row['state']}: only a queued or running job changes class")
+            if row["prio"] != old:
+                raise UsageError(f"job {job_id} is {row['prio']} now, not {old}")
+            if not self._may_change_job(conn, row, by_key):
+                raise UsageError(f"only the job's submitter ({row['who']}), or a manager or architect of team "
+                                 f"{row['team']}, changes the class of job {job_id}")
+            manifest = json.loads(row["manifest"])
+            reasons = dict(manifest.get("reasons") or {})
+            reasons.pop("high", None)
+            if reason:
+                reasons["high"] = flatten_one_line(reason)
+            if reasons:
+                manifest["reasons"] = reasons
+            else:
+                manifest.pop("reasons", None)
+            manifest.setdefault("prio_changes", []).append(
+                {"t": round(ts, 3), "by": by_disp, "old": old, "new": prio, "approval": approval})
+            conn.execute("UPDATE jobs SET prio = ?, approval = ?, approved_by = ?, manifest = ? WHERE id = ?",
+                         (prio, approval, approved_by, json.dumps(manifest), job_id))
+        QueueEventLog(self.config.logs_dir, row["queue_name"]).event(
+            "prio", ts, job=job_id, who=row["who"], by=by_disp, old=old, new=prio, approval=approval)
+        return self.get_job(job_id) or {}
+
+    def _may_change_job(self, conn: sqlite3.Connection, job: sqlite3.Row, by_key: str) -> bool:
+        """Whether `by_key` may change the job: its submitter, or a manager or architect of its team."""
+        if validate_agent(job["who"])[0] == by_key:
+            return True
+        try:
+            team, _ = validate_topic(job["team"])
+        except UsageError:
+            return False
+        joined = self._joined(conn, by_key, team)
+        return bool(joined and joined["role"] in STAFFING_ROLES)
 
     def update_job_state(
         self,

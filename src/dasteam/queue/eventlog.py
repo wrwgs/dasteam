@@ -27,6 +27,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   `cgroup_psi`, or `cgroup_oom`) and re-queued cleanly (`requeued: true`, idempotent shards).
 - `wait`: a waiting shard's reason changed (`old` -> `new`, `old` null when it starts waiting);
   logged only on a change, so a wait is attributed to its reasons afterwards.
+- `prio`: a job moved to another class with `queue prio`: `job`, `who` (its submitter), `by`,
+  `old`, `new`, and `approval` (`pending` while a raise to high awaits an architect). Written by
+  the store as it records the change, on the host that owns the database, as the dispatcher is.
 - `cancel`, `lost` (its processes are gone without a receipt), `kill` (`reason`: `cap`, the
   shard's memory cap; `host_floor`/`cgroup_floor`/`cgroup_psi` when non-idempotent or out of
   preemptions).
