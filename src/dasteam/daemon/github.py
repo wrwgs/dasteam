@@ -38,6 +38,7 @@ from ..util import ServiceUnavailable, StoreBusy, UsageError, validate_repo
 
 API = "https://api.github.com"
 PAGE = 100  # items per page, GitHub's maximum
+POLL_INTERVAL_S = 60.0  # seconds between polls of a watch, by default
 SENDER = "dasteam.github"
 # Check outcomes as GitHub counts them for required checks: these pass, these fail; anything
 # else (queued, in progress, cancelled, stale, pending) is neither.
@@ -423,7 +424,7 @@ class GitHubWatcher:
         self,
         store: LocalStore | RemoteStore,
         *,
-        interval_s: float = 30.0,
+        interval_s: float = POLL_INTERVAL_S,
         fetch: Fetch | None = None,
         credentials: Callable[[], str | None] | None = None,
     ) -> None:

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from dasteam.cli import build_parser
 from dasteam.config import load_config
 from dasteam.daemon.github import GitHubClient, GitHubError, GitHubWatcher, parse_pr_ref
 from dasteam.daemon.monitor import TeamMonitor
@@ -420,6 +421,44 @@ class TestGitHubWatches(unittest.TestCase):
         self.assertEqual(run("pr", "unwatch", "o/r#7", "--everyone")[1].strip(), "removed 1 watch(es)")
         rc, out = run("pr", "watch", "o/r")
         self.assertEqual(rc, 64, out)
+
+
+class TestGitHubQuota(unittest.TestCase):
+    """The poll interval and the guard on the token's REST quota."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "home"
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("team-t")
+        self.store.join_session(session_id="m-sid", agent="Nestor", topics=["team-t"], role="manager")
+        self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"])
+        self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
+        self.gh = FakeGitHub()
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def watcher(self, **kw: Any) -> GitHubWatcher:
+        return GitHubWatcher(self.store, fetch=self.gh.get, **kw)
+
+    def polled_ago(self, seconds: float) -> None:
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE pr_watches SET polled_at = strftime('%s','now') - ?", (seconds,))
+
+    def test_a_watch_is_polled_once_a_minute_by_default(self) -> None:
+        self.assertEqual(build_parser().parse_args(["monitor"]).github_interval, 60.0)
+        w = self.watcher()
+        self.assertEqual(w.interval_s, 60.0)
+        w.check_interval_s = 30.0
+        self.polled_ago(40)  # not due: 60 s less half a check is 45 s
+        w.poll_once()
+        self.assertEqual(self.gh.calls, [])
+        self.polled_ago(50)
+        w.poll_once()
+        self.assertEqual(len(self.gh.calls), 6)
 
 
 if __name__ == "__main__":
