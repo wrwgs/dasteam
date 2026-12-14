@@ -458,15 +458,30 @@ def reads_home_build_output(manifest: dict[str, Any]) -> frozenset[str]:
         return frozenset(s["id"] for s in shards)
     specs = {s["id"]: s for s in shards}
     ws = str(manifest.get("workspace") or "")
-    home_built: dict[str, bool] = {}  # shard -> whether it or an ancestor is such a build
+
+    # Decided over each shard's ancestors in an order of `after` built here, not by list position
+    deps = {sid: [d for d in s.get("after") or [] if d in specs] for sid, s in specs.items()}
+    waiting = {sid: len(ds) for sid, ds in deps.items()}
+    children: dict[str, list[str]] = {sid: [] for sid in specs}
+    for sid, ds in deps.items():
+        for d in ds:
+            children[d].append(sid)
+    ready = [sid for sid, n in waiting.items() if n == 0]
+    # Whether a shard, or one of its ancestors, is a build into the workspace that is not a host build
+    home_built: dict[str, bool] = {}
     readers: set[str] = set()
-    for s in shards:  # topological order
-        deps = s.get("after") or []
-        if any(home_built[d] for d in deps):
-            readers.add(s["id"])
-        home_built[s["id"]] = any(home_built[d] for d in deps) or (
-            specs[s["id"]].get("kind") == "build" and not s.get("per_host")
-            and any(paths_inside(w, ws) for w in s.get("writes") or []))
+    while ready:
+        sid = ready.pop()
+        s = specs[sid]
+        upstream = any(home_built[d] for d in deps[sid])
+        if upstream:
+            readers.add(sid)
+        home_built[sid] = upstream or (s.get("kind") == "build" and not s.get("per_host")
+                                       and any(paths_inside(w, ws) for w in s.get("writes") or []))
+        for c in children[sid]:
+            waiting[c] -= 1
+            if waiting[c] == 0:
+                ready.append(c)
     return frozenset(readers)
 
 

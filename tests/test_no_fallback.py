@@ -28,6 +28,7 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import TEST_ONLY_NOTE, validate_manifest
+from dasteam.queue.scheduler import reads_home_build_output
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.tui.snapshot import collect as collect_snapshot
 from dasteam.util import day_start, hour_of, now_ts
@@ -158,6 +159,23 @@ class TestPlacement(_Case):
         rows = self.ticks(40, ROOMY, until_done=True)
         self.assert_home(rows["U"])
         self.assertEqual(self.worker.started, [])
+
+    def test_a_reader_listed_before_its_home_only_build(self) -> None:
+        """A stored manifest whose list names U before G (its `after` order is what counts):
+        under `test_only_home` the tick decides U from its ancestors and keeps it home."""
+        self.start(test_only_home=True)
+        manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": self.home_built()}, base_dir=self.ws,
+                                        queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+        manifest["shards"].reverse()
+        self.assertEqual([s["id"] for s in manifest["shards"]], ["U", "G"])
+        self.assertEqual(reads_home_build_output(manifest), frozenset({"U"}))
+        self.store.submit_job(job_id="j", queue_name=QUEUE, who="Hector", team="default", prio="medium",
+                              label="j", manifest=manifest)
+        rows = self.ticks(6, TIGHT)
+        self.assertEqual(self.worker.started, [])
+        self.assertEqual((rows["G"]["state"], rows["U"]["state"]), ("done", "ready"))
+        rows = self.ticks(40, ROOMY, until_done=True)
+        self.assert_home(rows["U"])
 
     def test_test_only_home_leaves_a_job_with_a_build_alone(self) -> None:
         """Stage 2 concerns test-only jobs only: a job with a host build runs its task in mac2's tree."""
