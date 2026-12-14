@@ -231,6 +231,37 @@ class Dispatcher:
         # Admission control state (`last_tick.busy`, see `_admission`); read from the last tick
         # published before this dispatcher started, so a restart keeps the episode and the counts.
         self._busy: dict[str, Any] | None = None
+        # Per worker, the ids of its restored limits (its state's `limits_restored`) already
+        # logged as events: each stays in its state until the worker sees it acknowledged.
+        self._limits_logged: dict[str, set[str]] = {}
+
+    def _restore_limits(self, now: float) -> None:
+        """Put back the queue's limits that something outside the queue changed
+        (`ContainmentBackend.restore_limits`): one log line and one `limits_restored` event each."""
+        for name, old, new in self.containment.restore_limits():
+            print(f"queue {self.queue_name}: {name} of the queue's cgroup was {old!r}, restored to {new!r}",
+                  file=sys.stderr, flush=True)
+            self.events.event("limits_restored", now, file=name, old=old, new=new)
+
+    def _worker_limits_restored(self, worker_states: dict[str, dict[str, Any]], now: float) -> dict[str, list[str]]:
+        """Log each limit a worker restored (its state's `limits_restored`, by id) as one
+        `limits_restored` event with the worker's name, once, and return the ids to acknowledge
+        to each worker (`ack_limits` of its command), after which it drops them."""
+        acks: dict[str, list[str]] = {}
+        for wname, wstate in worker_states.items():
+            restored = wstate.get("limits_restored") or {}
+            if not isinstance(restored, dict) or not restored:
+                continue
+            logged = self._limits_logged.get(wname, set())
+            for rid, r in restored.items():
+                if rid not in logged and isinstance(r, dict):
+                    self.events.event("limits_restored", now, worker=wname, file=r.get("file"), old=r.get("old"),
+                                      new=r.get("new"))
+            self._limits_logged[wname] = set(restored)
+            acks[wname] = sorted(restored)
+        for wname in [w for w in self._limits_logged if w not in acks]:
+            del self._limits_logged[wname]
+        return acks
 
     def _protected_busy_cores(self, now: float) -> float:
         """Cores used since the last tick by processes the kernel prefers to the shards."""
@@ -1063,6 +1094,7 @@ class Dispatcher:
         self._reap_runners()
         now = now_ts()
         self._write_lease()
+        self._restore_limits(now)
         metrics = self.sampler.sample(0.0)
         # The queue's own CPU and the protected CPU, over the same interval as the host's.
         sample_t = time.monotonic()
@@ -2342,12 +2374,14 @@ class Dispatcher:
         busy = self._admission(
             active_jobs, history, set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
 
+        limit_acks = self._worker_limits_restored(worker_states, now)
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)
         all_cmd_workers = set(worker_states.keys()) | set(prev_cmds.keys()) | set(next_runs.keys()) | set(next_kills.keys()) | set(next_acks.keys())
         for wname in sorted(all_cmd_workers):
             new_run = next_runs.get(wname, {})
             new_kill = sorted(next_kills.get(wname, set()))
             new_ack = sorted(next_acks.get(wname, set()))
+            new_limit_ack = limit_acks.get(wname, [])
             # A worker with host trees removes the trees of jobs not listed (and not running there).
             new_trees = sorted(tree_jobs[wname]) if wname in tree_jobs else None
             pcmd = prev_cmds.get(wname) or {}
@@ -2355,6 +2389,7 @@ class Dispatcher:
                 (pcmd.get("run") or {}) != new_run
                 or sorted(pcmd.get("kill") or []) != new_kill
                 or sorted(pcmd.get("ack_receipts") or []) != new_ack
+                or sorted(pcmd.get("ack_limits") or []) != new_limit_ack
                 or pcmd.get("tree_jobs") != new_trees
             ):
                 new_cmd: dict[str, Any] = {
@@ -2363,6 +2398,7 @@ class Dispatcher:
                     "run": new_run,
                     "kill": new_kill,
                     "ack_receipts": new_ack,
+                    "ack_limits": new_limit_ack,
                 }
                 if new_trees is not None:
                     new_cmd["tree_jobs"] = new_trees
