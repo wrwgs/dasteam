@@ -15,10 +15,11 @@ Core invariants:
 - A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`); one
   admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
 - Priority-aware memory pressure victim selection & per-shard runaway cap
-- Per-host instances: a `per_host` build `B` may also run as an instance `B@H` in worker H's
-  per-job copy of the workspace (its host tree). A shard is eligible on H when its builds are
-  done at home or their instances on H are done; instances start only in a last backfill pass, on
-  their own host, and never decide a job's state
+- Per-host instances: a `per_host` build `B` also runs as an instance `B@H` in remote worker H's
+  per-job copy of the workspace (its host tree). Each host uses only its own builds: a shard that
+  may run in a host tree is eligible on a remote worker only once that worker's instances of its
+  builds are done (and then runs in its tree), and on the local host once the home builds are
+  done. Instances are planned like any shard, on their own host, and never decide a job's state
 """
 
 from __future__ import annotations
@@ -335,8 +336,6 @@ def waiting_core_s(jobs: list[dict[str, Any]], history: History,
         for sh in job["shards"]:
             sid = sh["shard_id"]
             if sh["state"] not in ("pending", "ready") or sid in cancel_shards or (job["id"], sid) in started:
-                continue
-            if sh.get("instance_of"):  # optional work on idle cores: never makes the queue busy
                 continue
             exp_s, cores = history.shard_estimate(specs[sid])
             total += exp_s * cores
@@ -704,6 +703,8 @@ class CandidateShard:
     hosts: frozenset[str] | None = None
     # The workers on which it runs in the host tree (its builds' instances are done there).
     tree_hosts: frozenset[str] = frozenset()
+    # A shard that may run in a host tree: on a remote worker only in that worker's tree.
+    host_tree_user: bool = False
     tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
 
     @property
@@ -949,6 +950,8 @@ class _WorkerState:
             return False
         if cand.instance:  # pinned to its host, where it writes only its own tree
             return True
+        if cand.host_tree_user and not self.is_local and self.name not in cand.tree_hosts:
+            return False  # each host uses only its own builds
         if not self.is_local and cand.spec.get("remote") is False:
             return False
         if self.accepts_any:
@@ -1083,7 +1086,8 @@ def plan(
             continue
         spec_by_id = shard_specs(job)
         cancel_shards = set(job.get("cancel_shards") or [])
-        by_host = host_tree_hosts(job)
+        users = host_tree_users(job["manifest"])
+        by_host = host_tree_hosts(job, users)
         for sh in job["shards"]:
             sid = sh["shard_id"]
             if sid in cancel_shards or sid not in spec_by_id:
@@ -1127,13 +1131,11 @@ def plan(
                     expected_s=exp_s,
                     hosts=hosts,
                     tree_hosts=tree_hosts,
+                    host_tree_user=sid in users,
                 )
             )
 
-    # Instances are placed apart, in the last pass (below)
-    inst_cands = [c for c in candidates if c.instance]
-    candidates = [c for c in candidates if not c.instance]
-    if not candidates and not inst_cands:
+    if not candidates:
         return res
 
     # Exclusive drain: an approved exclusive shard runs only on an empty host, so while one waits
@@ -1400,26 +1402,6 @@ def plan(
             break
         _commit(picked[0], picked[1])
         remaining = [c for c in remaining if (c.job_id, c.shard_id) != (picked[0].job_id, picked[0].shard_id)]
-
-    # Last pass: instances, each on its own host, and only on a host no other candidate could use
-    # this tick. A shard still waiting that may run there wants its cores (or its starts), so an
-    # instance never takes a core a ready shard wants; a host without spare capacity starts none.
-    placed = {(c.job_id, c.shard_id) for c in res.starts}
-    waiting = [c for c in candidates if (c.job_id, c.shard_id) not in placed]
-    for c in sorted(inst_cands, key=lambda c: (PRIO_RANK[c.prio], c.ready_at, c.job_id, c.shard_id)):
-        key = (c.job_id, c.shard_id)
-        if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:
-            res.blocked_reasons[key] = "jobcap"
-            continue
-        hosts = [w for w in worker_states if w.eligible(c)]
-        if any(_usable(w, u) for w in hosts for u in waiting):
-            res.blocked_reasons[key] = "backfill"
-            continue
-        chosen, why = _pick_worker(c)
-        if chosen is None:
-            res.blocked_reasons[key] = why or "no-worker"
-            continue
-        _commit(c, chosen)
 
     return res
 

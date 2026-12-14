@@ -333,13 +333,26 @@ class TestPerHostReadiness(unittest.TestCase):
         self.assertEqual(res.starts, [])
         self.assertEqual(res.blocked_reasons[("j1", "T")], "swap_out")
 
-    def test_ready_at_home_it_runs_anywhere_and_in_the_host_tree_where_it_can(self) -> None:
-        job = _build_job(home="done", inst="done")
-        res = _plan([job], _workers(local_bp="swap_out"))
+    def test_never_on_a_remote_host_before_its_instance_is_done_even_with_the_home_build_done(self) -> None:
+        # Each host uses only its own builds: with the home build done, the task runs on the local
+        # host; on mac2 only in mac2's tree, after mac2's instance
+        for inst in (None, "ready", "running"):
+            with self.subTest(inst=inst):
+                res = _plan([_build_job(home="done", inst=inst)], _workers(local_bp="swap_out"))
+                self.assertNotIn("T", [c.shard_id for c in res.starts])
+                self.assertEqual(res.blocked_reasons[("j1", "T")], "swap_out")
+        res = _plan([_build_job(home="done", inst="done")], _workers(local_bp="swap_out"))
         self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("T", "mac2", "host")})
-        job = _build_job(home="done", inst="failed")
-        res = _plan([job], _workers(local_bp="swap_out"))
-        self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("T", "mac2", "home")})
+        res = _plan([_build_job(home="done", inst="running")], _workers())
+        self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("T", LOCAL_WORKER_NAME, "home")})
+
+    def test_an_instance_failure_moves_its_tasks_home(self) -> None:
+        res = _plan([_build_job(home="done", inst="failed")], _workers())
+        self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("T", LOCAL_WORKER_NAME, "home")})
+        res = _plan([_build_job(home="done", inst="failed")], _workers(local_bp="swap_out"))
+        self.assertEqual(res.starts, [])  # never to mac2 against the home build's outputs
+        res = _plan([_build_job(home="running", inst="failed")], _workers())
+        self.assertEqual(res.starts, [])  # and on the local host only once the home build is done
 
     def test_instance_prerequisites_are_its_builds_instances_on_the_same_host(self) -> None:
         specs = [_spec("A", kind="build", per_host=True, writes=["/w/a"]),
@@ -354,20 +367,22 @@ class TestPerHostReadiness(unittest.TestCase):
         self.assertEqual(ups, {"B@mac2": "ready"})  # B@mac3 waits for A@mac3; B waits for A at home
 
 
-class TestBackfillOnly(unittest.TestCase):
-    def test_an_instance_never_takes_a_core_a_ready_shard_wants(self) -> None:
-        inst_job = _build_job("j1", inst="ready")
-        tasks = _job("j2", [_spec("R1", cores=4), _spec("R2", cores=6)],
-                     [{"shard_id": "R1", "state": "ready", "ready_at": 100.0},
-                      {"shard_id": "R2", "state": "ready", "ready_at": 100.0}])
-        # The local host starts nothing; mac2 has 8 cores: R1 (4) starts there, R2 (6) does not
-        # fit beside it and waits, so the instance (2) does not take the 4 cores left
-        res = _plan([inst_job, tasks], _workers(local_bp="swap_out"))
-        self.assertEqual({(c.shard_id, c.worker) for c in res.starts}, {("R1", "mac2")})
-        self.assertEqual(res.blocked_reasons[("j1", "B@mac2")], "backfill")
-        self.assertEqual(res.blocked_reasons[("j2", "R2")], "cpu")
+class TestInstancePlanning(unittest.TestCase):
+    def test_an_instance_is_planned_while_its_host_is_busy_by_priority(self) -> None:
+        inst_job = _build_job("j1", inst="ready")  # medium
+        low = _job("j2", [_spec("R1", cores=6), _spec("R2", cores=6)],
+                   [{"shard_id": "R1", "state": "ready", "ready_at": 90.0},
+                    {"shard_id": "R2", "state": "ready", "ready_at": 90.0}])
+        low["prio"] = "low"
+        # mac2 has 8 cores and the low job's tasks would fill it: the instance (medium, 2 cores)
+        # goes first, and only one low task fits beside it
+        res = _plan([inst_job, low], _workers(local_bp="swap_out"))
+        placed = {(c.job_id, c.shard_id, c.worker) for c in res.starts}
+        self.assertIn(("j1", "B@mac2", "mac2"), placed)
+        self.assertEqual(len([c for c in res.starts if c.job_id == "j2"]), 1)
+        self.assertEqual(sorted(res.blocked_reasons.values()), ["cpu"])
 
-    def test_on_spare_cores_it_starts_on_its_own_host_only(self) -> None:
+    def test_on_its_own_host_only(self) -> None:
         res = _plan([_build_job("j1", inst="ready")], _workers())
         self.assertEqual({(c.shard_id, c.worker, c.tree) for c in res.starts}, {("B@mac2", "mac2", "host")})
         res = _plan([_build_job("j1", inst="ready")], _workers(mac2_bp="swap_out"))  # mac2 starts nothing

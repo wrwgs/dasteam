@@ -716,8 +716,9 @@ class Dispatcher:
     def _instance_upkeep(self, job: dict[str, Any], workers: dict[str, dict[str, Any]]) -> set[str]:
         """Create the instance rows a job can use, and return its instance rows that no task can
         use any more (to cancel). An instance `B@H` is wanted while a shard of the job that may run
-        in a host tree (`host_tree_users`) waits on its prerequisites (`pending`), depends on the
-        per_host build `B`, and may run on online worker H, which publishes `host_trees`."""
+        in a host tree (`host_tree_users`) has not started (`pending` or `ready`), depends on the
+        per_host build `B`, and may run on online worker H, which publishes `host_trees`: on H such
+        a shard runs only after H's instances of its builds."""
         manifest = job["manifest"]
         rows = {s["shard_id"]: s for s in job["shards"]}
         users = {} if job.get("cancel_requested") else host_tree_users(manifest)
@@ -730,7 +731,7 @@ class Dispatcher:
             accepts = set(wst.get("accepts") or ["task"])
             for sid, (per_host, _) in users.items():
                 row, spec = rows.get(sid), specs[sid]
-                if row is None or row["state"] != "pending" or sid in cancel_shards:
+                if row is None or row["state"] not in ("pending", "ready") or sid in cancel_shards:
                     continue
                 if spec.get("remote") is False or (spec.get("pools") or {}).get("exclusive", 0) > 0:
                     continue
@@ -1264,14 +1265,13 @@ class Dispatcher:
                                 "bound_gib": round(bound_gib, 2), "worker": wname,
                             })
                         overrun = max(1.0, r_ema / max(0.5, float(spec["cores"]))) if elapsed >= self.qcfg.ramp_s else 1.0
-                        if not spec.get("instance_of"):  # instances run on idle cores: no fair-share debit
-                            accounts.debit(
-                                team=job.get("team", "default"),
-                                prio=effective_prio(job),
-                                who=job["who"],
-                                shard_s=5.0 * overrun,
-                                now=now,
-                            )
+                        accounts.debit(
+                            team=job.get("team", "default"),
+                            prio=effective_prio(job),
+                            who=job["who"],
+                            shard_s=5.0 * overrun,
+                            now=now,
+                        )
                         remote_kill_targets[key] = (wname, tok, job, spec)
                         running_views.append(
                             RunningShardView(
