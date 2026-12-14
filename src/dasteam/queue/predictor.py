@@ -175,3 +175,4 @@ class PredictorSwitch:
 def weights_path(home: Path, queue_name: str) -> Path:
     """The queue's weights file, in the state directory (the trainer its one writer)."""
     return Path(home) / f"queue-{queue_name}-weights.bin"
+

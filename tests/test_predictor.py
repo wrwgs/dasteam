@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import io
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 from dasteam.config import QueueConfig, load_config
+from dasteam.queue import cli as queue_cli
 from dasteam.queue.predictor import DefaultPredictor, PredictorSwitch, ShardQuery, ShardNeed, weights_path
 from dasteam.queue.scheduler import Accounts, History, RunningShardView, plan
 
@@ -107,6 +111,47 @@ class TestPredictorSwitch(unittest.TestCase):
             self.assertEqual(sw.predictor(hist, NOW + t).name, "default")
         self.assertEqual(len(logged), 1)
         self.assertIn("predictor model: default applies", logged[0])
+
+
+class TestPredictorCommand(unittest.TestCase):
+    def test_queue_predictor_names_the_predictor_in_force(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config.toml").write_text('[queues.qm]\npredictor = "model"\n')
+            for queue, want in (("qd", "default"), ("qm", "model: default applies (weights absent: ")):
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    rc = queue_cli.run_cli(["--home", td, "--queue", queue, "predictor", "--json"])
+                self.assertEqual(rc, 0)
+                got = json.loads(out.getvalue())
+                self.assertTrue(got["predictor"].startswith(want), got)
+                self.assertEqual(got["running"], [])
+
+    def test_running_shards_are_asked_together_per_machine(self) -> None:
+        asked: list[tuple[str, list[ShardQuery]]] = []
+
+        class Recorder:
+            name = "recorder"
+
+            def need(self, shards: list[ShardQuery], machine: str) -> list[ShardNeed]:
+                asked.append((machine, list(shards)))
+                return [ShardNeed(1.0, 2.0, 1.0, 1.0, 10.0, 20.0) for _ in shards]
+
+        def job(jid: str, hosts: list[str | None]) -> dict:
+            return {"id": jid, "manifest": {"shards": [
+                        {"id": f"s{i}", "cmd": ["bash", "-c", f"cargo test -p {jid}"], "key_exact": "k",
+                         "key_family": "k"} for i in range(len(hosts))]},
+                    "shards": [{"shard_id": f"s{i}", "state": "running", "started_at": NOW - 30.0,
+                                "attempt_host": h} for i, h in enumerate(hosts)]
+                    + [{"shard_id": "s9", "state": "ready"}]}
+
+        rows = queue_cli._running_needs([job("a", [None, "worker:moderato"]), job("b", [None])], Recorder(), NOW,
+                                        "mac1")
+        self.assertEqual([(m, len(qs)) for m, qs in asked], [("mac1", 2), ("moderato", 1)])
+        self.assertEqual(asked[0][1][0].tokens, ("cargo", "test", "-p", "a"))
+        self.assertEqual(asked[0][1][0].elapsed_s, 30.0)
+        self.assertEqual([(r["job"], r["shard"], r["machine"]) for r in rows],
+                         [("a", "s0", "mac1"), ("b", "s0", "mac1"), ("a", "s1", "moderato")])
 
 
 if __name__ == "__main__":

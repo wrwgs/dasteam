@@ -179,6 +179,11 @@ class ModelWeights:
     def close(self) -> None:
         self._map.close()
 
+    def params(self) -> list[float]:
+        """All parameters, in file order."""
+        n = self.dims.param_count
+        return list(struct.unpack_from(f"<{n}f", self._map, HEADER_SIZE))
+
     def token_sum(self, tokens: Sequence[str]) -> list[float]:
         acc = [0.0] * self.dims.embed
         for tok in tokens:

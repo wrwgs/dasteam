@@ -122,6 +122,9 @@ max_shard_mem_cap_gib = 24.0
 # job_cap = 8                  # unset: admission alone limits the running jobs
 # delivered_window_s = 300.0   # window the delivered standard shard-seconds are summed over (`dasteam top`, event log)
 # log_archive_gib = 2.0        # size bound of the compressed archive of rotated event/series logs (0: none)
+# predictor = "default"        # "model": the learned model's weights (`queue train-serve`) answer `queue predictor`;
+                               # the default applies without valid weights. The scheduler does not use it yet
+# predictor_max_age_s = 86400  # weights written longer ago are stale (the default applies)
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
                                # memory (with what they run) as `services`; accounting only
 
