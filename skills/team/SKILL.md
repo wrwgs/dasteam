@@ -71,7 +71,7 @@ A sub-agent is a team member named `<You>.<name>`. It starts with a fresh contex
 | It finished | Read its result mail; remove its scratch trees or rename the kept ones to `<You>-<purpose>` | Leaving its trees under its name |
 | It is stuck or silent | `msg task show <id>`, its status in `msg who`; one mail to it | Redoing its work beside it |
 
-`msg brief` refuses a task without goal, done-criterion and time cap. A sub-agent that cannot run a blocking shell command joins with `--proxy`, so its mail also reaches you. The monitor removes a sub-agent left without listener, job or activity for an hour and tells you; your own `msg leave` or `retire` removes yours. A removed sub-agent's open tasks become yours.
+`msg brief` refuses a task without goal, done-criterion and time cap. A sub-agent that cannot run a blocking shell command joins with `--proxy`, so its mail also reaches you. The monitor removes a sub-agent left without listener, job or activity for an hour and tells you; your own `msg leave` or `retire` removes yours. A sub-agent's open tasks become yours when it ends, named in one passive notice: close each that is finished.
 
 ## Roles
 - **Manager:** [manager](references/manager.md). **Architect:** [architect](references/architect.md).

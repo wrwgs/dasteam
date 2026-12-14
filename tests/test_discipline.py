@@ -264,6 +264,9 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual((note["to"], note["priority"]), (["Hector"], "fyi"))
         self.assertIn("and the session of yours that started it has ended", note["body"])
         self.assertIn(f"Its open tasks are yours now: #{t['id']} (Port walker).", note["body"])
+        # That one notice is all the parent gets of the removal: the store's own is not added.
+        self.assertEqual([m["subject"] for m in self.store.recent_messages(topics=["team-t"]) if m["to"] == ["Hector"]],
+                         [note["subject"]])
         # A sub-agent joined before its parent session was recorded is left alone.
         self.store.join_session(session_id="agent-79", agent="Hector.old", topics=[], status="x", cli="claude")
         self.sql("UPDATE sessions SET parent_session = NULL, heartbeat_at = heartbeat_at - 7200 WHERE session_id = 'agent-79'")

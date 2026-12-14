@@ -165,15 +165,27 @@ class TestSubagents(unittest.TestCase):
         def task(owner: str) -> int:
             return self.store.add_task(topic="team-t", title=f"work of {owner}", owner=owner, assigner="Priam")["id"]
 
-        # Its own retire: no flag needed, an event recorded, the parent not mailed.
+        def notices() -> list[tuple[str, str, str]]:
+            got = self.store.check_inbox(agent="Priam", topics=["team-t"], fyi_only=True)["messages"]
+            return [(m["sender_disp"], m["subject"], m["body"]) for m in got]
+
+        # Its own retire: no flag needed, an event recorded, and one passive notice to the parent
+        # naming the task (fyi: it wakes no one).
         self.store.join_session(session_id="agent-1", agent="Priam.scout", topics=[], status="scouting")
         t1 = task("Priam.scout")
+        t0 = task("Priam.scout")
+        self.store.update_task(task_id=t0, state="done", actor="Priam.scout")
         rc, out, err = self._msg("retire", "--as", "Priam.scout", "found it")
         self.assertEqual((rc, out.strip()), (0, f"left (removed); tasks #{t1} -> Priam"), err)
         t = self.store.get_task(task_id=t1)
         self.assertEqual((t["owner_disp"], t["state"]), ("Priam", "assigned"))
         self.assertEqual(t["events"][-1]["change"], "owner Priam.scout -> Priam (Priam.scout retired)")
+        self.assertEqual(self.store.get_task(task_id=t0)["owner_disp"], "Priam.scout")  # a done task stays
         self.assertEqual(self.store.unread(agent="Priam", topics=["team-t"])["actionable_count"], 0)
+        self.assertEqual(notices(), [("Priam.scout", "1 open task of Priam.scout is yours",
+                                      "Priam.scout retired: 1 open task now yours. Close each that is finished "
+                                      "(`msg task update <id> --state done`), or take it on or hand it on.\n"
+                                      f"- #{t1} [assigned medium] work of Priam.scout")])
         # SubagentStop, and a [DONE] status, do the same.
         self.store.join_session(session_id="agent-2", agent="Priam.fix", topics=[], status="fixing")
         t2 = task("Priam.fix")
@@ -183,18 +195,27 @@ class TestSubagents(unittest.TestCase):
         t3 = task("Priam.gate")
         self.assertEqual(self._msg("status", "--as", "Priam.gate", "[DONE] green")[0], 0)
         self.assertEqual(self.store.get_task(task_id=t3)["owner_disp"], "Priam")
-        # Its parent's leave removes it: its tasks go to the parent too.
+        self.assertEqual([(s, subj) for s, subj, _ in notices()],
+                         [("Priam.fix", "1 open task of Priam.fix is yours"),
+                          ("Priam.gate", "1 open task of Priam.gate is yours")])
+        self.assertEqual(self.store.unread(agent="Priam", topics=["team-t"])["actionable_count"], 0)
+        # A sub-agent that ends without open tasks sends nothing.
+        self.store.join_session(session_id="agent-7", agent="Priam.idle", topics=[], status="idle")
+        self.store.leave_session(session_id="agent-7")
+        self.assertEqual(notices(), [])
+        # Its parent's leave removes it: its tasks go to the parent too, which needs no notice of its own act.
         self.store.join_session(session_id="agent-4", agent="Priam.late", topics=[], status="late")
         t4 = task("Priam.late")
         self.store.leave_session(session_id="p-sid")
         self.assertEqual(self.store.get_task(task_id=t4)["owner_disp"], "Priam")
+        self.assertEqual(notices(), [])
         # --tasks overrides: to the backlog, or to a member (mailed once).
         self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"], cli="claude")
         self.store.join_session(session_id="agent-5", agent="Priam.x", topics=[], status="x")
         t5, t6 = task("Priam.x"), task("Priam.x")
         rc, out, _ = self._msg("retire", "--as", "Priam.x", "--tasks", "Hector", "handing on")
         self.assertEqual((rc, out.strip()), (0, f"left (removed); tasks #{t5}, #{t6} -> Hector"))
-        mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "handover"]
+        mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "handover" and m["priority"] != "fyi"]
         self.assertEqual([(m["to"], m["subject"]) for m in mail], [(["Hector"], "2 tasks of Priam.x are yours")])
         self.store.join_session(session_id="agent-6", agent="Priam.y", topics=[], status="y")
         t7 = task("Priam.y")

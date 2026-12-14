@@ -937,6 +937,7 @@ class LocalStore:
         agent: str | None = None,
         done_status: str | None = None,
         tasks: str | None = None,
+        notify_parent: bool = True,
     ) -> dict[str, Any]:
         """Leave a session. A sub-agent's session is deleted; a member's ends (see `_finish`):
         `done_status` retires it (state `done`), else it is left (state `retired`) for a restart.
@@ -944,8 +945,10 @@ class LocalStore:
 
         Open tasks: a member retires only once it owns none, its sub-agents' included, unless
         `tasks` hands them all on: `backlog`, or the name of a member of their teams (mailed the
-        list, once per team). A sub-agent's go to its parent unless `tasks` says otherwise. The
-        result's `tasks` lists the tasks moved and `tasks_to` where (None: the backlog)."""
+        list, once per team). A sub-agent's go to its parent unless `tasks` says otherwise, named
+        in one passive notice to the parent (`_hand_to_parent`; `notify_parent=False`: the caller
+        tells the parent itself, as the monitor does). The result's `tasks` lists the tasks moved
+        and `tasks_to` where (None: the backlog)."""
         ts = now_ts()
         state = "done" if done_status is not None else "retired"
         status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
@@ -988,7 +991,8 @@ class LocalStore:
                     raise UsageError(self._tasks_refusal(agent_disp, agent_key, open_rows))
             if sub:
                 moved += self._drop_sessions(conn, "session_id = ?" if session_id else "agent = ?",
-                                             (session_id or agent_key,), status=status_str or "[LEFT]", ts=ts)
+                                             (session_id or agent_key,), status=status_str or "[LEFT]", ts=ts,
+                                             notify=notify_parent)
             else:
                 for row in rows:
                     self._finish(conn, row, state=state, status=status_str, ts=ts)
@@ -1116,7 +1120,7 @@ class LocalStore:
         and Stop-hook state go, and its open alerts about being absent or idle resolve. Retiring
         also removes the PR watches of the member and its sub-agents: nobody reads their mail any
         more. A plain leave keeps them for the session that rejoins (a restart)."""
-        LocalStore._drop_sessions(conn, "parent_agent = ?", (row["agent"],), status="[LEFT]", ts=ts)
+        LocalStore._drop_sessions(conn, "parent_agent = ?", (row["agent"],), status="[LEFT]", ts=ts, notify=False)
         conn.execute(
             """
             UPDATE sessions
@@ -1176,8 +1180,7 @@ class LocalStore:
                 if open_rows and not sub:
                     raise UsageError(self._tasks_refusal(row["agent_disp"], row["agent"], open_rows))
                 if sub:
-                    self._hand_on(conn, open_rows, to=(row["parent_agent"], row["agent_disp"].split(".", 1)[0]),
-                                  actor=row["agent_disp"], reason=f"{row['agent_disp']} retired", ts=ts, reset=False)
+                    self._hand_to_parent(conn, row, open_rows, why="retired", ts=ts)
                 else:
                     self._finish(conn, row, state="done", status=status, ts=ts)
                     conn.execute("UPDATE sessions SET last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END WHERE session_id = ?",
@@ -1201,11 +1204,67 @@ class LocalStore:
         return state, len(rows)
 
     @staticmethod
+    def _hand_to_parent(
+        conn: sqlite3.Connection, sub: sqlite3.Row, rows: list[sqlite3.Row], *, why: str, ts: float, notify: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Sub-agent `sub` ended (`why`: retired or left): its open tasks `rows` go to its parent,
+        each with an event, and with `notify` the parent gets one passive notice (fyi: it wakes no
+        one) naming them, so it closes what is finished and its WIP count stays true. Returns the
+        tasks moved."""
+        parent = (sub["parent_agent"], sub["agent_disp"].split(".", 1)[0])
+        moved = LocalStore._hand_on(conn, rows, to=parent, actor=sub["agent_disp"],
+                                    reason=f"{sub['agent_disp']} {why}", ts=ts, reset=False)
+        if moved and notify:
+            prow = conn.execute(
+                "SELECT agent_disp, topics_json FROM sessions WHERE agent = ? AND parent_agent IS NULL "
+                "ORDER BY state = 'active' DESC, heartbeat_at DESC LIMIT 1", (parent[0],),
+            ).fetchone()
+            joined = json.loads(prow["topics_json"] or "[]") if prow else []
+            teams = [t["topic"] for t in moved]
+            topic = next((t for t in teams if t in joined), teams[0])
+            several = len(set(teams)) > 1
+            n = len(moved)
+            lines = [f"{sub['agent_disp']} {why}: {n} open task{'s' if n != 1 else ''} now yours. Close each that is "
+                     f"finished (`msg task update <id> --state done`), or take it on or hand it on."]
+            lines += [f"- #{t['id']} [{t['state']} {t['priority']}] {t['title']}" + (f" ({t['topic']})" if several else "")
+                      for t in moved]
+            LocalStore._post_notice(conn, topic=topic, sender=sub["agent_disp"],
+                                    to=(parent[0], prow["agent_disp"] if prow else parent[1]), kind="handover",
+                                    subject=f"{n} open task{'s' if n != 1 else ''} of {sub['agent_disp']} {'are' if n != 1 else 'is'} yours",
+                                    body="\n".join(lines), ts=ts)
+        return moved
+
+    @staticmethod
+    def _post_notice(
+        conn: sqlite3.Connection, *, topic: str, sender: str, to: tuple[str, str], kind: str, subject: str, body: str,
+        ts: float,
+    ) -> int:
+        """Record a passive notice (priority fyi: it wakes no one) from `sender` to one member `to`
+        (key, display name) in team `topic`, inside the transaction of the change it reports, so the
+        change and its notice commit together. Returns the message id."""
+        sender_key, sender_disp = validate_agent(sender)
+        seq = conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE topic = ?", (topic,)).fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO messages(topic, seq, sender, sender_disp, kind, priority, subject, body, reply_to, thread_id, "
+            "task_id, job_id, broadcast, created_at, origin_topic) "
+            "VALUES (?, ?, ?, ?, ?, 'fyi', ?, ?, NULL, 0, NULL, NULL, 0, ?, NULL)",
+            (topic, seq, sender_key, sender_disp, validate_kind(kind), flatten_one_line(subject), body.rstrip(), ts),
+        )
+        msg_id = int(cur.lastrowid)
+        conn.execute("UPDATE messages SET thread_id = ? WHERE id = ?", (msg_id, msg_id))
+        conn.execute(
+            "INSERT INTO message_recipients(message_id, recipient, recipient_disp, delivery) VALUES (?, ?, ?, 'to')",
+            (msg_id, to[0], to[1]),
+        )
+        return msg_id
+
+    @staticmethod
     def _drop_sessions(
-        conn: sqlite3.Connection, where: str, params: tuple[Any, ...], *, status: str, ts: float,
+        conn: sqlite3.Connection, where: str, params: tuple[Any, ...], *, status: str, ts: float, notify: bool,
     ) -> list[dict[str, Any]]:
         """Delete sub-agent sessions matching `where` with their listeners and hook state, record
-        their end (`status`) and give their open tasks to their parent. Returns the tasks moved.
+        their end (`status`) and give their open tasks to their parent (`_hand_to_parent`; with
+        `notify`, named in a passive notice to it). Returns the tasks moved.
 
         Messages and read cursors stay, so history keeps its sender and a reused name
         resumes where it left off.
@@ -1222,11 +1281,8 @@ class LocalStore:
             LocalStore._record_status(conn, session_id=r["session_id"], agent_key=r["agent"], agent_disp=r["agent_disp"],
                                       topics_json=r["topics_json"], status=status, ts=ts)
             why = "retired" if status.upper().startswith("[DONE]") else "left"
-            moved += LocalStore._hand_on(
-                conn, LocalStore._open_tasks(conn, r["agent"], subagents=False),
-                to=(r["parent_agent"], r["agent_disp"].split(".", 1)[0]), actor=r["agent_disp"],
-                reason=f"{r['agent_disp']} {why}", ts=ts, reset=False,
-            )
+            moved += LocalStore._hand_to_parent(conn, r, LocalStore._open_tasks(conn, r["agent"], subagents=False),
+                                                why=why, ts=ts, notify=notify)
             conn.execute("DELETE FROM listeners WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
             conn.execute("DELETE FROM listener_waiters WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
             conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (r["session_id"],))
