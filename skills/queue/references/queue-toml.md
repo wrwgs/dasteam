@@ -121,6 +121,7 @@ max_shard_mem_cap_gib = 24.0
 # remote_dir = "/shared/.dasteam-remote" # shared dir for remote `queue worker` logs & QUEUE_OUT (outside DASTEAM_HOME)
 # job_cap = 8                  # unset: admission alone limits the running jobs
 # delivered_window_s = 300.0   # window the delivered standard shard-seconds are summed over (`dasteam top`, event log)
+# log_archive_gib = 2.0        # size bound of the compressed archive of rotated event/series logs (0: none)
 # services = ["sccache"]       # shared services running outside the queue: `dasteam top` shows their
                                # memory (with what they run) as `services`; accounting only
 

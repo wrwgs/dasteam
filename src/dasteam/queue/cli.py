@@ -12,18 +12,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, NoReturn
 
-from dataclasses import replace
+from dataclasses import asdict, replace
 
 from ..adapters.base import detect_cli_session
 from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
-from ..util import EX_BUSY, EX_TEMPFAIL, EX_USAGE, UsageError, flatten_one_line, fmt_age, now_ts, wait_slice_s
+from ..util import EX_BUSY, EX_TEMPFAIL, EX_USAGE, UsageError, flatten_one_line, fmt_age, fmt_ts, now_ts, wait_slice_s
 from . import blocked, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, single_shard_manifest, validate_manifest
+from .rundata import log_files, rebuild
+from .runstore import RunStoreError, RunStoreReader, runs_path
 from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines
 from .worker import WORKER_STALE_S, QueueWorker
 
@@ -700,6 +702,17 @@ def build_parser() -> StrictQueueParser:
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
 
+    # run-data: the per-shard ring of recent runs (see runstore.py)
+    prd = sub.add_parser("run-data", help="the run-data file: show it, or rebuild it from the logs")
+    prd_sub = prd.add_subparsers(dest="run_data_cmd", required=True)
+    prr = prd_sub.add_parser("rebuild", help="rebuild it from the event and series logs (no dispatcher may write it)")
+    prr.add_argument("--out", type=Path, help="write this file instead of the queue's run-data file")
+    prs = prd_sub.add_parser("show", help="the newest stored runs, or one shard's (by its exact key)")
+    prs.add_argument("key", nargs="?", default="")
+    prs.add_argument("--limit", type=int, default=10)
+    for sp in (prr, prs):  # the loop below reaches only the first level of subcommands
+        _add_global_options(sp, suppress=True)
+
     # hold / resume
     ph = sub.add_parser("hold", help="hold queue admission (requires --reason)")
     ph.add_argument("--reason", required=True)
@@ -720,6 +733,39 @@ def build_parser() -> StrictQueueParser:
             for sp in dict.fromkeys(action.choices.values()):
                 _add_global_options(sp, suppress=True)
     return p
+
+
+def _run_data(config: DasteamConfig, queue_name: str, args: argparse.Namespace) -> int:
+    """`queue run-data rebuild|show`."""
+    path = runs_path(config.home, queue_name)
+    archive = config.logs_dir / "archive"
+    try:
+        if args.run_data_cmd == "rebuild":
+            out = args.out or path
+            events = log_files(config.logs_dir / f"queue-{queue_name}.jsonl", archive)
+            series = log_files(config.logs_dir / f"queue-{queue_name}-series.jsonl", archive)
+            stored, dropped = rebuild(out, events, series, config.queue_local_name)
+            print(f"{out}: {stored} runs stored, {dropped} too large, from {len(events)} event and "
+                  f"{len(series)} series log files")
+            return 0
+        with RunStoreReader(path) as r:
+            recs = [(0, x) for x in r.runs(args.key)] if args.key else r.records()
+            recs = recs[-args.limit:] if args.limit > 0 else recs
+            if args.json:
+                print(json.dumps([{"seq": seq, **asdict(x)} for seq, x in recs]))
+                return 0
+            sets, ways, ring, slot = r.geometry
+            print(f"{path}: {sets * ways} shards x {ring} runs, {slot} B slots; {r.dropped()} dropped")
+            for seq, x in recs:
+                print(f"{seq:>8} {fmt_ts(x.start)} {x.machine:<10} {x.status:<9} {x.wall_s:7.1f}s "
+                      f"{len(x.mem_gib):3d}x{x.interval_s:g}s {len(x.neighbours):3d}nb  {x.key_exact}")
+        return 0
+    except FileNotFoundError as e:
+        print(f"queue: {e}", file=sys.stderr)
+        return 1
+    except RunStoreError as e:
+        print(f"queue: {e}", file=sys.stderr)
+        return 1
 
 
 def _load_graph_if_any(args: argparse.Namespace) -> QueueGraph | None:
@@ -1041,6 +1087,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                     f"({it.get('containment') or '-'}){bp}{pr}"
                 )
             return 0
+
+        if args.cmd == "run-data":
+            return _run_data(config, queue_name, args)
 
         if args.cmd == "hold":
             meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "at": now_ts()}

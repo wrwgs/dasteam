@@ -1,0 +1,277 @@
+"""Run records from the queue's logs: the neighbour tracker, the record of a series line, and
+the rebuild of the run-data file from the event and series logs.
+
+The dispatcher and the rebuild build records by the same code from the same lines: the
+tracker follows the event log's `start` events and the events that end a run (`end`, `cancel`,
+`lost`, `kill`, `preempt`), and `record_from_series` turns a series line into a `RunRecord`
+with the neighbours the tracker knows at that moment. The rebuild replays the logs (archive,
+previous file, current file) merged by time, a series line before the events of the same
+time, as the dispatcher writes a run's series line right after its `end` event.
+
+Neighbours of a run: the other runs on its machine whose time overlaps it, at most
+`NEIGHBOURS_MAX`, those with the longest overlap (ties: earlier start first).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import gzip
+import heapq
+import json
+import os
+from collections import deque
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .runrecord import Neighbour, RunRecord
+from .runstore import RunStoreError, RunStoreWriter
+
+NEIGHBOURS_MAX = 128
+START_EV = "start"
+CLOSE_EVS = frozenset({"end", "cancel", "lost", "kill", "preempt"})
+_EV_MARKS = tuple(f'"ev":"{e}"'.encode() for e in (START_EV, *sorted(CLOSE_EVS)))
+
+
+@dataclass
+class _Interval:
+    key: tuple[str, str]  # (job, shard): a shard runs at most one attempt at a time
+    start: float
+    tokens: tuple[str, ...]
+    end: float | None = None
+
+
+class NeighbourTracker:
+    """The runs of each machine that are running, and those that ended but may still overlap a
+    running one (ended after the earliest running start); fed with event-log records.
+
+    Work: O(1) per event amortized; a `start` also drops the ended runs no running run
+    overlaps any more. `neighbours` visits the machine's retained runs once."""
+
+    def __init__(self, local_name: str) -> None:
+        self.local_name = local_name
+        self._open: dict[str, dict[tuple[str, str], _Interval]] = {}  # by machine, in start order
+        self._closed: dict[str, deque[_Interval]] = {}  # by machine, in end order
+        self._machine_of: dict[tuple[str, str], str] = {}
+
+    def machine(self, worker: Any) -> str:
+        return str(worker) if worker else self.local_name
+
+    def observe(self, rec: dict[str, Any]) -> None:
+        ev = rec.get("ev")
+        if ev != START_EV and ev not in CLOSE_EVS:
+            return
+        job, shard, t = rec.get("job"), rec.get("shard"), rec.get("t")
+        if job is None or shard is None or not isinstance(t, (int, float)):
+            return
+        key = (str(job), str(shard))
+        if ev == START_EV:
+            self._drop_open(key)
+            m = self.machine(rec.get("worker"))
+            opened = self._open.setdefault(m, {})
+            opened[key] = _Interval(key, float(t), tuple(rec.get("tokens") or ()))
+            self._machine_of[key] = m
+            self._prune(m)
+            return
+        m = self._machine_of.pop(key, None)
+        if m is None:
+            return
+        iv = self._open[m].pop(key)
+        iv.end = float(t)
+        self._closed.setdefault(m, deque()).append(iv)
+
+    def _drop_open(self, key: tuple[str, str]) -> None:
+        m = self._machine_of.pop(key, None)
+        if m is not None:
+            self._open[m].pop(key, None)
+
+    def _prune(self, m: str) -> None:
+        closed = self._closed.get(m)
+        if not closed:
+            return
+        opened = self._open.get(m)
+        first = next(iter(opened.values())).start if opened else None
+        while closed and (first is None or closed[0].end < first):  # type: ignore[operator]
+            closed.popleft()
+
+    def retain(self, running: set[tuple[str, str]]) -> None:
+        """Forget the running entries of shards that are not running (one that ended while no
+        dispatcher ran, replayed from the log without its end)."""
+        for key in [k for k in self._machine_of if k not in running]:
+            self._drop_open(key)
+
+    def neighbours(self, key: tuple[str, str], machine: str, start: float, end: float) -> tuple[Neighbour, ...]:
+        """The runs on `machine` other than `key` overlapping `[start, end)`, at most
+        `NEIGHBOURS_MAX` by longest overlap, ordered by start."""
+        found: list[tuple[float, float, tuple[str, ...]]] = []  # (overlap, start, tokens)
+        for iv in (*self._open.get(machine, {}).values(), *self._closed.get(machine, ())):
+            if iv.key == key:
+                continue
+            iv_end = end if iv.end is None else min(iv.end, end)
+            if iv.start < end and iv_end > start:
+                found.append((iv_end - max(iv.start, start), iv.start, iv.tokens))
+        if len(found) > NEIGHBOURS_MAX:
+            found = heapq.nsmallest(NEIGHBOURS_MAX, found, key=lambda f: (-f[0], f[1], f[2]))
+        found.sort(key=lambda f: (f[1], f[2]))
+        return tuple(Neighbour(tokens=tok, offset_s=round(s - start, 3)) for _, s, tok in found)
+
+
+def key_tokens(key_exact: str) -> tuple[str, ...]:
+    """The command tokens `key_exact` holds (its first eight), for lines written before series
+    lines and start events carried `tokens`."""
+    return tuple(key_exact.split("|", 1)[-1].split())
+
+
+def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRecord | None:
+    """The run record of a series-log line, with the neighbours `tracker` knows now; None for a
+    line without a usable series."""
+    series = line.get("series")
+    if not isinstance(series, dict):
+        return None
+    try:
+        mem = tuple(float(v) for v in series["mem_gib"])
+        cpu = tuple(float(v) for v in series["cpu_cores"])
+        interval_s = float(series["interval_s"])
+        end = float(line["t"])
+        wall_s = float(line["wall_s"])
+        exit_code = int(line["exit"])
+        key_exact = str(line["key_exact"])
+        key = (str(line["job"]), str(line["shard"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    started = line.get("started_at")
+    start = float(started) if isinstance(started, (int, float)) else end - wall_s
+    machine = tracker.machine(line.get("worker"))
+    tokens = tuple(line.get("tokens") or key_tokens(key_exact))
+    status = line.get("state") or ("done" if exit_code == 0 else "failed")
+    return RunRecord(
+        tokens=tokens, key_exact=key_exact, machine=machine, start=start, wall_s=wall_s, status=str(status),
+        exit_code=exit_code, interval_s=interval_s, mem_gib=mem, cpu_cores=cpu,
+        neighbours=tracker.neighbours(key, machine, start, end),
+    )
+
+
+# --- reading the logs ---------------------------------------------------------------------
+
+
+def log_files(path: Path, archive_dir: Path) -> list[Path]:
+    """A log's files, oldest first: its archived files (`<name>.<rotation epoch ms>[.gz]`),
+    the previous file (`.1`) and the current one, those that exist."""
+    archived: list[tuple[int, Path]] = []
+    if archive_dir.is_dir():
+        prefix = path.name + "."
+        for p in archive_dir.iterdir():
+            if not p.name.startswith(prefix):
+                continue
+            stamp = p.name[len(prefix):].removesuffix(".gz")
+            if stamp.isdigit() and not p.name.endswith(".tmp"):
+                archived.append((int(stamp), p))
+    archived.sort()
+    # A file being compressed exists both plain and as `.gz` only while the `.gz` is a `.tmp`;
+    # a finished `.gz` and a leftover plain copy are the same data: read one.
+    seen: set[int] = set()
+    files: list[Path] = []
+    for stamp, p in archived:
+        if stamp in seen:
+            continue
+        seen.add(stamp)
+        gz = archive_dir / f"{path.name}.{stamp}.gz"
+        files.append(gz if gz.exists() else p)
+    files += [p for p in (path.with_name(path.name + ".1"), path) if p.exists()]
+    return files
+
+
+def _lines(files: Iterable[Path]) -> Iterator[bytes]:
+    for p in files:
+        opener = gzip.open if p.name.endswith(".gz") else open
+        try:
+            with opener(p, "rb") as f:
+                yield from f
+        except (OSError, EOFError):
+            continue  # an unreadable or truncated file ends its part of the log
+
+
+def _parse(raw: bytes) -> dict[str, Any] | None:
+    try:
+        rec = json.loads(raw)
+    except ValueError:
+        return None  # a torn last line
+    return rec if isinstance(rec, dict) and isinstance(rec.get("t"), (int, float)) else None
+
+
+def run_events(files: Iterable[Path]) -> Iterator[dict[str, Any]]:
+    """The event log's `start` and run-ending records, in log order."""
+    for raw in _lines(files):
+        if any(m in raw for m in _EV_MARKS):
+            rec = _parse(raw)
+            if rec is not None:
+                yield rec
+
+
+def series_lines(files: Iterable[Path]) -> Iterator[dict[str, Any]]:
+    for raw in _lines(files):
+        rec = _parse(raw)
+        if rec is not None:
+            yield rec
+
+
+def replay(tracker: NeighbourTracker, files: Iterable[Path]) -> None:
+    """Feed the tracker the run events of an event log (a dispatcher's start)."""
+    for rec in run_events(files):
+        tracker.observe(rec)
+
+
+def records_from_logs(event_files: list[Path], series_files: list[Path], local_name: str) -> Iterator[RunRecord]:
+    """Every run record the logs hold, in the order the dispatcher wrote them."""
+    # Start events written before they carried `tokens` take the series line's (key_exact) ones.
+    old_tokens: dict[tuple[str, str, Any], tuple[str, ...]] = {}
+    for line in series_lines(series_files):
+        if "tokens" not in line and "key_exact" in line:
+            old_tokens[(str(line.get("job")), str(line.get("shard")), line.get("attempt"))] = key_tokens(
+                str(line["key_exact"]))
+    tracker = NeighbourTracker(local_name)
+    merged = heapq.merge(
+        ((float(s["t"]), 0, i, s) for i, s in enumerate(series_lines(series_files))),
+        ((float(e["t"]), 1, i, e) for i, e in enumerate(run_events(event_files))),
+    )
+    for _, kind, _, rec in merged:
+        if kind == 1:
+            if rec.get("ev") == START_EV and "tokens" not in rec:
+                rec["tokens"] = old_tokens.get((str(rec.get("job")), str(rec.get("shard")), rec.get("attempt")), ())
+            tracker.observe(rec)
+            continue
+        run = record_from_series(rec, tracker)
+        if run is not None:
+            yield run
+
+
+def rebuild(path: Path, event_files: list[Path], series_files: list[Path], local_name: str) -> tuple[int, int]:
+    """Rebuild the run-data file at `path` from the logs: written beside it, then put in its
+    place under the writer's lock (refused while a dispatcher writes it). Returns
+    `(stored, dropped)`."""
+    tmp = path.with_name(path.name + ".rebuild")
+    tmp.unlink(missing_ok=True)
+    stored = dropped = 0
+    with RunStoreWriter(tmp) as w:
+        for rec in records_from_logs(event_files, series_files, local_name):
+            if w.append(rec):
+                stored += 1
+            else:
+                dropped += 1
+        w.flush()
+    try:
+        held = os.open(path, os.O_RDWR)
+    except FileNotFoundError:
+        os.replace(tmp, path)
+        return stored, dropped
+    try:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as e:
+            tmp.unlink(missing_ok=True)
+            raise RunStoreError(f"run-data file {path} is held by its writer (the dispatcher); stop it first") from e
+        os.replace(tmp, path)
+    finally:
+        os.close(held)
+    return stored, dropped

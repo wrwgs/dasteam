@@ -42,14 +42,27 @@ last slot may be partial). The runner starts with 1 s slots and doubles the inte
 the run outgrows 240 slots (`runner.RunSeries`), so a run longer than
 240 s has 120 to 240 of them.
 
+`start` events and series lines also carry `tokens`, the command's full normalized tokens
+(`manifest.normalize_cmd_tokens`; `key_exact` holds the first eight), and series lines the
+run's end `state` (`done`, `failed`, `cancelled`), for the run-data file (`runstore.py`).
+
 The event log is rotated at ROTATE_BYTES, the series log at SERIES_ROTATE_BYTES (one previous
-file, `.1`, is kept of each). Writing never fails a tick: an unwritable log is skipped.
+file, `.1`, is kept of each). With an archive (`LogArchive`, the queue's `log_archive_gib`), a
+rotation moves the previous file into `<logs>/archive/` as `<name>.<rotation epoch ms>` instead
+of dropping it; a background thread compresses it to `.gz` and removes the oldest archived
+files of the queue past the size bound. Writing never fails a tick: an unwritable log is
+skipped.
 """
 
 from __future__ import annotations
 
+import gzip
 import json
 import os
+import shutil
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -57,33 +70,133 @@ ROTATE_BYTES = 64 * 1024 * 1024
 SERIES_ROTATE_BYTES = 256 * 1024 * 1024
 
 
-class _JsonlLog:
-    """Appends JSON lines to `path`, keeping one previous file (`.1`) past the rotation size."""
+class LogArchive:
+    """The archive of a queue's rotated logs: `<logs>/archive/<log name>.<epoch ms>[.gz]`.
 
-    def __init__(self, path: Path) -> None:
+    `add` moves a rotated file in (a rename, so a tick never waits); one background thread at a
+    time compresses the plain files to `.gz` (through `.gz.tmp`, so a crash leaves the plain
+    file to be compressed again) and then removes the queue's oldest archived files until they
+    take at most `max_bytes`."""
+
+    def __init__(self, logs_dir: Path, queue_name: str, max_bytes: int) -> None:
+        self.dir = logs_dir / "archive"
+        self.prefixes = (f"queue-{queue_name}.jsonl.", f"queue-{queue_name}-series.jsonl.")
+        self.max_bytes = max_bytes
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._again = False
+
+    def add(self, rotated: Path) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        name = rotated.name.removesuffix(".1")
+        stamp = int(time.time() * 1000)
+        while (self.dir / f"{name}.{stamp}").exists() or (self.dir / f"{name}.{stamp}.gz").exists():
+            stamp += 1  # two rotations in one millisecond keep both files, in order
+        os.replace(rotated, self.dir / f"{name}.{stamp}")
+        self.kick()
+
+    def _mine(self) -> list[Path]:
+        try:
+            return [p for p in self.dir.iterdir() if p.name.startswith(self.prefixes)]
+        except OSError:
+            return []
+
+    def kick(self) -> None:
+        """Start the compression thread when the archive has work (a plain or partial file)."""
+        if not any(not p.name.endswith(".gz") for p in self._mine()):
+            return
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                self._again = True
+                return
+            self._thread = threading.Thread(target=self._run, name="log-archive", daemon=True)
+            self._thread.start()
+
+    def join(self) -> None:
+        with self._lock:
+            t = self._thread
+        if t is not None:
+            t.join()
+
+    def _run(self) -> None:
+        while True:
+            try:
+                self.compress()
+                self.bound()
+            except OSError:
+                pass
+            with self._lock:
+                if not self._again:
+                    self._thread = None
+                    return
+                self._again = False
+
+    def compress(self) -> None:
+        for p in sorted(self._mine()):
+            if p.name.endswith(".gz.tmp"):
+                p.unlink(missing_ok=True)
+        for p in sorted(self._mine()):
+            if p.name.endswith((".gz", ".tmp")):
+                continue
+            tmp = p.with_name(p.name + ".gz.tmp")
+            with p.open("rb") as src, gzip.open(tmp, "wb", compresslevel=6) as dst:
+                shutil.copyfileobj(src, dst, 1024 * 1024)
+            os.replace(tmp, p.with_name(p.name + ".gz"))
+            p.unlink()
+
+    def bound(self) -> None:
+        def stamp(p: Path) -> int:
+            s = p.name.rsplit(".", 2)[-2] if p.name.endswith(".gz") else p.name.rsplit(".", 1)[-1]
+            return int(s) if s.isdigit() else 0
+
+        files = sorted((p for p in self._mine() if p.name.endswith(".gz")), key=stamp)
+        total = sum(p.stat().st_size for p in files)
+        for p in files:
+            if total <= self.max_bytes:
+                break
+            total -= p.stat().st_size
+            p.unlink()
+
+
+class _JsonlLog:
+    """Appends JSON lines to `path`, keeping one previous file (`.1`) past the rotation size;
+    with an archive, the file `.1` replaces goes to the archive. `observer`, if given, sees
+    every record appended (written or not)."""
+
+    def __init__(self, path: Path, archive: LogArchive | None = None,
+                 observer: Callable[[dict[str, Any]], None] | None = None) -> None:
         self.path = path
+        self.archive = archive
+        self.observer = observer
 
     def _rotate_bytes(self) -> int:
         raise NotImplementedError
 
-    def _append(self, record: dict[str, Any]) -> None:
+    def _append(self, record: dict[str, Any]) -> dict[str, Any]:
         line = json.dumps(record, separators=(",", ":"), default=str) + "\n"
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             try:
                 if self.path.stat().st_size + len(line) > self._rotate_bytes():
-                    os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+                    prev = self.path.with_name(self.path.name + ".1")
+                    if self.archive is not None and prev.exists():
+                        self.archive.add(prev)
+                    os.replace(self.path, prev)
             except FileNotFoundError:
                 pass
             with self.path.open("a", encoding="utf-8") as f:
                 f.write(line)
         except OSError:
             pass
+        if self.observer is not None:
+            self.observer(record)
+        return record
 
 
 class QueueEventLog(_JsonlLog):
-    def __init__(self, logs_dir: Path, queue_name: str) -> None:
-        super().__init__(logs_dir / f"queue-{queue_name}.jsonl")
+    def __init__(self, logs_dir: Path, queue_name: str, archive: LogArchive | None = None,
+                 observer: Callable[[dict[str, Any]], None] | None = None) -> None:
+        super().__init__(logs_dir / f"queue-{queue_name}.jsonl", archive, observer)
 
     def _rotate_bytes(self) -> int:
         return ROTATE_BYTES
@@ -93,12 +206,12 @@ class QueueEventLog(_JsonlLog):
 
 
 class QueueSeriesLog(_JsonlLog):
-    def __init__(self, logs_dir: Path, queue_name: str) -> None:
-        super().__init__(logs_dir / f"queue-{queue_name}-series.jsonl")
+    def __init__(self, logs_dir: Path, queue_name: str, archive: LogArchive | None = None) -> None:
+        super().__init__(logs_dir / f"queue-{queue_name}-series.jsonl", archive)
 
     def _rotate_bytes(self) -> int:
         return SERIES_ROTATE_BYTES
 
-    def run(self, t: float, **fields: Any) -> None:
-        """One finished run (see the module docstring for its fields)."""
-        self._append({"t": round(t, 3), **fields})
+    def run(self, t: float, **fields: Any) -> dict[str, Any]:
+        """One finished run (see the module docstring for its fields); returns the line's record."""
+        return self._append({"t": round(t, 3), **fields})

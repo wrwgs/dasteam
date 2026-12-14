@@ -390,6 +390,16 @@ def _cmd_project(cwd: str) -> str:
     return _NUM_RE.sub("<N>", _HEX_RE.sub("<hex>", os.path.basename(os.path.normpath(cwd)))) or "root"
 
 
+def normalize_cmd_tokens(cmd: list[str] | str) -> list[str]:
+    """The full normalized tokens of a command: unwrapped from `sh`/`bash -c` boilerplate (and a
+    wrapper script's `exec "$@"`), with absolute path prefixes, temp paths, hex hashes, numbers
+    and number lists normalized. `key_exact` holds the first eight of them."""
+    core = _unwrap_command(cmd)
+    tmp_root = re.escape(tempfile.gettempdir())
+    tmp_re = re.compile(rf"({tmp_root}|/private/tmp|/tmp|/var/folders/[^/\s]+/[^/\s]+/T)/[^/\s'\"]+")
+    return [_norm_path_token(tok, tmp_re) for tok in core]
+
+
 def normalize_cmd_keys(
     cmd: list[str] | str, cwd: str, *, profile: str | None = None
 ) -> tuple[str, str]:
@@ -401,11 +411,7 @@ def normalize_cmd_keys(
     When `profile` is given, both `key_family` (`profile:<name>`) and `key_exact` are scoped
     to that profile so identical commands under distinct profiles never collide.
     """
-    core = _unwrap_command(cmd)
-    tmp_root = re.escape(tempfile.gettempdir())
-    tmp_re = re.compile(rf"({tmp_root}|/private/tmp|/tmp|/var/folders/[^/\s]+/[^/\s]+/T)/[^/\s'\"]+")
-
-    norm_toks = [_norm_path_token(tok, tmp_re) for tok in core]
+    norm_toks = normalize_cmd_tokens(cmd)
 
     tool = os.path.basename(norm_toks[0]) if norm_toks else "cmd"
     if profile:

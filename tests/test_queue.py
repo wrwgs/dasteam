@@ -17,7 +17,9 @@ from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import cli as queue_cli
-from dasteam.queue.manifest import normalize_cmd_keys, single_shard_manifest, validate_manifest
+from dasteam.queue.manifest import normalize_cmd_keys, normalize_cmd_tokens, single_shard_manifest, validate_manifest
+from dasteam.queue.rundata import records_from_logs
+from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.runner import RunSeries
 from dasteam.queue.scheduler import (
     MEMORY_KILL_EXIT,
@@ -1018,8 +1020,20 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertEqual(
                 set(run) - {"nfs_meta_ops_s", "nfs_meta_exec_ms"},  # present only on a host with NFS traffic
                 {"t", "job", "shard", "attempt", "worker", "who", "key_exact", "key_family", "kind", "cores",
-                 "wall_s", "exit", "peak_gib", "mean_gib", "started_at", "series"},
+                 "wall_s", "exit", "state", "peak_gib", "mean_gib", "started_at", "series", "tokens"},
             )
+            self.assertEqual((run["state"], run["tokens"]), ("done", normalize_cmd_tokens(shard["cmd"])))
+            [start] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"start"' in ln]
+            self.assertEqual(start["tokens"], run["tokens"])
+            # the run's record in the run-data file, as a rebuild from the logs gives it
+            self.assertIsNone(disp.run_store)  # closed with the dispatcher's lock
+            with RunStoreReader(runs_path(cfg.home, "testq")) as rd:
+                [stored] = list(rd)
+            self.assertEqual((stored.key_exact, stored.machine, stored.status, list(stored.tokens), stored.neighbours),
+                             (m["shards"][0]["key_exact"], cfg.queue_local_name, "done", run["tokens"], ()))
+            self.assertEqual(list(stored.mem_gib), run["series"]["mem_gib"])
+            self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path], cfg.queue_local_name)),
+                             [stored])
             spec = m["shards"][0]
             self.assertEqual((run["job"], run["shard"], run["attempt"], run["worker"], run["who"]),
                              ("job-series", "s", 1, None, "Alice"))

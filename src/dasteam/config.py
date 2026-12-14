@@ -63,6 +63,9 @@ class QueueConfig:
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
+    # Size bound of the archive of the queue's rotated event and series logs (`<logs>/archive`,
+    # compressed; the oldest files go first). 0: no archive, a rotation drops the oldest file.
+    log_archive_gib: float = 2.0
     aging_s: float = 180.0
     aging_every: int = 10
     reap_grace_s: float = 10.0
@@ -243,6 +246,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "max_shard_s",
         "ramp_s",
         "delivered_window_s",
+        "log_archive_gib",
         "aging_s",
         "aging_every",
         "reap_grace_s",
