@@ -1,0 +1,175 @@
+"""The shard model in PyTorch: the same function as the plain-Python forward pass
+(`dasteam.queue.model_weights`), its quantile loss on runs, and its online trainer."""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+from typing import Iterable, Sequence
+
+import torch
+from torch import nn
+
+from ..queue.model_weights import Dims, ModelWeights, WeightsInvalid, bucket, key_profile, write_weights
+from ..queue.runrecord import RunRecord
+
+# The runs trained on: a cancelled run's series ends when it was stopped, not when its work did.
+TRAINED_STATUSES = frozenset({"done", "failed"})
+
+
+class ShardModel(nn.Module):
+    """Parameters named and shaped as the weights file's blocks (`Dims.sections`)."""
+
+    def __init__(self, dims: Dims) -> None:
+        super().__init__()
+        self.dims = dims
+        self.tokens = nn.Parameter(torch.randn(dims.buckets, dims.embed) * 0.05)
+        self.profiles = nn.Parameter(torch.zeros(dims.profiles, dims.embed))
+        self.machines = nn.Parameter(torch.zeros(dims.machines, dims.machine_dim))
+        hidden = nn.Linear(dims.inputs, dims.hidden)
+        out = nn.Linear(dims.hidden, dims.outputs)
+        self.w1, self.b1 = hidden.weight, hidden.bias
+        self.w2, self.b2 = out.weight, out.bias
+
+    # --- the forward pass ---------------------------------------------------------------
+
+    def token_sum(self, tokens: Sequence[str]) -> torch.Tensor:
+        if not tokens:
+            return torch.zeros(self.dims.embed)
+        idx = torch.tensor([bucket(t, self.dims.buckets) for t in tokens])
+        return self.tokens[idx].sum(0)
+
+    def net(self, shard: torch.Tensor, neigh: torch.Tensor, elapsed: torch.Tensor, n_neigh: torch.Tensor,
+            machine: str) -> torch.Tensor:
+        """Outputs (log1p scale) for rows of inputs: shard and neighbour vectors `[n, embed]`,
+        elapsed seconds and neighbour counts `[n]`."""
+        mvec = self.machines[bucket(machine, self.dims.machines)].expand(shard.shape[0], -1)
+        x = torch.cat([shard, neigh, torch.log1p(elapsed)[:, None], torch.log1p(n_neigh)[:, None], mvec], 1)
+        return torch.relu(x @ self.w1.T + self.b1) @ self.w2.T + self.b2
+
+    def forward_set(self, shards: Sequence[tuple[Sequence[str], str | None, float]], machine: str) -> torch.Tensor:
+        """As `ModelWeights.raw_outputs`: each shard of a set running together on `machine`."""
+        sums = torch.stack([self.token_sum(t) for t, _, _ in shards])
+        n_other = len(shards) - 1
+        own = sums.clone()
+        for i, (_, profile, _) in enumerate(shards):
+            if profile:
+                own[i] = own[i] + self.profiles[bucket(profile, self.dims.profiles)]
+        neigh = (sums.sum(0, keepdim=True) - sums) / n_other if n_other > 0 else torch.zeros_like(sums)
+        elapsed = torch.tensor([max(0.0, float(e)) for _, _, e in shards])
+        return self.net(own, neigh, elapsed, torch.full((len(shards),), float(n_other)), machine)
+
+    # --- training ---------------------------------------------------------------------
+
+    def run_loss(self, rec: RunRecord) -> torch.Tensor | None:
+        """Mean quantile loss of predicting each sample of the run's series from the time it
+        starts at: memory and CPU of the slot, and the time the run went on from there. The
+        neighbours at a slot are the overlapping runs started by then. None for a run without
+        a series."""
+        n = min(len(rec.mem_gib), len(rec.cpu_cores))
+        if n == 0 or rec.interval_s <= 0:
+            return None
+        t = torch.arange(n, dtype=torch.float32) * float(rec.interval_s)
+        shard = self.token_sum(rec.tokens)
+        profile = key_profile(rec.key_exact)
+        if profile:
+            shard = shard + self.profiles[bucket(profile, self.dims.profiles)]
+        shard = shard.expand(n, -1)
+        if rec.neighbours:
+            nvecs = torch.stack([self.token_sum(nb.tokens) for nb in rec.neighbours])
+            offs = torch.tensor([float(nb.offset_s) for nb in rec.neighbours])
+            mask = (offs[None, :] <= t[:, None]).float()
+            count = mask.sum(1)
+            neigh = (mask @ nvecs) / count.clamp(min=1.0)[:, None]
+        else:
+            count = torch.zeros(n)
+            neigh = torch.zeros(n, self.dims.embed)
+        y = self.net(shard, neigh, t, count, rec.machine)
+        target = torch.log1p(torch.stack([
+            torch.tensor(rec.mem_gib[:n], dtype=torch.float32).clamp(min=0.0),
+            torch.tensor(rec.cpu_cores[:n], dtype=torch.float32).clamp(min=0.0),
+            (float(rec.wall_s) - t).clamp(min=0.0),
+        ], 1))  # [n, 3]
+        q = torch.tensor([self.dims.q_lo, self.dims.q_hi])
+        err = target.repeat_interleave(2, dim=1) - y  # [n, 6]: each quantity at q_lo, q_hi
+        qq = q.repeat(3)
+        return torch.maximum(qq * err, (qq - 1.0) * err).mean()
+
+    # --- the weights file -------------------------------------------------------------
+
+    def params(self) -> list[float]:
+        """All parameters as float values in file order."""
+        blocks = {"tokens": self.tokens, "profiles": self.profiles, "machines": self.machines,
+                  "w1": self.w1, "b1": self.b1, "w2": self.w2, "b2": self.b2}
+        out: list[float] = []
+        for name, _ in self.dims.sections():
+            out.extend(blocks[name].detach().reshape(-1).tolist())
+        return out
+
+    def load_params(self, flat: Sequence[float]) -> None:
+        blocks = {"tokens": self.tokens, "profiles": self.profiles, "machines": self.machines,
+                  "w1": self.w1, "b1": self.b1, "w2": self.w2, "b2": self.b2}
+        off = 0
+        with torch.no_grad():
+            for name, n in self.dims.sections():
+                p = blocks[name]
+                p.copy_(torch.tensor(flat[off:off + n], dtype=torch.float32).reshape(p.shape))
+                off += n
+
+
+def read_params(path: Path) -> tuple[Dims, list[float], int]:
+    """(dimensions, parameters, steps) of a valid weights file, to resume training from it."""
+    w = ModelWeights(path)
+    try:
+        return w.dims, w.params(), w.steps
+    finally:
+        w.close()
+
+
+class Trainer:
+    """Online training: one gradient step per finished run (Adam, its norm clipped to bound
+    each step), the weights file written by `save`. Without `dims` it resumes from a valid
+    weights file at `weights_path` (dimensions, parameters and step count), else starts afresh
+    with the planned dimensions."""
+
+    def __init__(self, weights_path: Path, dims: Dims | None = None, *, lr: float = 1e-3,
+                 max_grad_norm: float = 1.0, seed: int = 0) -> None:
+        torch.manual_seed(seed)
+        self.weights_path = Path(weights_path)
+        self.steps = 0
+        resumed = None
+        self.resume_note = "no weights"
+        if dims is None and self.weights_path.exists():
+            try:
+                resumed = read_params(self.weights_path)
+                dims = resumed[0]
+            except WeightsInvalid as e:  # replaced by the first save
+                self.resume_note = f"weights invalid ({e}): starting afresh"
+        self.model = ShardModel(dims or Dims())
+        if resumed is not None:
+            self.model.load_params(resumed[1])
+            self.steps = resumed[2]
+            self.resume_note = f"resumed at step {self.steps}"
+        self.opt = torch.optim.Adam(self.model.parameters(), lr=lr)
+        self.max_grad_norm = max_grad_norm
+
+    def step(self, rec: RunRecord) -> float | None:
+        """One gradient step on a finished run; its loss before the step, None when skipped."""
+        if rec.status not in TRAINED_STATUSES:
+            return None
+        loss = self.model.run_loss(rec)
+        if loss is None or not math.isfinite(float(loss.detach())):
+            return None
+        self.opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+        self.opt.step()
+        self.steps += 1
+        return float(loss.detach())
+
+    def consume(self, records: Iterable[RunRecord]) -> int:
+        """A step on each run of `records`; the number of steps taken."""
+        return sum(1 for rec in records if self.step(rec) is not None)
+
+    def save(self, now: float) -> None:
+        write_weights(self.weights_path, self.model.dims, self.model.params(), written_at=now, steps=self.steps)

@@ -1,0 +1,226 @@
+"""The learned shard model's weights file and its forward pass in plain Python (stdlib only).
+
+The model (see the queue model plan): `f(shard, elapsed, machine, neighbours)` gives two
+quantiles each of a shard's memory (GiB), CPU (cores) and remaining time (s) over the next
+interval of its run.
+
+Inputs, for each shard of a set running together on one machine:
+- shard vector: the sum of the learned vectors of its command's tokens (each token hashed into
+  one of `buckets`), plus the vector of its declared profile (hashed into `profiles`), if any;
+- neighbour vector: the mean of the other shards' token sums (zero when it runs alone);
+- scalars: `log1p(elapsed_s)` and `log1p(number of neighbours)`;
+- machine vector: the learned vector of the machine (hashed into `machines`).
+These (`2 * embed + scalars + machine_dim` values) pass one hidden layer (`hidden`, ReLU) to
+`outputs` = 6 values: `log1p` of (memory, CPU, remaining time), each at quantile `q_lo` and
+`q_hi`. Quantiles commute with the monotone `log1p`, so the outputs are the quantiles.
+
+File (little-endian): a `HEADER_SIZE`-byte header (magic, format version, the dimensions,
+quantile levels, when written, training steps, payload length, SHA-256 of the payload), then
+the parameters as float32 in this order: token table `buckets x embed`, profile table
+`profiles x embed`, machine table `machines x machine_dim`, `w1` (`hidden x inputs`, row per
+hidden unit), `b1`, `w2` (`outputs x hidden`), `b2`. The dimensions are read from the header,
+so a resized model is a new file, not a code change. Readers map the file read-only; the
+trainer, its one writer, replaces it whole (`write_weights`: write, fsync, rename).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import mmap
+import os
+import struct
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+
+MAGIC = b"DQMODELW"
+FORMAT_VERSION = 1
+HEADER_SIZE = 128
+# magic, version, header size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
+# outputs, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
+_HEADER = struct.Struct("<8sIIIIIIIIIIdddQQ32s")
+SCALARS = 2  # log1p(elapsed_s), log1p(neighbours): the scalar inputs of format version 1
+OUTPUTS = 6  # (memory, CPU, remaining time) x (q_lo, q_hi)
+
+
+class WeightsInvalid(Exception):
+    """A weights file that cannot be used; the message is the reason."""
+
+
+@dataclass(frozen=True)
+class Dims:
+    """The model's dimensions and quantile levels, as the header stores them."""
+
+    buckets: int = 1024
+    embed: int = 16
+    profiles: int = 64
+    machines: int = 16
+    machine_dim: int = 4
+    scalars: int = SCALARS
+    hidden: int = 48
+    outputs: int = OUTPUTS
+    q_lo: float = 0.5
+    q_hi: float = 0.9
+
+    @property
+    def inputs(self) -> int:
+        return 2 * self.embed + self.scalars + self.machine_dim
+
+    def sections(self) -> list[tuple[str, int]]:
+        """(name, number of float32 values) of each parameter block, in file order."""
+        return [
+            ("tokens", self.buckets * self.embed),
+            ("profiles", self.profiles * self.embed),
+            ("machines", self.machines * self.machine_dim),
+            ("w1", self.hidden * self.inputs),
+            ("b1", self.hidden),
+            ("w2", self.outputs * self.hidden),
+            ("b2", self.outputs),
+        ]
+
+    @property
+    def param_count(self) -> int:
+        return sum(n for _, n in self.sections())
+
+
+def bucket(name: str, n: int) -> int:
+    """The bucket of a token, profile or machine name among `n` (stable across processes)."""
+    return zlib.crc32(name.encode("utf-8", "surrogatepass")) % n
+
+
+def key_profile(key_exact: str) -> str | None:
+    """The declared profile a history key is scoped to (`profile:<name>|...`), or None. A key
+    carries one only when its shard declared it (`normalize_cmd_keys`): a run record names its
+    declared profile so, and a key without one gives no profile vector, never a vector of its own."""
+    if not key_exact.startswith("profile:"):
+        return None
+    return key_exact[len("profile:"):].split("|", 1)[0] or None
+
+
+def write_weights(path: Path, dims: Dims, params: Sequence[float], *, written_at: float, steps: int) -> None:
+    """Replace the weights file at `path` whole: header and `params` (all blocks, in file order),
+    written to a temporary file beside it, synced, and renamed over it."""
+    if len(params) != dims.param_count:
+        raise ValueError(f"{len(params)} parameters for dimensions needing {dims.param_count}")
+    payload = struct.pack(f"<{len(params)}f", *params)
+    header = _HEADER.pack(MAGIC, FORMAT_VERSION, HEADER_SIZE, dims.buckets, dims.embed, dims.profiles,
+                          dims.machines, dims.machine_dim, dims.scalars, dims.hidden, dims.outputs,
+                          dims.q_lo, dims.q_hi, float(written_at), int(steps), len(payload),
+                          hashlib.sha256(payload).digest())
+    path = Path(path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "wb") as f:
+        f.write(header.ljust(HEADER_SIZE, b"\0"))
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+class ModelWeights:
+    """A valid weights file, mapped read-only: the network blocks read into lists once, the
+    token, profile and machine rows read from the map when a forward pass needs them."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        with open(self.path, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if size < HEADER_SIZE:
+                raise WeightsInvalid(f"short file ({size} bytes)")
+            self._map = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            self._parse(size)
+        except BaseException:
+            self._map.close()
+            raise
+
+    def _parse(self, size: int) -> None:
+        (magic, version, header_size, buckets, embed, profiles, machines, machine_dim, scalars, hidden,
+         outputs, q_lo, q_hi, written_at, steps, payload_len, digest) = _HEADER.unpack_from(self._map, 0)
+        if magic != MAGIC:
+            raise WeightsInvalid("not a weights file")
+        if version != FORMAT_VERSION:
+            raise WeightsInvalid(f"unknown format version {version}")
+        dims = Dims(buckets=buckets, embed=embed, profiles=profiles, machines=machines, machine_dim=machine_dim,
+                    scalars=scalars, hidden=hidden, outputs=outputs, q_lo=q_lo, q_hi=q_hi)
+        if (header_size != HEADER_SIZE or scalars != SCALARS or outputs != OUTPUTS
+                or min(buckets, embed, profiles, machines, machine_dim, hidden) < 1):
+            raise WeightsInvalid(f"bad dimensions {dims}")
+        if payload_len != 4 * dims.param_count or size != HEADER_SIZE + payload_len:
+            raise WeightsInvalid(f"payload of {size - HEADER_SIZE} bytes does not fit dimensions {dims}")
+        if hashlib.sha256(self._map[HEADER_SIZE:]).digest() != digest:
+            raise WeightsInvalid("bad checksum")
+        self.dims = dims
+        self.written_at = float(written_at)
+        self.steps = int(steps)
+        offsets: dict[str, int] = {}
+        off = HEADER_SIZE
+        for name, n in dims.sections():
+            offsets[name] = off
+            off += 4 * n
+        self._tok_off, self._prof_off, self._mach_off = offsets["tokens"], offsets["profiles"], offsets["machines"]
+        self._row = struct.Struct(f"<{embed}f")
+        self._mrow = struct.Struct(f"<{machine_dim}f")
+
+        def block(name: str, rows: int, cols: int) -> list[tuple[float, ...]]:
+            flat = struct.unpack_from(f"<{rows * cols}f", self._map, offsets[name])
+            return [flat[r * cols:(r + 1) * cols] for r in range(rows)]
+
+        self.w1 = block("w1", hidden, dims.inputs)
+        self.b1 = block("b1", 1, hidden)[0]
+        self.w2 = block("w2", outputs, hidden)
+        self.b2 = block("b2", 1, outputs)[0]
+
+    def close(self) -> None:
+        self._map.close()
+
+    def params(self) -> list[float]:
+        """All parameters, in file order."""
+        n = self.dims.param_count
+        return list(struct.unpack_from(f"<{n}f", self._map, HEADER_SIZE))
+
+    def token_sum(self, tokens: Sequence[str]) -> list[float]:
+        acc = [0.0] * self.dims.embed
+        for tok in tokens:
+            row = self._row.unpack_from(self._map, self._tok_off + 4 * self.dims.embed * bucket(tok, self.dims.buckets))
+            for k in range(self.dims.embed):
+                acc[k] += row[k]
+        return acc
+
+    def raw_outputs(self, shards: Sequence[tuple[Sequence[str], str | None, float]], machine: str) -> list[list[float]]:
+        """The network's outputs (log1p scale, unclamped) for each shard of a set running together
+        on `machine`, a shard given as (tokens, declared profile or None, elapsed seconds)."""
+        d = self.dims
+        sums = [self.token_sum(toks) for toks, _, _ in shards]
+        total = [sum(col) for col in zip(*sums)] if sums else []
+        n_other = len(shards) - 1
+        mvec = self._mrow.unpack_from(self._map, self._mach_off + 4 * d.machine_dim * bucket(machine, d.machines))
+        out: list[list[float]] = []
+        for (_, profile, elapsed), own in zip(shards, sums):
+            shard = list(own)
+            if profile:
+                prow = self._row.unpack_from(self._map, self._prof_off + 4 * d.embed * bucket(profile, d.profiles))
+                shard = [a + b for a, b in zip(shard, prow)]
+            neigh = [(t - o) / n_other for t, o in zip(total, own)] if n_other > 0 else [0.0] * d.embed
+            x = [*shard, *neigh, math.log1p(max(0.0, elapsed)), math.log1p(n_other), *mvec]
+            h = [max(0.0, b + sum(w * v for w, v in zip(row, x))) for row, b in zip(self.w1, self.b1)]
+            out.append([b + sum(w * v for w, v in zip(row, h)) for row, b in zip(self.w2, self.b2)])
+        return out
+
+    def predict(self, shards: Sequence[tuple[Sequence[str], str | None, float]],
+                machine: str) -> list[tuple[float, float, float, float, float, float]]:
+        """For each shard: (memory GiB, CPU cores, remaining s), each as (q_lo, q_hi) pairs in that
+        order, in their units; a pair is put in order when the network crossed it."""
+        res = []
+        for y in self.raw_outputs(shards, machine):
+            v = [math.expm1(max(0.0, t)) for t in y]
+            res.append((min(v[0], v[1]), max(v[0], v[1]), min(v[2], v[3]), max(v[2], v[3]),
+                        min(v[4], v[5]), max(v[4], v[5])))
+        return res

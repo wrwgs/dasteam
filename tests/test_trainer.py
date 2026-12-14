@@ -1,0 +1,187 @@
+"""The optional trainer (skipped without PyTorch): its forward pass is the plain-Python one, it
+learns from runs online, writes the weights the core reads, and runs once per queue."""
+
+from __future__ import annotations
+
+import importlib.util
+import random
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+
+from dasteam.config import QueueConfig
+from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
+from dasteam.queue.predictor import ModelPredictor, PredictorSwitch, ShardQuery, weights_path
+from dasteam.queue.runrecord import Neighbour, RunRecord
+from dasteam.queue.runstore import RunStoreWriter, runs_path
+from dasteam.queue.scheduler import History
+
+HAVE_TORCH = importlib.util.find_spec("torch") is not None
+if HAVE_TORCH:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
+        import torch
+    from dasteam.train.model import ShardModel, Trainer
+    from dasteam.train.serve import StoreFollower, TrainerLock, TrainerRunning, lock_path, serve
+
+NOW = 1_000_000.0
+# The plain-Python pass computes in float64 from the float32 weights, PyTorch in float32: on the
+# log1p-scale outputs (of order 1) they agree to this absolute tolerance.
+TOLERANCE = 1e-5
+
+BUILD = ("cargo", "build", "--release", "-p", "<N>")
+TEST = ("cargo", "test", "-p", "<N>")
+
+
+def _run(kind: str, rng: random.Random, *, status: str = "done", neighbours: tuple = ()) -> RunRecord:
+    """A synthetic run: a build holds ~6 GiB on 6 cores for ~120 s, a test ~1 GiB on 1 core for ~30 s."""
+    if kind == "build":
+        tokens, mem, cores, wall = BUILD, 6.0, 6.0, 120.0
+    else:
+        tokens, mem, cores, wall = TEST, 1.0, 1.0, 30.0
+    wall *= rng.uniform(0.9, 1.1)
+    n = int(wall // 2)
+    return RunRecord(tokens=tokens, key_exact="p|" + " ".join(tokens), machine="mac1", start=NOW, wall_s=wall,
+                     status=status, exit_code=0 if status == "done" else 1, interval_s=2.0,
+                     mem_gib=tuple(mem * min(1.0, (i + 1) / 5) * rng.uniform(0.9, 1.1) for i in range(n)),
+                     cpu_cores=tuple(cores * rng.uniform(0.8, 1.0) for _ in range(n)), neighbours=neighbours)
+
+
+@unittest.skipUnless(HAVE_TORCH, "PyTorch is not installed (extra dasteam[train])")
+class TestTrainer(unittest.TestCase):
+    def setUp(self) -> None:
+        self._td = tempfile.TemporaryDirectory()
+        self.home = Path(self._td.name)
+        self.path = weights_path(self.home, "qm")
+
+    def tearDown(self) -> None:
+        self._td.cleanup()
+
+    def test_plain_python_forward_pass_equals_pytorch_on_the_same_weights(self) -> None:
+        torch.manual_seed(1)
+        model = ShardModel(Dims())
+        with torch.no_grad():
+            for p in (model.profiles, model.machines, model.tokens):
+                p.normal_(0.0, 0.3)
+        write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=0)
+        w = ModelWeights(self.path)
+        try:
+            sets = [
+                [(BUILD, None, 0.0)],
+                [(BUILD, "rust", 35.0), (TEST, None, 4.0), ((), None, 0.0)],
+                [(("lake", "build", "VerexIR"), "lean", 600.0), (TEST, "rust", 1.5)],
+            ]
+            for machine in ("mac1", "moderato"):
+                for shards in sets:
+                    with torch.no_grad():
+                        ref = model.forward_set(shards, machine).tolist()
+                    got = w.raw_outputs(shards, machine)
+                    for g_row, r_row in zip(got, ref):
+                        for g, r in zip(g_row, r_row):
+                            self.assertAlmostEqual(g, r, delta=TOLERANCE)
+        finally:
+            w.close()
+
+    def test_online_steps_learn_runs_and_the_core_reads_the_weights(self) -> None:
+        rng = random.Random(7)
+        trainer = Trainer(self.path, Dims(), lr=3e-3, seed=0)
+        held_out = [_run("build", rng), _run("test", rng)]
+
+        def loss() -> float:
+            with torch.no_grad():
+                return sum(float(trainer.model.run_loss(r)) for r in held_out)
+
+        before = loss()
+        nb = (Neighbour(tokens=TEST, offset_s=-5.0),)
+        runs = [_run(rng.choice(["build", "test"]), rng, neighbours=nb if i % 3 == 0 else ()) for i in range(400)]
+        self.assertEqual(trainer.consume(runs), 400)
+        self.assertLess(loss(), before / 3)
+        # cancelled runs and runs without a series take no step
+        empty = RunRecord(BUILD, "p|x", "mac1", NOW, 1.0, "done", 0, 1.0, (), (), ())
+        self.assertEqual(trainer.consume([_run("build", rng, status="cancelled"), empty]), 0)
+        trainer.save(NOW)
+
+        sw = PredictorSwitch(QueueConfig(name="qm", predictor="model"), self.path, lambda _: None)
+        try:
+            pred = sw.predictor(History([]), NOW + 1)
+            self.assertIsInstance(pred, ModelPredictor)
+            self.assertEqual(pred.weights.steps, 400)
+            spec = {"key_exact": "p|x", "key_family": "p|x", "expected_s": 60.0, "cores": 1}
+            build, test = pred.need([ShardQuery(spec, BUILD, 0.0), ShardQuery(spec, TEST, 0.0)], "mac1")
+            self.assertGreater(build.mem_hi_gib, test.mem_hi_gib)
+            self.assertGreater(build.cores, 2 * test.cores)
+            self.assertGreater(build.remaining_s, 2 * test.remaining_s)
+        finally:
+            sw.close()
+
+        # a new trainer resumes from the file
+        again = Trainer(self.path)
+        self.assertEqual((again.steps, again.model.dims), (400, Dims()))
+        self.assertEqual(again.model.params(), trainer.model.params())
+
+    def test_a_run_is_known_by_tokens_and_declared_profile_not_its_key(self) -> None:
+        from dataclasses import replace
+        model = ShardModel(Dims())
+        with torch.no_grad():
+            model.profiles.normal_(0.0, 0.3)
+        run = _run("build", random.Random(1))
+        with torch.no_grad():
+            base = float(model.run_loss(run))
+            self.assertEqual(float(model.run_loss(replace(run, key_exact="other|cargo build"))), base)
+            self.assertNotEqual(float(model.run_loss(replace(run, key_exact="profile:rust|cargo build"))), base)
+
+    def test_one_trainer_per_queue(self) -> None:
+        with TrainerLock(lock_path(self.home, "qm")):
+            with self.assertRaises(TrainerRunning):
+                with TrainerLock(lock_path(self.home, "qm")):
+                    pass
+            with TrainerLock(lock_path(self.home, "other")):
+                pass
+        with TrainerLock(lock_path(self.home, "qm")):
+            pass
+
+    def test_serve_writes_the_weights_once_per_poll_with_new_runs(self) -> None:
+        rng = random.Random(3)
+        batches = [[_run("build", rng), _run("test", rng)], [], [_run("test", rng)]]
+        saved: list[int] = []
+        trainer = Trainer(self.path, Dims(), seed=0)
+        orig_save = trainer.save
+
+        def save(now: float) -> None:
+            orig_save(now)
+            saved.append(trainer.steps)
+
+        trainer.save = save  # type: ignore[method-assign]
+        serve(trainer, lambda: batches.pop(0), stop=lambda: not batches, clock=lambda: NOW,
+              sleep=lambda _: None)
+        self.assertEqual(saved, [2, 3])
+        w = ModelWeights(self.path)
+        self.assertEqual(w.steps, 3)
+        w.close()
+
+
+    def test_follower_gives_each_stored_run_once(self) -> None:
+        rng = random.Random(5)
+        path = runs_path(self.home, "qm")
+        follower = StoreFollower(path)
+        try:
+            self.assertEqual(follower(), [])  # no store yet
+            with RunStoreWriter(path, sets=2, ways=2, ring=3, slot_bytes=8192) as w:
+                first = [_run("build", rng), _run("test", rng)]
+                for r in first:
+                    w.append(r)
+                self.assertEqual([r.key_exact for r in follower()], [r.key_exact for r in first])
+                self.assertEqual(follower(), [])
+                late = _run("test", rng)
+                w.append(late)
+                self.assertEqual(follower(), [late])
+            fresh = StoreFollower(path)
+            self.assertEqual(fresh.last_seq(), follower.seq)
+            fresh.close()
+        finally:
+            follower.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

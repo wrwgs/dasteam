@@ -1,0 +1,178 @@
+"""The predictor: what a set of shards will need on a machine over the next minutes.
+
+A queue's `predictor` setting picks the implementation: `default` answers from the measured
+history exactly as the scheduler estimates today (`History`), `model` from the learned model's
+weights file (`model_weights`), with the default applying while there are no valid weights.
+The scheduler does not consult a predictor yet; `plan()` keeps its own estimates.
+
+Stdlib only: the core never imports the trainer or PyTorch.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Mapping, Protocol, Sequence
+
+from ..config import QueueConfig
+from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid
+from .scheduler import History, expected_remaining_s
+
+
+@dataclass(frozen=True)
+class ShardQuery:
+    """One shard of the set asked about: its manifest `spec` (`key_exact`, `key_family`,
+    `expected_s`, `cores`, and optionally `mem_gib`, `profile`, `timeout_s`), its full normalized
+    command tokens, and how long it has run (0 for one not started)."""
+
+    spec: Mapping[str, Any]
+    tokens: tuple[str, ...] = ()
+    elapsed_s: float = 0.0
+
+
+@dataclass(frozen=True)
+class ShardNeed:
+    """What one shard is expected to need over the next interval: memory (GiB) and CPU (cores)
+    at a typical and a high level, and the time it runs still (s), typical and late."""
+
+    mem_gib: float
+    mem_hi_gib: float
+    cores: float
+    cores_hi: float
+    remaining_s: float
+    remaining_hi_s: float
+
+
+class Predictor(Protocol):
+    name: str
+
+    def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
+        """What each of `shards`, running together on `machine`, will need over the next
+        minutes; one answer per shard, in order."""
+        ...
+
+
+class DefaultPredictor:
+    """Today's estimates from the measured history, the numbers admission plans with: memory
+    at the level a run holds (its measured mean, else its typical peak) up to its reservation,
+    its mean cores, and its expected remaining time. Machine and neighbours do not enter."""
+
+    name = "default"
+
+    def __init__(self, history: History) -> None:
+        self.history = history
+
+    def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
+        return [self.shard_need(q) for q in shards]
+
+    def shard_need(self, q: ShardQuery) -> ShardNeed:
+        spec = q.spec
+        typical, bound, _ = self.history.shard_mem_profile_gib(dict(spec))
+        mean = self.history.mem_mean_gib(spec["key_exact"], spec["key_family"])
+        hi = max(bound, typical)
+        level = min(mean, hi) if mean is not None else typical
+        exp_s, cores = self.history.shard_estimate(dict(spec))
+        rem = expected_remaining_s(max(0.0, q.elapsed_s), exp_s, spec.get("timeout_s"))
+        return ShardNeed(mem_gib=level, mem_hi_gib=hi, cores=cores, cores_hi=cores,
+                         remaining_s=rem, remaining_hi_s=rem)
+
+
+class ModelPredictor:
+    """The learned model's answer (`ModelWeights.predict`): each shard with the others of the
+    set as its neighbours, and the vector of its declared `profile`, if any (none otherwise: a
+    shard is known by its command tokens alone, never by its history key)."""
+
+    name = "model"
+
+    def __init__(self, weights: ModelWeights) -> None:
+        self.weights = weights
+
+    def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
+        rows = self.weights.predict(
+            [(q.tokens, q.spec.get("profile") or None, q.elapsed_s) for q in shards], machine)
+        return [ShardNeed(*r) for r in rows]
+
+
+@dataclass
+class PredictorSwitch:
+    """A queue's `predictor` setting, held for as long as its holder runs: gives the predictor
+    in force for a tick's history. With `model` the weights file is mapped once per version of
+    it (one `stat` per call to see a new one); without valid weights (absent, stale, bad
+    checksum, unknown format version) the default applies, and each change of that reason is
+    logged (`log`) once."""
+
+    cfg: QueueConfig
+    weights_path: Path
+    log: Callable[[str], None]
+    _reason: str | None = field(default=None, init=False)
+    _stamp: tuple[int, int, int] | None = field(default=None, init=False)
+    _weights: ModelWeights | None = field(default=None, init=False)
+    _invalid: str | None = field(default=None, init=False)  # why the file of `_stamp` is unusable
+
+    def predictor(self, history: History, now: float) -> Predictor:
+        if self.cfg.predictor != "model":
+            return DefaultPredictor(history)
+        weights, reason = self._current(now)
+        if weights is None:
+            self._note(reason)
+            return DefaultPredictor(history)
+        self._note(None)
+        return ModelPredictor(weights)
+
+    def status(self, now: float) -> str:
+        """One line: the predictor in force and, for `model`, its weights or why the default applies."""
+        if self.cfg.predictor != "model":
+            return "default"
+        weights, reason = self._current(now)
+        if weights is None:
+            return f"model: default applies ({reason})"
+        d = weights.dims
+        return (f"model: weights v{FORMAT_VERSION} {d.buckets}x{d.embed} tokens, hidden {d.hidden}, "
+                f"{d.param_count} parameters, {weights.steps} steps, written {max(0.0, now - weights.written_at):.0f}s ago")
+
+    def close(self) -> None:
+        if self._weights is not None:
+            self._weights.close()
+            self._weights = None
+
+    def _current(self, now: float) -> tuple[ModelWeights | None, str]:
+        try:
+            st = os.stat(self.weights_path)
+        except FileNotFoundError:
+            self.close()
+            self._stamp = None
+            return None, f"weights absent: {self.weights_path}"
+        except OSError as e:
+            return None, f"weights unreadable: {e}"
+        stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        if stamp != self._stamp:
+            self.close()
+            self._stamp, self._invalid = stamp, None
+            try:
+                self._weights = ModelWeights(self.weights_path)
+            except WeightsInvalid as e:
+                self._invalid = str(e)
+            except OSError as e:
+                self._stamp, self._invalid = None, f"unreadable: {e}"
+        if self._weights is None:
+            return None, f"weights invalid: {self._invalid}"
+        age = now - self._weights.written_at
+        if age > self.cfg.predictor_max_age_s:
+            return None, f"weights stale: written more than {self.cfg.predictor_max_age_s:.0f}s ago"
+        return self._weights, ""
+
+    def _note(self, reason: str | None) -> None:
+        if reason == self._reason:
+            return
+        self._reason = reason
+        if reason is None:
+            self.log(f"queue {self.cfg.name}: predictor model: weights valid, model applies")
+        else:
+            self.log(f"queue {self.cfg.name}: predictor model: default applies ({reason})")
+
+
+def weights_path(home: Path, queue_name: str) -> Path:
+    """The queue's weights file, in the state directory (the trainer its one writer)."""
+    return Path(home) / f"queue-{queue_name}-weights.bin"
+
