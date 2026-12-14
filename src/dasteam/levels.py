@@ -26,8 +26,9 @@ EFFORTS = ("low", "medium", "high", "xhigh", "max")
 DEFAULT_LEVELS: dict[int, tuple[str, ...]] = {
     8: ("fable",),
     7: ("astra",),
-    6: ("opus", "neon", "kimi"),
-    5: ("sonnet", "terra"),
+    6: ("opus", "neon"),
+    5: ("kimi", "sol"),
+    4: ("sonnet", "terra"),
 }
 
 _LEVEL_RE = re.compile(r"[Ll](\d{1,2})")

@@ -61,7 +61,7 @@ class TestFreeLevels(unittest.TestCase):
         self.assertEqual(self.store.get_session(session_id="h-sid")["status"], "coding")
         self.assertEqual(self.store.active_listeners(session_id="h-sid"), [])
         rc, _, err = self.msg("status", "--free", "L9=1", "idle")
-        self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: 'L9' is no level: the levels are L8, L7, L6, L5"))
+        self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: 'L9' is no level: the levels are L8, L7, L6, L5, L4"))
         rc, _, err = self.msg("status", "--free", "six", "idle")
         self.assertEqual((rc, err.strip()), (EX_USAGE, f"msg: --free 'six': expected levels, {FORM}"))
         rc, out, err = self.msg("status", "--free", "0", "busy")
