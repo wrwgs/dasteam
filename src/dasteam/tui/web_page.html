@@ -114,12 +114,6 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wtag { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 5px; vertical-align: baseline; white-space: nowrap; }
 .workersbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--hover) 55%, transparent); }
 .workersbar[hidden] { display: none; }
-.modelbar { padding: 4px 12px; border-bottom: 1px solid var(--line); font-size: 12px; }
-.modelbar[hidden] { display: none; }
-.modelbar .mhead { cursor: pointer; }
-.modelbar table { border-collapse: collapse; margin-top: 4px; }
-.modelbar th, .modelbar td { padding: 1px 8px 1px 0; text-align: right; white-space: nowrap; }
-.modelbar th:first-child, .modelbar td:first-child { text-align: left; }
 .wchip { display: inline-flex; gap: 5px; align-items: baseline; font-family: var(--mono); font-size: 11px; color: var(--text); background: var(--chip); border-radius: 5px; padding: 1px 6px; }
 .wchip .wn { color: var(--accent); font-weight: 600; }
 .wchip .wbp { color: var(--yellow); }
@@ -229,6 +223,63 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .modelchip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
   padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .modelchip[hidden] { display: none; }
+/* Where the chip is shown is decided here, once: on a wide page it is the first line of the Queue section, above
+   the workers bar (the modelrow); on a narrow page (the 760px breakpoint below) it stays in the header. */
+header .modelchip { display: none; }
+.modelrow { padding: 5px 12px; border-bottom: 1px solid var(--line); }
+.modelrow[hidden] { display: none; }
+.modelchip.on { border-color: var(--accent); }
+/* The model's state: shadowing, active, not ready, off (the chip's dot and the card's badge). */
+.st-shadowing { --st: var(--yellow); } .st-active { --st: var(--green); } .st-not-ready { --st: var(--red); } .st-off { --st: var(--faint); }
+.modelchip .mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--st, var(--faint)); }
+/* How well a high estimate holds: near the 90% target, a little low, too low, more than needed. */
+.v-good { --v: var(--green); } .v-fair { --v: var(--yellow); } .v-poor { --v: var(--red); } .v-over { --v: var(--rest); } .v-none { --v: var(--faint); }
+/* The Model card: the learned model's status for a user, opened from the header chip. */
+#modelcard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(760px, calc(100vw - 32px));
+  max-height: calc(100vh - 80px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 32px rgb(0 0 0 / .22); padding-bottom: 8px; }
+body[data-popup="model"] #modelcard { display: block; }
+/* A click outside the card closes it on a wide page too (the backdrop's click closes any popup). */
+body[data-popup="model"] #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .18); }
+#modelcard .mchead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+  background: var(--panel); border-bottom: 1px solid var(--line); }
+#modelcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
+#modelcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
+#modelcard .msec { padding: 10px 14px 2px; }
+#modelcard h3 { margin: 0 0 6px; font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
+#modelcard .mstate { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
+.mbadge { border-radius: 4px; padding: 1px 7px; font-size: 11.5px; font-weight: 700; letter-spacing: .4px; color: var(--panel); background: var(--st); }
+#modelcard .mctl { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 12px; }
+.mwin { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.mwin button { border: 0; background: var(--panel); color: var(--text); font: inherit; font-size: 12px; padding: 2px 10px; cursor: pointer; }
+.mwin button.on { background: var(--chip); color: var(--accent); font-weight: 600; }
+.mwin button:disabled { color: var(--faint); cursor: default; }
+.mlink { border: 0; background: none; color: var(--accent); font: inherit; font-size: 12px; cursor: pointer; padding: 4px 0 0; }
+table.mtab { border-collapse: collapse; width: 100%; margin-top: 6px; }
+table.mtab caption { text-align: left; font-weight: 600; font-size: 12px; padding: 6px 0 0; }
+table.mtab th { padding: 2px 10px 2px 0; text-align: left; font-size: 11px; font-weight: 600; color: var(--muted); white-space: nowrap; }
+table.mtab td { padding: 5px 10px 0 0; white-space: nowrap; vertical-align: middle; }
+table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted); white-space: normal; border-bottom: 1px solid var(--line); }
+.hbar { position: relative; display: inline-block; width: 84px; height: 8px; margin-right: 6px; border-radius: 4px; background: var(--free); vertical-align: middle; }
+.hbar > span { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 4px; background: var(--v); }
+.hbar > i { position: absolute; left: 90%; top: -3px; bottom: -3px; width: 2px; background: var(--text); }
+.hpct { font-family: var(--mono); }
+.vword { margin-left: 4px; font-size: 11.5px; color: var(--v); }
+.v-over .vword { color: var(--muted); }
+.mtrend { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 12px; align-items: center; }
+.mtrend svg { width: 100%; max-width: 420px; height: 36px; display: block; }
+.mtrend .maxis { grid-column: 2; display: flex; justify-content: space-between; max-width: 420px; font-size: 10.5px; color: var(--faint); }
+.mkey { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+.mkey svg { vertical-align: middle; margin-right: 4px; }
+#modelcard .mlines div { margin: 1px 0; }
+#modelcard details { margin: 10px 14px 0; }
+#modelcard details summary { cursor: pointer; color: var(--muted); font-size: 12px; }
+#modelcard .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 12px; margin: 6px 0; font-size: 12px; }
+#modelcard .kv dt { color: var(--faint); } #modelcard .kv dd { margin: 0; overflow-wrap: anywhere; }
+#modelcard .mexactbox { overflow-x: auto; }
+#modelcard table.mexact { border-collapse: collapse; font-size: 11.5px; font-family: var(--mono); }
+#modelcard table.mexact th, #modelcard table.mexact td { padding: 1px 8px 1px 0; text-align: right; white-space: nowrap; }
+#modelcard table.mexact th:first-child, #modelcard table.mexact td:first-child { text-align: left; }
 .filterbtn .fbadge:empty, .mobpill .pilln:empty { display: none; }
 #mail { position: fixed; z-index: 4; top: 64px; right: 16px; width: min(820px, calc(100vw - 32px)); height: calc(100vh - 80px);
   display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
@@ -306,7 +357,22 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
     border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 10px;
     font: inherit; cursor: pointer; }
   .queuebtn[hidden] { display: none; }
+  header .modelchip:not([hidden]) { display: inline-block; }
+  .modelrow { display: none; }
   .modelchip { order: 5; min-height: 48px; padding: 6px 12px; border-radius: 10px; font-size: 13px; }
+  body[data-popup="model"] #modelcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
+    max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    -webkit-overflow-scrolling: touch; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); font-size: 15px; }
+  #modelcard .mchead { padding: 12px 14px; }
+  #modelcard .mchead h2 { font-size: 15px; }
+  #modelcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
+  #modelcard h3 { font-size: 12.5px; }
+  .mwin button { font-size: 14.5px; padding: 6px 14px; }
+  .mlink, #modelcard .mctl { font-size: 14px; }
+  table.mtab th { font-size: 12px; white-space: normal; }
+  table.mtab tr.mread td { font-size: 13.5px; }
+  .hbar { width: 48px; }
+  #modelcard details summary, #modelcard .kv { font-size: 14px; }
   .queuebtn.on, .queuebtn:active { border-color: var(--accent); }
   .queuebtn .label { font-size: 11.5px; color: var(--accent); text-transform: uppercase; letter-spacing: .5px; font-weight: 650; }
   .queuebtn .value { font-family: var(--mono); font-size: 15px; white-space: nowrap; }
@@ -496,7 +562,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
   <div class="metric metric-cpu"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
-  <button type="button" class="modelchip" id="modelchip" hidden></button>
+  <button type="button" class="modelchip" id="modelchip" data-open-popup="model" hidden></button>
   <div class="metric metric-mem"><span class="label">Memory</span><span class="value" id="mem">–</span><div class="bar" id="membar"></div><div class="legend" id="memlegend"></div></div>
   <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
@@ -537,24 +603,29 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
     <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="tasks"></div></section>
   </div>
   <div class="col" id="area-right">
-    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="workersbar" id="qworkers" hidden></div><div class="modelbar" id="qmodel" hidden></div><div class="body" id="jobs"></div></section>
+    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></section>
     <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="alerts"></div></section>
     <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="messages"></div></section>
   </div>
 </main>
 </div>
 <div id="area-hidden" hidden></div>
+<aside id="modelcard" aria-label="the model's status">
+  <div class="mchead"><h2>Model</h2><button type="button" class="x" id="modelclose" title="close (Esc)">×</button></div>
+  <div id="modelbody"></div>
+</aside>
 <div id="card"></div>
 <script>
 "use strict";
 const HIST = 180;
 let LIST_MAX = 20;  // messages shown, after filtering: [web] list_max
 const more = n => n > 0 ? el("div", { class: "more faint", text: `+${n} more` }) : null;
-const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0, modelOpen: false };
+const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
+  modelWin: "hour", modelMachines: false, modelDetails: false };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
-  const sig = JSON.stringify([data, ui.topic, ui.query, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion, ui.modelOpen, narrowLayout()]);
+  const sig = JSON.stringify([data, ui.topic, ui.query, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion, narrowLayout()]);
   if (memo[name] === sig) return;
   memo[name] = sig; fn();
 }
@@ -653,61 +724,147 @@ const rosterInTopic = r => !ui.topic || (r.topics || []).includes(ui.topic);
 function replace(id, ...nodes) { document.getElementById(id).replaceChildren(...nodes.flat().filter(n => n != null)); }
 function setText(id, t) { document.getElementById(id).textContent = t; }
 
-// The learned model beside the default predictor, scored from the shadow log: per metric (the
-// peak memory over the run, CPU, remaining time) the median absolute error and the share of
-// outcomes at or below the high prediction (the model's 0.9 quantile), model | default, over the
-// last hour and day, for all machines and each one.
+// The learned model, for a user: the header chip (state and how often the model's high estimate
+// holds) opens the Model card. The words, the verdicts and the tables come from the snapshot's
+// `queue.model.panel` (`model_status.panel`, the same as `queue predictor` prints); this draws them.
 const MODEL_METRICS = [["peak", "peak memory", v => v.toFixed(2) + "G"], ["cpu", "CPU", v => v.toFixed(2) + "c"],
   ["rem", "remaining", v => v.toFixed(0) + "s"]];
 const narrowQuery = window.matchMedia ? window.matchMedia("(max-width: 760px)") : null;
 const narrowLayout = () => Boolean(narrowQuery && narrowQuery.matches);
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", () => { if (snap) render(); });
 const modelPct = v => (100 * v).toFixed(0) + "%";
-// The per-window figures of the line: "<window>: <n> runs · <metric> <median>|<median> ≤hi <cov>|<cov> · ...".
-function modelHead(acc) {
-  return ["hour", "day"].map(w => acc[w] && acc[w].all
-    ? `${w}: ${acc[w].all.n} runs · ` + MODEL_METRICS.map(([k, n, f]) =>
-        `${n} ${f(acc[w].all.model[k].median)}|${f(acc[w].all.default[k].median)} ≤hi ${modelPct(acc[w].all.model[k].cov)}|${modelPct(acc[w].all.default[k].cov)}`).join(" · ")
-    : null).filter(x => x).join("  ·  ");
+const SVGNS = "http://www.w3.org/2000/svg";
+function svgEl(tag, attrs) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+  return e;
 }
-// The header chip: the coverage of the high prediction (model|default) over all machines in the last
-// hour (the day when there is no hour yet); compact: the model's alone, for the narrow header.
-function modelChip(acc, compact) {
-  const w = ["hour", "day"].find(x => acc && acc[x] && acc[x].all);
-  if (!w) return null;
-  const a = acc[w].all, tag = w === "hour" ? "" : ` (${w})`;
-  const cov = (side, k) => modelPct(a[side][k].cov);
-  return compact ? `model${tag} ≤hi ${["peak", "cpu", "rem"].map(k => cov("model", k).slice(0, -1)).join("|")}%`
-    : `model${tag}: peak ≤hi ${cov("model", "peak")}|${cov("default", "peak")} · cpu ${cov("model", "cpu")}|${cov("default", "cpu")} · left ${cov("model", "rem")}|${cov("default", "rem")}`;
+// A share as a bar against the 90% target (the marker), coloured by its verdict, with its words.
+function holdBar(c) {
+  return el("span", { class: "v-" + c.verdict, title: `${c.pct}: ${c.word} (target 90%)` },
+    el("span", { class: "hbar" }, el("span", { style: `width:${c.share == null ? 0 : (100 * c.share).toFixed(1)}%` }), el("i")),
+    el("span", { class: "hpct", text: c.pct }), el("span", { class: "vword", text: c.word }));
 }
-function renderModel(s) {
-  const m = s.queue.model, box = document.getElementById("qmodel"), chip = document.getElementById("modelchip");
-  box.hidden = !(m && m.accuracy);
-  chip.hidden = box.hidden || !modelChip(m.accuracy);
-  if (box.hidden) return replace("qmodel");
-  const acc = m.accuracy, pct = modelPct;
-  const weights = m.steps != null ? `${m.steps.toLocaleString("en-US")} steps, written ${age(s.t - m.written_at)} ago` : (m.reason || "no weights");
-  const head = modelHead(acc);
-  if (!chip.hidden) {
-    chip.textContent = modelChip(acc, narrowLayout());
-    chip.title = `model (${m.per_machine ? "per machine" : "machine-generic"}; ${weights}); predictor in force: ${m.predictor} · ${head}\nmodel | default; ≤hi: share of outcomes at or below the high prediction. Click for the queue's model line.`;
+function accuracyTable(g, caption) {
+  const head = el("tr", {}, el("th", {}), el("th", { text: "Typical error: model" }), el("th", { text: "default" }),
+    el("th", { text: "High estimate holds: model" }), el("th", { text: "default" }));
+  const rows = g.rows.flatMap(r => [
+    el("tr", { class: "mrow" }, el("td", { text: r.label }), el("td", { class: "num", text: r.model.error }),
+      el("td", { class: "num", text: r.default.error }), el("td", {}, holdBar(r.model)), el("td", {}, holdBar(r.default))),
+    el("tr", { class: "mread" }, el("td", { colspan: "5", text: r.reading }))]);
+  return el("table", { class: "mtab" }, caption ? el("caption", { text: caption }) : null, head, ...rows);
+}
+// A trend line over the last 24 hours: the values (0..1, or 0..max) as an SVG path, gaps where an
+// hour has none; `dashed` for the default's line; the target as a dotted line.
+function trendPath(values, top, cls, dashed) {
+  const w = 240, h = 36, n = values.length;
+  let d = "";
+  values.forEach((v, i) => {
+    if (v == null) return;
+    const x = (n > 1 ? i / (n - 1) : 0.5) * w, y = h - 2 - Math.min(1, v / top) * (h - 4);
+    d += (i > 0 && values[i - 1] != null ? "L" : "M") + x.toFixed(1) + " " + y.toFixed(1) + (i + 1 < n && values[i + 1] != null ? " " : " h0.01 ");
+  });
+  return svgEl("path", { d: d.trim() || "M0 0", fill: "none", style: `stroke:var(--${cls})`, "stroke-width": "1.6",
+    "stroke-linecap": "round", "stroke-linejoin": "round", "vector-effect": "non-scaling-stroke",
+    ...(dashed ? { "stroke-dasharray": "4 3" } : {}) });
+}
+function trendSvg(lines, top, target) {
+  const svg = svgEl("svg", { viewBox: "0 0 240 36", preserveAspectRatio: "none", role: "img" });
+  if (target != null) {
+    const y = (36 - 2 - (target / top) * 32).toFixed(1);
+    svg.append(svgEl("line", { x1: "0", x2: "240", y1: y, y2: y, style: "stroke:var(--faint)", "stroke-width": "1",
+      "stroke-dasharray": "1 3", "vector-effect": "non-scaling-stroke" }));
   }
-  const kids = [el("div", { class: "mhead", onclick: () => { ui.modelOpen = !ui.modelOpen; render(); },
-    title: "model | default: median absolute error; ≤hi: share of outcomes at or below the high prediction (should be near 90% for the model). Click for each machine.",
-    text: `${ui.modelOpen ? "▾" : "▸"} model (${m.per_machine ? "per machine" : "machine-generic"}; ${weights}); predictor in force: ${m.predictor} · ${head}` })];
-  if (ui.modelOpen) {
-    const rows = [el("tr", {}, el("th", { text: "machine" }), el("th", { text: "window" }), el("th", { text: "runs" }),
-      ...MODEL_METRICS.flatMap(([, n]) => [el("th", { text: `${n} error` }), el("th", { text: "≤hi" })]))];
+  for (const [values, cls, dashed] of lines) svg.append(trendPath(values, top, cls, dashed));
+  return svg;
+}
+const keySwatch = (cls, dash) => { const s = svgEl("svg", { width: "18", height: "6" }); s.append(svgEl("line", { x1: "0", x2: "18", y1: "3", y2: "3",
+  style: `stroke:var(--${cls})`, "stroke-width": "2", ...(dash ? { "stroke-dasharray": dash } : {}) })); return s; };
+function renderModelChip(s) {
+  // One chip in two places; CSS shows the header's on a narrow page and the Queue section's on a wide one.
+  const m = s.queue.model, p = m && m.panel, chip = document.getElementById("modelchip"), row = document.getElementById("modelrow"),
+    wide = document.getElementById("modelchipq");
+  chip.hidden = row.hidden = !(p && p.chip);
+  if (chip.hidden) return;
+  for (const [c, text] of [[chip, p.chip.compact], [wide, p.chip.text]]) {
+    c.className = "modelchip st-" + p.state + (activePopup === "model" ? " on" : "");
+    c.replaceChildren(el("span", { class: "mdot" }), text);
+    c.title = p.chip.title;
+  }
+}
+function renderModelCard(s) {
+  const m = s.queue.model, p = m && m.panel;
+  if (activePopup !== "model") return replace("modelbody");
+  if (!p) return replace("modelbody", el("div", { class: "msec muted", text: "No model status yet: the dispatcher has not reported its predictor." }));
+  const kids = [el("div", { class: "msec mstate st-" + p.state }, el("span", { class: "mbadge", text: p.badge }),
+    el("span", { text: p.sentence }), p.since_text ? el("span", { class: "muted", text: p.since_text }) : null)];
+  // Accuracy: the chosen window, all machines, each machine behind one control.
+  const win = p.windows[ui.modelWin] ? ui.modelWin : Object.keys(p.windows)[0];
+  const acc = el("div", { class: "msec" }, el("h3", { text: "How accurate" }));
+  if (!win) acc.append(el("div", { class: "muted", text: "No runs scored in the last day." }));
+  else {
+    const w = p.windows[win];
+    acc.append(el("div", { class: "mctl" },
+      el("span", { class: "mwin" }, ...["hour", "day"].map(k => el("button", { type: "button", class: k === win ? "on" : null,
+        disabled: p.windows[k] ? null : "disabled", text: k === "hour" ? "Last hour" : "Last day",
+        onclick: () => { ui.modelWin = k; render(); } }))),
+      el("span", { class: "muted", text: `${w.n.toLocaleString("en-US")} runs scored · high estimate holds: the share of runs whose real value stayed at or below it (target 90%)` })));
+    acc.append(accuracyTable(w.groups[0]));
+    if (w.groups.length > 1) {
+      acc.append(el("button", { type: "button", class: "mlink", text: (ui.modelMachines ? "▾" : "▸") + " By machine",
+        onclick: () => { ui.modelMachines = !ui.modelMachines; render(); } }));
+      if (ui.modelMachines) for (const g of w.groups.slice(1)) acc.append(accuracyTable(g, `${g.name} (${g.n.toLocaleString("en-US")} runs)`));
+    }
+  }
+  kids.push(acc);
+  // How it develops: the model's share by hour (solid), the default's (dashed), the target (dotted).
+  const tr = p.trend;
+  if (tr && tr.n.some(n => n > 0)) {
+    kids.push(el("div", { class: "msec" }, el("h3", { text: "How it develops (last 24 hours, by hour)" }),
+      el("div", { class: "mtrend" }, ...tr.rows.flatMap(r => [el("span", { text: r.label }),
+        trendSvg([[r.default, "muted", true], [r.model, "accent", false]], 1, p.target)]),
+        el("div", { class: "maxis" }, el("span", { text: "24 h ago" }), el("span", { text: "now" }))),
+      el("div", { class: "mkey" }, el("span", {}, keySwatch("accent"), "model"), el("span", {}, keySwatch("muted", "4 3"), "default"),
+        el("span", {}, keySwatch("faint", "1 3"), "target 90%"), el("span", { text: "share of runs within the high estimate" }))));
+  }
+  // Training: what the model learned from, and how recent it is.
+  const t = p.training;
+  if (t) {
+    const per = Object.entries(t.by_machine || {});
+    const sec = el("div", { class: "msec" }, el("h3", { text: "Training" }),
+      el("div", { class: "mlines" }, ...t.lines.map(x => el("div", { text: x })),
+        per.length ? el("div", { class: "muted", text: "Runs per machine: " + per.map(([k, n]) => `${k} ${n.toLocaleString("en-US")}`).join(" · ") }) : null));
+    const loss = t.loss || [], top = Math.max(1e-9, ...loss.filter(v => v != null));
+    if (loss.filter(v => v != null).length > 1) {
+      sec.append(el("div", { class: "mtrend" }, el("span", { text: "Training loss" }), trendSvg([[loss, "cyan", false]], top * 1.05, null),
+        el("div", { class: "maxis" }, el("span", { text: "24 h ago" }), el("span", { text: "lower is better · now" }))));
+    }
+    kids.push(sec);
+  }
+  // For developers: the exact figures.
+  const details = el("details", { ontoggle: e => { ui.modelDetails = e.target.open; } }, el("summary", { text: "For developers" }),
+    el("dl", { class: "kv" }, ...p.details.flatMap(([k, v]) => [el("dt", { text: k }), el("dd", { text: v })])));
+  if (ui.modelDetails) details.open = true;
+  if (m.accuracy) {
+    // Exact figures: per machine and window, for each metric the model's and the default's median
+    // and mean absolute error and the share within the high estimate, each in its own cell.
+    const sides = [["model", "Model"], ["default", "Default"]];
+    const rows = [el("tr", {}, el("th", { text: "Machine" }), el("th", { text: "Window" }), el("th", { text: "Runs" }), el("th", { text: "Metric" }),
+      ...sides.flatMap(([, n]) => [el("th", { text: `${n} median error` }), el("th", { text: `${n} mean error` }), el("th", { text: `${n} within high` })]))];
     for (const w of ["hour", "day"]) {
-      for (const [g, r] of Object.entries(acc[w] || {})) {
-        rows.push(el("tr", {}, el("td", { text: g }), el("td", { text: w }), el("td", { text: String(r.n) }),
-          ...MODEL_METRICS.flatMap(([k, , f]) => [el("td", { text: `${f(r.model[k].median)} | ${f(r.default[k].median)}` }),
-            el("td", { text: `${pct(r.model[k].cov)} | ${pct(r.default[k].cov)}` })])));
+      for (const [g, r] of Object.entries(m.accuracy[w] || {})) {
+        for (const [k, n, f] of MODEL_METRICS) {
+          rows.push(el("tr", {}, el("td", { text: g }), el("td", { text: w }), el("td", { text: String(r.n) }), el("td", { text: n }),
+            ...sides.flatMap(([side]) => [el("td", { text: f(r[side][k].median) }), el("td", { text: f(r[side][k].mean) }),
+              el("td", { text: modelPct(r[side][k].cov) })])));
+        }
       }
     }
-    kids.push(el("table", {}, ...rows));
+    details.append(el("div", { class: "muted", text: "Exact figures from the shadow log (model and default predictions next to each run's outcome)" }),
+      el("div", { class: "mexactbox" }, el("table", { class: "mexact" }, ...rows)));
   }
-  replace("qmodel", ...kids);
+  kids.push(details);
+  replace("modelbody", ...kids);
 }
 
 // Hover cards (desktop) / tap cards (touch). An entry built with `card: [key, fn]` shows fn()'s
@@ -810,7 +967,7 @@ function renderFilters(s) {
   setText("filterbadge", ui.topic ? ui.topic : (ui.query ? "1" : ""));
   document.getElementById("filterclear").hidden = !active;
 }
-let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | null
+let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | null
 function setPopup(kind) {
   activePopup = kind;
   document.body.dataset.popup = kind || "";
@@ -820,18 +977,13 @@ function setPopup(kind) {
     b.classList.toggle("on", k === "filter" ? (Boolean(ui.topic || ui.query) || kind === "filter") : kind === k);
   }
   if (kind && mail.open) setMailOpen(false);
+  if (snap) render();  // the Model card draws only while open
 }
 for (const b of document.querySelectorAll("[data-open-popup]")) {
   b.addEventListener("click", () => { const k = b.dataset.openPopup; setPopup(activePopup === k ? null : k); });
 }
-// The header's model chip: open the queue's model line (the Queue popup on a narrow page).
-document.getElementById("modelchip").addEventListener("click", () => {
-  ui.modelOpen = true;
-  if (mail.open) setMailOpen(false);
-  if (narrowLayout()) setPopup("queue");
-  render();
-  document.getElementById("qmodel").scrollIntoView({ block: "center" });
-});
+// The header's model chip opens the Model card (a popup, `data-open-popup`); its × closes it.
+document.getElementById("modelclose").addEventListener("click", () => setPopup(null));
 for (const b of document.querySelectorAll(".sheet-close")) {
   b.addEventListener("click", () => setPopup(null));
 }
@@ -851,7 +1003,7 @@ function cycleTheme() {
 }
 
 const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"], low: ["▽", "low priority"] };
-// One compact row per job: CPU, memory, age, priority, the shard bar (done | running | rest)
+// One compact row per job: CPU, memory, age, priority, the shard bar (done, running, rest)
 // with the running count beside it and done/total under it, who, label.
 function jobWorkerBadge(j) {
   const entries = Object.entries(j.workers || {});
@@ -913,7 +1065,6 @@ function renderJobs(s) {
   } else {
     replace("qworkers");
   }
-  renderModel(s);
   if (!jobs.length) return replace("jobs", el("div", { class: "empty", text: "no active jobs" }));
   const rows = [];
   for (const j of jobs) {
@@ -1492,6 +1643,10 @@ function render() {
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
   section("mail", [s.mail, mail.open, mail.team, mail.seen], () => renderMail(s));
+  const mp = s.queue.model && s.queue.model.panel;
+  section("modelchip", [mp && mp.chip, mp && mp.state, activePopup === "model"], () => renderModelChip(s));
+  section("model", [mp, s.queue.model && s.queue.model.accuracy, activePopup === "model", ui.modelWin, ui.modelMachines,
+    ui.modelDetails], () => renderModelCard(s));
   followCard();
 }
 

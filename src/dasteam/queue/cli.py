@@ -26,7 +26,9 @@ from .graph import QueueGraph, discover_queue_file
 from .manifest import load_manifest_data, normalize_cmd_tokens, single_shard_manifest, validate_manifest
 from .eventlog import shadow_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
+from .model_status import panel, text_lines
 from .shadow import ShadowScore, accuracy_lines
+from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
 from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines, shard_specs
@@ -813,7 +815,11 @@ def build_parser() -> StrictQueueParser:
     phi.add_argument("--limit", type=int, default=20)
 
     # predictor / train-serve
-    sub.add_parser("predictor", help="the queue's predictor in force, and what it predicts for the running shards")
+    ppr = sub.add_parser("predictor", help="the model's status (state, accuracy against the default, training) "
+                                           "and what the predictor in force predicts for the running shards")
+    ppr.add_argument("--window", choices=("hour", "day"), default="hour", help="the accuracy's window (default: hour)")
+    ppr.add_argument("--machines", action="store_true", help="the accuracy for each machine too")
+    ppr.add_argument("--details", action="store_true", help="the exact figures, for developers")
     pts = sub.add_parser("train-serve", help="run the queue's model trainer (needs the extra dasteam[train])")
     pts.add_argument("--interval", type=float, default=10.0, help="seconds between looks for finished runs")
     pti = sub.add_parser("train-init", help="train the queue's model afresh on its logs and write the weights "
@@ -824,6 +830,18 @@ def build_parser() -> StrictQueueParser:
     pti.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
     pti.add_argument("--include-unmatched", action="store_true",
                      help="also learn from runs that started before the event log (with no neighbours)")
+    pte = sub.add_parser("train-eval", help="score a training setting on the most recent runs of the queue's logs, "
+                                            "read-only (needs the extra dasteam[train])")
+    pte.add_argument("--half-life", type=float, default=None,
+                     help="hours in which a run's weight halves (default: the queue's train_half_life_h; 0: none)")
+    pte.add_argument("--replay", type=int, default=None,
+                     help="older runs replayed per online step (default: the queue's train_replay; 0: none)")
+    pte.add_argument("--holdout", type=float, default=0.2, help="most recent fraction of runs scored (default: 0.2)")
+    pte.add_argument("--epochs", type=int, default=3, help="train-init passes (default: 3)")
+    pte.add_argument("--batch", type=int, default=32, help="train-init runs per step (default: 32)")
+    pte.add_argument("--shuffle", type=int, default=4096, help="train-init shuffle buffer (default: 4096)")
+    pte.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
+    pte.add_argument("--seed", type=int, default=0, help="seed of the model, the shuffle and the replay (default: 0)")
 
     # The global options work after the subcommand too (`queue show ID --json`).
     for action in p._actions:
@@ -1282,19 +1300,25 @@ def run_cli(argv: list[str] | None = None) -> int:
                                       config.queue_local_name)
             finally:
                 switch.close()
-            accuracy = ShadowScore(shadow_log_path(config.logs_dir, queue_name)).summary(now)
+            training = read_status(status_path(config.home, queue_name))
+            score = ShadowScore(shadow_log_path(config.logs_dir, queue_name))
+            accuracy = score.summary(now, born=(training or {}).get("born"))
+            status_panel = panel(info, accuracy, score.hourly(), training, score.live_since(), now, config.timezone)
             mode = "per machine" if qcfg.predictor_per_machine else "machine-generic"
             weights = (f"{info['steps']} steps, written {fmt_age(max(0.0, now - info['written_at']))} ago"
                        if "steps" in info else info.get("reason", ""))
             if args.json:
                 print(json.dumps({"queue": queue_name, "predictor": status, "model": info, "accuracy": accuracy,
-                                  "running": rows}, indent=2))
+                                  "training": training, "panel": status_panel, "running": rows}, indent=2))
             else:
                 print(f"queue {queue_name}: predictor {status}")
-                if any(accuracy.values()) or qcfg.predictor_shadow:
-                    print(f"  model ({mode}; {weights}) against the default, from the shadow log: "
+                if any(accuracy.values()) or qcfg.predictor_shadow or training:
+                    for line in text_lines(status_panel, window=args.window, machines=args.machines):
+                        print(f"  {line}")
+                if args.details and any(accuracy.values()):
+                    print(f"  details: model ({mode}; {weights}) against the default, from the shadow log: "
                           f"model|default median absolute error, share at or below the high prediction")
-                    for line in accuracy_lines(accuracy) or ["nothing scored in the last day"]:
+                    for line in accuracy_lines(accuracy):
                         print(f"    {line}")
                 for r in rows:
                     print(f"  {r['job']}/{r['shard']} on {r['machine']} at {r['elapsed_s']:.0f}s: "
@@ -1303,8 +1327,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                           f"peak {r['peak_gib']:.2f}-{r['peak_hi_gib']:.2f}G")
             return 0
 
-        if args.cmd in ("train-serve", "train-init"):
+        if args.cmd in ("train-serve", "train-init", "train-eval"):
             try:  # imports PyTorch: only here
+                from ..train.holdout import run_train_eval
                 from ..train.init import run_train_init
                 from ..train.serve import run_train_serve
             except ImportError as e:
@@ -1312,6 +1337,13 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return EX_UNAVAILABLE
             if args.cmd == "train-serve":
                 return run_train_serve(config.home, config.logs_dir, qcfg, interval_s=args.interval)
+            if args.cmd == "train-eval":
+                return run_train_eval(
+                    config.logs_dir, queue_name, config.queue_local_name, qcfg,
+                    half_life_h=qcfg.train_half_life_h if args.half_life is None else args.half_life,
+                    replay=qcfg.train_replay if args.replay is None else args.replay, holdout=args.holdout,
+                    epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr, seed=args.seed,
+                    as_json=bool(args.json))
             return run_train_init(config.home, config.logs_dir, queue_name, config.queue_local_name, qcfg,
                                   epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
                                   include_unmatched=args.include_unmatched)

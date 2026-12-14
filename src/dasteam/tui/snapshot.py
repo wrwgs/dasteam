@@ -16,7 +16,9 @@ from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
 from ..queue import blocked
 from ..queue.eventlog import shadow_log_path
 from ..queue.scheduler import effective_prio
+from ..queue.model_status import panel
 from ..queue.shadow import ShadowScore
+from ..queue.train_status import StatusReader, status_path
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import fmt_ts, now_ts
@@ -71,20 +73,32 @@ def _add_delivered(acc: dict[str, Any] | None, last_tick: dict[str, Any], now: f
             "rated_s": acc["rated_s"] + rated, "unrated_s": acc["unrated_s"] + unrated}
 
 
-# The shadow log's scores of each queue, kept between snapshots of a long-running view (the
-# dashboard, `dasteam top`) so a refresh reads only what was appended (see `ShadowScore`).
+# The shadow log's scores and the trainer's status of each queue, kept between snapshots of a
+# long-running view (the dashboard, `dasteam top`) so a refresh reads only what was appended to
+# the log (see `ShadowScore`) and the status file only when it changed (`StatusReader`).
 _SCORES: dict[str, ShadowScore] = {}
+_STATUS: dict[str, StatusReader] = {}
 
 
-def model_accuracy(config: DasteamConfig, queue_name: str, now: float) -> dict[str, Any] | None:
-    """The model's accuracy from the queue's shadow log (`shadow.summarize`), None while it has
-    scored nothing in the last day."""
+def model_status(config: DasteamConfig, queue_name: str, model: dict[str, Any], now: float) -> dict[str, Any]:
+    """The predictor's info `model` (from the dispatcher's last tick) with the model's accuracy
+    from the queue's shadow log (`accuracy`: `shadow.summarize`, None while it has scored nothing
+    in the last day; `hourly`: `shadow.hourly`), the trainer's status file (`training`, None
+    without one) and the panel in plain words (`panel`: `model_status.panel`)."""
     path = shadow_log_path(config.logs_dir, queue_name)
     score = _SCORES.get(str(path))
     if score is None:
         score = _SCORES[str(path)] = ShadowScore(path)
-    summary = score.summary(now)
-    return summary if any(summary.values()) else None
+    spath = status_path(config.home, queue_name)
+    reader = _STATUS.get(str(spath))
+    if reader is None:
+        reader = _STATUS[str(spath)] = StatusReader(spath)
+    training = reader()
+    summary = score.summary(now, born=(training or {}).get("born"))
+    out = {**model, "accuracy": summary if any(summary.values()) else None, "hourly": score.hourly(),
+           "training": training}
+    out["panel"] = panel(model, summary, score.hourly(), training, score.live_since(), now, config.timezone)
+    return out
 
 
 def mem_used_gib(m: HostMetrics) -> float:
@@ -280,7 +294,7 @@ def collect(
         except Exception:
             pass
     if model is not None:
-        model["accuracy"] = model_accuracy(config, queue_name or "default", now)
+        model = model_status(config, queue_name or "default", model, now)
     # Local servers as reported by every container's guards (listeners and the dispatcher).
     try:
         local_gib = sum(

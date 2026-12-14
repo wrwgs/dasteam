@@ -164,37 +164,138 @@ assert.equal(badge({...job, local_name: null}).text, "@moderato×50+loc×47");
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
-    def test_model_chip_in_the_header(self) -> None:
-        # The chip is in the sticky header (before the sections, so always in view), hidden until
-        # a snapshot has an accuracy block, and its click handler opens the queue's model line.
+    def test_model_chip_opens_the_model_card(self) -> None:
+        # The chip is hidden until a snapshot has scores and opens the Model card as a popup (its own
+        # sheet on a narrow page); the queue no longer carries the developer's model line. Its place is
+        # decided by CSS alone: the first line of the Queue section on a wide page (see
+        # test_model_chip_placement), the sticky header on a narrow one.
         html = (Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html").read_text()
         header = html[html.index("<header>"):html.index("</header>")]
-        self.assertIn('<button type="button" class="modelchip" id="modelchip" hidden></button>', header)
-        self.assertIn('getElementById("modelchip").addEventListener("click"', html)
+        self.assertIn('<button type="button" class="modelchip" id="modelchip" data-open-popup="model" hidden></button>', header)
+        self.assertIn('<aside id="modelcard" aria-label="the model\'s status">', html)
+        for part in ('id="modelbody"', 'id="modelclose"', 'body[data-popup="model"] #modelcard { display: block; }',
+                     'body[data-popup="model"] #backdrop.on { display: block;',  # a click outside closes it
+                     ".v-good { --v: var(--green); }", ".v-over { --v: var(--rest); }", ".st-shadowing { --st: var(--yellow); }",
+                     'section("model", [mp,', "function renderModelCard(s)", "function renderModelChip(s)"):
+            self.assertIn(part, html)
+        self.assertNotIn('id="qmodel"', html)
+
+    def test_model_chip_placement(self) -> None:
+        # On a wide page the chip is the first line of the Queue section, above the workers bar (the
+        # machine load), and the header's chip is not shown; on a narrow page (<= 760px) the header's
+        # chip is shown and the Queue section's is not. A wide page shows exactly one chip.
+        html = (Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html").read_text()
+        queue = html[html.index('<section id="sec-queue">'):html.index("</section>", html.index('<section id="sec-queue">'))]
+        self.assertLess(queue.index('id="modelchipq"'), queue.index('id="qworkers"'))
+        self.assertLess(queue.index("</h2>"), queue.index('id="modelrow"'))
+        self.assertIn('data-open-popup="model"', queue[queue.index('id="modelchipq"') - 80:queue.index('id="qworkers"')])
+        self.assertIn('id="modelchip" data-open-popup="model" hidden', html[html.index("<header>"):html.index("</header>")])
+        wide, narrow = html[:html.index("@media (max-width: 760px)")], html[html.index("@media (max-width: 760px)"):]
+        self.assertIn("header .modelchip { display: none; }", wide)
+        self.assertNotIn("#modelchipq", wide)  # nothing hides the Queue section's chip on a wide page
+        self.assertIn("header .modelchip:not([hidden]) { display: inline-block; }", narrow)
+        self.assertIn(".modelrow { display: none; }", narrow)
+
+    def test_no_raw_model_figures_in_the_page(self) -> None:
+        # The model is shown in plain labels with one number per cell: no "≤hi" and no
+        # model|default pairs joined by a bar anywhere in the page's source.
+        import re
+
+        html = (Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html").read_text()
+        self.assertNotIn("≤hi", html)
+        self.assertNotIn("≤ high", html)
+        self.assertEqual(re.findall(r"\}\s*\|\s*\$\{", html), [])  # `${a}|${b}` or `${a} | ${b}`
+        self.assertEqual(re.findall(r"model\s*\|\s*default", html, re.IGNORECASE), [])
+        narrow = html[html.index("@media (max-width: 760px)"):]
+        self.assertIn('body[data-popup="model"] #modelcard { left: 0; right: 0; bottom: 0;', narrow)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
-    def test_model_chip_text(self) -> None:
+    def test_model_card_drawn_from_the_panel(self) -> None:
+        from dasteam.queue.model_status import panel
+
+        now = 1797234000.0
+        cell = lambda median, cov: {"median": median, "mean": median, "cov": cov}  # noqa: E731
+        grp = lambda n, m, d: {"n": n, "model": dict(zip(("peak", "cpu", "rem"), m)),  # noqa: E731
+                               "default": dict(zip(("peak", "cpu", "rem"), d))}
+        summary = {"hour": {"all": grp(812, [cell(0.21, 0.79), cell(0.3, 0.91), cell(12.0, 0.82)],
+                                       [cell(0.35, 0.99), cell(0.31, 0.6), cell(24.0, 0.69)]),
+                            "allegro": grp(500, [cell(0.2, 0.5)] * 3, [cell(0.3, 0.9)] * 3)}}
+        hourly = [{"t": now - (23 - i) * 3600, "n": 0 if i in (0, 5) else 9, "model": None if i in (0, 5) else [0.8, 0.9, 0.7],
+                   "default": None if i in (0, 5) else [0.99, 0.6, 0.7]} for i in range(24)]
+        status = {"runs": 52426, "by_machine": {"allegro": 29745, "moderato": 22681}, "exclude": {"moderato": 1797152602.0},
+                  "first_start": 1797169206.978, "last_step_at": now - 8, "born": now - 7200, "steps": 5433,
+                  "loss_hourly": [[now - 7200 - now % 3600, 0.5, 5], [now - now % 3600, 0.3, 3]]}
+        p = panel({"setting": "default", "shadow": True, "predictor": "default", "steps": 5433, "written_at": now - 8},
+                  summary, hourly, status, None, now, "America/Los_Angeles")
         page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
         script = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
-const [chip, head] = eval(page.match(/^const MODEL_METRICS = .*?^\s*\["rem".*?$/ms)[0] + "\n" +
-                          page.match(/^const modelPct = .*?$/m)[0] + "\n" +
-                          page.match(/^function modelHead\(.*?^}/ms)[0] + "\n" +
-                          page.match(/^function modelChip\(.*?^}/ms)[0] + "\n[modelChip, modelHead]");
-const side = (cov, med) => ({ peak: { cov: cov[0], median: med }, cpu: { cov: cov[1], median: med }, rem: { cov: cov[2], median: med } });
-const all = { n: 12, model: side([0.79, 0.91, 0.82], 1), default: side([0.97, 0.6, 0.69], 2) };
-const acc = { hour: { all }, day: { all: { ...all, n: 99 } } };
-assert.equal(chip(acc, false), "model: peak ≤hi 79%|97% · cpu 91%|60% · left 82%|69%");
-assert.equal(chip(acc, true), "model ≤hi 79|91|82%");
-// No hour yet: the day's figures, and the chip says so; no window at all: no chip.
-assert.equal(chip({ day: acc.day }, true), "model (day) ≤hi 79|91|82%");
-assert.equal(chip({ hour: {}, day: {} }, false), null);
-assert.equal(chip({}, false), null);
-// The figures of the existing line are the same builder's output.
-assert.match(head(acc), /^hour: 12 runs · peak memory 1\.00G\|2\.00G ≤hi 79%\|97% · CPU .*  ·  day: 99 runs/);
+const snap = { t: 0, queue: { model: { accuracy: JSON.parse(process.argv[3]), panel: JSON.parse(process.argv[2]) } } };
+// A small DOM: elements with attributes, children, text and listeners.
+class Node_ { constructor(tag) { this.nodeType = 1; this.tag = tag; this.attrs = {}; this.children = []; this.className = ""; this.dataset = {}; this._text = null; this.on = {}; }
+  setAttribute(k, v) { this.attrs[k] = String(v); } addEventListener(k, f) { this.on[k] = f; }
+  append(...ks) { for (const k of ks) this.children.push(typeof k === "string" ? { text: k } : k); }
+  replaceChildren(...ks) { this.children = []; this.append(...ks); }
+  set textContent(t) { this._text = t; this.children = []; } get textContent() { return this._text != null ? this._text : this.children.map(c => c.text != null ? c.text : c.textContent).join(""); }
+  all() { return [this, ...this.children.filter(c => c.tag).flatMap(c => c.all())]; } }
+const byId = { modelbody: new Node_("div"), modelchip: new Node_("button"), modelchipq: new Node_("button"), modelrow: new Node_("div") };
+const document = { createElement: t => new Node_(t), createElementNS: (_ns, t) => new Node_(t), createTextNode: t => ({ text: t }),
+  getElementById: id => byId[id] };
+const window = {};
+const ui = { modelWin: "hour", modelMachines: false, modelDetails: false };
+let activePopup = "model", rendered = 0;
+const render = () => { rendered++; };
+const card = {}, isTouch = false;
+eval(page.match(/^function el\(.*?^}/ms)[0] + "\n" + page.match(/^function replace\(.*?$/m)[0] + "\n" +
+     page.slice(page.indexOf("// The learned model, for a user"), page.indexOf("// Hover cards (desktop)")) +
+     "\nglobalThis.renderModelCard = renderModelCard; globalThis.renderModelChip = renderModelChip; globalThis.trendPath = trendPath;");
+renderModelChip(snap);
+const chip = byId.modelchip;
+assert.equal(chip.className, "modelchip st-shadowing on");
+assert.equal(byId.modelchipq.className, "modelchip st-shadowing on");
+assert.equal(byId.modelchipq.textContent, "Model · peak 79% · CPU 91% · time 82%");
+assert.ok(!byId.modelchipq.textContent.includes("shadowing"));
+assert.ok(byId.modelchipq.title.startsWith("Shadowing: "));
+assert.equal(chip.textContent, JSON.parse(process.argv[2]).chip.compact);
+assert.equal(byId.modelrow.hidden, false);
+renderModelCard(snap);
+const body = byId.modelbody, nodes = body.all(), text = body.textContent;
+for (const want of ["SHADOWING", "The model predicts every job; the default estimator still decides.", "Live since Dec 13 21:40",
+                    "812 runs scored", "Peak memory", "0.21 GiB", "79%", "a little low", "over-reserves", "too low",
+                    "Model is 2x closer than the default", "How it develops", "Trained on 52,426 runs from Dec 13 05:40 to now; moderato before Dec 13 01:03 left out.",
+                    "Runs per machine: allegro 29,745 · moderato 22,681", "Training loss", "For developers", "weights steps"])
+  assert.ok(text.includes(want), want);
+// The bars: width the share, the verdict's colour class, the marker at 90% (CSS).
+const bars = nodes.filter(n => n.className === "hbar");
+assert.equal(bars.length, 6);
+assert.equal(bars[0].children[0].attrs.style, "width:79.0%");
+assert.deepEqual(nodes.filter(n => /^v-/.test(n.className)).map(n => n.className).slice(0, 2), ["v-fair", "v-over"]);
+// The window selector: the day has no scores, its button is disabled; by machine behind one control.
+const buttons = nodes.filter(n => n.tag === "button");
+assert.equal(buttons[1].attrs.disabled, "disabled");
+assert.ok(!text.includes("allegro (500 runs)"));
+buttons.find(b => b.textContent.includes("By machine")).on.click();
+assert.equal(ui.modelMachines, true);
+renderModelCard(snap);
+assert.ok(byId.modelbody.textContent.includes("allegro (500 runs)"));
+// The trend lines: one path per series, broken where an hour has no runs.
+const paths = byId.modelbody.all().filter(n => n.tag === "path");
+assert.equal(paths.length, 3 * 2 + 1);  // model and default per metric, and the training loss
+assert.match(paths[1].attrs.d, /^M10\.4 /);  // the model's peak: no run in the first hour
+assert.equal((paths[1].attrs.d.match(/M/g) || []).length, 2);  // and a gap at the sixth
+assert.equal(paths[0].attrs["stroke-dasharray"], "4 3");  // the default's line is dashed
+// No raw form anywhere in the card, the developers' exact figures included: one number per cell.
+const all = byId.modelbody.textContent;
+assert.ok(all.includes("Model median error") && all.includes("Default within high"));
+assert.ok(!/\||≤/.test(all), all);
+assert.ok(!/\||≤/.test(chip.textContent + chip.title));
+// Closed: nothing drawn.
+activePopup = null;
+renderModelCard(snap);
+assert.equal(byId.modelbody.children.length, 0);
 """
-        subprocess.run(["node", "-e", script, str(page)], check=True)
+        subprocess.run(["node", "-e", script, str(page), json.dumps(p), json.dumps(summary)], check=True)
 
     def test_page_url_for_a_browser(self) -> None:
         from dasteam.tui.web import page_url

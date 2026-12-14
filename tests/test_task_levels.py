@@ -58,7 +58,7 @@ class TestTaskLevels(unittest.TestCase):
         rc, _, err = self.msg("task", "add", "--title", "mine", "--level", "L6", session="h-sid")
         self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: only a manager or architect of team-t sets a task's level"))
         rc, _, err = self.msg("task", "add", "--title", "x", "--level", "L9")
-        self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: 'L9' is no level: the levels are L8, L7, L6, L5"))
+        self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: 'L9' is no level: the levels are L8, L7, L6, L5, L4"))
         rc, _, err = self.msg("task", "add", "--title", "no level")  # anyone may add a task without one
         self.assertEqual(rc, 0, err)
         _, listing, _ = self.msg("task", "list", "--state", "all")

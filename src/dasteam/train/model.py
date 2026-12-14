@@ -58,6 +58,14 @@ def start_weights(n: int) -> list[float]:
     return [0.5] + [0.5 / (n - 1)] * (n - 1)
 
 
+def decay_weight(age_s: float, half_life_h: float) -> float:
+    """The weight of a run `age_s` seconds older than the newest: 2^(-age / half-life), 1 for a
+    half-life of 0 (no fading) and for a run not older than the newest."""
+    if half_life_h <= 0.0 or age_s <= 0.0:
+        return 1.0
+    return 2.0 ** (-age_s / (half_life_h * 3600.0))
+
+
 class ShardModel(nn.Module):
     """Parameters named and shaped as the weights file's blocks (`Dims.sections`)."""
 
@@ -112,6 +120,29 @@ class ShardModel(nn.Module):
         neigh = (sums.sum(0, keepdim=True) - sums) / n_other if n_other > 0 else torch.zeros_like(sums)
         elapsed = torch.tensor([max(0.0, float(e)) for _, _, e in shards])
         return self.net(own, neigh, elapsed, torch.full((len(shards),), float(n_other)), machine)
+
+    def start_outputs(self, recs: Sequence[RunRecord]) -> torch.Tensor:
+        """Outputs (log1p scale) at each run's start, `[len(recs), outputs]`, with the runs then
+        running beside it (its neighbours started at or before it) as neighbours: what the shadow
+        asks of a shard it starts, and the first row of `run_loss`."""
+        if not recs:
+            return torch.zeros(0, self.dims.outputs)
+        shard = self.token_sums([r.tokens for r in recs])
+        for i, rec in enumerate(recs):
+            profile = key_profile(rec.key_exact)
+            if profile:
+                shard[i] = shard[i] + self.profiles[bucket(profile, self.dims.profiles)]
+        lists = [[nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0] for rec in recs]
+        counts = torch.tensor([float(len(x)) for x in lists])
+        neigh = torch.zeros(len(recs), self.dims.embed)
+        flat = [toks for x in lists for toks in x]
+        if flat:
+            owner = torch.tensor([i for i, x in enumerate(lists) for _ in x], dtype=torch.long)
+            neigh = neigh.index_add(0, owner, self.token_sums(flat)) / counts.clamp(min=1.0)[:, None]
+        rows = []  # the machine vector is per run
+        for i, rec in enumerate(recs):
+            rows.append(self.net(shard[i:i + 1], neigh[i:i + 1], torch.zeros(1), counts[i:i + 1], rec.machine))
+        return torch.cat(rows, 0)
 
     # --- training ---------------------------------------------------------------------
 
@@ -246,20 +277,30 @@ class Trainer:
         self.steps += 1
         return float(loss.detach())
 
-    def step_batch(self, recs: Sequence[RunRecord]) -> float | None:
+    def step_batch(self, recs: Sequence[RunRecord], weights: Sequence[float] | None = None) -> float | None:
         """One gradient step on the mean loss of a batch of finished runs (those it trains on and
-        that have a series); that mean before the step, None when none of them counts."""
-        losses = [x for x in (self.model.run_loss(r) for r in recs if self.trains_on(r))
-                  if x is not None and math.isfinite(float(x.detach()))]
+        that have a series), each run's loss times its weight in `weights` (1 without); the
+        runs' unweighted mean loss before the step (so the loss logged over time does not move
+        with the weights), None when none of them counts."""
+        losses: list[torch.Tensor] = []
+        ws: list[float] = []
+        for i, rec in enumerate(recs):
+            if not self.trains_on(rec):
+                continue
+            x = self.model.run_loss(rec)
+            if x is not None and math.isfinite(float(x.detach())):
+                losses.append(x)
+                ws.append(1.0 if weights is None else float(weights[i]))
         if not losses:
             return None
-        loss = torch.stack(losses).mean()
+        stacked = torch.stack(losses)
+        loss = (stacked * torch.tensor(ws)).mean() if weights is not None else stacked.mean()
         self.opt.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
         self.opt.step()
         self.steps += 1
-        return float(loss.detach())
+        return float(stacked.detach().mean())
 
     def consume(self, records: Iterable[RunRecord]) -> int:
         """A step on each run of `records`; the number of steps taken."""

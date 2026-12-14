@@ -16,6 +16,7 @@ from typing import Any, Iterator
 from ..config import DasteamConfig, assert_sqlite_safe_fs
 from ..levels import clean_effort, format_free, free_json, level_fields, load_free, normalize_free, session_level
 from ..util import (
+    CAPACITY_EXEMPT_ROLES,
     ESCALATED_KINDS,
     OPEN_TASK_STATES,
     VALID_PRIORITIES,
@@ -1581,7 +1582,7 @@ class LocalStore:
         never lowers the count; a sub-agent without a level holds no slot. A member that never
         declared counts its state before the first change as its declaration. The standby rule
         holds as for a declaration, so a returned slot is the monitor's spare capacity again
-        (`member_capacity`). Managers and architects declare no free slots: theirs do not change."""
+        (`member_capacity`). Architects declare no free slots: theirs do not change."""
         if not delta or level is None:
             return
         rows = conn.execute(
@@ -1592,7 +1593,7 @@ class LocalStore:
             return
         live = LocalStore._live_subagents(conn, parent_key)
         for row in rows:
-            if (row["role"] or "member") in STAFFING_ROLES:
+            if (row["role"] or "member") in CAPACITY_EXEMPT_ROLES:
                 continue
             free = load_free(row["free_levels"])
             if row["slot_limits"] is not None:

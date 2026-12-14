@@ -16,7 +16,7 @@ from ..levels import format_free, normalize_free
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
-from ..util import StoreBusy, UsageError, fmt_age, fmt_ts, now_ts, owner_name
+from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, now_ts, owner_name
 from .github import GitHubWatcher
 
 
@@ -172,8 +172,11 @@ class TeamMonitor:
     def _down_owner(m: dict[str, Any], everyone: list[dict[str, Any]], down: set[str]) -> str | None:
         """Who answers a `member_down` alert first: the team's managers (None) unless the member
         down is a manager, then a live architect of its team who is not down himself."""
-        if m.get("role") != "manager":
-            return None
+        return TeamMonitor._team_architect(m, everyone, down) if m.get("role") == "manager" else None
+
+    @staticmethod
+    def _team_architect(m: dict[str, Any], everyone: list[dict[str, Any]], down: set[str]) -> str | None:
+        """The name of a live architect of one of member `m`'s teams who is not down himself."""
         teams = set(m.get("topics") or [])
         for r in everyone:
             if (r.get("role") == "architect" and not r.get("parent") and r["state"] in LIVE_STATES
@@ -245,13 +248,18 @@ class TeamMonitor:
             self._notify_about_manager(label, detail, teams, manager)
             return
         owner = owner if teams else None  # a machine-wide alert has no team to find its owner in
+        def others(names: list[str]) -> list[str]:
+            if kind == "member_capacity" and agent:  # a manager's free slots are not its own to answer
+                return [n for n in names if n.lower() != agent.lower()]
+            return names
+
         for team in teams or self._active_teams():
             route = self.store.route_recipients(topic=team, agents=[owner] if owner else [], managers=not owner)
-            if self._send_alert(team, route["to"], label, detail):
+            if self._send_alert(team, others(route["to"]), label, detail):
                 live |= route["live"]
         if not live and self.manager and self.topic:
             route = self.store.route_recipients(topic=self.topic, agents=[self.manager])
-            if self._send_alert(self.topic, route["to"], label, detail):
+            if self._send_alert(self.topic, others(route["to"]), label, detail):
                 live = route["live"]
         if not live:
             print(f"dasteam monitor: alert {kind} reached nobody who is there: {detail[:160]}", file=sys.stderr, flush=True)
@@ -539,9 +547,11 @@ class TeamMonitor:
         # 3d1. Spare capacity: a member has free slots (`msg status --free L6=1`) and no manager has
         # answered, by assigning it work or telling it to stand by. Tells their team's managers,
         # naming the free levels; escalates like any open alert. New free slots are a new alert.
+        # A manager's own free slots are answered by the architect of its team (never by itself;
+        # without one, by the team's other managers).
         capacity_keys: set[str] = set()
         for m in everyone:
-            if m.get("parent") or m["state"] not in LIVE_STATES or m.get("role") == "manager":
+            if m.get("parent") or m["state"] not in LIVE_STATES or m.get("role") in CAPACITY_EXEMPT_ROLES:
                 continue
             levels = normalize_free(m.get("free_levels"))
             if not levels or m.get("standby"):
@@ -561,6 +571,7 @@ class TeamMonitor:
                     ),
                     teams=m["topics"],
                     agent=key,
+                    owner=self._team_architect(m, everyone, down_members) if m.get("role") == "manager" else None,
                 )
             )
 

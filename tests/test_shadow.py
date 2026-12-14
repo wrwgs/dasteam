@@ -22,6 +22,7 @@ from dasteam.platform.metrics import HostSampler
 from dasteam.queue import cli as queue_cli
 from dasteam.queue.eventlog import QueueShadowLog
 from dasteam.queue.shadow import ShadowScore, accuracy_lines
+from dasteam.queue.train_status import TrainStatus, status_path
 from dasteam.tui import top
 from dasteam.tui.snapshot import collect
 from dasteam.queue.dispatcher import Dispatcher
@@ -201,32 +202,72 @@ class TestAccuracy(unittest.TestCase):
         later = score.summary(NOW + 3661)  # the windows move on without new lines
         self.assertEqual((later["hour"], later["day"]["all"]["n"]), ({}, 7))
 
+    def test_hourly_coverage_and_the_time_the_weights_went_live(self) -> None:
+        score = ShadowScore(self.log.path)
+        score.summary(NOW, born=NOW - 7300)
+        hours = score.hourly()
+        self.assertEqual(len(hours), 24)
+        self.assertEqual(hours[-1]["t"], NOW - NOW % 3600)  # the current clock hour last
+        self.assertEqual(sum(h["n"] for h in hours), 4)  # the cancelled and the pre-peak lines not scored
+        # NOW is 2000 s into its hour: the last hour's three runs are in the current one, moderato's two hours back
+        self.assertEqual((hours[-1]["n"], hours[-1]["model"], hours[-1]["default"]),
+                         (3, [0.6667, 0.6667, 0.6667], [0.0, 0.6667, 0.0]))
+        self.assertEqual((hours[-3]["n"], hours[-3]["model"], hours[-3]["default"]), (1, [1.0, 1.0, 1.0], [1.0, 1.0, 0.0]))
+        self.assertEqual((hours[-2]["n"], hours[-2]["model"], hours[0]["default"]), (0, None, None))
+        self.assertEqual(score.live_since(), NOW - 7200)  # the first scored run at or after the weights' birth
+        score.summary(NOW, born=NOW - 150)  # new weights: recomputed at once
+        self.assertEqual(score.live_since(), NOW - 120)
+        score.summary(NOW, born=NOW - 3 * 86400)  # older than the runs held: not known
+        self.assertIsNone(score.live_since())
+
     def test_shown_by_queue_predictor_the_dashboard_and_top(self) -> None:
-        (self.home / "config.toml").write_text('[queues.qm]\npredictor_shadow = true\n')
+        (self.home / "config.toml").write_text('timezone = "UTC"\n[queues.qm]\npredictor_shadow = true\n')
+        st = TrainStatus(exclude={"moderato": NOW - 86400.0})
+        st.learned("allegro", NOW - 3 * 3600, 0.5, NOW - 3600)
+        st.learned("moderato", NOW - 2 * 3600, 0.25, NOW - 60)
+        st.saved(1467, NOW - 8, 0.25)
+        st.born = NOW - 7300
+        st.write(status_path(self.home, "qm"), NOW - 8)
         out = io.StringIO()
         with mock.patch("dasteam.queue.cli.now_ts", return_value=NOW), contextlib.redirect_stdout(out):
-            self.assertEqual(queue_cli.run_cli(["--home", str(self.home), "--queue", "qm", "predictor"]), 0)
+            self.assertEqual(queue_cli.run_cli(["--home", str(self.home), "--queue", "qm", "predictor", "--details"]), 0)
         text = out.getvalue().splitlines()
         self.assertEqual(text[0], "queue qm: predictor default")
-        self.assertIn("model (machine-generic; weights absent", text[1])
-        self.assertTrue(text[2].strip().startswith("all: hour 3 runs: peak 1.00|2.00G"))
-        self.assertTrue(text[4].strip().startswith("moderato: day 1 runs"))
+        self.assertTrue(text[1].startswith("  Model: SHADOWING. The model predicts every job; the default estimator "
+                                           "still decides. Live since "), text[1])
+        self.assertIn("  Last hour, 3 runs scored.", text[2])
+        self.assertTrue(text[6].strip().startswith("Peak memory     1.00 GiB     2.00 GiB     67% too low         0% too low"),
+                        text[6])
+        self.assertIn("Training: Trained on 2 runs from ", "\n".join(text))
+        self.assertIn("Runs per machine: allegro 1, moderato 1", [x.strip() for x in text])
+        details = text.index(next(x for x in text if x.startswith("  details: model (machine-generic; weights absent")))
+        self.assertTrue(text[details + 1].strip().startswith("all: hour 3 runs: peak 1.00|2.00G"))
 
         cfg = load_config(home=self.home, allow_unsafe_fs=True)
         store = LocalStore(cfg)
         try:
-            store.set_queue_meta("qm", "last_tick", {"t": NOW, "model": {"predictor": "default", "per_machine": False,
-                                                                          "shadow": True, "steps": 1467, "written_at": NOW - 180}})
+            store.set_queue_meta("qm", "last_tick", {"t": NOW, "model": {"predictor": "default", "setting": "default",
+                                                                          "per_machine": False, "shadow": True,
+                                                                          "steps": 1467, "written_at": NOW - 180}})
             with mock.patch("dasteam.tui.snapshot.now_ts", return_value=NOW):
                 snap = collect(store, cfg, HostSampler(), queue_name="qm")
         finally:
             store.close()
         model = snap["queue"]["model"]
         self.assertEqual((model["steps"], model["accuracy"]["hour"]["all"]["n"]), (1467, 3))
+        # the snapshot's new fields: the trainer's status, the hourly coverage, the panel
+        self.assertEqual((model["training"]["runs"], model["training"]["by_machine"], model["training"]["steps"]),
+                         (2, {"allegro": 1, "moderato": 1}, 1467))
+        self.assertEqual((len(model["hourly"]), sum(h["n"] for h in model["hourly"])), (24, 4))
+        p = model["panel"]
+        self.assertEqual((p["state"], p["since"], p["chip"]["text"]),
+                         ("shadowing", NOW - 7200, "Model · peak 67% · CPU 67% · time 67%"))
+        self.assertEqual(p["training"]["by_machine"], {"allegro": 1, "moderato": 1})
+        self.assertEqual(json.loads(json.dumps(snap))["queue"]["model"]["panel"], p)  # plain data
         self.assertEqual(top._model_text(model, NOW, 200),
-                         "  model: default · weights generic 1,467 steps 3m · last hour 3 runs: peak 1.00|2.00G ≤hi 67|0% · "
-                         "cpu 0.50|1.00c ≤hi 67|67% · left 50|100s ≤hi 67|0%")
-        self.assertIsNone(top._model_text({**model, "accuracy": None}, NOW, 200))
+                         "  Model · shadowing · peak 67% · CPU 67% · time 67% within the high estimate (target 90%) · "
+                         "3 runs scored")
+        self.assertIsNone(top._model_text({**model, "panel": {**p, "chip": None}}, NOW, 200))
 
 
 if __name__ == "__main__":

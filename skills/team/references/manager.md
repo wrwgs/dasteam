@@ -1,6 +1,6 @@
 # Manager
 
-Join with `--role manager` and wait with `msg wait --manager --status "..."` (never `--all`). Your listener wakes on direct mail, `--urgent`, and the kinds `decision`, `block`, `land` and `alert`; routine traffic stays passive until `msg digest` or `msg check --fyi`. Keep at least one manager joined while the team runs.
+Join with `--role manager` and wait with `msg wait --manager --status "..." --free L6=1` (never `--all`): you declare your free slots by level like a member, and they are answered by the architect of your team, not by you. Your listener wakes on direct mail, `--urgent`, and the kinds `decision`, `block`, `land` and `alert`; routine traffic stays passive until `msg digest` or `msg check --fyi`. Keep at least one manager joined while the team runs.
 
 **Your first duty is to keep every member working on the owner's priority.**
 
@@ -74,8 +74,9 @@ A level says what work an agent can be given, by the model it runs on and its re
 |---|---|---|
 | L8 | Fable | architecture, soundness, the hardest diagnosis |
 | L7 | Astra | difficult implementation and review |
-| L6 | Opus, Neon, Kimi | specified implementation and tests |
-| L5 | Sonnet, Terra | mechanical, well-specified work: runs, gates, ports, tables |
+| L6 | Opus, Neon | specified implementation and tests |
+| L5 | Kimi, Sol | well-designed, bounded implementation tasks and tests |
+| L4 | Sonnet, Terra | mechanical, well-specified work: runs, gates, ports, tables |
 
 The models are examples: the level table in the dasteam config (`[levels]`, entries `model` or `model@effort`, the most specific match winning) is authoritative, and `msg who` shows each session's model, effort and level. Roles are separate from levels. Free slots are declared per level (`--free L7=1,L6=2`); a task names its least level (`msg task add --level L6`, managers and architects), and a slot fits it when its level is at least that. Your staffing notice names the tasks no free slot can take.
 

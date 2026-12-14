@@ -61,7 +61,7 @@ class TestFreeLevels(unittest.TestCase):
         self.assertEqual(self.store.get_session(session_id="h-sid")["status"], "coding")
         self.assertEqual(self.store.active_listeners(session_id="h-sid"), [])
         rc, _, err = self.msg("status", "--free", "L9=1", "idle")
-        self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: 'L9' is no level: the levels are L8, L7, L6, L5"))
+        self.assertEqual((rc, err.strip()), (EX_USAGE, "msg: 'L9' is no level: the levels are L8, L7, L6, L5, L4"))
         rc, _, err = self.msg("status", "--free", "six", "idle")
         self.assertEqual((rc, err.strip()), (EX_USAGE, f"msg: --free 'six': expected levels, {FORM}"))
         rc, out, err = self.msg("status", "--free", "0", "busy")
@@ -140,12 +140,14 @@ class TestFreeLevels(unittest.TestCase):
     def test_who_top_and_the_dashboard_show_levels_with_zero_levels_dropped(self) -> None:
         self.store.join_session(session_id="n-sid", agent="Nestor", topics=["team-t"], role="developer", status="new")
         self.msg("status", "--free", "L6=2,L5=0,L7=1", "three slots")
-        self.msg("status", "--free", "0", "busy", session="p-sid")  # a manager: shown as nothing
+        self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
+        self.msg("status", "--free", "0", "busy", session="p-sid")  # a manager declares as a member does
         _, who, _ = self.msg("who")
         lines = {ln.split()[0]: ln for ln in who.splitlines()}
         self.assertIn("[free L7=1,L6=2] three slots", lines["Hector"])
         self.assertNotIn("free", lines["Nestor"])  # never declared
-        self.assertNotIn("free", lines["Priam"])
+        self.assertIn("[free 0] busy", lines["Priam"])
+        self.assertNotIn("free", lines["Ada"])  # an architect declares none
         self.store.declare_free(agent="Nestor", free=0, session_id="n-sid")
         self.msg("standby", "Hector", session="p-sid")
         _, who, _ = self.msg("who")
@@ -156,8 +158,8 @@ class TestFreeLevels(unittest.TestCase):
         self.assertIn("[free L7=1,L6=2, standby] three slots", frame)
         self.assertIn("[free 0] new", frame)
         roster = {r["agent"]: r for r in collect(self.store, self.cfg, HostSampler(), topics=["team-t"])["roster"]}
-        self.assertEqual((roster["Hector"]["capacity"], roster["Nestor"]["capacity"], roster["Priam"]["capacity"]),
-                         ("free L7=1,L6=2, standby", "free 0", None))
+        self.assertEqual((roster["Hector"]["capacity"], roster["Nestor"]["capacity"], roster["Priam"]["capacity"],
+                          roster["Ada"]["capacity"]), ("free L7=1,L6=2, standby", "free 0", "free 0", None))
         page = (Path(__file__).parents[1] / "src" / "dasteam" / "tui" / "web_page.html").read_text(encoding="utf-8")
         self.assertIn("text: r.capacity", page)
         self.assertNotIn("free ${r.free}", page)

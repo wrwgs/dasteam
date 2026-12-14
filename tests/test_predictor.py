@@ -85,6 +85,29 @@ class TestPredictorSwitch(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "predictor must be one of default, model"):
                 load_config(home=home, allow_unsafe_fs=True)
 
+    def test_train_half_life_setting(self) -> None:
+        self.assertEqual(QueueConfig().train_half_life_h, 0.0)  # chosen on the history by `queue train-eval`
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config.toml").write_text('[queues.qm]\ntrain_half_life_h = 6\n[queues.qn]\ntrain_half_life_h = 0\n')
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            self.assertEqual(cfg.queue_config("qm").train_half_life_h, 6.0)
+            self.assertEqual(cfg.queue_config("qn").train_half_life_h, 0.0)  # no fading
+            for bad in ("-1", "nan", "inf"):
+                (home / "config.toml").write_text(f'[queues.qm]\ntrain_half_life_h = {bad}\n')
+                with self.assertRaisesRegex(ValueError, "train_half_life_h must be"):
+                    load_config(home=home, allow_unsafe_fs=True)
+
+    def test_train_replay_setting(self) -> None:
+        self.assertEqual(QueueConfig().train_replay, 4)
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            (home / "config.toml").write_text('[queues.qm]\ntrain_replay = 0\n')
+            self.assertEqual(load_config(home=home, allow_unsafe_fs=True).queue_config("qm").train_replay, 0)
+            (home / "config.toml").write_text('[queues.qm]\ntrain_replay = -1\n')
+            with self.assertRaisesRegex(ValueError, "train_replay must be"):
+                load_config(home=home, allow_unsafe_fs=True)
+
     def test_plan_decisions_are_todays_whatever_the_switch(self) -> None:
         # The decisions main made on this scenario before the predictor existed.
         expected = (["lint", "test1", "test2"], {"big": "mem", "build2": "writes"}, None)

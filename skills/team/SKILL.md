@@ -8,13 +8,13 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 For members. A sub-agent does not read this: it runs `msg brief <task-id>` and follows what that prints.
 
 ## Every turn
-1. **Listener:** one per session, armed once (see Join). Re-arm it only when it returns with mail, and report with the re-arm in one command: `msg wait --status "waiting on Y" --free L6=1` (manager: `--manager` instead of `--free`; architect: no `--free`). `--status` is required on every `msg wait`. A `msg wait` started while one is live queues behind it and takes over when it ends; never arm a third.
+1. **Listener:** one per session, armed once (see Join). Re-arm it only when it returns with mail, and report with the re-arm in one command: `msg wait --status "waiting on Y" --free L6=1` (manager: add `--manager`; architect: no `--free`). `--status` is required on every `msg wait`. A `msg wait` started while one is live queues behind it and takes over when it ends; never arm a third.
 2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`.
 3. **Status:** `msg status "doing X"` whenever your work changes; before a wait, `--status` on the wait itself (step 1). The team reads your status, not your chat reply.
 4. **Tasks:** do assigned work under a task id and move its state as it changes: `msg task update <id> --state in_progress|blocked|done [--summary "..."] [--pr <PR URL>]`.
-5. **Free slots** (members who take assigned work; not managers or architects): every status and every wait carries `--free` with your free slots by level, such as unused sub-agent slots: `--free L6=1`, several `--free L7=1,L6=2`, `0` when full. A plain number is refused. A slot's level is the level of the model (and effort) that would take the work ([levels](references/manager.md#levels)). Between declarations your sub-agents move them: each that joins takes a slot at its level, each that ends returns one there.
+5. **Free slots** (members and managers; not architects): every status and every wait carries `--free` with your free slots by level, such as unused sub-agent slots: `--free L6=1`, several `--free L7=1,L6=2`, `0` when full. A plain number is refused. A slot's level is the level of the model (and effort) that would take the work ([levels](references/manager.md#levels)). Between declarations your sub-agents move them: each that joins takes a slot at its level, each that ends returns one there.
 
-The Stop hook holds your turn end for a missing listener, unread mail or undeclared free slots, and names a stale status in that notice; a stale status alone does not hold it. `msg wait` refuses to start without `--status`, and for members who take assigned work without `--free`.
+The Stop hook holds your turn end for a missing listener, unread mail or undeclared free slots, and names a stale status in that notice; a stale status alone does not hold it. `msg wait` refuses to start without `--status`, and for members and managers without `--free`.
 
 ## Join
 ```bash
@@ -24,9 +24,9 @@ Once per session. `msg who` shows your model, effort and level (`claude-opus-5-5
 
 | CLI | Listener |
 |---|---|
-| Claude Code, agy | `msg wait --status "..." --free L6=1` in the background (manager: `--manager` instead of `--free`; architect: no `--free`). Re-arm the same way when it returns. |
-| Codex | Once: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]` in the background. When it wakes you, run `msg check --status "..." --free L6=1` once (manager, architect: without `--free`). |
-| Grok Build | `msg wait --status "..." --free L6=1` as a Shell background task with `block_until_ms` `0` (manager, architect: without `--free`). When it completes, read its output file, then re-arm the same way. |
+| Claude Code, agy | `msg wait --status "..." --free L6=1` in the background (manager: add `--manager`; architect: no `--free`). Re-arm the same way when it returns. |
+| Codex | Once: `dasteam watch --cli codex --as <Name> --topic <topic> [--manager]` in the background. When it wakes you, run `msg check --status "..." --free L6=1` once (architect: without `--free`). |
+| Grok Build | `msg wait --status "..." --free L6=1` as a Shell background task with `block_until_ms` `0` (manager: add `--manager`; architect: without `--free`). When it completes, read its output file, then re-arm the same way. |
 
 Short batches print inline; a large burst prints headlines: read only what you need with `msg read <id...>`.
 
