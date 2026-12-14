@@ -137,6 +137,12 @@ def paths_overlap(a: str, b: str) -> bool:
     return na.startswith(nb.rstrip(sep) + sep) or nb.startswith(na.rstrip(sep) + sep)
 
 
+def paths_inside(path: str, root: str) -> bool:
+    """Whether `path` is `root` or lies below it."""
+    np_, nr = os.path.normpath(path), os.path.normpath(root)
+    return np_ == nr or np_.startswith(nr.rstrip(os.sep) + os.sep)
+
+
 def write_sets_overlap(ws_a: list[str], ws_b: list[str]) -> bool:
     for a in ws_a:
         for b in ws_b:
@@ -667,6 +673,26 @@ def validate_manifest(
         if not isinstance(remote, bool):
             raise UsageError(f"shard {sid}: 'remote' must be true or false")
 
+        # `per_host = true`: a build whose outputs lie in the workspace, which each remote worker with
+        # host trees may also run in its own per-job copy of the workspace (an instance, `B@H`);
+        # `host_tree = false`: a shard that must not run in such a copy (it writes into the workspace)
+        per_host = merged.get("per_host", False)
+        if not isinstance(per_host, bool):
+            raise UsageError(f"shard {sid}: 'per_host' must be true or false")
+        host_tree = merged.get("host_tree", True)
+        if not isinstance(host_tree, bool):
+            raise UsageError(f"shard {sid}: 'host_tree' must be true or false")
+        if per_host:
+            if kind != "build":
+                raise UsageError(f"shard {sid}: 'per_host' is for a build (kind = 'build')")
+            if not host_tree:
+                raise UsageError(f"shard {sid}: a per_host build runs in host trees; drop 'host_tree = false'")
+            outside = [w for w in writes if not paths_inside(w, str(workspace))]
+            if outside:
+                raise UsageError(
+                    f"shard {sid}: a per_host build's outputs must lie in the workspace {workspace}: {outside[0]} does not"
+                )
+
         shard_env = {str(k): str(v) for k, v in top_env.items()}
         for k, v in (rsh.get("env") or {}).items():
             shard_env[str(k)] = str(v)
@@ -717,6 +743,8 @@ def validate_manifest(
             "profile": profile,
             "pools": pools,
             "remote": remote,
+            "per_host": per_host,
+            "host_tree": host_tree,
             "env": shard_env,
             "label": str(merged.get("label") or sid),
             "key_exact": key_exact,
@@ -758,6 +786,13 @@ def validate_manifest(
             anc.add(dep)
             anc.update(ancestors[dep])
         ancestors[sid] = anc
+
+    # The whole chain of a per_host build runs on one host: each of its ancestors is per_host
+    for sid in topo:
+        if shards_by_id[sid]["per_host"]:
+            bad = sorted(a for a in ancestors[sid] if not shards_by_id[a]["per_host"])
+            if bad:
+                raise UsageError(f"shard {sid}: per_host, but its ancestor {bad[0]!r} is not per_host")
 
     # Two shards may have overlapping writes iff one is a transitive ancestor of the other
     for i, a_id in enumerate(topo):

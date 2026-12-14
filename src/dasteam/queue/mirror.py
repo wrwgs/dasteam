@@ -4,8 +4,9 @@
 
 For each variable named by `--env` (a path list, split on `os.pathsep`), every absolute entry
 that is a directory on a network filesystem (`platform.fstype.is_network_fs`, from `statfs`) is
-replaced by a local, read-only mirror of that directory; other entries (local, missing, relative,
-empty) stay as they are. Then `<cmd>` is
+replaced by a local, read-only mirror of that directory, and every entry that is a regular file
+there by the same name in the mirror of its directory (a prebuilt artifact, read from local disk);
+other entries (local, missing, relative, empty) stay as they are. Then `<cmd>` is
 exec'd, so its exit status and signals are its own. Without a mirror root
 (`$DASTEAM_MIRROR_ROOT` unset or empty, and no `--root`) nothing is changed: a host whose
 directories are local runs the same script unchanged.
@@ -74,6 +75,28 @@ more than `max_idle_hours` ago may miss them.
 
 Failure. Whatever goes wrong while mirroring, the command runs with the original environment
 and one line on stderr says why: a shard never fails because its mirror did.
+
+Writable trees (`dasteam tree sync <workspace> <dest>`, `ensure_tree`). A per-job copy of a
+workspace's content to build in on a host's local disk. The workspace is snapshotted like a
+mirrored directory (validated by identity, new contents stored once; its source key includes the
+excluded names) without the directories and files named in `TREE_EXCLUDE` at any depth (build
+outputs and the repository: `.lake`, `target`, `.git`), and its snapshot is materialized at `<dest>`:
+the source files are hard links of the read-only objects (mode 0444, or 0555 for an executable),
+the directories are writable, so a build creates its outputs beside them, and a write into a
+source fails instead of changing the object. `<dest>` must be on the store's filesystem. It is
+built under a temporary name and renamed into place; `<dest>.json` beside it records the source and
+the snapshot id, and `<dest>.lock` serializes the shards that sync one tree: the first syncs, later
+ones reuse the tree and see the outputs of earlier ones. A tree is a snapshot taken when it is
+first synced: a later change to the workspace is not seen there. The read-only snapshot tree under
+`srcs/` is published as for any source, so collection keeps the objects and identities of a tree
+in use like those of a mirror. Job trees live under a worker's host-trees directory
+(`job_tree_path`) and are removed at job end by the worker.
+
+Cache collection (`dasteam tree gc --cache <dir>`, `collect_cache`). A tool's artifact cache on
+the same volume (restored outputs are hard links into it) is never pruned by the tool. A regular
+file of it whose link count is 1 (no tree links it) and that was not accessed, written or linked
+for `max_idle_hours` (the latest of its atime, mtime and ctime: linking or unlinking a file changes
+its ctime) is removed; the mirror's rule.
 """
 
 from __future__ import annotations
@@ -104,6 +127,11 @@ DEFAULT_MAX_IDLE_HOURS = 24.0
 GC_EVERY_S = 3600.0
 OPEN_THREADS = 8
 CHUNK = 1 << 20
+# Names (directories or files, at any depth) a writable tree does not copy: build outputs and the
+# repository (in a git worktree `.git` is a file).
+TREE_EXCLUDE = frozenset({".lake", "target", ".git"})
+# Delimiters around a path in a command or an environment value (`rewrite_prefix`).
+_PATH_DELIMS = " \t\n'\"=:;,()[]{}<>|&`"
 INDEX_VERSION = 2  # files: [dev, ino, size, mtime_ns, object]; 1: [ino, size, mtime_ns, ctime_ns, object]
 
 _SAFE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
@@ -187,7 +215,12 @@ class MirrorStore:
 
     def resolve(self, entry: str, job: str | None) -> str:
         """The path to use for `entry`: its mirror tree when it is a directory on a network
-        filesystem, else `entry`. Call with `resolving()` held."""
+        filesystem, its name in the mirror of its directory when it is a regular file there, else
+        `entry`. Call with `resolving()` held."""
+        if os.path.isfile(entry) and fstype.is_network_fs(entry):
+            parent = os.path.dirname(os.path.normpath(entry))
+            tree = self.resolve(parent, job)
+            return entry if tree == parent else os.path.join(tree, os.path.basename(entry))
         rec_path = self.jobs / _safe_name(job) / _hash(entry) if job else None
         if rec_path is not None:
             hit = self._job_record(rec_path, entry)
@@ -205,7 +238,7 @@ class MirrorStore:
                 hit = self._job_record(rec_path, entry)
                 if hit is not None:
                     return hit
-            tree = self._snapshot(src, sdir)
+            tree, _ = self._snapshot(src, sdir)
             if rec_path is not None:
                 rel = str(tree.relative_to(self.base))
                 atomic_write_text(rec_path, json.dumps({"entry": entry, "tree": rel}))
@@ -242,13 +275,14 @@ class MirrorStore:
             return {}  # its objects may be gone with it
         return _index_files(idx)
 
-    def _snapshot(self, src: str, sdir: Path) -> Path:
-        """Validate `src` against its last snapshot, store new contents, publish its tree."""
+    def _snapshot(self, src: str, sdir: Path, exclude: frozenset[str] = frozenset()) -> tuple[Path, dict[str, Any]]:
+        """Validate `src` (without the names in `exclude`) against its last snapshot, store new
+        contents, publish its tree; returns the tree and its listing."""
         old = self._load_index(sdir, src)
         dirs: list[str] = []
         files: list[str] = []
         links: dict[str, str] = {}
-        self._walk(src, "", dirs, files, links)
+        self._walk(src, "", dirs, files, links, exclude)
         with ThreadPoolExecutor(max_workers=OPEN_THREADS) as pool:
             got = list(pool.map(lambda rel: self._ingest(src, rel, old.get(rel)), files))
         entries = {rel: e for rel, e in zip(files, got) if e is not None}
@@ -264,12 +298,16 @@ class MirrorStore:
         if old != entries or not (sdir / "index.json").is_file():
             idx = {"version": INDEX_VERSION, "source": src, "tree": tree_id, "files": entries}
             atomic_write_text(sdir / "index.json", json.dumps(idx))
-        return tree
+        return tree, listing
 
-    def _walk(self, src: str, rel: str, dirs: list[str], files: list[str], links: dict[str, str]) -> None:
-        """List `src/rel` recursively (each directory opened, so its listing is revalidated)."""
+    def _walk(self, src: str, rel: str, dirs: list[str], files: list[str], links: dict[str, str],
+              exclude: frozenset[str] = frozenset()) -> None:
+        """List `src/rel` recursively (each directory opened, so its listing is revalidated),
+        leaving out every entry whose name is in `exclude`."""
         with os.scandir(os.path.join(src, rel) if rel else src) as it:
             for ent in sorted(it, key=lambda e: e.name):
+                if ent.name in exclude:
+                    continue
                 r = f"{rel}/{ent.name}" if rel else ent.name
                 if ent.is_symlink():
                     target = os.readlink(ent.path)
@@ -280,7 +318,7 @@ class MirrorStore:
                     links[r] = target
                 elif ent.is_dir(follow_symlinks=False):
                     dirs.append(r)
-                    self._walk(src, r, dirs, files, links)
+                    self._walk(src, r, dirs, files, links, exclude)
                 elif ent.is_file(follow_symlinks=False):
                     files.append(r)
 
@@ -407,6 +445,52 @@ class MirrorStore:
                 _remove_tree(tmp)
             raise
 
+    # ---- writable trees ----
+
+    def sync_tree(self, workspace: str | Path, dest: str | Path, exclude: frozenset[str] = TREE_EXCLUDE) -> str:
+        """Materialize a snapshot of `workspace` (without `exclude`) as the writable tree `dest`,
+        which must not exist; returns the snapshot id (module docstring, Writable trees)."""
+        src = os.path.realpath(workspace)
+        if not os.path.isdir(src):
+            raise MirrorError(f"workspace {workspace} is not a directory")
+        dest_p = Path(os.path.abspath(dest))
+        if os.path.lexists(dest_p):
+            raise MirrorError(f"tree {dest_p} exists")
+        self.prepare()
+        with self.resolving():  # objects found now stay until the tree links them
+            sdir = self.srcs / _hash(json.dumps([src, sorted(exclude)]))
+            sdir.mkdir(parents=True, exist_ok=True)
+            with self._flock(sdir / "lock", fcntl.LOCK_EX):
+                tree, listing = self._snapshot(src, sdir, exclude)
+            os.utime(tree)
+            self._materialize(listing, dest_p)
+        return tree.name
+
+    def _materialize(self, listing: dict[str, Any], dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.parent / f".tmp-{dest.name}-{uuid.uuid4().hex}"
+        os.mkdir(tmp)
+        try:
+            for rel in listing["dirs"]:
+                os.mkdir(tmp / rel)
+            for rel, obj in listing["files"].items():
+                src = self.objects / obj[:2] / obj
+                try:
+                    os.link(src, tmp / rel)
+                except OSError as e:
+                    if e.errno == errno.EXDEV:
+                        raise MirrorError(f"tree {dest} is not on the filesystem of the mirror store {self.root}") from e
+                    if e.errno != errno.EMLINK:
+                        raise
+                    shutil.copyfile(src, tmp / rel)
+                    os.chmod(tmp / rel, os.stat(src).st_mode & 0o777)
+            for rel, target in listing["links"].items():
+                os.symlink(target, tmp / rel)
+            os.rename(tmp, dest)
+        except BaseException:
+            _remove_tree(tmp)
+            raise
+
     # ---- collection ----
 
     def collect_due(self) -> bool:
@@ -493,6 +577,105 @@ class MirrorStore:
                 p.unlink(missing_ok=True)
                 out["idents"] += 1
         return out
+
+
+def job_trees_dir(host_trees: str | Path, job: str) -> Path:
+    """The directory of job `job`'s trees under a worker's host-trees directory."""
+    return Path(host_trees) / _safe_name(job)
+
+
+def job_tree_path(host_trees: str | Path, job: str, workspace: str) -> Path:
+    """Where a worker keeps job `job`'s writable tree of `workspace`: `<host_trees>/<job>/<key>`,
+    the key naming the workspace (its basename and a hash of its path)."""
+    ws = os.path.normpath(workspace)
+    return job_trees_dir(host_trees, job) / f"{_safe_name(os.path.basename(ws) or 'root')}-{_hash(ws, 12)}"
+
+
+def tree_record(dest: str | Path) -> dict[str, Any] | None:
+    """What `<dest>.json` records of a synced tree (`source`, `snapshot`, `job`, `synced_at`), or None."""
+    p = Path(dest)
+    try:
+        rec = json.loads((p.parent / f"{p.name}.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, job: str | None = None) -> dict[str, Any]:
+    """The writable tree `dest` of `workspace`: synced from the store under `root` by the first
+    caller, reused by later ones (module docstring, Writable trees). Returns its record with
+    `reused`: whether it existed."""
+    dest_p = Path(os.path.abspath(dest))
+    dest_p.parent.mkdir(parents=True, exist_ok=True)
+    src = os.path.realpath(workspace)
+    fd = os.open(dest_p.parent / f"{dest_p.name}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rec = tree_record(dest_p)
+        if rec is not None and rec.get("source") == src and dest_p.is_dir():
+            return {**rec, "reused": True}
+        if os.path.lexists(dest_p):
+            _remove_tree(dest_p)  # an interrupted sync, or the tree of another source
+        snap = MirrorStore(root).sync_tree(src, dest_p)
+        rec = {"source": src, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3)}
+        atomic_write_text(dest_p.parent / f"{dest_p.name}.json", json.dumps(rec))
+        return {**rec, "reused": False}
+    finally:
+        os.close(fd)
+
+
+def remove_tree(path: str | Path) -> None:
+    """Remove a job's directory of trees (whatever a build left in it)."""
+    p = Path(path)
+    if p.is_dir() and not p.is_symlink():
+        _remove_tree(p)
+
+
+def collect_cache(cache_dir: str | Path, max_idle_hours: float = DEFAULT_MAX_IDLE_HOURS) -> dict[str, int]:
+    """Remove the files of an artifact cache that no tree links (link count 1) and that were not
+    accessed, written or linked for `max_idle_hours` (module docstring, Cache collection)."""
+    cutoff = time.time() - max_idle_hours * 3600.0
+    out = {"files": 0, "bytes": 0}
+    for dirpath, _, filenames in os.walk(cache_dir):
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(p)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                continue
+            if max(st.st_atime, st.st_mtime, st.st_ctime) >= cutoff:
+                continue
+            try:
+                os.unlink(p)
+            except FileNotFoundError:
+                continue
+            out["files"] += 1
+            out["bytes"] += st.st_size
+    return out
+
+
+def rewrite_prefix(value: str, old: str, new: str) -> str:
+    """`value` with each occurrence of the path `old` that stands at path boundaries replaced by
+    `new`: preceded by the start or a delimiter (blank, quote, `=`, `:`, ...), and followed by the
+    end, `/` or a delimiter, but not by `/..` (a path that may leave `old`). `/w/ws` is mapped in
+    `/w/ws/a`, `X=/w/ws` and `a:/w/ws:b`, not in `/w/ws2`, `/w/ws.old`, `/v/w/ws` or `/w/ws/../x`.
+    What is not mapped is found by `path_residue`."""
+    old = os.path.normpath(old)
+    if not old or old == os.sep:
+        return value
+    delims = re.escape(_PATH_DELIMS)
+    pat = re.compile(rf"(?<![^{delims}]){re.escape(old)}(?!/\.\.(?:$|/|[{delims}]))(?=$|/|[{delims}])")
+    return pat.sub(lambda _m: new, value)
+
+
+def path_residue(value: str, old: str) -> bool:
+    """Whether `value` still names a path in `old` whatever precedes it (`-I/w/ws/inc`,
+    `${X:-/w/ws}`, `@/w/ws/args`, `/w/ws/../x`): followed by the end, `/` or a character that
+    does not continue a file name."""
+    old = os.path.normpath(old)
+    return bool(old and old != os.sep and re.search(re.escape(old) + r"(?=$|/|[^A-Za-z0-9._-])", value))
 
 
 def mirror_env(env: dict[str, str], names: list[str], store: MirrorStore, job: str | None) -> dict[str, str]:

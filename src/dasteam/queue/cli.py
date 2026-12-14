@@ -31,8 +31,19 @@ from .shadow import ShadowScore, accuracy_lines
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
-from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines
+from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_lines, shard_specs
 from .worker import WORKER_STALE_S, QueueWorker
+
+
+def _parse_tree_env(items: list[str]) -> dict[str, str]:
+    """`--tree-env NAME=VALUE` options as a mapping."""
+    out: dict[str, str] = {}
+    for item in items:
+        name, sep, value = item.partition("=")
+        if not sep or not name.strip():
+            raise UsageError(f"--tree-env takes NAME=VALUE, not {item!r}")
+        out[name.strip()] = value
+    return out
 
 
 class StrictQueueParser(argparse.ArgumentParser):
@@ -518,7 +529,7 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
 
 
 def _format_job_oneline(job: dict[str, Any]) -> str:
-    shards = job["shards"]
+    shards = [s for s in job["shards"] if not s.get("instance_of")]  # instances are optional copies
     total = len(shards)
     done_n = sum(1 for s in shards if s["state"] == "done")
     run_n = sum(1 for s in shards if s["state"] == "running")
@@ -766,6 +777,15 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--interval", type=float, default=2.0, help="heartbeat interval in seconds (default: 2.0)")
     pwk.add_argument("--once", action="store_true", help="run one worker tick and exit")
     pwk.add_argument("--stop-shards", action="store_true", help="kill running shards on worker exit")
+    pwk.add_argument("--host-trees", dest="host_trees", metavar="DIR",
+                     help="run instances of per_host builds, and the shards that use them, in per-job copies of "
+                          "the workspace under DIR (on the mirror store's filesystem)")
+    pwk.add_argument("--mirror-root", dest="mirror_root", metavar="DIR",
+                     help="with --host-trees: the mirror store (default: $DASTEAM_MIRROR_ROOT)")
+    pwk.add_argument("--cache-dir", dest="cache_dirs", action="append", default=[], metavar="DIR",
+                     help="with --host-trees: an artifact cache on that volume, collected hourly (repeatable)")
+    pwk.add_argument("--tree-env", dest="tree_env", action="append", default=[], metavar="NAME=VALUE",
+                     help="with --host-trees: an environment variable set only for runs in a host tree (repeatable)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
 
@@ -870,9 +890,9 @@ def _running_needs(jobs: Sequence[Mapping[str, Any]], predictor: Predictor, now:
     together: one row per shard (`job`, `shard`, `machine`, `elapsed_s` and the `ShardNeed`)."""
     by_machine: dict[str, list[tuple[str, str, ShardQuery]]] = {}
     for job in jobs:
-        specs = {s["id"]: s for s in job["manifest"]["shards"]}
+        specs = shard_specs(job)
         for sh in job["shards"]:
-            if sh["state"] != "running":
+            if sh["state"] != "running" or sh["shard_id"] not in specs:
                 continue
             spec = specs[sh["shard_id"]]
             host = str(sh.get("attempt_host") or "")
@@ -1158,6 +1178,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                 accepts=accepts,
                 qcfg_override=wcfg,
                 stop_shards_on_exit=bool(args.stop_shards),
+                host_trees=args.host_trees,
+                mirror_root=args.mirror_root,
+                cache_dirs=args.cache_dirs,
+                tree_env=_parse_tree_env(args.tree_env),
             )
             try:
                 return wk.serve(interval_s=args.interval, once=args.once)

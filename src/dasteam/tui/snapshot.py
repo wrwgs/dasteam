@@ -25,7 +25,8 @@ from ..util import fmt_ts, now_ts
 
 # Message bodies longer than this are cut in a snapshot; the web view fetches the rest.
 # A job is shown without its manifest, and its shards with these fields only.
-SHARD_FIELDS = ("shard_id", "state", "attempts", "exit_code", "peak_gib", "cpu_s", "started_at", "ended_at", "blocked_why", "attempt_host")
+SHARD_FIELDS = ("shard_id", "state", "attempts", "exit_code", "peak_gib", "cpu_s", "started_at", "ended_at", "blocked_why",
+                "attempt_host", "instance_of", "tree")
 REMOTE_HOST_PREFIX = "worker:"
 BODY_PREVIEW = 600
 
@@ -322,7 +323,7 @@ def collect(
         ranked.append((cpu_cores, len(run_s), float(j["created_at"]), {
             **{k: v for k, v in j.items() if k != "manifest"},
             "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s),
-                        "kind": kinds.get(str(s.get("shard_id")), "task")} for s in j["shards"]],
+                        "kind": kinds.get(str(s.get("instance_of") or s.get("shard_id")), "task")} for s in j["shards"]],
             "cpu_cores": cpu_cores, "cpu_by_host": cpu_by_host, "mem_gib": mem, "running": len(run_s),
             # The class it runs in (a high job awaiting approval runs as medium), and whether it
             # holds its host (its approval is then the exclusive one).
