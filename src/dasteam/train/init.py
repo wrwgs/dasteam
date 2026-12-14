@@ -7,6 +7,11 @@ batches, and writes a new weights file (the trainer is its one writer: atomic re
 over time goes to stderr and to the trainer's log (`eventlog.QueueTrainLog`). `queue train-serve`
 then resumes from the weights and follows the runs that finish from then on.
 
+Fading: each run's loss is weighted by 2^(-age / `half_life_h`), its age measured from the
+newest run's start in the series log (`records_from_logs` gives it before the first record), so
+the weights do not depend on when train-init runs; a half-life of 0 weighs every run 1. The
+loss logged over time is the runs' unweighted mean.
+
 Runs used: finished (`done`, `failed`), with a series, not excluded by the queue's
 `train_exclude`, and started at or after the first record of the event log read: a run that
 started before it has neighbours the log does not show and would be learned as if it ran alone.
@@ -39,7 +44,7 @@ from ..queue.model_weights import Dims
 from ..queue.predictor import weights_path
 from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
-from .model import TRAINED_STATUSES, Trainer
+from .model import TRAINED_STATUSES, Trainer, decay_weight
 from .serve import TrainerLock, TrainerRunning, limit_resources, lock_path
 
 EPOCHS = 3
@@ -100,18 +105,21 @@ def shuffled(records: Iterator[RunRecord], size: int, rng: random.Random) -> Ite
     yield from buf
 
 
-def train_init(trainer: Trainer, records: Callable[[dict[str, int]], Iterator[RunRecord]], covered_from: float | None,
-               log: QueueTrainLog, *, epochs: int = EPOCHS, batch: int = BATCH, shuffle: int = SHUFFLE,
-               include_unmatched: bool = False, seed: int = 0, log_every: int = LOG_EVERY,
-               clock: Callable[[], float] = time.time, say: Callable[[str], None] = lambda _l: None) -> Counts:
+def train_init(trainer: Trainer, records: Callable[[dict[str, float]], Iterator[RunRecord]],
+               covered_from: float | None, log: QueueTrainLog, *, epochs: int = EPOCHS, batch: int = BATCH,
+               shuffle: int = SHUFFLE, half_life_h: float = 0.0, include_unmatched: bool = False, seed: int = 0,
+               log_every: int = LOG_EVERY, clock: Callable[[], float] = time.time,
+               say: Callable[[str], None] = lambda _l: None) -> Counts:
     """`epochs` passes over the runs `records()` gives (called once per pass, with a stats dict
-    it fills), in shuffled batches; a loss line every `log_every` batches and at each pass's
-    end. Returns the first pass's counts; the caller saves the weights."""
+    it fills; with a `half_life_h` it must put `newest_start` there before its first record, as
+    `records_from_logs` does), in shuffled batches, each run's loss weighted by `decay_weight`;
+    a loss line every `log_every` batches and at each pass's end. Returns the first pass's
+    counts; the caller saves the weights."""
     counts = Counts()
     log.line(clock(), phase="init", event="start", epochs=epochs, batch=batch, shuffle=shuffle,
-             covered_from=covered_from, include_unmatched=include_unmatched)
+             half_life_h=half_life_h, covered_from=covered_from, include_unmatched=include_unmatched)
     for epoch in range(1, epochs + 1):
-        stats: dict[str, int] = {}
+        stats: dict[str, float] = {}
         first = epoch == 1
         runs = shuffled(selected(records(stats), trainer, covered_from, include_unmatched, counts if first else None),
                         shuffle, random.Random(seed + epoch))
@@ -121,7 +129,13 @@ def train_init(trainer: Trainer, records: Callable[[dict[str, int]], Iterator[Ru
 
         def flush() -> None:
             nonlocal acc, acc_runs, n_batches
-            loss = trainer.step_batch(pending)
+            weights = None
+            if half_life_h > 0.0:
+                if "newest_start" not in stats:
+                    raise ValueError("train-init: the runs' source gives no newest_start to measure ages from")
+                newest = stats["newest_start"]
+                weights = [decay_weight(newest - r.start, half_life_h) for r in pending]
+            loss = trainer.step_batch(pending, weights)
             if loss is not None:
                 acc += loss * len(pending)
                 acc_runs += len(pending)
@@ -147,7 +161,7 @@ def train_init(trainer: Trainer, records: Callable[[dict[str, int]], Iterator[Ru
             flush()
         line()
         if first:
-            counts.key_tokens = stats.get("key_tokens", 0)
+            counts.key_tokens = int(stats.get("key_tokens", 0))
     log.line(clock(), phase="init", event="end", steps=trainer.steps, **counts.as_dict())
     return counts
 
@@ -173,13 +187,15 @@ def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str,
                               lr=lr, seed=seed)
             say(f"{len(events)} event and {len(series)} series log files; event log from "
                 f"{time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(covered_from)) if covered_from else 'nowhere'}"
-                + (f"; excluding {exclusion_text(qcfg.train_exclude)}" if qcfg.train_exclude else ""))
+                + (f"; excluding {exclusion_text(qcfg.train_exclude)}" if qcfg.train_exclude else "")
+                + (f"; half-life {qcfg.train_half_life_h:g} h" if qcfg.train_half_life_h > 0 else "; no fading"))
 
-            def records(stats: dict[str, int]) -> Iterator[RunRecord]:
+            def records(stats: dict[str, float]) -> Iterator[RunRecord]:
                 return records_from_logs(events, series, local_name, stats)
 
             counts = train_init(trainer, records, covered_from, QueueTrainLog(logs_dir, queue_name), epochs=epochs,
-                                batch=batch, shuffle=shuffle, include_unmatched=include_unmatched, seed=seed, say=say)
+                                batch=batch, shuffle=shuffle, half_life_h=qcfg.train_half_life_h,
+                                include_unmatched=include_unmatched, seed=seed, say=say)
             if not trainer.steps:
                 say(f"no run to learn from ({counts.summary()}); weights not written")
                 return 1

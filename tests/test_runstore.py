@@ -82,6 +82,22 @@ class TestRunStore(unittest.TestCase):
             self.assertEqual(r.runs(b), [])
             self.assertEqual(r.runs(c), [rec(c, 4)])  # b's run left in the ring is not c's
 
+    def test_a_located_record_reads_again_until_its_slot_is_reused(self) -> None:
+        with RunStoreWriter(self.path, **SMALL) as w:
+            w.append(rec("p|make a", 0))
+            w.append(rec("p|make b", 1))
+            with RunStoreReader(self.path) as r:
+                rows = sorted(r.located())
+                self.assertEqual([(seq, x.key_exact) for seq, _, _, x in rows], [(1, "p|make a"), (2, "p|make b")])
+                self.assertEqual([seq for seq, _, _, _ in r.located(since_seq=1)], [2])
+                seq, idx, pos, first = rows[0]
+                self.assertEqual(r.record_at(idx, pos, seq), first)
+                self.assertIsNone(r.record_at(idx, pos, seq + 7))  # another run's sequence number
+                self.assertIsNone(r.record_at(idx, 99, seq))
+                for n in range(2, 5):  # the ring of 3 comes round to the first slot
+                    w.append(rec("p|make a", n))
+                self.assertIsNone(r.record_at(idx, pos, seq))
+
     def test_torn_writes_read_as_absent_never_as_data(self) -> None:
         with RunStoreWriter(self.path, **SMALL) as w:
             w.append(rec("p|a", 1))
