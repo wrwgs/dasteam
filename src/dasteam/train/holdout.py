@@ -13,8 +13,8 @@ the runs of the history already finished) and learned from with the given replay
 run is scored at its start as the shadow log scores a shard the dispatcher starts
 (`shadow.ShadowRecorder`): the model by `ModelWeights.roll` on the weights written at the last
 poll before it, with the runs then running on its machine as its neighbours, calibrated by
-`shadow.Calibrator` on the scored runs that ended before its start (`raw`: uncalibrated), and the default by
-the estimate its `start` event recorded (`RunRecord.default`: what the history of the runs
+`calibration.Calibrator` on the scored runs that ended before its start (`raw`: uncalibrated),
+and the default by the estimate its `start` event recorded (`RunRecord.default`: what the history of the runs
 finished before it gave). Scores, for the model and the default, of the peak memory over the run,
 the CPU (the run's mean cores) and the remaining time at the start: coverage of the high estimate
 (the share of runs at or below it) and the median absolute error of the typical one; for all
@@ -44,13 +44,13 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..config import QueueConfig
+from ..queue.calibration import Calibrator
 from ..queue.eventlog import QueueTrainLog
 from ..queue.model_weights import Dims, ModelWeights, key_profile
 from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
 from ..queue.runstore import RunStoreWriter
 from ..queue.scheduler import expected_remaining_s
-from ..queue.shadow import Calibrator
 from .init import BATCH, EPOCHS, SHUFFLE, selected, train_init
 from .model import Trainer
 from .serve import ReplayPool, StoreFollower, limit_resources, serve
@@ -128,7 +128,7 @@ def evaluate(runs: Sequence[RunRecord], trainer: Trainer, workdir: Path, *, half
     `holdout` fraction of the runs), follow the history as train-serve with `replay`, and score
     the runs started at or after the cutoff (see the module docstring). `runs` are the runs
     train-init would use; `workdir` is a temporary directory for the store and weights;
-    `calibrator` has the live one's settings (`shadow.Calibrator()`) unless given."""
+    `calibrator` has the live one's settings (`calibration.Calibrator()`) unless given."""
     order = sorted(runs, key=lambda r: r.start)
     if cutoff is None:
         cutoff = order[min(len(order) - 1, int(len(order) * (1.0 - holdout)))].start
