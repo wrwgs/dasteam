@@ -404,8 +404,8 @@ def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: li
 
 def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free: dict[int, int] | None) -> None:
     """What `msg wait` refuses to start without, for a joined top-level session (member, manager or
-    architect): `--status` (what it waits on), and for a member that takes assigned work
-    (`declares_capacity`) also `--free`. A sub-agent's wait comes back in slices and is run again
+    architect): `--status` (what it waits on), and for a member or manager (`declares_capacity`:
+    not an architect) also `--free`. A sub-agent's wait comes back in slices and is run again
     unchanged, so it needs neither. The refusal names the missing flags and a correct command."""
     if not sess or sess.get("parent_agent") or "." in str(sess.get("agent") or ""):
         return
@@ -580,7 +580,7 @@ def build_parser() -> StrictParser:
                     help="set your status first, as `msg status` does: one command instead of two")
     pc.add_argument("--free", metavar="L<n>=<k>,...",
                     help="with --status: your free slots by level, e.g. L6=1 or L7=1,L6=2; 0: none. Required with "
-                         "--status for members that take assigned work")
+                         "--status for members and managers (not architects)")
 
     # wait
     pw = sub.add_parser("wait", help="wait for actionable mail (0 idle LLM turns, in-process heartbeat)")
@@ -596,7 +596,7 @@ def build_parser() -> StrictParser:
                          "default for a sub-agent, whose CLI cuts long foreground commands; 0: never")
     pw.add_argument("--free", metavar="L<n>=<k>,...",
                     help="your free slots by level, e.g. L6=1 or L7=1,L6=2 (unused sub-agent slots); 0: none. "
-                         "Required for members that take assigned work")
+                         "Required for members and managers (not architects)")
     pw.add_argument("--status", metavar="TEXT",
                     help="set your status first, as `msg status` does (what you are waiting on): "
                          "one command instead of `msg status` and `msg wait`. Required for members, "
@@ -940,8 +940,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             agent, topics, _, role = _resolve_identity(
                 store, config, args, require_agent=True, require_topic=True
             )
-            if role != "manager":
-                raise UsageError("only a manager puts a member on standby")
+            if role not in STAFFING_ROLES:
+                raise UsageError("only a manager or architect puts a member on standby")
             topic = _one_topic(topics, "standing by")
             res = store.set_standby(agent=args.member, by=agent or "")
             note = " ".join(args.note).strip()
@@ -1090,7 +1090,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 sess = store.get_session(session_id=sid) if sid else None
                 if args.free is None and sess and declares_capacity(sess):
                     raise UsageError(
-                        "a member that takes assigned work sets its status with its free slots: add --free L6=1 "
+                        "a member or manager sets its status with its free slots: add --free L6=1 "
                         "(your free slots by level, e.g. unused sub-agent slots: L7=1,L6=2; 0 if none)"
                     )
                 _status_first(store, config, agent, topics, sid, args.status, args.free, "check")

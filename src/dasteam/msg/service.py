@@ -48,7 +48,7 @@ def stale_status_minutes(row: dict[str, Any], now: float, *, active_now: bool = 
 def capacity_text(row: dict[str, Any]) -> str | None:
     """A roster row's free slots by level: `free L7=1,L6=2` (zero levels dropped), `standby` (a
     manager has no work for it now, see `set_standby`), `free L6=1, standby`, `free 0` for a
-    member that declared none free, or None for one that never declared (and staffing roles)."""
+    member that declared none free, or None for one that never declared (and architects)."""
     levels = normalize_free(row.get("free_levels"))
     text = f"free {format_free(levels)}"
     if row.get("standby"):

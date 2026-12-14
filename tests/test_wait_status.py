@@ -17,6 +17,7 @@ from typing import Any, Callable
 from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.config import load_config
 from dasteam.daemon.watch import run_codex_watcher
+from dasteam.levels import load_free
 from dasteam.msg.cli import run_cli
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_TEMPFAIL, EX_USAGE, now_ts
@@ -43,6 +44,7 @@ class StatusCase(unittest.TestCase):
         self.store.create_topic("t")
         self.store.join_session(session_id="w-1", agent="Worker", topics=["t"], status="coding")
         self.store.join_session(session_id="m-1", agent="Lead", topics=["t"], role="manager", status="managing")
+        self.store.join_session(session_id="a-1", agent="Ada", topics=["t"], role="architect", status="ruling")
         self.store.declare_free(agent="Worker", free=0, session_id="w-1")
 
     def tearDown(self) -> None:
@@ -125,10 +127,21 @@ class TestWaitStatus(StatusCase):
         self.assertEqual(rc, EX_USAGE)
         self.assertIn("msg retire", err)
         self.assertEqual(self.session()["state"], "active")
-        # A manager waits without --free.
-        self.assertEqual(self.msg("wait", "--status", "waiting on Worker", "--timeout", "0.05",
-                                  agent="Lead", session="m-1")[0], 2)
+        # A manager declares its free slots as a member does; an architect (it runs no sub-agents) does not.
+        rc, _, err = self.msg("wait", "--status", "waiting on Worker", "--timeout", "0.05", agent="Lead", session="m-1")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("msg wait needs --free L6=1", err)
+        self.assertIn('msg wait --status "waiting on review of #12" --free 0', err)
+        self.assertEqual(self.session("m-1")["status"], "managing")
+        rc, _, err = self.msg("wait", "--manager", "--timeout", "0.05", "--free", "L6=1", agent="Lead", session="m-1")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn('msg wait needs --status "<what you are waiting on>"', err)
+        self.assertEqual(self.msg("wait", "--manager", "--status", "waiting on Worker", "--free", "L6=1",
+                                  "--timeout", "0.05", agent="Lead", session="m-1")[0], 2)
         self.assertEqual(self.session("m-1")["status"], "waiting on Worker")
+        self.assertEqual(load_free(self.session("m-1")["free_levels"]), {6: 1})
+        self.assertEqual(self.msg("wait", "--status", "ruling", "--timeout", "0.05", agent="Ada", session="a-1")[0], 2)
+        self.assertEqual(self.session("a-1")["status"], "ruling")
         # A sub-agent's wait comes back in slices with its status set; its capacity is its parent's.
         self.store.join_session(session_id="ws-1", agent="Worker.scout", topics=["t"], status="scouting")
         rc, _, err = self.msg("wait", "--status", "waiting on Worker", "--slice", "0.05",
@@ -151,7 +164,8 @@ class TestWakeTexts(StatusCase):
     """What wakes or holds a root member names the command with the flags it needs."""
 
     def test_the_codex_wake_and_the_stop_hook_name_status_and_capacity(self) -> None:
-        for agent, sid, flags in (("Worker", "w-1", ' --status "..." --free L6=1'), ("Lead", "m-1", ' --status "..."')):
+        for agent, sid, flags in (("Worker", "w-1", ' --status "..." --free L6=1'), ("Lead", "m-1", ' --status "..." --free L6=1'),
+                             ("Ada", "a-1", ' --status "..."')):
             self.mail(agent)
             out = io.StringIO()
             with redirect_stdout(out):
@@ -193,8 +207,12 @@ class TestCheckStatus(StatusCase):
         rc, _, err = self.msg("check", "--free", "0")
         self.assertEqual(rc, EX_USAGE)
         self.assertIn("--free goes with --status", err)
-        self.assertEqual(self.msg("check", "--status", "reading mail", agent="Lead", session="m-1")[0], 0)
+        rc, _, err = self.msg("check", "--status", "reading mail", agent="Lead", session="m-1")
+        self.assertEqual(rc, EX_USAGE)  # a manager declares its free slots too
+        self.assertIn("add --free L6=1", err)
+        self.assertEqual(self.msg("check", "--status", "reading mail", "--free", "0", agent="Lead", session="m-1")[0], 0)
         self.assertEqual(self.session("m-1")["status"], "reading mail")
+        self.assertEqual(self.msg("check", "--status", "reading mail", agent="Ada", session="a-1")[0], 0)  # an architect does not
         # Without --status, check changes no status.
         before = self.session()["status_at"]
         self.assertEqual(self.msg("check")[0], 0)
