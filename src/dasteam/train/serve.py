@@ -1,4 +1,5 @@
-"""`queue train-serve`: one trainer per queue, stepping as runs finish and writing the weights.
+"""`queue train-serve`: one trainer per queue, stepping as runs finish and writing the weights
+(and, with them, the trainer's status file: `queue.train_status`).
 
 With the queue's `train_replay` = k > 0 each step takes the runs finished since the last poll
 (at most `ONLINE_BATCH` a step) plus k older stored runs, a replay sample drawn from the run-data
@@ -36,6 +37,7 @@ from ..platform import singleton
 from ..queue.predictor import train_lock_path, weights_path
 from ..queue.runrecord import RunRecord
 from ..queue.runstore import RunStoreReader, runs_path
+from ..queue.train_status import TrainStatus, read_status, recover_from_train_log, status_path
 from .model import Trainer
 
 ONLINE_BATCH = 32  # new runs at most in one online step with replay
@@ -85,18 +87,31 @@ def limit_resources(qcfg: QueueConfig) -> None:
 def serve(trainer: Trainer, poll: Callable[[], Iterable[RunRecord]], *, interval_s: float = 10.0,
           stop: Callable[[], bool] = lambda: False, clock: Callable[[], float] = time.time,
           sleep: Callable[[float], None] = time.sleep, log: QueueTrainLog | None = None,
-          replay: Callable[[], list[RunRecord]] | None = None) -> None:
+          replay: Callable[[], list[RunRecord]] | None = None, status: TrainStatus | None = None,
+          status_file: Path | None = None) -> None:
     """Until `stop()`: learn from the runs `poll()` returns (the runs finished since its last
-    call) and, when any step was taken, write the weights once (and a loss line to `log`); then
-    wait `interval_s`. Without `replay`, a step on each run; with it, a step on each batch of at
-    most `ONLINE_BATCH` of the runs the trainer learns from together with the runs `replay()`
-    draws for it (the line's loss is then the steps' mean over both)."""
+    call) and, when any step was taken, write the weights once (and a loss line to `log`, and
+    `status` to `status_file`); then wait `interval_s`. Without `replay`, a step on each run;
+    with it, a step on each batch of at most `ONLINE_BATCH` of the runs the trainer learns from
+    together with the runs `replay()` draws for it (the line's loss is then the steps' mean over
+    both). `status` counts the new runs learned (with the loss of their step) and those
+    `train_exclude` left out, not the replayed ones."""
     while not stop():
+        now = clock()
         runs = list(poll())
         losses: list[float] = []
         learned = replayed = 0
+        if status is not None:
+            for rec in runs:
+                if trainer.excluded(rec):
+                    status.left_out(rec.machine)
         if replay is None:
-            losses = [x for x in (trainer.step(rec) for rec in runs) if x is not None]
+            for rec in runs:
+                loss = trainer.step(rec)
+                if loss is not None:
+                    losses.append(loss)
+                    if status is not None:
+                        status.learned(rec.machine, rec.start, loss, now)
             learned = len(losses)
         else:
             new = [rec for rec in runs if trainer.trains_on(rec)]
@@ -108,16 +123,42 @@ def serve(trainer: Trainer, poll: Callable[[], Iterable[RunRecord]], *, interval
                     losses.append(loss)
                     learned += len(chunk)
                     replayed += len(sample)
+                    if status is not None:
+                        for rec in chunk:
+                            status.learned(rec.machine, rec.start, loss, now)
         if losses:
             now = clock()
             trainer.save(now)
+            mean = sum(losses) / len(losses)
             if log is not None:
                 extra = {"replayed": replayed} if replay is not None else {}
-                log.line(now, phase="online", runs=learned, steps=trainer.steps,
-                         loss=round(sum(losses) / len(losses), 5), **extra)
+                log.line(now, phase="online", runs=learned, steps=trainer.steps, loss=round(mean, 5), **extra)
+            if status is not None and status_file is not None:
+                status.saved(trainer.steps, now, mean)
+                status.write(status_file, now)
         if stop():
             break
         sleep(interval_s)
+
+
+def resumed_status(trainer: Trainer, path: Path, logs_dir: Path, qcfg: QueueConfig) -> TrainStatus:
+    """The status of the weights the trainer starts with: afresh, an empty one (born at its first
+    save); resumed, the status file when its steps do not exceed the weights', else what the
+    trainer's log holds (`recover_from_train_log`), else an empty one of unknown birth; the
+    queue's `train_exclude` and `train_half_life_h` as now configured."""
+    st: TrainStatus | None = None
+    if trainer.steps > 0:
+        d = read_status(path)
+        if d is not None and int(d.get("steps") or 0) <= trainer.steps:
+            st = TrainStatus.from_dict(d)
+        else:
+            st = recover_from_train_log(logs_dir, qcfg.name, trainer.steps)
+        if st is None:
+            st = TrainStatus(recovered="none: weights trained before the status file", steps=trainer.steps)
+    st = st or TrainStatus()
+    st.exclude = dict(trainer.exclude)
+    st.half_life_h = float(qcfg.train_half_life_h) if qcfg.train_half_life_h else None
+    return st
 
 
 def weighted_sample(entries: list[tuple[float, Any]], k: int, rng: random.Random,
@@ -274,10 +315,13 @@ def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s
                       if pool is not None else "; no replay")
             print(f"queue {queue_name}: trainer: {trainer.resume_note}; weights {wpath}{excluded}{replay}",
                   file=sys.stderr)
+            spath = status_path(home, queue_name)
+            status = resumed_status(trainer, spath, logs_dir, qcfg)
             try:
                 serve(trainer, follower, interval_s=interval_s, stop=lambda: bool(stopping),
                       log=QueueTrainLog(logs_dir, queue_name),
-                      replay=(lambda: follower.sample(qcfg.train_replay)) if pool is not None else None)
+                      replay=(lambda: follower.sample(qcfg.train_replay)) if pool is not None else None,
+                      status=status, status_file=spath)
             finally:
                 follower.close()
     except TrainerRunning as e:

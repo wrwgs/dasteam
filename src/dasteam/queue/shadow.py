@@ -153,12 +153,44 @@ def summarize(entries: Sequence[tuple[float, str, tuple[float, ...], tuple[bool,
     return out
 
 
+HOURS = 24
+HOUR = 3600.0
+
+
+def hourly(entries: Sequence[tuple[float, str, tuple[float, ...], tuple[bool, ...]]], now: float,
+           hours: int = HOURS) -> list[dict[str, Any]]:
+    """The coverage of the high prediction by clock hour over the last `hours` hours (all machines),
+    oldest first, the current hour last: per hour its start `t`, the runs scored `n`, and for the
+    model and the default the share per metric (`METRICS` order), None for an hour without runs.
+    One pass over the entries."""
+    last = int(now // HOUR)
+    first = last - hours + 1
+    n = [0] * hours
+    hits = [[0] * 6 for _ in range(hours)]
+    for t, _machine, _errs, covs in entries:
+        i = int(t // HOUR) - first
+        if 0 <= i < hours:
+            n[i] += 1
+            row = hits[i]
+            for k in range(6):
+                if covs[k]:
+                    row[k] += 1
+    out = []
+    for i in range(hours):
+        share = [round(h / n[i], 4) for h in hits[i]] if n[i] else None
+        out.append({"t": (first + i) * HOUR, "n": n[i], "model": share[:3] if share else None,
+                    "default": share[3:] if share else None})
+    return out
+
+
 class ShadowScore:
     """The model's accuracy from the shadow log at `path`, kept current by reading only what was
     appended since the last call (following a rotation into the previous file): the scored runs
     of the last `keep_s` seconds are held (a tuple of 14 numbers each), and `summary`
-    recomputes the windows at most every RECOMPUTE_S seconds (sorting each window's errors).
-    The first call reads the log whole (at most SHADOW_ROTATE_BYTES and one previous file)."""
+    recomputes the windows, the hourly coverage (`hourly`) and the time the current weights'
+    first scored run was logged (`live_since`) at most every RECOMPUTE_S seconds (one pass over
+    the held runs, sorting each window's errors). The first call reads the log whole (at most
+    SHADOW_ROTATE_BYTES and one previous file)."""
 
     def __init__(self, path: Path, keep_s: float = WINDOWS[-1][1]) -> None:
         self.path = Path(path)
@@ -167,6 +199,9 @@ class ShadowScore:
         self._ino: int | None = None
         self._off = 0
         self._summary: dict[str, Any] | None = None
+        self._hourly: list[dict[str, Any]] = []
+        self._live_since: float | None = None
+        self._born: float | None = None
         self._at = 0.0
 
     def _consume(self, p: Path, off: int) -> int:
@@ -209,12 +244,27 @@ class ShadowScore:
         while self._entries and self._entries[0][0] < now - self.keep_s:
             self._entries.popleft()
 
-    def summary(self, now: float, *, max_age_s: float = RECOMPUTE_S) -> dict[str, Any]:
+    def summary(self, now: float, *, max_age_s: float = RECOMPUTE_S, born: float | None = None) -> dict[str, Any]:
+        """The windows' scores (`summarize`); `born`, when the current weights were made, for
+        `live_since` (a change of it recomputes at once)."""
         self.refresh(now)
-        if self._summary is None or now - self._at >= max_age_s:
+        if self._summary is None or now - self._at >= max_age_s or born != self._born:
             self._summary = summarize(self._entries, now)
+            self._hourly = hourly(self._entries, now)
+            self._born = born
+            self._live_since = (None if born is None or born < now - self.keep_s
+                                else min((e[0] for e in self._entries if e[0] >= born), default=None))
             self._at = now
         return self._summary
+
+    def hourly(self) -> list[dict[str, Any]]:
+        """The hourly coverage as of the last `summary`."""
+        return self._hourly
+
+    def live_since(self) -> float | None:
+        """As of the last `summary`: when the first scored run at or after its `born` was logged;
+        None without `born`, for a `born` older than the runs held (`keep_s`), or before such a run."""
+        return self._live_since
 
 
 def accuracy_text(win: Mapping[str, Any]) -> str:

@@ -20,6 +20,8 @@ from dasteam.queue.predictor import ModelPredictor, PredictorSwitch, ShardQuery,
 from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreWriter, runs_path
 from dasteam.queue.scheduler import History
+from dasteam.queue.eventlog import QueueTrainLog
+from dasteam.queue.train_status import TrainStatus, read_status, status_path
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
 if HAVE_TORCH:
@@ -27,8 +29,8 @@ if HAVE_TORCH:
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch
     from dasteam.train.model import ShardModel, Trainer, memory_target, peak_target, start_weights
-    from dasteam.train.serve import (ReplayPool, StoreFollower, TrainerLock, TrainerRunning, lock_path, serve,
-                                     weighted_sample)
+    from dasteam.train.serve import (ReplayPool, StoreFollower, TrainerLock, TrainerRunning, lock_path, resumed_status,
+                                     serve, weighted_sample)
 
 NOW = 1_000_000.0
 # The plain-Python pass computes in float64 from the float32 weights, PyTorch in float32: on the
@@ -256,6 +258,40 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual(w.steps, 3)
         w.close()
 
+
+    def test_serve_writes_the_status_file_with_the_weights(self) -> None:
+        rng = random.Random(4)
+        early = replace(_run("test", rng), machine="moderato", start=NOW - 100)  # before moderato's bound: left out
+        later = replace(_run("build", rng), start=NOW + 50)
+        batches = [[_run("build", rng), early, later], [], [_run("test", rng, status="cancelled")]]
+        trainer = Trainer(self.path, Dims(), exclude={"moderato": NOW}, seed=0)
+        spath = status_path(self.home, "qm")
+        status = resumed_status(trainer, spath, self.home / "logs", QueueConfig(name="qm"))
+        serve(trainer, lambda: batches.pop(0), stop=lambda: not batches, clock=lambda: NOW + 60, sleep=lambda _: None,
+              status=status, status_file=spath)
+        d = read_status(spath)
+        assert d is not None
+        self.assertEqual((d["runs"], d["by_machine"], d["excluded"], d["exclude"]),
+                         (2, {"mac1": 2}, {"moderato": 1}, {"moderato": NOW}))
+        self.assertEqual((d["first_start"], d["last_start"], d["steps"], d["born"], d["last_step_at"]),
+                         (NOW, NOW + 50, 2, NOW + 60, NOW + 60))
+        self.assertEqual(d["loss_hourly"][0][2], 2)
+        # resumed from these weights: the file continues; a file ahead of the weights is not theirs
+        again = resumed_status(Trainer(self.path, exclude={"moderato": NOW}), spath, self.home / "logs", QueueConfig(name="qm"))
+        self.assertEqual((again.runs, again.born), (2, NOW + 60))
+        TrainStatus(runs=9, steps=99).write(spath, NOW)
+        none = resumed_status(Trainer(self.path), spath, self.home / "logs", QueueConfig(name="qm"))
+        self.assertEqual((none.runs, none.born, none.recovered), (0, None, "none: weights trained before the status file"))
+        log = QueueTrainLog(self.home / "logs", "qm")
+        log.line(NOW, phase="init", event="start", covered_from=NOW - 500)
+        log.line(NOW + 1, phase="init", event="end", steps=1, used={"mac1": 7}, excluded={})
+        rec = resumed_status(Trainer(self.path), spath, self.home / "logs", QueueConfig(name="qm"))
+        self.assertEqual((rec.runs, rec.born, rec.first_start, rec.recovered), (7, NOW + 1, NOW - 500, "trainer log"))
+        fresh = resumed_status(Trainer(self.home / "none.bin"), spath, self.home / "logs", QueueConfig(name="qm"))
+        self.assertEqual((fresh.runs, fresh.born), (0, None))  # afresh: born at its first save
+        recency = resumed_status(Trainer(self.home / "none.bin"), spath, self.home / "logs",
+                                 QueueConfig(name="qm", train_half_life_h=12.0))
+        self.assertEqual((recency.half_life_h, fresh.half_life_h), (12.0, None))  # shown only when runs fade
 
     def test_follower_gives_each_stored_run_once(self) -> None:
         rng = random.Random(5)

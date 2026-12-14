@@ -3,8 +3,9 @@
 Builds the run records from the event and series logs (archive, previous and current files)
 read-only, in memory, by the code the rebuild uses (`rundata.records_from_logs`; never into the
 run-data file, which belongs to the dispatcher), takes `epochs` passes over them in shuffled
-batches, and writes a new weights file (the trainer is its one writer: atomic replace). The loss
-over time goes to stderr and to the trainer's log (`eventlog.QueueTrainLog`). `queue train-serve`
+batches, and writes a new weights file (the trainer is its one writer: atomic replace) and the
+trainer's status file (`queue.train_status`: the runs used, by machine, and their window). The
+loss over time goes to stderr and to the trainer's log (`eventlog.QueueTrainLog`). `queue train-serve`
 then resumes from the weights and follows the runs that finish from then on.
 
 Fading: each run's loss is weighted by 2^(-age / `half_life_h`), its age measured from the
@@ -44,6 +45,7 @@ from ..queue.model_weights import Dims
 from ..queue.predictor import weights_path
 from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
+from ..queue.train_status import TrainStatus, status_path
 from .model import TRAINED_STATUSES, Trainer, decay_weight
 from .serve import TrainerLock, TrainerRunning, limit_resources, lock_path
 
@@ -62,6 +64,9 @@ class Counts:
     excluded: Counter[str] = field(default_factory=Counter)  # by train_exclude
     unfinished: Counter[str] = field(default_factory=Counter)  # cancelled, or without a series
     key_tokens: int = 0  # runs of the logs without a full token list (key_exact's eight tokens)
+    first_start: float | None = None  # the earliest and latest start of a run used
+    last_start: float | None = None
+    loss: float | None = None  # the mean loss of the last pass's last stretch (its last loss line)
 
     def summary(self) -> str:
         machines = sorted(set(self.used) | set(self.unmatched) | set(self.excluded) | set(self.unfinished))
@@ -88,6 +93,9 @@ def selected(records: Iterator[RunRecord], trainer: Trainer, covered_from: float
             reason = "used"
         if counts is not None:
             getattr(counts, reason)[rec.machine] += 1
+            if reason == "used":
+                counts.first_start = rec.start if counts.first_start is None else min(counts.first_start, rec.start)
+                counts.last_start = rec.start if counts.last_start is None else max(counts.last_start, rec.start)
         if reason == "used":
             yield rec
 
@@ -147,6 +155,7 @@ def train_init(trainer: Trainer, records: Callable[[dict[str, float]], Iterator[
             if acc_runs:
                 rec = log.line(clock(), phase="init", epoch=epoch, runs=n_runs, steps=trainer.steps,
                                loss=round(acc / acc_runs, 5))
+                counts.loss = rec["loss"]
                 say(f"epoch {epoch} runs {n_runs} steps {trainer.steps} loss {rec['loss']}")
             acc = acc_runs = 0.0
 
@@ -164,6 +173,19 @@ def train_init(trainer: Trainer, records: Callable[[dict[str, float]], Iterator[
             counts.key_tokens = int(stats.get("key_tokens", 0))
     log.line(clock(), phase="init", event="end", steps=trainer.steps, **counts.as_dict())
     return counts
+
+
+def status_of(counts: Counts, trainer: Trainer, now: float, half_life_h: float = 0.0) -> TrainStatus:
+    """The trainer's status (`queue.train_status`) of weights a first pass wrote at `now`: the
+    runs it used and left out, by machine, their window, its steps and last loss, and its
+    half-life (None without fading)."""
+    st = TrainStatus(born=now, runs=sum(counts.used.values()), by_machine=dict(counts.used),
+                     excluded=dict(counts.excluded), exclude=dict(trainer.exclude), first_start=counts.first_start,
+                     last_start=counts.last_start, half_life_h=half_life_h or None)
+    st.saved(trainer.steps, now, counts.loss)
+    if counts.loss is not None:
+        st.add_loss(now, counts.loss, st.runs)
+    return st
 
 
 def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str, qcfg: QueueConfig, *,
@@ -199,7 +221,9 @@ def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str,
             if not trainer.steps:
                 say(f"no run to learn from ({counts.summary()}); weights not written")
                 return 1
-            trainer.save(time.time())
+            now = time.time()
+            trainer.save(now)
+            status_of(counts, trainer, now, qcfg.train_half_life_h).write(status_path(home, queue_name), now)
             say(f"{counts.summary()}")
             say(f"weights {wpath}: {trainer.steps} steps")
     except TrainerRunning as e:
