@@ -36,7 +36,7 @@ from ..util import (
 )
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -314,6 +314,20 @@ CREATE TABLE IF NOT EXISTS listeners (
 );
 CREATE INDEX IF NOT EXISTS idx_listeners_agent ON listeners(agent, heartbeat_at);
 
+-- A second `msg wait` of a member who has a live listener queues here (one at a time) and takes
+-- over when that listener ends. A waiter is not a listener: `who`, the monitor and the Stop hook
+-- count only `listeners`.
+CREATE TABLE IF NOT EXISTS listener_waiters (
+    waiter_id       TEXT PRIMARY KEY,
+    session_id      TEXT,
+    agent           TEXT NOT NULL,
+    host            TEXT NOT NULL,
+    pid             INTEGER NOT NULL,
+    queued_at       REAL NOT NULL,
+    heartbeat_at    REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_listener_waiters_agent ON listener_waiters(agent);
+
 CREATE TABLE IF NOT EXISTS stop_hook_state (
     session_id      TEXT PRIMARY KEY,
     blocks          INTEGER NOT NULL DEFAULT 0,
@@ -415,6 +429,52 @@ def _row_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
     if row is None:
         return None
     return dict(row)
+
+
+_MODE_RANK = {"direct": 0, "manager": 1, "all": 2}
+
+
+def classify_peer_listeners(
+    live: list[dict[str, Any]],
+    *,
+    listener_id: str,
+    session_id: str | None,
+    mode: str,
+    topics: list[str],
+    allow_newer_covering: bool = False,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Classify other live listeners of this session/agent.
+
+    Returns `(covering_listener, narrower_listeners)`:
+    - `covering_listener`: the oldest live listener that already covers `mode` and `topics`
+      (strictly older than `listener_id`, or any covering listener when `allow_newer_covering=True`).
+    - `narrower_listeners`: live listeners strictly narrower than `(mode, topics)` to supersede.
+    """
+    same_sess = [l for l in live if l.get("session_id") in (session_id, None, "")] if session_id else live
+    mine = next((float(l.get("started_at") or 0.0) for l in same_sess if l["listener_id"] == listener_id), float("inf"))
+    my_rank = _MODE_RANK.get(mode, 0)
+    my_topics = set(topics)
+
+    covering: list[dict[str, Any]] = []
+    narrower: list[dict[str, Any]] = []
+    for l in same_sess:
+        if l["listener_id"] == listener_id:
+            continue
+        l_rank = _MODE_RANK.get(str(l.get("mode") or "direct"), 0)
+        l_topics = set(l.get("topics") or [])
+        covers_me = l_rank >= my_rank and my_topics <= l_topics
+        if covers_me:
+            if allow_newer_covering or (float(l.get("started_at") or 0.0), l["listener_id"]) < (mine, listener_id):
+                covering.append(l)
+        elif my_rank >= l_rank and l_topics <= my_topics:
+            narrower.append(l)
+
+    oldest = (
+        min(covering, key=lambda l: (float(l.get("started_at") or 0.0), l["listener_id"]))
+        if covering
+        else None
+    )
+    return oldest, narrower
 
 
 def _pid_alive_local(pid: int | None) -> bool:
@@ -538,7 +598,7 @@ class LocalStore:
         version 20 adds `shard_history.mean_gib` (a run's memory averaged over its time; unknown
         for older rows); version 21 adds `jobs.busy_admission` (a job admitted, or refused after a
         denial, while the queue was busy) and the `queue_room_waiters` table (created by the schema
-        script).
+        script); version 22 adds the `listener_waiters` table (created by the schema script).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -754,6 +814,7 @@ class LocalStore:
                 sid = (row["session_id"],)
                 conn.execute("INSERT OR IGNORE INTO replaced_sessions VALUES (?)", sid)
                 conn.execute("DELETE FROM listeners WHERE session_id = ?", sid)
+                conn.execute("DELETE FROM listener_waiters WHERE session_id = ?", sid)
                 conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", sid)
                 conn.execute("DELETE FROM sessions WHERE session_id = ?", sid)
             conn.execute("DELETE FROM replaced_sessions WHERE session_id = ?", (session_id,))
@@ -914,6 +975,7 @@ class LocalStore:
                     self._finish(conn, row, state=state, status=status_str, ts=ts)
                 if not session_id:
                     conn.execute("DELETE FROM listeners WHERE agent = ?", (agent_key,))  # also those without a session
+                    conn.execute("DELETE FROM listener_waiters WHERE agent = ?", (agent_key,))
         if moved:
             res["tasks"] = moved
             res["tasks_to"] = to[1] if to else None
@@ -1049,6 +1111,7 @@ class LocalStore:
         LocalStore._record_status(conn, session_id=row["session_id"], agent_key=row["agent"], agent_disp=row["agent_disp"],
                                   topics_json=row["topics_json"], status=status or "[LEFT]", ts=ts)
         conn.execute("DELETE FROM listeners WHERE session_id = ?", (row["session_id"],))
+        conn.execute("DELETE FROM listener_waiters WHERE session_id = ?", (row["session_id"],))
         conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (row["session_id"],))
         conn.execute(
             f"UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND agent = ? "
@@ -1140,6 +1203,7 @@ class LocalStore:
                 reason=f"{r['agent_disp']} {why}", ts=ts, reset=False,
             )
             conn.execute("DELETE FROM listeners WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
+            conn.execute("DELETE FROM listener_waiters WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
             conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (r["session_id"],))
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (r["session_id"],))
         return moved
@@ -1626,76 +1690,167 @@ class LocalStore:
         host: str | None = None,
         pid: int | None = None,
     ) -> dict[str, Any]:
+        with self._tx(write=True) as conn:
+            return self._register_listener(
+                conn, listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+                session_id=session_id, host=host, pid=pid,
+            )
+
+    def _register_listener(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        listener_id: str,
+        agent: str,
+        topics: list[str],
+        mode: str,
+        session_id: str | None,
+        host: str | None,
+        pid: int | None,
+    ) -> dict[str, Any]:
+        """`register_listener` inside the caller's write transaction."""
         agent_key, _ = validate_agent(agent)
         canon_topics = [validate_topic(t)[0] for t in topics]
         host_val = host or socket.gethostname()
         pid_val = pid if pid is not None else os.getpid()
         ts = now_ts()
+        self._check_replaced(conn, session_id)
+        # Refuse to arm listener for a [DONE] session
+        if session_id:
+            srow = conn.execute(
+                "SELECT state, status FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if srow and srow["state"] == "done":
+                raise UsageError(
+                    f"session {session_id} is marked [DONE]; update status before listening again"
+                )
+        else:
+            srow = conn.execute(
+                "SELECT state FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC LIMIT 1",
+                (agent_key,),
+            ).fetchone()
+            if srow and srow["state"] == "done":
+                raise UsageError(
+                    f"agent {agent} is marked [DONE]; run `msg status` or `msg join` before listening again"
+                )
+        # Ensure session_id exists before FK bind
+        sid_fk = None
+        if session_id:
+            exists = conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if exists:
+                sid_fk = session_id
+        conn.execute(
+            """
+            INSERT INTO listeners(
+                listener_id, session_id, agent, topics_json, mode, host, pid, started_at, heartbeat_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(listener_id) DO UPDATE SET
+                topics_json = excluded.topics_json,
+                mode = excluded.mode,
+                host = excluded.host,
+                pid = excluded.pid,
+                heartbeat_at = excluded.heartbeat_at
+            """,
+            (listener_id, sid_fk, agent_key, json.dumps(canon_topics), mode, host_val, pid_val, ts, ts),
+        )
+        # Refresh session heartbeat (NOT last_turn_at — waiting does not warm prompt cache!)
+        if sid_fk:
+            conn.execute("UPDATE sessions SET heartbeat_at = ? WHERE session_id = ?", (ts, sid_fk))
+        # Auto-resolve open listener_dead / stop_hook_giveup alerts now that this agent is listening again
+        conn.execute(
+            """
+            UPDATE alerts
+            SET resolved_at = ?
+            WHERE resolved_at IS NULL AND agent = ? AND kind IN ('listener_dead', 'stop_hook_giveup')
+            """,
+            (ts, agent_key),
+        )
+        # Prune long-dead listener rows from crashed/SIGKILLed processes
+        conn.execute("DELETE FROM listeners WHERE heartbeat_at < ?", (ts - 600.0,))
+        return {
+            "listener_id": listener_id,
+            "agent": agent_key,
+            "topics": canon_topics,
+            "mode": mode,
+            "host": host_val,
+            "pid": pid_val,
+            "heartbeat_at": ts,
+        }
+
+    def claim_listener(
+        self,
+        *,
+        listener_id: str,
+        agent: str,
+        topics: list[str],
+        mode: str = "direct",
+        session_id: str | None = None,
+        host: str | None = None,
+        pid: int | None = None,
+        require_session: bool = False,
+    ) -> dict[str, Any]:
+        """Become the listener of `agent` (like `register_listener`) unless a live listener already
+        covers this one, in one write transaction so that two claims cannot both succeed.
+
+        Returns `status`: `claimed` (registered; `narrower` lists the live listeners it supersedes),
+        `queued` (a live listener `listener` covers it: this one now waits behind it, and calling
+        again refreshes that and claims once it is gone), or `full` (a live listener covers it and
+        another waiter is already queued: only one may wait). A claim that succeeds leaves the
+        queue. `require_session` (a queued wait of a joined member): `gone` when that session is
+        no longer active."""
+        agent_key, _ = validate_agent(agent)
+        host_val = host or socket.gethostname()
+        pid_val = pid if pid is not None else os.getpid()
+        ts = now_ts()
         with self._tx(write=True) as conn:
             self._check_replaced(conn, session_id)
-            # Refuse to arm listener for a [DONE] session
-            if session_id:
-                srow = conn.execute(
-                    "SELECT state, status FROM sessions WHERE session_id = ?", (session_id,)
+            if require_session:
+                key, value = ("session_id", session_id) if session_id else ("agent", agent_key)
+                row = conn.execute(
+                    f"SELECT state FROM sessions WHERE {key} = ? ORDER BY heartbeat_at DESC LIMIT 1", (value,)
                 ).fetchone()
-                if srow and srow["state"] == "done":
-                    raise UsageError(
-                        f"session {session_id} is marked [DONE]; update status before listening again"
-                    )
-            else:
-                srow = conn.execute(
-                    "SELECT state FROM sessions WHERE agent = ? ORDER BY heartbeat_at DESC LIMIT 1",
-                    (agent_key,),
-                ).fetchone()
-                if srow and srow["state"] == "done":
-                    raise UsageError(
-                        f"agent {agent} is marked [DONE]; run `msg status` or `msg join` before listening again"
-                    )
-            # Ensure session_id exists before FK bind
-            sid_fk = None
-            if session_id:
-                exists = conn.execute(
-                    "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
-                ).fetchone()
-                if exists:
-                    sid_fk = session_id
+                if row is None or row["state"] != "active":
+                    return {"status": "gone"}
+            live = self._live_listeners(conn, agent=agent_key)
+            covering, narrower = classify_peer_listeners(
+                live, listener_id=listener_id, session_id=session_id, mode=mode, topics=topics,
+                allow_newer_covering=True,
+            )
+            if covering is None:
+                res = self._register_listener(
+                    conn, listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+                    session_id=session_id, host=host_val, pid=pid_val,
+                )
+                conn.execute("DELETE FROM listener_waiters WHERE waiter_id = ?", (listener_id,))
+                return {"status": "claimed", "narrower": narrower, "listener_id": res["listener_id"]}
+            conn.execute("DELETE FROM listener_waiters WHERE heartbeat_at < ?", (ts - self.config.listener_stale_s,))
+            others = []
+            for r in conn.execute(
+                "SELECT * FROM listener_waiters WHERE agent = ? AND waiter_id != ?", (agent_key, listener_id)
+            ).fetchall():
+                if r["host"] == socket.gethostname() and not _pid_alive_local(r["pid"]):
+                    conn.execute("DELETE FROM listener_waiters WHERE waiter_id = ?", (r["waiter_id"],))
+                elif not session_id or r["session_id"] in (session_id, None, ""):
+                    others.append(r)
+            if others:
+                return {"status": "full", "listener": covering}
             conn.execute(
                 """
-                INSERT INTO listeners(
-                    listener_id, session_id, agent, topics_json, mode, host, pid, started_at, heartbeat_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(listener_id) DO UPDATE SET
-                    topics_json = excluded.topics_json,
-                    mode = excluded.mode,
-                    host = excluded.host,
-                    pid = excluded.pid,
-                    heartbeat_at = excluded.heartbeat_at
+                INSERT INTO listener_waiters(waiter_id, session_id, agent, host, pid, queued_at, heartbeat_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(waiter_id) DO UPDATE SET heartbeat_at = excluded.heartbeat_at
                 """,
-                (listener_id, sid_fk, agent_key, json.dumps(canon_topics), mode, host_val, pid_val, ts, ts),
+                (listener_id, session_id or None, agent_key, host_val, pid_val, ts, ts),
             )
-            # Refresh session heartbeat (NOT last_turn_at — waiting does not warm prompt cache!)
-            if sid_fk:
-                conn.execute("UPDATE sessions SET heartbeat_at = ? WHERE session_id = ?", (ts, sid_fk))
-            # Auto-resolve open listener_dead / stop_hook_giveup alerts now that this agent is listening again
-            conn.execute(
-                """
-                UPDATE alerts
-                SET resolved_at = ?
-                WHERE resolved_at IS NULL AND agent = ? AND kind IN ('listener_dead', 'stop_hook_giveup')
-                """,
-                (ts, agent_key),
-            )
-            # Prune long-dead listener rows from crashed/SIGKILLed processes
-            conn.execute("DELETE FROM listeners WHERE heartbeat_at < ?", (ts - 600.0,))
-            return {
-                "listener_id": listener_id,
-                "agent": agent_key,
-                "topics": canon_topics,
-                "mode": mode,
-                "host": host_val,
-                "pid": pid_val,
-                "heartbeat_at": ts,
-            }
+            return {"status": "queued", "listener": covering}
+
+    def release_listener_waiter(self, waiter_id: str) -> dict[str, Any]:
+        """Leave the queue behind a listener (a wait that ended, timed out or was stopped)."""
+        with self._tx(write=True) as conn:
+            cur = conn.execute("DELETE FROM listener_waiters WHERE waiter_id = ?", (waiter_id,))
+            return {"removed": cur.rowcount > 0}
 
     def heartbeat_listener(self, listener_id: str) -> dict[str, Any]:
         ts = now_ts()
@@ -1732,6 +1887,17 @@ class LocalStore:
         agent: str | None = None,
         stale_s: float | None = None,
     ) -> list[dict[str, Any]]:
+        with self._tx(write=False) as conn:
+            return self._live_listeners(conn, session_id=session_id, agent=agent, stale_s=stale_s)
+
+    def _live_listeners(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str | None = None,
+        agent: str | None = None,
+        stale_s: float | None = None,
+    ) -> list[dict[str, Any]]:
         cutoff = now_ts() - (stale_s if stale_s is not None else self.config.listener_stale_s)
         local_host = socket.gethostname()
         clauses = ["heartbeat_at >= ?"]
@@ -1742,11 +1908,10 @@ class LocalStore:
         if agent:
             clauses.append("agent = ?")
             params.append(validate_agent(agent)[0])
-        with self._tx(write=False) as conn:
-            rows = conn.execute(
-                f"SELECT * FROM listeners WHERE {' AND '.join(clauses)} ORDER BY heartbeat_at DESC",
-                params,
-            ).fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM listeners WHERE {' AND '.join(clauses)} ORDER BY heartbeat_at DESC",
+            params,
+        ).fetchall()
         out: list[dict[str, Any]] = []
         for r in rows:
             d = dict(r)

@@ -8,7 +8,7 @@ description: Coordinate multi-agent sessions through the dasteam mailbox (`msg`)
 For members. A sub-agent does not read this: it runs `msg brief <task-id>` and follows what that prints.
 
 ## Every turn
-1. **Listener:** one per session, armed once (see Join). Re-arm it only when it returns with mail.
+1. **Listener:** one per session, armed once (see Join). Re-arm it only when it returns with mail. A `msg wait` started while one is live queues behind it and takes over when it ends; never arm a third.
 2. **Mail:** handle what arrived. Accept a request with `msg ack <msg-id> "plan"`.
 3. **Status:** `msg status "doing X"` or `"waiting on Y"` whenever your work changes, before every wait, and before ending a turn. The team reads your status, not your chat reply.
 4. **Tasks:** do assigned work under a task id and move its state as it changes: `msg task update <id> --state in_progress|blocked|done [--summary "..."] [--pr <PR URL>]`.

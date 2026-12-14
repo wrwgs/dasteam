@@ -277,14 +277,25 @@ class TestStoreAndMsg(unittest.TestCase):
         # A listener already runs for the session (this live process stands in for it).
         self.store.register_listener(listener_id="first", agent="Worker", topics=["one"], mode="direct",
                                      session_id="s-1", host=socket.gethostname(), pid=os.getpid())
+        # A second wait queues behind it (here it ends at its timeout) and leaves the live listener alone.
+        started = time.monotonic()
+        rc, _ = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id="s-1",
+                              timeout_s=0.3, poll_interval_s=0.05)
+        self.assertEqual(rc, 2)
+        self.assertGreaterEqual(time.monotonic() - started, 0.3)
+        self.assertEqual([l["listener_id"] for l in self.store.active_listeners(session_id="s-1")], ["first"])
+
+        # With one wait queued, a further one is refused (exit 4): stderr in text mode, JSON with --json.
+        self.assertEqual(self.store.claim_listener(listener_id="queued", agent="Worker", topics=["one"], session_id="s-1",
+                                                   pid=os.getpid())["status"], "queued")
         started = time.monotonic()
         rc, res = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id="s-1",
                                 timeout_s=5.0, poll_interval_s=0.05)
-        self.assertEqual((rc, res["listener"]["listener_id"]), (4, "first"))  # leaves at once
+        self.assertEqual((rc, res["listener"]["listener_id"], res["queue_full"]), (4, "first", True))  # leaves at once
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertEqual([l["listener_id"] for l in self.store.active_listeners(session_id="s-1")], ["first"])
 
-        # A session-less `--as` wait also sees the live session listener and exits 4 (stderr in text mode, JSON with --json).
+        # A session-less `--as` wait also sees the live session listener.
         rc_nosid, res_nosid = wait_for_mail(self.store, self.cfg, agent="Worker", topics=["one"], session_id=None,
                                             timeout_s=5.0, poll_interval_s=0.05)
         self.assertEqual((rc_nosid, res_nosid["listener"]["listener_id"]), (4, "first"))
@@ -292,7 +303,7 @@ class TestStoreAndMsg(unittest.TestCase):
         with redirect_stderr(err_buf):
             cli_rc_txt = run_cli(["--home", str(self.cfg.home), "--as", "Worker", "--topic", "one", "wait", "--timeout", "5", "--free", "1"])
         self.assertEqual(cli_rc_txt, 4)
-        self.assertIn("already has a live listener", err_buf.getvalue())
+        self.assertIn("a listener is live and another is queued to take over; do not arm more", err_buf.getvalue())
         buf = io.StringIO()
         with redirect_stdout(buf):
             cli_rc = run_cli(["--home", str(self.cfg.home), "--as", "Worker", "--topic", "one", "--json", "wait", "--timeout", "5", "--free", "1"])
@@ -300,6 +311,7 @@ class TestStoreAndMsg(unittest.TestCase):
         parsed = json.loads(buf.getvalue())
         self.assertTrue(parsed["already_listening"])
         self.assertEqual(parsed["listener"]["listener_id"], "first")
+        self.store.release_listener_waiter(waiter_id="queued")
 
         # Escalating mode (`direct` -> `manager`) or adding a topic supersedes the narrower listener
         # cleanly instead of leaving two listeners racing.

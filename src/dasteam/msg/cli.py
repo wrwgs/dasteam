@@ -1083,6 +1083,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                 timeout_s=args.timeout or slice_s,
                 debounce_s=args.debounce,
                 max_debounce_s=args.max_debounce,
+                on_queued=lambda live: print(
+                    f"msg wait: listener pid {live.get('pid')} is live; this one takes over when it ends",
+                    file=sys.stderr, flush=True,
+                ),
             )
             if rc == 0:
                 if args.json:
@@ -1108,14 +1112,22 @@ def run_cli(argv: list[str] | None = None) -> int:
             elif rc == 4:
                 other = res["listener"]
                 if args.json:
-                    _emit_json({"already_listening": True, "listener": other})
+                    _emit_json({"already_listening": True, "queue_full": bool(res.get("queue_full")), "listener": other})
                 else:
                     since = fmt_ts(other.get("started_at"), tz, include_date=False)
-                    print(
-                        f"msg wait: {agent} already has a live listener (pid {other.get('pid')} on "
-                        f"{other.get('host')}, since {since}); refused duplicate — do not arm another.",
-                        file=sys.stderr,
-                    )
+                    live = f"pid {other.get('pid')} on {other.get('host')}, since {since}"
+                    if res.get("queue_full"):
+                        print(
+                            f"msg wait: {agent}: a listener is live and another is queued to take over; "
+                            f"do not arm more (live: {live}).",
+                            file=sys.stderr,
+                        )
+                    else:
+                        print(
+                            f"msg wait: {agent} was superseded by a broader listener ({live}); it may end, "
+                            f"so a later `msg wait` queues behind it and takes over.",
+                            file=sys.stderr,
+                        )
                 return 4
             return rc
 
