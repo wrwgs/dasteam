@@ -261,7 +261,7 @@ class TestAccuracy(unittest.TestCase):
         self.assertEqual((len(model["hourly"]), sum(h["n"] for h in model["hourly"])), (24, 4))
         p = model["panel"]
         self.assertEqual((p["state"], p["since"], p["chip"]["text"]),
-                         ("shadowing", NOW - 7200, "Model · shadowing · peak 67% · CPU 67% · time 67%"))
+                         ("shadowing", NOW - 7200, "Model · peak 67% · CPU 67% · time 67%"))
         self.assertEqual(p["training"]["by_machine"], {"allegro": 1, "moderato": 1})
         self.assertEqual(json.loads(json.dumps(snap))["queue"]["model"]["panel"], p)  # plain data
         self.assertEqual(top._model_text(model, NOW, 200),
