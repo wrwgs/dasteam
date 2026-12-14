@@ -164,6 +164,38 @@ assert.equal(badge({...job, local_name: null}).text, "@moderato×50+loc×47");
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
+    def test_model_chip_in_the_header(self) -> None:
+        # The chip is in the sticky header (before the sections, so always in view), hidden until
+        # a snapshot has an accuracy block, and its click handler opens the queue's model line.
+        html = (Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html").read_text()
+        header = html[html.index("<header>"):html.index("</header>")]
+        self.assertIn('<button type="button" class="modelchip" id="modelchip" hidden></button>', header)
+        self.assertIn('getElementById("modelchip").addEventListener("click"', html)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_model_chip_text(self) -> None:
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const [chip, head] = eval(page.match(/^const MODEL_METRICS = .*?^\s*\["rem".*?$/ms)[0] + "\n" +
+                          page.match(/^const modelPct = .*?$/m)[0] + "\n" +
+                          page.match(/^function modelHead\(.*?^}/ms)[0] + "\n" +
+                          page.match(/^function modelChip\(.*?^}/ms)[0] + "\n[modelChip, modelHead]");
+const side = (cov, med) => ({ peak: { cov: cov[0], median: med }, cpu: { cov: cov[1], median: med }, rem: { cov: cov[2], median: med } });
+const all = { n: 12, model: side([0.79, 0.91, 0.82], 1), default: side([0.97, 0.6, 0.69], 2) };
+const acc = { hour: { all }, day: { all: { ...all, n: 99 } } };
+assert.equal(chip(acc, false), "model: peak ≤hi 79%|97% · cpu 91%|60% · left 82%|69%");
+assert.equal(chip(acc, true), "model ≤hi 79|91|82%");
+// No hour yet: the day's figures, and the chip says so; no window at all: no chip.
+assert.equal(chip({ day: acc.day }, true), "model (day) ≤hi 79|91|82%");
+assert.equal(chip({ hour: {}, day: {} }, false), null);
+assert.equal(chip({}, false), null);
+// The figures of the existing line are the same builder's output.
+assert.match(head(acc), /^hour: 12 runs · peak memory 1\.00G\|2\.00G ≤hi 79%\|97% · CPU .*  ·  day: 99 runs/);
+"""
+        subprocess.run(["node", "-e", script, str(page)], check=True)
+
     def test_page_url_for_a_browser(self) -> None:
         from dasteam.tui.web import page_url
         self.assertEqual(page_url("127.0.0.1", 8765), "http://localhost:8765/")
