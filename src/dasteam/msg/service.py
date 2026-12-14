@@ -15,10 +15,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import DasteamConfig
+from ..levels import format_free, normalize_free
 from ..store.client import RemoteStore
 from ..store.db import LocalStore, classify_peer_listeners
 from ..platform.local_guard import LocalServerGuard
-from ..util import StoreBusy, fmt_age, fmt_ts, now_ts, validate_topic
+from ..util import StoreBusy, declares_capacity, fmt_age, fmt_ts, now_ts, validate_topic
 
 V1_HEADER_RE = re.compile(
     r"^To:\s*(?P<to>[^.]+)\.\s*From:\s*(?P<from>[^.]+)\.\s*(?P<date>.*)$",
@@ -44,13 +45,21 @@ def stale_status_minutes(row: dict[str, Any], now: float, *, active_now: bool = 
     return int((now - float(set_at)) // 60)
 
 
-def capacity_tag(row: dict[str, Any]) -> str:
-    """A roster row's spare capacity: `[free N]`, `[standby]` (a manager has no work for it now,
-    see `set_standby`), `[free N, standby]`, or nothing."""
-    free = int(row.get("free") or 0)
+def capacity_text(row: dict[str, Any]) -> str | None:
+    """A roster row's free slots by level: `free L7=1,L6=2` (zero levels dropped), `standby` (a
+    manager has no work for it now, see `set_standby`), `free L6=1, standby`, `free 0` for a
+    member that declared none free, or None for one that never declared (and staffing roles)."""
+    levels = normalize_free(row.get("free_levels"))
+    text = f"free {format_free(levels)}"
     if row.get("standby"):
-        return f"[free {free}, standby] " if free else "[standby] "
-    return f"[free {free}] " if free else ""
+        return f"{text}, standby" if levels else "standby"
+    return text if levels or (row.get("free_at") is not None and declares_capacity(row)) else None
+
+
+def capacity_tag(row: dict[str, Any]) -> str:
+    """`capacity_text` as a roster tag: `[free L7=1,L6=2] `, or nothing."""
+    text = capacity_text(row)
+    return f"[{text}] " if text else ""
 
 
 def wip_tag(row: dict[str, Any]) -> str:

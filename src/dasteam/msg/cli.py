@@ -16,6 +16,7 @@ from ..adapters.base import detect_cli_session
 from ..adapters.grok import session_model as grok_session_model
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..config import DasteamConfig, load_config
+from ..levels import EFFORTS, level_fields
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import (
@@ -268,7 +269,8 @@ def _brief(store: Any, config: DasteamConfig, task_id: int) -> str:
     lines = [
         f"# {name}: task #{t['id']} on team {t['topic']}" + (f" (sub-agent of {parent})" if sub else ""),
         "",
-        f"**{t['title']}** ({t['kind']}, {t['priority']} priority" + (f", PR {t['pr']}" if t.get("pr") else "") + ")",
+        f"**{t['title']}** ({t['kind']}, {t['priority']} priority" + (f", level L{t['level']}" if t.get("level") is not None else "")
+        + (f", PR {t['pr']}" if t.get("pr") else "") + ")",
         "",
         f"- Goal: {brief['goal']}",
         f"- Done when: {brief['done']}",
@@ -392,7 +394,7 @@ def _warn_if_status_stale(store: Any, agent: str | None, session_id: str | None)
 
 
 def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: list[str], sid: str | None,
-                text: str, free: int | None) -> dict[str, Any]:
+                text: str, free: dict[int, int] | None) -> dict[str, Any]:
     """Set the caller's status (`msg status`, `msg wait --status`), with its spare capacity when given."""
     if _is_done(text):
         _kept_trees(store, config, agent or "", [])
@@ -400,7 +402,7 @@ def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: li
                                topic=topics[0] if topics else None, free=free)
 
 
-def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free: int | None) -> None:
+def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free: dict[int, int] | None) -> None:
     """What `msg wait` refuses to start without, for a joined top-level session (member, manager or
     architect): `--status` (what it waits on), and for a member that takes assigned work
     (`declares_capacity`) also `--free`. A sub-agent's wait comes back in slices and is run again
@@ -413,12 +415,12 @@ def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free
         return
     example = 'msg wait --status "waiting on review of #12"' + (" --free 0" if capacity else "")
     what = {"--status": "--status \"<what you are waiting on>\"",
-            "--free": "--free <n> (how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"}
+            "--free": "--free L6=1 (your free slots by level, e.g. unused sub-agent slots: L7=1,L6=2; 0 if none)"}
     raise UsageError(f"msg wait needs {' and '.join(what[f] for f in missing)}: {example}")
 
 
 def _status_first(store: Any, config: DasteamConfig, agent: str | None, topics: list[str], sid: str | None,
-                  text: str, free: int | None, cmd: str) -> None:
+                  text: str, free: dict[int, int] | None, cmd: str) -> None:
     """`msg wait --status`, `msg check --status`: set the status before reading mail, as `msg status`
     does; a finish is not set this way (`msg retire`)."""
     if not text.strip():
@@ -436,10 +438,16 @@ def _pr_ref(ref: str | None) -> str | None:
     return f"{repo}#{number}"
 
 
+def _level_s(t: dict[str, Any]) -> str:
+    """` L6` for a task with a level (the least level of a free slot that can take it), else ``."""
+    return f" L{t['level']}" if t.get("level") is not None else ""
+
+
 def _task_line(t: dict[str, Any]) -> str:
     kind = "" if t["kind"] == "task" else f"{t['kind']}: "
     pr = f"  ({t['pr']})" if t.get("pr") else ""
-    return f"#{t['id']} [{t['state']:<11} {t['priority']:<6}] {t['owner_disp'] or '-':<14} {kind}{t['title']}{pr}"
+    prio = f"{t['priority']}{_level_s(t)}"
+    return f"#{t['id']} [{t['state']:<11} {prio:<6}] {t['owner_disp'] or '-':<14} {kind}{t['title']}{pr}"
 
 
 def build_parser() -> StrictParser:
@@ -471,6 +479,11 @@ def build_parser() -> StrictParser:
     pj.add_argument("--subagent-id", help="the CLI's sub-agent id (from the SubagentStart notice)")
     pj.add_argument("--proxy", action="store_true", help="sub-agent cannot listen: also deliver its mail to the parent")
     pj.add_argument("--model", help="the model this session runs on (the SubagentStart notice gives a sub-agent its own)")
+    pj.add_argument("--effort", metavar="|".join(EFFORTS),
+                    help="the reasoning effort it runs at, where its CLI does not report it (the SubagentStart "
+                         "notice gives a sub-agent its own)")
+    pj.add_argument("--level", metavar="L<n>",
+                    help="the level of this session (e.g. L6), for a model the level table does not know")
     pj.add_argument("--from-now", action="store_true", help="start cursor at latest message")
     pj.add_argument("--create", action="store_true", help="create missing topic(s)")
     pj.add_argument("--status", help="initial status line (required for a sub-agent: its task)")
@@ -498,8 +511,8 @@ def build_parser() -> StrictParser:
 
     pst = sub.add_parser("status", help="update presence status without sending mail")
     pst.add_argument("text", nargs="*", help="the status (with --history: the member, default you)")
-    pst.add_argument("--free", type=int, metavar="N",
-                     help="how much more work you could take now (e.g. unused sub-agent slots); 0: none")
+    pst.add_argument("--free", metavar="L<n>=<k>,...",
+                     help="your free slots by level, e.g. L6=1 or L7=1,L6=2 (unused sub-agent slots); 0: none")
     pst.add_argument("--history", action="store_true", help="print a member's status changes instead")
     pst.add_argument("--since", default="24h", help="with --history: how far back (e.g. 24h, 7d)")
 
@@ -565,9 +578,9 @@ def build_parser() -> StrictParser:
     pc.add_argument("--wake-all", action="store_true", help="ignore cold-context deferral")
     pc.add_argument("--status", metavar="TEXT",
                     help="set your status first, as `msg status` does: one command instead of two")
-    pc.add_argument("--free", type=int, metavar="N",
-                    help="with --status: how much more work you could take now; 0: none. Required with --status "
-                         "for members that take assigned work")
+    pc.add_argument("--free", metavar="L<n>=<k>,...",
+                    help="with --status: your free slots by level, e.g. L6=1 or L7=1,L6=2; 0: none. Required with "
+                         "--status for members that take assigned work")
 
     # wait
     pw = sub.add_parser("wait", help="wait for actionable mail (0 idle LLM turns, in-process heartbeat)")
@@ -581,8 +594,8 @@ def build_parser() -> StrictParser:
     pw.add_argument("--slice", type=float, metavar="S",
                     help="return after S seconds without mail (exit 75: run the same command again); "
                          "default for a sub-agent, whose CLI cuts long foreground commands; 0: never")
-    pw.add_argument("--free", type=int, metavar="N",
-                    help="how much more work you could take now (e.g. unused sub-agent slots); 0: none. "
+    pw.add_argument("--free", metavar="L<n>=<k>,...",
+                    help="your free slots by level, e.g. L6=1 or L7=1,L6=2 (unused sub-agent slots); 0: none. "
                          "Required for members that take assigned work")
     pw.add_argument("--status", metavar="TEXT",
                     help="set your status first, as `msg status` does (what you are waiting on): "
@@ -623,6 +636,8 @@ def build_parser() -> StrictParser:
     ptka.add_argument("--kind", choices=VALID_TASK_KINDS, default="task")
     ptka.add_argument("--prio", choices=("high", "medium", "low"), default="medium")
     ptka.add_argument("--pr", help="pull request URL or owner/name#N; its merge (if watched) marks the task done")
+    ptka.add_argument("--level", metavar="L<n>",
+                      help="manager/architect: the least level of a free slot that can take it (e.g. L6)")
     ptka.add_argument("--ack-min", type=float, default=10.0)
     ptka.add_argument("--summary", default="")
     ptka.add_argument("--no-notify", action="store_true")
@@ -636,6 +651,8 @@ def build_parser() -> StrictParser:
     ptku.add_argument("--title")
     ptku.add_argument("--pr", help="link a pull request (URL or owner/name#N)")
     ptku.add_argument("--no-pr", action="store_true", help="remove the pull request link")
+    ptku.add_argument("--level", metavar="L<n>",
+                      help="manager/architect: the least level of a free slot that can take it (e.g. L6)")
     ptku.add_argument("--summary")
     ptku.add_argument("--ack-min", type=float, default=10.0, help="ACK deadline when this assigns the task")
     _add_brief_options(ptku)
@@ -699,6 +716,9 @@ def run_cli(argv: list[str] | None = None) -> int:
 
     try:
         cmd = args.cmd
+        if getattr(args, "free", None) is not None:
+            # Free slots by level (`L7=1,L6=2`, `0`): a plain number is refused before anything starts.
+            args.free = config.levels.parse_free(args.free)
 
         if cmd == "topic":
             if args.topic_cmd == "create":
@@ -794,6 +814,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 create_topics=args.create,
                 proxy=args.proxy,
                 model=model,
+                effort=args.effort,
+                level=args.level,
             )
             if not is_sub:
                 _save_local_default(config, res["agent_disp"], res["topics"], args.role)
@@ -801,10 +823,15 @@ def run_cli(argv: list[str] | None = None) -> int:
             if args.json:
                 _emit_json({"session": res, "open_tasks": open_tasks})
             else:
+                me = level_fields(config.levels, res)
+                label = f", {me['model_label']}" if me.get("model_label") else ""
                 print(
-                    f"joined as {res['agent_disp']} ({args.role}, cli={ctx.cli}) "
+                    f"joined as {res['agent_disp']} ({args.role}, cli={ctx.cli}{label}) "
                     f"topics={','.join(res['topics'])} open_tasks={len(open_tasks)}"
                 )
+                if res.get("model") and me.get("level") is None:
+                    print(f"  no level: the level table has none for {res['model']}; declare one with "
+                          f"`msg join --level L<n>`")
                 for t in open_tasks[:5]:
                     print(f"  task #{t['id']} [{t['state']}/{t['priority']}]: {t['title']}")
             return 0
@@ -920,8 +947,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             note = " ".join(args.note).strip()
             body = (
                 (note + "\n\n" if note else "")
-                + f"No work for your spare capacity now ({res['free']} free): stand by. "
-                "Declare more capacity with `msg status --free N` when you have it; new work comes as a task."
+                + f"No work for your free slots now (free {res['free']}): stand by. "
+                "Declare more with `msg status --free L6=1` when you have it; new work comes as a task."
             )
             # Passive: seen at the member's next check (and in `msg who`), it wakes no one.
             sent = store.send_message(topic=topic, sender=agent or "", to=[res["agent"]], kind="standby", priority="fyi",
@@ -1063,12 +1090,12 @@ def run_cli(argv: list[str] | None = None) -> int:
                 sess = store.get_session(session_id=sid) if sid else None
                 if args.free is None and sess and declares_capacity(sess):
                     raise UsageError(
-                        "a member that takes assigned work sets its status with its spare capacity: add --free <n> "
-                        "(how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"
+                        "a member that takes assigned work sets its status with its free slots: add --free L6=1 "
+                        "(your free slots by level, e.g. unused sub-agent slots: L7=1,L6=2; 0 if none)"
                     )
                 _status_first(store, config, agent, topics, sid, args.status, args.free, "check")
             elif args.free is not None:
-                raise UsageError("--free goes with --status: msg check --status \"...\" --free <n>")
+                raise UsageError("--free goes with --status: msg check --status \"...\" --free L6=1")
             res = store.check_inbox(
                 agent=agent or "",
                 topics=topics,
@@ -1253,13 +1280,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                     kind=args.kind,
                     pr=_pr_ref(args.pr),
                     brief=_brief_args(args),
+                    level=args.level,
                 )
                 if args.json:
                     _emit_json(res)
                 else:
                     msg_s = f" msg=#{res['message_id']}" if res.get("message_id") else ""
                     who_s = res["owner_disp"] or "backlog"
-                    print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}]{msg_s}")
+                    print(f"task #{res['id']} -> {who_s} [{res['kind']} {res['priority']}{_level_s(res)}]{msg_s}")
                 _warn_over_limit(res.get("over_limit"))
                 return 0
             if args.task_cmd == "update":
@@ -1278,6 +1306,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     actor=agent,
                     ack_minutes=args.ack_min,
                     brief=_brief_args(args),
+                    level=args.level,
                 )
                 if args.json:
                     _emit_json(res)
@@ -1369,13 +1398,15 @@ def run_cli(argv: list[str] | None = None) -> int:
                 name_w = min(24, max(12, max(len(str(r["agent"])) + (2 if r.get("parent") else 0) for r in rows)))
                 tags = [f"[{r['cli']}/{'warm' if r['cache_warm'] else 'cold'}]" for r in rows]
                 tag_w = max(len(t) for t in tags)
-                for r, tag in zip(rows, tags):
+                labels = [str(r.get("model_label") or "-") for r in rows]
+                label_w = max(len(x) for x in labels)
+                for r, tag, label in zip(rows, tags, labels):
                     ag = ("  " if r.get("parent") else "") + str(r["agent"])  # sub-agents under their parent
                     if len(ag) > name_w:
                         ag = ag[: name_w - 1] + "~"
                     print(
                         f"{ag:<{name_w}} {fmt_age(r['age_s']):>5}  {r['state']:<9} "
-                        f"{tag:<{tag_w}}  {format_status(r, now_ts(), config.timezone)}"
+                        f"{tag:<{tag_w}} {label:<{label_w}}  {format_status(r, now_ts(), config.timezone)}"
                     )
             return 0
 

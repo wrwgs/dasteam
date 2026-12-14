@@ -20,9 +20,9 @@ from ..platform import singleton
 from ..util import UsageError, validate_topic
 
 NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `msg check --status \"...\"` (add "
-          "`--free <n>` if you take assigned work) and handle it.")
+          "`--free L6=1`, your free slots by level, if you take assigned work) and handle it.")
 CHANNEL_NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `msg check` and handle it, then re-arm "
-                  "your background listener: `msg wait --status \"...\"` (add `--free <n>` if you take assigned work).")
+                  "your background listener: `msg wait --status \"...\"` (add `--free L6=1`, your free slots by level, if you take assigned work).")
 
 
 def directory(config: DasteamConfig) -> Path:

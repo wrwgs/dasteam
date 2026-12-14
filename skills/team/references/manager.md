@@ -7,7 +7,7 @@ Join with `--role manager` and wait with `msg wait --manager --status "..."` (ne
 ## Staffing
 | When | Do | Never |
 |---|---|---|
-| A member declares spare capacity (`member_capacity`; the Stop hook names those unanswered at each of your turn ends) | Assign work: `msg task add --to <Member> --title "..." [--prio high\|medium\|low]`. When there is none: `msg standby <Member>` (wakes no one) | Leaving it unanswered; asking the architect to rank each free slot |
+| A member declares free slots (`member_capacity`, naming their levels; the Stop hook names those unanswered at each of your turn ends) | Assign work: `msg task add --to <Member> --title "..." [--prio high\|medium\|low]`. When there is none: `msg standby <Member>` (wakes no one) | Leaving it unanswered; asking the architect to rank each free slot |
 | You have no next item for anyone | Ask the architect once for the order of the open work | A mail per slot |
 | A member is idle (`member_idle`: no activity, job or sub-agent for 30 minutes) | Give it work, or ask why | |
 | A request reaches you by mail | Make it a task of whoever does it | Work without a task |
@@ -55,17 +55,29 @@ One monitor serves all teams and one dispatcher runs the queue; the owner runs b
 When changes are validated together, organize them as trains. You decide boarding for changes that cannot move a result; the architect decides the rest. See [trains](trains.md).
 
 ## Succession
-Every member has a level, set by the owner and recorded in the project skill: L5 senior, L6–L7 staff, L8 principal (the architect). Who may manage is marked there separately.
+Every member has a level ([levels](#levels)); roles (architect, manager) are separate from levels and recorded in the project skill, which marks who may manage.
 
 When a member is down and its work cannot wait: `msg takeover <Member> --to <Successor>` moves its open tasks (its sub-agents' too) and scratch trees and mails the successor a handover note. Trees a running job uses keep their name until the job ends.
 
 | Down | Successor |
 |---|---|
-| Developer or reviewer | A member of the same level or higher, preferring one with declared spare capacity |
+| Developer or reviewer | A member of the same level or higher, preferring one with a free slot at that level |
 | Architect | The highest-level live member acts as architect; its rulings are marked as such and confirmed by the architect when back |
 | Manager | A member marked as able to manage re-joins with `--role manager` and runs the takeovers; the architect picks when several can |
 
 A member who is back reads the takeover note and continues only on what it still owns.
+
+## Levels
+A level says what work an agent can be given, by the model it runs on and its reasoning effort:
+
+| Level | Model and effort (examples) | Work |
+|---|---|---|
+| L8 | Fable | architecture, soundness, the hardest diagnosis |
+| L7 | Astra | difficult implementation and review |
+| L6 | Opus, Neon, Kimi | specified implementation and tests |
+| L5 | Sonnet, Terra | mechanical, well-specified work: runs, gates, ports, tables |
+
+The models are examples: the level table in the dasteam config (`[levels]`, entries `model` or `model@effort`, the most specific match winning) is authoritative, and `msg who` shows each session's model, effort and level. Roles are separate from levels. Free slots are declared per level (`--free L7=1,L6=2`); a task names its least level (`msg task add --level L6`, managers and architects), and a slot fits it when its level is at least that. Your staffing notice names the tasks no free slot can take.
 
 ## When the owner asks for status
 One page, times in the owner's time zone.

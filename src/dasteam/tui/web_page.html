@@ -1049,7 +1049,7 @@ const shortModel = m => { const c = m.match(/^claude-([a-z]+)/); return c ? c[1]
 function memberCard(r) {
   return [el("div", { class: "chead", text: r.agent }),
     kv([["role", r.role], ["team", (r.topics || []).join(", ")], ["state", r.state], ["sub-agent of", r.parent],
-        ["cli", r.cli], ["model", r.model], ["prompt cache", r.cache_warm ? "warm" : "cold"], ["host", r.host],
+        ["cli", r.cli], ["model", r.model_label || r.model], ["prompt cache", r.cache_warm ? "warm" : "cold"], ["host", r.host],
         ["last turn", when(r.last_turn_at)], ["status set", when(r.status_at)]]),
     r.status ? el("div", { class: "ctext", text: r.status }) : null];
 }
@@ -1059,14 +1059,14 @@ function memberEntry(r) {
       el("b", { class: "name", text: r.agent, card: ["member:" + r.agent_key, () => memberCard(r)] }),
       r.role && r.role !== "member" ? el("span", { class: "rolename", text: r.role }) : null,
       el("span", { class: "state " + r.state, title: r.state }, el("i")),
-      el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model ? "\n" + r.model : "") },
-        r.cli + (r.model ? "/" + shortModel(r.model) : "")),
+      el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model_label ? "\n" + r.model_label : "") },
+        r.cli + (r.model ? "/" + shortModel(r.model) : "") + (r.level != null ? " L" + r.level : "")),
       el("span", { class: "num faint age", title: "last seen", text: age(r.age_s) })),
-    r.status || r.stale_min != null || r.free || r.standby || r.down_text ? el("div", { class: "status" },
+    r.status || r.stale_min != null || r.capacity || r.down_text ? el("div", { class: "status" },
       r.stale_min != null ? el("span", { class: "stale", title: "status older than the work", text: `≥${r.stale_min}m` }) : null,
       r.down_text ? el("span", { class: "down", title: "its CLI stopped on this failure", text: r.down_text }) : null,
-      r.free || r.standby ? el("span", { class: "capacity", title: r.standby ? `standing by (${r.standby_by || "manager"}: no work now)` : "could take more work",
-        text: r.standby ? (r.free ? `free ${r.free}, standby` : "standby") : `free ${r.free}` }) : null,
+      r.capacity ? el("span", { class: "capacity", title: r.standby ? `standing by (${r.standby_by || "manager"}: no work now)` : "free slots by level",
+        text: r.capacity }) : null,
       r.status || "") : null);
 }
 // The roster as a tree: team, its members (by role, then name), their sub-agents.

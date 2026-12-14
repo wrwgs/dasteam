@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .levels import LevelTable
+
 UNSAFE_SQLITE_FSTYPES = frozenset({
     "virtiofs",
     "fuse.virtiofs",
@@ -200,6 +202,8 @@ class DasteamConfig:
     # `[queue] local_name`: what the dashboard calls the dispatcher's own host, beside its remote
     # workers (default: this machine's short host name).
     queue_local_name: str = field(default_factory=default_local_name)
+    # `[levels]`: the level of each model (and effort), authoritative (see `dasteam.levels`).
+    levels: LevelTable = field(default_factory=lambda: LevelTable.from_config(None))
 
     @property
     def db_path(self) -> Path:
@@ -439,6 +443,7 @@ def load_config(
         monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
         web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
         queue_local_name=_queue_local_name(merged.get("queue")),
+        levels=LevelTable.from_config(merged.get("levels")),
     )
 
 
