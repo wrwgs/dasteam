@@ -7,6 +7,7 @@ import math
 import os
 import re
 import shlex
+import stat
 import tempfile
 import tomllib
 from collections import deque
@@ -496,6 +497,38 @@ def single_shard_manifest(
     }
 
 
+def inputs_size(inputs: list[str]) -> dict[str, int] | None:
+    """The size of a shard's named inputs: `files` (how many it names), `bytes` (the total size of
+    those that are regular files now) and `unknown` (those that are not: written later by an
+    ancestor shard, a directory, or not `stat`-able); None when it names none.
+
+    Work: one `stat` per named input, no read of any file; never raises."""
+    if not inputs:
+        return None
+    total = unknown = 0
+    for path in inputs:
+        try:
+            st = os.stat(path)
+        except (OSError, ValueError):
+            unknown += 1
+            continue
+        if stat.S_ISREG(st.st_mode):
+            total += st.st_size
+        else:
+            unknown += 1
+    return {"files": len(inputs), "bytes": total, "unknown": unknown}
+
+
+def size_inputs(manifest: dict[str, Any]) -> None:
+    """Take the size of each shard's named inputs (`inputs_size`) once, at submit, into the
+    shard as it is stored; the dispatcher writes it into the run's series line and run record
+    without touching the files. A shard naming no inputs gets none."""
+    for sh in manifest["shards"]:
+        size = inputs_size(sh.get("inputs") or [])
+        if size is not None:
+            sh["inputs_size"] = size
+
+
 def validate_manifest(
     raw: dict[str, Any],
     *,
@@ -601,7 +634,7 @@ def validate_manifest(
             raise UsageError(f"shard {sid}: 'outputs' must be list[str] or null")
 
         raw_inputs = merged.get("inputs") or []
-        if not isinstance(raw_inputs, list):
+        if not isinstance(raw_inputs, list) or not all(isinstance(i, str) and i for i in raw_inputs):
             raise UsageError(f"shard {sid}: 'inputs' must be list[str]")
         inputs = [_norm_path(str(i), workspace) for i in raw_inputs]
 

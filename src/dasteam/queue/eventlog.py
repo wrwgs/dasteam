@@ -48,6 +48,8 @@ the run outgrows 240 slots (`runner.RunSeries`), so a run longer than
 `start` events and series lines also carry `tokens`, the command's full normalized tokens
 (`manifest.normalize_cmd_tokens`; `key_exact` holds the first eight), and series lines the
 run's end `state` (`done`, `failed`, `cancelled`), for the run-data file (`runstore.py`).
+A series line of a shard that names `inputs` carries `inputs_size` (`files`, `bytes`,
+`unknown`; `manifest.inputs_size`), taken once when its job was submitted.
 
 The event log is rotated at ROTATE_BYTES, the series log at SERIES_ROTATE_BYTES (one previous
 file, `.1`, is kept of each). With an archive (`LogArchive`, the queue's `log_archive_gib`), a
