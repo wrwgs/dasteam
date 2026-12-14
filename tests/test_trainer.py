@@ -120,6 +120,17 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual((again.steps, again.model.dims), (400, Dims()))
         self.assertEqual(again.model.params(), trainer.model.params())
 
+    def test_a_run_is_known_by_tokens_and_declared_profile_not_its_key(self) -> None:
+        from dataclasses import replace
+        model = ShardModel(Dims())
+        with torch.no_grad():
+            model.profiles.normal_(0.0, 0.3)
+        run = _run("build", random.Random(1))
+        with torch.no_grad():
+            base = float(model.run_loss(run))
+            self.assertEqual(float(model.run_loss(replace(run, key_exact="other|cargo build"))), base)
+            self.assertNotEqual(float(model.run_loss(replace(run, key_exact="profile:rust|cargo build"))), base)
+
     def test_one_trainer_per_queue(self) -> None:
         with TrainerLock(lock_path(self.home, "qm")):
             with self.assertRaises(TrainerRunning):

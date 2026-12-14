@@ -91,7 +91,9 @@ def bucket(name: str, n: int) -> int:
 
 
 def key_profile(key_exact: str) -> str | None:
-    """The declared profile a history key is scoped to (`profile:<name>|...`), or None."""
+    """The declared profile a history key is scoped to (`profile:<name>|...`), or None. A key
+    carries one only when its shard declared it (`normalize_cmd_keys`): a run record names its
+    declared profile so, and a key without one gives no profile vector, never a vector of its own."""
     if not key_exact.startswith("profile:"):
         return None
     return key_exact[len("profile:"):].split("|", 1)[0] or None

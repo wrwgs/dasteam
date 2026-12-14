@@ -161,11 +161,18 @@ class TestModelPredictorSwitch(unittest.TestCase):
         pred = self.sw.predictor(self.hist, NOW + 10)
         self.assertIsInstance(pred, ModelPredictor)
         self.assertIn("model applies", self.logged[-1])
-        spec = {"key_exact": "profile:lean|lake build", "key_family": "profile:lean", "expected_s": 60.0, "cores": 2}
+        spec = {"key_exact": "profile:lean|lake build", "key_family": "profile:lean", "expected_s": 60.0, "cores": 2,
+                "profile": "lean"}
         needs = pred.need([ShardQuery(spec, ("lake", "build"), 30.0), ShardQuery(spec, ("lake", "env"), 0.0)], "mac1")
         want = pred.weights.predict([(("lake", "build"), "lean", 30.0), (("lake", "env"), "lean", 0.0)], "mac1")
         self.assertEqual([tuple(vars(n).values()) for n in needs], want)
         self.assertIn("model: weights v1 8x3 tokens, hidden 5", self.sw.status(NOW + 10))
+        # a shard is known by its tokens and declared profile, not by its history key
+        plain = [ShardQuery({"key_exact": key, "key_family": key, "expected_s": 60.0, "cores": 2}, ("lake", "build"), 30.0)
+                 for key in ("verex|lake build", "other|lake build --x")]
+        self.assertEqual(pred.need(plain[:1], "mac1"), pred.need(plain[1:], "mac1"))
+        self.assertNotEqual(pred.need([ShardQuery({**plain[0].spec, "profile": "lean"}, ("lake", "build"), 30.0)], "mac1"),
+                            pred.need(plain[:1], "mac1"))
 
         # stale: the default applies again, logged once
         for t in range(2):

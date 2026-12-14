@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 
 from ..config import QueueConfig
-from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid, key_profile
+from .model_weights import FORMAT_VERSION, ModelWeights, WeightsInvalid
 from .scheduler import History, expected_remaining_s
 
 
@@ -80,7 +80,8 @@ class DefaultPredictor:
 
 class ModelPredictor:
     """The learned model's answer (`ModelWeights.predict`): each shard with the others of the
-    set as its neighbours, its declared profile from its spec or its history key."""
+    set as its neighbours, and the vector of its declared `profile`, if any (none otherwise: a
+    shard is known by its command tokens alone, never by its history key)."""
 
     name = "model"
 
@@ -89,8 +90,7 @@ class ModelPredictor:
 
     def need(self, shards: Sequence[ShardQuery], machine: str) -> list[ShardNeed]:
         rows = self.weights.predict(
-            [(q.tokens, q.spec.get("profile") or key_profile(str(q.spec.get("key_exact") or "")), q.elapsed_s)
-             for q in shards], machine)
+            [(q.tokens, q.spec.get("profile") or None, q.elapsed_s) for q in shards], machine)
         return [ShardNeed(*r) for r in rows]
 
 
