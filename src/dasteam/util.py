@@ -62,6 +62,12 @@ def declares_capacity(session: dict[str, Any]) -> bool:
     `msg status --free`): a top-level member that takes assigned work."""
     return not session.get("parent_agent") and "." not in str(session.get("agent") or "") and (
         (session.get("role") or "member") not in STAFFING_ROLES)
+
+
+def mailbox_command(cmd: str, session: dict[str, Any] | None) -> str:
+    """The `msg wait` or `msg check` a root member runs to re-arm or read when woken: with its
+    status, and its spare capacity when it declares one (`declares_capacity`)."""
+    return f'msg {cmd} --status "..."' + (" --free <n>" if session and declares_capacity(session) else "")
 ESCALATED_KINDS = frozenset({"decision", "block", "land", "alert", "escalate"})
 # Message kinds that ask for work: a member's mail of these kinds references a task.
 TASK_MAIL_KINDS = ("request", "task")

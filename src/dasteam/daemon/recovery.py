@@ -19,8 +19,10 @@ from ..platform.local_guard import LocalServerGuard
 from ..platform import singleton
 from ..util import UsageError, validate_topic
 
-NOTICE = "Agent notification: actionable mailbox mail is pending. Run msg check and handle it."
-CHANNEL_NOTICE = NOTICE + " Re-arm your background msg wait listener."
+NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `msg check --status \"...\"` (add "
+          "`--free <n>` if you take assigned work) and handle it.")
+CHANNEL_NOTICE = ("Agent notification: actionable mailbox mail is pending. Run `msg check` and handle it, then re-arm "
+                  "your background listener: `msg wait --status \"...\"` (add `--free <n>` if you take assigned work).")
 
 
 def directory(config: DasteamConfig) -> Path:

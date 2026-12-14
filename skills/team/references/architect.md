@@ -1,6 +1,6 @@
 # Architect
 
-Join with `--role architect`. You wait like a member (`msg wait`, no `--free`); other teams' mail goes to the manager, or comes to you directly from another team's architect or manager.
+Join with `--role architect`. You wait like a member (`msg wait --status "..."`, no `--free`); other teams' mail goes to the manager, or comes to you directly from another team's architect or manager.
 
 ## What you own
 - Design, soundness rulings and reviews for the team's area, and approval of what is published.

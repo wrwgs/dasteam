@@ -336,15 +336,29 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual((row["free"], row["standby"]), (0, False))
 
     def test_root_members_wait_with_their_capacity_and_the_stop_hook_keeps_it_declared(self) -> None:
-        # msg wait: required of a root member that takes assigned work, not of a manager or a sub-agent.
+        # msg wait: --status is required of every root member (member, manager, architect), --free
+        # of a root member that takes assigned work; a sub-agent needs neither. The refusal names
+        # what is missing and a correct command.
         rc, _, err = self.msg("wait", "--timeout", "0.1")
+        self.assertEqual((rc, err.strip()), (EX_USAGE, (
+            'msg: msg wait needs --status "<what you are waiting on>" and --free <n> (how much more work you '
+            'could take now, e.g. unused sub-agent slots; 0 if none): msg wait --status "waiting on review of #12" --free 0')))
+        rc, _, err = self.msg("wait", "--timeout", "0.1", "--free", "2")
+        self.assertEqual((rc, err.strip()), (EX_USAGE, (
+            'msg: msg wait needs --status "<what you are waiting on>": msg wait --status "waiting on review of #12" --free 0')))
+        rc, _, err = self.msg("wait", "--timeout", "0.1", "--status", "waiting on CI")
         self.assertEqual(rc, EX_USAGE)
-        self.assertIn("waits with its spare capacity: add --free <n>", err)
-        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", session="p-sid")[0], EX_USAGE)
+        self.assertIn("msg wait needs --free <n>", err)
+        self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
+        for sid in ("p-sid", "a-sid"):
+            rc, _, err = self.msg("wait", "--timeout", "0.1", session=sid)
+            self.assertEqual((rc, err.strip()), (EX_USAGE, (
+                'msg: msg wait needs --status "<what you are waiting on>": msg wait --status "waiting on review of #12"')))
+            self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--status", "waiting on Hector", session=sid)[0], EX_USAGE)
         self.store.join_session(session_id="hs-sid", agent="Hector.scout", topics=["team-t"], status="scouting")
         self.assertNotEqual(self.msg("--as", "Hector.scout", "wait", "--timeout", "0.1")[0], EX_USAGE)
         self.store.leave_session(session_id="hs-sid")
-        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--free", "2")[0], EX_USAGE)
+        self.assertNotEqual(self.msg("wait", "--timeout", "0.1", "--status", "waiting on CI", "--free", "2")[0], EX_USAGE)
         self.assertEqual(next(r for r in self.store.who(topic="team-t") if r["agent"] == "Hector")["free"], 2)
 
         # Stop hook: a status newer than the declared capacity asks for it once per stop.
