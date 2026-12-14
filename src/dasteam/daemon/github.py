@@ -15,8 +15,8 @@ when one of these events happens:
 - all required checks passed: every check the base branch requires (branch protection or
   rulesets) passed on the head commit; without required checks, every check that ran
 
-A pull request is read once per poll however many members watch it: its watches are claimed
-together, and each gets the events since its own last snapshot.
+A pull request or run is read once per poll however many members watch it: its watches are
+claimed together, and each gets the events since its own last snapshot.
 
 The events are the ones `gh event listen` can deliver or derive, so the polling can later be
 replaced by it. The first poll of a watch only records the current state: earlier events are
@@ -637,26 +637,50 @@ class GitHubWatcher:
             self.store.save_pr_watch(watch_id=w["id"], snapshot=snap, etags=etags)
         return sent
 
-    def _poll_run(self, w: dict[str, Any]) -> list[dict[str, Any]]:
-        repo, run_id = w["repo"], w["number"]
+    def _poll_runs(self, ws: list[dict[str, Any]], errors: list[str]) -> list[dict[str, Any]]:
+        """Poll one workflow run for all its watches `ws`; returns the mail sent.
+
+        The run is read once, with the ETag of a watch that holds one: a `304` means the run
+        is as that watch last saw it, still running (a completed run's watches are gone). Each
+        watch then records the shared state, or gets the completion mail; a watch's trouble
+        is added to `errors` and does not stop the others."""
+        base = next((w for w in ws if w["etags"].get("run")), ws[0])
+        repo, run_id = base["repo"], base["number"]
         url = f"https://github.com/{repo}/actions/runs/{run_id}"
+        snapshot: dict[str, Any] | None = None
+        etags: dict[str, str] = {}
+        result: str | None = None
         try:
-            status, etag, run = self.fetch(f"/repos/{repo}/actions/runs/{run_id}", w["etags"].get("run"))
+            status, etag, run = self.fetch(f"/repos/{repo}/actions/runs/{run_id}", base["etags"].get("run"))
         except GitHubError as e:
             if e.code != 404:
                 raise
             result = f"run {run_id} not found or inaccessible"
         else:
             if status == 304:
-                return []
-            if run["id"] != run_id:
+                snapshot, etags = base["snapshot"], base["etags"]
+            elif run["id"] != run_id:
                 raise GitHubError(f"unexpected workflow run ID for {url}")
-            if run["status"] != "completed" or not run.get("conclusion"):
-                self.store.save_github_watch(kind="run", watch_id=w["id"], snapshot={"status": run["status"]},
-                                             etags={"run": etag} if etag else {})
-                return []
-            result = (f"{run.get('name') or 'Workflow'} run {run_id}: {run['conclusion']} "
-                      f"({run.get('head_branch') or 'detached'} @ {run['head_sha'][:8]})")
+            elif run["status"] != "completed" or not run.get("conclusion"):
+                snapshot, etags = {"status": run["status"]}, ({"run": etag} if etag else {})
+            else:
+                result = (f"{run.get('name') or 'Workflow'} run {run_id}: {run['conclusion']} "
+                          f"({run.get('head_branch') or 'detached'} @ {run['head_sha'][:8]})")
+        sent: list[dict[str, Any]] = []
+        for w in ws:
+            try:
+                if result is not None:
+                    sent.extend(self._deliver_run(w, result, url))
+                elif snapshot is not None and (w["snapshot"], w["etags"]) != (snapshot, etags):
+                    self.store.save_github_watch(kind="run", watch_id=w["id"], snapshot=snapshot, etags=etags)
+            except StoreBusy:
+                raise
+            except Exception as e:  # one watch's trouble must not stop the others
+                errors.append(f"{repo}#{run_id} ({w['agent_disp']}): {type(e).__name__}: {e}")
+        return sent
+
+    def _deliver_run(self, w: dict[str, Any], result: str, url: str) -> list[dict[str, Any]]:
+        """Mail watch `w` the run's end; the mail removes the watch (once: a stale claim cannot deliver twice)."""
         to = self.store.route_recipients(topic=w["topic"], agents=[w["agent_disp"]])["to"]
         if not to:
             raise GitHubError(f"no recipient for {w['agent_disp']} in {w['topic']}")
@@ -710,11 +734,8 @@ class GitHubWatcher:
                 self.client.serving = f"{kind} {repo}#{number} " + ",".join(w["agent_disp"] for w in ws)
                 self.client.watch_ids = [w["id"] for w in ws]
                 try:
-                    if kind == "pr":
-                        sent.extend(self._poll_pr(ws, errors))
-                    else:
-                        for w in ws:
-                            sent.extend(self._poll_run(w))
+                    poll = self._poll_pr if kind == "pr" else self._poll_runs
+                    sent.extend(poll(ws, errors))
                 except StoreBusy:
                     raise
                 except Exception as e:  # one pull request's trouble must not stop the others

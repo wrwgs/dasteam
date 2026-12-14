@@ -446,12 +446,34 @@ class TestGitHubWatches(unittest.TestCase):
         self.assertEqual(self.poll(), [])
         self.assertEqual(self.store.list_github_watches(kind="run"), [])
         self.watcher.fetch = mock.Mock(return_value=(200, "finished", completed))
-        self.assertEqual(self.watcher._poll_run(watch), [])  # a stale claim cannot deliver twice
+        errors: list[str] = []
+        self.assertEqual(self.watcher._poll_runs([watch], errors), [])  # a stale claim cannot deliver twice
+        self.assertEqual(errors, [])
         self.assertEqual(self.run_msg("run", "watch", url)[0], 0)
         self.assertEqual(self.poll(), [subject])  # already complete on first check
         inbox = self.store.check_inbox(agent="Priam", topics=["team-t"])
         self.assertEqual(len(inbox["messages"]), 2)
         self.assertIn(url.lower(), inbox["messages"][0]["body"])
+
+    def test_two_watches_of_one_run_make_the_requests_of_one(self) -> None:
+        run_id = 48349553192
+        for agent in ("Priam", "Hector"):
+            self.store.add_github_watch(kind="run", repo="o/r", number=run_id, agent=agent, topic="team-t")
+        running = {"id": run_id, "status": "in_progress"}
+        completed = {"id": run_id, "status": "completed", "conclusion": "success", "name": "CI",
+                     "head_branch": "main", "head_sha": "abcd1234" * 5}
+        get = mock.Mock(side_effect=[(200, "e1", running), (304, "e1", None), (200, "e2", completed)])
+        self.watcher.fetch = get
+        self.assertEqual(self.watcher.poll_once(), ([], []))
+        self.assertEqual(get.call_count, 1)  # one read for both watches
+        self.assertEqual({w["etags"]["run"] for w in self.store.list_github_watches(kind="run")}, {"e1"})
+        self.assertEqual(self.watcher.poll_once(), ([], []))
+        self.assertEqual(get.call_count, 2)
+        get.assert_called_with(f"/repos/o/r/actions/runs/{run_id}", "e1")
+        sent, errors = self.watcher.poll_once()
+        self.assertEqual((get.call_count, errors), (3, []))
+        self.assertEqual(sorted(m["to"][0] for m in sent), ["Hector", "Priam"])  # each watcher its mail
+        self.assertEqual(self.store.list_github_watches(kind="run"), [])
 
     def test_run_watch_unwatch_and_missing_run(self) -> None:
         self.poll()
