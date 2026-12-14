@@ -147,6 +147,9 @@ max_shard_mem_cap_gib = 24.0
 # servers = ["my-lsp", "my-lsp-daemon"]   # process names
 # cap_gib = 10.0
 # idle_minutes = 30
+# host_cgroups = true          # this home owns the host's queue cgroups (dasteam/work/<queue>): its
+                               # dispatcher and workers set them up and run shards in them. Read from
+                               # this home's own config.toml only; without it, no cgroups are touched.
 
 # Or a managed shared service: `queue serve` starts it outside every shard, starts it again when
 # its process is gone (alert `service_restarted`), shows its memory, and no shard owns it.
