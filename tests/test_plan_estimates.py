@@ -508,7 +508,9 @@ class TestRolls(unittest.TestCase):
                     h.tick()  # S starts on w1 (the host has room for 0.6 GiB only): its rolls, none at its start
                     est = tick_events(h)[-1]["est"]
                     self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2, 2, 3 * n))
+                    # One more memo hit: S's start places its job, whose work is weighed by the
+                    # same estimate (S on w1, from the memo)
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2, 2, 3 * n + 1))
                     w1 = h.workers["w1"]
                     tok = next(t for t, u in w1.units.items() if u["shard"] == "S")
                     w1.units[tok].update(left=1, receipt=X_RECEIPT)

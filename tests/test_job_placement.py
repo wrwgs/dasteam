@@ -23,7 +23,7 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import LOCAL_HOST
+from dasteam.queue.scheduler import LOCAL_HOST, Accounts, History, PlanEstimate, WorkerView, plan
 from dasteam.queue.worker import WORKER_STALE_S, worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.util import now_ts
@@ -223,6 +223,41 @@ class TestPlacement(_Case):
         self.assertEqual(self.store.get_job("k")["host"], LOCAL_HOST)  # a new job goes to the roomier host
         self.assertEqual(self.store.get_job("j")["host"], "mac2")
         self.assertEqual(self.worker.started, ["B", "T1"])
+
+
+class TestPlacementEstimate(unittest.TestCase):
+    def test_pinned_work_is_weighed_by_the_plans_estimate(self) -> None:
+        """Job P is placed on mac2 with a shard not started. By the history it is a minute's work;
+        by the plan's estimate (a stub predictor) a day's. Job Q is then placed home, though mac2
+        has more free cores: the placement follows the estimate the plan uses."""
+        def spec(sid: str) -> dict:
+            return {"id": sid, "kind": "task", "cmd": ["run", sid], "cwd": "/w", "cores": 1, "expected_s": 60.0,
+                    "mem_gib": 1.0, "writes": [], "pools": {}, "after": [], "key_exact": f"cmd:{sid}",
+                    "key_family": f"fam:{sid}"}
+
+        def job(jid: str, sid: str, host: str | None, state: str) -> dict:
+            return {"id": jid, "state": "running", "prio": "medium", "who": "alice", "team": "default",
+                    "created_at": 100.0, "host": host, "manifest": {"workspace": "/w", "shards": [spec(sid)]},
+                    "shards": [{"shard_id": sid, "state": state, "ready_at": 100.0}]}
+
+        def stub(cand: Any, worker: str | None) -> PlanEstimate:
+            day = 86400.0 if cand.job_id == "P" else 60.0
+            return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=1.0, expected_s=day)
+
+        workers = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
+                              is_local=True, cpu_budget=4.0, avail_room_gib=20.0),
+                   WorkerView(name="mac2", accepts=frozenset({"task"}), host_trees=True, cpu_budget=8.0,
+                              avail_room_gib=20.0)]
+        jobs = [job("P", "p", "mac2", "pending"), job("Q", "q", None, "ready")]
+        placed = {}
+        for est in (None, stub):
+            res = plan(jobs=jobs, running=[], cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=20.0,
+                       accounts=Accounts(), history=History(), cfg=QueueConfig(max_starts_per_tick=8), now=200.0,
+                       workers=workers, estimate=est)
+            placed["default" if est is None else "stub"] = res.placements["Q"]
+        self.assertEqual(placed["default"]["host"], "mac2")  # 8 - 60/600 against 4
+        self.assertEqual(placed["stub"]["host"], LOCAL_HOST)  # 8 - 86400/600 against 4
+        self.assertEqual(placed["stub"]["scores"], {LOCAL_HOST: 4.0, "mac2": 8.0 - 86400.0 / 600.0})
 
 
 class TestTie(_Case):

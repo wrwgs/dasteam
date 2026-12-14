@@ -17,7 +17,8 @@ Core invariants:
 - Priority-aware memory pressure victim selection & per-shard runaway cap
 - One host per job: a job is placed when its first shard starts (`job_host`, persisted as
   `jobs.host`), on the eligible host with the most free cores less the work already placed there
-  and not started (spread over PLACEMENT_HORIZON_S; a tie goes to the local host), and all its
+  and not started (by the plan's estimate, spread over PLACEMENT_HORIZON_S; a tie goes to the
+  local host), and all its
   shards run there. On a remote worker a job with builds runs in that worker's per-job copy of
   the workspace (its host tree, one snapshot per job), so its builds run once, there; a
   test-only job runs in the shared workspace. `home_reason` keeps a job on the local host: a
@@ -399,17 +400,6 @@ def home_reason(job: dict[str, Any], cfg: QueueConfig) -> str | None:
                 paths_inside(str(s.get("cwd") or ws), ws) and all(paths_inside(w, ws) for w in s.get("writes") or [])):
             return "build-outside"
     return None
-
-
-def job_waiting_core_s(job: dict[str, Any], history: History) -> float:
-    """The work of the job not started yet, in core-seconds (as `waiting_core_s` counts it)."""
-    specs = shard_specs(job)
-    total = 0.0
-    for sh in job["shards"]:
-        if sh["state"] in ("pending", "ready") and sh["shard_id"] in specs:
-            exp_s, cores = history.shard_estimate(specs[sh["shard_id"]])
-            total += exp_s * cores
-    return total
 
 
 def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
@@ -1132,12 +1122,32 @@ def plan(
         committed_tail_gib=round(tail_pend, 2),
     )
 
+    def job_core_s(job: dict[str, Any], host: str) -> float:
+        """The work of `job` not started yet on `host`, in core-seconds, by the estimate the plan
+        uses (`estimate`, else the default's): expected seconds x cores of each pending or ready
+        shard."""
+        specs = shard_specs(job)
+        total = 0.0
+        for sh in job["shards"]:
+            spec = specs.get(sh["shard_id"])
+            if spec is None or sh["state"] not in ("pending", "ready"):
+                continue
+            if estimate is None:
+                e = default_plan_estimate(history, spec)
+            else:
+                e = estimate(CandidateShard(
+                    job_id=job["id"], shard_id=sh["shard_id"], who=job["who"], team=job.get("team", "default"),
+                    prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
+                    expected_s=0.0), host)
+            total += e.expected_s * e.cores
+        return total
+
     # The work placed on each host and not started, against which jobs not placed yet are placed
     jobs_by_id = {job["id"]: job for job in jobs}
     pinned: dict[str, float] = {}
     for job in jobs:
         if job.get("host") and job["state"] in ("queued", "running") and not job.get("cancel_requested"):
-            pinned[job["host"]] = pinned.get(job["host"], 0.0) + job_waiting_core_s(job, history)
+            pinned[job["host"]] = pinned.get(job["host"], 0.0) + job_core_s(job, job["host"])
 
     # Build ready candidate list
     candidates: list[CandidateShard] = []
@@ -1350,7 +1360,7 @@ def plan(
     def _commit(c: CandidateShard, w: _WorkerState) -> None:
         nonlocal running_count
         if c.job_host is None:  # the job's first start places it, with every shard of it
-            core_s = job_waiting_core_s(jobs_by_id[c.job_id], history)
+            core_s = job_core_s(jobs_by_id[c.job_id], w.host)
             res.placements[c.job_id] = {
                 "host": w.host, "core_s": round(core_s, 1),
                 "scores": {x.host: round(_placement_score(x), 2) for x in worker_states if x.may_host(c)},
