@@ -1,0 +1,192 @@
+"""`queue train-init`: the first training of a queue's model on its history.
+
+Builds the run records from the event and series logs (archive, previous and current files)
+read-only, in memory, by the code the rebuild uses (`rundata.records_from_logs`; never into the
+run-data file, which belongs to the dispatcher), takes `epochs` passes over them in shuffled
+batches, and writes a new weights file (the trainer is its one writer: atomic replace). The loss
+over time goes to stderr and to the trainer's log (`eventlog.QueueTrainLog`). `queue train-serve`
+then resumes from the weights and follows the runs that finish from then on.
+
+Runs used: finished (`done`, `failed`), with a series, not excluded by the queue's
+`train_exclude`, and started at or after the first record of the event log read: a run that
+started before it has neighbours the log does not show and would be learned as if it ran alone.
+`include_unmatched` takes those runs too, with no neighbours. (The series lines also carry each
+run's start, end and worker, so the older runs' neighbours could be rebuilt from overlapping
+intervals; not done here.)
+
+Memory, from the construction: the shuffle buffer (`shuffle` records, each at most 240 slots of
+memory and CPU and at most `NEIGHBOURS_MAX` neighbours, whose token tuples it shares with the
+neighbour tracker), the rebuild's state (the tracker's retained runs and a map of the series
+lines without token lists), the model (about 20,000 parameters, with gradients and Adam's two
+moments four times that) and one batch's graph (`batch` runs x at most 240 slots x the network's
+88 activations). Threads: the queue's `train_threads`; niceness: its low class's.
+"""
+
+from __future__ import annotations
+
+import random
+import sys
+import time
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+from ..config import QueueConfig, exclusion_text
+from ..queue.eventlog import QueueTrainLog
+from ..queue.model_weights import Dims
+from ..queue.predictor import weights_path
+from ..queue.runrecord import RunRecord
+from ..queue.rundata import first_t, log_files, records_from_logs
+from .model import TRAINED_STATUSES, Trainer
+from .serve import TrainerLock, TrainerRunning, limit_resources, lock_path
+
+EPOCHS = 3
+BATCH = 32
+SHUFFLE = 4096
+LOG_EVERY = 100  # batches between loss lines
+
+
+@dataclass
+class Counts:
+    """Runs of the logs by machine: used, and not used by reason."""
+
+    used: Counter[str] = field(default_factory=Counter)
+    unmatched: Counter[str] = field(default_factory=Counter)  # started before the event log
+    excluded: Counter[str] = field(default_factory=Counter)  # by train_exclude
+    unfinished: Counter[str] = field(default_factory=Counter)  # cancelled, or without a series
+    key_tokens: int = 0  # runs of the logs without a full token list (key_exact's eight tokens)
+
+    def summary(self) -> str:
+        machines = sorted(set(self.used) | set(self.unmatched) | set(self.excluded) | set(self.unfinished))
+        parts = [f"{m}: {self.used[m]} used, {self.unmatched[m]} before the event log, {self.excluded[m]} excluded, "
+                 f"{self.unfinished[m]} cancelled or without series" for m in machines]
+        return "; ".join(parts) + f"; {self.key_tokens} runs of the logs with key_exact's eight tokens only"
+
+    def as_dict(self) -> dict[str, object]:
+        return {"used": dict(self.used), "unmatched": dict(self.unmatched), "excluded": dict(self.excluded),
+                "unfinished": dict(self.unfinished), "key_tokens": self.key_tokens}
+
+
+def selected(records: Iterator[RunRecord], trainer: Trainer, covered_from: float | None, include_unmatched: bool,
+             counts: Counts | None) -> Iterator[RunRecord]:
+    """The runs the first pass learns from (see the module docstring), counted into `counts`."""
+    for rec in records:
+        if trainer.excluded(rec):
+            reason = "excluded"
+        elif rec.status not in TRAINED_STATUSES or not rec.mem_gib or not rec.cpu_cores:
+            reason = "unfinished"
+        elif not include_unmatched and (covered_from is None or rec.start < covered_from):
+            reason = "unmatched"
+        else:
+            reason = "used"
+        if counts is not None:
+            getattr(counts, reason)[rec.machine] += 1
+        if reason == "used":
+            yield rec
+
+
+def shuffled(records: Iterator[RunRecord], size: int, rng: random.Random) -> Iterator[RunRecord]:
+    """`records` in an order shuffled within a buffer of `size` (bounded memory)."""
+    buf: list[RunRecord] = []
+    for rec in records:
+        buf.append(rec)
+        if len(buf) >= size:
+            i = rng.randrange(len(buf))
+            buf[i], buf[-1] = buf[-1], buf[i]
+            yield buf.pop()
+    rng.shuffle(buf)
+    yield from buf
+
+
+def train_init(trainer: Trainer, records: Callable[[dict[str, int]], Iterator[RunRecord]], covered_from: float | None,
+               log: QueueTrainLog, *, epochs: int = EPOCHS, batch: int = BATCH, shuffle: int = SHUFFLE,
+               include_unmatched: bool = False, seed: int = 0, log_every: int = LOG_EVERY,
+               clock: Callable[[], float] = time.time, say: Callable[[str], None] = lambda _l: None) -> Counts:
+    """`epochs` passes over the runs `records()` gives (called once per pass, with a stats dict
+    it fills), in shuffled batches; a loss line every `log_every` batches and at each pass's
+    end. Returns the first pass's counts; the caller saves the weights."""
+    counts = Counts()
+    log.line(clock(), phase="init", event="start", epochs=epochs, batch=batch, shuffle=shuffle,
+             covered_from=covered_from, include_unmatched=include_unmatched)
+    for epoch in range(1, epochs + 1):
+        stats: dict[str, int] = {}
+        first = epoch == 1
+        runs = shuffled(selected(records(stats), trainer, covered_from, include_unmatched, counts if first else None),
+                        shuffle, random.Random(seed + epoch))
+        n_runs = n_batches = 0
+        acc = acc_runs = 0.0
+        pending: list[RunRecord] = []
+
+        def flush() -> None:
+            nonlocal acc, acc_runs, n_batches
+            loss = trainer.step_batch(pending)
+            if loss is not None:
+                acc += loss * len(pending)
+                acc_runs += len(pending)
+            n_batches += 1
+            pending.clear()
+
+        def line() -> None:
+            nonlocal acc, acc_runs
+            if acc_runs:
+                rec = log.line(clock(), phase="init", epoch=epoch, runs=n_runs, steps=trainer.steps,
+                               loss=round(acc / acc_runs, 5))
+                say(f"epoch {epoch} runs {n_runs} steps {trainer.steps} loss {rec['loss']}")
+            acc = acc_runs = 0.0
+
+        for rec in runs:
+            pending.append(rec)
+            n_runs += 1
+            if len(pending) >= batch:
+                flush()
+                if n_batches % log_every == 0:
+                    line()
+        if pending:
+            flush()
+        line()
+        if first:
+            counts.key_tokens = stats.get("key_tokens", 0)
+    log.line(clock(), phase="init", event="end", steps=trainer.steps, **counts.as_dict())
+    return counts
+
+
+def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str, qcfg: QueueConfig, *,
+                   epochs: int = EPOCHS, batch: int = BATCH, shuffle: int = SHUFFLE, lr: float = 1e-3,
+                   include_unmatched: bool = False, seed: int = 0) -> int:
+    """`queue train-init`: under the queue's trainer lock (refused while `train-serve` runs),
+    train afresh on the logs and write the weights file."""
+    if min(epochs, batch, shuffle) < 1:
+        print("queue: train-init: --epochs, --batch and --shuffle must be at least 1", file=sys.stderr)
+        return 64
+    say = lambda line: print(f"queue {queue_name}: train-init: {line}", file=sys.stderr, flush=True)  # noqa: E731
+    try:
+        with TrainerLock(lock_path(home, queue_name)):
+            limit_resources(qcfg)
+            archive = logs_dir / "archive"
+            events = log_files(logs_dir / f"queue-{queue_name}.jsonl", archive)
+            series = log_files(logs_dir / f"queue-{queue_name}-series.jsonl", archive)
+            covered_from = first_t(events)
+            wpath = weights_path(home, queue_name)
+            trainer = Trainer(wpath, Dims(per_machine=qcfg.predictor_per_machine), exclude=qcfg.train_exclude,
+                              lr=lr, seed=seed)
+            say(f"{len(events)} event and {len(series)} series log files; event log from "
+                f"{time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(covered_from)) if covered_from else 'nowhere'}"
+                + (f"; excluding {exclusion_text(qcfg.train_exclude)}" if qcfg.train_exclude else ""))
+
+            def records(stats: dict[str, int]) -> Iterator[RunRecord]:
+                return records_from_logs(events, series, local_name, stats)
+
+            counts = train_init(trainer, records, covered_from, QueueTrainLog(logs_dir, queue_name), epochs=epochs,
+                                batch=batch, shuffle=shuffle, include_unmatched=include_unmatched, seed=seed, say=say)
+            if not trainer.steps:
+                say(f"no run to learn from ({counts.summary()}); weights not written")
+                return 1
+            trainer.save(time.time())
+            say(f"{counts.summary()}")
+            say(f"weights {wpath}: {trainer.steps} steps")
+    except TrainerRunning as e:
+        print(f"queue: {e}", file=sys.stderr)
+        return 1
+    return 0

@@ -109,6 +109,9 @@ class QueueConfig:
     # or `{ <machine> = "before <ISO-8601 time with its UTC offset>" }` (runs started before it).
     # Held as machine -> epoch bound, None for all.
     train_exclude: dict[str, float | None] = field(default_factory=dict)
+    # PyTorch threads of the queue's trainer (`queue train-init`, `queue train-serve`), which
+    # also runs at the niceness of the queue's low class (`nice_by_prio`).
+    train_threads: int = 2
 
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
@@ -300,6 +303,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "aging_every",
         "reap_grace_s",
         "max_attempts",
+        "train_threads",
     ):
         if k in raw:
             setattr(qc, k, type(getattr(qc, k))(raw[k]))

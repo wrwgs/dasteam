@@ -8,9 +8,12 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable
 
-from ..config import exclusion_text
+import torch
+
+from ..config import QueueConfig, exclusion_text
+from ..queue.eventlog import QueueTrainLog
 from ..queue.predictor import weights_path
 from ..queue.runrecord import RunRecord
 from ..queue.runstore import RunStoreReader, runs_path
@@ -52,14 +55,30 @@ class TrainerLock:
             self._fd = None
 
 
+def limit_resources(qcfg: QueueConfig) -> None:
+    """Run the trainer with the queue's `train_threads` PyTorch threads, at the niceness of its
+    low class."""
+    torch.set_num_threads(max(1, int(qcfg.train_threads)))
+    target = int(qcfg.nice_by_prio.get("low", 19))
+    current = os.nice(0)
+    if target > current:
+        os.nice(target - current)
+
+
 def serve(trainer: Trainer, poll: Callable[[], Iterable[RunRecord]], *, interval_s: float = 10.0,
           stop: Callable[[], bool] = lambda: False, clock: Callable[[], float] = time.time,
-          sleep: Callable[[float], None] = time.sleep) -> None:
+          sleep: Callable[[float], None] = time.sleep, log: QueueTrainLog | None = None) -> None:
     """Until `stop()`: take a step on each run `poll()` returns (the runs finished since its last
-    call) and, when any step was taken, write the weights once; then wait `interval_s`."""
+    call) and, when any step was taken, write the weights once (and a loss line to `log`); then
+    wait `interval_s`."""
     while not stop():
-        if trainer.consume(poll()):
-            trainer.save(clock())
+        losses = [x for x in (trainer.step(rec) for rec in poll()) if x is not None]
+        if losses:
+            now = clock()
+            trainer.save(now)
+            if log is not None:
+                log.line(now, phase="online", runs=len(losses), steps=trainer.steps,
+                         loss=round(sum(losses) / len(losses), 5))
         if stop():
             break
         sleep(interval_s)
@@ -103,15 +122,16 @@ class StoreFollower:
             self._reader = None
 
 
-def run_train_serve(home: Path, queue_name: str, *, per_machine: bool = False,
-                    exclude: Mapping[str, float | None] | None = None, interval_s: float = 10.0) -> int:
+def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s: float = 10.0) -> int:
     """`queue train-serve`: under the queue's lock, train on the runs as they finish and write the
     weights file. A trainer starting afresh learns from every stored run first; one resuming
     from its weights follows the runs that finish from now on. Stops on SIGTERM or SIGINT."""
+    queue_name = qcfg.name
     try:
         with TrainerLock(lock_path(home, queue_name)):
+            limit_resources(qcfg)
             wpath = weights_path(home, queue_name)
-            trainer = Trainer(wpath, per_machine=per_machine, exclude=exclude)
+            trainer = Trainer(wpath, per_machine=qcfg.predictor_per_machine, exclude=qcfg.train_exclude)
             follower = StoreFollower(runs_path(home, queue_name))
             if trainer.steps > 0:
                 follower.seq = follower.last_seq()
@@ -121,7 +141,8 @@ def run_train_serve(home: Path, queue_name: str, *, per_machine: bool = False,
             excluded = f"; excluding {exclusion_text(trainer.exclude)}" if trainer.exclude else ""
             print(f"queue {queue_name}: trainer: {trainer.resume_note}; weights {wpath}{excluded}", file=sys.stderr)
             try:
-                serve(trainer, follower, interval_s=interval_s, stop=lambda: bool(stopping))
+                serve(trainer, follower, interval_s=interval_s, stop=lambda: bool(stopping),
+                      log=QueueTrainLog(logs_dir, queue_name))
             finally:
                 follower.close()
     except TrainerRunning as e:

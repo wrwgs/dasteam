@@ -92,7 +92,7 @@ class TestTrainer(unittest.TestCase):
         runs = [replace(_run("build", rng), machine=m) for m in ("allegro", "moderato") for _ in range(5)]
         trainer.consume(runs)
         trainer.save(NOW)
-        self.assertEqual(float(trainer.model.machines.abs().sum()), 0.0)  # no machine vector is learned
+        self.assertEqual(float(trainer.model.machines.detach().abs().sum()), 0.0)  # no machine vector is learned
         with torch.no_grad():
             self.assertEqual(trainer.model.forward_set([(BUILD, None, 3.0)], "allegro").tolist(),
                              trainer.model.forward_set([(BUILD, None, 3.0)], "moderato").tolist())
@@ -101,7 +101,7 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual((other.steps, other.model.dims.per_machine), (0, True))
         self.assertEqual(other.resume_note, "weights trained machine-generic: starting afresh")
         other.consume(runs)
-        self.assertGreater(float(other.model.machines.abs().sum()), 0.0)
+        self.assertGreater(float(other.model.machines.detach().abs().sum()), 0.0)
 
     def test_online_steps_learn_runs_and_the_core_reads_the_weights(self) -> None:
         rng = random.Random(7)

@@ -39,6 +39,16 @@ class ShardModel(nn.Module):
         idx = torch.tensor([bucket(t, self.dims.buckets) for t in tokens])
         return self.tokens[idx].sum(0)
 
+    def token_sums(self, lists: Sequence[Sequence[str]]) -> torch.Tensor:
+        """`token_sum` of each token list, `[len(lists), embed]`, in one gather (an empty list: zero)."""
+        idx = [bucket(t, self.dims.buckets) for toks in lists for t in toks]
+        offsets, at = [], 0
+        for toks in lists:
+            offsets.append(at)
+            at += len(toks)
+        return nn.functional.embedding_bag(torch.tensor(idx, dtype=torch.long), self.tokens,
+                                           torch.tensor(offsets, dtype=torch.long), mode="sum")
+
     def net(self, shard: torch.Tensor, neigh: torch.Tensor, elapsed: torch.Tensor, n_neigh: torch.Tensor,
             machine: str) -> torch.Tensor:
         """Outputs (log1p scale) for rows of inputs: shard and neighbour vectors `[n, embed]`,
@@ -79,7 +89,7 @@ class ShardModel(nn.Module):
             shard = shard + self.profiles[bucket(profile, self.dims.profiles)]
         shard = shard.expand(n, -1)
         if rec.neighbours:
-            nvecs = torch.stack([self.token_sum(nb.tokens) for nb in rec.neighbours])
+            nvecs = self.token_sums([nb.tokens for nb in rec.neighbours])
             offs = torch.tensor([float(nb.offset_s) for nb in rec.neighbours])
             mask = (offs[None, :] <= t[:, None]).float()
             count = mask.sum(1)
@@ -182,6 +192,21 @@ class Trainer:
         loss = self.model.run_loss(rec)
         if loss is None or not math.isfinite(float(loss.detach())):
             return None
+        self.opt.zero_grad()
+        loss.backward()
+        nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)
+        self.opt.step()
+        self.steps += 1
+        return float(loss.detach())
+
+    def step_batch(self, recs: Sequence[RunRecord]) -> float | None:
+        """One gradient step on the mean loss of a batch of finished runs (those it trains on and
+        that have a series); that mean before the step, None when none of them counts."""
+        losses = [x for x in (self.model.run_loss(r) for r in recs if self.trains_on(r))
+                  if x is not None and math.isfinite(float(x.detach()))]
+        if not losses:
+            return None
+        loss = torch.stack(losses).mean()
         self.opt.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(self.model.parameters(), self.max_grad_norm)

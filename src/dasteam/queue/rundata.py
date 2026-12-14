@@ -222,8 +222,21 @@ def replay(tracker: NeighbourTracker, files: Iterable[Path]) -> None:
         tracker.observe(rec)
 
 
-def records_from_logs(event_files: list[Path], series_files: list[Path], local_name: str) -> Iterator[RunRecord]:
-    """Every run record the logs hold, in the order the dispatcher wrote them."""
+def first_t(files: Iterable[Path]) -> float | None:
+    """The time of the first record of a log (its oldest file first), None for an empty log: a
+    run that started before it has neighbours the log does not show."""
+    for raw in _lines(files):
+        rec = _parse(raw)
+        if rec is not None:
+            return float(rec["t"])
+    return None
+
+
+def records_from_logs(event_files: list[Path], series_files: list[Path], local_name: str,
+                      stats: dict[str, int] | None = None) -> Iterator[RunRecord]:
+    """Every run record the logs hold, in the order the dispatcher wrote them. With `stats`, it
+    counts under `key_tokens` the records whose series line has no full token list (written
+    before lines carried `tokens`), which take the first eight tokens `key_exact` holds."""
     # Start events written before they carried `tokens` take the series line's (key_exact) ones.
     old_tokens: dict[tuple[str, str, Any], tuple[str, ...]] = {}
     for line in series_lines(series_files):
@@ -243,6 +256,8 @@ def records_from_logs(event_files: list[Path], series_files: list[Path], local_n
             continue
         run = record_from_series(rec, tracker)
         if run is not None:
+            if stats is not None and "tokens" not in rec:
+                stats["key_tokens"] = stats.get("key_tokens", 0) + 1
             yield run
 
 

@@ -794,6 +794,14 @@ def build_parser() -> StrictQueueParser:
     sub.add_parser("predictor", help="the queue's predictor in force, and what it predicts for the running shards")
     pts = sub.add_parser("train-serve", help="run the queue's model trainer (needs the extra dasteam[train])")
     pts.add_argument("--interval", type=float, default=10.0, help="seconds between looks for finished runs")
+    pti = sub.add_parser("train-init", help="train the queue's model afresh on its logs and write the weights "
+                                            "(needs the extra dasteam[train]; refused while train-serve runs)")
+    pti.add_argument("--epochs", type=int, default=3, help="passes over the runs (default: 3)")
+    pti.add_argument("--batch", type=int, default=32, help="runs per gradient step (default: 32)")
+    pti.add_argument("--shuffle", type=int, default=4096, help="runs held to shuffle the order (default: 4096)")
+    pti.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
+    pti.add_argument("--include-unmatched", action="store_true",
+                     help="also learn from runs that started before the event log (with no neighbours)")
 
     # The global options work after the subcommand too (`queue show ID --json`).
     for action in p._actions:
@@ -1257,14 +1265,18 @@ def run_cli(argv: list[str] | None = None) -> int:
                           f"left {r['remaining_s']:.0f}-{r['remaining_hi_s']:.0f}s")
             return 0
 
-        if args.cmd == "train-serve":
-            try:
-                from ..train.serve import run_train_serve  # imports PyTorch: only here
+        if args.cmd in ("train-serve", "train-init"):
+            try:  # imports PyTorch: only here
+                from ..train.init import run_train_init
+                from ..train.serve import run_train_serve
             except ImportError as e:
-                print(f"queue: train-serve needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
+                print(f"queue: {args.cmd} needs PyTorch (pip install 'dasteam[train]'): {e}", file=sys.stderr)
                 return EX_UNAVAILABLE
-            return run_train_serve(config.home, queue_name, per_machine=qcfg.predictor_per_machine,
-                                   exclude=qcfg.train_exclude, interval_s=args.interval)
+            if args.cmd == "train-serve":
+                return run_train_serve(config.home, config.logs_dir, qcfg, interval_s=args.interval)
+            return run_train_init(config.home, config.logs_dir, queue_name, config.queue_local_name, qcfg,
+                                  epochs=args.epochs, batch=args.batch, shuffle=args.shuffle, lr=args.lr,
+                                  include_unmatched=args.include_unmatched)
 
     except UsageError as e:
         print(f"queue: {e}", file=sys.stderr)
