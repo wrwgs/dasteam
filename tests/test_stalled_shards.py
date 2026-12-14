@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -218,6 +219,11 @@ class TestStalledShards(unittest.TestCase):
         self.assertEqual(self.alerts(), [])
 
 
+def unique_name() -> str:
+    """A process name no other process on the host has (15 characters: Linux keeps no more)."""
+    return f"svc{uuid.uuid4().hex[:12]}"
+
+
 class TestServiceMemory(unittest.TestCase):
     def test_named_trees_count_descendants_and_skip_shards(self) -> None:
         # pid, ppid, pgid, name: a compile server (10) running two compilers, a client of it
@@ -242,19 +248,23 @@ class TestServiceMemory(unittest.TestCase):
         from dasteam.platform import containment as cm
         if cm.psutil is None:
             self.skipTest("the token scan needs psutil")
+        # The token scan and the service names reach every process on the host: the token and the
+        # name are unique to this run, as a shard's are, so a concurrent run of this suite neither
+        # adopts this server nor kills it.
+        name, token = unique_name(), f"tok-{uuid.uuid4().hex}"
         with tempfile.TemporaryDirectory() as d:
-            server = Path(d) / "fakesvc"
+            server = Path(d) / name
             server.symlink_to(sys.executable)
-            env = {**os.environ, "QUEUE_TOKEN": "tok-1"}
+            env = {**os.environ, "QUEUE_TOKEN": token}
             # Like an auto-started compile server: its own session, the shard's environment.
             proc = subprocess.Popen([str(server), "-c", "import time; time.sleep(30)"], env=env, start_new_session=True)
             try:
                 time.sleep(0.5)
                 backend = cm.PosixPgidBackend()
-                self.assertIn(proc.pid, backend.unit_stats({"token": "tok-1"}).pids)  # adopted by its token
-                backend.shared_services = frozenset({"fakesvc"})
-                self.assertNotIn(proc.pid, backend.unit_stats({"token": "tok-1"}).pids)
-                backend.kill_unit({"token": "tok-1"}, grace_s=0.1)
+                self.assertIn(proc.pid, backend.unit_stats({"token": token}).pids)  # adopted by its token
+                backend.shared_services = frozenset({name})
+                self.assertNotIn(proc.pid, backend.unit_stats({"token": token}).pids)
+                backend.kill_unit({"token": token}, grace_s=0.1)
                 self.assertIsNone(proc.poll())  # still running: not killed with the shard
             finally:
                 proc.kill()
@@ -262,8 +272,16 @@ class TestServiceMemory(unittest.TestCase):
 
     def test_managed_service_is_started_and_restarted(self) -> None:
         from dasteam.queue.dispatcher import Dispatcher
+        # The dispatcher finds a service by its process name on the whole host: the name is unique
+        # to this run, so a concurrent run's service is neither counted nor killed here.
+        name = unique_name()
+
+        def pids() -> list[int]:
+            out = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True).stdout
+            return [int(x) for x in out.split()]
+
         with tempfile.TemporaryDirectory() as d:
-            server = Path(d) / "fakesvc"
+            server = Path(d) / name
             server.symlink_to(sys.executable)
             daemon = "import os, sys, time\nif os.fork(): sys.exit(0)\nos.setsid(); time.sleep(60)"
             home = Path(d) / "home"
@@ -275,12 +293,7 @@ class TestServiceMemory(unittest.TestCase):
             store = LocalStore(cfg)
             try:
                 disp = Dispatcher(store, cfg, queue_name="q")
-                self.assertIn("fakesvc", disp.containment.shared_services)
-
-                def pids() -> list[int]:
-                    out = subprocess.run(["pgrep", "-x", "fakesvc"], capture_output=True, text=True).stdout
-                    return [int(x) for x in out.split()]
-
+                self.assertIn(name, disp.containment.shared_services)
                 disp._start_managed_services()
                 time.sleep(0.5)
                 first = pids()
@@ -300,8 +313,8 @@ class TestServiceMemory(unittest.TestCase):
                 self.assertIn("service 'fake' was not running; started it again",
                               [a["detail"] for a in store.list_alerts() if a["kind"] == "service_restarted"][0])
             finally:
-                for p in subprocess.run(["pgrep", "-x", "fakesvc"], capture_output=True, text=True).stdout.split():
-                    os.kill(int(p), 9)
+                for p in pids():
+                    os.kill(p, 9)
                 store.close()
 
     def test_breakdown_adds_up_to_used_memory(self) -> None:

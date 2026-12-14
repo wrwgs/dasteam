@@ -130,6 +130,7 @@ class Dispatcher:
         self.qcfg: QueueConfig = config.queue_config(queue_name)
         self.graph = graph
         self.containment = containment or select_containment_backend(
+            prefer_cgroup=config.local.host_cgroups,
             queue=queue_name,
             mem_limit_gib=self.qcfg.mem_limit_gib,
             mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
@@ -1653,8 +1654,10 @@ class Dispatcher:
                     self._preemptions.pop(key, None)
                     continue
 
-                # Cancel running shard if requested
-                if cancel_all or sid in cancel_shards:
+                # Cancel running shard if requested, once its runner has recorded the command's
+                # process group: before that there is nothing to stop, and the runner starts the
+                # command right after, so the cancel waits for the claim (or the runner's loss).
+                if (cancel_all or sid in cancel_shards) and pid and pgid:
                     self.events.event("cancel", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
                                       ran_s=round(now - float(sh.get("started_at") or now), 1))
                     backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=self.qcfg.reap_grace_s)
@@ -1691,6 +1694,31 @@ class Dispatcher:
                             self._preemptions.pop(key, None)
                         self._live_units.pop(key, None)
                         self._lost_since.pop(key, None)
+                        continue
+                    # Not seen (just claimed, its command not yet started, or between processes):
+                    # until it is declared lost it holds its place, its expected cores and its pools
+                    # (an exclusive shard waits for it), as a remote shard its worker has not yet
+                    # picked up does.
+                    running_views.append(
+                        RunningShardView(
+                            job_id=job["id"],
+                            shard_id=sid,
+                            who=job["who"],
+                            team=job.get("team", "default"),
+                            prio=effective_prio(job),
+                            writes=list(spec.get("writes") or []),
+                            pools=dict(spec.get("pools") or {}),
+                            bound_gib=bound_gib,
+                            typical_gib=typical_gib,
+                            mean_gib=mean_gib,
+                            mem_gib=0.0,
+                            counted_cores=est.cores,
+                            started_at=started_at,
+                            expected_s=est.expected_s,
+                            timeout_s=spec.get("timeout_s"),
+                            idempotent=bool(spec.get("idempotent")),
+                        )
+                    )
                     continue
                 self._lost_since.pop(key, None)
 
