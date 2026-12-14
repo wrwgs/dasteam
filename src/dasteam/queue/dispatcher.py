@@ -734,7 +734,7 @@ class Dispatcher:
                 row, spec = rows.get(sid), specs[sid]
                 if row is None or row["state"] not in ("pending", "ready") or sid in cancel_shards:
                     continue
-                if spec.get("remote") is False or (spec.get("pools") or {}).get("exclusive", 0) > 0:
+                if (spec.get("pools") or {}).get("exclusive", 0) > 0:
                     continue
                 if str(spec.get("kind") or "task") not in accepts:
                     continue

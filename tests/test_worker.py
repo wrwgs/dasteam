@@ -135,7 +135,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         pools: dict[str, int] | None = None,
         prio: str = "medium",
         ready_at: float = 100.0,
-        remote: bool | None = None,
     ) -> dict:
         spec = {
             "id": sid,
@@ -151,8 +150,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "key_exact": f"cmd:{sid}",
             "key_family": f"fam:{sid}",
         }
-        if remote is not None:
-            spec["remote"] = remote
         return {
             "id": jid,
             "state": "queued",
@@ -203,60 +200,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
         self.assertEqual(placed[("j1", "b1")], LOCAL_WORKER_NAME)
         self.assertEqual(placed[("j2", "t1")], "mac2")
-
-    def test_remote_false_task_stays_on_local_worker(self) -> None:
-        cfg = QueueConfig(max_starts_per_tick=4)
-
-        def workers(local_cpu_used: float, local_bp: str | None) -> list[WorkerView]:
-            return [
-                WorkerView(
-                    name=LOCAL_WORKER_NAME,
-                    accepts=frozenset({"build", "task"}),
-                    allow_exclusive=True,
-                    is_local=True,
-                    cpu_budget=10.0,
-                    cpu_used=local_cpu_used,
-                    avail_room_gib=10.0,
-                    backpressure=local_bp,
-                ),
-                WorkerView(
-                    name="mac2",
-                    accepts=frozenset({"task"}),
-                    allow_exclusive=False,
-                    is_local=False,
-                    cpu_budget=16.0,
-                    cpu_used=0.0,
-                    avail_room_gib=24.0,
-                ),
-            ]
-
-        def run(jobs: list[dict], local_cpu_used: float, local_bp: str | None = None):
-            return plan(
-                jobs=jobs,
-                running=[],
-                cores_effective=16.0,
-                outside_busy_cores=0.0,
-                mem_headroom_gib=20.0,
-                accounts=Accounts(),
-                history=History(),
-                cfg=cfg,
-                now=110.0,
-                workers=workers(local_cpu_used, local_bp),
-            )
-
-        # The roomier remote worker would win a plain task; `remote = false` keeps it local.
-        jobs = [
-            self._make_job("j1", "t1", kind="task", cores=2, remote=False),
-            self._make_job("j2", "t2", kind="task", cores=2),
-        ]
-        res = run(jobs, local_cpu_used=6.0)
-        placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
-        self.assertEqual(placed[("j1", "t1")], LOCAL_WORKER_NAME)
-        self.assertEqual(placed[("j2", "t2")], "mac2")
-        # With the local host paused, it waits rather than run remotely.
-        res = run(jobs[:1], local_cpu_used=6.0, local_bp="reclaim")
-        self.assertEqual(res.starts, [])
-        self.assertIn(("j1", "t1"), res.blocked_reasons)
 
     def _local(self, running: list[RunningShardView] | None = None, **kw) -> WorkerView:
         running = running or []
@@ -335,29 +278,25 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
             self._make_job("j_t", "t1", kind="task"),
             self._make_job("j_b", "b1", kind="build"),
-            self._make_job("j_rf", "rf1", kind="task", remote=False),
             self._make_job("j_hi", "hi1", kind="build", prio="high"),
         ]
         res = self._plan(jobs, [local_busy], [self._local([local_busy]), self._remote()])
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
         # A task of the lead's class moves to the remote worker; a strictly higher class still
-        # starts on the draining host; local-only shards of the lead's class wait for the drain.
+        # starts on the draining host.
         self.assertEqual(placed, {("j_t", "t1"): "mac2", ("j_hi", "hi1"): LOCAL_WORKER_NAME})
         self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
         self.assertEqual(res.blocked_reasons[("j_b", "b1")], "drain-for-exclusive")
-        self.assertEqual(res.blocked_reasons[("j_rf", "rf1")], "drain-for-exclusive")
 
     def test_running_exclusive_blocks_only_its_host(self) -> None:
         local_ex = self._running("j0", LOCAL_WORKER_NAME, pools={"exclusive": 1})
         jobs = [
             self._make_job("j_t", "t1", kind="task"),
             self._make_job("j_b", "b1", kind="build", prio="high"),
-            self._make_job("j_rf", "rf1", kind="task", remote=False),
         ]
         res = self._plan(jobs, [local_ex], [self._local([local_ex]), self._remote()])
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("j_t", "mac2")])
         self.assertEqual(res.blocked_reasons[("j_b", "b1")], "pool:exclusive")
-        self.assertEqual(res.blocked_reasons[("j_rf", "rf1")], "pool:exclusive")
         # With no room on the remote worker, the task does not fall back to the exclusive host.
         res = self._plan(jobs[:1], [local_ex], [self._local([local_ex]), self._remote(avail_room_gib=0.5)])
         self.assertEqual(res.starts, [])
