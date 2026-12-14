@@ -15,6 +15,9 @@ from unittest import mock
 
 from dasteam.config import load_config
 from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.platform.metrics import HostSampler
+from dasteam.tui.snapshot import collect
+from dasteam.tui.top import render_frame
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE
 
@@ -132,6 +135,32 @@ class TestFreeLevels(unittest.TestCase):
             self.store.leave_session(session_id=f"s-Hector.{name}")
         self.assertEqual(sum(self.free().values()), 2)  # one task in progress of three: room for two in total
         self.assertEqual(self.free(), {7: 1, 6: 1})
+
+
+    def test_who_top_and_the_dashboard_show_levels_with_zero_levels_dropped(self) -> None:
+        self.store.join_session(session_id="n-sid", agent="Nestor", topics=["team-t"], role="developer", status="new")
+        self.msg("status", "--free", "L6=2,L5=0,L7=1", "three slots")
+        self.msg("status", "--free", "0", "busy", session="p-sid")  # a manager: shown as nothing
+        _, who, _ = self.msg("who")
+        lines = {ln.split()[0]: ln for ln in who.splitlines()}
+        self.assertIn("[free L7=1,L6=2] three slots", lines["Hector"])
+        self.assertNotIn("free", lines["Nestor"])  # never declared
+        self.assertNotIn("free", lines["Priam"])
+        self.store.declare_free(agent="Nestor", free=0, session_id="n-sid")
+        self.msg("standby", "Hector", session="p-sid")
+        _, who, _ = self.msg("who")
+        lines = {ln.split()[0]: ln for ln in who.splitlines()}
+        self.assertIn("[free 0] new", lines["Nestor"])
+        self.assertIn("[free L7=1,L6=2, standby] three slots", lines["Hector"])
+        frame = render_frame(self.store, self.cfg, HostSampler(), topics=["team-t"])
+        self.assertIn("[free L7=1,L6=2, standby] three slots", frame)
+        self.assertIn("[free 0] new", frame)
+        roster = {r["agent"]: r for r in collect(self.store, self.cfg, HostSampler(), topics=["team-t"])["roster"]}
+        self.assertEqual((roster["Hector"]["capacity"], roster["Nestor"]["capacity"], roster["Priam"]["capacity"]),
+                         ("free L7=1,L6=2, standby", "free 0", None))
+        page = (Path(__file__).parents[1] / "src" / "dasteam" / "tui" / "web_page.html").read_text(encoding="utf-8")
+        self.assertIn("text: r.capacity", page)
+        self.assertNotIn("free ${r.free}", page)
 
 
 if __name__ == "__main__":

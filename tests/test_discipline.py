@@ -317,7 +317,7 @@ class TestDiscipline(unittest.TestCase):
         [row] = [r for r in self.store.who(topic="team-t") if r["agent"] == "Hector"]
         self.assertEqual((row["free"], row["standby"], row["standby_by"]), (2, True, "Priam"))
         _, out, _ = self.msg("who", session="p-sid")
-        self.assertIn("[free 2, standby] still two", out)
+        self.assertIn("[free L6=2, standby] still two", out)
 
         # Less capacity keeps the standby; more than when it was given ends it.
         self.assertIn("[free L6=1, standing by]", self.msg("status", "--free", "L6=1", "one busy")[1])
