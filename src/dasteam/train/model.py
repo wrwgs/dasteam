@@ -17,6 +17,19 @@ from ..queue.runrecord import RunRecord
 TRAINED_STATUSES = frozenset({"done", "failed"})
 
 
+def memory_target(rec: RunRecord, n: int) -> list[float]:
+    """The memory the model learns for each of the run's first `n` slots: the slot's value, and in
+    the slot holding the run's peak (the slot of `peak_at_s` where known, else the last one) at
+    least the peak, which the slot's own samples can miss; so the high quantile learns peaks."""
+    mem = [float(v) for v in rec.mem_gib[:n]]
+    if rec.peak_gib is not None and mem:
+        k = n - 1
+        if rec.peak_at_s is not None and rec.interval_s > 0:
+            k = min(n - 1, max(0, int(rec.peak_at_s // rec.interval_s)))
+        mem[k] = max(mem[k], float(rec.peak_gib))
+    return mem
+
+
 class ShardModel(nn.Module):
     """Parameters named and shaped as the weights file's blocks (`Dims.sections`)."""
 
@@ -76,7 +89,8 @@ class ShardModel(nn.Module):
 
     def run_loss(self, rec: RunRecord) -> torch.Tensor | None:
         """Mean quantile loss of predicting each sample of the run's series from the time it
-        starts at: memory and CPU of the slot, and the time the run went on from there. The
+        starts at: memory (`memory_target`) and CPU of the slot, and the time the run went on
+        from there. The
         neighbours at a slot are the overlapping runs started by then. None for a run without
         a series."""
         n = min(len(rec.mem_gib), len(rec.cpu_cores))
@@ -99,7 +113,7 @@ class ShardModel(nn.Module):
             neigh = torch.zeros(n, self.dims.embed)
         y = self.net(shard, neigh, t, count, rec.machine)
         target = torch.log1p(torch.stack([
-            torch.tensor(rec.mem_gib[:n], dtype=torch.float32).clamp(min=0.0),
+            torch.tensor(memory_target(rec, n), dtype=torch.float32).clamp(min=0.0),
             torch.tensor(rec.cpu_cores[:n], dtype=torch.float32).clamp(min=0.0),
             (float(rec.wall_s) - t).clamp(min=0.0),
         ], 1))  # [n, 3]

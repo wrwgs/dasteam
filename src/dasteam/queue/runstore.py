@@ -103,6 +103,7 @@ def encode(rec: RunRecord) -> bytes:
         "wall_s": rec.wall_s, "status": rec.status, "exit_code": rec.exit_code, "interval_s": rec.interval_s,
         "mem_gib": list(rec.mem_gib), "cpu_cores": list(rec.cpu_cores),
         "neighbours": [[list(n.tokens), n.offset_s] for n in rec.neighbours],
+        "peak_gib": rec.peak_gib, "peak_at_s": rec.peak_at_s,
     }
     return zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"), 6)
 
@@ -114,6 +115,7 @@ def decode(payload: bytes) -> RunRecord:
         wall_s=obj["wall_s"], status=obj["status"], exit_code=obj["exit_code"], interval_s=obj["interval_s"],
         mem_gib=tuple(obj["mem_gib"]), cpu_cores=tuple(obj["cpu_cores"]),
         neighbours=tuple(Neighbour(tokens=tuple(t), offset_s=o) for t, o in obj["neighbours"]),
+        peak_gib=obj.get("peak_gib"), peak_at_s=obj.get("peak_at_s"),  # absent in records stored before
     )
 
 

@@ -1020,7 +1020,7 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertEqual(
                 set(run) - {"nfs_meta_ops_s", "nfs_meta_exec_ms"},  # present only on a host with NFS traffic
                 {"t", "job", "shard", "attempt", "worker", "who", "key_exact", "key_family", "kind", "cores",
-                 "wall_s", "exit", "state", "peak_gib", "mean_gib", "started_at", "series", "tokens"},
+                 "wall_s", "exit", "state", "peak_gib", "mean_gib", "peak_at_s", "started_at", "series", "tokens"},
             )
             self.assertEqual((run["state"], run["tokens"]), ("done", normalize_cmd_tokens(shard["cmd"])))
             [start] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"start"' in ln]

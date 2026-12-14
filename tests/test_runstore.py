@@ -11,6 +11,7 @@ import tempfile
 import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -20,7 +21,7 @@ from dasteam.queue.eventlog import LogArchive, QueueEventLog, QueueSeriesLog
 from dasteam.queue.manifest import normalize_cmd_keys, normalize_cmd_tokens
 from dasteam.queue.rundata import NeighbourTracker, log_files, record_from_series, records_from_logs, rebuild
 from dasteam.queue.runrecord import Neighbour, RunRecord
-from dasteam.queue.runstore import RunStoreError, RunStoreReader, RunStoreWriter
+from dasteam.queue.runstore import RunStoreError, RunStoreReader, RunStoreWriter, decode, encode
 
 SMALL = {"sets": 2, "ways": 2, "ring": 3, "slot_bytes": 4096}
 
@@ -313,6 +314,24 @@ class TestRecordsFromLogs(unittest.TestCase):
         b, a = self.from_logs()
         self.assertEqual((a.tokens, a.status), (("tool", "a"), "failed"))
         self.assertEqual(a.neighbours, (Neighbour(("tool", "b"), 1.0),))
+
+    def test_the_peak_and_when_it_was_reached(self) -> None:
+        ev = TestNeighbours.ev
+        # a line written before series lines carried peak_at_s takes its end event's
+        self.live([
+            ("ev", {**ev("start", 1.0, "a"), "job": "j1", "attempt": 1}),
+            ("ev", {**ev("end", 4.0, "a"), "job": "j1", "attempt": 1, "peak_at_s": 2.5}),
+            ("series", series_line(4.0, "a", 1.0)),
+            ("ev", {**ev("start", 5.0, "b"), "job": "j1", "attempt": 1}),
+            ("ev", {**ev("end", 8.0, "b"), "job": "j1", "attempt": 1, "peak_at_s": 9.9}),
+            ("series", {**series_line(8.0, "b", 5.0), "peak_at_s": 1.5}),  # the line's own wins
+        ])
+        a, b = self.from_logs()
+        self.assertEqual((a.peak_gib, a.peak_at_s, b.peak_at_s), (1.0, 2.5, 1.5))
+        self.assertEqual(decode(encode(a)), a)
+        old = json.loads(zlib.decompress(encode(a)))
+        del old["peak_gib"], old["peak_at_s"]  # a record stored before the fields existed
+        self.assertEqual(decode(zlib.compress(json.dumps(old).encode())), replace(a, peak_gib=None, peak_at_s=None))
 
     def test_rebuild_is_refused_while_the_writer_holds_the_file(self) -> None:
         self.live(self.scenario())

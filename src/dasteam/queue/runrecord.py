@@ -37,3 +37,8 @@ class RunRecord:
     mem_gib: tuple[float, ...]  # memory series, GiB per slot
     cpu_cores: tuple[float, ...]  # CPU series, cores per slot
     neighbours: tuple[Neighbour, ...]  # runs overlapping this one on the same machine
+    # The run's memory peak (its receipt: the largest memory sampled, or the largest child's
+    # maximum resident set, which a slot's samples can miss) and when the sampled peak was
+    # reached (seconds from the start); None when the line has none.
+    peak_gib: float | None = None
+    peak_at_s: float | None = None

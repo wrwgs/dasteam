@@ -149,10 +149,13 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
     machine = tracker.machine(line.get("worker"))
     tokens = tuple(line.get("tokens") or key_tokens(key_exact))
     status = line.get("state") or ("done" if exit_code == 0 else "failed")
+    peak, peak_at = line.get("peak_gib"), line.get("peak_at_s")
     return RunRecord(
         tokens=tokens, key_exact=key_exact, machine=machine, start=start, wall_s=wall_s, status=str(status),
         exit_code=exit_code, interval_s=interval_s, mem_gib=mem, cpu_cores=cpu,
         neighbours=tracker.neighbours(key, machine, start, end),
+        peak_gib=float(peak) if isinstance(peak, (int, float)) else None,
+        peak_at_s=float(peak_at) if isinstance(peak_at, (int, float)) else None,
     )
 
 
@@ -241,12 +244,20 @@ def records_from_logs(event_files: list[Path], series_files: list[Path], local_n
     """Every run record the logs hold, in the order the dispatcher wrote them. With `stats`, it
     counts under `key_tokens` the records whose series line has no full token list (written
     before lines carried `tokens`), which take the first eight tokens `key_exact` holds."""
-    # Start events written before they carried `tokens` take the series line's (key_exact) ones.
+    # Start events written before they carried `tokens` take the series line's (key_exact) ones;
+    # series lines written before they carried `peak_at_s` take their `end` event's.
     old_tokens: dict[tuple[str, str, Any], tuple[str, ...]] = {}
+    old_peak_at = False
     for line in series_lines(series_files):
         if "tokens" not in line and "key_exact" in line:
             old_tokens[(str(line.get("job")), str(line.get("shard")), line.get("attempt"))] = key_tokens(
                 str(line["key_exact"]))
+        old_peak_at = old_peak_at or "peak_at_s" not in line
+    peak_at: dict[tuple[str, str, Any], Any] = {}
+    if old_peak_at:
+        for ev in run_events(event_files):
+            if ev.get("ev") == "end" and ev.get("peak_at_s") is not None:
+                peak_at[(str(ev.get("job")), str(ev.get("shard")), ev.get("attempt"))] = ev["peak_at_s"]
     tracker = NeighbourTracker(local_name)
     merged = heapq.merge(
         ((float(s["t"]), 0, i, s) for i, s in enumerate(series_lines(series_files))),
@@ -258,6 +269,8 @@ def records_from_logs(event_files: list[Path], series_files: list[Path], local_n
                 rec["tokens"] = old_tokens.get((str(rec.get("job")), str(rec.get("shard")), rec.get("attempt")), ())
             tracker.observe(rec)
             continue
+        if "peak_at_s" not in rec:
+            rec["peak_at_s"] = peak_at.get((str(rec.get("job")), str(rec.get("shard")), rec.get("attempt")))
         run = record_from_series(rec, tracker)
         if run is not None:
             if stats is not None and "tokens" not in rec:
