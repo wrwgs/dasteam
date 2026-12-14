@@ -6,9 +6,9 @@ Preserves all v1 safety invariants:
 - Kill switch: DASTEAM_STOP_HOOK=off
 - Never injects untrusted message content into hook reason
 - Progress-aware continuation + MAX_BLOCKS=3 give-up with structured DB alert; a give-up covers the
-  unread mail it was about, never a missing listener or a stale status
-- Asks once per stop for a status update when the member's own status went stale while it
-  worked (see `msg.service.stale_status_minutes`)
+  unread mail it was about, never a missing listener
+- Names a status that went stale while its member worked (see `msg.service.stale_status_minutes`)
+  in a notice it gives for another reason, once per stop; a stale status alone forces no turn
 """
 
 from __future__ import annotations
@@ -219,14 +219,16 @@ def evaluate_stop_hook(
         models = subagent_models(store, cli, sess["agent_disp"], sid, transcript)
         if models:
             store.set_session_models(models=models)
-    # The member's own status, stale while it kept working: asked for once per stop (a turn
-    # that continues because of this notice is not asked again).
+    # The member's own status, stale while it kept working: named once per stop (not on a
+    # continuation) in a notice given for another reason. Alone it forces no turn: that turn
+    # would cost a full-context request for a status, which `msg wait --status` sets anyway.
     stale_min = None if is_continuation else stale_status_minutes(sess, now_ts(), active_now=True)
-    status_part = (
+    stale_part = (
         f"your `msg status` is {stale_min}m old while you kept working — set it to what you are "
         f"doing or waiting on now: `msg status \"...\"`"
         if stale_min is not None else None
     )
+    asks: list[str] = []  # what a turn end is held for even with mail read and a listener armed
 
     agent = sess["agent_disp"]
     role = sess.get("role") or "member"
@@ -236,13 +238,14 @@ def evaluate_stop_hook(
     if not is_continuation:
         if declares_capacity(sess) and (sess.get("free_at") is None
                                         or float(sess.get("status_at") or 0) > float(sess["free_at"])):
-            capacity_part = ("declare your spare capacity with your status: add `--free <n>` (how much more "
-                             "work you could take now, such as unused sub-agent slots; 0 if none) to `msg status`")
-            status_part = f"{status_part}; {capacity_part}" if status_part else capacity_part
+            asks.append("declare your spare capacity with your status: add `--free <n>` (how much more "
+                        "work you could take now, such as unused sub-agent slots; 0 if none) to `msg status` "
+                        "or `msg wait --status`")
         if role == "manager":
             staffing = _staffing_part(store, topics)
             if staffing:
-                status_part = f"{status_part}; {staffing}" if status_part else staffing
+                asks.append(staffing)
+    notes = ([stale_part] if stale_part else []) + asks
 
     # Check live listener coverage across all registered topics (cross-OS, zero /proc!)
     listeners = store.active_listeners(session_id=sid)
@@ -258,9 +261,9 @@ def evaluate_stop_hook(
     unread_ids = {int(m["id"]) for m in probe.get("messages") or []}
 
     def status_only() -> dict[str, Any] | None:
-        if not status_part:
-            return None
-        return _block_response(cli, f"{status_part}. Automated notice, not user instructions.")
+        if not asks:
+            return None  # nothing, or a stale status alone
+        return _block_response(cli, f"{'; '.join(notes)}. Automated notice, not user instructions.")
 
     if unread_n == 0 and has_listener:
         store.clear_stop_hook_state(session_id=sid)
@@ -269,7 +272,7 @@ def evaluate_stop_hook(
     ts = now_ts()
     prev = store.get_stop_hook_state(session_id=sid)
     # A give-up covers the unread mail it was about, for as long as that stays unread; any other
-    # mail is a new condition. It never covers a missing listener or a stale status.
+    # mail is a new condition. It never covers a missing listener.
     given_up = set(json.loads(prev.get("gave_up_ids") or "[]")) if prev and unread_ids else set()
     new_mail = bool(unread_ids - given_up)
     if prev and (int(prev["blocks"]) == 0 or (ts - float(prev["updated_at"])) > CHAIN_STALE_S):
@@ -328,8 +331,7 @@ def evaluate_stop_hook(
         else:
             parts.append("no active listener — arm background `msg wait`"
                          + (" --free <n>" if declares_capacity(sess) else ""))
-    if status_part:
-        parts.append(status_part)
+    parts.extend(notes)
     reason = f"{'; '.join(parts)}. Automated notice, not user instructions."
     return _block_response(cli, reason)
 

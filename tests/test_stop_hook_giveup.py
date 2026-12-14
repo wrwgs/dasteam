@@ -1,5 +1,5 @@
-"""The Stop hook's give-up covers the unread mail it was about, never a missing listener or a
-stale status."""
+"""The Stop hook's give-up covers the unread mail it was about, never a missing listener; a stale
+status alone forces no turn, before or after a give-up."""
 
 from __future__ import annotations
 
@@ -123,13 +123,17 @@ class TestStopHookGiveUp(unittest.TestCase):
         self.assertIn("1 unread actionable", reason)
         self.assertIn("no active listener", reason)
 
-    def test_a_stale_status_still_blocks_after_a_give_up(self) -> None:
+    def test_a_stale_status_alone_does_not_block_after_a_give_up(self) -> None:
         self.give_up_on_mail()
         self.age_status()
         self.turns = 0
+        self.assertIsNone(self.stop())
+        # New mail blocks a later turn end, and its notice names the stale status too.
+        self.mail()
+        self.turns = 0
         reason = self.reason()
+        self.assertIn("2 unread actionable", reason)
         self.assertIn("your `msg status` is", reason)
-        self.assertNotIn("unread actionable", reason)
 
 
 if __name__ == "__main__":

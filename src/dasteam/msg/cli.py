@@ -391,6 +391,26 @@ def _warn_if_status_stale(store: Any, agent: str | None, session_id: str | None)
         print(f"msg: your status is {mins}m old: update it with `msg status \"what you are doing or waiting on\"`", file=sys.stderr)
 
 
+def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: list[str], sid: str | None,
+                text: str, free: int | None) -> dict[str, Any]:
+    """Set the caller's status (`msg status`, `msg wait --status`), with its spare capacity when given."""
+    if _is_done(text):
+        _kept_trees(store, config, agent or "", [])
+    return store.update_status(agent=agent or "", status=text, session_id=sid,
+                               topic=topics[0] if topics else None, free=free)
+
+
+def _status_first(store: Any, config: DasteamConfig, agent: str | None, topics: list[str], sid: str | None,
+                  text: str, free: int | None, cmd: str) -> None:
+    """`msg wait --status`, `msg check --status`: set the status before reading mail, as `msg status`
+    does; a finish is not set this way (`msg retire`)."""
+    if not text.strip():
+        raise UsageError(f"--status needs what you are doing or waiting on: msg {cmd} --status \"waiting on X\"")
+    if _is_done(text):
+        raise UsageError(f"msg {cmd} is not a finish: retire with `msg retire \"<outcome>\"`")
+    _set_status(store, config, agent, topics, sid, text, free)
+
+
 def _pr_ref(ref: str | None) -> str | None:
     """A pull request reference as tasks store it: `owner/name#N` (lowercase)."""
     if not ref:
@@ -526,6 +546,11 @@ def build_parser() -> StrictParser:
     pc.add_argument("--manager", action="store_true", help="manager escalation filter")
     pc.add_argument("--headlines", action="store_true", help="1-line headlines only")
     pc.add_argument("--wake-all", action="store_true", help="ignore cold-context deferral")
+    pc.add_argument("--status", metavar="TEXT",
+                    help="set your status first, as `msg status` does: one command instead of two")
+    pc.add_argument("--free", type=int, metavar="N",
+                    help="with --status: how much more work you could take now; 0: none. Required with --status "
+                         "for members that take assigned work")
 
     # wait
     pw = sub.add_parser("wait", help="wait for actionable mail (0 idle LLM turns, in-process heartbeat)")
@@ -542,6 +567,9 @@ def build_parser() -> StrictParser:
     pw.add_argument("--free", type=int, metavar="N",
                     help="how much more work you could take now (e.g. unused sub-agent slots); 0: none. "
                          "Required for members that take assigned work")
+    pw.add_argument("--status", metavar="TEXT",
+                    help="set your status first, as `msg status` does (what you are waiting on): "
+                         "one command instead of `msg status` and `msg wait`")
 
     # unread
     pu = sub.add_parser("unread", help="read-only unread probe")
@@ -817,15 +845,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             agent, topics, sid, _ = _resolve_identity(
                 store, config, args, require_agent=True, require_topic=False
             )
-            if _is_done(" ".join(args.text)):
-                _kept_trees(store, config, agent or "", [])
-            res = store.update_status(
-                agent=agent or "",
-                status=" ".join(args.text),
-                session_id=sid,
-                topic=topics[0] if topics else None,
-                free=args.free,
-            )
+            res = _set_status(store, config, agent, topics, sid, " ".join(args.text), args.free)
             if args.json:
                 _emit_json(res)
             else:
@@ -1021,6 +1041,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                 store, config, args, require_agent=True, require_topic=True
             )
             mode = "all" if args.all else ("manager" if (args.manager or role == "manager") else "direct")
+            if args.status is not None:
+                sess = store.get_session(session_id=sid) if sid else None
+                if args.free is None and sess and declares_capacity(sess):
+                    raise UsageError(
+                        "a member that takes assigned work sets its status with its spare capacity: add --free <n> "
+                        "(how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"
+                    )
+                _status_first(store, config, agent, topics, sid, args.status, args.free, "check")
+            elif args.free is not None:
+                raise UsageError("--free goes with --status: msg check --status \"...\" --free <n>")
             res = store.check_inbox(
                 agent=agent or "",
                 topics=topics,
@@ -1067,7 +1097,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                     "a member that takes assigned work waits with its spare capacity: add --free <n> "
                     "(how much more work you could take now, e.g. unused sub-agent slots; 0 if none)"
                 )
-            if args.free is not None:
+            if args.status is not None:
+                # Set as `msg status` sets it, before the wait starts: one command instead of two.
+                _status_first(store, config, agent, topics, sid, args.status, args.free, "wait")
+            elif args.free is not None:
                 store.declare_free(agent=agent or "", free=args.free, session_id=sid)
             _warn_if_status_stale(store, agent, sid)
             # No timeout asked for: a sub-agent's wait comes back in slices (see `wait_slice_s`).

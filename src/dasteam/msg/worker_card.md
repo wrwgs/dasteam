@@ -13,6 +13,8 @@ Pass `--as {name}` on every `msg` command. This card is all you need of the team
 | Waiting for mail | `msg wait --as {name}`, with the same "run again" rule | `msg check` in a loop |
 | Only {parent} can answer something | One mail: `msg send --as {name} --to {parent} --kind question --subject "..."` | Mail to anyone else; "received" or "registered" mail; waiting for a go-ahead |
 | You need a scratch tree | Name it `{name}-<purpose>`{scratch} | Work in a tree named after someone else |
+| A command with long output (a build, a test run, a log) | Write it to a file and search it with `grep`, `head` or `tail` | Read it whole |
+| The done-criterion is met | Finish (below) at once | More work, polishing, or waiting for anyone's word |
 
 ## Finish (also at the time cap, or when you cannot go on)
 1. `msg task update {task} --state done --summary "<the result in one line>" --as {name}` (`blocked` when it is not done).

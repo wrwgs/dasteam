@@ -59,23 +59,40 @@ class TestDiscipline(unittest.TestCase):
 
     # Status backstop --------------------------------------------------------------------
 
-    def test_stop_hook_asks_once_for_a_stale_status_and_records_activity(self) -> None:
+    def test_stop_hook_names_a_stale_status_with_another_reason_and_records_activity(self) -> None:
         self.store.register_listener(listener_id="l", agent="Hector", topics=["team-t"], session_id="h-sid", pid=1)
         self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg))  # fresh status
         self.sql("UPDATE sessions SET status_at = status_at - 1200, last_turn_at = last_turn_at - 1200 WHERE session_id = 'h-sid'")
         before = self.store.get_session(session_id="h-sid")["last_turn_at"]
-        resp = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)
-        self.assertEqual(resp["decision"], "block")
-        self.assertIn("your `msg status` is 20m old while you kept working", resp["reason"])
-        self.assertGreater(self.store.get_session(session_id="h-sid")["last_turn_at"], before)  # a turn end is activity
-        # The continuation it caused is not asked again; agy gets its own decision word.
-        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid", "stop_hook_active": True}, self.cfg))
-        self.assertEqual(evaluate_stop_hook("agy", {"conversationId": "h-sid"}, self.cfg)["decision"], "continue")
-        # Combined with a missing listener, both are named.
+        # A stale status alone forces no turn (nor on agy, Codex or Grok); the turn end is still activity.
+        self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg))
+        self.assertGreater(self.store.get_session(session_id="h-sid")["last_turn_at"], before)
+        self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 1200 WHERE session_id = 'h-sid'")
+        for cli, payload in (("agy", {"conversationId": "h-sid"}), ("codex", {"session_id": "h-sid"})):
+            self.assertIsNone(evaluate_stop_hook(cli, payload, self.cfg), cli)
+        # Held for another reason, the notice names it too, once per stop (not on the continuation).
         self.sql("DELETE FROM listeners")
         reason = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)["reason"]
         self.assertIn("no active listener", reason)
+        self.assertIn("your `msg status` is 20m old while you kept working", reason)
+        reason = evaluate_stop_hook("claude", {"session_id": "h-sid", "stop_hook_active": True}, self.cfg)["reason"]
+        self.assertIn("no active listener", reason)
+        self.assertNotIn("msg status", reason)
+        self.assertEqual(evaluate_stop_hook("agy", {"conversationId": "h-sid"}, self.cfg)["decision"], "continue")
+        # So is a capacity left to declare, which still holds the turn end by itself.
+        self.store.register_listener(listener_id="l", agent="Hector", topics=["team-t"], session_id="h-sid", pid=1)
+        self.sql("UPDATE sessions SET free_at = status_at - 1 WHERE session_id = 'h-sid'")
+        reason = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)["reason"]
         self.assertIn("your `msg status` is", reason)
+        self.assertIn("declare your spare capacity", reason)
+        self.sql("UPDATE sessions SET free_at = status_at + 1 WHERE session_id = 'h-sid'")
+        self.sql("DELETE FROM listeners")
+        # A status set with the read (`msg check --status`, as Codex does when woken; `msg wait --status`
+        # likewise) is current: only the listener is asked for.
+        self.assertEqual(self.msg("check", "--status", "answering Priam", "--free", "0")[0], 0)
+        reason = evaluate_stop_hook("claude", {"session_id": "h-sid"}, self.cfg)["reason"]
+        self.assertIn("no active listener", reason)
+        self.assertNotIn("msg status", reason)
 
     # No ACK mail, --body, check ------------------------------------------------------------
 
@@ -389,7 +406,10 @@ class TestDiscipline(unittest.TestCase):
         for text in ("# Hector.scout: task #1 on team team-t (sub-agent of Hector)", "- Done when: table of 14 rows",
                      "- Time cap: 90m.", "- Tree: /s/Hector.scout-x at abc", "- Result to: Hector",
                      '`msg join --as Hector.scout --topic team-t --status "Classify failures"`',
-                     "`Hector.scout-<purpose>` under `/s`", "## Project\nPin the roots."):
+                     "`Hector.scout-<purpose>` under `/s`", "## Project\nPin the roots.",
+                     "| A command with long output (a build, a test run, a log) | Write it to a file and search it "
+                     "with `grep`, `head` or `tail` | Read it whole |",
+                     "| The done-criterion is met | Finish (below) at once |"):
             self.assertIn(text, out)
         self.assertNotIn("{", out)  # every placeholder filled
         # A member's task prints as a brief without the sub-agent card.

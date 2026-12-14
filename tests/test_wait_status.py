@@ -1,0 +1,186 @@
+"""`msg wait --status` and `msg check --status`: one command sets the status, as `msg status`
+does, and arms the listener or reads the mail (Codex, woken by `dasteam watch`, runs `msg check`)."""
+
+from __future__ import annotations
+
+import io
+import os
+import socket
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any, Callable
+
+from dasteam.adapters.stop_hook import evaluate_stop_hook
+from dasteam.config import load_config
+from dasteam.msg.cli import run_cli
+from dasteam.store.db import LocalStore
+from dasteam.util import EX_TEMPFAIL, EX_USAGE, now_ts
+
+DEADLINE_S = 20.0  # an upper bound for a condition to appear, never a measured delay
+
+
+def until(cond: Callable[[], Any], what: str) -> Any:
+    end = time.monotonic() + DEADLINE_S
+    while time.monotonic() < end:
+        got = cond()
+        if got:
+            return got
+        time.sleep(0.01)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+class StatusCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name) / "dasteam"
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("t")
+        self.store.join_session(session_id="w-1", agent="Worker", topics=["t"], status="coding")
+        self.store.join_session(session_id="m-1", agent="Lead", topics=["t"], role="manager", status="managing")
+        self.store.declare_free(agent="Worker", free=0, session_id="w-1")
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def msg(self, *argv: str, agent: str = "Worker", session: str = "w-1") -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = run_cli(["--home", str(self.home), "--as", agent, "--session", session, "--topic", "t", *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def session(self, sid: str = "w-1") -> dict[str, Any]:
+        return self.store.get_session(session_id=sid)
+
+    def age_status(self, sid: str = "w-1") -> None:
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE sessions SET status_at = status_at - 1200, free_at = free_at - 1200 "
+                         "WHERE session_id = ?", (sid,))
+
+    def mail(self, to: str = "Worker") -> None:
+        self.store.send_message(topic="t", sender="Lead", to=[to], kind="question", body="look at #12")
+
+
+class TestWaitStatus(StatusCase):
+    def test_the_status_and_capacity_are_set_and_the_wait_delivers(self) -> None:
+        self.age_status()
+        self.mail()
+        rc, out, err = self.msg("wait", "--status", "waiting on review of #12", "--free", "1", "--debounce", "0")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("look at #12", out)
+        self.assertNotIn("your status is", err)  # set before the stale-status warning is considered
+        sess = self.session()
+        self.assertEqual(sess["status"], "waiting on review of #12")
+        self.assertLess(now_ts() - float(sess["status_at"]), 600)
+        self.assertGreaterEqual(float(sess["free_at"]), float(sess["status_at"]))
+        [row] = [r for r in self.store.who(topic="t") if r["agent"] == "Worker"]
+        self.assertEqual(row["free"], 1)
+        hist = self.store.status_history(agent="Worker", since_s=3600)
+        self.assertEqual((hist[-1]["status"], hist[-1]["free"]), ("waiting on review of #12", 1))
+
+    def test_the_stop_hook_sees_a_status_set_this_way(self) -> None:
+        self.age_status()
+        # No listener remains after the wait, so the Stop hook blocks: it must not also ask for
+        # the status or the capacity, which the wait set.
+        rc, _, _ = self.msg("wait", "--status", "waiting on Lead", "--free", "0", "--timeout", "0.05")
+        self.assertEqual(rc, 2)
+        reason = evaluate_stop_hook("claude", {"session_id": "w-1"}, self.cfg)["reason"]
+        self.assertIn("no active listener", reason)
+        self.assertNotIn("msg status", reason)
+        self.assertNotIn("spare capacity", reason)
+
+    def test_the_status_is_set_before_a_queued_wait_takes_over(self) -> None:
+        self.store.register_listener(listener_id="live", agent="Worker", topics=["t"], session_id="w-1",
+                                     host=socket.gethostname(), pid=os.getpid())
+        res: dict[str, Any] = {}
+        th = threading.Thread(target=lambda: res.setdefault(
+            "r", self.msg("wait", "--status", "waiting on CI", "--free", "0", "--debounce", "0")), daemon=True)
+        th.start()
+        until(lambda: self.store.query_sql("SELECT 1 FROM listener_waiters"), "the wait to queue")
+        self.assertEqual(self.session()["status"], "waiting on CI")  # while it is still queued
+        self.store.unregister_listener(listener_id="live")
+        until(lambda: self.store.active_listeners(session_id="w-1"), "the takeover")
+        self.mail()
+        th.join(DEADLINE_S)
+        rc, out, err = res["r"]
+        self.assertEqual(rc, 0, err)
+        self.assertIn("listener pid", err)
+        self.assertIn("look at #12", out)
+
+    def test_the_rules_of_wait_and_status_still_hold(self) -> None:
+        # A member that takes assigned work still waits with --free; refused, nothing is set.
+        rc, _, err = self.msg("wait", "--status", "waiting on X", "--timeout", "0.05")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("add --free <n>", err)
+        self.assertEqual(self.session()["status"], "coding")
+        # An empty status, and a finish, are refused before any wait.
+        self.assertEqual(self.msg("wait", "--status", " ", "--free", "0", "--timeout", "0.05")[0], EX_USAGE)
+        rc, _, err = self.msg("wait", "--status", "[DONE] all merged", "--free", "0", "--timeout", "0.05")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("msg retire", err)
+        self.assertEqual(self.session()["state"], "active")
+        # A manager waits without --free.
+        self.assertEqual(self.msg("wait", "--status", "waiting on Worker", "--timeout", "0.05",
+                                  agent="Lead", session="m-1")[0], 2)
+        self.assertEqual(self.session("m-1")["status"], "waiting on Worker")
+        # A sub-agent's wait comes back in slices with its status set; its capacity is its parent's.
+        self.store.join_session(session_id="ws-1", agent="Worker.scout", topics=["t"], status="scouting")
+        rc, _, err = self.msg("wait", "--status", "waiting on Worker", "--slice", "0.05",
+                              agent="Worker.scout", session="ws-1")
+        self.assertEqual(rc, EX_TEMPFAIL, err)
+        self.assertEqual(self.session("ws-1")["status"], "waiting on Worker")
+        rc, _, err = self.msg("wait", "--status", "waiting", "--free", "1", "--slice", "0.05",
+                              agent="Worker.scout", session="ws-1")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("parent's to declare", err)
+        # Without --status nothing about the status changes.
+        before = self.session()["status_at"]
+        self.assertEqual(self.msg("wait", "--free", "0", "--timeout", "0.05")[0], 2)
+        self.assertEqual((self.session()["status"], self.session()["status_at"]), ("coding", before))
+
+
+class TestCheckStatus(StatusCase):
+    """The same for `msg check`."""
+
+    def test_the_status_and_capacity_are_set_and_the_check_reads(self) -> None:
+        self.age_status()
+        self.mail()
+        rc, out, err = self.msg("check", "--status", "answering #12", "--free", "1")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("look at #12", out)
+        self.assertNotIn("your status is", err)
+        sess = self.session()
+        self.assertEqual(sess["status"], "answering #12")
+        self.assertGreaterEqual(float(sess["free_at"]), float(sess["status_at"]))
+        reason = evaluate_stop_hook("codex", {"session_id": "w-1"}, self.cfg)["reason"]
+        self.assertIn("no active watcher", reason)
+        self.assertNotIn("msg status", reason)
+        self.assertNotIn("spare capacity", reason)
+
+    def test_the_rules_of_check_and_status_hold(self) -> None:
+        rc, _, err = self.msg("check", "--status", "reading")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("add --free <n>", err)
+        self.assertEqual(self.session()["status"], "coding")
+        self.assertEqual(self.msg("check", "--status", "", "--free", "0")[0], EX_USAGE)
+        rc, _, err = self.msg("check", "--status", "[DONE] merged", "--free", "0")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("msg retire", err)
+        rc, _, err = self.msg("check", "--free", "0")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("--free goes with --status", err)
+        self.assertEqual(self.msg("check", "--status", "reading mail", agent="Lead", session="m-1")[0], 0)
+        self.assertEqual(self.session("m-1")["status"], "reading mail")
+        # Without --status, check changes no status.
+        before = self.session()["status_at"]
+        self.assertEqual(self.msg("check")[0], 0)
+        self.assertEqual(self.session()["status_at"], before)
+
+
+if __name__ == "__main__":
+    unittest.main()
