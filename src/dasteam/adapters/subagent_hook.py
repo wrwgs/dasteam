@@ -22,6 +22,7 @@ from typing import Any
 
 from .. import scratch
 from ..config import DasteamConfig
+from ..levels import clean_effort
 from ..store.client import open_store
 
 
@@ -43,9 +44,9 @@ def _enabled() -> bool:
 _SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,80}")
 
 
-def agent_model(agent_type: str, cwd: str | None, parent_model: str | None) -> str | None:
-    """The model an agent type's definition names (`model:` in `.claude/agents/<type>.md` of the
-    project, else of the user), with `inherit` meaning the parent's; None when unknown."""
+def _definition_head(agent_type: str, cwd: str | None) -> str | None:
+    """The front matter of an agent type's definition (`.claude/agents/<type>.md` of the project,
+    else of the user); None when there is none."""
     if not _SAFE.fullmatch(agent_type):
         return None  # plugin agents (`plugin:name`) and anything unexpected
     dirs = ([Path(cwd) / ".claude" / "agents"] if cwd else []) + [Path.home() / ".claude" / "agents"]
@@ -54,13 +55,47 @@ def agent_model(agent_type: str, cwd: str | None, parent_model: str | None) -> s
             text = (d / f"{agent_type}.md").read_text(encoding="utf-8")
         except OSError:
             continue
-        head = text.split("---", 2)[1] if text.startswith("---") and text.count("---") >= 2 else ""
-        m = re.search(r"^model:\s*([^\s#]+)", head, re.M)
-        if not m:
-            return parent_model
-        model = m.group(1).strip("'\"")
-        model = parent_model if model == "inherit" else model
-        return model if model and _SAFE.fullmatch(model) else None
+        return text.split("---", 2)[1] if text.startswith("---") and text.count("---") >= 2 else ""
+    return None
+
+
+def agent_model(agent_type: str, cwd: str | None, parent_model: str | None) -> str | None:
+    """The model an agent type's definition names (`model:`, see `_definition_head`), with
+    `inherit` meaning the parent's; None when unknown."""
+    head = _definition_head(agent_type, cwd)
+    if head is None:
+        return None
+    m = re.search(r"^model:\s*([^\s#]+)", head, re.M)
+    if not m:
+        return parent_model
+    model = m.group(1).strip("'\"")
+    model = parent_model if model == "inherit" else model
+    return model if model and _SAFE.fullmatch(model) else None
+
+
+def agent_effort(agent_type: str, cwd: str | None, model: str | None) -> str | None:
+    """The reasoning effort a Claude sub-agent starts at: its definition's `effort:`, else Claude's
+    settings (`.claude/settings.local.json` and `.claude/settings.json` of the project, then the
+    user's), the first that sets one: `modelSettings.<model>.effortLevel`, else `effortLevel`.
+    None when none does; its transcript reports the effort it ran at from its first turn on."""
+    head = _definition_head(agent_type, cwd)
+    m = re.search(r"^effort:\s*([^\s#]+)", head or "", re.M)
+    if m:
+        return clean_effort(m.group(1).strip("'\""))
+    files = ([Path(cwd) / ".claude" / n for n in ("settings.local.json", "settings.json")] if cwd else []) + \
+        [Path.home() / ".claude" / "settings.json"]
+    for f in files:
+        try:
+            settings = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(settings, dict):
+            continue
+        per_model = (settings.get("modelSettings") or {}).get(model or "") if isinstance(settings.get("modelSettings"), dict) else None
+        effort = clean_effort(per_model.get("effortLevel") if isinstance(per_model, dict) else None) \
+            or clean_effort(settings.get("effortLevel"))
+        if effort:
+            return effort
     return None
 
 
@@ -77,7 +112,8 @@ def evaluate_subagent_start(payload: dict[str, Any], config: DasteamConfig) -> d
         return None
     parent = sess["agent_disp"]
     model = agent_model(str(payload.get("agent_type")), payload.get("cwd"), sess.get("model"))
-    model_s = f" --model {model}" if model else ""
+    effort = agent_effort(str(payload.get("agent_type")), payload.get("cwd"), model)
+    model_s = (f" --model {model}" if model else "") + (f" --effort {effort}" if effort else "")
     notice = (
         f"Team mailbox: you are a sub-agent of {parent}. Unless your task takes only a moment, join the "
         f"team now: `msg join --as {parent}.<name> --subagent-id {agent_id}{model_s} --status \"<your task>\"` "

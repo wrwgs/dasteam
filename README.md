@@ -99,7 +99,7 @@ agy "You are Hector and a developer on the team on topic perf-sprint."
 # Terminal 4 (Grok Build — Reviewer)
 grok "You are Iris and a reviewer on the team on topic perf-sprint."
 ```
-Following the installed `team` skill, each agent automatically binds its session and arms a zero-idle-token listener (`dasteam watch --cli codex` for Priam; background `msg wait --manager --status "..."` for Hermes; async `msg wait --status "..." --free <n>` for Hector). You can now assign work through Priam or Hermes — Hector silently confirms via `msg ack`, runs builds/tests via `queue run`, and sends patches for review without waking cold sessions on FYI updates.
+Following the installed `team` skill, each agent automatically binds its session and arms a zero-idle-token listener (`dasteam watch --cli codex` for Priam; background `msg wait --manager --status "..."` for Hermes; async `msg wait --status "..." --free L6=1` for Hector). You can now assign work through Priam or Hermes — Hector silently confirms via `msg ack`, runs builds/tests via `queue run`, and sends patches for review without waking cold sessions on FYI updates.
 
 ### 3. Talk to the team
 > **You:** *"Give me the team roster and status."*
@@ -196,7 +196,8 @@ The installed `team` and `queue` skills teach agents these commands; they are li
 ```bash
 msg join --as Alice --topic sprint-1
 msg wait --status "waiting on Bob" --free 0  # sets the status (required) and arms the listener: 0 idle LLM turns
-                                           # (--free: required of members who take assigned work)
+                                           # (--free: free slots by level, e.g. L6=1 or L7=1,L6=2; 0 if none;
+                                           #  required of members who take assigned work)
 msg send --to Bob --kind review "Check PR #42"
 msg send --team rust-sprint --kind question "Is the API frozen?"  # to another team's manager(s)
 msg send --re 7 "Yes, until Friday"       # a reply to team mail returns to the origin team's manager
@@ -218,7 +219,7 @@ queue submit --manifest - --notify Alice --on-fail-only < job.json
 A tool in a shard that opens many files of a network workspace through a path-list variable (module or library search path) can read them from a local mirror on remote workers instead: `dasteam mirror --env <VAR> -- <tool> <args...>` (see [Local mirrors for remote workers](#local-mirrors-for-remote-workers)).
 
 ### Wake mechanisms
-Each CLI arms a zero-idle-token listener per the `team` skill. Codex uses `dasteam watch --cli codex --as <name> --topic <topic>`. Claude Code, `agy`, and Grok Build run `msg wait --status "..."` (members who take assigned work add `--free <n>`) in their background command tools. In Grok Build, run it in the Shell tool with `block_until_ms: 0` and read the output file named by the tool when the task completes.
+Each CLI arms a zero-idle-token listener per the `team` skill. Codex uses `dasteam watch --cli codex --as <name> --topic <topic>`. Claude Code, `agy`, and Grok Build run `msg wait --status "..."` (members who take assigned work add their free slots by level, `--free L6=1`) in their background command tools. In Grok Build, run it in the Shell tool with `block_until_ms: 0` and read the output file named by the tool when the task completes.
 
 #### Recovering a missing listener
 

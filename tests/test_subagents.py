@@ -246,11 +246,13 @@ class TestSubagents(unittest.TestCase):
         transcript = Path(self.tmp.name) / "proj-transcripts" / "p-sid.jsonl"
         sub_dir = transcript.parent / "p-sid" / "subagents"
         sub_dir.mkdir(parents=True)
-        (sub_dir / "agent-agent-9.jsonl").write_text('{"type":"assistant","message":{"model":"claude-fable-5-2"}}\n', encoding="utf-8")
+        (sub_dir / "agent-agent-9.jsonl").write_text(
+            '{"type":"assistant","effort":"max","message":{"model":"claude-fable-5-2"}}\n', encoding="utf-8")
         models = subagent_models(self.store, "claude", "Priam", "p-sid", str(transcript))
-        self.assertEqual(models, {"agent-9": "claude-fable-5-2"})
-        self.store.set_session_models(models=models)
+        self.assertEqual(models, {"agent-9": ("claude-fable-5-2", "max")})
+        self.store.set_session_models(models={"agent-9": "claude-fable-5-2"}, efforts={"agent-9": "max"})
         self.assertEqual(self.store.get_session(session_id="agent-9")["model"], "claude-fable-5-2")
+        self.assertEqual(self.store.get_session(session_id="agent-9")["effort"], "max")
         self.assertEqual(subagent_models(self.store, "claude", "Priam", "p-sid", str(transcript)), {})  # unchanged
 
     def test_codex_subagent_model_from_its_rollout(self) -> None:
@@ -277,7 +279,7 @@ class TestSubagents(unittest.TestCase):
                 f'{{"type":"turn_context","payload":{{"model":"{model}"}}}}\n'
                 '{"type":"response_item","payload":{"params":{"model":"not-this"}}}\n', encoding="utf-8")
         models = subagent_models(self.store, "codex", "Priam", "p-sid", str(transcript))
-        self.assertEqual(models, {tid_a: "gpt-6.2-sol", tid_b: "gpt-6.2-luna"})
+        self.assertEqual(models, {tid_a: ("gpt-6.2-sol", None), tid_b: ("gpt-6.2-luna", None)})
         self.assertEqual(subagent_models(self.store, "claude", "Priam", "p-sid", str(transcript)), {})
 
     def test_transcript_model_finds_a_turn_start_far_back(self) -> None:

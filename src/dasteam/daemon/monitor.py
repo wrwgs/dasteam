@@ -12,6 +12,7 @@ from .. import scratch
 from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
+from ..levels import format_free, normalize_free
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
@@ -535,17 +536,18 @@ class TeamMonitor:
                     )
                 )
 
-        # 3d1. Spare capacity: a member says it could take more work (`msg status --free N`) and
-        # no manager has answered, by assigning it work or telling it to stand by. Tells their
-        # team's managers; escalates like any open alert. A new count is a new alert.
+        # 3d1. Spare capacity: a member has free slots (`msg status --free L6=1`) and no manager has
+        # answered, by assigning it work or telling it to stand by. Tells their team's managers,
+        # naming the free levels; escalates like any open alert. New free slots are a new alert.
         capacity_keys: set[str] = set()
         for m in everyone:
             if m.get("parent") or m["state"] not in LIVE_STATES or m.get("role") == "manager":
                 continue
-            free = int(m.get("free") or 0)
-            if free <= 0 or m.get("standby"):
+            levels = normalize_free(m.get("free_levels"))
+            if not levels or m.get("standby"):
                 continue
             key = m["agent_key"]
+            free = format_free(levels)
             dedup = f"member_capacity:{key}:{free}"
             capacity_keys.add(dedup)
             fired.append(
@@ -553,7 +555,7 @@ class TeamMonitor:
                     kind="member_capacity",
                     dedup_key=dedup,
                     detail=(
-                        f"{m['agent']} could take {free} more work item{'s' if free != 1 else ''} "
+                        f"{m['agent']} has free slots {free}: a slot takes a task of its level or below "
                         f"(status: {m['status']}). Assign work (`msg task add --to {m['agent']}`) or "
                         f"answer `msg standby {m['agent']}`."
                     ),

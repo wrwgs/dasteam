@@ -25,8 +25,10 @@ from .base import MODEL_NAME_RE
 from .grok import session_model as grok_session_model
 from .transcript import search_back
 from ..config import DasteamConfig
+from ..levels import clean_effort, fits, normalize_free
 from ..msg.service import stale_status_minutes
 from ..store.client import open_store
+from ..store.db import LIVE_STATES
 from ..util import declares_capacity, mailbox_command, now_ts
 
 MAX_BLOCKS = 3
@@ -67,26 +69,32 @@ def _extract_payload_fields(cli: str, payload: dict[str, Any]) -> tuple[str | No
 _ENTRY_RE = re.compile(rb'"type"\s*:\s*"(?:assistant|turn_context)"')
 
 
-def turn_model(payload: dict[str, Any], *, grok_session_id: str | None = None) -> str | None:
-    """The model the turn ran on: the one that answered, from the transcript (see
-    `transcript_model`), else the hook input's own (`model`; agy: `modelName`, also under
-    `common`), which may be an alias. Grok can also report its selection through local session metadata."""
+def turn_model_effort(payload: dict[str, Any], *, grok_session_id: str | None = None) -> tuple[str | None, str | None]:
+    """The model the turn ran on and its reasoning effort: the ones of the reply, from the
+    transcript (see `transcript_model_effort`), else the hook input's model (`model`; agy:
+    `modelName`, also under `common`, which carries agy's effort in the name), which may be an
+    alias, with no effort. Grok can also report its selection through local session metadata."""
     path = payload.get("transcript_path") or payload.get("transcriptPath")
-    model = transcript_model(path) if isinstance(path, str) and path else None
+    model, effort = transcript_model_effort(path) if isinstance(path, str) and path else (None, None)
     if model:
-        return model
+        return model, effort
     common = payload.get("common") if isinstance(payload.get("common"), dict) else {}
     for model in (payload.get("model"), payload.get("modelName"), common.get("modelName")):
         if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model.strip()):
-            return model.strip()
-    return grok_session_model(grok_session_id) if grok_session_id else None
+            return model.strip(), None
+    return (grok_session_model(grok_session_id) if grok_session_id else None), None
 
 
-def _entry_model(line: bytes) -> str | None:
-    """The model of one transcript entry that records which model answered: a Claude reply
-    (`type: assistant`, `message.model`) or a Codex turn (`type: turn_context`, `payload.model`).
-    Other entries name models too (a request's `params.model` is the model asked for), so they
-    do not count."""
+def turn_model(payload: dict[str, Any], *, grok_session_id: str | None = None) -> str | None:
+    """The model of `turn_model_effort`."""
+    return turn_model_effort(payload, grok_session_id=grok_session_id)[0]
+
+
+def _entry_model(line: bytes) -> tuple[str, str | None] | None:
+    """The model and reasoning effort of one transcript entry that records which model answered:
+    a Claude reply (`type: assistant`, `message.model`, the entry's `effort`) or a Codex turn
+    (`type: turn_context`, `payload.model` and `payload.effort`). Other entries name models too
+    (a request's `params.model` is the model asked for), so they do not count."""
     if b'"assistant"' not in line and b'"turn_context"' not in line:
         return None
     try:
@@ -97,31 +105,59 @@ def _entry_model(line: bytes) -> str | None:
         return None
     holder = d.get("message") if d.get("type") == "assistant" else d.get("payload") if d.get("type") == "turn_context" else None
     model = holder.get("model") if isinstance(holder, dict) else None
-    return model if isinstance(model, str) and MODEL_NAME_RE.fullmatch(model) else None
+    if not (isinstance(model, str) and MODEL_NAME_RE.fullmatch(model)):
+        return None
+    return model, clean_effort((d if d.get("type") == "assistant" else holder).get("effort"))
+
+
+def transcript_model_effort(path: str) -> tuple[str | None, str | None]:
+    """The model and effort of the newest reply in a JSONL transcript (see `_entry_model`);
+    (None, None) when there is none. Codex records its model only where a turn starts, which in
+    a long turn can be far back: `search_back` costs what that distance costs, not the file's size."""
+    return search_back(path, _ENTRY_RE, _entry_model) or (None, None)
 
 
 def transcript_model(path: str) -> str | None:
-    """The model of the newest reply in a JSONL transcript (see `_entry_model`); None when there
-    is none. Codex records its model only where a turn starts, which in a long turn can be far
-    back: `search_back` costs what that distance costs, not the file's size."""
-    return search_back(path, _ENTRY_RE, _entry_model)
+    """The model of `transcript_model_effort`."""
+    return transcript_model_effort(path)[0]
+
+
+def unfit_tasks(tasks: list[dict[str, Any]], roster: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The open backlog tasks among `tasks` that no free slot can take: each has a level and no
+    live member of its team has a free slot at that level or above (`levels.fits`)."""
+    out = []
+    for t in tasks:
+        if t.get("state") != "backlog" or t.get("level") is None:
+            continue
+        slots = [lv for r in roster if not r.get("parent") and r.get("state") in LIVE_STATES
+                 and t["topic"] in (r.get("topics") or []) for lv in normalize_free(r.get("free_levels"))]
+        if not any(fits(lv, int(t["level"])) for lv in slots):
+            out.append(t)
+    return out
 
 
 def _staffing_part(store: Any, topics: list[str]) -> str | None:
-    """For a manager: the members of its teams whose declared spare capacity nobody has answered
-    yet (open `member_capacity` alerts), by name and count, and how to answer."""
-    waiting: dict[str, int] = {}
+    """For a manager: the members of its teams whose free slots nobody has answered yet (open
+    `member_capacity` alerts), by name and free levels, and how to answer; with them, the open
+    backlog tasks of its teams that no free slot can take (`unfit_tasks`)."""
+    waiting: dict[str, str] = {}
     for a in store.list_alerts(open_only=True, limit=200, topics=topics, include_dismissed=False):
         if a.get("kind") != "member_capacity" or not a.get("topic") or not a.get("agent"):
             continue
-        count = str(a.get("dedup_key") or "").rsplit(":", 1)[-1]
-        waiting[str(a["agent"])] = int(count) if count.isdigit() else 0
+        waiting[str(a["agent"])] = str(a.get("dedup_key") or "").rsplit(":", 1)[-1]
     if not waiting:
         return None
-    names = {r["agent_key"]: r["agent"] for r in store.who(topic=None)}
+    roster = store.who(topic=None)
+    names = {r["agent_key"]: r["agent"] for r in roster}
     who = ", ".join(f"{names.get(k, k)} ({c})" for k, c in sorted(waiting.items()))
-    return (f"spare capacity waiting for your answer: {who} — assign work (`msg task add --to <member>`) or, "
-            f"when there is none, `msg standby <member>`; keeping the team busy is your job")
+    text = (f"free slots waiting for your answer: {who} — assign work (`msg task add --to <member>`; a slot takes "
+            f"a task of its level or below) or, when there is none, `msg standby <member>`; keeping the team busy "
+            f"is your job")
+    backlog = [t for topic in topics for t in store.list_tasks(topic=topic, states=["backlog"])]
+    unfit = unfit_tasks(backlog, roster)
+    if unfit:
+        text += "; open tasks no free slot can take: " + ", ".join(f"#{t['id']} (L{t['level']})" for t in unfit)
+    return text
 
 
 _THREAD_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
@@ -144,11 +180,11 @@ def _codex_rollout(transcript: str, sub: dict[str, Any]) -> str | None:
     return None
 
 
-def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcript: str) -> dict[str, str]:
-    """Models of `parent`'s active sub-agents of this CLI that changed, read from their own
-    transcripts: Claude's `<parent transcript dir>/<session>/subagents/agent-<sub-agent id>.jsonl`,
-    Codex's own rollout (`_codex_rollout`)."""
-    out: dict[str, str] = {}
+def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcript: str) -> dict[str, tuple[str, str | None]]:
+    """Models and efforts of `parent`'s active sub-agents of this CLI where either changed, read
+    from their own transcripts: Claude's `<parent transcript dir>/<session>/subagents/agent-<sub-agent
+    id>.jsonl`, Codex's own rollout (`_codex_rollout`)."""
+    out: dict[str, tuple[str, str | None]] = {}
     for sub in store.subagent_sessions(parent=parent):
         if sub.get("cli") != cli:
             continue
@@ -157,9 +193,9 @@ def subagent_models(store: Any, cli: str, parent: str, parent_sid: str, transcri
                                             f"agent-{sub['session_id']}.jsonl")
         else:
             path = _codex_rollout(transcript, sub)
-        model = transcript_model(path) if path else None
-        if model and model != sub.get("model"):
-            out[sub["session_id"]] = model
+        model, effort = transcript_model_effort(path) if path else (None, None)
+        if model and (model != sub.get("model") or (effort and effort != sub.get("effort"))):
+            out[sub["session_id"]] = (model, effort)
     return out
 
 
@@ -193,9 +229,9 @@ def evaluate_stop_hook(
         # These CLIs run sub-agents in their own conversations.
         subs = [sub for sub in store.conversation_sessions(conversation=sid) if sub.get("cli") == cli]
         if subs:
-            model = turn_model(payload, grok_session_id=grok_sid)
+            model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
             for sub in subs:
-                store.touch_turn(session_id=sub["session_id"], model=model)
+                store.touch_turn(session_id=sub["session_id"], model=model, effort=effort)
         return None
     if not sess or sess.get("state") != "active":
         return None
@@ -203,22 +239,24 @@ def evaluate_stop_hook(
         return None
     if sess.get("parent_agent"):
         if cli == "grok":
-            store.touch_turn(session_id=sid, model=turn_model(payload, grok_session_id=sid))
+            model, effort = turn_model_effort(payload, grok_session_id=sid)
+            store.touch_turn(session_id=sid, model=model, effort=effort)
         return None  # sub-agents are never stop-hook gated
 
     topics: list[str] = list(sess.get("topics") or [])
     if not topics:
         return None
     # A turn end is activity: it keeps the warm/cold mark and status staleness honest.
-    model = turn_model(payload, grok_session_id=grok_sid)
+    model, effort = turn_model_effort(payload, grok_session_id=grok_sid)
     transcript = payload.get("transcript_path")
     readable = cli in ("claude", "codex") and isinstance(transcript, str) and bool(transcript)
     # Its transcript tells the monitor when the session stops on a failure (`session_outage`).
-    store.touch_turn(session_id=sid, model=model, transcript=transcript if readable else None)
+    store.touch_turn(session_id=sid, model=model, effort=effort, transcript=transcript if readable else None)
     if readable:
         models = subagent_models(store, cli, sess["agent_disp"], sid, transcript)
         if models:
-            store.set_session_models(models=models)
+            store.set_session_models(models={k: m for k, (m, _) in models.items()},
+                                     efforts={k: e for k, (_, e) in models.items() if e})
     # The member's own status, stale while it kept working: named once per stop (not on a
     # continuation) in a notice given for another reason. Alone it forces no turn: that turn
     # would cost a full-context request for a status, which `msg wait --status` sets anyway.
@@ -238,8 +276,8 @@ def evaluate_stop_hook(
     if not is_continuation:
         if declares_capacity(sess) and (sess.get("free_at") is None
                                         or float(sess.get("status_at") or 0) > float(sess["free_at"])):
-            asks.append("declare your spare capacity with your status: add `--free <n>` (how much more "
-                        "work you could take now, such as unused sub-agent slots; 0 if none) to `msg status` "
+            asks.append("declare your free slots with your status: add `--free L6=1` (your free slots by "
+                        "level, such as unused sub-agent slots: L7=1,L6=2; 0 if none) to `msg status` "
                         "or `msg wait --status`")
         if role == "manager":
             staffing = _staffing_part(store, topics)

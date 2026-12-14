@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from ..config import DasteamConfig, assert_sqlite_safe_fs
+from ..levels import clean_effort, format_free, free_json, level_fields, load_free, normalize_free, session_level
 from ..util import (
     ESCALATED_KINDS,
     OPEN_TASK_STATES,
@@ -37,7 +38,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -75,7 +76,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at  REAL NOT NULL,
     kind        TEXT NOT NULL DEFAULT 'task',
     pr          TEXT,
-    brief       TEXT
+    brief       TEXT,
+    -- The least level of a free slot that can take it (`msg task add --level`); NULL: any.
+    level       INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_topic_state ON tasks(topic, state);
 CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner, state);
@@ -253,17 +256,28 @@ CREATE TABLE IF NOT EXISTS sessions (
     joined_at       REAL,
     status_at       REAL,
     model           TEXT,
+    -- The reasoning effort it runs at (its CLI's report at each turn end, else `msg join --effort`)
+    -- and the level it declared (`msg join --level`), which counts where the level table has none
+    -- for its model (`session_level`).
+    effort          TEXT,
+    level           INTEGER,
     wait_deliveries INTEGER NOT NULL DEFAULT 0,
-    -- Spare capacity: how much more work the member says it could take (`msg status --free`),
-    -- and a manager's answer that there is none for now (`msg standby`) at that capacity.
+    -- Spare capacity: the member's free slots by level (`msg status --free L7=1,L6=2`; JSON
+    -- level -> count, `free_levels`) and their total (`free_slots`), and a manager's answer that
+    -- there is no work for now (`msg standby`) at that total.
     free_slots      INTEGER NOT NULL DEFAULT 0,
+    free_levels     TEXT,
     free_at         REAL,
     standby_free    INTEGER,
     standby_at      REAL,
     standby_by      TEXT,
-    -- The total the member's last declaration implies: its spare capacity then plus its live
-    -- sub-agents then; a sub-agent that ends returns its slot up to it (`_follow_subagents`).
+    -- Unused since version 25 (`slot_limits`).
     slot_limit      INTEGER,
+    -- By level, the slots the member's last declaration implies: its free slots then plus its live
+    -- sub-agents then (JSON level -> count); a sub-agent that ends returns its slot up to it
+    -- (`_follow_subagents`). A sub-agent's: the level of the slot of its parent it took.
+    slot_limits     TEXT,
+    slot_level      INTEGER,
     -- Its CLI's transcript (recorded at each turn end), and the failure the monitor found its
     -- session stopped on there: a fixed label, the reset time when known, when it happened.
     transcript_path TEXT,
@@ -285,7 +299,8 @@ CREATE TABLE IF NOT EXISTS status_history (
     topics_json TEXT NOT NULL DEFAULT '[]',
     at          REAL NOT NULL,
     status      TEXT NOT NULL,
-    free        INTEGER
+    free        INTEGER,
+    free_levels TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_status_history_agent ON status_history(agent, id);
 CREATE INDEX IF NOT EXISTS idx_status_history_at ON status_history(at);
@@ -605,7 +620,11 @@ class LocalStore:
         denial, while the queue was busy) and the `queue_room_waiters` table (created by the schema
         script); version 22 adds the `listener_waiters` table (created by the schema script); version 23
         adds `stop_hook_state.gave_up_ids` (the unread mail a Stop-hook give-up was about); version 24
-        adds `sessions.slot_limit` (the total a member's last capacity declaration implies).
+        adds `sessions.slot_limit` (the total a member's last capacity declaration implies); version 25
+        adds `sessions.effort` and `sessions.level` (a session's reasoning effort and declared level),
+        free slots by level (`sessions.free_levels`, `sessions.slot_limits`, `sessions.slot_level`,
+        `status_history.free_levels`); a plain count stored before is dropped, its level unknown,
+        with one notice to its member (`_drop_plain_free`); and `tasks.level` (`msg task add --level`).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -629,6 +648,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE tasks ADD COLUMN pr TEXT")
             if "brief" not in tcols:  # version 17
                 conn.execute("ALTER TABLE tasks ADD COLUMN brief TEXT")
+            if "level" not in tcols:  # version 25
+                conn.execute("ALTER TABLE tasks ADD COLUMN level INTEGER")
             # Version 7: the `lead` role is now `architect`.
             conn.execute("UPDATE sessions SET role = 'architect' WHERE role = 'lead'")
             if "status_at" not in scols:
@@ -653,6 +674,17 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN parent_session TEXT")
             if "slot_limit" not in scols:  # version 24
                 conn.execute("ALTER TABLE sessions ADD COLUMN slot_limit INTEGER")
+            if "effort" not in scols:  # version 25
+                conn.execute("ALTER TABLE sessions ADD COLUMN effort TEXT")
+                conn.execute("ALTER TABLE sessions ADD COLUMN level INTEGER")
+            if "free_levels" not in scols:  # version 25
+                conn.execute("ALTER TABLE sessions ADD COLUMN free_levels TEXT")
+                conn.execute("ALTER TABLE sessions ADD COLUMN slot_limits TEXT")
+                conn.execute("ALTER TABLE sessions ADD COLUMN slot_level INTEGER")
+                self._drop_plain_free(conn)
+            hscols = {r[1] for r in conn.execute("PRAGMA table_info(status_history)").fetchall()}
+            if "free_levels" not in hscols:  # version 25
+                conn.execute("ALTER TABLE status_history ADD COLUMN free_levels TEXT")
             acols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()}
             if "dismissed_at" not in acols:
                 conn.execute("ALTER TABLE alerts ADD COLUMN dismissed_at REAL")
@@ -685,6 +717,33 @@ class LocalStore:
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+
+    @staticmethod
+    def _drop_plain_free(conn: sqlite3.Connection) -> None:
+        """Free slots are declared by level since version 25. A plain count stored before has no
+        level, so it is dropped (with any standby given at it and the slot limit it implied), and
+        its member gets one passive notice to declare again by level."""
+        rows = conn.execute(
+            "SELECT agent, agent_disp, topics_json, free_slots FROM sessions "
+            "WHERE free_slots > 0 AND parent_agent IS NULL AND state = 'active'"
+        ).fetchall()
+        conn.execute("UPDATE sessions SET free_slots = 0, slot_limit = NULL, standby_free = NULL, standby_at = NULL, "
+                     "standby_by = NULL WHERE free_slots > 0 OR slot_limit IS NOT NULL")
+        ts = now_ts()
+        noted: set[str] = set()
+        for agent, agent_disp, topics_json, count in rows:  # the opening connection reads tuples
+            topics = json.loads(topics_json or "[]")
+            if not topics or agent in noted:
+                continue
+            noted.add(agent)
+            LocalStore._post_notice(
+                conn, topic=topics[0], sender="dasteam.store", to=(agent, agent_disp), kind="notice",
+                subject="Your free slots are now declared by level",
+                body=(f"Your declared spare capacity ({int(count)}) had no level and was dropped. Declare "
+                      f"your free slots by level with your next status: `msg wait --status \"...\" --free L6=1` "
+                      f"(several: L7=1,L6=2; none: 0). Levels: `msg who` shows yours."),
+                ts=ts,
+            )
 
     # ------------------------------------------------------------------
     # Topics
@@ -755,8 +814,12 @@ class LocalStore:
         create_topics: bool = False,
         proxy: bool = False,
         model: str | None = None,
+        effort: str | None = None,
+        level: int | None = None,
     ) -> dict[str, Any]:
         """Register a session. A dotted name `<member>.<name>` is a sub-agent of `<member>`.
+        `model` and `effort`: what it runs on and at, when known; `level`: the level it declares,
+        which counts where the level table has none for its model (`session_level`).
 
         A sub-agent needs its parent to be an active top-level member, joins as a plain
         member, and inherits the parent's topics when none are given. With `proxy` its
@@ -771,6 +834,11 @@ class LocalStore:
             raise UsageError("--proxy applies only to a sub-agent (<member>.<name>)")
         if parent_agent is not None and role == "manager":
             raise UsageError("a sub-agent cannot be a manager")
+        if effort is not None and clean_effort(effort) is None:
+            raise UsageError(f"invalid effort {effort!r} (expected low|medium|high|xhigh|max)")
+        effort = clean_effort(effort)
+        if level is not None:
+            level = self.config.levels.parse_level(f"L{level}" if isinstance(level, int) else str(level))
 
         canon_topics: list[str] = []
         for t in topics:
@@ -816,10 +884,17 @@ class LocalStore:
                     f"session {session_id} is already registered as {existing['agent_disp']}; run `msg leave` first"
                 )
 
-            # A sub-agent new to the roster takes a slot of its parent (`_follow_subagents`); a
-            # re-join, or a join that replaces its own earlier session, does not.
-            new_subagent = parent_agent is not None and not conn.execute(
-                "SELECT 1 FROM sessions WHERE agent = ? AND state = 'active' LIMIT 1", (agent_key,)).fetchone()
+            # A sub-agent new to the roster takes a slot of its parent at its level (`_follow_subagents`):
+            # its model's in the level table, else the one it declares; a re-join, or a join that
+            # replaces its own earlier session, takes none and keeps the level of the slot it holds.
+            slot_level = None
+            new_subagent = False
+            if parent_agent is not None:
+                prev = conn.execute("SELECT slot_level FROM sessions WHERE agent = ? AND state = 'active' LIMIT 1",
+                                    (agent_key,)).fetchone()
+                new_subagent = prev is None
+                slot_level = (session_level(self.config.levels, {"model": model, "effort": effort, "level": level})
+                              if new_subagent else prev["slot_level"])
 
             # The write transaction transfers ownership before any other join or
             # listener can observe it. Keep name-owned work and mail cursors.
@@ -847,8 +922,8 @@ class LocalStore:
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
                     thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model, joined_at,
-                    parent_session
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?)
+                    parent_session, effort, level, slot_level
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     joined_at = excluded.joined_at,
                     agent = excluded.agent,
@@ -868,6 +943,9 @@ class LocalStore:
                     retired_at = NULL,
                     proxy = excluded.proxy,
                     model = COALESCE(excluded.model, sessions.model),
+                    effort = COALESCE(excluded.effort, sessions.effort),
+                    level = COALESCE(excluded.level, sessions.level),
+                    slot_level = excluded.slot_level,
                     wait_deliveries = 0,
                     parent_session = excluded.parent_session
                 """,
@@ -890,13 +968,16 @@ class LocalStore:
                     model,
                     ts,
                     parent_session,
+                    effort,
+                    level,
+                    slot_level,
                 ),
             )
             if status:
                 self._record_status(conn, session_id=session_id, agent_key=agent_key, agent_disp=agent_disp,
                                     topics_json=json.dumps(merged_topics), status=flatten_one_line(status), ts=ts)
             if new_subagent:
-                self._follow_subagents(conn, parent_agent, 1)
+                self._follow_subagents(conn, parent_agent, slot_level, 1)
 
             # Initialize cursors for each joined topic
             for slug in canon_topics:
@@ -1148,20 +1229,22 @@ class LocalStore:
     @staticmethod
     def _record_status(
         conn: sqlite3.Connection, *, session_id: str | None, agent_key: str, agent_disp: str, topics_json: str | None,
-        status: str, ts: float, free: int | None = None,
+        status: str, ts: float, free: dict[int, int] | None = None,
     ) -> None:
-        """Add a status change to `status_history` and drop what is older than STATUS_HISTORY_KEEP_S
-        (an index range: cheap when there is nothing to drop)."""
+        """Add a status change to `status_history` (`free`: the free slots by level declared with
+        it) and drop what is older than STATUS_HISTORY_KEEP_S (an index range: cheap when there is
+        nothing to drop)."""
         conn.execute(
-            "INSERT INTO status_history(session_id, agent, agent_disp, topics_json, at, status, free) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (session_id, agent_key, agent_disp, topics_json or "[]", ts, status, free),
+            "INSERT INTO status_history(session_id, agent, agent_disp, topics_json, at, status, free, free_levels) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (session_id, agent_key, agent_disp, topics_json or "[]", ts, status,
+             sum(free.values()) if free is not None else None, free_json(free) if free is not None else None),
         )
         conn.execute("DELETE FROM status_history WHERE at < ?", (ts - STATUS_HISTORY_KEEP_S,))
 
     def _apply_status(
         self, conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, status: str, ts: float,
-        touch_turn: bool = True, free: int | None = None,
+        touch_turn: bool = True, free: dict[int, int] | None = None,
     ) -> tuple[str, int]:
         """Set the status of session `session_id` (which may revive it: the session itself speaks),
         else of `agent_key`'s active sessions, and record it (`free`: the capacity declared with it).
@@ -1200,7 +1283,7 @@ class LocalStore:
                                 topics_json=row["topics_json"], status=status, ts=ts, free=free)
             if row["parent_agent"] is not None and (row["state"] == "active") != (state == "active"):
                 # A sub-agent's finish returns its slot; a finished one that speaks again takes one.
-                self._follow_subagents(conn, row["parent_agent"], 1 if state == "active" else -1)
+                self._follow_subagents(conn, row["parent_agent"], row["slot_level"], 1 if state == "active" else -1)
         return state, len(rows)
 
     @staticmethod
@@ -1270,14 +1353,15 @@ class LocalStore:
         resumes where it left off.
         """
         rows = conn.execute(
-            f"SELECT session_id, agent, agent_disp, parent_agent, topics_json, state FROM sessions "
+            f"SELECT session_id, agent, agent_disp, parent_agent, topics_json, state, slot_level FROM sessions "
             f"WHERE parent_agent IS NOT NULL AND {where}", params
         ).fetchall()
         moved: list[dict[str, Any]] = []
-        ended: dict[str, int] = {}  # parent -> its live sub-agents that end here
+        ended: dict[tuple[str, int | None], int] = {}  # (parent, slot level) -> its live sub-agents that end here
         for r in rows:
             if r["state"] == "active":
-                ended[r["parent_agent"]] = ended.get(r["parent_agent"], 0) + 1
+                k = (r["parent_agent"], r["slot_level"])
+                ended[k] = ended.get(k, 0) + 1
             LocalStore._record_status(conn, session_id=r["session_id"], agent_key=r["agent"], agent_disp=r["agent_disp"],
                                       topics_json=r["topics_json"], status=status, ts=ts)
             why = "retired" if status.upper().startswith("[DONE]") else "left"
@@ -1287,8 +1371,8 @@ class LocalStore:
             conn.execute("DELETE FROM listener_waiters WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
             conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (r["session_id"],))
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (r["session_id"],))
-        for parent, n in ended.items():
-            LocalStore._follow_subagents(conn, parent, -n)
+        for (parent, level), n in ended.items():
+            LocalStore._follow_subagents(conn, parent, level, -n)
         return moved
 
     @staticmethod
@@ -1348,19 +1432,15 @@ class LocalStore:
         session_id: str | None = None,
         topic: str | None = None,
         touch_turn: bool = True,
-        free: int | None = None,
+        free: dict[Any, int] | None = None,
     ) -> dict[str, Any]:
         """Set a status (see `_apply_status`). An agent without an active session gets a light
         session row, unless it has ended one: a finished member rejoins (`msg join`) instead.
-        `free`: how much more work the member could take now (see `_apply_free`)."""
+        `free`: the member's free slots by level now, level -> count (see `_apply_free`)."""
         agent_key, agent_disp = validate_agent(agent)
         clean = flatten_one_line(status)
         if free is not None:
-            free = int(free)
-            if free < 0:
-                raise UsageError("--free is how much more work you could take: 0 or more")
-            if "." in agent_key:
-                raise UsageError(f"a sub-agent's spare capacity is its parent's to declare ({agent_key.split('.', 1)[0]})")
+            free = self._clean_free(agent_key, free)
         ts = now_ts()
         with self._tx(write=True) as conn:
             self._check_replaced(conn, session_id)
@@ -1392,30 +1472,41 @@ class LocalStore:
                 applied_sid = sid
             res: dict[str, Any] = {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
             if free is not None and state == "active":
-                res["free"] = free
+                res["free"] = format_free(free)
                 res["standby"] = self._apply_free(conn, agent_key=agent_key, session_id=applied_sid, free=free, ts=ts)
             return res
 
-    def declare_free(self, *, agent: str, free: int, session_id: str | None = None) -> dict[str, Any]:
-        """Record the member's spare capacity without changing its status (`msg wait --free`); see
-        `_apply_free`."""
-        agent_key, agent_disp = validate_agent(agent)
-        free = int(free)
-        if free < 0:
-            raise UsageError("--free is how much more work you could take: 0 or more")
+    def _clean_free(self, agent_key: str, free: Any) -> dict[int, int]:
+        """Declared free slots as level -> count (`levels.normalize_free`; 0: none), at levels of
+        the table; a sub-agent declares none (its parent does)."""
+        if free == 0 and not isinstance(free, bool):
+            free = {}
+        if not isinstance(free, dict):
+            raise UsageError("free slots are declared by level: --free L6=1 (several: L7=1,L6=2; none: 0)")
+        out = normalize_free(free)
+        known = self.config.levels.levels()
+        if bad := [lv for lv in out if lv not in known]:
+            raise UsageError(f"L{bad[0]} is no level: the levels are {', '.join(f'L{lv}' for lv in known)}")
         if "." in agent_key:
-            raise UsageError(f"a sub-agent's spare capacity is its parent's to declare ({agent_key.split('.', 1)[0]})")
+            raise UsageError(f"a sub-agent's free slots are its parent's to declare ({agent_key.split('.', 1)[0]})")
+        return out
+
+    def declare_free(self, *, agent: str, free: dict[Any, int], session_id: str | None = None) -> dict[str, Any]:
+        """Record the member's free slots by level (level -> count) without changing its status
+        (`msg wait --free`); see `_apply_free`."""
+        agent_key, agent_disp = validate_agent(agent)
+        free = self._clean_free(agent_key, free)
         ts = now_ts()
         with self._tx(write=True) as conn:
             self._check_replaced(conn, session_id)
             sid = session_id if session_id and conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id = ? AND state = 'active'", (session_id,)).fetchone() else None
             standby = self._apply_free(conn, agent_key=agent_key, session_id=sid, free=free, ts=ts)
-        return {"agent": agent_disp, "free": free, "standby": standby}
+        return {"agent": agent_disp, "free": format_free(free), "standby": standby}
 
-    # A new spare capacity `free`, and the standby rule with it: a manager's standby (`set_standby`)
-    # holds while the member has no more capacity than when it was given; it ends when the member
-    # has more, or none. Its seven parameters are all the new capacity (`_set_free_params`).
+    # A new total of free slots, and the standby rule with it: a manager's standby (`set_standby`)
+    # holds while the member has no more free slots than when it was given; it ends when the member
+    # has more, or none. Its seven parameters are all the new total (`_set_free_params`).
     _SET_FREE_SQL = (
         "free_slots = ?, "
         "standby_at = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_at END, "
@@ -1428,30 +1519,34 @@ class LocalStore:
         return (free,) * 7
 
     @staticmethod
-    def _apply_free(conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, free: int, ts: float) -> bool:
-        """Record that the member could take `free` more work items now, with the standby rule
-        (`_SET_FREE_SQL`). The declaration also fixes the member's slot limit: `free` plus its
-        live sub-agents now, which sub-agents that end return their slots up to
-        (`_follow_subagents`). Returns whether the member is still on standby."""
+    def _apply_free(conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, free: dict[int, int],
+                    ts: float) -> bool:
+        """Record that the member has the free slots `free` (level -> count) now, with the standby
+        rule on their total (`_SET_FREE_SQL`). The declaration also fixes the member's slot limits:
+        at each level its free slots plus its live sub-agents there now, which sub-agents that end
+        return their slots up to (`_follow_subagents`). Returns whether the member is still on standby."""
         where, params = ("session_id = ?", (session_id,)) if session_id else ("agent = ? AND state = 'active'", (agent_key,))
         live = LocalStore._live_subagents(conn, agent_key)
+        limits = {lv: free.get(lv, 0) + live.get(lv, 0) for lv in {*free, *live}}
         conn.execute(
-            f"UPDATE sessions SET {LocalStore._SET_FREE_SQL}, free_at = ?, slot_limit = ? "
+            f"UPDATE sessions SET {LocalStore._SET_FREE_SQL}, free_levels = ?, free_at = ?, slot_limits = ? "
             f"WHERE parent_agent IS NULL AND {where}",
-            (*LocalStore._set_free_params(free), ts, free + live, *params),
+            (*LocalStore._set_free_params(sum(free.values())), free_json(free), ts, free_json(limits), *params),
         )
         row = conn.execute(f"SELECT MAX(standby_at IS NOT NULL) FROM sessions WHERE parent_agent IS NULL AND {where}",
                            params).fetchone()
         return bool(row and row[0])
 
     @staticmethod
-    def _live_subagents(conn: sqlite3.Connection, parent_key: str) -> int:
-        """How many sub-agents (`<parent>.<name>`) of member `parent_key` are registered and active:
-        a range of the `(agent, state)` index."""
-        return int(conn.execute(
-            "SELECT COUNT(*) FROM sessions WHERE agent > ? AND agent < ? AND state = 'active'",
+    def _live_subagents(conn: sqlite3.Connection, parent_key: str) -> dict[int, int]:
+        """How many sub-agents (`<parent>.<name>`) of member `parent_key` are registered and active,
+        by the level of the slot each took (those without a level hold none): a range of the
+        `(agent, state)` index."""
+        return {int(r[0]): int(r[1]) for r in conn.execute(
+            "SELECT slot_level, COUNT(*) FROM sessions WHERE agent > ? AND agent < ? AND state = 'active' "
+            "AND slot_level IS NOT NULL GROUP BY slot_level",
             (parent_key + ".", parent_key + "/"),
-        ).fetchone()[0])
+        ).fetchall()}
 
     @staticmethod
     def _wip_room(conn: sqlite3.Connection, agent_key: str, topics: list[str]) -> int | None:
@@ -1467,19 +1562,21 @@ class LocalStore:
         return room
 
     @staticmethod
-    def _follow_subagents(conn: sqlite3.Connection, parent_key: str, delta: int) -> None:
-        """Member `parent_key` has `delta` more live sub-agents (fewer when negative): its spare
-        capacity follows. A sub-agent that joins takes a slot (not below 0); one that ends (retires,
-        leaves, removed by its hook or the monitor) returns its slot, capped by the slot limit of the
-        member's last declaration less the sub-agents still live, and by the room its WIP limit
-        leaves where one is set; a return never lowers the count. A member that never declared
-        counts its state before the first change as its declaration. The standby rule holds as for
-        a declaration, so a returned slot is the monitor's spare capacity again (`member_capacity`).
-        Managers and architects declare no capacity: theirs does not change."""
-        if not delta:
+    def _follow_subagents(conn: sqlite3.Connection, parent_key: str, level: int | None, delta: int) -> None:
+        """Member `parent_key` has `delta` more live sub-agents at slot level `level` (fewer when
+        negative): its free slots at that level follow. A sub-agent that joins takes a slot (not
+        below 0); one that ends (retires, leaves, removed by its hook or the monitor) returns its
+        slot, capped by the slot limit at its level of the member's last declaration less the
+        sub-agents still live there, and by the room its WIP limit leaves where one is set: the
+        WIP limit counts tasks, not levels, so it caps the member's free slots in total. A return
+        never lowers the count; a sub-agent without a level holds no slot. A member that never
+        declared counts its state before the first change as its declaration. The standby rule
+        holds as for a declaration, so a returned slot is the monitor's spare capacity again
+        (`member_capacity`). Managers and architects declare no free slots: theirs do not change."""
+        if not delta or level is None:
             return
         rows = conn.execute(
-            "SELECT session_id, role, topics_json, free_slots, slot_limit FROM sessions "
+            "SELECT session_id, role, topics_json, free_levels, slot_limits FROM sessions "
             "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL", (parent_key,),
         ).fetchall()
         if not rows:
@@ -1488,22 +1585,29 @@ class LocalStore:
         for row in rows:
             if (row["role"] or "member") in STAFFING_ROLES:
                 continue
-            free = int(row["free_slots"] or 0)
-            limit = int(row["slot_limit"]) if row["slot_limit"] is not None else free + live - delta
-            if delta > 0:
-                new = max(0, free - delta)
+            free = load_free(row["free_levels"])
+            if row["slot_limits"] is not None:
+                limits = load_free(row["slot_limits"])
             else:
-                cap = limit - live
+                before = {**live, level: live.get(level, 0) - delta}
+                limits = {lv: free.get(lv, 0) + before.get(lv, 0) for lv in {*free, *before}}
+            have = free.get(level, 0)
+            if delta > 0:
+                new = max(0, have - delta)
+            else:
+                cap = limits.get(level, 0) - live.get(level, 0)
                 room = LocalStore._wip_room(conn, parent_key, json.loads(row["topics_json"] or "[]"))
                 if room is not None:
-                    cap = min(cap, room)
-                new = max(free, min(free - delta, cap))
-            if new == free:  # the count stands, and with it any standby
-                conn.execute("UPDATE sessions SET slot_limit = ? WHERE session_id = ?", (limit, row["session_id"]))
+                    cap = min(cap, room - (sum(free.values()) - have))
+                new = max(have, min(have - delta, cap))
+            if new == have:  # the count stands, and with it any standby
+                conn.execute("UPDATE sessions SET slot_limits = ? WHERE session_id = ?",
+                             (free_json(limits), row["session_id"]))
                 continue
+            free[level] = new
             conn.execute(
-                f"UPDATE sessions SET {LocalStore._SET_FREE_SQL}, slot_limit = ? WHERE session_id = ?",
-                (*LocalStore._set_free_params(new), limit, row["session_id"]),
+                f"UPDATE sessions SET {LocalStore._SET_FREE_SQL}, free_levels = ?, slot_limits = ? WHERE session_id = ?",
+                (*LocalStore._set_free_params(sum(free.values())), free_json(free), free_json(limits), row["session_id"]),
             )
 
     @staticmethod
@@ -1511,8 +1615,8 @@ class LocalStore:
         """Work was assigned to `agent_key`: its declared spare capacity and any standby end; it
         declares what is left once it has taken the work on. Its capacity alert resolves."""
         conn.execute(
-            "UPDATE sessions SET free_slots = 0, free_at = ?, standby_free = NULL, standby_at = NULL, standby_by = NULL "
-            "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
+            "UPDATE sessions SET free_slots = 0, free_levels = NULL, free_at = ?, standby_free = NULL, standby_at = NULL, "
+            "standby_by = NULL WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
             (ts, agent_key),
         )
         conn.execute(
@@ -1551,7 +1655,8 @@ class LocalStore:
             if not n:
                 raise UsageError(f"{agent_disp} has no active session")
             row = conn.execute(
-                "SELECT MAX(free_slots) FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
+                "SELECT free_levels FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
+                "ORDER BY free_slots DESC LIMIT 1",
                 (agent_key,),
             ).fetchone()
             conn.execute(
@@ -1559,21 +1664,23 @@ class LocalStore:
                 "AND resolved_at IS NULL",
                 (ts, agent_key),
             )
-        return {"agent": agent_disp, "free": int(row[0] or 0), "standby_at": ts, "standby_by": by_disp}
+        return {"agent": agent_disp, "free": format_free(load_free(row[0] if row else None)), "standby_at": ts,
+                "standby_by": by_disp}
 
     def touch_turn(
         self, *, session_id: str | None = None, agent: str | None = None, model: str | None = None,
-        transcript: str | None = None,
+        transcript: str | None = None, effort: str | None = None,
     ) -> None:
-        """A turn ended: activity now; `model` is the one the session ran it on, `transcript` the
-        path of its CLI's transcript, when known."""
+        """A turn ended: activity now; `model` is the one the session ran it on and `effort` its
+        reasoning effort, `transcript` the path of its CLI's transcript, when known."""
         ts = now_ts()
         with self._tx(write=True) as conn:
             if session_id:
                 conn.execute(
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model), "
-                    "transcript_path = COALESCE(?, transcript_path), wait_deliveries = 0 WHERE session_id = ?",
-                    (ts, ts, model, transcript, session_id),
+                    "effort = COALESCE(?, effort), transcript_path = COALESCE(?, transcript_path), "
+                    "wait_deliveries = 0 WHERE session_id = ?",
+                    (ts, ts, model, clean_effort(effort), transcript, session_id),
                 )
             elif agent:
                 agent_key, _ = validate_agent(agent)
@@ -1779,18 +1886,20 @@ class LocalStore:
             ).fetchall()
         return [
             {"at": r["at"], "agent": r["agent_disp"], "session_id": r["session_id"],
-             "topics": json.loads(r["topics_json"] or "[]"), "status": r["status"], "free": r["free"],
+             "topics": json.loads(r["topics_json"] or "[]"), "status": r["status"],
+             "free": format_free(load_free(r["free_levels"])) if r["free_levels"] is not None
+             else (None if r["free"] is None else str(r["free"])),
              "prev_age_s": round(r["at"] - r["prev_at"], 1) if r["prev_at"] is not None else None}
             for r in reversed(rows)
         ]
 
     def subagent_sessions(self, *, parent: str) -> list[dict[str, Any]]:
         """The active sub-agent sessions of member `parent`: `session_id` (the CLI's sub-agent id), `agent`,
-        `cli`, `model`, `joined_at`."""
+        `cli`, `model`, `effort`, `joined_at`."""
         parent_key, _ = validate_agent(parent)
         with self._tx(write=False) as conn:
             rows = conn.execute(
-                "SELECT session_id, agent_disp AS agent, cli, model, joined_at FROM sessions "
+                "SELECT session_id, agent_disp AS agent, cli, model, effort, joined_at FROM sessions "
                 "WHERE parent_agent = ? AND state = 'active'",
                 (parent_key,),
             ).fetchall()
@@ -1826,12 +1935,15 @@ class LocalStore:
                                "topics": json.loads(r["topics_json"] or "[]"), "state": r["state"]}
         return list(out.values())
 
-    def set_session_models(self, *, models: dict[str, str]) -> int:
-        """Record the model each session (by id) runs on, without counting it as activity."""
+    def set_session_models(self, *, models: dict[str, str], efforts: dict[str, str] | None = None) -> int:
+        """Record the model each session (by id) runs on, and the effort where `efforts` names one,
+        without counting it as activity."""
+        efforts = efforts or {}
         with self._tx(write=True) as conn:
             n = 0
             for sid, model in models.items():
-                n += conn.execute("UPDATE sessions SET model = ? WHERE session_id = ?", (str(model), str(sid))).rowcount
+                n += conn.execute("UPDATE sessions SET model = ?, effort = COALESCE(?, effort) WHERE session_id = ?",
+                                  (str(model), clean_effort(efforts.get(sid)), str(sid))).rowcount
             return n
 
     def register_listener(
@@ -2175,12 +2287,14 @@ class LocalStore:
                 "status": sd["status"],
                 "status_at": sd.get("status_at"),
                 "model": sd.get("model"),
+                **level_fields(self.config.levels, sd),
                 "age_s": round(age, 1),
                 "heartbeat_at": sd["heartbeat_at"],
                 "last_turn_at": sd["last_turn_at"],
                 "wait_deliveries": int(sd.get("wait_deliveries") or 0),
                 "cache_warm": (ts - sd["last_turn_at"]) <= self.config.cache_warm_s,
-                "free": int(sd.get("free_slots") or 0),
+                "free": sum(load_free(sd.get("free_levels")).values()),
+                "free_levels": load_free(sd.get("free_levels")),
                 "free_at": sd.get("free_at"),
                 "standby": sd.get("standby_at") is not None,
                 "standby_by": sd.get("standby_by"),
@@ -2232,12 +2346,14 @@ class LocalStore:
                         "listening": True,
                         "status": "(listener active)",
                         "status_at": None,
+                        "model": None, "effort": None, "level": None, "model_label": None,
                         "age_s": round(age, 1),
                         "heartbeat_at": freshest["heartbeat_at"],
                         "last_turn_at": last_t,
                         "wait_deliveries": 0,
                         "cache_warm": (ts - last_t) <= self.config.cache_warm_s,
                         "free": 0,
+                        "free_levels": {},
                         "free_at": None,
                         "standby": False,
                         "standby_by": None,
@@ -3239,10 +3355,20 @@ class LocalStore:
         kind = "" if task["kind"] == "task" else f"{task['kind']} "
         return f"[task #{task['id']} {kind}{task['priority']}]"
 
+    def _task_level(self, conn: sqlite3.Connection, level: Any, actor_key: str, topic_slug: str) -> int | None:
+        """A task's level (`L6`, or None for any), which only a manager or architect of its team sets."""
+        if level is None or level == "":
+            return None
+        lv = self.config.levels.parse_level(f"L{level}" if isinstance(level, int) else str(level))
+        row = self._joined(conn, actor_key, topic_slug)
+        if not row or row["role"] not in STAFFING_ROLES:
+            raise UsageError(f"only a manager or architect of {topic_slug} sets a task's level")
+        return lv
+
     def _insert_task(
         self, conn: sqlite3.Connection, *, slug: str, title: str, owner: tuple[str, str], assigner: tuple[str, str],
         priority: str, ack_due: float | None, summary: str, kind: str, pr: str | None, ts: float,
-        brief: dict[str, str] | None = None,
+        brief: dict[str, str] | None = None, level: int | None = None,
     ) -> int:
         """Insert a task (state `assigned`, or `backlog` without an owner) with its creation event."""
         (owner_key, owner_disp), (assigner_key, assigner_disp) = owner, assigner
@@ -3250,20 +3376,20 @@ class LocalStore:
             """
             INSERT INTO tasks(
                 topic, title, owner, owner_disp, assigner, assigner_disp,
-                priority, state, ack_due_at, summary, created_at, updated_at, kind, pr, brief
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                priority, state, ack_due_at, summary, created_at, updated_at, kind, pr, brief, level
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 slug, flatten_one_line(title), owner_key, owner_disp, assigner_key, assigner_disp,
                 priority, "assigned" if owner_key else "backlog", ack_due, flatten_one_line(summary), ts, ts, kind,
-                pr or None, json.dumps(brief) if brief else None,
+                pr or None, json.dumps(brief) if brief else None, level,
             ),
         )
         task_id = int(cur.lastrowid)
         self._task_event(
             conn, task_id, assigner_disp,
-            f"created ({kind}, {priority})" + (f", assigned to {owner_disp}" if owner_key else ", backlog")
-            + (f", PR {pr}" if pr else ""),
+            f"created ({kind}, {priority}" + (f", L{level}" if level is not None else "") + ")"
+            + (f", assigned to {owner_disp}" if owner_key else ", backlog") + (f", PR {pr}" if pr else ""),
         )
         if owner_key and owner_key != assigner_key:
             self._reset_capacity(conn, owner_key, ts)
@@ -3305,9 +3431,11 @@ class LocalStore:
         kind: str = "task",
         pr: str | None = None,
         brief: dict[str, Any] | None = None,
+        level: Any = None,
     ) -> dict[str, Any]:
         """A task for `owner`, or without one a backlog item (state `backlog`, no ACK deadline).
-        `brief`: what the owner must know to start (`util.BRIEF_FIELDS`)."""
+        `brief`: what the owner must know to start (`util.BRIEF_FIELDS`); `level` (`L6`): the least
+        level of a free slot that can take it, set by a manager or architect of the team."""
         brief = clean_brief(brief)
         slug, _ = validate_topic(topic)
         owner_key, owner_disp = validate_agent(owner) if owner else ("", "")
@@ -3327,9 +3455,10 @@ class LocalStore:
         with self._tx(write=True) as conn:
             if not conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone():
                 raise UsageError(f"topic {slug!r} does not exist")
+            lv = self._task_level(conn, level, assigner_key, slug)
             task_id = self._insert_task(
                 conn, slug=slug, title=title, owner=(owner_key, owner_disp), assigner=(assigner_key, assigner_disp),
-                priority=prio, ack_due=ack_due, summary=summary, kind=kind, pr=pr, ts=ts, brief=brief,
+                priority=prio, ack_due=ack_due, summary=summary, kind=kind, pr=pr, ts=ts, brief=brief, level=lv,
             )
             task = self._task_dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone())
             over = self._over_limit(conn, slug, owner_key) if owner_key else None
@@ -3354,10 +3483,11 @@ class LocalStore:
         ack_minutes: float | None = 10.0,
         notify: bool = True,
         brief: dict[str, Any] | None = None,
+        level: Any = None,
     ) -> dict[str, Any]:
         """Change a task and record it. Giving a backlog task an owner assigns it: the ACK
         deadline starts and the owner is mailed. `pr=""` removes the PR link. `brief` sets the
-        given brief fields (an empty value removes one)."""
+        given brief fields (an empty value removes one). `level` (`L6`): see `add_task`."""
         brief = clean_brief(brief)
         ts = now_ts()
         actor_disp = validate_agent(actor)[1] if actor else "?"
@@ -3386,6 +3516,11 @@ class LocalStore:
                     changes.append(f"state {old['state']} -> {st}")
                     if st == "assigned":
                         new["ack_due_at"] = (ts + ack_minutes * 60.0) if ack_minutes and ack_minutes > 0 else None
+            if level is not None:
+                lv = self._task_level(conn, level, validate_agent(actor)[0] if actor else "", old["topic"])
+                if lv != old["level"]:
+                    new["level"] = lv
+                    changes.append(f"level {'L' + str(old['level']) if old['level'] is not None else '-'} -> L{lv}")
             if kind is not None:
                 k = kind.strip().lower()
                 if k not in VALID_TASK_KINDS:
