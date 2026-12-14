@@ -437,6 +437,7 @@ class Dispatcher:
             now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
             key_exact=spec["key_exact"], key_family=spec["key_family"], kind=spec.get("kind"), cores=spec["cores"],
             wall_s=round(wall_s, 3), exit=rc, state=state, peak_gib=round(peak_gib, 4), mean_gib=rec.get("mean_gib"),
+            peak_at_s=rec.get("peak_at_s"),
             started_at=sh.get("started_at"), series=series, tokens=self._tokens(spec), **_nfs_fields(rec),
         )
         self._store_run(line)

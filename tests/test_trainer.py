@@ -23,7 +23,7 @@ if HAVE_TORCH:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # a CPU build without NumPy warns on import
         import torch
-    from dasteam.train.model import ShardModel, Trainer
+    from dasteam.train.model import ShardModel, Trainer, memory_target
     from dasteam.train.serve import StoreFollower, TrainerLock, TrainerRunning, lock_path, serve
 
 NOW = 1_000_000.0
@@ -150,6 +150,23 @@ class TestTrainer(unittest.TestCase):
         self.assertEqual(trainer.model.params(), before)
         self.assertEqual(trainer.consume([replace(_run("build", rng), machine="moderato", start=NOW),
                                           replace(_run("build", rng), machine="allegro", start=0.0)]), 2)
+
+    def test_the_slot_of_the_peak_learns_at_least_the_peak(self) -> None:
+        run = replace(_run("test", random.Random(2)), interval_s=2.0, mem_gib=(1.0, 2.0, 1.0), cpu_cores=(1.0,) * 3)
+        self.assertEqual(memory_target(run, 3), [1.0, 2.0, 1.0])  # no peak known
+        self.assertEqual(memory_target(replace(run, peak_gib=5.0, peak_at_s=2.5), 3), [1.0, 5.0, 1.0])
+        self.assertEqual(memory_target(replace(run, peak_gib=5.0), 3), [1.0, 2.0, 5.0])  # when unknown: the last slot
+        self.assertEqual(memory_target(replace(run, peak_gib=5.0, peak_at_s=99.0), 3), [1.0, 2.0, 5.0])
+        self.assertEqual(memory_target(replace(run, peak_gib=1.5, peak_at_s=2.5), 3), [1.0, 2.0, 1.0])  # below the slot
+        # trained on runs whose peak exceeds every slot, the high quantile learns the peak
+        rng = random.Random(6)
+        trainer = Trainer(self.path, lr=1e-2, seed=0)
+        runs = [replace(_run("test", rng), peak_gib=8.0, peak_at_s=4.0) for _ in range(300)]
+        trainer.consume(runs)
+        with torch.no_grad():
+            y = trainer.model.forward_set([(TEST, None, 4.0)], "mac1")[0]
+        self.assertGreater(float(torch.expm1(y[1])), 4.0)  # memory at q_hi, near the 8 GiB peak
+        self.assertLess(float(torch.expm1(y[0])), 2.0)  # the median stays at the slot level, ~1 GiB
 
     def test_a_run_is_known_by_tokens_and_declared_profile_not_its_key(self) -> None:
         model = ShardModel(Dims())
