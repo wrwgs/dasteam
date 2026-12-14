@@ -653,14 +653,23 @@ def collect_cache(cache_dir: str | Path, max_idle_hours: float = DEFAULT_MAX_IDL
 def rewrite_prefix(value: str, old: str, new: str) -> str:
     """`value` with each occurrence of the path `old` that stands at path boundaries replaced by
     `new`: preceded by the start or a delimiter (blank, quote, `=`, `:`, ...), and followed by the
-    end, `/` or a delimiter. `/w/ws` is mapped in `/w/ws/a`, `X=/w/ws` and `a:/w/ws:b`, not in
-    `/w/ws2`, `/w/ws.old` or `/v/w/ws`."""
+    end, `/` or a delimiter, but not by `/..` (a path that may leave `old`). `/w/ws` is mapped in
+    `/w/ws/a`, `X=/w/ws` and `a:/w/ws:b`, not in `/w/ws2`, `/w/ws.old`, `/v/w/ws` or `/w/ws/../x`.
+    What is not mapped is found by `path_residue`."""
     old = os.path.normpath(old)
     if not old or old == os.sep:
         return value
     delims = re.escape(_PATH_DELIMS)
-    pat = re.compile(rf"(?<![^{delims}]){re.escape(old)}(?=$|/|[{delims}])")
+    pat = re.compile(rf"(?<![^{delims}]){re.escape(old)}(?!/\.\.(?:$|/|[{delims}]))(?=$|/|[{delims}])")
     return pat.sub(lambda _m: new, value)
+
+
+def path_residue(value: str, old: str) -> bool:
+    """Whether `value` still names a path in `old` whatever precedes it (`-I/w/ws/inc`,
+    `${X:-/w/ws}`, `@/w/ws/args`, `/w/ws/../x`): followed by the end, `/` or a character that
+    does not continue a file name."""
+    old = os.path.normpath(old)
+    return bool(old and old != os.sep and re.search(re.escape(old) + r"(?=$|/|[^A-Za-z0-9._-])", value))
 
 
 def mirror_env(env: dict[str, str], names: list[str], store: MirrorStore, job: str | None) -> dict[str, str]:

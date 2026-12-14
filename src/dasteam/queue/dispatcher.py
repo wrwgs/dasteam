@@ -35,6 +35,7 @@ from .graph import QueueGraph
 from .scheduler import (
     MEMORY_KILL_EXIT,
     TERMINAL_SHARD_STATES,
+    TREE_UNUSABLE_EXIT,
     Accounts,
     CandidateShard,
     History,
@@ -643,6 +644,9 @@ class Dispatcher:
             run_spec["tree"] = "host"
             run_spec["workspace"] = str(job["manifest"].get("workspace") or "")
             snapshot = (worker_state.get("trees") or {}).get(job["id"])
+            # Only an instance syncs the tree; a task needs the one its builds were built in.
+            run_spec["tree_sync"] = bool(cand.spec.get("instance_of"))
+            run_spec["snapshot"] = snapshot
 
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
@@ -1090,6 +1094,30 @@ class Dispatcher:
                             self._live_units.pop(key, None)
                             self._lost_since.pop(key, None)
                             self._preemptions.pop(key, None)
+                            continue
+
+                        if (rc == TREE_UNUSABLE_EXIT and sh.get("tree") == "host" and not spec.get("instance_of")
+                                and not (cancel_all or sid in cancel_shards)):
+                            # Its host tree could not be used: the instances that built it count as
+                            # failed (their output is lost to the job) and the shard waits again, so
+                            # it runs on the home build. Never a failure of the shard or the job.
+                            lost = [r for r in job["shards"] if r.get("instance_of") and r["state"] == "done"
+                                    and instance_host(r["shard_id"]) == wname]
+                            self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
+                                              attempt=att_n, instances=[r["shard_id"] for r in lost])
+                            for r in lost:
+                                r["state"] = "failed"
+                                r["exit_code"] = TREE_UNUSABLE_EXIT
+                                shard_updates.append({"shard_id": r["shard_id"], "state": "failed",
+                                                      "exit_code": TREE_UNUSABLE_EXIT})
+                            sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
+                            sh["ready_at"] = now
+                            shard_updates.append({
+                                "shard_id": sid, "state": sh["state"], "ready_at": now, "attempt_pid": None,
+                                "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
+                            })
+                            self._live_units.pop(key, None)
+                            self._lost_since.pop(key, None)
                             continue
 
                         is_queue_oom = (

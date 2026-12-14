@@ -18,10 +18,7 @@ from ..platform.containment import ContainmentBackend, apply_process_nice, backe
 from ..platform.metrics import NfsSampler, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
 from . import mirror
-from .scheduler import TIMEOUT_EXIT
-
-# Exit status of an attempt whose host tree could not be synced (EX_UNAVAILABLE).
-TREE_SYNC_EXIT = 69
+from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
 
 class RunSeries:
@@ -138,15 +135,25 @@ def run_gate(argv: list[str]) -> int:
 
     tree = spec.get("tree")
     if tree:
-        # A shard placed on a host tree: the worker's per-job copy of the workspace, synced by the
-        # job's first shard on this host (inside the attempt, so its time is the shard's).
-        try:
-            rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"))
-        except Exception as e:
-            print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
-            return TREE_SYNC_EXIT
-        print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {'reused' if rec['reused'] else 'synced'}",
-              flush=True)
+        # A shard placed on a host tree: the worker's per-job copy of the workspace. Only an instance
+        # syncs it (the job's first on this host, inside the attempt, so its time is the shard's);
+        # a task needs the tree its builds' instances built, with the snapshot it was placed on.
+        if tree.get("sync"):
+            try:
+                rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"))
+            except Exception as e:
+                print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
+                return TREE_UNUSABLE_EXIT
+            how = "reused" if rec["reused"] else "synced"
+        else:
+            rec = mirror.tree_record(tree["path"]) or {}
+            want = tree.get("snapshot")
+            if not os.path.isdir(tree["path"]) or not rec or (want and rec.get("snapshot") != want):
+                print(f"dasteam tree: {tree['path']} is not the tree its builds were built in "
+                      f"(snapshot {rec.get('snapshot')}, expected {want})", flush=True)
+                return TREE_UNUSABLE_EXIT
+            how = "used"
+        print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
 
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)

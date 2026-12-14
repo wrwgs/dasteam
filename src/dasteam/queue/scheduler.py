@@ -48,6 +48,9 @@ TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 INSTANCE_SEP = "@"
 MEMORY_KILL_EXIT = 3
 TIMEOUT_EXIT = 124
+# An attempt that could not use its host tree (the sync failed, the tree is gone, a path into the
+# workspace would survive the rewrite): EX_UNAVAILABLE.
+TREE_UNUSABLE_EXIT = 69
 # Queue cgroup reclaim rates that, together in one tick, count as reclaim thrash.
 THRASH_REFAULT_MIB_S = 40.0
 THRASH_SCAN_MIB_S = 100.0

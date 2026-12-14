@@ -11,6 +11,7 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import redirect_stdout
@@ -184,17 +185,22 @@ class TestPathRewrite(unittest.TestCase):
         ws, tree = "/w/ws", "/trees/j1/ws-abc"
         spec = {
             "cwd": "/w/ws/verex-ir",
-            "env": {"VEREX_ROOT": "/w/ws", "LEAN_PATH": "/w/ws/a/.lake:/w/ws2/b:/v/w/ws/c", "OTHER": "/w/ws.old"},
+            "env": {"VEREX_ROOT": "/w/ws", "LEAN_PATH": "/w/ws/a/.lake:/w/ws2/b", "OTHER": "/w/ws.old"},
             "cmd": ["lake", "build", "--dir=/w/ws/x", "/w/wsx", "'/w/ws/q'"],
         }
         out = rewrite_run_spec(spec, ws, tree)
         self.assertEqual(out["cwd"], f"{tree}/verex-ir")
-        self.assertEqual(out["env"], {"VEREX_ROOT": tree, "LEAN_PATH": f"{tree}/a/.lake:/w/ws2/b:/v/w/ws/c",
+        self.assertEqual(out["env"], {"VEREX_ROOT": tree, "LEAN_PATH": f"{tree}/a/.lake:/w/ws2/b",
                                       "OTHER": "/w/ws.old"})
         self.assertEqual(out["cmd"], ["lake", "build", f"--dir={tree}/x", "/w/wsx", f"'{tree}/q'"])
         s = rewrite_run_spec({"cwd": "/w/ws", "cmd": "cd /w/ws && VEREX_ROOT=/w/ws/ make -C /w/ws2"}, ws, tree)
         self.assertEqual(s["cmd"], f"cd {tree} && VEREX_ROOT={tree}/ make -C /w/ws2")
         self.assertEqual(spec["cwd"], "/w/ws/verex-ir")  # the dispatcher's spec is left as it was
+        # What the boundaries do not map is refused, also a path that merely ends in the workspace's
+        # (the safe side: the run then uses the home build)
+        for cmd in (["cc", "-I/w/ws/inc"], ["ls", "/v/w/ws/c"], ["ls", "/w/ws/../other"]):
+            with self.subTest(cmd=cmd), self.assertRaises(mirror.MirrorError):
+                rewrite_run_spec({"cwd": "/w/ws", "cmd": cmd}, ws, tree)
 
 
 # ------------------------------------------------------------------
@@ -443,6 +449,8 @@ class TestEndToEndHostTrees(TempDirCase):
         )
 
     def tearDown(self) -> None:
+        if self.worker._trash_thread is not None:
+            self.worker._trash_thread.join(30.0)
         self.worker._release_lock()
         self.disp._release_lock()
         self.store.close()
@@ -531,6 +539,30 @@ class TestEndToEndHostTrees(TempDirCase):
         self.assertEqual([(e["shard"], e["worker"], e["exit"]) for e in failed], [("B@mac2", "mac2", 5)])
 
 
+class TestWorkerTreeEnv(TempDirCase):
+    def test_tree_env_only_for_runs_in_a_host_tree(self) -> None:
+        cfg = load_config(home=self.tmp / "home")
+        store = LocalStore(cfg)
+        cache = {"LAKE_CACHE_DIR": "/vol/lake-cache", "LAKE_ARTIFACT_CACHE": "true"}
+        w = QueueWorker(store, cfg, name="mac2", queue_name="default", containment=PosixPgidBackend(),
+                        work_home=self.tmp / "wh", host_trees=self.tmp / "trees", mirror_root=str(self.tmp / "m"),
+                        tree_env=cache)
+        try:
+            spec = {"env": {"VEREX_ROOT": "/w/ws", "LAKE_CACHE_DIR": "/home/cache"}}
+            home = w.shard_env(spec, Path("/out"), in_tree=False)
+            self.assertEqual(home, {"VEREX_ROOT": "/w/ws", "LAKE_CACHE_DIR": "/home/cache", "QUEUE_OUT": "/out",
+                                    "VQ_OUT": "/out", "QUEUE_WORKER": "mac2"})
+            self.assertFalse(any(k.startswith("LAKE_") and k not in spec["env"] for k in home))
+            tree = w.shard_env(spec, Path("/out"), in_tree=True)
+            self.assertEqual({k: tree[k] for k in cache}, cache)  # the worker's value wins
+            with self.assertRaisesRegex(UsageError, "give --host-trees too"):
+                QueueWorker(store, cfg, name="mac3", containment=PosixPgidBackend(), work_home=self.tmp / "w3",
+                            tree_env=cache)
+        finally:
+            w._release_lock()
+            store.close()
+
+
 class TestWorkerTreeRemoval(TempDirCase):
     def test_trees_of_jobs_not_listed_go(self) -> None:
         cfg = load_config(home=self.tmp / "home")
@@ -546,7 +578,19 @@ class TestWorkerTreeRemoval(TempDirCase):
                 w.tick()  # a command without `tree_jobs` (an older dispatcher): nothing goes
                 self.assertEqual(sorted(p.name for p in trees.iterdir()), ["jA", "jB"])
                 store.set_queue_meta("default", worker_cmd_key("mac2"), {"t": 2.0, "run": {}, "tree_jobs": ["jA"]})
-                state = w.tick()
+                # The removal runs off the heartbeat: the tick returns while it is still blocked
+                release = threading.Event()
+                real_remove = mirror.remove_tree
+
+                def slow_remove(path):
+                    self.assertTrue(release.wait(10.0))
+                    real_remove(path)
+
+                with mock.patch.object(mirror, "remove_tree", slow_remove):
+                    state = w.tick()
+                    self.assertEqual([p.name for p in trees.iterdir() if not p.name.startswith(".trash-")], ["jA"])
+                    release.set()
+                    w._trash_thread.join(10.0)
             self.assertEqual([p.name for p in trees.iterdir()], ["jA"])
             self.assertEqual(state["host_trees"], str(trees))
             with self.assertRaisesRegex(UsageError, "needs a mirror store"):

@@ -32,7 +32,7 @@ from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
 from . import mirror
 from .queue_cpu import QueueCpuMeter
-from .scheduler import MEMORY_KILL_EXIT, memory_short, reclaim_thrashing
+from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, reclaim_thrashing
 
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
@@ -55,10 +55,23 @@ def worker_cmd_key(name: str) -> str:
 
 
 def rewrite_run_spec(spec: dict[str, Any], workspace: str, tree: str) -> dict[str, Any]:
-    """`spec` for a run in the host tree `tree`: the workspace prefix replaced by the tree's path
-    (at path boundaries, `mirror.rewrite_prefix`) in its `cwd`, its env values and its command."""
+    """`spec` for a run in the host tree `tree`: the workspace prefix, as given and as its real path,
+    replaced by the tree's path (at path boundaries, `mirror.rewrite_prefix`) in its `cwd`, its env
+    values and its command. A run that would still name a path in the workspace (`path_residue`)
+    is refused (`MirrorError`): in the tree it would read or write the workspace the home build is
+    building, so it runs on the home build instead."""
+    forms = [os.path.normpath(workspace)]
+    real = os.path.realpath(workspace)
+    if real not in forms:
+        forms.append(real)
+
     def rw(v: str) -> str:
-        return mirror.rewrite_prefix(v, workspace, tree)
+        for form in forms:
+            v = mirror.rewrite_prefix(v, form, tree)
+        left = next((f for f in forms if mirror.path_residue(v.replace(tree, ""), f)), None)
+        if left is not None:
+            raise mirror.MirrorError(f"{v!r} still names a path in the workspace {left}")
+        return v
 
     out = dict(spec)
     out["cwd"] = rw(str(spec.get("cwd") or ""))
@@ -100,6 +113,7 @@ class QueueWorker:
         host_trees: str | Path | None = None,
         mirror_root: str | None = None,
         cache_dirs: list[str] | None = None,
+        tree_env: dict[str, str] | None = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -130,8 +144,14 @@ class QueueWorker:
                 raise UsageError(f"--host-trees needs a mirror store (--mirror-root or ${mirror.ROOT_ENV})")
             self.host_trees.mkdir(parents=True, exist_ok=True)
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
+        # Environment for runs in a host tree only (a tool cache on the host-trees volume, which a
+        # run in the workspace over the network could not hard-link into); it wins over the run's.
+        self.tree_env = {str(k): str(v) for k, v in (tree_env or {}).items()}
+        if self.tree_env and self.host_trees is None:
+            raise UsageError("--tree-env is for runs in host trees: give --host-trees too")
         self._gc_thread: threading.Thread | None = None
         self._gc_at = 0.0
+        self._trash_thread: threading.Thread | None = None
 
         self.sampler = HostSampler()
         self.nfs_sampler = NfsSampler()
@@ -270,9 +290,19 @@ class QueueWorker:
                 self._done_tokens.add(token)
                 return
             tree_path = str(mirror.job_tree_path(self.host_trees, job_id, workspace))
-            spec = rewrite_run_spec(spec, workspace, tree_path)
+            try:
+                spec = rewrite_run_spec(spec, workspace, tree_path)
+            except mirror.MirrorError as e:
+                self._receipts[token] = {
+                    "token": token, "exit_code": TREE_UNUSABLE_EXIT, "timed_out": False, "unit_oom": False,
+                    "oom_killed": False, "wall_s": 0.01, "peak_gib": 0.0, "cpu_s": 0.0, "ended_at": now,
+                    "log_tail": f"queue worker {self.name}: cannot run on a host tree: {e}\n",
+                }
+                self._done_tokens.add(token)
+                return
             cwd = str(spec.get("cwd") or tree_path)
-            tree = {"root": self.mirror_root, "workspace": workspace, "path": tree_path, "job": job_id}
+            tree = {"root": self.mirror_root, "workspace": workspace, "path": tree_path, "job": job_id,
+                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot")}
         if tree is None and not Path(cwd).is_dir():
             self._receipts[token] = {
                 "token": token,
@@ -316,10 +346,7 @@ class QueueWorker:
             return
 
         unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=float(spec.get("cores", 1)))
-        shard_env = dict(spec.get("env") or {})
-        shard_env["QUEUE_OUT"] = str(out_dir)
-        shard_env["VQ_OUT"] = str(out_dir)
-        shard_env["QUEUE_WORKER"] = self.name
+        shard_env = self.shard_env(spec, out_dir, in_tree=tree is not None)
 
         token_payload = {
             "token": token,
@@ -386,6 +413,17 @@ class QueueWorker:
             "pgid": None,
             "tree_path": tree["path"] if tree is not None else None,
         }
+
+    def shard_env(self, spec: dict[str, Any], out_dir: Path, *, in_tree: bool) -> dict[str, str]:
+        """The environment a run gets on top of the worker's: the run spec's, its output directory
+        and this worker's name, and for a run in a host tree the worker's `tree_env`."""
+        env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+        if in_tree:
+            env.update(self.tree_env)
+        env["QUEUE_OUT"] = str(out_dir)
+        env["VQ_OUT"] = str(out_dir)
+        env["QUEUE_WORKER"] = self.name
+        return env
 
     def _kill_unit_entry(self, entry: dict[str, Any], *, grace_s: float | None = None) -> None:
         unit = entry["unit"]
@@ -823,10 +861,30 @@ class QueueWorker:
         for d in sorted(self.host_trees.iterdir()):
             if d.name in keep or d.name.startswith(".") or not d.is_dir() or d.is_symlink():
                 continue
-            try:
-                mirror.remove_tree(d)
+            try:  # gone under its name at once; removed off the heartbeat (a built tree is large)
+                os.rename(d, self.host_trees / f".trash-{d.name}-{os.urandom(4).hex()}")
             except OSError as e:
                 print(f"queue worker {self.name}: cannot remove host tree {d}: {e}", file=sys.stderr, flush=True)
+        self._empty_trash()
+
+    def _empty_trash(self) -> None:
+        """Remove the host trees put aside (`.trash-*`) in a background thread."""
+        assert self.host_trees is not None
+        if self._trash_thread is not None and self._trash_thread.is_alive():
+            return
+        trash = sorted(self.host_trees.glob(".trash-*"))
+        if not trash:
+            return
+
+        def _remove() -> None:
+            for d in trash:
+                try:
+                    mirror.remove_tree(d)
+                except OSError as e:
+                    print(f"queue worker {self.name}: cannot remove host tree {d}: {e}", file=sys.stderr, flush=True)
+
+        self._trash_thread = threading.Thread(target=_remove, name=f"worker-trash-{self.name}", daemon=True)
+        self._trash_thread.start()
 
     def _tree_snapshots(self) -> dict[str, str]:
         """The snapshot of each job's synced host tree, by job id (for the dispatcher's `start` events)."""

@@ -33,6 +33,17 @@ from .scheduler import MEMORY_KILL_EXIT, History, effective_prio, extract_error_
 from .worker import WORKER_STALE_S, QueueWorker
 
 
+def _parse_tree_env(items: list[str]) -> dict[str, str]:
+    """`--tree-env NAME=VALUE` options as a mapping."""
+    out: dict[str, str] = {}
+    for item in items:
+        name, sep, value = item.partition("=")
+        if not sep or not name.strip():
+            raise UsageError(f"--tree-env takes NAME=VALUE, not {item!r}")
+        out[name.strip()] = value
+    return out
+
+
 class StrictQueueParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         print(f"queue: {message}", file=sys.stderr)
@@ -771,6 +782,8 @@ def build_parser() -> StrictQueueParser:
                      help="with --host-trees: the mirror store (default: $DASTEAM_MIRROR_ROOT)")
     pwk.add_argument("--cache-dir", dest="cache_dirs", action="append", default=[], metavar="DIR",
                      help="with --host-trees: an artifact cache on that volume, collected hourly (repeatable)")
+    pwk.add_argument("--tree-env", dest="tree_env", action="append", default=[], metavar="NAME=VALUE",
+                     help="with --host-trees: an environment variable set only for runs in a host tree (repeatable)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
 
@@ -1150,6 +1163,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 host_trees=args.host_trees,
                 mirror_root=args.mirror_root,
                 cache_dirs=args.cache_dirs,
+                tree_env=_parse_tree_env(args.tree_env),
             )
             try:
                 return wk.serve(interval_s=args.interval, once=args.once)
