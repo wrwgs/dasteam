@@ -63,7 +63,7 @@ When the queue holds more waiting work than it can start soon, `queue submit` an
 |---|---|---|
 | A submit returns `queue busy` (exit 76), or `queue wait` does for a high job denied while busy | Set your status to "waiting on queue room". Switch to work without builds: reading, design, review, writing code you do not build. Keep your `msg wait` listener | Resubmitting before the mail; a loop or `sleep`; running the build or test in your shell instead; `--prio high` to get past it |
 | The `queue_room` mail arrives | Submit the refused job once, together with anything else you held back, as one manifest | Submitting held-back items one after the other |
-| You have no source work left | Report to whoever assigned the work and wait on `msg wait` | Heavy work outside `queue` (`dasteam load` does not make it right) |
+| You have no source work left | Report to whoever assigned the work and wait on `msg wait --status "..."` | Heavy work outside `queue` (`dasteam load` does not make it right) |
 
 ## Results and waiting
 A job's result is mailed to its submitter: a failure at once, successes together when your last job in the queue ends (at most 5 minutes later). So keep your `msg wait` listener and do other work.

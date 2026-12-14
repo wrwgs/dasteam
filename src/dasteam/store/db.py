@@ -37,7 +37,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 23
+SCHEMA_VERSION = 24
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -261,6 +261,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     standby_free    INTEGER,
     standby_at      REAL,
     standby_by      TEXT,
+    -- The total the member's last declaration implies: its spare capacity then plus its live
+    -- sub-agents then; a sub-agent that ends returns its slot up to it (`_follow_subagents`).
+    slot_limit      INTEGER,
     -- Its CLI's transcript (recorded at each turn end), and the failure the monitor found its
     -- session stopped on there: a fixed label, the reset time when known, when it happened.
     transcript_path TEXT,
@@ -601,7 +604,8 @@ class LocalStore:
         for older rows); version 21 adds `jobs.busy_admission` (a job admitted, or refused after a
         denial, while the queue was busy) and the `queue_room_waiters` table (created by the schema
         script); version 22 adds the `listener_waiters` table (created by the schema script); version 23
-        adds `stop_hook_state.gave_up_ids` (the unread mail a Stop-hook give-up was about).
+        adds `stop_hook_state.gave_up_ids` (the unread mail a Stop-hook give-up was about); version 24
+        adds `sessions.slot_limit` (the total a member's last capacity declaration implies).
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -647,6 +651,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN down_at REAL")
             if "parent_session" not in scols:  # version 19
                 conn.execute("ALTER TABLE sessions ADD COLUMN parent_session TEXT")
+            if "slot_limit" not in scols:  # version 24
+                conn.execute("ALTER TABLE sessions ADD COLUMN slot_limit INTEGER")
             acols = {r[1] for r in conn.execute("PRAGMA table_info(alerts)").fetchall()}
             if "dismissed_at" not in acols:
                 conn.execute("ALTER TABLE alerts ADD COLUMN dismissed_at REAL")
@@ -810,6 +816,11 @@ class LocalStore:
                     f"session {session_id} is already registered as {existing['agent_disp']}; run `msg leave` first"
                 )
 
+            # A sub-agent new to the roster takes a slot of its parent (`_follow_subagents`); a
+            # re-join, or a join that replaces its own earlier session, does not.
+            new_subagent = parent_agent is not None and not conn.execute(
+                "SELECT 1 FROM sessions WHERE agent = ? AND state = 'active' LIMIT 1", (agent_key,)).fetchone()
+
             # The write transaction transfers ownership before any other join or
             # listener can observe it. Keep name-owned work and mail cursors.
             old = conn.execute(
@@ -884,6 +895,8 @@ class LocalStore:
             if status:
                 self._record_status(conn, session_id=session_id, agent_key=agent_key, agent_disp=agent_disp,
                                     topics_json=json.dumps(merged_topics), status=flatten_one_line(status), ts=ts)
+            if new_subagent:
+                self._follow_subagents(conn, parent_agent, 1)
 
             # Initialize cursors for each joined topic
             for slug in canon_topics:
@@ -924,6 +937,7 @@ class LocalStore:
         agent: str | None = None,
         done_status: str | None = None,
         tasks: str | None = None,
+        notify_parent: bool = True,
     ) -> dict[str, Any]:
         """Leave a session. A sub-agent's session is deleted; a member's ends (see `_finish`):
         `done_status` retires it (state `done`), else it is left (state `retired`) for a restart.
@@ -931,8 +945,10 @@ class LocalStore:
 
         Open tasks: a member retires only once it owns none, its sub-agents' included, unless
         `tasks` hands them all on: `backlog`, or the name of a member of their teams (mailed the
-        list, once per team). A sub-agent's go to its parent unless `tasks` says otherwise. The
-        result's `tasks` lists the tasks moved and `tasks_to` where (None: the backlog)."""
+        list, once per team). A sub-agent's go to its parent unless `tasks` says otherwise, named
+        in one passive notice to the parent (`_hand_to_parent`; `notify_parent=False`: the caller
+        tells the parent itself, as the monitor does). The result's `tasks` lists the tasks moved
+        and `tasks_to` where (None: the backlog)."""
         ts = now_ts()
         state = "done" if done_status is not None else "retired"
         status_str = f"[DONE] {flatten_one_line(done_status)}" if done_status is not None else ""
@@ -975,7 +991,8 @@ class LocalStore:
                     raise UsageError(self._tasks_refusal(agent_disp, agent_key, open_rows))
             if sub:
                 moved += self._drop_sessions(conn, "session_id = ?" if session_id else "agent = ?",
-                                             (session_id or agent_key,), status=status_str or "[LEFT]", ts=ts)
+                                             (session_id or agent_key,), status=status_str or "[LEFT]", ts=ts,
+                                             notify=notify_parent)
             else:
                 for row in rows:
                     self._finish(conn, row, state=state, status=status_str, ts=ts)
@@ -1103,7 +1120,7 @@ class LocalStore:
         and Stop-hook state go, and its open alerts about being absent or idle resolve. Retiring
         also removes the PR watches of the member and its sub-agents: nobody reads their mail any
         more. A plain leave keeps them for the session that rejoins (a restart)."""
-        LocalStore._drop_sessions(conn, "parent_agent = ?", (row["agent"],), status="[LEFT]", ts=ts)
+        LocalStore._drop_sessions(conn, "parent_agent = ?", (row["agent"],), status="[LEFT]", ts=ts, notify=False)
         conn.execute(
             """
             UPDATE sessions
@@ -1163,8 +1180,7 @@ class LocalStore:
                 if open_rows and not sub:
                     raise UsageError(self._tasks_refusal(row["agent_disp"], row["agent"], open_rows))
                 if sub:
-                    self._hand_on(conn, open_rows, to=(row["parent_agent"], row["agent_disp"].split(".", 1)[0]),
-                                  actor=row["agent_disp"], reason=f"{row['agent_disp']} retired", ts=ts, reset=False)
+                    self._hand_to_parent(conn, row, open_rows, why="retired", ts=ts)
                 else:
                     self._finish(conn, row, state="done", status=status, ts=ts)
                     conn.execute("UPDATE sessions SET last_turn_at = CASE WHEN ? THEN ? ELSE last_turn_at END WHERE session_id = ?",
@@ -1182,36 +1198,97 @@ class LocalStore:
             )
             self._record_status(conn, session_id=row["session_id"], agent_key=row["agent"], agent_disp=row["agent_disp"],
                                 topics_json=row["topics_json"], status=status, ts=ts, free=free)
+            if row["parent_agent"] is not None and (row["state"] == "active") != (state == "active"):
+                # A sub-agent's finish returns its slot; a finished one that speaks again takes one.
+                self._follow_subagents(conn, row["parent_agent"], 1 if state == "active" else -1)
         return state, len(rows)
 
     @staticmethod
+    def _hand_to_parent(
+        conn: sqlite3.Connection, sub: sqlite3.Row, rows: list[sqlite3.Row], *, why: str, ts: float, notify: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Sub-agent `sub` ended (`why`: retired or left): its open tasks `rows` go to its parent,
+        each with an event, and with `notify` the parent gets one passive notice (fyi: it wakes no
+        one) naming them, so it closes what is finished and its WIP count stays true. Returns the
+        tasks moved."""
+        parent = (sub["parent_agent"], sub["agent_disp"].split(".", 1)[0])
+        moved = LocalStore._hand_on(conn, rows, to=parent, actor=sub["agent_disp"],
+                                    reason=f"{sub['agent_disp']} {why}", ts=ts, reset=False)
+        if moved and notify:
+            prow = conn.execute(
+                "SELECT agent_disp, topics_json FROM sessions WHERE agent = ? AND parent_agent IS NULL "
+                "ORDER BY state = 'active' DESC, heartbeat_at DESC LIMIT 1", (parent[0],),
+            ).fetchone()
+            joined = json.loads(prow["topics_json"] or "[]") if prow else []
+            teams = [t["topic"] for t in moved]
+            topic = next((t for t in teams if t in joined), teams[0])
+            several = len(set(teams)) > 1
+            n = len(moved)
+            lines = [f"{sub['agent_disp']} {why}: {n} open task{'s' if n != 1 else ''} now yours. Close each that is "
+                     f"finished (`msg task update <id> --state done`), or take it on or hand it on."]
+            lines += [f"- #{t['id']} [{t['state']} {t['priority']}] {t['title']}" + (f" ({t['topic']})" if several else "")
+                      for t in moved]
+            LocalStore._post_notice(conn, topic=topic, sender=sub["agent_disp"],
+                                    to=(parent[0], prow["agent_disp"] if prow else parent[1]), kind="handover",
+                                    subject=f"{n} open task{'s' if n != 1 else ''} of {sub['agent_disp']} {'are' if n != 1 else 'is'} yours",
+                                    body="\n".join(lines), ts=ts)
+        return moved
+
+    @staticmethod
+    def _post_notice(
+        conn: sqlite3.Connection, *, topic: str, sender: str, to: tuple[str, str], kind: str, subject: str, body: str,
+        ts: float,
+    ) -> int:
+        """Record a passive notice (priority fyi: it wakes no one) from `sender` to one member `to`
+        (key, display name) in team `topic`, inside the transaction of the change it reports, so the
+        change and its notice commit together. Returns the message id."""
+        sender_key, sender_disp = validate_agent(sender)
+        seq = conn.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE topic = ?", (topic,)).fetchone()[0]
+        cur = conn.execute(
+            "INSERT INTO messages(topic, seq, sender, sender_disp, kind, priority, subject, body, reply_to, thread_id, "
+            "task_id, job_id, broadcast, created_at, origin_topic) "
+            "VALUES (?, ?, ?, ?, ?, 'fyi', ?, ?, NULL, 0, NULL, NULL, 0, ?, NULL)",
+            (topic, seq, sender_key, sender_disp, validate_kind(kind), flatten_one_line(subject), body.rstrip(), ts),
+        )
+        msg_id = int(cur.lastrowid)
+        conn.execute("UPDATE messages SET thread_id = ? WHERE id = ?", (msg_id, msg_id))
+        conn.execute(
+            "INSERT INTO message_recipients(message_id, recipient, recipient_disp, delivery) VALUES (?, ?, ?, 'to')",
+            (msg_id, to[0], to[1]),
+        )
+        return msg_id
+
+    @staticmethod
     def _drop_sessions(
-        conn: sqlite3.Connection, where: str, params: tuple[Any, ...], *, status: str, ts: float,
+        conn: sqlite3.Connection, where: str, params: tuple[Any, ...], *, status: str, ts: float, notify: bool,
     ) -> list[dict[str, Any]]:
         """Delete sub-agent sessions matching `where` with their listeners and hook state, record
-        their end (`status`) and give their open tasks to their parent. Returns the tasks moved.
+        their end (`status`) and give their open tasks to their parent (`_hand_to_parent`; with
+        `notify`, named in a passive notice to it). Returns the tasks moved.
 
         Messages and read cursors stay, so history keeps its sender and a reused name
         resumes where it left off.
         """
         rows = conn.execute(
-            f"SELECT session_id, agent, agent_disp, parent_agent, topics_json FROM sessions "
+            f"SELECT session_id, agent, agent_disp, parent_agent, topics_json, state FROM sessions "
             f"WHERE parent_agent IS NOT NULL AND {where}", params
         ).fetchall()
         moved: list[dict[str, Any]] = []
+        ended: dict[str, int] = {}  # parent -> its live sub-agents that end here
         for r in rows:
+            if r["state"] == "active":
+                ended[r["parent_agent"]] = ended.get(r["parent_agent"], 0) + 1
             LocalStore._record_status(conn, session_id=r["session_id"], agent_key=r["agent"], agent_disp=r["agent_disp"],
                                       topics_json=r["topics_json"], status=status, ts=ts)
             why = "retired" if status.upper().startswith("[DONE]") else "left"
-            moved += LocalStore._hand_on(
-                conn, LocalStore._open_tasks(conn, r["agent"], subagents=False),
-                to=(r["parent_agent"], r["agent_disp"].split(".", 1)[0]), actor=r["agent_disp"],
-                reason=f"{r['agent_disp']} {why}", ts=ts, reset=False,
-            )
+            moved += LocalStore._hand_to_parent(conn, r, LocalStore._open_tasks(conn, r["agent"], subagents=False),
+                                                why=why, ts=ts, notify=notify)
             conn.execute("DELETE FROM listeners WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
             conn.execute("DELETE FROM listener_waiters WHERE session_id = ? OR agent = ?", (r["session_id"], r["agent"]))
             conn.execute("DELETE FROM stop_hook_state WHERE session_id = ?", (r["session_id"],))
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (r["session_id"],))
+        for parent, n in ended.items():
+            LocalStore._follow_subagents(conn, parent, -n)
         return moved
 
     @staticmethod
@@ -1336,26 +1413,98 @@ class LocalStore:
             standby = self._apply_free(conn, agent_key=agent_key, session_id=sid, free=free, ts=ts)
         return {"agent": agent_disp, "free": free, "standby": standby}
 
+    # A new spare capacity `free`, and the standby rule with it: a manager's standby (`set_standby`)
+    # holds while the member has no more capacity than when it was given; it ends when the member
+    # has more, or none. Its seven parameters are all the new capacity (`_set_free_params`).
+    _SET_FREE_SQL = (
+        "free_slots = ?, "
+        "standby_at = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_at END, "
+        "standby_by = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_by END, "
+        "standby_free = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_free END"
+    )
+
+    @staticmethod
+    def _set_free_params(free: int) -> tuple[int, ...]:
+        return (free,) * 7
+
     @staticmethod
     def _apply_free(conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, free: int, ts: float) -> bool:
-        """Record that the member could take `free` more work items now. A manager's standby
-        (`set_standby`) holds while the member has no more capacity than when it was given; it
-        ends when the member has more, or none. Returns whether the member is still on standby."""
+        """Record that the member could take `free` more work items now, with the standby rule
+        (`_SET_FREE_SQL`). The declaration also fixes the member's slot limit: `free` plus its
+        live sub-agents now, which sub-agents that end return their slots up to
+        (`_follow_subagents`). Returns whether the member is still on standby."""
         where, params = ("session_id = ?", (session_id,)) if session_id else ("agent = ? AND state = 'active'", (agent_key,))
+        live = LocalStore._live_subagents(conn, agent_key)
         conn.execute(
-            f"""
-            UPDATE sessions
-            SET free_slots = ?, free_at = ?,
-                standby_at = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_at END,
-                standby_by = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_by END,
-                standby_free = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_free END
-            WHERE parent_agent IS NULL AND {where}
-            """,
-            (free, ts, free, free, free, free, free, free, *params),
+            f"UPDATE sessions SET {LocalStore._SET_FREE_SQL}, free_at = ?, slot_limit = ? "
+            f"WHERE parent_agent IS NULL AND {where}",
+            (*LocalStore._set_free_params(free), ts, free + live, *params),
         )
         row = conn.execute(f"SELECT MAX(standby_at IS NOT NULL) FROM sessions WHERE parent_agent IS NULL AND {where}",
                            params).fetchone()
         return bool(row and row[0])
+
+    @staticmethod
+    def _live_subagents(conn: sqlite3.Connection, parent_key: str) -> int:
+        """How many sub-agents (`<parent>.<name>`) of member `parent_key` are registered and active:
+        a range of the `(agent, state)` index."""
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE agent > ? AND agent < ? AND state = 'active'",
+            (parent_key + ".", parent_key + "/"),
+        ).fetchone()[0])
+
+    @staticmethod
+    def _wip_room(conn: sqlite3.Connection, agent_key: str, topics: list[str]) -> int | None:
+        """How many more tasks member `agent_key` may work on before its work-in-progress limit
+        (`set_wip_limit`) in the tightest of its teams `topics` that has one; None: no limit."""
+        room: int | None = None
+        for topic in topics:
+            row = conn.execute("SELECT wip_limit FROM wip_limits WHERE topic = ? AND agent = ?",
+                               (topic, agent_key)).fetchone()
+            if row:
+                left = max(0, int(row["wip_limit"]) - LocalStore._task_count(conn, topic, agent_key, WIP_STATES))
+                room = left if room is None else min(room, left)
+        return room
+
+    @staticmethod
+    def _follow_subagents(conn: sqlite3.Connection, parent_key: str, delta: int) -> None:
+        """Member `parent_key` has `delta` more live sub-agents (fewer when negative): its spare
+        capacity follows. A sub-agent that joins takes a slot (not below 0); one that ends (retires,
+        leaves, removed by its hook or the monitor) returns its slot, capped by the slot limit of the
+        member's last declaration less the sub-agents still live, and by the room its WIP limit
+        leaves where one is set; a return never lowers the count. A member that never declared
+        counts its state before the first change as its declaration. The standby rule holds as for
+        a declaration, so a returned slot is the monitor's spare capacity again (`member_capacity`).
+        Managers and architects declare no capacity: theirs does not change."""
+        if not delta:
+            return
+        rows = conn.execute(
+            "SELECT session_id, role, topics_json, free_slots, slot_limit FROM sessions "
+            "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL", (parent_key,),
+        ).fetchall()
+        if not rows:
+            return
+        live = LocalStore._live_subagents(conn, parent_key)
+        for row in rows:
+            if (row["role"] or "member") in STAFFING_ROLES:
+                continue
+            free = int(row["free_slots"] or 0)
+            limit = int(row["slot_limit"]) if row["slot_limit"] is not None else free + live - delta
+            if delta > 0:
+                new = max(0, free - delta)
+            else:
+                cap = limit - live
+                room = LocalStore._wip_room(conn, parent_key, json.loads(row["topics_json"] or "[]"))
+                if room is not None:
+                    cap = min(cap, room)
+                new = max(free, min(free - delta, cap))
+            if new == free:  # the count stands, and with it any standby
+                conn.execute("UPDATE sessions SET slot_limit = ? WHERE session_id = ?", (limit, row["session_id"]))
+                continue
+            conn.execute(
+                f"UPDATE sessions SET {LocalStore._SET_FREE_SQL}, slot_limit = ? WHERE session_id = ?",
+                (*LocalStore._set_free_params(new), limit, row["session_id"]),
+            )
 
     @staticmethod
     def _reset_capacity(conn: sqlite3.Connection, agent_key: str, ts: float) -> None:

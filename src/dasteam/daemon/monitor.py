@@ -427,7 +427,7 @@ class TeamMonitor:
                     continue
                 if float(sub["age_s"]) < self.subagent_idle_s or sub["agent_key"] in active_who:
                     continue
-                moved = self.store.leave_session(agent=sub["agent"]).get("tasks") or []
+                moved = self.store.leave_session(agent=sub["agent"], notify_parent=False).get("tasks") or []  # told below
                 parent = str(sub["agent"]).split(".", 1)[0]
                 parent_row = tops.get(parent.lower())
                 topic = ((parent_row or {}).get("topics") or sub["topics"] or [None])[0]

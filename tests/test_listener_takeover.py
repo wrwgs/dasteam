@@ -167,7 +167,7 @@ class TestQueuedWait(ListenerCase):
         err = io.StringIO()
         with redirect_stderr(err):
             rc = run_cli(["--home", str(self.home), "--as", "Worker", "--session", "s-1", "--topic", "t",
-                          "wait", "--slice", "0.3", "--free", "0"])
+                          "wait", "--slice", "0.3", "--status", "waiting on CI", "--free", "0"])
         self.assertEqual(rc, EX_TEMPFAIL)
         lines = err.getvalue().splitlines()
         self.assertEqual(lines[0], f"msg wait: listener pid {os.getpid()} is live; this one takes over when it ends")
