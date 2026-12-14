@@ -1,6 +1,7 @@
 """One host per job (#2555), through the dispatcher's real ticks with a fake remote worker that
-has host trees: a job is placed at its first start, on the host with the most free cores less
-the work placed there (a tie goes to the dispatcher host), and all its shards run there; a job
+has host trees: a job is placed the first tick it may start a shard, on the host with the most
+free cores less the work placed there (a tie goes to the dispatcher host), whether or not that
+host admits the shard in that tick (#2583), and all its shards run there; a job
 with a build outside the workspace or an exclusive shard is placed home; a test-only job may go
 to the worker (in the shared workspace) unless `test_only_home`; the placement survives a
 dispatcher restart; a job whose worker is lost moves home, its done builds run again there and
@@ -32,9 +33,9 @@ QUEUE = "default"
 PASS = [sys.executable, "-c", "pass"]
 
 
-def _metrics(headroom_gib: float = 38.0) -> HostMetrics:
+def _metrics(headroom_gib: float = 38.0, busy_pct: float = 5.0) -> HostMetrics:
     return HostMetrics(
-        cores_total=16, cores_effective=16.0, cpu_busy_pct=5.0, cpu_idle_pct=95.0,
+        cores_total=16, cores_effective=16.0, cpu_busy_pct=busy_pct, cpu_idle_pct=100.0 - busy_pct,
         runq=1, mem_total_gib=64.0, mem_avail_gib=40.0, mem_used_gib=24.0, swap_total_gib=0.0,
         swap_used_gib=0.0, swap_out_mib_s=0.0, pressure_level="normal", boot_id="test-boot",
         is_container=False, mem_slab_gib=0.0, mem_headroom_gib=headroom_gib,
@@ -96,10 +97,13 @@ class FakeTreeWorker:
 
 
 class _Case(unittest.TestCase):
-    """A dispatcher (its host limited to `local_cores`) and the worker mac2 (`mac2_cores`)."""
+    """A dispatcher (its host limited to `local_cores`, of 16 cores `local_busy_pct` busy beside
+    the queue) and the worker mac2 (`mac2_cores`)."""
 
-    local_cores = 2.0
+    local_cores: float | None = 2.0
+    local_busy_pct = 5.0
     mac2_cores = 8.0
+    headroom_gib = 38.0  # the dispatcher host's memory headroom in the next ticks
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -119,9 +123,12 @@ class _Case(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def submit(self, job_id: str, shards: list[dict]) -> None:
+    def submit(self, job_id: str, shards: list[dict], *, cores_budget: int | None = None) -> None:
+        """`cores_budget`: the submitting host's, to which the declared cores are clamped (else
+        the dispatcher host's `local_cores`)."""
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
-                                        queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+                                        queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False,
+                                        cores_budget=cores_budget)
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
                               label=job_id, manifest=manifest)
 
@@ -139,7 +146,8 @@ class _Case(unittest.TestCase):
             while not self.local_settled(job_id):
                 self.assertLess(time.time(), deadline, "a local shard did not end")
                 time.sleep(0.02)
-            with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()):
+            sample = _metrics(self.headroom_gib, self.local_busy_pct)
+            with mock.patch.object(self.disp.sampler, "sample", return_value=sample):
                 self.disp.tick()
             if worker:
                 self.worker.tick()
@@ -292,6 +300,89 @@ class TestTie(_Case):
         self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
         [placed] = self.events("job_placed")
         self.assertEqual(placed["scores"], {"mac2": 8.0, self.cfg.queue_local_name: 8.0})
+
+    def test_a_tie_goes_home_even_when_home_admits_nothing_yet(self) -> None:
+        """Both hosts have 8 free cores; the dispatcher host has 0.6 GiB of memory room (less than
+        the 1 GiB an empty host needs), so it admits no shard this tick, while mac2 would. The tie
+        still goes home, where B waits on memory; once room frees there, the job runs home."""
+        self.headroom_gib = 1.6
+        self.submit("j", BUILD_JOB)
+        job = self.ticks("j", 1)
+        self.assertEqual((job["host"], self.rows(job)["B"]["state"], self.rows(job)["B"]["blocked_why"]),
+                         (LOCAL_HOST, "ready", "mem"))
+        [placed] = self.events("job_placed")
+        self.assertEqual((placed["host"], placed["scores"]),
+                         (self.cfg.queue_local_name, {"mac2": 8.0, self.cfg.queue_local_name: 8.0}))
+        self.headroom_gib = 38.0
+        job = self.ticks("j")
+        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
+
+
+class TestBestScoreWaits(_Case):
+    """The job of #48618 (1214-212615-b4d9): its host by score has fewer free cores than its first
+    shard needs; the dispatcher host, empty, would admit it now. The dispatcher host has 2 free
+    cores (14 of its 16 busy beside the queue; no core limit, so shards are submitted from a
+    host of 16 cores); filler F (3 cores) runs on mac2 for three of mac2's ticks, which leaves
+    mac2 5 free cores."""
+
+    local_cores = None
+    local_busy_pct = 87.5
+
+    def start_filler(self) -> None:
+        self.worker.script = {"F": [(3, {})]}
+        self.submit("f", [{"id": "F", "cmd": PASS, "cores": 3, "expected_s": 30}], cores_budget=16)
+        f = self.ticks("f", 1)
+        self.assertEqual((f["host"], self.rows(f)["F"]["state"], self.worker.started), ("mac2", "running", ["F"]))
+
+    def place_waiting(self, cores: int) -> None:
+        """J, a build of `cores` cores and two tasks after it, is placed on mac2 and B waits there
+        on CPU; when F has ended, B starts on mac2, and the whole job runs there."""
+        self.submit("j", [dict(BUILD_JOB[0], cores=cores), *BUILD_JOB[1:]], cores_budget=16)
+        job = self.ticks("j", 1)
+        self.assertEqual((job["host"], self.rows(job)["B"]["state"], self.rows(job)["B"]["blocked_why"]),
+                         ("mac2", "ready", "cpu"))
+        placed = self.events("job_placed")[-1]
+        self.assertEqual((placed["job"], placed["host"], placed["scores"]),
+                         ("j", "mac2", {"mac2": 5.0, self.cfg.queue_local_name: 2.0}))
+        job = self.ticks("j")
+        self.assertEqual((job["state"], job["host"]), ("done", "mac2"))
+        self.assertEqual(self.worker.started, ["F", "B", "T1", "T2"])
+        for sid, r in self.rows(job).items():
+            self.assertTrue(self.on_mac2(r), sid)
+        # B starts in the tick that sees F end (or later), not before
+        b_start = next(e for e in self.events("start") if e.get("shard") == "B")
+        self.assertGreaterEqual(b_start["t"], next(e for e in self.events("end") if e.get("shard") == "F")["t"])
+
+    def test_the_best_score_host_takes_the_job_and_starts_it_when_room_frees(self) -> None:
+        """B needs 6 cores: more than mac2's 5 free, within its budget of 8."""
+        self.start_filler()
+        self.place_waiting(6)
+
+    def test_a_job_placed_on_a_worker_that_goes_away_before_any_start_moves_home(self) -> None:
+        """J is placed on mac2 and B waits there; then mac2 goes away (its state ages past the
+        stale limit) before anything of J has started. The next tick moves J home by the lost-host
+        rule (`job_moved`, nothing to rebuild), and the whole job runs here."""
+        self.start_filler()
+        self.submit("j", [dict(BUILD_JOB[0], cores=6), *BUILD_JOB[1:]], cores_budget=16)
+        job = self.ticks("j", 1)
+        self.assertEqual((job["host"], self.rows(job)["B"]["state"]), ("mac2", "ready"))
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE queue_meta SET updated_at = ? WHERE queue_name = ? AND key = ?",
+                         (now_ts() - (WORKER_STALE_S + 10.0), QUEUE, worker_state_key("mac2")))
+        job = self.ticks("j", worker=False)
+        self.assertEqual((job["state"], job["host"]), ("done", LOCAL_HOST))
+        for sid, r in self.rows(job).items():
+            self.assertEqual((self.on_mac2(r), r["tree"], r["attempts"]), (False, "home", 1), sid)
+        self.assertEqual(self.worker.started, ["F"])
+        [moved] = [e for e in self.events("job_moved") if e["job"] == "j"]  # the filler's job moves too
+        self.assertEqual((moved["host_from"], moved["host"], moved["why"], moved["rebuilt"]),
+                         ("mac2", self.cfg.queue_local_name, "worker offline", []))
+
+    def test_a_need_above_the_hosts_whole_budget_still_starts_there(self) -> None:
+        """B needs 12 cores, more than mac2's whole budget of 8: it starts on mac2 once nothing
+        runs there, as admission admits any need on an empty host."""
+        self.start_filler()
+        self.place_waiting(12)
 
 
 class TestLostWorker(_Case):
