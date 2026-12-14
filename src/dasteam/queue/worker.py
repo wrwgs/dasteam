@@ -115,7 +115,10 @@ class QueueWorker:
         cache_dirs: list[str] | None = None,
         cache_cap_gib: float = cache_prune.DEFAULT_CAP_GIB,
         tree_env: dict[str, str] | None = None,
+        host_cgroups: bool = False,
     ) -> None:
+        """`host_cgroups` (`queue worker --host-cgroups`): this worker owns its host's queue
+        cgroups, as `[local] host_cgroups` in its home's config says (either suffices)."""
         self.store = store
         self.config = config
         self.name = validate_worker_name(name or socket.gethostname())
@@ -125,7 +128,7 @@ class QueueWorker:
             raise UsageError("worker must accept at least one shard kind (e.g. task)")
         self.qcfg: QueueConfig = qcfg_override or config.queue_config(queue_name)
         self.containment = containment or select_containment_backend(
-            prefer_cgroup=config.local.host_cgroups,
+            prefer_cgroup=host_cgroups or config.local.host_cgroups,
             queue=f"{queue_name}-w-{self.name}",
             mem_limit_gib=self.qcfg.mem_limit_gib,
             mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
@@ -971,6 +974,7 @@ class QueueWorker:
 
     def serve(self, *, interval_s: float = 2.0, once: bool = False) -> int:
         self._acquire_lock()
+        print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
         self._rehydrate_existing()
         if not once:
             self._start_sse_watcher()
