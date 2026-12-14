@@ -22,6 +22,12 @@ not replayed. A merged or closed pull request ends its watches.
 Every response carries the token's REST quota (`X-RateLimit-Remaining`, `-Reset`), which other
 users of the token share. Below `quota_floor` calls left the watches are polled less often, in
 proportion, until the quota resets; with none left, not at all until then (`GitHubWatcher.quota`).
+
+With a call log directory (`[monitor] github_call_log`, or `GITHUB_CALL_LOG_DIR`) the client
+appends one JSON line per request to `daemon-<host>.jsonl` there: the path, the status (a `304`
+does not count against the quota), the quota's `Remaining`, `Used` and `Reset` as the response
+gave them, and the watch it serves. `dasteam github-usage` reads it beside the `gh` wrapper's
+`<host>.jsonl` files in the same directory.
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any, Callable
 
 from ..store.client import RemoteStore
@@ -99,15 +106,48 @@ def pr_url(repo: str, number: int) -> str:
     return f"https://github.com/{repo}/pull/{number}"
 
 
-class GitHubClient:
-    """Minimal REST client over `urllib`; the token comes from `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token`."""
+def call_log_file(log_dir: str | Path) -> Path:
+    """The file this host's daemon requests are logged to in `log_dir`."""
+    return Path(log_dir) / f"daemon-{socket.gethostname()}.jsonl"
 
-    def __init__(self, *, timeout_s: float = 20.0) -> None:
+
+class GitHubClient:
+    """Minimal REST client over `urllib`; the token comes from `GH_TOKEN`/`GITHUB_TOKEN` or `gh auth token`.
+
+    With `log_dir`, each request appends one line to `call_log_file(log_dir)` (a failed write is
+    ignored: logging never changes a request)."""
+
+    def __init__(self, *, timeout_s: float = 20.0, log_dir: str | Path | None = None) -> None:
         self.timeout_s = timeout_s
         self._token: str | None = None
         # (calls left, epoch seconds of the reset) of the token's REST quota, from the last
         # response that carried them; None before the first.
         self.rate: tuple[int, float] | None = None
+        self.log_file: Path | None = call_log_file(log_dir) if log_dir else None
+        # What the requests serve now (the watch being polled), logged with each request.
+        self.serving = ""
+
+    def _log(self, path: str, etag: str | None, status: int | None, headers: Any) -> None:
+        if self.log_file is None:
+            return
+
+        def header(name: str) -> int | None:
+            try:
+                return int(headers.get(name)) if headers is not None and headers.get(name) is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        rec = {
+            "t": round(time.time(), 3), "host": socket.gethostname(), "path": path, "status": status,
+            "conditional": etag is not None, "remaining": header("X-RateLimit-Remaining"),
+            "used": header("X-RateLimit-Used"), "reset": header("X-RateLimit-Reset"), "serving": self.serving,
+        }
+        try:
+            self.log_file.parent.mkdir(parents=True, exist_ok=True)
+            with self.log_file.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec) + "\n")
+        except OSError:
+            pass
 
     def _note_rate(self, headers: Any) -> None:
         remaining, reset = headers.get("X-RateLimit-Remaining"), headers.get("X-RateLimit-Reset")
@@ -151,18 +191,24 @@ class GitHubClient:
         req.add_header("Authorization", f"Bearer {self._get_token()}")
         if etag:
             req.add_header("If-None-Match", etag)
+        answered = False
         try:
             with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                answered = True
                 self._note_rate(resp.headers)
+                self._log(path, etag, resp.status, resp.headers)
                 return resp.status, resp.headers.get("ETag"), json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.headers is not None:
                 self._note_rate(e.headers)
+            self._log(path, etag, e.code, e.headers)
             e.close()
             if e.code == 304:
                 return 304, etag, None
             raise GitHubError(f"GitHub {e.code} for {path}", code=e.code) from e
         except (urllib.error.URLError, OSError, ValueError) as e:
+            if not answered:
+                self._log(path, etag, None, None)  # no answer: not known to count
             raise GitHubError(f"GitHub request failed for {path}: {e}") from e
 
 
@@ -479,10 +525,12 @@ class GitHubWatcher:
         rate: Callable[[], "tuple[int, float] | None"] | None = None,
         quota_floor: int = QUOTA_FLOOR,
         clock: Callable[[], float] = time.time,
+        call_log: str | Path | None = None,
     ) -> None:
         self.store = store
         self.interval_s = float(interval_s)
-        client = GitHubClient()
+        client = GitHubClient(log_dir=call_log)
+        self.client = client
         self.fetch: Fetch = fetch or client.get
         # The token's REST quota as the last response gave it (`GitHubClient.rate`).
         self.rate: Callable[[], tuple[int, float] | None] = rate or ((lambda: None) if fetch else (lambda: client.rate))
@@ -626,12 +674,15 @@ class GitHubWatcher:
             for w in self.store.claim_github_watches(kind=kind, interval_s=due_s):
                 if self.interval_now() is None:
                     return sent, errors  # the quota ran out: the rest waits for the reset
+                self.client.serving = f"{kind} {w['repo']}#{w['number']} {w['agent_disp']}"
                 try:
                     sent.extend(poll(w))
                 except StoreBusy:
                     raise
                 except Exception as e:  # one watch's trouble must not stop the others
                     errors.append(f"{w['repo']}#{w['number']}: {type(e).__name__}: {e}")
+                finally:
+                    self.client.serving = ""
         return sent, errors
 
 
