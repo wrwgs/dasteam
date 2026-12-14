@@ -101,6 +101,10 @@ class NeighbourTracker:
         for key in [k for k in self._machine_of if k not in running]:
             self._drop_open(key)
 
+    def running(self, machine: str, key: tuple[str, str]) -> list[tuple[str, ...]]:
+        """The token lists of the runs running on `machine` other than `key`."""
+        return [iv.tokens for k, iv in self._open.get(machine, {}).items() if k != key]
+
     def neighbours(self, key: tuple[str, str], machine: str, start: float, end: float) -> tuple[Neighbour, ...]:
         """The runs on `machine` other than `key` overlapping `[start, end)`, at most
         `NEIGHBOURS_MAX` by longest overlap, ordered by start."""

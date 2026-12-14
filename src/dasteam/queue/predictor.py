@@ -109,6 +109,7 @@ class PredictorSwitch:
     _stamp: tuple[int, int, int] | None = field(default=None, init=False)
     _weights: ModelWeights | None = field(default=None, init=False)
     _invalid: str | None = field(default=None, init=False)  # why the file of `_stamp` is unusable
+    _shadow_reason: str | None = field(default="", init=False)
 
     def predictor(self, history: History, now: float) -> Predictor:
         if self.cfg.predictor != "model":
@@ -119,6 +120,16 @@ class PredictorSwitch:
             return DefaultPredictor(history)
         self._note(None)
         return ModelPredictor(weights)
+
+    def shadow_weights(self, now: float) -> ModelWeights | None:
+        """The valid weights for shadow predictions (`shadow.py`), whatever predictor is in force;
+        None without them, each change of the reason logged once."""
+        weights, reason = self._current(now)
+        why = None if weights is not None else reason
+        if why != self._shadow_reason:
+            self._shadow_reason = why
+            self.log(f"queue {self.cfg.name}: shadow predictions " + ("logged" if why is None else f"not logged ({why})"))
+        return weights
 
     def status(self, now: float) -> str:
         """One line: the predictor in force and, for `model`, its weights or why the default applies."""

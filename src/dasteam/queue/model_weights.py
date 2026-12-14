@@ -246,3 +246,47 @@ class ModelWeights:
             res.append((min(v[0], v[1]), max(v[0], v[1]), min(v[2], v[3]), max(v[2], v[3]),
                         min(v[4], v[5]), max(v[4], v[5])))
         return res
+
+    def roll(self, tokens: Sequence[str], profile: str | None, neighbours: Sequence[Sequence[str]], machine: str,
+             points: int = 16) -> tuple[float, float, float, float, float, float]:
+        """The model rolled forward over a shard's run from its start, with the shards running
+        beside it then (`neighbours`, their token lists) as its neighbours throughout: the
+        remaining time at the start (q_lo, q_hi), and at `points` evenly spaced times over that
+        median remaining time the memory and CPU. Returns (memory: mean of q_lo, max of q_hi;
+        CPU: mean of q_lo, mean of q_hi; remaining time q_lo, q_hi), in their units.
+
+        Work: a token sum per neighbour and one first layer (`hidden x inputs`); each point
+        then only adds the elapsed time's column and takes the second layer (`hidden` +
+        `outputs x hidden`): only the elapsed time varies along the roll."""
+        d = self.dims
+        shard = self.token_sum(tokens)
+        if profile:
+            prow = self._row.unpack_from(self._map, self._prof_off + 4 * d.embed * bucket(profile, d.profiles))
+            shard = [a + b for a, b in zip(shard, prow)]
+        n = len(neighbours)
+        neigh = [0.0] * d.embed
+        for toks in neighbours:
+            neigh = [a + b for a, b in zip(neigh, self.token_sum(toks))]
+        if n:
+            neigh = [v / n for v in neigh]
+        x = [*shard, *neigh, 0.0, math.log1p(n), *self.machine_vector(machine)]
+        e_col = 2 * d.embed  # the input log1p(elapsed_s)
+        base = [b + sum(w * v for w, v in zip(row, x)) for row, b in zip(self.w1, self.b1)]
+        col = [row[e_col] for row in self.w1]
+
+        def at(t: float) -> list[float]:
+            le = math.log1p(max(0.0, t))
+            h = [max(0.0, z + w * le) for z, w in zip(base, col)]
+            return [math.expm1(max(0.0, b + sum(w * v for w, v in zip(row, h)))) for row, b in zip(self.w2, self.b2)]
+
+        first = at(0.0)
+        rem_lo, rem_hi = min(first[4], first[5]), max(first[4], first[5])
+        k = max(1, points)
+        mem_lo = mem_hi = cpu_lo = cpu_hi = 0.0
+        for i in range(k):
+            y = first if i == 0 else at(rem_lo * i / k)
+            mem_lo += min(y[0], y[1])
+            mem_hi = max(mem_hi, y[0], y[1])
+            cpu_lo += min(y[2], y[3])
+            cpu_hi += max(y[2], y[3])
+        return (mem_lo / k, mem_hi, cpu_lo / k, cpu_hi / k, rem_lo, rem_hi)

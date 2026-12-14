@@ -104,6 +104,10 @@ class QueueConfig:
     # the default: a job's memory and CPU do not differ between machines). The weights file
     # records how it was trained; a file trained the other way is invalid (the default applies).
     predictor_per_machine: bool = False
+    # Shadow logging: with valid weights, the dispatcher also asks the model about each shard it
+    # starts and logs the prediction next to the default's and the outcome when the shard ends
+    # (`<logs>/queue-<name>-shadow.jsonl`, see `queue/shadow.py`). It decides nothing.
+    predictor_shadow: bool = False
     # Runs the trainer does not learn from, in its first pass and online alike, by machine (a
     # worker's name, or `[queue] local_name` for the dispatcher's host): `{ <machine> = "all" }`
     # or `{ <machine> = "before <ISO-8601 time with its UTC offset>" }` (runs started before it).
@@ -327,6 +331,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor_max_age_s = float(raw["predictor_max_age_s"])
     if "train_exclude" in raw:
         qc.train_exclude = _train_exclude(name, raw["train_exclude"])
+    if "predictor_shadow" in raw:
+        qc.predictor_shadow = _bool(name, "predictor_shadow", raw["predictor_shadow"])
     if "predictor_per_machine" in raw:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "remote_dir" in raw:
