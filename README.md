@@ -35,7 +35,7 @@ Grok Build 2.x is the unified CLI. To migrate an existing Cursor CLI, follow the
 msg topic create perf-sprint --desc "Solver performance sprint"
 dasteam_ctrl up        # monitor, queue dispatcher, listener recovery and web dashboard, detached; prints the dashboard's link
 ```
-Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening it also forwards the port out of a container). `dasteam top` shows the same dashboard in a terminal. `dasteam_ctrl down|restart|status [monitor|dispatcher|web]` manages the daemons.
+Open the printed link, `http://localhost:8765/` (in a VS Code terminal, opening it also forwards the port out of a container). `dasteam top` shows the same dashboard in a terminal. `dasteam_ctrl down|restart|status [monitor|dispatcher|web|recovery|trainer]` manages the daemons; a queue's model trainer (`trainer`, `queue train-serve`, needs the extra `dasteam[train]`) runs only on the hosts its `[queues.<q>] train_hosts` names.
 
 `dasteam_ctrl` runs one non-LLM monitor (SLA/ACK/stall/memory alerts, watched PRs) and one dispatcher (`queue serve`) for every team, and a web dashboard in the container where you run it. Each holds a lock file in `$DASTEAM_HOME` naming its host and pid, so a second one, in any container sharing that directory, refuses to start; `down` works where the daemon runs. Each alert goes to the managers of its team, or of every team the member is in (and to a task's assigner), as they are when it fires: those who are there, else those still joined; a machine-wide one (memory, dispatcher) to the managers of every active team. A finished team's leftover tasks alert nobody. Optionally, in `config.toml`:
 ```toml
