@@ -16,7 +16,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..msg.service import capacity_tag
 from ..platform.metrics import HostMetrics, HostSampler, nfs_meta_overall
-from ..queue.shadow import accuracy_text
+from ..queue.model_status import top_line
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, fmt_age, fmt_age_short
@@ -333,20 +333,11 @@ def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
 
 
 def _model_text(model: dict[str, Any] | None, now: float, width: int) -> str | None:
-    """`  model: default · weights generic 1,467 steps 3m · last hour 812 runs: peak 0.21|0.35G ≤hi 87|62% · ...`:
-    the predictor in force, the weights, and the model's accuracy against the default over the
-    last hour (from the shadow log; model|default), cut to the width; None without a shadow log."""
-    if not model or not model.get("accuracy"):
-        return None
-    mode = "per machine" if model.get("per_machine") else "generic"
-    weights = (f"{int(model['steps']):,} steps {fmt_age_short(now - float(model['written_at']))}"
-               if "steps" in model else "none")
-    acc = model["accuracy"]
-    win = next(((wname, acc[wname]["all"]) for wname in ("hour", "day") if acc.get(wname, {}).get("all")), None)
-    text = f"  model: {model.get('predictor', 'default')} · weights {mode} {weights}"
-    if win is not None:
-        text += f" · last {win[0]} {accuracy_text(win[1])}"
-    return text[:width - 1]
+    """`  Model · shadowing · peak 79% · CPU 91% · time 82% within the high estimate (target 90%) · 812 runs
+    scored`: the panel's one line (`model_status.top_line`), cut to the width; None without scores."""
+    p = (model or {}).get("panel")
+    line = top_line(p) if p else None
+    return line[:width - 1] if line else None
 
 
 def _delivered_text(d: dict[str, Any]) -> str:

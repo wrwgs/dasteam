@@ -18,6 +18,7 @@ from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog
 from dasteam.queue.model_weights import ModelWeights
 from dasteam.queue.predictor import weights_path
 from dasteam.queue.runstore import runs_path
+from dasteam.queue.train_status import read_status, status_path
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
 if HAVE_TORCH:
@@ -101,6 +102,12 @@ class TestTrainInit(unittest.TestCase):
         self.assertEqual((lines[0]["event"], lines[-1]["event"], lines[-1]["used"]),
                          ("start", "end", {"allegro": 40, "moderato": 10}))
         self.assertFalse(runs_path(self.home, "qm").exists())  # the run-data file is the dispatcher's
+        st = read_status(status_path(self.home, "qm"))  # what the weights learned from, for the Model card
+        assert st is not None
+        self.assertEqual((st["runs"], st["by_machine"], st["excluded"], st["exclude"], st["steps"]),
+                         (50, {"allegro": 40, "moderato": 10}, {"moderato": 10}, {"moderato": BOUND}, 4 * 13))
+        self.assertEqual((st["first_start"], st["last_start"], st["loss"]), (1050.0, BOUND + 450.0, losses[-1]))
+        self.assertEqual(st["born"], st["last_step_at"])
 
     def test_runs_before_the_event_log_on_request(self) -> None:
         rc, err = self.init(include_unmatched=True)

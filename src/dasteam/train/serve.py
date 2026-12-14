@@ -1,4 +1,5 @@
-"""`queue train-serve`: one trainer per queue, stepping as runs finish and writing the weights."""
+"""`queue train-serve`: one trainer per queue, stepping as runs finish and writing the weights
+(and, with them, the trainer's status file: `queue.train_status`)."""
 
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ from ..platform import singleton
 from ..queue.predictor import train_lock_path, weights_path
 from ..queue.runrecord import RunRecord
 from ..queue.runstore import RunStoreReader, runs_path
+from ..queue.train_status import TrainStatus, read_status, recover_from_train_log, status_path
 from .model import Trainer
 
 
@@ -63,21 +65,54 @@ def limit_resources(qcfg: QueueConfig) -> None:
 
 def serve(trainer: Trainer, poll: Callable[[], Iterable[RunRecord]], *, interval_s: float = 10.0,
           stop: Callable[[], bool] = lambda: False, clock: Callable[[], float] = time.time,
-          sleep: Callable[[float], None] = time.sleep, log: QueueTrainLog | None = None) -> None:
+          sleep: Callable[[float], None] = time.sleep, log: QueueTrainLog | None = None,
+          status: TrainStatus | None = None, status_file: Path | None = None) -> None:
     """Until `stop()`: take a step on each run `poll()` returns (the runs finished since its last
-    call) and, when any step was taken, write the weights once (and a loss line to `log`); then
-    wait `interval_s`."""
+    call) and, when any step was taken, write the weights once (and a loss line to `log`, and
+    `status` to `status_file`); then wait `interval_s`."""
     while not stop():
-        losses = [x for x in (trainer.step(rec) for rec in poll()) if x is not None]
+        now = clock()
+        losses = []
+        for rec in poll():
+            loss = trainer.step(rec)
+            if loss is not None:
+                losses.append(loss)
+                if status is not None:
+                    status.learned(rec.machine, rec.start, loss, now)
+            elif status is not None and trainer.excluded(rec):
+                status.left_out(rec.machine)
         if losses:
             now = clock()
             trainer.save(now)
+            mean = sum(losses) / len(losses)
             if log is not None:
-                log.line(now, phase="online", runs=len(losses), steps=trainer.steps,
-                         loss=round(sum(losses) / len(losses), 5))
+                log.line(now, phase="online", runs=len(losses), steps=trainer.steps, loss=round(mean, 5))
+            if status is not None and status_file is not None:
+                status.saved(trainer.steps, now, mean)
+                status.write(status_file, now)
         if stop():
             break
         sleep(interval_s)
+
+
+def resumed_status(trainer: Trainer, path: Path, logs_dir: Path, qcfg: QueueConfig) -> TrainStatus:
+    """The status of the weights the trainer starts with: afresh, an empty one (born at its first
+    save); resumed, the status file when its steps do not exceed the weights', else what the
+    trainer's log holds (`recover_from_train_log`), else an empty one of unknown birth; the
+    queue's `train_exclude` as now configured. (`half_life_h` stays None until the queue has a
+    recency setting, dasteam task #2388, which sets it here.)"""
+    st: TrainStatus | None = None
+    if trainer.steps > 0:
+        d = read_status(path)
+        if d is not None and int(d.get("steps") or 0) <= trainer.steps:
+            st = TrainStatus.from_dict(d)
+        else:
+            st = recover_from_train_log(logs_dir, qcfg.name, trainer.steps)
+        if st is None:
+            st = TrainStatus(recovered="none: weights trained before the status file", steps=trainer.steps)
+    st = st or TrainStatus()
+    st.exclude = dict(trainer.exclude)
+    return st
 
 
 class StoreFollower:
@@ -136,9 +171,11 @@ def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s
                 signal.signal(sig, lambda signum, _frame: stopping.append(signum))
             excluded = f"; excluding {exclusion_text(trainer.exclude)}" if trainer.exclude else ""
             print(f"queue {queue_name}: trainer: {trainer.resume_note}; weights {wpath}{excluded}", file=sys.stderr)
+            spath = status_path(home, queue_name)
+            status = resumed_status(trainer, spath, logs_dir, qcfg)
             try:
                 serve(trainer, follower, interval_s=interval_s, stop=lambda: bool(stopping),
-                      log=QueueTrainLog(logs_dir, queue_name))
+                      log=QueueTrainLog(logs_dir, queue_name), status=status, status_file=spath)
             finally:
                 follower.close()
     except TrainerRunning as e:
