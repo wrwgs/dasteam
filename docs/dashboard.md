@@ -1,0 +1,95 @@
+# The dashboard
+
+The team, the queue and the machine on one live page, without waking an agent. `dasteam_ctrl up` runs the web page; `dasteam top` shows the same snapshot in a terminal.
+
+## Contents
+
+- [The web page](#the-web-page)
+- [Settings (`[web]`)](#settings-web)
+- [Remote access and security](#remote-access-and-security)
+- [Mail from the page](#mail-from-the-page)
+- [Owner questions](#owner-questions)
+- [What the marks mean](#what-the-marks-mean)
+- [`dasteam top`](#dasteam-top)
+
+## The web page
+
+`dasteam_ctrl up` starts it on `[web] listen` (default `127.0.0.1:8765`) and prints its link; `dasteam_ctrl status web` prints it again. By hand: `dasteam top --http 127.0.0.1:8765`. Each container may run one, since the page is reachable only from where it listens.
+
+One thread gathers a snapshot of the store and the host every interval (1 s) and pushes it to each open page over Server-Sent Events. The page is a single inline HTML file with no external assets. It shows:
+
+- **Team**: the roster with each member's role, CLI, model and level, state (listening, silent, down), status and free slots. Sub-agents are folded under their parent (`▸ 3 sub-agents`); a click opens them, and the page remembers which members are open.
+- **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory; a row per host with running shards, CPU against its budget, memory, capabilities and backpressure; CPU and swap sparklines; a memory bar split into shards, services, local servers and the rest; the model's status chip, which opens the Model card ([prediction.md](prediction.md#the-models-status)).
+- **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([github.md](github.md)).
+- **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), and filters by team and text.
+
+## Settings (`[web]`)
+
+All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restart web`, the rest apply live. A bad value keeps its default and is reported once.
+
+```toml
+[web]
+# enabled = false           # `dasteam_ctrl up` then leaves the page out
+# listen = "127.0.0.1:8765"
+# interval = 1              # seconds between pushes (at least 0.25)
+# list_max = 20             # messages shown
+# team = "perf-sprint"      # the team a browser starts with (until it picks one)
+# theme = "system"          # light | dark | system (until a browser picks one)
+# pr_links = "graphite"     # where PR links open: github (default) | graphite, or per repository:
+# pr_links = { myrepo = "graphite" }
+# as = "Ada"                # your name for mail from the page (one no agent uses); unset: no Mail panel
+# layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # also `top`; omit a section to hide it
+# allowed_hosts = ["*.ts.net"]  # extra Host/Origin names the page answers (exact names or *.suffix)
+```
+
+`[queue] local_name` sets what the page calls the dispatcher's host (default: its short host name).
+
+## Remote access and security
+
+The page listens on localhost unless given a host. It answers only requests whose `Host` names a local host, the host it listens on, or a name in `allowed_hosts`, so a web page elsewhere cannot read the mailbox through a browser (DNS rebinding). Writing from the page (mail, clearing alerts, answering questions) needs the server's token, which only the page itself can read, and an `Origin` the page accepts (CSRF).
+
+To open the page from your phone or another machine over Tailscale, put a tailnet proxy in front of the local port (for example `tailscale serve`) and add the tailnet's names: `allowed_hosts = ["*.ts.net"]`. In a VS Code terminal, opening the printed link forwards the port out of a container.
+
+## Mail from the page
+
+With `[web] as` set, the **Mail** panel writes to a team's managers and shows their replies (mail to that name); a reply goes to whoever wrote the message. Choose a name no agent uses. The mail badge counts unread mail to that name; the messages of owner questions are counted by the Questions badge instead.
+
+## Owner questions
+
+An architect or manager asks the owner (`[web] as`) for a decision only the owner can make:
+
+```bash
+msg ask-owner "Ship the API change this week?" --options yes,no,later --task 12
+```
+
+The question is a message of kind `owner_question` in the asker's team; its state (`owner_questions`: waiting on the owner or on the agent, answered, withdrawn) moves in the same transaction as each message of its exchange.
+
+- The page shows the open questions in a **Questions for you** panel above the sections, with a badge counting those waiting on you and a popup when one is new or replied to.
+- **Answer** with one of its options (default yes and no) and optional text: the asker gets a `decision` mail (a sub-agent that is gone: its parent) and the question closes.
+- **Ask back** with text alone: the asker gets a `question` mail and the question waits on the agent, which answers with `msg ask-owner --reply <id> "..."`; then it waits on you again.
+- The asker (or its parent) may withdraw it (`msg ask-owner --withdraw <id> "answered in chat"`). `msg ask-owner --list` shows the open ones.
+- The question text is at most `inline_body_limit` (4 KB) and never cut: details go in a file it names.
+
+## What the marks mean
+
+| Mark | Where | Meaning |
+|---|---|---|
+| `★ ◆ · ◇ ▫` | roster | architect, manager, developer, reviewer, operator (none for a plain member) |
+| `[free L7=1,L6=2]`, `[free 0]`, `[standby]` | roster | free slots by level ([team.md](team.md#levels-and-free-slots)) |
+| `[>= NNm]` | roster | the status is stale |
+| `[down: usage limit, resets 17:00 PST]` | roster | the CLI stopped on a failure ([team.md](team.md#members-down-and-takeover)) |
+| `◔ ▤ ✎ ⊘ ⇠ ⇡ ◆ ≡ ⋯ ? ↯ ⚙` | jobs | what a job's ready shards wait for ([queue.md](queue.md#the-scheduler)); hover for words |
+| `◔` `▤` | host chips | backpressure: CPU throttled, memory reclaim |
+| `◆` / `◇` | jobs, hosts | exclusive job (outlined: approval pending or denied); host held by / draining for an exclusive shard |
+| `high?`, `excl?`, `excl✗` | `queue list` | approval pending; denied |
+| bold / grey `ᵈ`, `✓ ✗ …`, `↓` | PRs | ready / draft; required checks passed, failed, pending; stacked on another PR |
+
+## `dasteam top`
+
+```bash
+dasteam top                     # live, every 5 s
+dasteam top --topic solver      # one team's members, messages and alerts beside the whole queue
+dasteam top --once --plain      # one snapshot without colour or glyphs
+```
+
+It shows the same sections in a terminal: the QUEUE line splits used memory into shards, services, local servers and the rest; PR numbers are terminal hyperlinks. `dasteam alerts [--topic T] [--resolve ID]` lists or dismisses alerts.

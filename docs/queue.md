@@ -1,0 +1,190 @@
+# The job queue (`queue`)
+
+How work is described, admitted, placed, run and contained. The `queue` skill teaches agents the everyday use; `queue --help` and `queue <command> --help` list every flag. How the queue estimates what a shard needs is in [prediction.md](prediction.md); remote hosts are in [machines.md](machines.md).
+
+## Contents
+
+- [Jobs, shards and manifests](#jobs-shards-and-manifests)
+- [Submit-time checks](#submit-time-checks)
+- [Priorities, approval and exclusive shards](#priorities-approval-and-exclusive-shards)
+- [`after`: builds a shard needs](#after-builds-a-shard-needs)
+- [`requires`: capabilities of a host](#requires-capabilities-of-a-host)
+- [The scheduler](#the-scheduler)
+- [Placement: one host per job](#placement-one-host-per-job)
+- [Admission control](#admission-control)
+- [CPU budget](#cpu-budget)
+- [Memory protection and preemption](#memory-protection-and-preemption)
+- [Containment](#containment)
+- [Shared services and local servers](#shared-services-and-local-servers)
+- [Results by mail](#results-by-mail)
+- [Logs and run data](#logs-and-run-data)
+- [Queue settings](#queue-settings)
+
+## Jobs, shards and manifests
+
+A **job** is a DAG of **shards**, each one command with its working directory, declared cores, expected seconds, the paths it writes and the shards it runs `after`. A job comes from one of two manifests:
+
+1. **The project's `queue.toml`**, found by walking up from the working directory (or `--file`, `QUEUE_FILE`). It declares `[env]` (required, optional, and variables stripped from the dispatcher), `[services]`, `[defaults]`, static `[nodes]`, `[generators]` that emit shards for `--param k=v`, named `[recipes]` (`queue run build --wait`), and `[[submit.rule]]` checks. Compiling a node or recipe pulls in its transitive `after` closure. Authoring reference: [skills/queue/references/queue-toml.md](../skills/queue/references/queue-toml.md).
+2. **An ad-hoc job manifest** (JSON or TOML, a file or `-` for stdin): top-level `env` and `defaults` inherited by every shard, then the shards. `queue validate <file>` checks one and prints its plan; `queue graph` dry-runs a `queue.toml` target.
+
+A single command needs no manifest: `queue submit [--cores N] --no-writes --after none -- <cmd>`.
+
+The store assigns the job id (`MMDD-HHMMSS-xxxx`, UTC) in the transaction that inserts the job, so two jobs submitted in the same second never share one. The job keeps its manifest as submitted, for audit, beside the normalized one the planner reads.
+
+Shard fields beyond the basics: `timeout_s` (exit 124), `mem_gib` (lowers the memory estimate, never raises a measured one), `mem_cap_gib` (bounded by `max_shard_mem_cap_gib`), `idempotent` (may be re-queued after preemption), `always` (cleanup shards), `long` (with a reason, above `long_step_s`), `profile` (groups runs whose command lines differ per submission), named `pools`, `requires` and `inputs`.
+
+Every shard has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a shard there whatever it declares. Only the queue's configuration raises it.
+
+## Submit-time checks
+
+`queue/checks.py` turns rules that prose in the skill did not enforce into checks at submission:
+
+- An argv of more than 8 words nearly all one character long (a string split into characters) is refused.
+- A declared `long` is dropped, with a note, when the command's history median is under 30 % of `long_step_s`.
+- A note names another active job whose shard writes an ancestor, descendant or the same path as a new shard (they never run together).
+- A submitter's third job of the same command family within 10 minutes is told to submit independent runs as one manifest.
+- Shards without `profile` whose command has fewer than 3 runs while its family has 20 or more under 5 or more commands get one note per job.
+- A finished job's result adds at most three hints: cores used under half or over twice the declaration, shards over `long_step_s` without `long`, a successful single shard under 10 s.
+- Project rules (`[[submit.rule]]`: `match`/`unless` regexes over the command, `label` over the job label) refuse (overridable with a stored `--allow "<reason>"`), warn, or set the default class.
+
+## Priorities, approval and exclusive shards
+
+There are three classes, `high`, `medium` and `low`, shared by fair share with weights 6:3:1 and run at nice 5, 12 and 19.
+
+- **High priority** needs `--reason` and an architect of the job's team. While approval is pending, or after a denial (which does not cancel the job), the job is scheduled as `medium`; `queue list` shows `high?`. It never waits for the decision.
+- **Exclusive shards** (`pools = { exclusive = 1 }`, for quiet benchmarks) run alone on the dispatcher's host; remote workers never run one. They need `--exclusive "<reason>"` and an architect: the job is queued with approval pending, its architects are mailed, and its exclusive shards wait until `queue approve` (`queue deny` cancels the job). An architect's own job is approved at submission; a team without an architect cannot submit one.
+- Once approved, a waiting exclusive shard **drains** its host: nothing of its priority or lower starts there until the host is empty. A strictly higher priority still starts. While it runs, it blocks new starts only on its own host.
+- `queue prio <job> high|medium|low` moves a queued or running job to another class (its submitter, or a manager or architect of its team). Shards not started are planned in the new class from the next tick; running shards keep their nice level; a raise to `high` takes the approval path above. Each change is recorded in the manifest (`queue show`) and the event log.
+- `queue hold --reason R` stops admission for the whole queue until `queue resume`.
+
+## `after`: builds a shard needs
+
+Every shard that is not a build states `after`: the build shards of its own job it needs, or `after = []` when it needs none. A manifest with a shard that states no `after` is refused at submit (and by `queue validate` and `queue graph`), naming the shard and its job. A single command states it with `--no-writes --after none`.
+
+There is no sharing of builds between jobs: a job that needs a build names one of its own, which Lake makes a no-op or a cache hit when the tree is already built. This keeps a job self-contained, so it can run whole on one host (below).
+
+## `requires`: capabilities of a host
+
+A shard that needs installed software only some hosts have states `requires` (`"requires": ["torch"]`; single command: `--requires torch`). The names are defined once, in the dispatcher's `config.toml`, each with a probe command:
+
+```toml
+[capabilities]
+torch = "python3 -c 'import torch'"   # exit 0: present
+```
+
+Each host runs the probes at its start (the dispatcher for its own host; each worker the dispatcher's probes, which it receives with its commands), each under a 60 s timeout on a thread of its own, and publishes the set it has (`queue workers`, the dashboard). A host that has not finished probing has none. A job is placed only on a host that has every name its shards require; while no online host has them it waits (`queue show`: `needs torch: no online host has it`, glyph `⚙`). A name the config does not define is refused at submit. A manifest never names a host.
+
+## The scheduler
+
+The dispatcher (`queue serve`) is the queue's single scheduler and its only writer of queue state. Each tick (every 5 s, and sooner when a shard ends) runs a pure plan in four stages:
+
+1. **Job cap.** A higher class drains first at the job cap, which is off unless `job_cap` is set.
+2. **Aging and backfill.** A shard that waited `aging_s` (180 s; `medium` after twice that, `low` never) holds room for itself against same-or-lower priorities, checked every `aging_every` (10) dispatches. Under a hold, a shard starts only by EASY backfill: it writes nothing the held shard writes, and ends before the held shard's predicted start or leaves it its CPU, memory and pools.
+3. **Fair share and admission.** Candidates are taken by hierarchical weighted fair share (team, then class 6:3:1, then member) over a 30-minute window, with a CPU overrun penalty after the ramp (`ramp_s`, 30 s). Each is admitted against the CPU budget and the memory room of its host ([prediction.md](prediction.md#admission)). Starts per tick are paced: a worker with a queue memory cgroup admits as many as its budgets allow, others four (`max_starts_per_tick` overrides; 0 removes pacing).
+4. **Wait reasons.** Each ready shard that does not start records why (`shards.blocked_why`), shown as a glyph and words: `◔` CPU busy or throttled, `▤` memory short or reclaim, `✎` a write lock, `⊘` a pool, `⇠` room held for an older job, `⇡` a higher class waits, `◆` an exclusive job waits for its host to empty, `≡` the job cap, `⋯` start pacing, `?` an architect's approval, `↯` preempted, `⚙` a capability no online host has.
+
+Shards that write the same path, or an ancestor or descendant of it, never run together.
+
+The dispatcher keeps the history of finished runs from tick to tick and reads only the runs recorded since its last tick; it rebuilds from the whole 7-day window only when a row was deleted or changed, the table's last id went back, a run was recorded out of order, or the clock went back.
+
+## Placement: one host per job
+
+Placement is the queue's; a manifest names no host (`remote`, `per_host` and `host_tree` are accepted and ignored, with one note).
+
+A job is bound to a host when its first shard starts, and every shard of the job then runs there. Until then the job is unbound, and each tick weighs it on every eligible host, in fair-share order: its predicted finish there is its wait until the host has room for its first ready shard (the host's running shards by their predicted remaining time, the not-started work of jobs bound to it, and jobs weighed onto it earlier in the tick), plus its duration there (the longer of its critical path and its work over the host's CPU budget). Its ready shards may start only on the host of the earliest finish; a tie goes to the dispatcher's host, whose workspace is warm. So a backlog goes to whichever host frees first.
+
+- A host under backpressure (CPU throttling, memory reclaim, swapping) has room no earlier than its first predicted end, and never while nothing runs there.
+- A job with an exclusive shard, or with a build that writes outside the workspace (a Cargo target elsewhere, an artifact cache), is placed on the dispatcher's host.
+- A remote worker takes a job with builds only into its host trees, where the whole job runs in a per-job copy of the workspace ([machines.md](machines.md#host-trees)); a job that names no build runs in the shared workspace on a worker that accepts its shards' kind.
+- When a job's worker goes offline, or a shard cannot use its tree (exit 69), the job moves home: its builds run again there, its other unfinished shards wait for them, its done tasks stay done.
+
+`queue status`, `queue list` and the dashboard show a job's host (`@host`).
+
+## Admission control
+
+Off by default. With `[queues.<q>] busy_core_h = 8` (and optionally `room_core_h`, by default half), each tick sums the work the admitted jobs have not started (expected seconds times cores, by the scheduler's estimates). Above `busy_core_h` the queue is busy until the work is at or below `room_core_h`, so one crossing makes one episode.
+
+While busy (and its tick at most 60 s old: a stopped dispatcher refuses nothing), `queue submit` and `queue run` refuse a job with exit status 76 and subscribe its submitter; each gets one `queue_room` mail when there is room. An approved `high` job is admitted. The dispatcher reads the setting at start: `dasteam_ctrl restart dispatcher` after a change.
+
+## CPU budget
+
+Each tick, the dispatcher (and each worker, for its host) admits shards while their counted cores fit `cpu_budget = target_cpu * cores - outside_busy`, at most `cpu_limit_cores`. Counted cores are a running shard's CPU average, or its declared cores during the ramp. `outside_busy` is the CPU used beside the queue in the last interval, less what the agents use where cgroups weight them above the queue (they get CPU first anyway). Under contention a shard gets CPU in proportion to the cores it declared, however many threads it starts; default thread-pool variables (`RAYON_NUM_THREADS`, `CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`, `TOKIO_WORKER_THREADS`, `GOMAXPROCS`) are set from the declared cores unless the shard sets them.
+
+## Memory protection and preemption
+
+Admission keeps the predicted memory of running shards within the room ([prediction.md](prediction.md#admission)). When reality overshoots:
+
+- **Per-shard cap.** A shard is killed at its cap (its measured peak plus a margin, at most `max_shard_mem_cap_gib`, 24 GiB); it fails with exit 3.
+- **Backpressure.** New starts pause on active host swap-out, cgroup refault or direct-reclaim spikes, or CPU throttling.
+- **Pressure eviction.** When host headroom falls below `mem_kill_gib`, the queue cgroup's room runs short, reclaim thrashes for two ticks, or memory pressure (PSI) keeps growing while memory is short, the dispatcher evicts a shard: severe overshooters first, then the lowest priority, preferring the newest `idempotent` shards. An idempotent victim is re-queued (up to `max_preemptions`, 3); any other fails with a `mem_kill` alert.
+- A run ended by a memory path counts as a lower bound in its command's memory spread, so a kill widens that command's next reservation ([prediction.md](prediction.md#memory-reservation)).
+
+## Containment
+
+**Linux with cgroup v2.** Run `bin/dasteam-cgroup-setup` after each boot or container start (it asks for sudo only when there is something to set up: it moves the root's processes to `init`, enables the cpu, memory and pids controllers, and delegates `dasteam` to the dispatcher's user), then `dasteam_ctrl restart dispatcher`. A container needs writable cgroups.
+
+- The dispatcher moves itself into `dasteam/ctl` and runs each shard attempt in its own cgroup with `memory.max` at its cap, no swap, and `memory.oom.group`, so the kernel enforces the cap and kills the whole shard.
+- `[queues.<q>] mem_limit_gib` caps the queue's shards together (`memory.max`, with a soft `memory.high` below it), and `cpu_limit_cores` caps their CPU (`cpu.max`).
+- Agents (`init`) are weighted 4:1 above the queue (`dasteam`), so the queue fills the CPU agents leave idle and gives it back when they need it.
+- A process outside the queue can rewrite these limits; the dispatcher and each worker read them every tick and write back any that differ, with a `limits_restored` event.
+- Only the home whose own `config.toml` says `[local] host_cgroups = true` (or a worker started with `--host-cgroups`) touches the host's queue cgroups. Any other home (a test's temporary one) uses process groups, so it can never rewrite a live queue's limits.
+
+**Elsewhere** (macOS, read-only cgroups, `DASTEAM_CGROUP=off`) the queue uses POSIX process groups: `killpg` with a grace period, process-tree tracking, and on Linux a `QUEUE_TOKEN` check for orphans.
+
+On Linux every shard runs with transparent huge pages disabled (`prctl(PR_SET_THP_DISABLE)` in the gate process before it execs the command, inherited by everything the shard starts): the kernel's synchronous compaction for huge pages cost allocation-heavy builds kernel time. A failing call prints one `dasteam thp:` line and the shard runs.
+
+A dispatcher cannot see shards another container started: it refuses to start while such shards run. Move it by draining the old one first (`queue serve --drain` there), or `--take-over` to count them as lost.
+
+## Shared services and local servers
+
+**Shared services.** A compile server is shared by every shard. A managed service, declared in a project's `queue.toml` `[services]` or in `config.toml` `[queues.<q>.services.<name>]` (`cmd`, `env`, `procs`), is started by `queue serve` outside every shard and started again (at most once a minute, alert `service_restarted`) when it is gone. `services = [names]` names unmanaged ones. No shard owns a shared service: a server a shard started is kept out of the shard's processes, so it is neither charged to the shard nor killed when the shard ends. Its memory shows as `services` on the dashboard.
+
+**Local servers.** Servers agents run outside the queue (a language server) are declared with `[local] servers = [names]`. Each member's listener guards the servers its session started (the dispatcher guards orphans): one that outgrows `cap_gib` (10) or uses no CPU for `idle_minutes` (30) is stopped, its owner mailed and `local_server_stopped` raised. Their memory shows as `local`.
+
+## Results by mail
+
+A job's result is mailed to its submitter (when that is a joined member not blocking on `--wait`), or to `--notify <agent>`. `--no-notify` and `--on-fail-only` limit it. A failure is mailed at once. A success, by default, waits while the submitter has other jobs in the queue, and all held successes come in one mail when the last ends or the oldest is 5 minutes old; `--notify` or `--each-result` mails each result at once. Held results survive a dispatcher restart. This replaces status mail and `queue list` polling.
+
+## Logs and run data
+
+All in `$DASTEAM_HOME/logs` unless noted:
+
+| File | What |
+|---|---|
+| `queue-<name>.jsonl` | Event log: `tick`, `start`, `end`, `wait`, `preempt`, `cancel`, `lost`, `kill`, `window`, `busy`, `room`, `prio`, `job_placed`, `job_moved`, `limits_restored`, ... (rotated at 64 MiB) |
+| `queue-<name>-series.jsonl` | Each run's memory and CPU per time slot, for modeling (rotated at 256 MiB) |
+| `queue-<name>-shadow.jsonl` | Shadow predictions beside outcomes ([prediction.md](prediction.md#shadow-predictions-and-calibration)) |
+| `archive/` | Rotated logs, compressed, oldest removed past `log_archive_gib` (2) |
+| `$DASTEAM_HOME/queue-<name>-runs.bin` | Run-data file: per command its 16 newest runs with their series and the runs that overlapped them (`queue run-data show\|rebuild`) |
+
+Each tick also publishes a summary to the store (`last_tick`): per host the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows). On Linux it logs NFS latency per mount (logged only; admission does not use it).
+
+## Queue settings
+
+`config.toml`, per queue (`[queues.<name>]`; the defaults apply to `default` when there is no table):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `target_cpu` | 1.0 | Share of the host's cores the queue may use |
+| `cpu_limit_cores` | none | Kernel CPU cap of all shards (`cpu.max`) |
+| `mem_limit_gib` | none | Kernel memory cap of all shards (cgroups) |
+| `mem_reserve_gib` | 8 | Host memory kept free of new starts |
+| `mem_cgroup_reserve_gib` | 2 | Cushion below `mem_limit_gib` |
+| `mem_kill_gib` | 4 | Host headroom below which a shard is evicted |
+| `mem_pending_factor` | 1.0 | Weight of running shards' growth to their typical peak |
+| `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |
+| `max_shard_mem_cap_gib`, `shard_cap_margin` | 24, 1.25 | Per-shard memory cap |
+| `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |
+| `max_starts_per_tick` | auto | Start pacing |
+| `job_cap` | none | Running jobs at once |
+| `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |
+| `aging_s`, `aging_every`, `ramp_s` | 180, 10, 30 | Aging and CPU ramp |
+| `class_weights`, `nice_by_prio` | 6:3:1, 5/12/19 | Per class |
+| `teams`, `pools` | `{}`, `{exclusive = 1}` | Fair-share weight per team (`teams.<topic>.weight`, 1); named pools |
+| `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
+| `services` | `[]` | Shared services (names, or `[queues.<q>.services.<name>]` tables) |
+| `remote_dir` | none | Shared directory for remote shard logs and `$QUEUE_OUT` |
+| `delivered_window_s`, `log_archive_gib` | 300, 2 | Delivered-work window; log archive size |
+| `predictor`, `predictor_shadow`, `train_*` | | [prediction.md](prediction.md#settings) |
+
+Machine-wide: `[queue] local_name` (what the dashboard calls the dispatcher's host), `[capabilities]`, `[local]`. A removed key (`mem_tail_k`) is ignored and named at the dispatcher's start.

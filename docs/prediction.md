@@ -1,0 +1,125 @@
+# Prediction: what a shard will need
+
+The queue admits and places work by predicted memory, CPU and time. This page covers where the predictions come from: the history of finished runs, the memory reservation built on it, and the optional learned model. How admission and placement use them is in [queue.md](queue.md).
+
+## Contents
+
+- [Command keys](#command-keys)
+- [The history](#the-history)
+- [Memory reservation](#memory-reservation)
+- [Admission](#admission)
+- [Start estimates](#start-estimates)
+- [The predictor: default or model](#the-predictor-default-or-model)
+- [The trainer](#the-trainer)
+- [Shadow predictions and calibration](#shadow-predictions-and-calibration)
+- [Evaluating by replay](#evaluating-by-replay)
+- [The model's status](#the-models-status)
+- [Settings](#settings)
+
+## Command keys
+
+A shard's command is keyed at submission (`normalize_cmd_keys` in `queue/manifest.py`):
+
+- `key_exact`: the project part and the first 8 normalized words.
+- `key_family`: the project part and the tool with its subcommand or script (`cargo:test`, `python3:run.py`, `bash:wrap.sh`).
+
+Shell wrappers are unwrapped: `sh`/`bash -c` setup is skipped, and a wrapper script that runs the command it was given (`exec "$@"`) is keyed on that command. Absolute paths become basenames, temp paths `<tmp>`, hashes `<hex>`, numbers `<N>`, comma-separated lists `<list>`. The project part is the working directory's basename, normalized the same way. Values that differ per submission without such a marker (a results directory's name) still split keys: such shards declare a `profile`, which groups them.
+
+## The history
+
+Every finished shard is recorded in `shard_history`: its keys, private memory peak (with swap), memory averaged over its time, mean cores, wall seconds, exit, and the typical peak admission planned it with. Estimates come from the last 7 days.
+
+- **Typical peak**: the median peak of the command's last 20 runs not ended by a memory path; else of its family's; else the median of the queue's last 200 runs (once there are 20); else 2 GiB.
+- **Expected seconds and cores**: the median wall time of the command's (else its family's) last 20 successful runs, and the mean of their cores.
+- **Mean memory**: the median of the recent runs' time-averaged memory, once 3 runs have it.
+
+The dispatcher keeps the history from tick to tick: each tick it reads only the runs recorded since the last one (by primary key) and drops those that left the window. It rebuilds from the whole window only when a row was deleted or changed (counted by triggers in `shard_history_rewrites`), the last id went back, a run was recorded out of order, or the window's start went back. Cost per tick: O(new runs + runs leaving the window), instead of O(window).
+
+## Memory reservation
+
+Each shard reserves memory up to a **bound**: the peak that its command's next run passes with a chance of at most `mem_exceed_target` (`alpha`, default 2 %). The rule is in `queue/mem_spread.py`; in short:
+
+- **Score.** A run's score is `s = log1p(peak) - log1p(typ)` (GiB in, `log1p` units out), `typ` the typical peak admission planned the run with. A run ended by a memory path (kernel OOM, the per-shard cap, a floor, thrash or PSI eviction, a preemption) is right-censored: its peak was at least its size at the kill.
+- **Fit.** A command's scores are fitted as a Student-t with 2 degrees of freedom, with right-censoring, by EM. A command's fit (its last 50 scored runs) is shrunk by 3 pseudo-runs to its family's (last 200), and that to the global fit (last 2,000, refitted every 200 runs). A command without scored runs takes its family's fit (3 or more runs), else the global one.
+- **Order-statistic bound.** Once a command's last `n` scored runs (at most 50) are enough, its own scores bound the next run without assuming a tail: with `r = ceil((1 - alpha) (n + 1))`, the bound is the `r`-th smallest score, a censored score counted as infinite. For exchangeable scores a next run passes it with a chance of at most `alpha`, whatever their distribution. At 2 % that needs 49 or more runs and no memory kill in the window; otherwise the t's quantile at `1 - alpha` applies.
+- **Floor.** The reservation is also at least the command's floor: over the same window, the smallest size that at most `floor(alpha * n)` of its runs went above (a killed run counted at the size it reached). With fewer than 50 runs that is the largest; one kill in 50 runs does not lift it.
+- **Reservation.** `bound = max(floor, expm1(log1p(typ) + max(0, s)))`, `s` the order-statistic bound where defined, else the t's quantile; never below the typical, capped at the shard's cap (a reservation beyond the cap protects nothing).
+
+So a kill widens its command's reservation (and ends its order-statistic bound until the kill leaves the window) and leaves its typical peak alone. Until the global fit has 50 scored runs, the bound is the predictor's own high estimate (the 75th percentile of recent peaks plus 25 %, capped by the largest).
+
+A declared `mem_gib` caps a measured estimate and replaces a guessed one; it never raises a measured one.
+
+**Cost.** A command's fit is made again only after a run of its command or family was recorded or left the window: O(50 x 10 EM iterations + 200 x 10) per run end, plus a sort of at most 50 values for the floor and the bound. The global fit costs O(2,000 x 10) once per 200 runs. A lookup at an unchanged version is O(1); nothing is refitted per tick.
+
+## Admission
+
+A host's memory room is `min(headroom - mem_reserve_gib, queue_mem_room - mem_cgroup_reserve_gib)`, where headroom is available memory less reclaimable kernel slab (capped by a container's cgroup limit) and the queue's room is its cgroup limit less its working set.
+
+A new shard is admitted when the running shards' committed memory plus its own fits the room:
+
+- A command with 3 or more runs that measured their mean memory is expected to hold that mean: its growth term is `max(0, mean - mem)`, its tail the distance from the mean to the bound. A command at its peak only briefly reserves little; a steady one nearly its peak.
+- Otherwise the running shards' uncommitted growth is `min(sum(bound - mem), mem_pending_factor * sum(max(0, typical - mem)) + sqrt(sum(max(0, bound - max(mem, typical))^2)))`.
+
+Since every bound is its shard's peak at the same quantile, for independent shards the quadrature of the tails is the sum's tail at that quantile: the factor on it is 1. (The former `mem_tail_k` is ignored and named at the dispatcher's start.) An empty host admits any need once its room is at least 1 GiB.
+
+## Start estimates
+
+A running shard is planned with the estimate made at its start (typical and reserved peak, mean memory, cores, expected seconds), not with the history grown since. The `start` event records it, so a restarted dispatcher reads the running shards' estimates back from the event log; a shard whose start it does not find gets the default estimate.
+
+## The predictor: default or model
+
+A predictor answers what a set of shards will need on a machine over the next minutes: memory and CPU at a typical and a high level, remaining time, and the peak memory over the rest of the run. `[queues.<q>] predictor` picks it:
+
+- **`default`**: the history above.
+- **`model`**: a learned model. Its inputs are the shard's command tokens (hashed into 1,024 buckets of 16-dimensional vectors, plus its profile's), the mean vector of the other shards on the machine, elapsed time and neighbour count, the default's estimate at the shard's start (so the model learns a correction on top of it), the size of the shard's named `inputs`, and the machine's vector (one shared vector unless `predictor_per_machine`). One hidden layer of 48 gives quantiles 0.5 and 0.9 of memory, CPU and remaining time over the next interval and of the peak over the rest of the run. Its high estimates are moved by the calibrator's margins (below).
+
+The forward pass is plain Python over `<home>/queue-<name>-weights.bin`, mapped read-only; its header carries the format version, dimensions, the machine mode and a SHA-256. Without valid weights (absent, older than `predictor_max_age_s`, bad checksum, another version or mode) or a calibrated high estimate (50 runs in the calibrator's window), the default applies, and the reason is logged once per change.
+
+The plan uses one predictor per tick for all shards, through the same admission, floors, declared `mem_gib` rule and backfill; the kill cap and admission control stay on the history. A roll is made once per (shard not started, host) and kept while the shard waits, so a tick rolls only for shards new to it, and for all after new weights; running shards roll nothing. A tick whose rolls take more than 1 s raises `est_slow`.
+
+`queue predictor` shows the predictor in force and its answer for the running shards.
+
+## The trainer
+
+The trainer (package `dasteam.train`, the extra `dasteam[train]`, the only code importing PyTorch) runs once per queue, as the `trainer` service on the hosts in `train_hosts`, at the low class's nice with `train_threads` threads.
+
+- **`queue train-serve`** takes clipped Adam steps on the quantile loss of each run's time series, from the run-data file: each step the runs finished since the last look plus `train_replay` (4) older runs drawn by their fading weights, so rare commands keep being learned. It replaces the weights file whole (its one writer).
+- **`queue train-init`** trains afresh on the event and series logs, read-only and in memory, for `--epochs` passes; it is refused while `train-serve` runs.
+- Old runs fade with `train_half_life_h` (0, the default: no fading); `train_exclude` names runs to skip, by machine (`all`, or `before <time>`).
+- The trainer writes its status (`queue-<name>-train-status.json`: runs learned per machine, steps, loss by hour) with each weights write, and its loss over time to `<logs>/queue-<name>-train.jsonl`.
+
+## Shadow predictions and calibration
+
+With `predictor_shadow = true` and valid weights, the dispatcher asks both the model and the default about each shard it starts and, when the shard ends, logs both beside the outcome in `<logs>/queue-<name>-shadow.jsonl`. The shadow decides nothing.
+
+The model's high estimates of peak, CPU and remaining time are calibrated by split conformal prediction: each is moved, in `log1p` units, by the margin that would have made it cover 90 % of the runs scored in the last two hours (none before 50 runs). The dispatcher holds one calibrator, used by the shadow and by the model predictor alike.
+
+## Evaluating by replay
+
+Settings are chosen by replaying the queue's own history, split in time and never at random:
+
+- **`queue train-eval [--half-life H] [--replay K] [--cutoff T] [--logs DIR]`** trains as `train-init` would up to the cutoff (default: the start of the most recent 20 % of runs), then follows the rest as `train-serve` does, and scores each later run at its start as the shadow does: median error of the typical estimate and coverage of the high one, for peak, CPU and remaining time, for the calibrated model, the raw model and the default. It also reports how fast the model learns a command it had not seen. It is read-only; `--logs` reads a frozen copy.
+- **The switch rule** (`holdout.switch_rule`): the queue moves to the model only when, on each of peak, CPU and remaining time, the calibrated model's high estimate covers at least 90 % and its typical error is at most the default's. `train-eval` ends with this verdict.
+- The memory spread's constants (the t's degrees of freedom, the windows) were chosen the same way: by replaying recorded starts and counting the share of runs past their reservation at the target `alpha`.
+
+## The model's status
+
+`queue predictor` (`--window hour|day`, `--machines`, `--details`), the dashboard's Model card and `dasteam top` state in plain words whether the model is shadowing, active, not ready or off; when the current weights went live; per window and machine the typical error of model and default and how often their high estimate holds (target 90 %), with a verdict; the hourly trend; and the training window.
+
+## Settings
+
+Per queue (`[queues.<name>]` in `config.toml`):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation, in (0, 0.5) |
+| `mem_pending_factor` | 1.0 | Weight of the running shards' growth to their typical peak |
+| `predictor` | `default` | `default` or `model` |
+| `predictor_max_age_s` | 86400 | Weights older than this are stale |
+| `predictor_per_machine` | false | A model vector per machine |
+| `predictor_shadow` | false | Log model and default predictions beside outcomes |
+| `train_hosts` | `[]` | Hosts where `dasteam_ctrl` runs the trainer |
+| `train_threads` | 2 | PyTorch threads |
+| `train_replay` | 4 | Older runs replayed per online step (0: none) |
+| `train_half_life_h` | 0 | Fading of old runs in hours (0: none) |
+| `train_exclude` | `{}` | `{ <machine> = "all" }` or `{ <machine> = "before <ISO time with offset>" }` |
