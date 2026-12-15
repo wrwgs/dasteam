@@ -27,6 +27,7 @@ Delegate priority, never thread counts or `nice` values. A task with `--pr` clos
 | The architect | Soundness findings, ruling requests, merge and ready decisions, owner decisions | Receipts, status, capacity, liveness, tip moves, `--cc` |
 | Another team's mail (`Sender@their-team` in your topic) | Answer with `msg send --re <id>`, or hand it to the right member | |
 | A soundness issue, regression, vanished rejection or owner decision | Quote it verbatim, with message and artifact ids | Paraphrasing it |
+| A decision only the owner can make | Ask with `msg ask-owner`, with your recommendation, also when he is in your session (then also say it in chat) | Asking only in chat; leaving a member's question to him unasked |
 
 ## The queue
 Look at `queue list` at your natural steps (when the listener returns, before a push, before a status); no polling loop.
