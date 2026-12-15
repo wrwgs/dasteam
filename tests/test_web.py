@@ -113,6 +113,134 @@ assert.deepEqual(shape(tt(old())), [1, [[2, []], [3, []]]]);
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_roster_folds_sub_agents(self) -> None:
+        # A member's sub-agents are folded unless this browser opened them; folded, the member's toggle
+        # shows how many it hides (every depth, as filtered). The choice is kept in local storage, read
+        # on load, and survives the rebuilds of later snapshots.
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+// A small DOM: elements with attributes, children, text, listeners and focus.
+class Node_ { constructor(tag) { this.nodeType = 1; this.tag = tag; this.attrs = {}; this.children = []; this.className = ""; this.dataset = {}; this._text = null; this.on = {}; }
+  setAttribute(k, v) { this.attrs[k] = String(v); } addEventListener(k, f) { this.on[k] = f; }
+  append(...ks) { for (const k of ks) this.children.push(typeof k === "string" ? { text: k } : k); }
+  replaceChildren(...ks) { this.children = []; this.append(...ks); }
+  set textContent(t) { this._text = t; this.children = []; } get textContent() { return this._text != null ? this._text : this.children.map(c => c.text != null ? c.text : c.textContent).join(""); }
+  get classList() { return { contains: c => this.className.split(" ").includes(c) }; }
+  focus() { document.activeElement = this; }
+  all() { return [this, ...this.children.filter(c => c.tag).flatMap(c => c.all())]; } }
+const byId = { roster: new Node_("div"), rcount: new Node_("span") };
+const document = { createElement: t => new Node_(t), createTextNode: t => ({ text: t }), getElementById: id => byId[id], activeElement: null };
+const store = new Map();
+const localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)) };
+const card = {}, isTouch = false, memo = {};
+let ui, snap = null;
+const fresh = () => { ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set() }; };
+const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
+const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
+eval([fn("el"), fn("matches"), fn("age"), line("replace"), line("setText"), fn("section"), fn("memberEntry"), fn("renderRoster"), fn("toggleKids"),
+      page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], "const narrowLayout = () => false;",
+      "globalThis.renderRoster = renderRoster; globalThis.section = section;"].join("\n"));
+const load = page.match(/^try \{ ui\.openKids = .*$/m)[0];
+const rosterLine = page.match(/^  section\("roster", .*$/m)[0];
+globalThis.render = () => { const s = snap; eval(rosterLine); };
+const member = (agent, parent = null, status = "") =>
+  ({ agent, agent_key: agent.toLowerCase(), parent, topics: ["t1"], role: "member", state: "listening", cli: "claude", age_s: 5, status });
+const roster = (status = "") => [member("Hector", null, "lead"), member("Hector.a", "hector", status), member("Hector.b", "hector", "lead too"),
+  member("Hector.b.c", "hector.b", "lead"), member("Priam"), member("Priam.x", "priam"), member("Zed")];
+const show = s => { snap = { roster: s }; render(); };
+const names = () => byId.roster.all().filter(n => n.className === "name").map(n => n.textContent);
+const toggle = name => { const m = byId.roster.all().find(n => n.className === "member" && n.all().some(x => x.className === "name" && x.textContent === name));
+  return m.all().find(n => n.className === "fold"); };
+const state = name => { const b = toggle(name); return b && [b.textContent, b.attrs["aria-expanded"], b.attrs["aria-label"]]; };
+
+// Nothing stored: every member with sub-agents is folded and says how many it hides; none: no toggle.
+fresh(); eval(load); show(roster());
+assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
+assert.deepEqual(state("Hector"), ["▸ 3 sub-agents", "false", "3 sub-agents"]);  // Hector.b.c counts in Hector's total
+assert.deepEqual(state("Priam"), ["▸ 1 sub-agent", "false", "1 sub-agent"]);
+assert.equal(state("Zed"), undefined);
+assert.equal(toggle("Hector").tag, "button");
+assert.equal(toggle("Hector").attrs.type, "button");
+// Opening: its sub-agents shown, a nested member with sub-agents folded on its own; the choice stored.
+store.set("dasteam-roster-open", JSON.stringify(["gone"]));  // a member that left: dropped on the next save
+ui.openKids.add("gone");
+toggle("Hector").on.click();
+assert.deepEqual(names(), ["Hector", "Hector.a", "Hector.b", "Priam", "Zed"]);
+assert.deepEqual(state("Hector"), ["▾", "true", "3 sub-agents"]);
+assert.deepEqual(state("Hector.b"), ["▸ 1 sub-agent", "false", "1 sub-agent"]);
+assert.deepEqual(JSON.parse(store.get("dasteam-roster-open")), ["hector"]);
+// A later snapshot rebuilds the roster: Hector stays open, and the toggle that had the focus keeps it.
+const before = toggle("Hector");
+document.activeElement = before;
+show(roster("building"));
+assert.notEqual(toggle("Hector"), before);
+assert.equal(document.activeElement, toggle("Hector"));
+assert.deepEqual(names(), ["Hector", "Hector.a", "Hector.b", "Priam", "Zed"]);
+// Folding again stores that too.
+toggle("Hector").on.click();
+assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
+assert.deepEqual(JSON.parse(store.get("dasteam-roster-open")), []);
+// The count is of the sub-agents the filter shows: "lead" leaves Hector, Hector.b and Hector.b.c.
+ui.query = "lead"; render();
+assert.deepEqual(names(), ["Hector"]);
+assert.deepEqual(state("Hector"), ["▸ 2 sub-agents", "false", "2 sub-agents"]);
+// A new page load reads the stored choice: Priam open at once.
+store.set("dasteam-roster-open", JSON.stringify(["priam"]));
+fresh(); delete memo.roster; eval(load); show(roster());
+assert.deepEqual(names(), ["Hector", "Priam", "Priam.x", "Zed"]);
+assert.deepEqual(state("Priam"), ["▾", "true", "1 sub-agent"]);
+// An unreadable stored value: the default, everything folded.
+store.set("dasteam-roster-open", "{");
+fresh(); delete memo.roster; eval(load); show(roster());
+assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
+// On a phone the toggle is a tap target as large as the other buttons in a list.
+const query = page.match(/const narrowQuery = .*?matchMedia\("([^"]+)"\)/)[1];
+const mobile = page.slice(page.indexOf("@media " + query + " {"));
+assert.ok(/\n  \.member \.fold \{ min-height: 44px;/.test(mobile.slice(0, mobile.indexOf("\n}\n"))));
+"""
+        subprocess.run(["node", "-e", script, str(page)], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_backpressure_as_glyphs(self) -> None:
+        # A host's backpressure shows as its glyph from the blocked-reason table, the words in its
+        # tooltip and label, not as the reason's name ("[cpu_throttled]", "[reclaim]"); a reason
+        # outside the table keeps its name.
+        from dasteam.queue.blocked import BLOCKED
+
+        self.store.set_queue_meta("default", "last_tick", {
+            "t": time.time(),
+            "local": {"name": "presto", "running": 1, "cpu_meas": 1.0, "cpu_budget": 8.0, "backpressure": "cpu_throttled"},
+            "workers": {"moderato": {"running": 1, "cpu_meas": 1.0, "cpu_budget": 8.0, "backpressure": "reclaim"},
+                        "vivace": {"running": 0, "cpu_meas": 0.0, "cpu_budget": 8.0, "backpressure": "swap_out"}},
+        })
+        workers = collect(self.store, self.cfg, HostSampler())["queue"]["workers"]
+        self.assertEqual([(w["name"], w.get("backpressure_glyph"), w.get("backpressure_words")) for w in workers],
+                         [("presto", *BLOCKED["cpu_throttled"]), ("moderato", *BLOCKED["reclaim"]), ("vivace", None, None)])
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const workers = JSON.parse(process.argv[2]);
+const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
+const text = n => typeof n === "string" ? n : (n.attrs.text || "") + n.kids.map(text).join("");
+const chip = eval(page.match(/^const gib = .*$/m)[0] + "\n" + page.match(/^const cores = .*$/m)[0] + "\n" +
+                  page.match(/^function workerChip\(.*?^}/ms)[0] + "\nworkerChip");
+const [presto, moderato, vivace] = workers.map(chip);
+const bp = c => c.kids.find(k => k.attrs && k.attrs.class === "wbp");
+for (const [c, glyph, words] of [[presto, "◔", "CPU throttled"], [moderato, "▤", "memory reclaim"]]) {
+  assert.equal(bp(c).attrs.text, glyph);
+  assert.equal(bp(c).attrs.title, "backpressure: " + words);
+  assert.equal(bp(c).attrs["aria-label"], "backpressure: " + words);
+  assert.ok(!/throttled|reclaim/.test(text(c)), text(c));
+  assert.ok(c.attrs.title.includes("backpressure: " + words), c.attrs.title);
+}
+assert.equal(bp(vivace).attrs.text, "[swap_out]");
+"""
+        subprocess.run(["node", "-e", script, str(page), json.dumps(workers)], check=True)
+
     def test_pr_links_in_chains_and_trees(self) -> None:
         from dasteam.tui.snapshot import pr_groups
 

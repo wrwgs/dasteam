@@ -227,6 +227,15 @@ def pr_groups(watches: list[dict[str, Any]], pr_links: str | dict[str, str] = "g
     return groups
 
 
+def _backpressure_glyph(host: dict[str, Any]) -> dict[str, Any]:
+    """A host's backpressure with its glyph and words from the blocked-reason table (`blocked.BLOCKED`),
+    for the page to show the glyph; a reason outside the table keeps its name only."""
+    bp = host.get("backpressure")
+    if bp in blocked.BLOCKED:
+        host["backpressure_glyph"], host["backpressure_words"] = blocked.BLOCKED[bp]
+    return host
+
+
 def shape_messages(msgs: list[dict[str, Any]], config: DasteamConfig, *, bodies: bool) -> list[dict[str, Any]]:
     """Messages as the dashboard shows them: a headline and local time, the body cut at BODY_PREVIEW."""
     out_list = []
@@ -297,10 +306,10 @@ def collect(
             local = lt.get("local")
             if isinstance(local, dict) and local.get("name"):
                 local_names[qn] = str(local["name"])
-                workers.append({**local, "name": str(local["name"]), "queue": qn, "local": True})
+                workers.append(_backpressure_glyph({**local, "name": str(local["name"]), "queue": qn, "local": True}))
             for wname, wst in sorted((lt.get("workers") or {}).items()):
                 if isinstance(wst, dict):
-                    workers.append({"name": str(wname), "queue": qn, **wst, "local": False})
+                    workers.append(_backpressure_glyph({"name": str(wname), "queue": qn, **wst, "local": False}))
             delivered = _add_delivered(delivered, lt, now)
             if qn == (queue_name or "default") and isinstance(lt.get("model"), dict):
                 model = dict(lt["model"])

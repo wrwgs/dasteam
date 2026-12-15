@@ -416,6 +416,46 @@ class TestOwnerQuestionsOnThePage(unittest.TestCase):
         self.store.withdraw_owner_question(question_id=withdrawn["id"], by="Hector", reason="answered in chat")
         self.assertEqual(self.post({"id": withdrawn["id"], "choice": "yes"}, token)[0], 409)
 
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_question_mail_is_not_unread_mail(self) -> None:
+        # The owner's case (12-15): the page is open, an agent asks him, he answers on the page; the
+        # question and its exchange are in his mail, but the mail badge does not count them (the
+        # Questions badge tracks them). A plain message from the agent still counts.
+        self.dash.next_payload(0, 5.0)
+        before = self.snapshot()
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
+        self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="Which release?")
+        self.store.reply_owner_question(question_id=q["id"], by="Hector", text="The next one.")
+        self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="yes")
+        gone = self.store.ask_owner(topic="t1", sender="Hector", text="Other?")
+        self.store.withdraw_owner_question(question_id=gone["id"], by="Hector", reason="answered in chat")
+        self.store.ask_owner(topic="t1", sender="Hector", text="Still open?")
+        plain = self.store.send_message(topic="t1", sender="Hector", to=["Wolf"], kind="fyi", subject="done", body="merged")
+        after = self.wait_for(lambda s: any(m["id"] == plain["id"] for m in s["mail"]["messages"]))
+        # The mail panel still lists them all: three questions, the reply, the withdrawal, the message.
+        incoming = [m["kind"] for m in after["mail"]["messages"] if m["sender_disp"] != "Wolf"]
+        self.assertEqual(incoming, ["owner_question", "reply", "owner_question", "withdrawn", "owner_question", "fyi"])
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const page = fs.readFileSync(process.argv[1], "utf8");
+const [before, after] = [JSON.parse(process.argv[2]), JSON.parse(process.argv[3])];
+const byId = { mailbtn: { hidden: true, classList: { toggle() {} } }, mail: { hidden: true }, mailbadge: { textContent: "" } };
+const document = { getElementById: id => byId[id] };
+const store = new Map();
+const localStorage = { getItem: k => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
+const mail = { open: false, seen: null };
+const setText = (id, t) => { byId[id].textContent = t; };
+eval(page.slice(page.indexOf("const incoming = "), page.indexOf("function setReply(")) +
+     page.match(/^function renderMail\(.*?^}/ms)[0] + "\nglobalThis.renderMail = renderMail;");
+renderMail(before);  // the page open before the question came
+assert.equal(byId.mailbadge.textContent, "");
+renderMail(after);
+assert.equal(byId.mailbadge.textContent, "1");  // the plain message only
+"""
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        subprocess.run(["node", "-e", script, str(page), json.dumps(before), json.dumps(after)], check=True)
+
     def test_answering_needs_an_owner_name(self) -> None:
         q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
         self.dash.ui["as"] = None
