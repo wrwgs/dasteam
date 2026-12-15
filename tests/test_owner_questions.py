@@ -1,0 +1,533 @@
+"""Questions for the owner: the record (store), `msg ask-owner`, and the dashboard panel and answer."""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import shutil
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+from dasteam.config import load_config
+from dasteam.daemon.server import start_daemon
+from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.store.client import RemoteStore
+from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.tui.web import LOCAL_HOSTS, SEND_MAX, Dashboard, make_handler
+from dasteam.util import EX_USAGE, Conflict, NotFound, UsageError
+
+PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+
+
+def _home(root: Path, owner: str | None = "Wolf") -> Path:
+    home = root / "dasteam"
+    home.mkdir(parents=True, exist_ok=True)
+    web = '[web]\nlisten = "127.0.0.1:0"\n' + (f'as = "{owner}"\n' if owner else "")
+    (home / "config.toml").write_text(web, encoding="utf-8")
+    return home
+
+
+class TestOwnerQuestionStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = _home(Path(self.tmp.name))
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("t1")
+        self.store.create_topic("t2")
+        self.store.join_session(session_id="p", agent="Priam", topics=["t1"], role="manager")
+        self.store.join_session(session_id="h", agent="Hector", topics=["t1"])
+        self.store.join_session(session_id="hs", agent="Hector.sub", topics=["t1"], status="a task")
+        self.store.join_session(session_id="o", agent="Other", topics=["t2"])
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_ask_records_one_question_addressed_to_the_owner(self) -> None:
+        task = self.store.add_task(topic="t1", title="land it", owner="Hector", assigner="Priam")
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship the change?\nIt moves the API.",
+                                 task_id=task["id"])
+        self.assertEqual((q["state"], q["asker"], q["owner"], q["topic"], q["options"], q["task_id"]),
+                         ("waiting_owner", "Hector", "Wolf", "t1", ["yes", "no"], task["id"]))
+        self.assertEqual(q["thread"], [])
+        self.assertEqual(q["text"], "Ship the change?\nIt moves the API.")
+        # The question is the message: its text is stored once, in the mail to the owner.
+        [m] = self.store.read_messages([q["id"]])
+        self.assertEqual((m["kind"], m["sender_disp"], m["to"], m["subject"], m["body"], m["task_id"]),
+                         ("owner_question", "Hector", ["Wolf"], "Ship the change?", q["text"], task["id"]))
+        cols = {r["name"] for r in self.store.query_sql("SELECT name FROM pragma_table_info('owner_questions')")}
+        self.assertFalse(cols & {"text", "body", "subject", "asker", "topic"})
+        self.assertEqual([x["id"] for x in self.store.owner_questions()], [q["id"]])
+        other = self.store.ask_owner(topic="t1", sender="Hector.sub", text="Which one?", options=["A", "b", " c "])
+        self.assertEqual(other["options"], ["A", "b", "c"])
+        self.assertEqual([x["id"] for x in self.store.owner_questions(to="wolf")], [q["id"], other["id"]])  # oldest first
+        self.assertEqual(self.store.owner_questions(to="Priam"), [])
+        self.assertEqual(self.store.owner_questions(topics=["t2"]), [])
+
+    def test_ask_refusals(self) -> None:
+        for kw, why in (
+            ({"text": "  "}, "empty"),
+            ({"text": "x" * (self.cfg.inline_body_limit + 1)}, "too long"),
+            ({"text": "?", "options": ["yes", "Yes"]}, "duplicate option"),
+            ({"text": "?", "options": ["", "no"]}, "empty option"),
+            ({"text": "?", "options": ["x" * 41]}, "long option"),
+            ({"text": "?", "options": [str(i) for i in range(9)]}, "too many options"),
+            ({"text": "?", "task_id": 999}, "no such task"),
+        ):
+            with self.subTest(why), self.assertRaises(UsageError):
+                self.store.ask_owner(topic="t1", sender="Hector", **kw)
+        with self.assertRaises(UsageError):  # the owner does not ask itself
+            self.store.ask_owner(topic="t1", sender="Wolf", text="?")
+        with self.assertRaises(UsageError):  # a member posts only into a team it has joined
+            self.store.ask_owner(topic="t2", sender="Hector", text="?")
+        self.assertEqual(self.store.owner_questions(state="all"), [])
+
+    def test_ask_needs_a_named_owner(self) -> None:
+        cfg = load_config(home=_home(Path(self.tmp.name) / "noowner", owner=None), allow_unsafe_fs=True)
+        store = LocalStore(cfg)
+        try:
+            store.create_topic("t1")
+            store.join_session(session_id="h", agent="Hector", topics=["t1"])
+            with self.assertRaisesRegex(UsageError, r"\[web\] as"):
+                store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
+        finally:
+            store.close()
+
+    def test_answer_closes_it_and_mails_the_decision_to_the_asker(self) -> None:
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
+        before = self.store.unread(agent="Hector", topics=["t1"])["actionable_count"]
+        with self.assertRaises(UsageError):  # only the owner answers
+            self.store.answer_owner_question(question_id=q["id"], by="Priam", choice="yes")
+        with self.assertRaises(UsageError):
+            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="maybe")
+        with self.assertRaises(UsageError):  # an answer is an option; text alone is a follow-up
+            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="", text="why?")
+        with self.assertRaises(NotFound):
+            self.store.answer_owner_question(question_id=q["id"] + 1000, by="Wolf", choice="yes")
+        res = self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="YES", text="but tag it first")
+        self.assertEqual((res["state"], res["choice"], res["closed_by"]), ("answered", "yes", "Wolf"))
+        [reply] = self.store.read_messages([res["reply_id"]])
+        self.assertEqual((reply["kind"], reply["sender_disp"], reply["to"], reply["reply_to"], reply["topic"]),
+                         ("decision", "Wolf", ["Hector"], q["id"], "t1"))
+        self.assertEqual(reply["body"], "yes\n\nbut tag it first")
+        self.assertEqual(res["answer"], reply["body"])  # read through the reply: no second copy
+        self.assertEqual(self.store.unread(agent="Hector", topics=["t1"])["actionable_count"], before + 1)
+        self.assertEqual(self.store.owner_questions(), [])
+        with self.assertRaises(Conflict):
+            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="no")
+        with self.assertRaises(Conflict):
+            self.store.withdraw_owner_question(question_id=q["id"], by="Hector", reason="moot")
+        self.assertEqual(len(self.store.get_thread(q["id"])), 2)  # one answer, nothing more
+        [entry] = res["thread"]
+        self.assertEqual((entry["id"], entry["author"], entry["text"]), (reply["id"], "owner", reply["body"]))
+
+    def test_follow_up_keeps_it_open_and_mails_the_asker(self) -> None:
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
+        before = self.store.unread(agent="Hector", topics=["t1"])["actionable_count"]
+        with self.assertRaises(UsageError):  # only the owner asks back
+            self.store.follow_up_owner_question(question_id=q["id"], by="Priam", text="why?")
+        with self.assertRaises(UsageError):
+            self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="  ")
+        with self.assertRaises(NotFound):
+            self.store.follow_up_owner_question(question_id=q["id"] + 1000, by="Wolf", text="why?")
+        res = self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="Which release?")
+        self.assertEqual((res["state"], res["choice"], res["reply_id"]), ("waiting_agent", None, None))
+        [entry] = res["thread"]
+        [m] = self.store.read_messages([entry["id"]])
+        self.assertEqual((m["kind"], m["sender_disp"], m["to"], m["reply_to"], m["body"], m["priority"]),
+                         ("question", "Wolf", ["Hector"], q["id"], "Which release?", "normal"))
+        self.assertEqual((entry["author"], entry["who"], entry["text"]), ("owner", "Wolf", "Which release?"))
+        self.assertEqual(self.store.unread(agent="Hector", topics=["t1"])["actionable_count"], before + 1)
+        self.assertEqual([x["id"] for x in self.store.owner_questions()], [q["id"]])  # still open
+        # A second follow-up while it waits on the agent is fine; Yes/No still closes it.
+        self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="And which branch?")
+        res = self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="no")
+        self.assertEqual((res["state"], len(res["thread"])), ("answered", 3))
+        with self.assertRaises(Conflict):
+            self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="later?")
+
+    def test_reply_flips_the_state_back_to_the_owner(self) -> None:
+        q = self.store.ask_owner(topic="t1", sender="Hector.sub", text="Which approach?", options=["A", "B"])
+        self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="What does B cost?")
+        for by in ("Priam", "Other", "Wolf", "Hector.other"):
+            with self.subTest(by=by), self.assertRaises(UsageError):
+                self.store.reply_owner_question(question_id=q["id"], by=by, text="it costs a day")
+        with self.assertRaises(UsageError):
+            self.store.reply_owner_question(question_id=q["id"], by="Hector.sub", text=" ")
+        with self.assertRaises(NotFound):
+            self.store.reply_owner_question(question_id=q["id"] + 1000, by="Hector.sub", text="x")
+        res = self.store.reply_owner_question(question_id=q["id"], by="Hector.sub", text="A day of work.")
+        self.assertEqual(res["state"], "waiting_owner")
+        follow, reply = res["thread"]
+        [m] = self.store.read_messages([reply["id"]])
+        self.assertEqual((m["kind"], m["sender_disp"], m["to"], m["reply_to"], m["body"]),
+                         ("reply", "Hector.sub", ["Wolf"], q["id"], "A day of work."))
+        self.assertEqual([(e["author"], e["who"]) for e in res["thread"]], [("owner", "Wolf"), ("agent", "Hector.sub")])
+        # The parent may reply too; a sub-agent that is gone gets the next follow-up through its parent.
+        self.store.reply_owner_question(question_id=q["id"], by="Hector", text="Also: B needs a migration.")
+        self.store.leave_session(session_id="hs", done_status="[DONE] finished")
+        res = self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="Who does it?")
+        [m] = self.store.read_messages([res["thread"][-1]["id"]])
+        self.assertEqual(m["to"], ["Hector"])
+        res = self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="a")
+        self.assertEqual((res["state"], res["choice"]), ("answered", "A"))
+        with self.assertRaises(Conflict):
+            self.store.reply_owner_question(question_id=q["id"], by="Hector", text="late")
+
+    def test_withdraw_by_the_asker_or_its_parent(self) -> None:
+        q = self.store.ask_owner(topic="t1", sender="Hector.sub", text="Ship it?")
+        for by in ("Priam", "Other", "Wolf", "Hector.other"):
+            with self.subTest(by=by), self.assertRaises(UsageError):
+                self.store.withdraw_owner_question(question_id=q["id"], by=by, reason="answered in chat")
+        with self.assertRaises(UsageError):
+            self.store.withdraw_owner_question(question_id=q["id"], by="Hector", reason=" ")
+        with self.assertRaises(NotFound):
+            self.store.withdraw_owner_question(question_id=q["id"] + 1000, by="Hector", reason="x")
+        res = self.store.withdraw_owner_question(question_id=q["id"], by="Hector", reason="answered in chat")
+        self.assertEqual((res["state"], res["closed_by"], res["reason"], res["answer"]),
+                         ("withdrawn", "Hector", "answered in chat", None))
+        [note] = self.store.read_messages([res["reply_id"]])
+        self.assertEqual((note["to"], note["reply_to"], note["priority"]), (["Wolf"], q["id"], "fyi"))
+        with self.assertRaises(Conflict):
+            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="yes")
+        own = self.store.ask_owner(topic="t1", sender="Hector", text="Again?")
+        self.assertEqual(self.store.withdraw_owner_question(question_id=own["id"], by="Hector", reason="later")["state"],
+                         "withdrawn")
+        self.assertEqual([x["state"] for x in self.store.owner_questions(state="all")], ["withdrawn", "withdrawn"])
+        with self.assertRaises(UsageError):
+            self.store.owner_questions(state="pending")
+
+    def test_a_plain_message_is_no_question(self) -> None:
+        m = self.store.send_message(topic="t1", sender="Hector", to=["Wolf"], kind="question", body="Ship it?")
+        with self.assertRaises(NotFound):
+            self.store.answer_owner_question(question_id=m["id"], by="Wolf", choice="yes")
+
+    def test_over_the_daemon(self) -> None:
+        srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0)
+        threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        try:
+            remote = RemoteStore(self.cfg, f"http://127.0.0.1:{srv.server_address[1]}")
+            q = remote.ask_owner(topic="t1", sender="Hector", text="Ship it?")
+            self.assertEqual([x["id"] for x in remote.owner_questions(to="Wolf")], [q["id"]])
+            self.assertEqual(remote.answer_owner_question(question_id=q["id"], by="Wolf", choice="no")["state"], "answered")
+            with self.assertRaises(Conflict):
+                remote.answer_owner_question(question_id=q["id"], by="Wolf", choice="yes")
+            with self.assertRaises(NotFound):
+                remote.withdraw_owner_question(question_id=q["id"] + 1000, by="Hector", reason="x")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_migration_from_32(self) -> None:
+        self.store.close()
+        conn = sqlite3.connect(self.cfg.db_path)
+        conn.execute("DROP TABLE owner_questions")
+        conn.execute("PRAGMA user_version = 32")
+        conn.commit()
+        conn.close()
+        self.store = LocalStore(self.cfg)  # migrates
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        self.assertGreaterEqual(SCHEMA_VERSION, 33)
+        idx = self.store.query_sql("SELECT name FROM pragma_index_list('owner_questions')")
+        self.assertIn("idx_owner_questions_state", {r["name"] for r in idx})
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
+        self.assertEqual(self.store.owner_questions()[0]["id"], q["id"])
+
+
+class TestAskOwnerCli(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = _home(Path(self.tmp.name))
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("t1")
+        self.store.create_topic("t2")
+        self.store.join_session(session_id="h", agent="Hector", topics=["t1"])
+        self.store.join_session(session_id="o", agent="Other", topics=["t2"])
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def cli(self, *args: str, who: str = "Hector", topic: str = "t1") -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                rc = msg_cli(["--home", str(self.home), "--as", who, "--topic", topic, *args])
+            except SystemExit as e:  # refused by the argument parser
+                rc = int(e.code)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_ask_list_and_withdraw(self) -> None:
+        task = self.store.add_task(topic="t1", title="land it", owner="Hector", assigner="Hector")
+        rc, out, err = self.cli("ask-owner", "Ship the change?", "--task", str(task["id"]))
+        self.assertEqual(rc, 0, err)
+        [q] = self.store.owner_questions()
+        self.assertEqual((q["text"], q["options"], q["task_id"]), ("Ship the change?", ["yes", "no"], task["id"]))
+        self.assertEqual(out.strip(), f"question #{q['id']} -> Wolf [yes|no]")
+        rc, out, err = self.cli("ask-owner", "Which approach?", "--options", "A,B,neither")
+        self.assertEqual(rc, 0, err)
+        second = self.store.owner_questions()[1]
+        self.assertEqual(second["options"], ["A", "B", "neither"])
+        self.cli("ask-owner", "Elsewhere?", who="Other", topic="t2")
+        rc, out, err = self.cli("ask-owner", "--list")
+        self.assertEqual(rc, 0, err)
+        lines = out.strip().splitlines()
+        self.assertEqual(len(lines), 2)  # the caller's team only
+        self.assertTrue(lines[0].startswith(f"#{q['id']} ") and "Hector" in lines[0] and "Ship the change?" in lines[0])
+        self.assertIn(f"task #{task['id']}", lines[0])
+        rc, out, err = self.cli("--json", "ask-owner", "--list")
+        self.assertEqual([x["id"] for x in json.loads(out)], [q["id"], second["id"]])
+        self.assertIn("waiting on Wolf", lines[0])
+        self.store.follow_up_owner_question(question_id=q["id"], by="Wolf", text="Which release?")
+        rc, out, err = self.cli("ask-owner", "--list")
+        self.assertIn("waiting on Hector", out.splitlines()[0])
+        rc, out, err = self.cli("ask-owner", "--reply", str(q["id"]), "The", "next", "one.")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip(), f"question #{q['id']}: reply sent, waiting on Wolf")
+        self.assertEqual(self.store.owner_questions()[0]["thread"][-1]["text"], "The next one.")
+        rc, _, err = self.cli("ask-owner", "--reply", str(q["id"]), "mine", who="Other", topic="t2")
+        self.assertEqual(rc, EX_USAGE)
+        rc, out, err = self.cli("ask-owner", "--withdraw", str(q["id"]), "answered", "in", "chat")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(out.strip(), f"question #{q['id']} withdrawn")
+        self.assertEqual(self.store.owner_questions(state="all")[0]["reason"], "answered in chat")
+        rc, _, err = self.cli("ask-owner", "--withdraw", str(q["id"]), "again")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("withdrawn", err)
+
+    def test_usage(self) -> None:
+        for args in (("ask-owner",), ("ask-owner", "--withdraw", "1"), ("ask-owner", "--list", "extra"),
+                     ("ask-owner", "--list", "--withdraw", "1", "x"), ("ask-owner", "--list", "--options", "a,b"),
+                     ("ask-owner", "--reply", "1"), ("ask-owner", "--reply", "1", "--withdraw", "1", "x"),
+                     ("ask-owner", "--reply", "1", "x", "--task", "2")):
+            with self.subTest(args=args):
+                rc, _, err = self.cli(*args)
+                self.assertEqual(rc, EX_USAGE, err)
+                self.assertEqual(len(err.strip().splitlines()), 1)
+        self.assertEqual(self.store.owner_questions(state="all"), [])
+
+
+class TestOwnerQuestionsOnThePage(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = _home(Path(self.tmp.name))
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("t1")
+        self.store.join_session(session_id="h", agent="Hector", topics=["t1"])
+        self.dash = Dashboard(self.store, self.cfg, interval_s=0.25)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.dash, LOCAL_HOSTS))
+        self.server.daemon_threads = True
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
+        threading.Thread(target=self.dash.run, daemon=True).start()
+
+    def tearDown(self) -> None:
+        self.dash.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.store.close()
+        self.tmp.cleanup()
+
+    def snapshot(self) -> dict:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", "/api/snapshot", headers={"Host": f"localhost:{self.port}"})
+            return json.loads(conn.getresponse().read())
+        finally:
+            conn.close()
+
+    def post(self, body: object, token: str | None, origin: str | None = None) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {"Host": f"localhost:{self.port}", "Content-Type": "application/json"}
+        if token is not None:
+            headers["X-Dasteam-Token"] = token
+        if origin is not None:
+            headers["Origin"] = origin
+        try:
+            conn.request("POST", "/api/questions/answer", body=json.dumps(body), headers=headers)
+            r = conn.getresponse()
+            return r.status, json.loads(r.read() or b"{}")
+        finally:
+            conn.close()
+
+    def wait_for(self, pred) -> dict:
+        deadline = time.monotonic() + 10.0
+        version = self.dash.version
+        while True:
+            snap = self.snapshot()
+            if pred(snap):
+                return snap
+            self.assertLess(time.monotonic(), deadline, "the page never showed it")
+            version, _ = self.dash.next_payload(version, 5.0)
+
+    def test_section_and_answer(self) -> None:
+        self.dash.next_payload(0, 5.0)
+        self.assertEqual(self.snapshot()["questions"], [])
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?\nDetails.")
+        snap = self.wait_for(lambda s: s["questions"])
+        [shown] = snap["questions"]
+        self.assertEqual((shown["id"], shown["asker"], shown["topic"], shown["text"], shown["options"]),
+                         (q["id"], "Hector", "t1", "Ship it?\nDetails.", ["yes", "no"]))
+        token, path_ok = snap["token"], f"http://localhost:{self.port}"
+        self.assertEqual(self.post({"id": q["id"], "choice": "yes"}, None)[0], 403)
+        self.assertEqual(self.post({"id": q["id"], "choice": "yes"}, token, origin="https://evil.example")[0], 403)
+        self.assertEqual(self.post({"id": q["id"], "choice": "yes"}, "stale")[0], 403)
+        for invalid in (True, -1, str(q["id"]), 2**63, None):
+            with self.subTest(id=invalid):
+                self.assertEqual(self.post({"id": invalid, "choice": "yes"}, token)[0], 400)
+        self.assertEqual(self.post([q["id"]], token)[0], 400)
+        self.assertEqual(self.post({"id": q["id"] + 1000, "choice": "yes"}, token)[0], 404)
+        self.assertEqual(self.post({"id": q["id"], "choice": "maybe"}, token)[0], 400)
+        self.assertEqual(self.post({"id": q["id"], "text": "x" * (SEND_MAX + 1)}, token)[0], 400)
+        self.assertEqual(self.post({"id": q["id"]}, token)[0], 400)  # no answer
+        self.assertEqual(self.post({"id": q["id"], "text": "  "}, token)[0], 400)
+        self.assertEqual(self.store.owner_questions()[0]["state"], "waiting_owner")
+        # Text alone: a follow-up to the asker; the question stays open, waiting on the agent.
+        status, res = self.post({"id": q["id"], "text": "Which release?"}, token, origin=path_ok)
+        self.assertEqual((status, res["state"], res["choice"]), (200, "waiting_agent", None))
+        [m] = self.store.read_messages([res["sent"]])
+        self.assertEqual((m["kind"], m["to"], m["reply_to"]), ("question", ["Hector"], q["id"]))
+        snap = self.wait_for(lambda s: s["questions"] and s["questions"][0]["state"] == "waiting_agent")
+        self.assertEqual([(e["author"], e["text"]) for e in snap["questions"][0]["thread"]], [("owner", "Which release?")])
+        self.store.reply_owner_question(question_id=q["id"], by="Hector", text="The next one.")
+        snap = self.wait_for(lambda s: s["questions"] and s["questions"][0]["state"] == "waiting_owner")
+        self.assertEqual([e["author"] for e in snap["questions"][0]["thread"]], ["owner", "agent"])
+        # Yes/No with text: answers and closes; the text is in the decision mail.
+        status, res = self.post({"id": q["id"], "choice": "no", "text": "not this week"}, token, origin=path_ok)
+        self.assertEqual((status, res["state"], res["choice"]), (200, "answered", "no"))
+        [reply] = self.store.read_messages([res["reply_id"]])
+        self.assertEqual((reply["kind"], reply["sender_disp"], reply["to"], reply["reply_to"], reply["body"]),
+                         ("decision", "Wolf", ["Hector"], q["id"], "no\n\nnot this week"))
+        self.assertEqual(self.post({"id": q["id"], "text": "and?"}, token)[0], 409)
+        self.assertEqual(self.post({"id": q["id"], "choice": "yes"}, token)[0], 409)
+        self.wait_for(lambda s: not s["questions"])
+        withdrawn = self.store.ask_owner(topic="t1", sender="Hector", text="Other?")
+        self.store.withdraw_owner_question(question_id=withdrawn["id"], by="Hector", reason="answered in chat")
+        self.assertEqual(self.post({"id": withdrawn["id"], "choice": "yes"}, token)[0], 409)
+
+    def test_answering_needs_an_owner_name(self) -> None:
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
+        self.dash.ui["as"] = None
+        self.dash.next_payload(0, 5.0)
+        status, err = self.post({"id": q["id"], "choice": "yes"}, self.snapshot()["token"])
+        self.assertEqual(status, 400)
+        self.assertIn("[web] as", err["error"])
+
+    def test_event_stream_carries_the_section_when_it_changes(self) -> None:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("GET", "/api/events", headers={"Host": "127.0.0.1"})
+            r = conn.getresponse()
+
+            def event() -> dict:
+                while True:
+                    line = r.fp.readline()
+                    if line.startswith(b"data: "):
+                        return json.loads(line[6:])
+
+            first = event()
+            self.assertEqual(first["questions"], [])  # the whole snapshot first
+            self.assertNotIn("questions", event())  # unchanged: not sent again
+            q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
+            deadline = time.monotonic() + 10.0
+            while True:
+                ev = event()
+                if "questions" in ev:
+                    break
+                self.assertLess(time.monotonic(), deadline)
+            self.assertEqual([x["id"] for x in ev["questions"]], [q["id"]])
+        finally:
+            conn.close()
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_page_groups_and_popup(self) -> None:
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const fn = name => eval(page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0] + "\n" + name);
+const groups = fn("questionGroups"), fresh = fn("questionsToShow"), questionKey = fn("questionKey");
+const q = (id, asker, created_at, topic = "t1", state = "waiting_owner", thread = []) =>
+  ({id, asker, created_at, topic, state, thread});
+// By agent, the agent with the oldest question first; each agent's questions oldest first.
+const g = groups([q(3, "Zed", 30), q(1, "Ann", 20), q(2, "Zed", 10), q(4, "Ann", 5, "t2")]);
+assert.deepEqual(g.map(x => [x.asker, x.questions.map(y => y.id)]), [["Ann", [4, 1]], ["Zed", [2, 3]]]);
+assert.deepEqual(g[0].teams, ["t1", "t2"]);
+// The popup: on load while any waits on the owner, then for one the page has not shown in that
+// form: a new question, or one the agent replied to (back to waiting on the owner).
+const k1 = questionKey(q(1, "A", 1));
+assert.deepEqual(fresh([q(1, "A", 1)], new Set(), true), [1]);
+assert.deepEqual(fresh([q(1, "A", 1)], new Set([k1]), true), [1]);
+assert.deepEqual(fresh([q(1, "A", 1)], new Set([k1]), false), []);
+assert.deepEqual(fresh([q(1, "A", 1), q(2, "B", 2)], new Set([k1]), false), [2]);
+assert.deepEqual(fresh([], new Set(), true), []);
+const asked = q(1, "A", 1, "t1", "waiting_agent", [{id: 5, author: "owner"}]);
+assert.deepEqual(fresh([asked], new Set([k1]), false), []);  // waiting on the agent: no popup
+assert.deepEqual(fresh([asked], new Set(), true), []);
+const replied = q(1, "A", 1, "t1", "waiting_owner", [{id: 5, author: "owner"}, {id: 6, author: "agent"}]);
+assert.deepEqual(fresh([replied], new Set([k1, questionKey(asked)]), false), [1]);  // pops up again
+assert.notEqual(questionKey(replied), k1);
+// A question's card: its text, task link and age, one button per option, a text field and Submit.
+const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
+const md = text => [text], age = s => `${s}s`, taskCard = t => t, memo = {}, render = () => {};
+const quest = {drafts: new Map([[7, "draft"]]), choice: new Map([[7, "no"]]), state: new Map()};
+const card = eval(page.match(/^function questionCard\(.*?^}/ms)[0] + "\nquestionCard")(
+  {id: 7, topic: "t1", task_id: 3, created_at: 100, time: "10:00", text: "Ship it?", options: ["yes", "no"],
+   asker: "Hector", state: "waiting_agent", thread: [{id: 8, author: "owner", who: "Wolf", text: "Which release?", created_at: 120},
+                                                     {id: 9, author: "agent", who: "Hector", text: "The next one.", created_at: 150}]},
+  {t: 160, tasks: [{id: 3, title: "land"}]}, "panel");
+const all = n => [n, ...(n.kids || []).flatMap(k => typeof k === "object" ? all(k) : [])];
+const nodes = all(card), texts = nodes.map(n => n.attrs && n.attrs.text);
+// One button per option (answers and closes, with the text), the text field and a follow-up button.
+assert.deepEqual(nodes.filter(n => n.attrs.class === "qopt").map(n => n.attrs.text), ["yes", "no"]);
+assert.ok(texts.includes("Send follow-up") && texts.includes("task #3") && texts.includes("60s") && texts.includes("#7"));
+assert.ok(texts.includes("waiting on Hector"));
+// The exchange as a short thread, oldest first, after the question.
+const entries = nodes.filter(n => n.attrs.class && n.attrs.class.startsWith("qentry"));
+assert.deepEqual(entries.map(n => [n.attrs.class, all(n).flatMap(x => x.kids || []).filter(k => typeof k === "string")]),
+                 [["qentry owner", ["Which release?"]], ["qentry agent", ["The next one."]]]);
+assert.equal(nodes.find(n => n.tag === "textarea").value, "draft");
+assert.ok(nodes.find(n => n.attrs.class === "qbody md").kids.includes("Ship it?"));
+for (const id of ["qbtn", "qbadge", "sec-questions", "qmodal"]) assert.ok(page.includes(`id="${id}"`), id);
+// Mail and Questions are one set of elements (ids unique in the page), served on the second line
+// before the team selector: mail, then questions, then the chips; not in the header.
+const ids = [...page.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
+assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i), []);
+const second = page.match(/<div class="filters" id="filters">[\s\S]*?id="theme"/)[0];
+const at = id => second.indexOf(`id="${id}"`);
+assert.ok(at("pageactions") > 0 && at("pageactions") < at("mailbtn") && at("mailbtn") < at("qbtn") && at("qbtn") < at("chips"), second);
+const header = page.match(/<header>[\s\S]*?<\/header>/)[0];
+assert.ok(!header.includes('id="mailbtn"') && !header.includes('id="qbtn"'));
+// The page moves them by the narrow-layout query, the same query as the mobile stylesheet, which
+// hides the second line (it is the Filter sheet there): phones get them in the header's actions,
+// after Filter; wider screens keep them before the team selector.
+const query = page.match(/const narrowQuery = .*?matchMedia\("([^"]+)"\)/)[1];
+const mobile = page.slice(page.indexOf("@media " + query + " {"));
+assert.ok(page.includes("@media " + query + " {") && /\n  \.filters \{ display: none; \}/.test(mobile.slice(0, mobile.indexOf("\n}\n"))));
+const calls = [];
+const box = {id: "pageactions"};
+const document = {
+  getElementById: id => id === "pageactions" ? box : {id, before: x => calls.push(["before", id, x.id])},
+  querySelector: sel => ({sel, append: x => calls.push(["append", sel, x.id])}),
+};
+const place = eval(page.match(/^function placePageActions\(.*?^}/ms)[0] + "\nplacePageActions");
+place(true); place(false);
+assert.deepEqual(calls, [["append", "header .hactions", "pageactions"], ["before", "chips", "pageactions"]]);
+assert.ok(/placePageActions\(narrowLayout\(\)\)/.test(page) && /addEventListener\("change", \(\) => placePageActions\(narrowLayout\(\)\)\)/.test(page));
+assert.ok(page.includes('fetch("api/questions/answer"'));
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

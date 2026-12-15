@@ -20,7 +20,7 @@ from typing import Any
 
 from ..config import DasteamConfig
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError, now_ts
+from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts
 
 ALLOWED_RPC_METHODS = frozenset({
     "create_topic",
@@ -64,6 +64,12 @@ ALLOWED_RPC_METHODS = frozenset({
     "recent_messages",
     "mail_of",
     "digest",
+    "ask_owner",
+    "answer_owner_question",
+    "follow_up_owner_question",
+    "reply_owner_question",
+    "withdraw_owner_question",
+    "owner_questions",
     "add_task",
     "update_task",
     "hand_on_tasks",
@@ -118,6 +124,11 @@ ALLOWED_RPC_METHODS = frozenset({
 NOTIFY_METHODS = frozenset({
     "send_message",
     "send_team_message",
+    "ask_owner",
+    "answer_owner_question",
+    "follow_up_owner_question",
+    "reply_owner_question",
+    "withdraw_owner_question",
     "ack_message",
     "add_task",
     "update_task",
@@ -245,6 +256,10 @@ def _make_handler(
                         ev["key"] = params["key"]
                     broker.publish(ev)
                 self._send_json(200, {"result": result})
+            except NotFound as e:
+                self._send_json(404, {"error": str(e), "error_type": "not_found"})
+            except Conflict as e:
+                self._send_json(409, {"error": str(e), "error_type": "conflict"})
             except UsageError as e:
                 self._send_json(400, {"error": str(e), "error_type": "usage"})
             except StoreBusy as e:

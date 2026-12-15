@@ -211,6 +211,9 @@ msg task add --to Bob --title "Fix parser" --prio high
 msg task add --kind bug --title "Flaky e2e test"   # no --to: goes to the backlog
 msg task add --to Bob.fix --title "Fix parser" --goal "..." --done "..." --cap 90m   # a sub-agent's brief: `msg brief <id>`
 msg pr watch https://github.com/org/repo/pull/42   # mail on merge/close, push, conflict, review, check failed, required checks passed
+msg ask-owner "Ship the API change?" --task 12      # a decision only the owner can make: on the dashboard until answered
+msg ask-owner --reply 57 "The next release."      # answers the owner's follow-up (mailed to you, --re 57)
+msg ask-owner --withdraw 57 "answered in chat"      # the answer comes as a decision mail (--re 57)
 ```
 
 ### Job queue (`queue`)

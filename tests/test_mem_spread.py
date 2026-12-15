@@ -337,7 +337,8 @@ class TestSchema32(unittest.TestCase):
             conn.close()
             store = LocalStore(cfg)  # migrates
             try:
-                self.assertEqual((SCHEMA_VERSION, store.query_sql("PRAGMA user_version")[0]["user_version"]), (32, 32))
+                self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+                self.assertGreaterEqual(SCHEMA_VERSION, 32)
                 store.record_shard_history(queue_name="q", key_exact="k|a", key_family="k|f", anon_gib=5.0,
                                            mean_cores=1.0, wall_s=10.0, exit_code=MEMORY_KILL_EXIT, recorded_at=1001.0,
                                            typ_gib=4.0, censored=True)

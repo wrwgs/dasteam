@@ -230,6 +230,43 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .mailbtn[hidden] { display: none; }
 .mailbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
 .mailbtn .badge:empty { display: none; }
+/* Questions for you (`msg ask-owner`): the header badge, the panel above the sections, the popup. */
+.qbtn { border: 1px solid var(--red); background: var(--panel); color: var(--red); border-radius: 6px;
+  padding: 3px 9px; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.qbtn[hidden] { display: none; }
+/* Mail and Questions: one set of elements, laid out by whichever row holds them (placePageActions). */
+.pageactions { display: contents; }
+.qbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
+#sec-questions { margin: 12px 16px 0; border-color: var(--red); }
+#sec-questions[hidden] { display: none; }
+.qlist { padding: 4px 12px 10px; }
+.q { padding: 8px 0; border-top: 1px solid var(--line); }
+.team + .q { border-top: 0; }
+.q .line { display: flex; align-items: baseline; gap: 7px; font-size: 12px; }
+.q .age { margin-left: auto; white-space: nowrap; }
+.q .qbody { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.q .qacts { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
+.q .qopt, .q .qsend { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
+  padding: 4px 12px; font: inherit; cursor: pointer; }
+.q .qopt:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+.q .qsend { border: 0; background: var(--accent); color: #fff; font-weight: 600; }
+.q button:disabled { opacity: .6; cursor: progress; }
+.q .qtext { flex: 1 1 220px; min-height: 2.4em; max-height: 30vh; resize: vertical; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; }
+.q .qerr { color: var(--red); font-size: 12px; margin-top: 4px; }
+.q .qwait { font-size: 11px; color: var(--yellow); white-space: nowrap; }
+.q .qentry { margin: 0 0 6px 10px; padding: 3px 8px; border-left: 2px solid var(--line); overflow-wrap: anywhere; }
+.q .qentry.owner { border-left-color: var(--accent); }
+.q .qentry .qwho { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.qbtn .badge:empty { display: none; }
+#qmodal { position: fixed; inset: 0; z-index: 7; background: rgb(0 0 0 / .45); display: flex; align-items: flex-start;
+  justify-content: center; padding: 8vh 12px 12px; }
+#qmodal[hidden] { display: none; }
+#qmodal .qmbox { background: var(--panel); border: 1px solid var(--red); border-radius: 10px; width: min(680px, 100%);
+  max-height: 82vh; overflow: auto; box-shadow: 0 10px 40px rgb(0 0 0 / .35); }
+#qmodal .qmhead { display: flex; align-items: center; padding: 10px 12px 4px; }
+#qmodal .qmhead h2 { margin: 0; font-size: 14px; }
+#qmodal .qmhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 .filterbtn, .queuebtn, .mobbar, .fhead, .sheet-close, #backdrop { display: none; }
 .modelchip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
   padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
@@ -358,8 +395,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     font: inherit; font-size: 15px; font-weight: 550; cursor: pointer; }
   .filterbtn.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
   .filterbtn .fbadge { background: var(--accent); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 12px; font-weight: 650; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mailbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
-  .mailbtn .badge { font-size: 12px; padding: 1px 7px; }
+  .mailbtn, .qbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
+  .mailbtn .badge, .qbtn .badge { font-size: 12px; padding: 1px 7px; }
 
   .metric { min-width: 0; gap: 3px; }
   .metric-cpu { order: 4; flex: 1 1 52%; }
@@ -580,7 +617,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
     <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter team or search">Filter <span class="fbadge" id="filterbadge"></span></button>
-    <button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
   </div>
 </header>
 <div id="backdrop"></div>
@@ -600,6 +636,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 </aside>
 <div class="filters" id="filters">
   <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="fclear" id="filterclear" hidden>clear</button><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
+  <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
+  <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
   <span id="chips" style="display:contents"></span>
   <input class="search" id="search" type="search" placeholder="filter…">
   <span class="spacer"></span><span class="muted" id="clock"></span>
@@ -607,6 +645,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 <div class="err" id="err"></div>
 <!-- Areas; `[web] layout` in config.toml places the sections in them (hidden: left out). -->
 <div class="layout">
+<section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
 <div class="toprow col" id="area-top" hidden></div>
 <main>
   <div class="col" id="area-left">
@@ -627,6 +666,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   <div id="modelbody"></div>
 </aside>
 <div id="card"></div>
+<div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
+  <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
+  <div id="qmodalbody"></div></div></div>
 <script>
 "use strict";
 const HIST = 180;
@@ -1635,6 +1677,16 @@ async function sendMail() {
   } catch (e) { note.className = "bad"; note.textContent = String(e.message || e); }
   mail.sending = false; document.getElementById("mailsend").disabled = false;
 }
+// Mail and Questions (`#pageactions`, one set of elements and ids): on a phone (the narrow layout,
+// whose stylesheet hides the second line: it is the Filter sheet there) in the header's actions
+// after Filter; on wider screens on the second line, before the team selector.
+function placePageActions(narrow) {
+  const box = document.getElementById("pageactions");
+  if (narrow) document.querySelector("header .hactions").append(box);
+  else document.getElementById("chips").before(box);
+}
+placePageActions(narrowLayout());
+if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", () => placePageActions(narrowLayout()));
 document.getElementById("mailbtn").addEventListener("click", () => setMailOpen(!mail.open));
 document.getElementById("mailclose").addEventListener("click", () => setMailOpen(false));
 document.getElementById("mailreplyx").addEventListener("click", () => setReply(null));
@@ -1645,10 +1697,119 @@ document.getElementById("maildraft").addEventListener("keydown", e => { if (e.ke
 document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if (mail.open) setMailOpen(false);
+    if (quest.modal) setQuestionsOpen(false);
+    else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
   }
 });
+
+// Questions for you (`msg ask-owner`): open questions asked of `[web] as`, in any team (the team
+// filter does not hide them), each with its exchange. An option answers and closes a question
+// (with the text, if any); text alone is a follow-up to the asker, and the question then waits on
+// the agent until it replies. The badge counts those waiting on you; the popup opens on load while
+// any waits on you, and when one does in a form this browser has not shown (new, or replied to).
+const quest = { shown: new Set(), loaded: false, modal: false, drafts: new Map(), state: new Map() };
+try { quest.shown = new Set(JSON.parse(localStorage.getItem("dasteam-questions-shown") || "[]")); } catch (e) {}
+// By agent (with its teams), the agent with the oldest question first; each one's oldest first.
+function questionGroups(qs) {
+  const by = new Map();
+  for (const q of [...qs].sort((a, b) => a.created_at - b.created_at || a.id - b.id)) {
+    if (!by.has(q.asker)) by.set(q.asker, { asker: q.asker, teams: [], questions: [] });
+    const g = by.get(q.asker);
+    g.questions.push(q);
+    if (!g.teams.includes(q.topic)) g.teams.push(q.topic);
+  }
+  return [...by.values()].map(g => ({ ...g, teams: g.teams.sort() }));
+}
+// A question as shown: its id and the last entry of its exchange (a reply makes it new again).
+function questionKey(q) {
+  const last = (q.thread || []).at(-1);
+  return q.id + ":" + (last ? last.id : q.id);
+}
+// The questions that open the popup: waiting on the owner, and on load all of them, later those
+// whose key this browser has not shown.
+function questionsToShow(qs, shown, onLoad) {
+  return qs.filter(q => q.state === "waiting_owner" && (onLoad || !shown.has(questionKey(q)))).map(q => q.id);
+}
+function questionCard(q, s, where) {
+  const st = quest.state.get(q.id) || {};
+  const task = q.task_id ? (s.tasks || []).find(t => t.id === q.task_id) : null;
+  const text = el("textarea", { class: "qtext", "data-qid": q.id, "data-where": where, rows: 2,
+    placeholder: "Optional with an option; alone, a follow-up to " + q.asker + " (⌘/Ctrl+Enter sends it)",
+    oninput: e => quest.drafts.set(q.id, e.target.value),
+    onkeydown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); answerQuestion(q.id, ""); } } });
+  text.value = quest.drafts.get(q.id) || "";
+  return el("div", { class: "q" },
+    el("div", { class: "line" },
+      el("span", { class: "num faint", text: "#" + q.id }),
+      el("span", { class: "muted", text: q.topic }),
+      q.task_id ? el("span", { class: "num faint", text: "task #" + q.task_id, card: task ? ["task:" + q.task_id, () => taskCard(task)] : null }) : null,
+      q.state === "waiting_agent" ? el("span", { class: "qwait", text: "waiting on " + q.asker }) : null,
+      el("span", { class: "num faint age", title: q.time, text: age(s.t - q.created_at) })),
+    el("div", { class: "qbody md" }, md(q.text)),
+    (q.thread || []).map(e => el("div", { class: "qentry " + e.author },
+      el("div", { class: "qwho" }, el("span", { text: e.who }), el("span", { class: "num faint", title: e.time, text: " " + age(s.t - e.created_at) })),
+      el("div", { class: "md" }, md(e.text)))),
+    el("div", { class: "qacts" },
+      q.options.map(o => el("button", { type: "button", class: "qopt", disabled: st.pending, title: "answer " + o + " (with the text, if any)",
+        text: o, onclick: () => answerQuestion(q.id, o) })),
+      text,
+      el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Send follow-up",
+        onclick: () => answerQuestion(q.id, "") })),
+    st.error ? el("div", { class: "qerr", role: "alert", text: st.error }) : null);
+}
+function questionList(qs, s, where) {
+  return el("div", { class: "qlist tasklist" }, questionGroups(qs).map(g => el("div", { class: "teamnode" },
+    el("div", { class: "team", text: g.asker + " · " + g.teams.join(", ") }),
+    g.questions.map(q => questionCard(q, s, where)))));
+}
+function renderQuestions(s) {
+  const all = s.questions || [], ids = new Set(all.map(q => q.id));
+  for (const m of [quest.drafts, quest.state]) for (const k of [...m.keys()]) if (!ids.has(k)) m.delete(k);
+  const open = all.filter(q => !(quest.state.get(q.id) || {}).done);
+  const mine = open.filter(q => q.state === "waiting_owner");
+  if (questionsToShow(open, quest.shown, !quest.loaded).length) quest.modal = true;
+  quest.loaded = true;
+  quest.shown = new Set(mine.map(questionKey));
+  try { localStorage.setItem("dasteam-questions-shown", JSON.stringify([...quest.shown])); } catch (e) {}
+  if (!open.length) quest.modal = false;
+  setText("qbadge", mine.length ? String(mine.length) : "");
+  setText("qnum", open.length ? String(open.length) : "");
+  document.getElementById("qbtn").hidden = !open.length;
+  document.getElementById("sec-questions").hidden = !open.length;
+  // A rebuild keeps the answer being typed: its draft, and the caret where it was.
+  const a = document.activeElement, focus = a && a.dataset && a.dataset.qid
+    ? { id: a.dataset.qid, where: a.dataset.where, start: a.selectionStart, end: a.selectionEnd } : null;
+  replace("questions", open.length ? questionList(open, s, "panel") : null);
+  replace("qmodalbody", quest.modal ? questionList(open, s, "modal") : null);
+  document.getElementById("qmodal").hidden = !quest.modal;
+  if (focus) {
+    const t = document.querySelector(`textarea[data-qid="${focus.id}"][data-where="${focus.where}"]`);
+    if (t) { t.focus(); try { t.setSelectionRange(focus.start, focus.end); } catch (e) {} }
+  }
+}
+function setQuestionsOpen(open) { quest.modal = open; memo.questions = null; render(); }
+// An option answers and closes (with the text, if any); no option sends the text as a follow-up.
+async function answerQuestion(id, choice) {
+  const st = quest.state.get(id) || {};
+  if (!snap?.token || st.pending) return;
+  const text = (quest.drafts.get(id) || "").trim();
+  if (!choice && !text) { quest.state.set(id, { error: "Choose an option, or write a follow-up." }); memo.questions = null; render(); return; }
+  quest.state.set(id, { pending: true }); memo.questions = null; render();
+  try {
+    const r = await fetch("api/questions/answer", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token }, body: JSON.stringify({ id, choice, text }) });
+    const res = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+    quest.drafts.delete(id);
+    // Answered: gone from the page now (the next snapshot drops it); a follow-up: it stays.
+    if (res.state === "answered") quest.state.set(id, { done: true }); else quest.state.delete(id);
+  } catch (e) { quest.state.set(id, { error: `Could not send. ${e.message || e}` }); }
+  memo.questions = null; render();
+}
+document.getElementById("qbtn").addEventListener("click", () => setQuestionsOpen(!quest.modal));
+document.getElementById("qmodalclose").addEventListener("click", () => setQuestionsOpen(false));
+document.getElementById("qmodal").addEventListener("click", e => { if (e.target.id === "qmodal") setQuestionsOpen(false); });
 
 function render() {
   if (!snap) return;
@@ -1663,6 +1824,7 @@ function render() {
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
   section("mail", [s.mail, mail.open, mail.team, mail.seen], () => renderMail(s));
+  section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;
   section("modelchip", [mp && mp.chip, mp && mp.state, activePopup === "model"], () => renderModelChip(s));
   section("model", [mp, s.queue.model && s.queue.model.accuracy, activePopup === "model", ui.modelWin, ui.modelMachines,
