@@ -1029,8 +1029,9 @@ def _exclusive_units(running: list[RunningShardView]) -> int:
 @dataclass
 class _HostTimeline:
     """A host's work in the order it is predicted to end, from now: its running shards, each at its
-    predicted remaining time (`RunningShardView.remaining_s`), and the jobs bound to it earlier in
-    this tick's binding pass, each holding its width until its predicted finish (`add`). It keeps
+    predicted remaining time (`RunningShardView.remaining_s`), the not-started work of the jobs
+    bound to it, and the jobs weighed onto it earlier in this tick's binding pass, each job holding
+    its width until its predicted finish (`add`). It keeps
     the sums of the memory model's terms (`_mem_terms`), so that `wait_s` walks the work once."""
 
     cpu_avail_raw: float
@@ -1371,13 +1372,15 @@ def plan(
     # bound yet that may start a shard (it passed stage 1) is weighed, in stage 3's order, on each
     # host that may run all its ready shards: its predicted finish there is when that host has room
     # for its first ready shard (`_HostTimeline.wait_s`: the host's running shards by their
-    # predicted remaining time, and the jobs weighed onto it earlier in this pass) plus its
+    # predicted remaining time, the not-started work of the jobs bound to it, and the jobs
+    # weighed onto it earlier in this pass) plus its
     # predicted duration there (the longer of its critical path, `_critical_path`, and its work
     # over the host's budget). Its ready shards may start this tick only on the
     # host of the earliest finish (a tie goes to the local host), by the admission rules; one that
     # starts binds the job there (`placements`), otherwise the job waits unbound and is weighed
     # again next tick. A host that runs an exclusive shard has room once it is empty; one draining
-    # for an exclusive shard of the job's class or a higher one, once that shard has run there too.
+    # for an exclusive shard of the job's class or a higher one, once that shard has run there too;
+    # one under backpressure, never while it lasts.
     targets: dict[str, dict[str, Any]] = {}
     timelines: dict[str, _HostTimeline] = {}
     not_started: dict[str, list[CandidateShard]] = {}
@@ -1391,7 +1394,28 @@ def plan(
                 pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k)
             for r in w.running:
                 got.add(r.remaining_s(now), r.counted_cores, r.mem_gib, r.mem_item, r.writes)
+            # The work of the jobs bound here that has not started (it can run nowhere else), as a
+            # job bound in this pass: its width from now until its predicted finish here.
+            for job in jobs:
+                if job.get("host") == w.host and job["state"] in ("queued", "running") \
+                        and not job.get("cancel_requested"):
+                    shards = _not_started(job["id"])
+                    if shards:
+                        run_s, core_s = _duration(shards, w)
+                        if run_s < math.inf:
+                            got.add(run_s, min(w.cpu_budget, core_s / run_s if run_s > 0 else 0.0), 0.0,
+                                    (0.0, 0.0, 0.0), [])
         return got
+
+    def _duration(shards: list[CandidateShard], w: _WorkerState) -> tuple[float, float]:
+        """A job's predicted duration on `w` over its shards not started yet, and its work there in
+        core-seconds: at least its critical path, and at least its work spread over all the host's
+        cores (the two lower bounds of a schedule's length); never ending (infinity) on a host that
+        does not admit one of its shards even when empty."""
+        path_s, core_s = _critical_path(shards, w.name)
+        if not all(_timeline(w).admits_when_empty(o.item_on(w.name)) for o in shards):
+            return math.inf, core_s
+        return max(path_s, core_s / w.cpu_budget), core_s
 
     def _not_started(job_id: str) -> list[CandidateShard]:
         """The job's shards not started yet (pending or ready, not cancelled) as candidates: a ready
@@ -1420,7 +1444,11 @@ def plan(
         return got
 
     def _wait_s(w: _WorkerState, c: CandidateShard) -> float:
-        """When host `w` has room for `c`, the first ready shard of a job not bound yet."""
+        """When host `w` has room for `c`, the first ready shard of a job not bound yet. A host under
+        backpressure (memory reclaim, swapping, preemption) admits nothing, and no end of work there
+        says when it will again: never (infinity), while it lasts."""
+        if w.backpressure is not None:
+            return math.inf
         tl = _timeline(w)
         if w.exclusive_running > 0:
             return tl.empty_s()
@@ -1442,13 +1470,7 @@ def plan(
         shards = _not_started(c.job_id)
         pred: dict[str, tuple[float, float, float]] = {}
         for w in hosts:
-            # It takes at least its critical path, and at least its work spread over all the host's
-            # cores (the two lower bounds of a schedule's length); never ends (infinity) on a host
-            # that does not admit one of its shards even when empty.
-            path_s, core_s = _critical_path(shards, w.name)
-            run_s = max(path_s, core_s / w.cpu_budget)
-            if not all(_timeline(w).admits_when_empty(o.item_on(w.name)) for o in shards):
-                run_s = math.inf
+            run_s, core_s = _duration(shards, w)
             pred[w.host] = (_wait_s(w, c), run_s, core_s)
         best = min(hosts, key=lambda w: (round(pred[w.host][0] + pred[w.host][1], 3), not w.is_local))
         wait_s, run_s, core_s = pred[best.host]

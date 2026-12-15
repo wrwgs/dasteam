@@ -169,7 +169,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             allow_exclusive=True,
             is_local=True,
             cpu_budget=10.0,
-            cpu_used=6.0,
+            cpu_used=8.0,  # 2 cores free: the build takes them, the task would wait here
             avail_room_gib=10.0,
         )
         remote = WorkerView(
@@ -297,8 +297,14 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = self._plan(jobs, [local_ex], [self._local([local_ex]), self._remote()])
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("j_t", "mac2")])
         self.assertEqual(res.blocked_reasons[("j_b", "b1")], "pool:exclusive")
-        # With no room on the remote worker, the task does not fall back to the exclusive host.
-        res = self._plan(jobs[:1], [local_ex], [self._local([local_ex]), self._remote(avail_room_gib=0.5)])
+        # With no room on the remote worker now (a shard there holds the memory for 10 s more), the
+        # task does not fall back to the exclusive host: it waits for the remote one, which frees
+        # sooner (in 10 s) than the exclusive shard ends (in 40 s).
+        remote_full = RunningShardView(
+            job_id="jr", shard_id="r", who="bob", team="default", prio="medium", writes=[], pools={},
+            bound_gib=2.0, mem_gib=1.0, counted_cores=2.0, started_at=90.0, expected_s=30.0, worker="mac2")
+        res = self._plan(jobs[:1], [local_ex, remote_full],
+                         [self._local([local_ex]), self._remote([remote_full], avail_room_gib=0.5)])
         self.assertEqual(res.starts, [])
         self.assertEqual(res.blocked_reasons[("j_t", "t1")], "mem")
 
@@ -507,16 +513,18 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     mirror_root=str(root / "mirror"),
                 )
 
+                # The dispatcher host has 0.3 GiB of memory room beside the reserve, too little for
+                # a shard of 0.5 GiB even when it is empty: the job is bound to mac2
                 with mock.patch.object(
-                    disp.sampler, "sample", return_value=_fake_metrics(cores=8.0, cpu_busy_pct=70.0, mem_avail_gib=12.0, mem_headroom_gib=10.0)
+                    disp.sampler, "sample", return_value=_fake_metrics(cores=8.0, cpu_busy_pct=70.0, mem_avail_gib=12.0, mem_headroom_gib=1.3)
                 ), mock.patch.object(
                     worker.sampler, "sample", return_value=_fake_metrics(cores=16.0, cpu_busy_pct=5.0, mem_avail_gib=40.0, mem_headroom_gib=38.0)
                 ):
                     # Worker registers itself first
                     worker.tick()
 
-                    # Submit DAG: build -> task; the job is placed on mac2 (it has more free cores) and
-                    # runs there whole, in mac2's copy of the workspace
+                    # Submit DAG: build -> task; the job is bound to mac2 and runs there whole, in
+                    # mac2's copy of the workspace
                     raw = {
                         "label": "build-then-task",
                         "workspace": str(work_dir),

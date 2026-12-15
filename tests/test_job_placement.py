@@ -360,14 +360,14 @@ class TestPredictedDuration(unittest.TestCase):
         self.assertEqual(self.place([self.Q], 1.0)["Q"]["host"], "mac2")
         self.assertEqual(self.place([self.Q], 1.0, 2.0)["Q"]["host"], LOCAL_HOST)
 
-    def test_a_bound_job_is_not_weighed(self) -> None:
-        """P, bound to mac2 and not ready, asks no estimate; Q asks one per shard and host."""
+    def test_a_bound_job_is_weighed_on_its_host_only(self) -> None:
+        """P, bound to mac2, is not weighed for binding, but its work not started counts on mac2: it
+        asks its estimates there only; Q asks one per shard and host."""
         p = _pjob("P", [{"shard_id": "p1", "state": "running"}, {"shard_id": "p2", "state": "pending"}],
                   host="mac2", after={"p2": ["p1"]})
         placed = self.place([p, self.Q], 4.0)
         self.assertEqual(set(placed), {"Q"})
-        self.assertNotIn("P", {j for j, _ in self.asked})
-        self.assertEqual(sorted(set(self.asked)), [("Q", LOCAL_HOST), ("Q", "mac2")])
+        self.assertEqual(sorted(set(self.asked)), [("P", "mac2"), ("Q", LOCAL_HOST), ("Q", "mac2")])
 
 
 class TestTie(_Case):
@@ -397,13 +397,14 @@ class _Blocked(_Case):
     """`blocker` starts L, a shard that runs on the dispatcher host until `release` (a build with an
     output outside the workspace: its job is bound home)."""
 
-    def blocker(self, cores: int, expected_s: float) -> None:
+    def blocker(self, cores: int, expected_s: float, after: list[dict] | None = None) -> None:
+        """`after`: further shards of L's job, which wait for L (on the dispatcher host)."""
         flag, gone = self.root / "release", self.root / "ws"
         code = f"import os, time\nwhile not os.path.exists({str(flag)!r}) and os.path.isdir({str(gone)!r}): time.sleep(0.02)\n"
         self.flag = flag
         self.submit("l", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c", code], "cores": cores,
-                           "expected_s": expected_s, "long": "holds the host", "outputs": [str(self.root / "l-out")]}],
-                    cores_budget=16)
+                           "expected_s": expected_s, "long": "holds the host", "outputs": [str(self.root / "l-out")]},
+                          *(after or [])], cores_budget=16)
         self.until(lambda: self.rows(self.store.get_job("l"))["L"]["state"] == "running")
         self.assertEqual(self.store.get_job("l")["host"], LOCAL_HOST)
 
@@ -415,7 +416,7 @@ class _Blocked(_Case):
     def release(self) -> None:
         if self.store.get_job("l")["state"] != "done":
             self.flag.touch()
-            self.until(lambda: self.store.get_job("l")["state"] == "done")
+            self.until(lambda: self.store.get_job("l")["state"] == "done", 200)
 
     def filler(self, cores: int, worker_ticks: int = 3) -> None:
         """F runs on mac2 for `worker_ticks` of its ticks."""
@@ -483,6 +484,28 @@ class TestBacklogSpreads(_Blocked):
         self.until(lambda: self.store.get_job("j")["state"] == "done", worker=False)
         self.assertEqual(self.store.get_job("j")["host"], LOCAL_HOST)
         self.assertNotIn("j", [e["job"] for e in self.events("job_moved")])
+
+
+class TestBoundWork(_Blocked):
+    """The work of a bound job that has not started counts on its host (#49331): the dispatcher
+    host runs L (1 core of 4) of a job bound there whose 80 tasks wait for L (80 x 30 s: 600 s on
+    4 cores); it has 3 cores free now. mac2 is busy with F (8 cores) for 30 s. X (2 cores, 60 s)
+    would start here now, but finishes sooner on mac2 (90 s against 660 s)."""
+
+    local_cores = 4.0
+
+    def test_a_host_with_bound_work_waiting_is_not_free(self) -> None:
+        tasks = [{"id": f"T{i}", "cmd": PASS, "after": ["L"], "cores": 1, "expected_s": 30} for i in range(80)]
+        self.blocker(1, 30, tasks)
+        self.filler(8)
+        self.submit("j", [{"id": "X", "cmd": PASS, "cores": 2, "expected_s": 60}], cores_budget=16)
+        self.rounds(1)
+        self.unbound_waiting("j", "X")
+        self.until(lambda: self.store.get_job("j")["state"] == "done")
+        self.assertEqual(self.store.get_job("j")["host"], "mac2")
+        placed = next(e for e in self.events("job_placed") if e["job"] == "j")
+        self.assertLess(placed["finish_s"]["mac2"], placed["finish_s"][self.cfg.queue_local_name])
+        self.release()
 
 
 class TestSoonerThoughSlower(_Blocked):
