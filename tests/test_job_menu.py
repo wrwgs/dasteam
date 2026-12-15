@@ -20,13 +20,14 @@ from unittest import mock
 
 from dasteam.config import load_config
 from dasteam.daemon.server import start_daemon
+from dasteam.queue.cli import change_prio
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.scheduler import effective_prio
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
 from dasteam.tui import web
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
-from dasteam.util import VALID_QUEUE_PRIOS, Conflict, NotFound
+from dasteam.util import VALID_QUEUE_PRIOS, Conflict, NotFound, UsageError
 
 PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 
@@ -80,21 +81,35 @@ class _Jobs(unittest.TestCase):
 
 
 class TestOwnerRule(_Jobs):
-    """The store's rule: the owner changes the class of any job, and decides high itself."""
+    """Owner rights come from the dashboard's page path only (`as_owner`, behind its token), never
+    from a name: the CLI's `--who` is unverified, so naming the owner there gives ordinary rights."""
 
-    def test_owner_changes_any_job_and_raises_to_high_without_approval(self) -> None:
+    def test_cli_naming_the_owner_gets_ordinary_rights(self) -> None:
         jid = self.submit("Hector", "suite")
-        self.assertEqual(self.store.owner(), "Wolf")
-        self.assertEqual(self.q("prio", jid, "low", "--who", "Wolf")[0], 0)
-        rc, out, err = self.q("prio", jid, "high", "--who", "Wolf", "--reason", "the release waits")
-        self.assertEqual(rc, 0, err)
-        self.assertEqual(out.strip(), f"{jid} low -> high")
-        job = self.store.get_job(jid)
+        # Someone else's job: refused, as for any member who is not its submitter, manager or architect.
+        rc, _, err = self.q("prio", jid, "high", "--who", "Wolf", "--reason", "the release waits")
+        self.assertEqual(rc, 64)
+        self.assertIn("only the job's submitter (Hector), or a manager or architect of team t", err)
+        self.assertEqual(self.q("prio", jid, "low", "--who", "Wolf")[0], 64)
+        self.assertEqual(self.store.get_job(jid)["prio"], "medium")
+        # Its own job: a raise to high waits for the architect.
+        own = self.submit("Wolf", "own")
+        self.assertEqual(self.q("prio", own, "high", "--who", "Wolf", "--reason", "the release waits")[0], 0)
+        job = self.store.get_job(own)
+        self.assertEqual((job["prio"], job["approval"], job["approved_by"], effective_prio(job)),
+                         ("high", "pending", None, "medium"))
+        self.assertEqual(len(self.approval_mail()), 1)
+
+    def test_page_path_changes_any_job_and_decides_high(self) -> None:
+        jid = self.submit("Hector", "suite")
+        job = change_prio(self.store, "default", job_id=jid, prio="high", who="Wolf", reason="x", as_owner=True)
         self.assertEqual((job["prio"], job["approval"], job["approved_by"], effective_prio(job)),
                          ("high", "approved", "Wolf", "high"))
-        self.assertEqual([(c["by"], c["old"], c["new"]) for c in job["manifest"]["prio_changes"]],
-                         [("Wolf", "medium", "low"), ("Wolf", "low", "high")])
+        self.assertEqual([(c["by"], c["old"], c["new"]) for c in job["manifest"]["prio_changes"]], [("Wolf", "medium", "high")])
         self.assertEqual(self.approval_mail(), [])
+        # Without the flag the same call is the CLI's: refused.
+        with self.assertRaises(UsageError):
+            change_prio(self.store, "default", job_id=jid, prio="low", who="Wolf")
 
     def test_others_keep_the_rule(self) -> None:
         jid = self.submit("Hector", "suite")
@@ -104,15 +119,6 @@ class TestOwnerRule(_Jobs):
         self.assertEqual(self.q("prio", jid, "high", "--who", "Hector", "--reason", "x")[0], 0)
         self.assertEqual(self.store.get_job(jid)["approval"], "pending")
         self.assertEqual(len(self.approval_mail()), 1)
-
-    def test_no_owner_without_web_as(self) -> None:
-        self.store.close()
-        _home(Path(self.tmp.name), owner=None)
-        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
-        self.store = LocalStore(self.cfg)
-        jid = self.submit("Hector", "suite")
-        self.assertIsNone(self.store.owner())
-        self.assertEqual(self.q("prio", jid, "low", "--who", "Wolf")[0], 64)
 
     def test_store_errors_are_not_found_and_conflict(self) -> None:
         jid = self.submit("Hector", "suite")
@@ -130,9 +136,12 @@ class TestOwnerRule(_Jobs):
         threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
         try:
             remote = RemoteStore(self.cfg, f"http://127.0.0.1:{srv.server_address[1]}")
-            self.assertEqual(remote.owner(), "Wolf")
+            # The flag crosses the RPC like the other parameters (the web process checked the token).
             dash = Dashboard(remote, self.cfg, interval_s=0.25)
             self.assertEqual(dash.change_job_prio(job_id=jid, prio="high")["approval"], "approved")
+            self.assertEqual(self.approval_mail(), [])
+            with self.assertRaises(UsageError):  # without it, over the RPC too: ordinary rights
+                remote.change_job_prio(job_id=jid, prio="low", old="high", by="Wolf", approval=None, approved_by=None)
             with self.assertRaises(Conflict):
                 dash.change_job_prio(job_id=jid, prio="high")
             with self.assertRaises(NotFound):

@@ -174,13 +174,14 @@ def _exclusive_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _approval(store: Any, *, reason: str | None, exclusive_reason: str | None, manifest: dict[str, Any],
-              who: str, team: str, prio: str) -> tuple[str | None, str | None]:
+              who: str, team: str, prio: str, as_owner: bool = False) -> tuple[str | None, str | None]:
     """(approval, approved_by) for a job in class `prio`, asked by `who`: at submit, and when
     `queue prio` raises a job to high. An exclusive shard holds its host and a `high` job runs
     ahead of everyone's, both of which the team's architect signs off (one approval covers
     both): the request needs a reason (`reason` for high, `exclusive_reason` for exclusive
-    shards), and stays pending until `queue approve` unless `who` is an architect of the team or
-    the owner (`[web] as`, the person at the dashboard), who decide it themselves."""
+    shards), and stays pending until `queue approve` unless `who` is an architect of the team, or
+    `as_owner`: the owner at the dashboard (`change_prio` from its job menu; never the CLI, whose
+    `--who` is unverified), who decides it alone."""
     exclusive = bool(_exclusive_shards(manifest))
     if exclusive_reason and not exclusive:
         raise UsageError("--exclusive: the job has no exclusive shard (`pools = { exclusive = 1 }`)")
@@ -194,11 +195,10 @@ def _approval(store: Any, *, reason: str | None, exclusive_reason: str | None, m
                          "(until approved the job runs as medium)")
     if not exclusive and prio != "high":
         return None, None
+    if as_owner:
+        return "approved", who
     architects = store.team_architects(topic=team)
     if who.lower() in {a.lower() for a in architects}:
-        return "approved", who
-    owner = store.owner()
-    if owner is not None and who.lower() == owner.lower():
         return "approved", who
     if not architects:
         what = "exclusive shards" if exclusive else "high priority"
@@ -299,15 +299,17 @@ def _decide(store: Any, queue_name: str, args: argparse.Namespace, approve: bool
 
 
 def change_prio(store: Any, queue_name: str, *, job_id: str, prio: str, who: str,
-                reason: str | None = None) -> dict[str, Any]:
+                reason: str | None = None, as_owner: bool = False) -> dict[str, Any]:
     """Move a queued or running job to class `prio` on behalf of `who`: `queue prio`, and the
     dashboard's job menu for the owner. The dispatcher schedules the job's shards that have not
     started in it from its next plan; running shards keep their nice level. Raising to high asks
     the team's architect exactly as a submit with `--prio high` does (`_approval`,
     `_request_approval`; `reason` says why): until approved the job runs as medium; an architect
-    of the team or the owner decides it themselves. Lowering, and a change between medium and
-    low, need no approval. Who may change the job (its submitter, a manager or architect of its
-    team, or the owner) is checked by the store with the change. Raises NotFound for no such job,
+    of the team decides it alone. Lowering, and a change between medium and low, need no
+    approval. Who may change the job (its submitter, or a manager or architect of its team) is
+    checked by the store with the change. `as_owner`: `who` is the owner at the dashboard, behind
+    its page token (`Dashboard.change_job_prio`), who changes any job and raises it to high
+    without an architect; the CLI never sets it, whatever `--who` names. Raises NotFound for no such job,
     Conflict for a job that has ended, is in `prio` already or waits for an architect's decision.
     Returns the job (`approval`: pending while an architect decides)."""
     if prio not in VALID_QUEUE_PRIOS:
@@ -328,16 +330,16 @@ def change_prio(store: Any, queue_name: str, *, job_id: str, prio: str, who: str
         if exclusive:
             raise UsageError(f"job {jid} has exclusive shards, which their approval decides on: "
                              "submit it with --prio high to ask for both")
-        approval, approved_by = _approval(store, reason=reason, exclusive_reason=None,
-                                          manifest=job["manifest"], who=who, team=job["team"], prio=new)
+        approval, approved_by = _approval(store, reason=reason, exclusive_reason=None, manifest=job["manifest"],
+                                          who=who, team=job["team"], prio=new, as_owner=as_owner)
     else:
         if reason is not None:
             raise UsageError("--reason: only for high")
         # An exclusive job's approval stays: it decides on its exclusive shards. Else nothing of
         # the job needs an approval any more.
         approval, approved_by = (job.get("approval"), job.get("approved_by")) if exclusive else (None, None)
-    job = store.change_job_prio(job_id=jid, prio=new, old=old, by=who, approval=approval,
-                                approved_by=approved_by, reason=reason if new == "high" else None)
+    job = store.change_job_prio(job_id=jid, prio=new, old=old, by=who, approval=approval, approved_by=approved_by,
+                                reason=reason if new == "high" else None, as_owner=as_owner)
     if approval == "pending" and new == "high":
         _request_approval(store, queue_name, job, asker=who)
     return job

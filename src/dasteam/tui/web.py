@@ -346,13 +346,14 @@ class Dashboard:
 
     def change_job_prio(self, *, job_id: str, prio: str) -> dict[str, Any]:
         """The person at the page moves job `job_id` to class `prio` from the job menu: `queue prio`
-        (`change_prio`) as the owner, whom the store lets change any job's class, and whose raise
-        to high needs no architect's approval (`_approval`); the change is recorded in the job's
-        `prio_changes` with the owner's name. NotFound for no such job; Conflict for a job that has
-        ended, or is in `prio` already."""
+        (`change_prio`) as the owner (`as_owner`: this request passed the page's token check), who
+        changes any job's class and raises it to high without an architect's approval; the change
+        is recorded in the job's `prio_changes` with the owner's name. Owner rights come from this
+        path only, never from a name. NotFound for no such job; Conflict for a job that has ended,
+        or is in `prio` already."""
         owner = self._acting_owner("changing a job's class")
         job = change_prio(self.store, self.queue_name or "default", job_id=job_id, prio=prio, who=owner,
-                          reason=OWNER_HIGH_REASON if prio == "high" else None)
+                          reason=OWNER_HIGH_REASON if prio == "high" else None, as_owner=True)
         self.wake.set()
         return {k: job.get(k) for k in ("id", "label", "prio", "approval", "approved_by")}
 
