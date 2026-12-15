@@ -34,6 +34,7 @@ from dasteam.queue.scheduler import (
     CandidateShard,
     History,
     PlanEstimate,
+    RunningShardView,
     WorkerView,
     default_plan_estimate,
     plan,
@@ -368,6 +369,52 @@ class TestPredictedDuration(unittest.TestCase):
         placed = self.place([p, self.Q], 4.0)
         self.assertEqual(set(placed), {"Q"})
         self.assertEqual(sorted(set(self.asked)), [("P", "mac2"), ("Q", LOCAL_HOST), ("Q", "mac2")])
+
+
+class TestBackpressure(unittest.TestCase):
+    """`plan()` alone. The dispatcher host (4 cores) runs p1 of P, bound there, whose p2 (4 cores,
+    600 s) waits for it: 3 cores are free now, but the host is taken for 600 s. Q (2 cores, 60 s)
+    is new. mac2 (8 cores) is under backpressure."""
+
+    @staticmethod
+    def spec(sid: str, cores: int, expected_s: float, after: list[str] | None = None) -> dict:
+        return dict(_pspec(sid, after), cores=cores, expected_s=expected_s)
+
+    def plan(self, mac2_backpressure: str, mac2_running: list[RunningShardView]) -> Any:
+        p = {"id": "P", "state": "running", "prio": "medium", "who": "alice", "team": "default", "created_at": 100.0,
+             "host": LOCAL_HOST, "manifest": {"workspace": "/w", "shards": [
+                 self.spec("p1", 1, 600.0), self.spec("p2", 4, 600.0, ["p1"])]},
+             "shards": [{"shard_id": "p1", "state": "running"}, {"shard_id": "p2", "state": "pending"}]}
+        q = {"id": "Q", "state": "queued", "prio": "medium", "who": "alice", "team": "default", "created_at": 150.0,
+             "host": None, "manifest": {"workspace": "/w", "shards": [self.spec("q1", 2, 60.0)]},
+             "shards": [{"shard_id": "q1", "state": "ready", "ready_at": 150.0}]}
+        p1 = RunningShardView(job_id="P", shard_id="p1", who="alice", team="default", prio="medium", writes=[],
+                              pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=1.0, started_at=200.0,
+                              expected_s=600.0)
+        workers = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
+                              is_local=True, cpu_budget=4.0, cpu_used=1.0, avail_room_gib=20.0, running=[p1]),
+                   WorkerView(name="mac2", accepts=frozenset({"task"}), host_trees=True, cpu_budget=8.0,
+                              cpu_used=sum(r.counted_cores for r in mac2_running), avail_room_gib=20.0,
+                              running=mac2_running, backpressure=mac2_backpressure)]
+        return plan(jobs=[p, q], running=[p1, *mac2_running], cores_effective=16.0, outside_busy_cores=0.0,
+                    mem_headroom_gib=20.0, accounts=Accounts(), history=History(),
+                    cfg=QueueConfig(max_starts_per_tick=8), now=200.0, workers=workers)
+
+    def test_a_throttled_host_is_chosen_when_its_load_ends_soon(self) -> None:
+        """mac2 is throttled (CPU) by F, 8 cores ending in 20 s: Q's finish there (20 + 60 s) is
+        sooner than here (after P's 600 s), so Q waits for mac2 rather than start here now."""
+        f = RunningShardView(job_id="F", shard_id="f", who="bob", team="default", prio="medium", writes=[], pools={},
+                             bound_gib=1.0, mem_gib=0.5, counted_cores=8.0, started_at=190.0, expected_s=30.0,
+                             worker="mac2")
+        res = self.plan("cpu_throttled", [f])
+        self.assertEqual(res.starts, [])
+        self.assertEqual(res.blocked_reasons[("Q", "q1")], "cpu_throttled")
+
+    def test_a_host_under_pressure_from_outside_the_queue_is_never_chosen(self) -> None:
+        """mac2 reclaims memory with nothing of the queue running there: no end of work there says
+        when it admits again, so Q starts here now."""
+        res = self.plan("reclaim", [])
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("Q", LOCAL_HOST)])
 
 
 class TestTie(_Case):

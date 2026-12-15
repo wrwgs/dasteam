@@ -1380,7 +1380,8 @@ def plan(
     # starts binds the job there (`placements`), otherwise the job waits unbound and is weighed
     # again next tick. A host that runs an exclusive shard has room once it is empty; one draining
     # for an exclusive shard of the job's class or a higher one, once that shard has run there too;
-    # one under backpressure, never while it lasts.
+    # one under backpressure, not before the first end of its running shards (never while none
+    # runs there).
     targets: dict[str, dict[str, Any]] = {}
     timelines: dict[str, _HostTimeline] = {}
     not_started: dict[str, list[CandidateShard]] = {}
@@ -1445,18 +1446,21 @@ def plan(
 
     def _wait_s(w: _WorkerState, c: CandidateShard) -> float:
         """When host `w` has room for `c`, the first ready shard of a job not bound yet. A host under
-        backpressure (memory reclaim, swapping, preemption) admits nothing, and no end of work there
-        says when it will again: never (infinity), while it lasts."""
-        if w.backpressure is not None:
-            return math.inf
+        backpressure (CPU throttling, memory reclaim, swapping, preemption) admits nothing until
+        its load drops: not before the first predicted end of its running shards, and never
+        (infinity) while nothing of the queue runs there to end (the pressure comes from outside)."""
         tl = _timeline(w)
         if w.exclusive_running > 0:
-            return tl.empty_s()
-        if not _usable(w, c):  # draining for an exclusive shard ahead of `c`
+            wait = tl.empty_s()
+        elif not _usable(w, c):  # draining for an exclusive shard ahead of `c`
             assert drain_lead is not None
-            return tl.empty_s() + drain_lead.est_on(w.name).expected_s
-        e = c.est_on(w.name)
-        return tl.wait_s(e.cores, c.item_on(w.name), c.spec.get("writes") or [])
+            wait = tl.empty_s() + drain_lead.est_on(w.name).expected_s
+        else:
+            e = c.est_on(w.name)
+            wait = tl.wait_s(e.cores, c.item_on(w.name), c.spec.get("writes") or [])
+        if w.backpressure is not None:
+            wait = max(wait, min((r.remaining_s(now) for r in w.running), default=math.inf))
+        return wait
 
     unbindable: set[str] = set()
     for c in sorted(pool_cands, key=_fair_order):
