@@ -5,6 +5,7 @@ The team, the queue and the machine on one live page, without waking an agent. `
 ## Contents
 
 - [The web page](#the-web-page)
+  - [The machine card](#the-machine-card)
 - [Settings (`[web]`)](#settings-web)
 - [Remote access and security](#remote-access-and-security)
 - [Mail from the page](#mail-from-the-page)
@@ -16,12 +17,26 @@ The team, the queue and the machine on one live page, without waking an agent. `
 
 `dasteam_ctrl up` starts it on `[web] listen` (default `127.0.0.1:8765`) and prints its link; `dasteam_ctrl status web` prints it again. By hand: `dasteam top --http 127.0.0.1:8765`. Each container may run one, since the page is reachable only from where it listens.
 
-One thread gathers a snapshot of the store and the host every interval (1 s) and pushes it to each open page over Server-Sent Events. The page is a single inline HTML file with no external assets. It shows:
+One thread gathers a snapshot of the store and the host every interval (1 s) and pushes it to each open page over Server-Sent Events; after the first, an event carries only the sections that changed (the machines' last-hour series change once per 30 s). The page is a single inline HTML file with no external assets. It shows:
 
 - **Team**: the roster with each member's role, CLI, model and level, state (listening, silent, down), status and free slots. Sub-agents are folded under their parent (`▸ 3 sub-agents`); a click opens them, and the page remembers which members are open.
-- **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory; a row per host with running shards, CPU against its budget, memory, capabilities and backpressure; CPU and swap sparklines; a memory bar split into shards, services, local servers and the rest; the model's status chip, which opens the Model card ([prediction.md](prediction.md#the-models-status)).
+- **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory; a chip per host with running shards, CPU against its budget, memory and backpressure (a click or tap opens its [machine card](#the-machine-card)); CPU and swap sparklines; a memory bar split into shards, services, local servers and the rest; the model's status chip, which opens the Model card ([prediction.md](prediction.md#the-models-status)).
 - **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([github.md](github.md)).
 - **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), and filters by team and text.
+
+### The machine card
+
+A click (or a tap on a phone) on a host's chip in the queue header opens its card; a second click or a click elsewhere closes it. It shows what the snapshot has on that machine, and leaves a row out when its value is unknown:
+
+- local host (the dispatcher's) or remote worker and its host name; online, or offline with the age of its last heartbeat (a host is offline when its last heartbeat, the dispatcher's tick for the local host, is older than 30 s);
+- containment, the kinds of shards a worker accepts, its capabilities in words (`probing` while it probes) and those it lacks with the reason;
+- CPU budget, CPU limit (its cores), the queue's CPU now (measured, and as counted for scheduling), throttled CPU;
+- memory available and the room the queue may still use, swap out, backpressure in words, held by or draining for an exclusive shard;
+- the jobs running on it: id, label, shards there, cores and memory there;
+- its memory by part: for the local host the parts of the header's memory bar (queue shards, services, local servers (agents), rest, slab, free, which sum to its total), where rest is memory in use in the VM outside the queue, services and agent cgroups (other containers of the VM, kernel memory, VM overhead); for a remote worker only what its heartbeat reports (its shards' memory and free);
+- its queue CPU and memory available over the last hour, as two sparklines.
+
+A worker whose heartbeats stopped keeps its chip, marked offline, for an hour; its card then shows only what does not change between heartbeats. The last-hour series come from a ring buffer in the web process (one point per 30 s, the mean of that step's snapshots, at most 120 per machine); it starts empty when the page's server restarts, and the card then says since when it holds (`since the web started 12m ago`).
 
 ## Settings (`[web]`)
 
@@ -80,6 +95,7 @@ The question is a message of kind `owner_question` in the asker's team; its stat
 | `[down: usage limit, resets 17:00 PST]` | roster | the CLI stopped on a failure ([team.md](team.md#members-down-and-takeover)) |
 | `◔ ▤ ✎ ⊘ ⇠ ⇡ ◆ ≡ ⋯ ? ↯ ⚙` | jobs | what a job's ready shards wait for ([queue.md](queue.md#the-scheduler)); hover for words |
 | `◔` `▤` | host chips | backpressure: CPU throttled, memory reclaim |
+| `offline` | host chips | no heartbeat for 30 s (the chip stays an hour) |
 | `◆` / `◇` | jobs, hosts | exclusive job (outlined: approval pending or denied); host held by / draining for an exclusive shard |
 | `high?`, `excl?`, `excl✗` | `queue list` | approval pending; denied |
 | bold / grey `ᵈ`, `✓ ✗ …`, `↓` | PRs | ready / draft; required checks passed, failed, pending; stacked on another PR |
@@ -92,4 +108,4 @@ dasteam top --topic solver      # one team's members, messages and alerts beside
 dasteam top --once --plain      # one snapshot without colour or glyphs
 ```
 
-It shows the same sections in a terminal: the QUEUE line splits used memory into shards, services, local servers and the rest; PR numbers are terminal hyperlinks. `dasteam alerts [--topic T] [--resolve ID]` lists or dismisses alerts.
+It shows the same sections in a terminal: the QUEUE line splits used memory into shards, services, local servers and the rest, and the workers line marks a host without heartbeats `offline`; PR numbers are terminal hyperlinks. `dasteam alerts [--topic T] [--resolve ID]` lists or dismisses alerts.

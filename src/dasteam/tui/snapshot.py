@@ -279,17 +279,18 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
                     now: float) -> list[dict[str, Any]]:
     """The remote workers' chip and card data, by name: the dispatcher's summary of each worker it
     counts online (`last_tick.workers`) with what the worker's own last heartbeat (`states`) adds:
-    its host name, cores, swap, throttling, the capabilities it lacks and why, and the heartbeat's
-    time. A worker whose heartbeat is older than `WORKER_STALE_S`, or that the dispatcher does
-    not list, is offline (`_offline`); it is left out `OFFLINE_SHOWN_S` after its last heartbeat,
-    and one the dispatcher does not list yet (a fresh heartbeat) waits for its next tick."""
+    its host name, cores, swap, throttling, its shards' memory and its free memory (headroom), the
+    capabilities it lacks and why, and the heartbeat's time. A worker whose heartbeat is older
+    than `WORKER_STALE_S`, or that the dispatcher does not list, is offline (`_offline`); it is
+    left out `OFFLINE_SHOWN_S` after its last heartbeat, and one the dispatcher does not list yet
+    (a fresh heartbeat) waits for its next tick."""
     out: list[dict[str, Any]] = []
     listed = {str(k): v for k, v in (lt.get("workers") or {}).items() if isinstance(v, dict)}
     for name in sorted(set(listed) | set(states)):
         state, seen_t = states.get(name, ({}, None))
         stale = seen_t is not None and now - seen_t > WORKER_STALE_S
         entry: dict[str, Any] = {"name": name, "queue": queue_name, **listed.get(name, {}), "local": False}
-        for k in ("host", "cores_effective", "swap_out_mib_s", "throttled_cores"):
+        for k in ("host", "cores_effective", "swap_out_mib_s", "throttled_cores", "queue_priv_gib", "mem_headroom_gib"):
             if state.get(k) is not None:
                 entry[k] = state[k]
         for k in ("accepts", "containment"):

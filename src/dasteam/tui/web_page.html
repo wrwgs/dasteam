@@ -228,6 +228,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 #card .hist .num { color: var(--faint); margin-right: 6px; }
 #card .mload { margin-top: 6px; } #card .mlrow { display: grid; grid-template-columns: 9em 160px auto; gap: 8px; align-items: center; }
 #card .mlrow .num { color: var(--faint); }
+#card .mmem { margin-top: 6px; } #card .mmem .bar { margin: 2px 0 4px; }
 /* Mail to the team ([web] as): a button in the header opens the panel. */
 .hactions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
 .mailbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
@@ -1009,15 +1010,21 @@ function spark(id, values, max, color) {
   svg.replaceChildren(line);
 }
 
+// The host's memory as the header bar splits it: the queue's shards, services, local servers
+// (agents), the rest in use, reclaimable slab (`snapshot.collect`'s `queue.mem`; without it all
+// used memory is rest); with free (headroom) they sum to the host's total. The local host's
+// machine card shows the same parts (`machineMemory`).
+function memParts(s) {
+  const h = s.host, slab = h.mem_slab_gib || 0, q = s.queue.mem;
+  return q ? [["shards", q.shards], ["services", q.services], ["local", q.local], ["rest", q.rest], ["slab", slab]]
+           : [["rest", h.mem_used_gib], ["slab", slab]];
+}
+
 function renderHeader(s) {
   const h = s.host, css = getComputedStyle(document.documentElement);
   setText("cpu", `${h.cpu_busy_pct.toFixed(0)}% of ${h.cores_effective}c · runq ${h.runq}`);
-  const used = h.mem_used_gib, slab = h.mem_slab_gib || 0, total = h.mem_total_gib;
+  const used = h.mem_used_gib, total = h.mem_total_gib, parts = memParts(s);
   setText("mem", `${used.toFixed(0)} / ${total.toFixed(0)}G used`);  // slab has its own segment in the bar
-  const q = s.queue.mem;
-  const parts = q
-    ? [["shards", q.shards], ["services", q.services], ["local", q.local], ["rest", q.rest], ["slab", slab]]
-    : [["rest", used], ["slab", slab]];
   replace("membar", parts.filter(p => p[1] > 0).map(([k, v]) =>
     el("span", { style: `width:${(100 * v / total).toFixed(2)}%;background:var(--${k})`, title: `${k} ${gib(v)}` })));
   replace("memlegend", parts.filter(p => p[1] > 0.05).map(([k, v]) =>
@@ -1154,7 +1161,24 @@ function machineCard(w) {
     el("span", { class: "num", text: j.id }),
     [j.label, plural(j.shards, "shard"), j.cores != null ? cores(j.cores) : null, j.mem_gib != null ? gib(j.mem_gib) : null]
       .filter(x => x != null && x !== "").join(" · ")))) : null;
-  return [head, rows, jobs, machineLoad(w)];
+  return [head, rows, on ? machineMemory(w) : null, jobs, machineLoad(w)];
+}
+
+const MEM_WORDS = { shards: "Queue shards", services: "Services", local: "Local servers (agents)", rest: "Rest",
+                    slab: "Slab (reclaimable)", free: "Free" };
+const REST_WORDS = "Rest: memory in use in the VM outside the queue, services and agent cgroups "
+  + "(other containers of the VM, kernel memory, VM overhead).";
+// A machine's memory by part: the local host's as the header bar splits it (`memParts`, with its
+// bar), a remote worker's the parts its heartbeat reports (its shards, free); the others left out.
+function machineMemory(w) {
+  const h = snap.host, parts = (w.local ? [...memParts(snap), ["free", h.mem_headroom_gib]]
+    : [["shards", w.queue_priv_gib], ["free", w.mem_headroom_gib]]).filter(p => p[1] != null);
+  if (!parts.length) return null;
+  return el("div", { class: "mmem" }, el("div", { class: "faint", text: "Memory" }),
+    w.local ? el("div", { class: "bar" }, parts.filter(p => p[0] !== "free" && p[1] > 0).map(([k, v]) =>
+      el("span", { style: `width:${(100 * v / h.mem_total_gib).toFixed(2)}%;background:var(--${k})` }))) : null,
+    kv(parts.map(([k, v]) => [MEM_WORDS[k], gib(v)])),
+    parts.some(p => p[0] === "rest") ? el("div", { class: "faint", text: REST_WORDS }) : null);
 }
 
 // The machine's last hour from the web process's ring buffer (`MachineSeries`): queue CPU and
