@@ -328,7 +328,9 @@ def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
         nfs_meta = nfs_meta_overall(wk.get("nfs"))
         nfs_s = f" nfs meta {nfs_meta[1]:.0f}ms" if nfs_meta is not None else ""
         bp = f" [{wk['backpressure']}]" if wk.get("backpressure") else ""
-        parts.append(f"{st.paint('@' + name, 'cyan')}{st.host(wk)} {run_n}r {cu}/{cb:.1f}c{mem_s}{nfs_s}{bp}")
+        has = wk.get("capabilities")
+        has_s = f" has={','.join(has)}" if has else ""
+        parts.append(f"{st.paint('@' + name, 'cyan')}{st.host(wk)} {run_n}r {cu}/{cb:.1f}c{mem_s}{nfs_s}{bp}{has_s}")
     return "  workers: " + " | ".join(parts)
 
 

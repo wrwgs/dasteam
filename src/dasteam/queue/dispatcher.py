@@ -24,6 +24,7 @@ from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog, QueueShadowLog
 from .manifest import normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, NeighbourTracker, log_files, record_from_series, run_events
 from .calibration import Calibrator
+from . import capabilities as caps
 from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
@@ -233,6 +234,27 @@ class Dispatcher:
         # Per worker, the ids of its restored limits (its state's `limits_restored`) already
         # logged as events: each stays in its state until the worker sees it acknowledged.
         self._limits_logged: dict[str, set[str]] = {}
+        # Capabilities (`capabilities.py`): the probes of `[capabilities]`, which this host runs
+        # once, on the prober's thread, from the first tick, and which every worker gets in its
+        # command; what was last published in the queue's `capabilities` key.
+        self._probes: dict[str, str] = dict(config.capabilities)
+        self._prober = caps.Prober()
+        self._caps_published: dict[str, Any] | None = None
+
+    def _local_capabilities(self) -> tuple[frozenset[str], dict[str, Any] | None]:
+        """This host's capabilities (empty while its probes run) and its probe result, if any;
+        publishes the probes and the result in the queue's `capabilities` key when they change."""
+        if self._probes:
+            self._prober.start(self._probes)  # once: the same probes are not probed again
+        probed = self._prober.result()
+        published = probed.to_dict() if probed is not None else None
+        if not self._probes:
+            published = {"probes": {}, "has": [], "absent": {}}
+        value = {"probes": dict(self._probes), "local": {"name": self.config.queue_local_name, "probed": published}}
+        if value != self._caps_published:
+            self.store.set_queue_meta(self.queue_name, caps.META_KEY, value)
+            self._caps_published = value
+        return caps.host_set(published, self._probes), published
 
     def _restore_limits(self, now: float) -> None:
         """Put back the queue's limits that something outside the queue changed
@@ -2269,6 +2291,9 @@ class Dispatcher:
             else host_avail
         )
 
+        local_caps, local_probed = self._local_capabilities()
+        # Each online worker's capabilities: what it found by the current probes (else none yet).
+        worker_caps = {w: caps.host_set(st.get("capabilities"), self._probes) for w, st in online_workers.items()}
         worker_views: list[WorkerView] = [
             WorkerView(
                 name=LOCAL_WORKER_NAME,
@@ -2281,6 +2306,7 @@ class Dispatcher:
                 running=local_running,
                 backpressure=backpressure or ("preempted" if local_preempted else None),
                 max_starts=self.qcfg.start_limit(queue_mem_room),
+                capabilities=local_caps,
             )
         ]
         for wname, wstate in sorted(online_workers.items()):
@@ -2300,6 +2326,7 @@ class Dispatcher:
                     running=w_running,
                     backpressure=w_bp,
                     max_starts=int(w_ms) if w_ms is not None else self.qcfg.start_limit(),
+                    capabilities=worker_caps[wname],
                 )
             )
 
@@ -2412,6 +2439,7 @@ class Dispatcher:
                 or sorted(pcmd.get("ack_receipts") or []) != new_ack
                 or sorted(pcmd.get("ack_limits") or []) != new_limit_ack
                 or pcmd.get("tree_jobs") != new_trees
+                or (pcmd.get("capabilities") or {}) != self._probes
             ):
                 new_cmd: dict[str, Any] = {
                     "t": now,
@@ -2420,6 +2448,8 @@ class Dispatcher:
                     "kill": new_kill,
                     "ack_receipts": new_ack,
                     "ack_limits": new_limit_ack,
+                    # The probes of the capabilities, which the worker runs (`capabilities.py`).
+                    "capabilities": dict(self._probes),
                 }
                 if new_trees is not None:
                     new_cmd["tree_jobs"] = new_trees
@@ -2450,6 +2480,8 @@ class Dispatcher:
             "backpressure": backpressure or ("preempted" if local_preempted else None),
             "exclusive": holds_exclusive(local_running, local_started),
             "draining": LOCAL_WORKER_NAME in plan_res.draining,
+            # Its capabilities; None while its probes run.
+            "capabilities": None if local_probed is None else sorted(local_caps),
         }
         if nfs is not None:
             local_summary["nfs"] = nfs
@@ -2470,6 +2502,8 @@ class Dispatcher:
                 "mem_model": mem_model_summary(w_running, self.qcfg),
                 "exclusive": holds_exclusive(w_running, w_starts),
                 "draining": wname in plan_res.draining,
+                "capabilities": (None if self._probes and (wstate.get("capabilities") or {}).get("probes") != self._probes
+                                 else sorted(worker_caps[wname])),
             }
             if wstate.get("nfs"):
                 workers_summary[wname]["nfs"] = wstate["nfs"]

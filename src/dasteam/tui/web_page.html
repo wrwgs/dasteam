@@ -1057,12 +1057,14 @@ function renderJobs(s) {
       const excl = w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
       const tip = (w.local ? `local host ${w.name} (${w.containment || "local"})` : `worker ${w.name} (${w.containment || "remote"}, accepts ${(w.accepts || ["task"]).join(",")})`)
         + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
-        + (excl ? ` · ${excl}` : "") + (w.backpressure ? ` · backpressure: ${w.backpressure}` : "");
+        + (excl ? ` · ${excl}` : "") + (w.backpressure ? ` · backpressure: ${w.backpressure}` : "")
+        + (w.capabilities === null ? " · capabilities: probing" : w.capabilities && w.capabilities.length ? ` · has ${w.capabilities.join(", ")}` : "");
       return el("span", { class: "wchip", title: tip },
         el("span", { class: "wn", text: "@" + w.name }),
         excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
         `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
-        w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
+        w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null,
+        w.capabilities && w.capabilities.length ? el("span", { class: "muted", text: ` ⚙${w.capabilities.join(",")}` }) : null);
     }));
   } else {
     replace("qworkers");
