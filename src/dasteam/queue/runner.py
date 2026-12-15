@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any
 
 from ..adapters.base import without_agent_identity
-from ..platform.containment import ContainmentBackend, apply_process_nice, backend_for_unit
+from ..platform.containment import (
+    ContainmentBackend,
+    apply_process_nice,
+    backend_for_unit,
+    disable_transparent_hugepages,
+)
 from ..platform.metrics import NfsSampler, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
 from . import mirror
@@ -121,7 +126,7 @@ def _substitute_jobs(cmd: list[str] | str, cores: int) -> list[str]:
 
 
 def run_gate(argv: list[str]) -> int:
-    """Wait for 1-byte release signal on fd 3 (or stdin), apply nice/cgroup, then exec target command."""
+    """Wait for 1-byte release signal on fd 3 (or stdin), apply nice/cgroup/THP, then exec target command."""
     if len(argv) < 2:
         return 64
     spec_path = Path(argv[0])
@@ -141,6 +146,13 @@ def run_gate(argv: list[str]) -> int:
     unit = spec.get("unit") or {}
     backend = _backend_from_unit(unit)
     backend.attach_current_process(unit)
+    # The shard and everything it starts run without transparent huge pages: Lean's allocator
+    # asks for huge pages on its arenas, and the kernel's synchronous compaction for them (which
+    # mostly fails) cost the shard kernel time. The flag survives the exec below and is inherited
+    # by the shard's children. A failure is reported once in the shard's log and the shard runs.
+    thp_err = disable_transparent_hugepages()
+    if thp_err is not None:
+        print(f"dasteam thp: cannot disable transparent huge pages: {thp_err}", flush=True)
 
     tree = spec.get("tree")
     if tree:

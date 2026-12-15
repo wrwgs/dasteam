@@ -6,6 +6,7 @@ backend otherwise (see `CgroupV2Backend.detect`); `DASTEAM_CGROUP=off` forces th
 
 from __future__ import annotations
 
+import ctypes
 import os
 import signal
 import subprocess
@@ -20,6 +21,7 @@ from .metrics import GIB, named_tree_pids, proc_cpu_seconds, proc_private_gib
 CGROUP_MOUNT = Path("/sys/fs/cgroup")
 DELEGATED = "dasteam"  # <mount>/dasteam: `ctl` holds the dispatchers (and services), `work/<queue>` a cgroup per shard
 CONTROLLERS = ("cpu", "memory", "pids")
+PR_SET_THP_DISABLE = 41  # <linux/prctl.h>
 
 try:
     import psutil  # type: ignore
@@ -701,3 +703,27 @@ def apply_process_nice(nice_val: int) -> None:
             os.nice(delta)
     except OSError:
         pass
+
+
+def _libc_prctl(option: int, arg2: int) -> int:
+    """`prctl(option, arg2, 0, 0, 0)` through the C library: 0, or the `errno` of its failure."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(option, arg2, 0, 0, 0) == 0:
+        return 0
+    return ctypes.get_errno()
+
+
+def disable_transparent_hugepages(platform: str = sys.platform) -> str | None:
+    """Disable transparent huge pages for this process and every process it execs or forks
+    (`PR_SET_THP_DISABLE`, kept across `fork` and `execve`). Linux only: elsewhere nothing is
+    called. Returns None on success or when skipped, else why it failed (the caller reports it);
+    a failure changes nothing else."""
+    if platform != "linux":
+        return None
+    try:
+        err = _libc_prctl(PR_SET_THP_DISABLE, 1)
+    except (OSError, AttributeError) as e:  # no C library, or one without `prctl`
+        return str(e)
+    if err == 0:
+        return None
+    return f"prctl(PR_SET_THP_DISABLE): {os.strerror(err)}"
