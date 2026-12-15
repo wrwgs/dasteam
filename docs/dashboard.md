@@ -34,7 +34,7 @@ A click (or a tap on a phone) on a host's chip in the queue header opens its car
 - CPU budget, CPU limit (its cores), the queue's CPU now (measured, and as counted for scheduling), throttled CPU;
 - memory available and the room the queue may still use, swap out, backpressure in words, held by or draining for an exclusive shard;
 - the jobs running on it: id, label, shards there, cores and memory there;
-- its memory by part: for the local host the parts of the header's memory bar (queue shards, services, local servers (agents), rest, slab, free, which sum to its total), where rest is memory in use in the VM outside the queue, services and agent cgroups (other containers of the VM, kernel memory, VM overhead); for a remote worker only what its heartbeat reports (its shards' memory and free);
+- its memory by part: for the local host the parts of the header's memory bar (queue shards, services, local servers, rest, slab, free, which sum to its total), with the line “Rest: memory in use in the VM outside the queue shards, services and local servers: the agent CLIs (on Mac 1 the dev3 container, per the owner), other containers, kernel memory and VM overhead.”; for a remote worker only what its heartbeat reports (its shards' memory and free);
 - its queue CPU and memory available over the last hour, as two sparklines.
 
 A worker whose heartbeats stopped keeps its chip, marked offline, for an hour; its card then shows only what does not change between heartbeats. The last-hour series come from a ring buffer in the web process (one point per 30 s, the mean of that step's snapshots, at most 120 per machine); it starts empty when the page's server restarts, and the card then says since when it holds (`since the web started 12m ago`).

@@ -254,10 +254,10 @@ assert.deepEqual(r, {
   "Memory available": "40G · room 32G", "Swap out": "0.5 MiB/s", "Backpressure": "memory reclaim",
   "Exclusive": "draining for a waiting exclusive shard", "Running": "2 shards",
   // The memory as the header bar splits it, with the line on what rest is.
-  "Queue shards": "3.5G", "Services": "2.0G", "Local servers (agents)": "6.5G", "Rest": "28G", "Slab (reclaimable)": "4.0G",
+  "Queue shards": "3.5G", "Services": "2.0G", "Local servers": "6.5G", "Rest": "28G", "Slab (reclaimable)": "4.0G",
   "Free": "20G" });
 const text = box.textContent;
-assert.ok(text.includes("Rest: memory in use in the VM outside the queue, services and agent cgroups (other containers of the VM, kernel memory, VM overhead)."), text);
+assert.ok(text.includes("Rest: memory in use in the VM outside the queue shards, services and local servers: the agent CLIs (on Mac 1 the dev3 container, per the owner), other containers, kernel memory and VM overhead."), text);
 // The header bar and the card take the same parts (one computation), which with free sum to the total.
 assert.ok(/^function renderHeader\(s\) \{[^]*?parts = memParts\(s\);/m.test(page));
 const parts = api.memParts(snap);

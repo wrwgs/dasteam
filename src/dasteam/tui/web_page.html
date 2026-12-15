@@ -1039,8 +1039,8 @@ function spark(id, values, max, color) {
 }
 
 // The host's memory as the header bar splits it: the queue's shards, services, local servers
-// (agents), the rest in use, reclaimable slab (`snapshot.collect`'s `queue.mem`; without it all
-// used memory is rest); with free (headroom) they sum to the host's total. The local host's
+// (as the guards report them), the rest in use, reclaimable slab (`snapshot.collect`'s
+// `queue.mem`; without it all used memory is rest); with free (headroom) they sum to the host's total. The local host's
 // machine card shows the same parts (`machineMemory`).
 function memParts(s) {
   const h = s.host, slab = h.mem_slab_gib || 0, q = s.queue.mem;
@@ -1192,10 +1192,10 @@ function machineCard(w) {
   return [head, rows, on ? machineMemory(w) : null, jobs, machineLoad(w)];
 }
 
-const MEM_WORDS = { shards: "Queue shards", services: "Services", local: "Local servers (agents)", rest: "Rest",
+const MEM_WORDS = { shards: "Queue shards", services: "Services", local: "Local servers", rest: "Rest",
                     slab: "Slab (reclaimable)", free: "Free" };
-const REST_WORDS = "Rest: memory in use in the VM outside the queue, services and agent cgroups "
-  + "(other containers of the VM, kernel memory, VM overhead).";
+const REST_WORDS = "Rest: memory in use in the VM outside the queue shards, services and local servers: "
+  + "the agent CLIs (on Mac 1 the dev3 container, per the owner), other containers, kernel memory and VM overhead.";
 // A machine's memory by part: the local host's as the header bar splits it (`memParts`, with its
 // bar), a remote worker's the parts its heartbeat reports (its shards, free); the others left out.
 function machineMemory(w) {
