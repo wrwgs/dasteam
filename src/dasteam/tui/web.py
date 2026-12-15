@@ -27,6 +27,7 @@ from typing import Any
 
 from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
+from ..queue.cli import change_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import Conflict, NotFound, StoreBusy, UsageError, fmt_ts, owner_name, validate_agent
@@ -35,6 +36,11 @@ from .snapshot import MachineSeries, collect, parse_pr_links
 PING_S = 15.0
 SEND_MAX = 65536  # bytes of mail the page may send at once
 TASK_EVENTS = 20  # a task card shows this much of its history
+ACTIVE_JOB_STATES = ("queued", "running")  # a job the job menu changes; the others have ended
+# The reason recorded with a raise to high from the job menu (`queue prio --reason`): the owner's own
+# decision, which needs no architect's approval.
+OWNER_HIGH_REASON = "the owner's decision on the dashboard"
+JOB_ID_MAX = 200  # characters of a job ID the job menu sends
 SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
 DEFAULT_UI: dict[str, Any] = {
@@ -334,6 +340,40 @@ class Dashboard:
         sent = result["reply_id"] or (result["thread"][-1]["id"] if result["thread"] else None)
         return {**{k: result[k] for k in ("id", "state", "choice", "reply_id", "topic", "asker")}, "sent": sent}
 
+    def _acting_owner(self, what: str) -> str:
+        """The person at the page (`[web] as`), who acts on jobs as the owner; UsageError if none."""
+        owner = self.ui["as"]
+        if not owner:
+            raise UsageError(f'{what} is off: set [web] as = "<your name>" in config.toml')
+        return owner
+
+    def change_job_prio(self, *, job_id: str, prio: str) -> dict[str, Any]:
+        """The person at the page moves job `job_id` to class `prio` from the job menu: `queue prio`
+        (`change_prio`) as the owner (`as_owner`: this request passed the page's token check), who
+        changes any job's class and raises it to high without an architect's approval; the change
+        is recorded in the job's `prio_changes` with the owner's name. Owner rights come from this
+        path only, never from a name. NotFound for no such job; Conflict for a job that has ended,
+        or is in `prio` already."""
+        owner = self._acting_owner("changing a job's class")
+        job = change_prio(self.store, self.queue_name or "default", job_id=job_id, prio=prio, who=owner,
+                          reason=OWNER_HIGH_REASON if prio == "high" else None, as_owner=True)
+        self.wake.set()
+        return {k: job.get(k) for k in ("id", "label", "prio", "approval", "approved_by")}
+
+    def cancel_job(self, *, job_id: str) -> dict[str, Any]:
+        """The person at the page cancels job `job_id` from the job menu: `queue cancel`
+        (`request_cancel`; the dispatcher ends its shards), which records no actor, as from the CLI.
+        NotFound for no such job; Conflict for a job that has ended."""
+        self._acting_owner("cancelling a job")
+        job = self.store.get_job(job_id=job_id)
+        if not job:
+            raise NotFound(f"job {job_id!r} not found")
+        if job["state"] not in ACTIVE_JOB_STATES:
+            raise Conflict(f"job {job_id} is {job['state']}: there is nothing to cancel")
+        result = self.store.request_cancel(job_id=job_id)
+        self.wake.set()
+        return {**result, "label": job["label"]}
+
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]
 
@@ -501,7 +541,8 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 self._json({"error": "stale page: reload it"}, 403)
                 return
             path = self.path.split("?", 1)[0]
-            if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer"):
+            if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/jobs/prio",
+                            "/api/jobs/cancel"):
                 self._json({"error": "not found"}, 404)
                 return
             try:
@@ -524,6 +565,18 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     if not isinstance(choice, (str, type(None))) or not isinstance(text, (str, type(None))):
                         raise UsageError("choice and text are strings")
                     self._json(dash.answer_question(question_id=qid, choice=choice or "", text=text or ""))
+                    return
+                if path in ("/api/jobs/prio", "/api/jobs/cancel"):
+                    job_id = req.get("id")
+                    if not isinstance(job_id, str) or not 0 < len(job_id) <= JOB_ID_MAX:
+                        raise UsageError("invalid job ID")
+                    if path == "/api/jobs/cancel":
+                        self._json(dash.cancel_job(job_id=job_id))
+                        return
+                    prio = req.get("prio")
+                    if not isinstance(prio, str):
+                        raise UsageError("prio is a string")
+                    self._json(dash.change_job_prio(job_id=job_id, prio=prio))
                     return
                 reply_to = req.get("reply_to")
                 self._json(dash.send(team=str(req.get("team") or ""), text=str(req.get("text") or ""),
