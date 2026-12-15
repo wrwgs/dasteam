@@ -567,11 +567,14 @@ def build_parser() -> StrictParser:
     # ask-owner
     pao = sub.add_parser("ask-owner", help="ask the owner for a decision only the owner can make: shown on the "
                                            "dashboard until answered; the answer comes as a decision mail")
-    pao.add_argument("text", nargs="*", help="the question (with --withdraw: why)")
+    pao.add_argument("text", nargs="*", help="the question (with --reply: the reply; with --withdraw: why)")
     pao.add_argument("--options", metavar="A,B,...",
                      help="the answers to choose from (default yes,no); a free-text answer is always possible")
     pao.add_argument("--task", type=int, help="link the question to task ID")
     paog = pao.add_mutually_exclusive_group()
+    paog.add_argument("--reply", type=int, metavar="ID",
+                      help="reply to the owner's follow-up on question ID (yours or your sub-agent's): it waits "
+                           "on the owner again")
     paog.add_argument("--withdraw", type=int, metavar="ID",
                       help="withdraw open question ID (yours or your sub-agent's), e.g. when answered in chat")
     paog.add_argument("--list", action="store_true", help="the open questions of your team")
@@ -1250,8 +1253,22 @@ def run_cli(argv: list[str] | None = None) -> int:
                 else:
                     for q in rows:
                         task_s = f" task #{q['task_id']}" if q.get("task_id") else ""
+                        waits = q["owner"] if q["state"] == "waiting_owner" else q["asker"]
                         print(f"#{q['id']} {fmt_age(now_ts() - q['created_at'])} {q['asker']} {q['topic']} "
-                              f"[{'|'.join(q['options'])}]{task_s}: {q['subject']}")
+                              f"[{'|'.join(q['options'])}]{task_s} waiting on {waits}: {q['subject']}")
+                        if q["state"] == "waiting_agent" and q["thread"]:
+                            print(f"  {q['thread'][-1]['who']}: {q['thread'][-1]['text'].splitlines()[0]}")
+                return 0
+            if args.reply is not None:
+                if args.options is not None or args.task is not None:
+                    raise UsageError("--reply takes only the text")
+                if not text:
+                    raise UsageError(f'msg ask-owner --reply {args.reply} "<text>"')
+                res = store.reply_owner_question(question_id=args.reply, by=agent or "", text=text, session_id=sid)
+                if args.json:
+                    _emit_json(res)
+                else:
+                    print(f"question #{res['id']}: reply sent, waiting on {res['owner']}")
                 return 0
             if args.withdraw is not None:
                 if args.options is not None or args.task is not None:

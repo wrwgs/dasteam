@@ -312,16 +312,24 @@ class Dashboard:
         return {"id": msg["id"], "topic": msg["topic"], "to": msg.get("to") or to}
 
     def answer_question(self, *, question_id: int, choice: str = "", text: str = "") -> dict[str, Any]:
-        """The person at the page (`[web] as`) answers an open question asked of them: an option,
-        a text, or both (see `answer_owner_question`); the asker is mailed the decision."""
+        """The person at the page (`[web] as`) on an open question asked of them: an option, with
+        an optional text, answers and closes it (`answer_owner_question`: the asker is mailed the
+        decision); a text alone is a follow-up (`follow_up_owner_question`: mailed to the asker,
+        the question waits on the agent). `sent`: the message it sent."""
         owner = self.ui["as"]
         if not owner:
             raise UsageError('answering is off: set [web] as = "<your name>" in config.toml')
         if len(text.encode()) > SEND_MAX:
             raise UsageError(f"answer too long (at most {SEND_MAX // 1024} KiB)")
-        result = self.store.answer_owner_question(question_id=question_id, by=owner, choice=choice, text=text)
+        if choice.strip():
+            result = self.store.answer_owner_question(question_id=question_id, by=owner, choice=choice, text=text)
+        elif text.strip():
+            result = self.store.follow_up_owner_question(question_id=question_id, by=owner, text=text)
+        else:
+            raise UsageError("choose an option, or write a follow-up")
         self.wake.set()
-        return {k: result[k] for k in ("id", "state", "choice", "reply_id", "topic", "asker")}
+        sent = result["reply_id"] or (result["thread"][-1]["id"] if result["thread"] else None)
+        return {**{k: result[k] for k in ("id", "state", "choice", "reply_id", "topic", "asker")}, "sent": sent}
 
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]

@@ -246,12 +246,17 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .q .qacts { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
 .q .qopt, .q .qsend { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 4px 12px; font: inherit; cursor: pointer; }
-.q .qopt[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
+.q .qopt:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
 .q .qsend { border: 0; background: var(--accent); color: #fff; font-weight: 600; }
 .q button:disabled { opacity: .6; cursor: progress; }
 .q .qtext { flex: 1 1 220px; min-height: 2.4em; max-height: 30vh; resize: vertical; font: inherit; color: var(--text);
   background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; }
 .q .qerr { color: var(--red); font-size: 12px; margin-top: 4px; }
+.q .qwait { font-size: 11px; color: var(--yellow); white-space: nowrap; }
+.q .qentry { margin: 0 0 6px 10px; padding: 3px 8px; border-left: 2px solid var(--line); overflow-wrap: anywhere; }
+.q .qentry.owner { border-left-color: var(--accent); }
+.q .qentry .qwho { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+.qbtn .badge:empty { display: none; }
 #qmodal { position: fixed; inset: 0; z-index: 7; background: rgb(0 0 0 / .45); display: flex; align-items: flex-start;
   justify-content: center; padding: 8vh 12px 12px; }
 #qmodal[hidden] { display: none; }
@@ -609,9 +614,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
-    <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button>
     <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter team or search">Filter <span class="fbadge" id="filterbadge"></span></button>
-    <button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
   </div>
 </header>
 <div id="backdrop"></div>
@@ -631,6 +634,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 </aside>
 <div class="filters" id="filters">
   <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="fclear" id="filterclear" hidden>clear</button><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
+  <button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
+  <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button>
   <span id="chips" style="display:contents"></span>
   <input class="search" id="search" type="search" placeholder="filter…">
   <span class="spacer"></span><span class="muted" id="clock"></span>
@@ -1687,9 +1692,11 @@ document.addEventListener("keydown", e => {
 });
 
 // Questions for you (`msg ask-owner`): open questions asked of `[web] as`, in any team (the team
-// filter does not hide them). The header badge counts them; the popup opens on load while any is
-// open and when one arrives that this browser has not shown; the panel lists them until answered.
-const quest = { shown: new Set(), loaded: false, modal: false, drafts: new Map(), choice: new Map(), state: new Map() };
+// filter does not hide them), each with its exchange. An option answers and closes a question
+// (with the text, if any); text alone is a follow-up to the asker, and the question then waits on
+// the agent until it replies. The badge counts those waiting on you; the popup opens on load while
+// any waits on you, and when one does in a form this browser has not shown (new, or replied to).
+const quest = { shown: new Set(), loaded: false, modal: false, drafts: new Map(), state: new Map() };
 try { quest.shown = new Set(JSON.parse(localStorage.getItem("dasteam-questions-shown") || "[]")); } catch (e) {}
 // By agent (with its teams), the agent with the oldest question first; each one's oldest first.
 function questionGroups(qs) {
@@ -1702,31 +1709,41 @@ function questionGroups(qs) {
   }
   return [...by.values()].map(g => ({ ...g, teams: g.teams.sort() }));
 }
-// The questions that open the popup: all open ones on load, later those not shown before.
+// A question as shown: its id and the last entry of its exchange (a reply makes it new again).
+function questionKey(q) {
+  const last = (q.thread || []).at(-1);
+  return q.id + ":" + (last ? last.id : q.id);
+}
+// The questions that open the popup: waiting on the owner, and on load all of them, later those
+// whose key this browser has not shown.
 function questionsToShow(qs, shown, onLoad) {
-  return qs.filter(q => onLoad || !shown.has(q.id)).map(q => q.id);
+  return qs.filter(q => q.state === "waiting_owner" && (onLoad || !shown.has(questionKey(q)))).map(q => q.id);
 }
 function questionCard(q, s, where) {
-  const st = quest.state.get(q.id) || {}, picked = quest.choice.get(q.id) || "";
+  const st = quest.state.get(q.id) || {};
   const task = q.task_id ? (s.tasks || []).find(t => t.id === q.task_id) : null;
   const text = el("textarea", { class: "qtext", "data-qid": q.id, "data-where": where, rows: 2,
-    placeholder: "Your answer (optional with an option); ⌘/Ctrl+Enter submits",
+    placeholder: "Optional with an option; alone, a follow-up to " + q.asker + " (⌘/Ctrl+Enter sends it)",
     oninput: e => quest.drafts.set(q.id, e.target.value),
-    onkeydown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); answerQuestion(q.id); } } });
+    onkeydown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); answerQuestion(q.id, ""); } } });
   text.value = quest.drafts.get(q.id) || "";
   return el("div", { class: "q" },
     el("div", { class: "line" },
       el("span", { class: "num faint", text: "#" + q.id }),
       el("span", { class: "muted", text: q.topic }),
       q.task_id ? el("span", { class: "num faint", text: "task #" + q.task_id, card: task ? ["task:" + q.task_id, () => taskCard(task)] : null }) : null,
+      q.state === "waiting_agent" ? el("span", { class: "qwait", text: "waiting on " + q.asker }) : null,
       el("span", { class: "num faint age", title: q.time, text: age(s.t - q.created_at) })),
     el("div", { class: "qbody md" }, md(q.text)),
+    (q.thread || []).map(e => el("div", { class: "qentry " + e.author },
+      el("div", { class: "qwho" }, el("span", { text: e.who }), el("span", { class: "num faint", title: e.time, text: " " + age(s.t - e.created_at) })),
+      el("div", { class: "md" }, md(e.text)))),
     el("div", { class: "qacts" },
-      q.options.map(o => el("button", { type: "button", class: "qopt", "aria-pressed": String(picked === o), disabled: st.pending,
-        text: o, onclick: () => { quest.choice.set(q.id, picked === o ? "" : o); memo.questions = null; render(); } })),
+      q.options.map(o => el("button", { type: "button", class: "qopt", disabled: st.pending, title: "answer " + o + " (with the text, if any)",
+        text: o, onclick: () => answerQuestion(q.id, o) })),
       text,
-      el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Submit",
-        onclick: () => answerQuestion(q.id) })),
+      el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Send follow-up",
+        onclick: () => answerQuestion(q.id, "") })),
     st.error ? el("div", { class: "qerr", role: "alert", text: st.error }) : null);
 }
 function questionList(qs, s, where) {
@@ -1736,14 +1753,15 @@ function questionList(qs, s, where) {
 }
 function renderQuestions(s) {
   const all = s.questions || [], ids = new Set(all.map(q => q.id));
-  for (const m of [quest.drafts, quest.choice, quest.state]) for (const k of [...m.keys()]) if (!ids.has(k)) m.delete(k);
+  for (const m of [quest.drafts, quest.state]) for (const k of [...m.keys()]) if (!ids.has(k)) m.delete(k);
   const open = all.filter(q => !(quest.state.get(q.id) || {}).done);
+  const mine = open.filter(q => q.state === "waiting_owner");
   if (questionsToShow(open, quest.shown, !quest.loaded).length) quest.modal = true;
   quest.loaded = true;
-  quest.shown = new Set([...quest.shown].filter(id => ids.has(id)).concat(open.map(q => q.id)));
+  quest.shown = new Set(mine.map(questionKey));
   try { localStorage.setItem("dasteam-questions-shown", JSON.stringify([...quest.shown])); } catch (e) {}
   if (!open.length) quest.modal = false;
-  setText("qbadge", open.length ? String(open.length) : "");
+  setText("qbadge", mine.length ? String(mine.length) : "");
   setText("qnum", open.length ? String(open.length) : "");
   document.getElementById("qbtn").hidden = !open.length;
   document.getElementById("sec-questions").hidden = !open.length;
@@ -1759,19 +1777,22 @@ function renderQuestions(s) {
   }
 }
 function setQuestionsOpen(open) { quest.modal = open; memo.questions = null; render(); }
-async function answerQuestion(id) {
+// An option answers and closes (with the text, if any); no option sends the text as a follow-up.
+async function answerQuestion(id, choice) {
   const st = quest.state.get(id) || {};
   if (!snap?.token || st.pending) return;
-  const choice = quest.choice.get(id) || "", text = (quest.drafts.get(id) || "").trim();
-  if (!choice && !text) { quest.state.set(id, { error: "Choose an option or write an answer." }); memo.questions = null; render(); return; }
+  const text = (quest.drafts.get(id) || "").trim();
+  if (!choice && !text) { quest.state.set(id, { error: "Choose an option, or write a follow-up." }); memo.questions = null; render(); return; }
   quest.state.set(id, { pending: true }); memo.questions = null; render();
   try {
     const r = await fetch("api/questions/answer", { method: "POST",
       headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token }, body: JSON.stringify({ id, choice, text }) });
     const res = await r.json().catch(() => null);
     if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
-    quest.state.set(id, { done: true });  // gone from the page now; the next snapshot drops it
-  } catch (e) { quest.state.set(id, { error: `Could not answer. ${e.message || e}` }); }
+    quest.drafts.delete(id);
+    // Answered: gone from the page now (the next snapshot drops it); a follow-up: it stays.
+    if (res.state === "answered") quest.state.set(id, { done: true }); else quest.state.delete(id);
+  } catch (e) { quest.state.set(id, { error: `Could not send. ${e.message || e}` }); }
   memo.questions = null; render();
 }
 document.getElementById("qbtn").addEventListener("click", () => setQuestionsOpen(!quest.modal));

@@ -402,10 +402,12 @@ def collect(
 
 def owner_questions(store: LocalStore | RemoteStore, config: DasteamConfig, owner: str) -> list[dict[str, Any]]:
     """The open questions asked of `owner`, oldest first, as the dashboard shows them: each whole
-    (a question is at most `inline_body_limit` bytes), with its local time. Few are open, and the
-    store selects them by state, so this is O(open questions)."""
-    keys = ("id", "topic", "asker", "asker_key", "subject", "text", "options", "task_id", "created_at")
-    return [{**{k: q[k] for k in keys}, "time": fmt_ts(q["created_at"], config.timezone, include_date=True)}
+    (a question is at most `inline_body_limit` bytes), with its state, its exchange (`thread`) and
+    local times. Few are open, and the store selects them by state and their replies by thread,
+    so this is O(open questions and their replies)."""
+    keys = ("id", "topic", "asker", "asker_key", "subject", "text", "options", "task_id", "created_at", "state")
+    return [{**{k: q[k] for k in keys}, "time": fmt_ts(q["created_at"], config.timezone, include_date=True),
+             "thread": [{**e, "time": fmt_ts(e["created_at"], config.timezone, include_date=False)} for e in q["thread"]]}
             for q in store.owner_questions(to=owner)]
 
 
