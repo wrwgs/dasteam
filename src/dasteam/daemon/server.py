@@ -102,6 +102,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "update_job_state",
     "record_shard_history",
     "load_shard_history",
+    "shard_history_after",
     "set_queue_meta",
     "get_queue_meta",
     "hold_queue_result",

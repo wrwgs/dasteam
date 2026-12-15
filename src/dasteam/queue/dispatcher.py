@@ -32,7 +32,7 @@ from .queue_cpu import QueueCpuMeter
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
 from ..platform.metrics import HostSampler, NfsSampler, boot_id, linux_mem_breakdown, named_tree_private_gib, process_table
-from ..store.db import LocalStore
+from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from .graph import QueueGraph
 from .scheduler import (
@@ -194,6 +194,11 @@ class Dispatcher:
         # that attempt (`_plan_estimator`); the model's with its raw roll and the margins applied.
         self._est_memo: dict[tuple[Any, ...], Any] = {}
         self._roll_failed: str | None = None
+        # The history of finished runs the ticks estimate from, kept from tick to tick
+        # (`_current_history`), and what it was read up to: (the table's last id, its count of
+        # deleted or changed rows, the cutoff of the window); None before the first tick.
+        self._history: History | None = None
+        self._history_mark: tuple[int, int, float] | None = None
         # Runners this dispatcher started -> the read end of each one's exit pipe, until it is
         # found at its end (see `_rest`).
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
@@ -1106,6 +1111,30 @@ class Dispatcher:
                                  job_id=None, what=f"the room mail to {w['who']}"):
                 self.store.mark_room_mailed(queue_name=self.queue_name, who=w["who"], upto=float(w["last_at"]))
 
+    def _current_history(self, now: float) -> History:
+        """The history of the runs of the last `SHARD_HISTORY_WINDOW_S` seconds before `now`, the
+        same as one built from `load_shard_history` (rows and order, so `History.inputs_version` and
+        every estimate): the one of the last tick moved forward by the runs recorded since
+        (`History.advance`), or built anew from the whole window when the store shows a run deleted
+        or changed or its last id gone back, a new run was recorded before one the history holds,
+        or the window's start went back (a clock set back). Work per tick: the runs recorded since
+        the last (k) and those leaving the window (d), O(k + d); O(n) for the n runs of the window
+        only at the first tick and on a rebuild. The history is changed in place: nothing keeps it
+        from one tick to the next but this."""
+        cutoff = now - SHARD_HISTORY_WINDOW_S
+        history, mark = self._history, self._history_mark
+        if history is not None and mark is not None and cutoff >= mark[2]:
+            got = self.store.shard_history_after(queue_name=self.queue_name, cutoff=cutoff,
+                                                 after_id=mark[0], rewrites=mark[1])
+            if not got["full"] and not history.advance(got["rows"], cutoff):
+                got = self.store.shard_history_after(queue_name=self.queue_name, cutoff=cutoff)
+        else:
+            got = self.store.shard_history_after(queue_name=self.queue_name, cutoff=cutoff)
+        if history is None or got["full"]:
+            history = self._history = History(got["rows"])
+        self._history_mark = (int(got["last_id"]), int(got["rewrites"]), cutoff)
+        return history
+
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
         # Reap finished runner wrapper handles to avoid zombie PIDs / ResourceWarnings
@@ -1119,7 +1148,7 @@ class Dispatcher:
         self._queue_cpu.sample(sample_t)
         protected_busy = self._protected_busy_cores(sample_t)
         nfs = self.nfs_sampler.sample()
-        history = History(self.store.load_shard_history(queue_name=self.queue_name))
+        history = self._current_history(now)
         accounts = Accounts.from_dict(self.store.get_queue_meta(self.queue_name, "accounts"))
         hold_meta = self.store.get_queue_meta(self.queue_name, "hold")
         hold_allow: set[str] | None = None
