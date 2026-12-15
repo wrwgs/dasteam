@@ -3480,6 +3480,19 @@ class LocalStore:
     # replies by thread (`idx_messages_thread`), so a dashboard snapshot reads O(open questions and
     # their replies) rows, and its event stream sends the section only when it changes.
 
+    def owner(self) -> str | None:
+        """The owner: the member `[web] as` names in config.toml, the person at the dashboard; None
+        when it names none, or no valid member name (`ui_settings` reports that). The owner is
+        asked owner questions, and changes the class of any job (`change_job_prio`), to high
+        without an architect's approval (`queue prio`)."""
+        named = self.config.web.get("as") if isinstance(self.config.web, dict) else None
+        if not named:
+            return None
+        try:
+            return owner_name(named)
+        except UsageError:
+            return None
+
     @staticmethod
     def _question_options(options: list[str] | None) -> list[str]:
         """The options of a question: yes and no unless given; 1 to OWNER_QUESTION_MAX_OPTIONS of
@@ -4522,10 +4535,11 @@ class LocalStore:
         """Move a queued or running job from class `old` to `prio` on behalf of `by`, with the
         approval the caller decided (`queue prio`: `_approval` when raising to high). `reason` is
         why it asks for high; any earlier high reason is dropped with the class. Only the job's
-        submitter, or a manager or architect of its team, changes it; a job no longer in `old`
-        (changed meanwhile) is refused. The change is appended to the manifest's `prio_changes`
-        (`t`, `by`, `old`, `new`, `approval`) for `queue show`, and logged as a `prio` event in the
-        queue's event log. Returns the job."""
+        submitter, a manager or architect of its team, or the owner (`owner`), changes it. Raises
+        NotFound for no such job and Conflict for a job that has ended or is no longer in `old`
+        (changed meanwhile). The change is appended to the manifest's `prio_changes` (`t`, `by`,
+        `old`, `new`, `approval`) for `queue show`, and logged as a `prio` event in the queue's
+        event log. Returns the job."""
         if prio not in VALID_QUEUE_PRIOS:
             raise UsageError(f"invalid prio {prio!r} (expected one of {', '.join(VALID_QUEUE_PRIOS)})")
         if approval not in (None, "pending", "approved", "denied"):
@@ -4536,14 +4550,14 @@ class LocalStore:
             row = conn.execute("SELECT queue_name, who, team, prio, state, manifest FROM jobs WHERE id = ?",
                                (job_id,)).fetchone()
             if not row:
-                raise UsageError(f"job {job_id!r} not found")
+                raise NotFound(f"job {job_id!r} not found")
             if row["state"] not in ("queued", "running"):
-                raise UsageError(f"job {job_id} is {row['state']}: only a queued or running job changes class")
+                raise Conflict(f"job {job_id} is {row['state']}: only a queued or running job changes class")
             if row["prio"] != old:
-                raise UsageError(f"job {job_id} is {row['prio']} now, not {old}")
+                raise Conflict(f"job {job_id} is {row['prio']} now, not {old}")
             if not self._may_change_job(conn, row, by_key):
-                raise UsageError(f"only the job's submitter ({row['who']}), or a manager or architect of team "
-                                 f"{row['team']}, changes the class of job {job_id}")
+                raise UsageError(f"only the job's submitter ({row['who']}), a manager or architect of team "
+                                 f"{row['team']}, or the owner changes the class of job {job_id}")
             manifest = json.loads(row["manifest"])
             reasons = dict(manifest.get("reasons") or {})
             reasons.pop("high", None)
@@ -4562,8 +4576,10 @@ class LocalStore:
         return self.get_job(job_id) or {}
 
     def _may_change_job(self, conn: sqlite3.Connection, job: sqlite3.Row, by_key: str) -> bool:
-        """Whether `by_key` may change the job: its submitter, or a manager or architect of its team."""
-        if validate_agent(job["who"])[0] == by_key:
+        """Whether `by_key` may change the job: its submitter, a manager or architect of its team,
+        or the owner."""
+        owner = self.owner()
+        if validate_agent(job["who"])[0] == by_key or (owner is not None and validate_agent(owner)[0] == by_key):
             return True
         try:
             team, _ = validate_topic(job["team"])

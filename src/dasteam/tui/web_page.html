@@ -222,6 +222,25 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 #card .chead { font-weight: 650; margin-bottom: 4px; overflow-wrap: anywhere; }
 #card .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 1px 10px; }
 #card .kv dt { color: var(--faint); } #card .kv dd { margin: 0; overflow-wrap: anywhere; }
+/* The job menu: right-click a job (long-press on a touch screen) for its class and Cancel. */
+#jobmenu { position: fixed; z-index: 6; display: none; min-width: 210px; max-width: min(360px, calc(100vw - 16px));
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 0;
+  box-shadow: 0 6px 24px rgb(0 0 0 / .22); font-size: 13px; }
+#jobmenu.on { display: block; }
+#jobmenu .jmhead { padding: 4px 12px 6px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#jobmenu .jmgroup { padding: 4px 12px 2px; border-top: 1px solid var(--line); font-size: 11px; color: var(--muted);
+  text-transform: uppercase; letter-spacing: .5px; }
+#jobmenu button { display: flex; gap: 6px; align-items: baseline; width: 100%; border: 0; background: none; color: var(--text);
+  font: inherit; text-align: left; padding: 5px 12px; cursor: pointer; }
+#jobmenu button:hover:not(:disabled), #jobmenu button:focus-visible { background: var(--hover); outline: none; }
+#jobmenu button:disabled { cursor: default; }
+#jobmenu button[aria-checked="true"] { font-weight: 650; }
+#jobmenu .jmmark { display: inline-block; width: 1em; color: var(--accent); }
+#jobmenu .jmsep { border-top: 1px solid var(--line); margin: 4px 0; }
+#jobmenu .jmdanger { color: var(--red); }
+#jobmenu .jmacts { display: flex; gap: 8px; padding: 4px 12px 6px; }
+#jobmenu .jmacts button { width: auto; border: 1px solid var(--line); border-radius: 6px; padding: 5px 12px; }
+#jobmenu .jmerr { padding: 4px 12px; color: var(--red); font-size: 12px; overflow-wrap: anywhere; }
 #card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
 #card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
 #card .hist .num { color: var(--faint); margin-right: 6px; }
@@ -606,6 +625,14 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 }
 @media (hover: none) {
   [data-card] { cursor: pointer; }
+  /* A long-press on a job opens the job menu, not the text callout or a selection. */
+  table.jobs tr[data-job] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+}
+@media (max-width: 760px) {
+  #jobmenu { font-size: 15px; min-width: 240px; border-radius: 12px; }
+  #jobmenu .jmhead { font-size: 13.5px; }
+  #jobmenu button { padding: 10px 14px; }
+  #jobmenu .jmacts button { padding: 10px 16px; }
 }
 </style>
 </head>
@@ -670,6 +697,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   <div id="modelbody"></div>
 </aside>
 <div id="card"></div>
+<div id="jobmenu" role="menu" aria-label="job"></div>
 <div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
   <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
   <div id="qmodalbody"></div></div></div>
@@ -1146,7 +1174,7 @@ function renderJobs(s) {
       ? `${prio[1]} (high ${j.approval === "denied" ? "denied" : "awaiting an architect's approval"})` : prio[1];
     const toggle = () => { open ? ui.openJobs.delete(j.id) : ui.openJobs.add(j.id); render(); };
     const jcard = ["job:" + j.id, () => jobCard(j)];
-    rows.push(el("tr", { class: "row click job", onclick: toggle },
+    rows.push(el("tr", { class: "row click job", "data-job": j.id, onclick: toggle },
       el("td", { class: "r num", title: "CPU (measured)" + (cpuSplit(j) ? ": " + cpuSplit(j) : ""), text: cores(j.cpu_cores) }),
       el("td", { class: "r num", title: "memory", text: gib(j.mem_gib) }),
       el("td", { class: "r num faint", title: "age", text: age(s.t - j.created_at) }),
@@ -1161,7 +1189,7 @@ function renderJobs(s) {
       el("td", { class: "who" }, j.who, jobWorkerBadge(j))));
     // Underneath: under CPU, what the job is doing (running, and what its waiting shards wait for);
     // from the memory column on, the label, small.
-    rows.push(el("tr", { class: "click joblabel", onclick: toggle }, jobState(j),
+    rows.push(el("tr", { class: "click joblabel", "data-job": j.id, onclick: toggle }, jobState(j),
       el("td", { colspan: 5, class: "wrap" }, el("span", { card: jcard, text: j.label }))));
     if (open) {
       const shards = j.shards.map(sh => el("span", {},
@@ -1223,6 +1251,154 @@ function jobCard(j) {
     failed.length ? el("div", { class: "hist" }, failed.slice(0, 10).map(sh => el("div", {},
       el("span", { class: "num", text: sh.shard_id }), sh.blocked_why || `exit ${sh.exit_code}`))) : null];
 }
+// The job menu: a right-click on a job (a long-press of LONG_PRESS_MS on a touch screen) opens
+// it at the pointer: the job's priority class (the classes of `queue prio`, the current one
+// marked) and Cancel, with a confirmation naming the job. The person at the page (`[web] as`)
+// does them as the owner (POST api/jobs/prio, api/jobs/cancel); the next snapshot shows the
+// result, an error shows in the menu. One element, filled for the job it opened on: the rows'
+// handlers are the job list's (delegated), so a redraw adds none. Only an active job has one.
+const LONG_PRESS_MS = 500, PRESS_SLOP_PX = 10;
+const jobMenu = { box: document.getElementById("jobmenu"), id: null, x: 0, y: 0, sig: null,
+  confirm: false, pending: false, error: "", press: null };
+function jobMenuOffered(j, s) {
+  return Boolean(j && (j.state === "queued" || j.state === "running") && s && s.token && s.ui && s.ui.as);
+}
+// The menu's entries for job `j` in state `st` (confirm, pending, error); `act(kind, prio)` runs one.
+function jobMenuItems(j, st, act) {
+  const err = st.error ? el("div", { class: "jmerr", role: "alert", text: st.error }) : null;
+  if (st.confirm) {
+    return [el("div", { class: "jmhead", text: `Cancel job ${j.id} (${j.label})?` }),
+      el("div", { class: "jmacts" },
+        el("button", { type: "button", role: "menuitem", class: "jmdanger", "data-key": "cancel", disabled: st.pending,
+          text: st.pending ? "Cancelling…" : "Cancel job", onclick: () => act("cancel") }),
+        el("button", { type: "button", role: "menuitem", "data-key": "keep", disabled: st.pending, text: "Keep",
+          onclick: () => act("keep") })), err];
+  }
+  return [el("div", { class: "jmhead", text: `${j.id} · ${j.label}` }),
+    el("div", { class: "jmgroup", text: "Priority" }),
+    Object.keys(PRIO).map(p => el("button", { type: "button", role: "menuitemradio", "data-key": p,
+      "aria-checked": String(p === j.prio), disabled: st.pending || p === j.prio, title: PRIO[p][1],
+      onclick: () => act("prio", p) },
+      el("span", { class: "jmmark", text: p === j.prio ? "✓" : "" }), el("span", { class: "prio " + p, text: PRIO[p][0] }), p)),
+    el("div", { class: "jmsep" }),
+    el("button", { type: "button", role: "menuitem", class: "jmdanger", "data-key": "confirm", disabled: st.pending,
+      text: "Cancel job…", onclick: () => act("confirm") }), err];
+}
+// Where a menu of w×h goes for the pointer at (x, y) in a viewport of vw×vh: at the pointer,
+// else above or left of it, and always inside the viewport (an 8px margin).
+function jobMenuPlace(x, y, w, h, vw, vh) {
+  const m = 8, fit = (p, size, view) => p + size + m <= view ? Math.max(m, p) : Math.max(m, Math.min(p - size, view - size - m));
+  return [fit(x, w, vw), fit(y, h, vh)];
+}
+function openJobMenu(j, x, y) {
+  if (!jobMenuOffered(j, snap)) return false;
+  hideCard();
+  Object.assign(jobMenu, { id: j.id, x, y, confirm: false, pending: false, error: "" });
+  fillJobMenu(true);
+  return true;
+}
+function closeJobMenu() {
+  if (jobMenu.id === null) return;
+  const had = jobMenu.box.contains(document.activeElement);
+  jobMenu.id = jobMenu.sig = null;
+  jobMenu.box.classList.remove("on");
+  jobMenu.box.replaceChildren();
+  if (had && document.activeElement) document.activeElement.blur();
+}
+// (Re)draw the menu for its job in the latest snapshot; it closes once the job has ended or left.
+function fillJobMenu(focus) {
+  const j = jobMenu.id === null || !snap ? null : snap.jobs.find(x => x.id === jobMenu.id);
+  if (!jobMenuOffered(j, snap)) return closeJobMenu();
+  const b = jobMenu.box, at = b.contains(document.activeElement) ? document.activeElement.dataset.key : null;
+  jobMenu.sig = JSON.stringify([j.prio, j.label, jobMenu.confirm, jobMenu.pending, jobMenu.error]);
+  b.replaceChildren(...jobMenuItems(j, jobMenu, jobMenuAct).flat().filter(n => n != null));
+  b.classList.add("on");
+  const [left, top] = jobMenuPlace(jobMenu.x, jobMenu.y, b.offsetWidth, b.offsetHeight, window.innerWidth, window.innerHeight);
+  b.style.left = left + "px"; b.style.top = top + "px";
+  const keep = at && b.querySelector(`button[data-key="${at}"]:not([disabled])`);
+  const first = (focus || at) ? keep || b.querySelector("button:not([disabled])") : null;
+  if (first) first.focus({ preventScroll: true });
+}
+// After a redraw: the menu follows its job's class and label, or closes when the job is gone.
+function followJobMenu() {
+  if (jobMenu.id === null) return;
+  const j = snap.jobs.find(x => x.id === jobMenu.id);
+  if (!jobMenuOffered(j, snap)) return closeJobMenu();
+  if (JSON.stringify([j.prio, j.label, jobMenu.confirm, jobMenu.pending, jobMenu.error]) !== jobMenu.sig) fillJobMenu(false);
+}
+async function jobMenuAct(kind, prio) {
+  if (kind === "confirm" || kind === "keep") {
+    Object.assign(jobMenu, { confirm: kind === "confirm", error: "" });
+    return fillJobMenu(true);
+  }
+  const id = jobMenu.id;
+  if (id === null || jobMenu.pending || !snap?.token) return;
+  Object.assign(jobMenu, { pending: true, error: "" });
+  fillJobMenu(false);
+  try {
+    const r = await fetch(kind === "cancel" ? "api/jobs/cancel" : "api/jobs/prio", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
+      body: JSON.stringify(kind === "cancel" ? { id } : { id, prio }) });
+    const res = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+    if (jobMenu.id === id) closeJobMenu();  // the next snapshot shows the new class, or the job ending
+  } catch (e) {
+    if (jobMenu.id !== id) return;
+    Object.assign(jobMenu, { pending: false, error: `Could not ${kind === "cancel" ? "cancel the job" : "change its class"}. ${e.message || e}` });
+    fillJobMenu(true);
+  }
+}
+function jobAt(target) {
+  const row = target && target.closest ? target.closest("tr[data-job]") : null;
+  return row && snap ? snap.jobs.find(j => j.id === row.dataset.job) || null : null;
+}
+function jobContextMenu(ev) {
+  const j = jobAt(ev.target);
+  if (j && openJobMenu(j, ev.clientX, ev.clientY)) { ev.preventDefault(); jobPressEnd(null); }
+  else if (!jobMenu.box.contains(ev.target)) closeJobMenu();
+}
+// A long-press: one finger held still on a job for LONG_PRESS_MS opens its menu; moving it (a
+// scroll) or lifting it before then does not. The handlers are passive but the last, so a
+// scroll is never held up; the lift after a menu opened is not also a tap on the row.
+function jobPressStart(ev) {
+  jobPressEnd(null);
+  const j = ev.touches.length === 1 ? jobAt(ev.target) : null;
+  if (!jobMenuOffered(j, snap)) return;
+  const x = ev.touches[0].clientX, y = ev.touches[0].clientY;
+  const press = { x, y, opened: false };
+  press.timer = setTimeout(() => { if (jobMenu.press === press) press.opened = openJobMenu(j, x, y); }, LONG_PRESS_MS);
+  jobMenu.press = press;
+}
+function jobPressMove(ev) {
+  const p = jobMenu.press, t = ev.touches[0];
+  if (p && !p.opened && (!t || Math.hypot(t.clientX - p.x, t.clientY - p.y) > PRESS_SLOP_PX)) jobPressEnd(null);
+}
+function jobPressEnd(ev) {
+  const p = jobMenu.press;
+  if (!p) return;
+  clearTimeout(p.timer);
+  jobMenu.press = null;
+  if (p.opened && ev && ev.cancelable) ev.preventDefault();
+}
+const jobsBox = document.getElementById("jobs");
+jobsBox.addEventListener("touchstart", jobPressStart, { passive: true });
+jobsBox.addEventListener("touchmove", jobPressMove, { passive: true });
+jobsBox.addEventListener("touchend", jobPressEnd);
+jobsBox.addEventListener("touchcancel", () => jobPressEnd(null), { passive: true });
+document.addEventListener("contextmenu", jobContextMenu);
+document.addEventListener("click", () => closeJobMenu());
+window.addEventListener("scroll", () => closeJobMenu(), true);
+window.addEventListener("resize", () => closeJobMenu());
+jobMenu.box.addEventListener("keydown", ev => {
+  if (ev.key !== "ArrowDown" && ev.key !== "ArrowUp") return;
+  ev.preventDefault();
+  const items = [...jobMenu.box.querySelectorAll("button:not([disabled])")];
+  const i = items.indexOf(document.activeElement), n = items.length, down = ev.key === "ArrowDown";
+  if (n) items[i < 0 ? (down ? 0 : n - 1) : (i + (down ? 1 : n - 1)) % n].focus();
+});
+// A click in the menu stays in it: an entry may redraw the menu before the click reaches the page.
+jobMenu.box.addEventListener("click", ev => ev.stopPropagation());
+
 function prCard(p) {
   const st = p.state || {};
   const href = prHref(p.url);
@@ -1747,7 +1923,8 @@ document.getElementById("maildraft").addEventListener("keydown", e => { if (e.ke
 document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if (quest.modal) setQuestionsOpen(false);
+    if (jobMenu.id !== null) closeJobMenu();
+    else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
   }
@@ -1880,6 +2057,7 @@ function render() {
   section("model", [mp, s.queue.model && s.queue.model.accuracy, activePopup === "model", ui.modelWin, ui.modelMachines,
     ui.modelDetails], () => renderModelCard(s));
   followCard();
+  followJobMenu();
 }
 
 let pageVersion = null;

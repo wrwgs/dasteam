@@ -44,6 +44,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "agent_states",
     "approve_job",
     "team_architects",
+    "owner",
     "conversation_sessions",
     "set_session_models",
     "register_listener",

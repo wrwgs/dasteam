@@ -158,7 +158,7 @@ class TestQueuePrio(unittest.TestCase):
         jid = self.submit("Hector")
         rc, _, err = self.q("prio", jid, "low", "--who", "Aeneas")
         self.assertEqual(rc, 64)
-        self.assertIn("only the job's submitter (Hector), or a manager or architect of team t", err)
+        self.assertIn("only the job's submitter (Hector), a manager or architect of team t, or the owner changes", err)
         self.assertEqual(self.store.get_job(jid)["prio"], "medium")
         self.assertEqual(self.events("prio"), [])
         self.assertEqual(self.q("prio", jid, "low", "--who", "Solo")[0], 64)  # a manager of another team neither
