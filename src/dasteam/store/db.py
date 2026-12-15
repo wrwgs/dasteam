@@ -538,6 +538,22 @@ def _is_busy(e: BaseException) -> bool:
     return isinstance(e, sqlite3.OperationalError) and code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
 
 
+JOB_ID_SUFFIXES = 0x10000  # a job id's suffix: four hex digits
+
+
+def _job_id_stamp(ts: float) -> str:
+    """The UTC second `ts` falls in, as a job id begins: `MMDD-HHMMSS`."""
+    return time.strftime("%m%d-%H%M%S", time.gmtime(ts))
+
+
+def _job_id_candidates(ts: float) -> Iterator[str]:
+    """The ids a job submitted at `ts` may take, in the order `submit_job` tries them: the second's
+    stamp and a four-hex suffix, from a random one on, each suffix of the second once."""
+    stamp, start = _job_id_stamp(ts), int(uuid.uuid4().hex[:4], 16)
+    for k in range(JOB_ID_SUFFIXES):
+        yield f"{stamp}-{(start + k) % JOB_ID_SUFFIXES:04x}"
+
+
 class LocalStore:
     """Direct SQLite WAL store. All public methods take & return JSON-serializable values."""
 
@@ -3996,13 +4012,13 @@ class LocalStore:
     def submit_job(
         self,
         *,
-        job_id: str,
         queue_name: str,
         who: str,
         team: str,
         prio: str,
-        label: str,
         manifest: dict[str, Any],
+        label: str | None = None,
+        job_id: str | None = None,
         submitted: dict[str, Any] | None = None,
         notify_to: str | None = None,
         notify_topic: str | None = None,
@@ -4015,38 +4031,54 @@ class LocalStore:
         kept for audit; `get_job` does not return it). `approval` is `pending` while its exclusive shards or its `high` class
         await an architect (`approve_job`), `approved` once granted, None when nothing needs approval.
         `busy_admission` is `admitted` for a job admitted while the queue was busy only because it
-        asks for high: it starts nothing until approved."""
+        asks for high: it starts nothing until approved.
+
+        The store assigns the job id (`_job_id_candidates`) in the transaction of the insert: the
+        first candidate no stored job has, so two jobs submitted in the same second never share one.
+        An explicit `job_id` (tests) is taken as given and refused when a stored job has it. The
+        label defaults to the id. Returns the stored job, its id included."""
         if approval not in (None, "pending", "approved"):
             raise UsageError(f"invalid approval {approval!r}")
         if busy_admission not in (None, "admitted") or (busy_admission and approval != "pending"):
             raise UsageError(f"invalid busy admission {busy_admission!r} (only for a job awaiting approval)")
         ts = now_ts()
+        manifest_json = json.dumps(manifest)
+        submitted_json = None if submitted is None else json.dumps(submitted, default=str)
         with self._tx(write=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO jobs(
-                    id, queue_name, who, team, prio, label, state, manifest, submitted,
-                    notify_to, notify_topic, notify_on, approval, approved_by, busy_admission, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    job_id,
-                    queue_name,
-                    who,
-                    team,
-                    prio,
-                    flatten_one_line(label),
-                    json.dumps(manifest),
-                    None if submitted is None else json.dumps(submitted, default=str),
-                    notify_to,
-                    notify_topic,
-                    notify_on,
-                    approval,
-                    approved_by,
-                    busy_admission,
-                    ts,
-                ),
-            )
+            for candidate in ([job_id] if job_id is not None else _job_id_candidates(ts)):
+                inserted = conn.execute(
+                    """
+                    INSERT INTO jobs(
+                        id, queue_name, who, team, prio, label, state, manifest, submitted,
+                        notify_to, notify_topic, notify_on, approval, approved_by, busy_admission, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO NOTHING
+                    """,
+                    (
+                        candidate,
+                        queue_name,
+                        who,
+                        team,
+                        prio,
+                        flatten_one_line(label or candidate),
+                        manifest_json,
+                        submitted_json,
+                        notify_to,
+                        notify_topic,
+                        notify_on,
+                        approval,
+                        approved_by,
+                        busy_admission,
+                        ts,
+                    ),
+                ).rowcount
+                if inserted:
+                    job_id = candidate
+                    break
+            else:
+                if job_id is not None:
+                    raise UsageError(f"job id {job_id!r} is taken")
+                raise StoreBusy(f"every job id of the second {_job_id_stamp(ts)} is taken: submit again")
             for sh in manifest.get("shards", []):
                 st = "ready" if not sh.get("after") else "pending"
                 conn.execute(

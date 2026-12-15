@@ -11,6 +11,7 @@ import os
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
@@ -338,6 +339,31 @@ class TestSubmitHints(_CliCase):
         self.assertEqual(rc, 64)
         self.assertIn("split into characters", err)
         self.assertEqual(self.submit("Hector", cmd=("make", "-j", "8", "a", "b", "c", "d", "e", "f"))[0], 0)
+
+
+class TestJobIds(_CliCase):
+    """The store assigns a job's id when it stores the job: two jobs never share one, even when they
+    are submitted in the same second and draw the same random suffix (the CI failure of
+    `test_overlapping_writes_with_another_job`: `UNIQUE constraint failed: jobs.id`)."""
+
+    def test_jobs_of_one_second_with_one_draw_get_distinct_ids(self) -> None:
+        one_second, one_draw = now_ts(), uuid.UUID(int=0)
+        with mock.patch("uuid.uuid4", return_value=one_draw), mock.patch("dasteam.store.db.now_ts", return_value=one_second):
+            runs = [self.submit("Hector", cmd=("echo", str(i))) for i in range(3)]
+        self.assertEqual([rc for rc, _, _ in runs], [0, 0, 0], [err for _, _, err in runs])
+        ids = [out.split()[0] for _, out, _ in runs]
+        self.assertEqual(len(set(ids)), 3, ids)
+        self.assertEqual(len({i.rsplit("-", 1)[0] for i in ids}), 1, ids)  # one second
+        for i, jid in enumerate(ids):
+            self.assertEqual(self.store.get_job(jid)["manifest"]["shards"][0]["cmd"][-1], str(i))
+
+    def test_an_explicit_id_is_refused_when_taken(self) -> None:
+        manifest = {"shards": [{"id": "main", "cmd": ["true"]}]}
+        job = self.store.submit_job(job_id="j1", queue_name="q", who="Hector", team="t", prio="medium", manifest=manifest)
+        self.assertEqual((job["id"], job["label"]), ("j1", "j1"))
+        with self.assertRaisesRegex(UsageError, "job id 'j1' is taken"):
+            self.store.submit_job(job_id="j1", queue_name="q", who="Hector", team="t", prio="medium", manifest=manifest)
+        self.assertEqual(len(self.store.list_jobs(queue_name="q")), 1)
 
 
 class TestProfileHint(unittest.TestCase):
