@@ -46,7 +46,7 @@ class TestExclusiveApproval(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def submit(self, who: str, *extra: str) -> tuple[int, str, str]:
-        return self.q("submit", "--who", who, "--no-writes", "--cwd", str(self.home), *extra, "--", "true")
+        return self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.home), *extra, "--", "true")
 
     def approval_mail(self) -> list[dict]:
         return [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "approval"]

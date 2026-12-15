@@ -21,10 +21,9 @@ Core invariants:
   predicted remaining time of the work there, plus its predicted duration there; a tie goes to
   the local host), and its first shard may start only on the host of the earliest finish, when
   that host admits it. On a remote worker a job with builds runs in that worker's per-job copy of
-  the workspace (its host tree, one snapshot per job), so its builds run once, there; a
-  test-only job runs in the shared workspace. `home_reason` keeps a job on the local host: a
-  test-only job under `test_only_home`, one with an exclusive shard, one with a build outside the
-  workspace
+  the workspace (its host tree, one snapshot per job), so its builds run once, there; a job
+  that names no build runs in the shared workspace. `home_reason` keeps a job on the local host:
+  one with an exclusive shard, one with a build outside the workspace
 """
 
 from __future__ import annotations
@@ -38,7 +37,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import QueueConfig
-from .manifest import paths_inside, test_only_job, write_sets_overlap
+from .manifest import no_build_job, paths_inside, write_sets_overlap
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -392,16 +391,13 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {s["id"]: s for s in job["manifest"]["shards"]}
 
 
-def home_reason(job: dict[str, Any], cfg: QueueConfig) -> str | None:
-    """Why a job must be placed on the dispatcher host, or None: a test-only job
-    (`manifest.test_only_job`) while `test_only_home` is on; a job with an exclusive shard (only
-    the dispatcher host runs those); a job with a build that runs or writes outside the workspace
-    (a host's copy of the workspace cannot hold its outputs: a Cargo target elsewhere, an artifact
-    cache)."""
+def home_reason(job: dict[str, Any]) -> str | None:
+    """Why a job must be placed on the dispatcher host, or None: a job with an exclusive shard
+    (only the dispatcher host runs those); a job with a build that runs or writes outside the
+    workspace (a host's copy of the workspace cannot hold its outputs: a Cargo target elsewhere,
+    an artifact cache)."""
     manifest = job["manifest"]
     shards = manifest.get("shards") or []
-    if test_only_job(shards):
-        return "test-only" if cfg.test_only_home else None
     if any((s.get("pools") or {}).get("exclusive", 0) > 0 for s in shards):
         return "exclusive"
     ws = str(manifest.get("workspace") or "")
@@ -715,8 +711,8 @@ class CandidateShard:
     job_host: str | None = None
     # Its job may be placed only on the local host (`home_reason`).
     home_only: bool = False
-    # On a remote worker it runs in that worker's copy of the workspace (its job has builds); a
-    # test-only job's shard runs in the shared workspace.
+    # On a remote worker it runs in that worker's copy of the workspace (its job has builds); the
+    # shard of a job that names no build runs in the shared workspace.
     in_tree: bool = True
     tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
     est: PlanEstimate | None = None  # the estimate its fields hold, which its start records
@@ -1011,8 +1007,8 @@ class _WorkerState:
 
     def may_host(self, cand: CandidateShard) -> bool:
         """Whether `cand`'s job, not placed yet, may be placed here: the local host takes any job;
-        a remote worker takes one with builds only into its host trees, a test-only one only if it
-        accepts its shards' kind (they run in the shared workspace)."""
+        a remote worker takes one with builds only into its host trees, one that names no build only
+        if it accepts its shards' kind (they run in the shared workspace)."""
         if self.is_local or self.accepts_any:
             return True
         if cand.home_only:
@@ -1265,8 +1261,8 @@ def plan(
         spec_by_id = shard_specs(job)
         cancel_shards = set(job.get("cancel_shards") or [])
         job_host = job.get("host")
-        home_only = job_host is None and home_reason(job, cfg) is not None
-        in_tree = not test_only_job(job["manifest"]["shards"])
+        home_only = job_host is None and home_reason(job) is not None
+        in_tree = not no_build_job(job["manifest"]["shards"])
         for sh in job["shards"]:
             sid = sh["shard_id"]
             if sid in cancel_shards or sid not in spec_by_id or sh["state"] != "ready":

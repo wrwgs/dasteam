@@ -29,8 +29,6 @@ SHARD_FIELDS = ("shard_id", "state", "attempts", "exit_code", "peak_gib", "cpu_s
                 "attempt_host", "instance_of", "tree")
 REMOTE_HOST_PREFIX = "worker:"
 BODY_PREVIEW = 600
-# The window of the Queue section's share of test-only jobs: the last hour.
-TEST_ONLY_WINDOW_S = 3600.0
 
 
 def _shard_worker(sh: dict[str, Any]) -> str | None:
@@ -297,10 +295,6 @@ def collect(
             pass
     if model is not None:
         model = model_status(config, queue_name or "default", model, now)
-    # The share of the jobs submitted in the last hour that are test-only (`manifest.test_only_job`)
-    submits = store.jobs_since(now - TEST_ONLY_WINDOW_S)
-    test_only = {"window_s": TEST_ONLY_WINDOW_S, "jobs": len(submits),
-                 "test_only": sum(1 for j in submits if j["test_only"])}
     # Local servers as reported by every container's guards (listeners and the dispatcher).
     try:
         local_gib = sum(
@@ -375,7 +369,6 @@ def collect(
             "workers": workers,
             "delivered": delivered,
             "model": model,
-            "test_only": test_only,
         },
         "jobs": [j for *_, j in ranked],
         "prs": pr_groups(watches, config.web.get("pr_links", "github")),

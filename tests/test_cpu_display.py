@@ -87,7 +87,7 @@ class TestSnapshot(unittest.TestCase):
         self.tmp.cleanup()
 
     def submit(self, job_id: str, hosts: list[str | None]) -> None:
-        shards = [{"id": f"s{i}", "kind": "task", "cmd": ["true"], "cores": 1} for i in range(len(hosts))]
+        shards = [{"id": f"s{i}", "kind": "task", "cmd": ["true"], "cores": 1, "after": []} for i in range(len(hosts))]
         m, _ = validate_manifest({"version": 2, "workspace": str(self.root), "shards": shards},
                                  queue_cfg=self.cfg.queue_config("default"))
         self.store.submit_job(job_id=job_id, queue_name="default", who="Alice", team="default", prio="medium",
@@ -142,7 +142,7 @@ class _QueueCase(unittest.TestCase):
         self.tmp.cleanup()
 
     def submit(self, job_id: str, cores: int = 1, **spec: Any) -> None:
-        shard = {"id": "s", "kind": "task", "cmd": SLEEP, "cores": cores, "no_writes": True, **spec}
+        shard = {"id": "s", "kind": "task", "cmd": SLEEP, "cores": cores, "no_writes": True, "after": [], **spec}
         m, _ = validate_manifest({"version": 2, "workspace": str(self.ws), "shards": [shard]},
                                  queue_cfg=self.cfg.queue_config("q"))
         self.store.submit_job(job_id=job_id, queue_name="q", who="Alice", team="default", prio="medium",

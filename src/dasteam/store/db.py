@@ -39,7 +39,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 29
+SCHEMA_VERSION = 30
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -115,20 +115,10 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at  REAL,
     ended_at    REAL,
     archived    INTEGER NOT NULL DEFAULT 0,
-    host        TEXT
+    host        TEXT,
+    submitted   TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_queue_state ON jobs(queue_name, state, archived);
-
--- One row per job submitted since version 27: what the monitor and the dashboard count per day
--- and hour, without reading the jobs' manifests.
-CREATE TABLE IF NOT EXISTS job_submits (
-    job_id      TEXT PRIMARY KEY,
-    created_at  REAL NOT NULL,
-    who         TEXT NOT NULL,
-    team        TEXT NOT NULL,
-    test_only   INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_job_submits_created ON job_submits(created_at);
 
 CREATE TABLE IF NOT EXISTS shards (
     job_id      TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -648,7 +638,11 @@ class LocalStore:
         null before); version 29 drops `jobs.placed_core_s` and `shards.start_core_s`, which
         version 28 added for placement by score and which nothing reads since jobs are bound at
         their first start (a process from before 29 that writes them must be stopped before the
-        change: the dispatcher). Since version 28 nothing writes
+        change: the dispatcher); version 30 adds `jobs.submitted` (the manifest as submitted, before
+        validation, for audit: a key the submitter left out stays out; null for older rows) and
+        drops `job_submits`, which only the test-only counts read (a process from before 30 that
+        submits must be stopped before the change: the daemon; one opening the store later
+        recreates the table empty through its schema script, and nothing reads it). Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
@@ -742,6 +736,9 @@ class LocalStore:
                 conn.execute("ALTER TABLE jobs ADD COLUMN host TEXT")
             if "placed_core_s" in jcols:  # version 29
                 conn.execute("ALTER TABLE jobs DROP COLUMN placed_core_s")
+            if "submitted" not in jcols:  # version 30
+                conn.execute("ALTER TABLE jobs ADD COLUMN submitted TEXT")
+            conn.execute("DROP TABLE IF EXISTS job_submits")  # version 30
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
                 "WHERE origin_topic IS NOT NULL"
@@ -3988,6 +3985,7 @@ class LocalStore:
         prio: str,
         label: str,
         manifest: dict[str, Any],
+        submitted: dict[str, Any] | None = None,
         notify_to: str | None = None,
         notify_topic: str | None = None,
         notify_on: str = "terminal",
@@ -3995,7 +3993,8 @@ class LocalStore:
         approved_by: str | None = None,
         busy_admission: str | None = None,
     ) -> dict[str, Any]:
-        """Queue a job. `approval` is `pending` while its exclusive shards or its `high` class
+        """Queue a job. `submitted` is the manifest as submitted, before validation (`jobs.submitted`,
+        kept for audit; `get_job` does not return it). `approval` is `pending` while its exclusive shards or its `high` class
         await an architect (`approve_job`), `approved` once granted, None when nothing needs approval.
         `busy_admission` is `admitted` for a job admitted while the queue was busy only because it
         asks for high: it starts nothing until approved."""
@@ -4008,9 +4007,9 @@ class LocalStore:
             conn.execute(
                 """
                 INSERT INTO jobs(
-                    id, queue_name, who, team, prio, label, state, manifest,
+                    id, queue_name, who, team, prio, label, state, manifest, submitted,
                     notify_to, notify_topic, notify_on, approval, approved_by, busy_admission, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     job_id,
@@ -4020,6 +4019,7 @@ class LocalStore:
                     prio,
                     flatten_one_line(label),
                     json.dumps(manifest),
+                    None if submitted is None else json.dumps(submitted, default=str),
                     notify_to,
                     notify_topic,
                     notify_on,
@@ -4029,11 +4029,6 @@ class LocalStore:
                     ts,
                 ),
             )
-            if "test_only" in manifest:  # a validated manifest records it
-                conn.execute(
-                    "INSERT INTO job_submits(job_id, created_at, who, team, test_only) VALUES (?, ?, ?, ?, ?)",
-                    (job_id, ts, who, team, int(bool(manifest["test_only"]))),
-                )
             for sh in manifest.get("shards", []):
                 st = "ready" if not sh.get("after") else "pending"
                 conn.execute(
@@ -4081,6 +4076,7 @@ class LocalStore:
             if not row:
                 return None
             d = dict(row)
+            d.pop("submitted", None)  # for audit only
             d["manifest"] = json.loads(d["manifest"])
             d["cancel_shards"] = json.loads(d.pop("cancel_shards_json", "[]"))
             d["cancel_requested"] = bool(d["cancel_requested"])
@@ -4133,16 +4129,6 @@ class LocalStore:
                 if j:
                     out.append(j)
             return out
-
-    def jobs_since(self, since: float) -> list[dict[str, Any]]:
-        """The jobs submitted at or after `since` (`job_submits`), oldest first: `id`, `who`, `team`,
-        `created_at` and `test_only` (0 or 1)."""
-        with self._tx(write=False) as conn:
-            rows = conn.execute(
-                "SELECT job_id AS id, who, team, created_at, test_only FROM job_submits "
-                "WHERE created_at >= ? ORDER BY created_at", (float(since),)
-            ).fetchall()
-            return [dict(r) for r in rows]
 
     def request_cancel(self, job_id: str, shard_id: str | None = None) -> dict[str, Any]:
         with self._tx(write=True) as conn:

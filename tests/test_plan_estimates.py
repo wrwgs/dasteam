@@ -212,7 +212,7 @@ class Harness:
 
 def x_shard(sid: str, **kw: Any) -> dict:
     """A task of the repeated command X (same command, so one history key)."""
-    return {"id": sid, "kind": "task", "cmd": [sys.executable, "-c", "x = 1"], "cores": 2, "expected_s": 60, **kw}
+    return {"id": sid, "kind": "task", "cmd": [sys.executable, "-c", "x = 1"], "cores": 2, "expected_s": 60, "after": [], **kw}
 
 
 # ------------------------------------------------------------------
@@ -394,7 +394,7 @@ def filled(h: Harness, *, room_gib: float = 20.0) -> None:
     host has room only for shards declaring less than 0.6 GiB."""
     h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (10**6, None), room_gib=room_gib, trees=True)
     h.workers["w1"].tick()
-    h.submit("j-f", [{"id": "F", "kind": "task", "cmd": cmd("filler"), "cores": 1, "expected_s": 240, "mem_gib": 1.0}])
+    h.submit("j-f", [{"after": [], "id": "F", "kind": "task", "cmd": cmd("filler"), "cores": 1, "expected_s": 240, "mem_gib": 1.0}])
     h.tick()
     assert h.store.get_job("j-f")["shards"][0]["state"] == "running"
 
@@ -423,7 +423,7 @@ class TestSourceDecides(unittest.TestCase):
         h = model_harness(Path(td.name), predictor, {BIG: {7: model_gib}})
         self.addCleanup(h.close)
         filled(h)
-        h.submit("j-a", [{"id": "A", "kind": "task", "cmd": cmd("a", BIG), "cores": 1, "expected_s": 30}])
+        h.submit("j-a", [{"after": [], "id": "A", "kind": "task", "cmd": cmd("a", BIG), "cores": 1, "expected_s": 30}])
         a_history(h, "j-a", history_gib)
         h.tick()
         return h, h.store.get_job("j-a")["shards"][0]
@@ -484,7 +484,7 @@ class TestRolls(unittest.TestCase):
             try:
                 filled(h)
                 n = 3
-                h.submit("j-a", [{"id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
+                h.submit("j-a", [{"after": [], "id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
                                   "expected_s": 30} for i in range(n)])
                 # Builds writing outside the workspace: their job is placed on the dispatcher's host
                 h.submit("j-b", [{"id": f"L{i}", "kind": "build", "cmd": cmd(f"l{i}", BIG), "cores": 1,
@@ -507,7 +507,7 @@ class TestRolls(unittest.TestCase):
                     h.tick()  # nothing started or ended
                     est = tick_events(h)[-1]["est"]
                     self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (0, 0, 3 * n))
-                    h.submit("j-x", [{"id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
+                    h.submit("j-x", [{"after": [], "id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
                     calls.clear()
                     h.tick()  # S starts on w1 (the host has room for 0.6 GiB only): its rolls, none at its start
                     est = tick_events(h)[-1]["est"]
@@ -536,7 +536,7 @@ class TestRollsOnce(unittest.TestCase):
             h = model_harness(Path(td), "model", {BIG: {7: 30.0}})
             try:
                 filled(h)
-                h.submit("j-a", [{"id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
+                h.submit("j-a", [{"after": [], "id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
                                   "expected_s": 30} for i in range(3)])
                 rolled: list[str] = []
                 real = ModelWeights.roll
@@ -549,7 +549,7 @@ class TestRollsOnce(unittest.TestCase):
                     h.tick()
                     self.assertEqual(sorted(set(rolled)), ["a0", "a1", "a2"])
                     rolled.clear()
-                    h.submit("j-x", [{"id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
+                    h.submit("j-x", [{"after": [], "id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
                     for _ in range(3):
                         h.tick()
                     self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")  # w1's running set changed
@@ -566,7 +566,7 @@ class TestNoPrediction(unittest.TestCase):
         h = model_harness(Path(td.name), "model", {BIG: {7: 30.0}}, **kw)
         self.addCleanup(h.close)
         filled(h)
-        h.submit("j-a", [{"id": "A", "kind": "task", "cmd": cmd("a", BIG), "cores": 1, "expected_s": 30}])
+        h.submit("j-a", [{"after": [], "id": "A", "kind": "task", "cmd": cmd("a", BIG), "cores": 1, "expected_s": 30}])
         a_history(h, "j-a", 1.0)
         h.tick()
         return h
@@ -665,8 +665,8 @@ class TestEveryKind(unittest.TestCase):
     def test_7_c_aged_hold_with_backfill(self) -> None:
         h = self.harness(aging_s=0.0)
         filled(h)
-        h.submit("j-a", [{"id": "H", "kind": "task", "cmd": cmd("h", BIG), "cores": 1, "expected_s": 30}])
-        h.submit("j-x", [{"id": "S", "kind": "task", "cmd": cmd("s", SHORT), "cores": 1, "expected_s": 30}])
+        h.submit("j-a", [{"after": [], "id": "H", "kind": "task", "cmd": cmd("h", BIG), "cores": 1, "expected_s": 30}])
+        h.submit("j-x", [{"after": [], "id": "S", "kind": "task", "cmd": cmd("s", SHORT), "cores": 1, "expected_s": 30}])
         h.tick()
         tick = tick_events(h)[-1]
         self.assertEqual(tick["aged_hold"], ["j-a", "H"])
@@ -683,7 +683,7 @@ class TestBusy(unittest.TestCase):
                 h = model_harness(Path(td), predictor, {BIG: {7: 30.0}})
                 try:
                     filled(h)
-                    h.submit("j-a", [{"id": f"A{i}", "kind": "task", "cmd": cmd("a", BIG), "cores": 2,
+                    h.submit("j-a", [{"after": [], "id": f"A{i}", "kind": "task", "cmd": cmd("a", BIG), "cores": 2,
                                       "expected_s": 240} for i in range(4)])
                     a_history(h, "j-a", 30.0)  # too large for the room under both settings
                     h.tick()

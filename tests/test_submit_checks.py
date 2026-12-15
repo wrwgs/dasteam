@@ -77,7 +77,7 @@ class _CliCase(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def submit(self, who: str, *extra: str, cmd: tuple[str, ...] = ("true",)) -> tuple[int, str, str]:
-        return self.q("submit", "--who", who, "--no-writes", "--cwd", str(self.ws), *extra, "--", *cmd)
+        return self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.ws), *extra, "--", *cmd)
 
     def mail(self, kind: str) -> list[dict]:
         return [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == kind]
@@ -140,7 +140,7 @@ class TestSubmitRules(_CliCase):
     def test_manifest_rules_come_from_its_workspace(self) -> None:
         mf = Path(self.tmp.name) / "m.json"  # outside the workspace: only its `workspace` finds the rules
         mf.write_text(json.dumps({"version": 1, "workspace": str(self.ws), "shards": [
-            {"id": "loop", "kind": "task", "cmd": "bash -c 'for i in 1 2; do true; done'"},
+            {"after": [], "id": "loop", "kind": "task", "cmd": "bash -c 'for i in 1 2; do true; done'"},
         ]}))
         rc, _, err = self.q("submit", "--who", "Hector", "--manifest", str(mf))
         self.assertEqual(rc, 64)
@@ -314,8 +314,8 @@ class TestSubmitHints(_CliCase):
         self.assertEqual((marks[jid], marks[profiled]), (True, False))
 
     def test_one_profile_note_for_a_manifest(self) -> None:
-        shards = [{"id": f"s{i}", "cmd": ["python3", "bench.py", "--out", f"o{i}"]} for i in range(4)]
-        shards.append({"id": "other", "cmd": ["python3", "other.py", "--out", "x"]})
+        shards = [{"after": [], "id": f"s{i}", "cmd": ["python3", "bench.py", "--out", f"o{i}"]} for i in range(4)]
+        shards.append({"after": [], "id": "other", "cmd": ["python3", "other.py", "--out", "x"]})
         mf = self.ws / "m.json"
         mf.write_text(json.dumps({"version": 1, "workspace": str(self.ws),
                                   "defaults": {"kind": "task", "cores": 1}, "shards": shards}))

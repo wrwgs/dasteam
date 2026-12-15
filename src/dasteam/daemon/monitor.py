@@ -17,7 +17,7 @@ from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..queue import cache_prune
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
-from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, day_start, fmt_age, fmt_ts, now_ts, owner_name
+from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, now_ts, owner_name
 from .github import GitHubWatcher
 
 
@@ -671,37 +671,6 @@ class TeamMonitor:
                     )
                 )
 
-        # 3g. Test-only jobs: a job that names no build, so no worker can build for its tests
-        # (`manifest.test_only_job`). One alert per member and day (in the configured zone) that
-        # submits such jobs, naming the day's so far, to the member, so that its tooling adds the
-        # builds; it resolves when the day ends.
-        day, day_t = day_start(ts, self.config.timezone)
-        test_only_keys: set[str] = set()
-        by_member: dict[str, list[dict[str, Any]]] = {}
-        for j in self.store.jobs_since(day_t):
-            if j["test_only"]:
-                by_member.setdefault(str(j["who"]), []).append(j)
-        team_names = {t["name"] for t in self.store.list_topics()} if by_member else set()
-        for who, jobs in sorted(by_member.items()):
-            key = f"test_only_jobs:{who.lower()}:{day}"
-            test_only_keys.add(key)
-            ids = [str(j["id"]) for j in jobs]
-            shown = ", ".join(ids[:8]) + (f" and {len(ids) - 8} more" if len(ids) > 8 else "")
-            team = str(jobs[-1]["team"]).lower()
-            fired.append(
-                self._emit_alert(
-                    kind="test_only_jobs",
-                    dedup_key=key,
-                    detail=(f"{who} submitted {len(ids)} test-only job{'s' if len(ids) != 1 else ''} today ({shown}): "
-                            f"they name no build, so no worker can build for their tests. Add the builds "
-                            f"the tests need as the jobs' first shards (seconds when built), in the tooling that "
-                            f"writes these jobs."),
-                    teams=[team] if team in team_names else [],
-                    agent=who.lower(),
-                    owner=who,
-                )
-            )
-
         fired.extend(self._prune_caches())
 
         disk = DiskSpace.sample(self.config.home)
@@ -733,8 +702,6 @@ class TeamMonitor:
             elif akind == "task_stuck" and open_a.get("dedup_key") not in stuck_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "scratch_orphans" and open_a.get("dedup_key") not in orphan_keys:
-                self.store.resolve_alert(alert_id=open_a["id"])
-            elif akind == "test_only_jobs" and open_a.get("dedup_key") not in test_only_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "host_low_disk":
                 if self.disk_alert_gib == 0 or (disk and disk.free >= self.disk_alert_gib * GIB):

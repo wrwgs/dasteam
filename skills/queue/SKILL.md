@@ -11,10 +11,11 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
 | You want to run | Submit |
 |---|---|
 | Something the project has a recipe for | `queue graph` lists them; `queue run <recipe> [--param k=v]` |
-| One short command (under 5 minutes) | `queue submit --cores <n> --cwd <dir> [--writes <path> \| --no-writes] --label "<what>" -- <cmd...>` |
+| One short command (under 5 minutes) | `queue submit --cores <n> --cwd <dir> [--writes <path> \| --no-writes --after none] --label "<what>" -- <cmd...>` (`--after none`: it needs no build) |
 | Several independent items (fixtures, modules, files, seeds, sweep points, bisect candidates) | One manifest, **one shard per item**: `queue submit --manifest <file\|->` |
 | A build, then checks that use it | One manifest: the build shard, then one shard per check with `"after": ["build"]` |
-| Tests of a tree you already built | Still one manifest with the builds the tests need as its first shards (seconds when built): no worker can build for a job that names no build, `queue submit` says so and the monitor alerts its author |
+| Tests of a tree you already built | Still one manifest with the builds the tests need as its first shards, each test `"after"` its build (a no-op or a cache hit when built) |
+| Every shard that is no build | States `"after"`: the build shards of its own job it needs, or `"after": []` when it needs none; `queue submit` refuses a shard without it |
 | The same check on several trees or commits | One manifest or several jobs, **submitted together**, not one after the other |
 
 ### Manifest (JSON or TOML)
@@ -28,7 +29,8 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
   "shards": [
     {"id": "build", "kind": "build", "cmd": ["cargo", "build"], "outputs": ["target"]},
     {"id": "test-foo", "after": ["build"], "cmd": ["cargo", "test", "foo"]},
-    {"id": "test-bar", "after": ["build"], "cmd": ["cargo", "test", "bar"]}
+    {"id": "test-bar", "after": ["build"], "cmd": ["cargo", "test", "bar"]},
+    {"id": "lint", "after": [], "cmd": ["python3", "scripts/lint.py"]}
   ]
 }
 ```

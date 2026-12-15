@@ -96,13 +96,13 @@ class TestPlacement(_Base):
         self.assertEqual(shard["attempt_host"], f"{REMOTE_HOST_PREFIX}mac2")
 
     def test_a_remote_false_shard_is_placed_on_a_remote_worker(self) -> None:
-        path = self.manifest_file('[[shards]]\nid = "t1"\ncmd = ["true"]\nremote = false\nmem_gib = 0.5\n')
+        path = self.manifest_file('[[shards]]\nid = "t1"\ncmd = ["true"]\nafter = []\nremote = false\nmem_gib = 0.5\n')
         self.submit("-m", path)
         self.assertEqual(self.started_on_worker({"t1": [(9, None)]}), ["t1"])
         self.assert_on_worker()
 
     def test_a_local_only_job_is_placed_on_a_remote_worker(self) -> None:
-        self.submit("--local-only", "--no-writes", "--mem", "0.5", "--cwd", str(self.ws), "--", "true")
+        self.submit("--local-only", "--no-writes", "--after", "none", "--mem", "0.5", "--cwd", str(self.ws), "--", "true")
         self.assertEqual(self.started_on_worker({"main": [(9, None)]}), ["main"])
         self.assert_on_worker()
 
@@ -122,7 +122,7 @@ class TestPlacement(_Base):
 class TestNotice(_Base):
     def test_a_manifest_naming_remote_gets_one_line(self) -> None:
         path = self.manifest_file(
-            '[defaults]\nremote = false\n\n[[shards]]\nid = "a"\ncmd = ["true"]\nremote = "nonsense"\n\n'
+            '[defaults]\nremote = false\nafter = []\n\n[[shards]]\nid = "a"\ncmd = ["true"]\nremote = "nonsense"\n\n'
             '[[shards]]\nid = "b"\ncmd = ["true"]\nremote = true\n')
         err = self.submit("-m", path)
         self.assertEqual(err.count(NOTICE), 1, err)
@@ -132,12 +132,12 @@ class TestNotice(_Base):
         self.assertNotIn("remote", self.store.get_job(job["id"])["manifest"]["shards"][0])
 
     def test_no_line_without_them(self) -> None:
-        err = self.submit("--no-writes", "--cwd", str(self.ws), "--", "true")
+        err = self.submit("--no-writes", "--after", "none", "--cwd", str(self.ws), "--", "true")
         self.assertNotIn(NOTICE, err)
 
     def test_queue_run_takes_a_node_with_remote_and_local_only(self) -> None:
         toml = self.ws / "queue.toml"
-        toml.write_text('[nodes.bench]\ncmd = ["true"]\nremote = false\n\n[nodes.plain]\ncmd = ["true"]\n',
+        toml.write_text('[nodes.bench]\ncmd = ["true"]\nafter = []\nremote = false\n\n[nodes.plain]\ncmd = ["true"]\nafter = []\n',
                         encoding="utf-8")
         for argv in (["bench"], ["plain", "--local-only"], ["bench", "--local-only"]):
             rc, _, err = self.q("--file", str(toml), "run", "--who", "Hector", "--no-notify", *argv)
@@ -152,7 +152,7 @@ class TestNotice(_Base):
 
 class TestUnpin(_Base):
     def test_unpin_does_nothing_and_says_so(self) -> None:
-        self.submit("--no-writes", "--cwd", str(self.ws), "--", "true")
+        self.submit("--no-writes", "--after", "none", "--cwd", str(self.ws), "--", "true")
         [job] = self.store.list_jobs(queue_name="default")
         before = self.store.get_job(job["id"])
         for target in (job["id"], f"{job['id']}/main", "no-such-job"):

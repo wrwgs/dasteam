@@ -113,7 +113,7 @@ class _BusyCase(unittest.TestCase):
 
     def submit(self, who: str, *extra: str) -> tuple[int, str, str]:
         """A job of 4 core-hours (15 minutes on 16 cores, no history)."""
-        return self.q("submit", "--who", who, "--no-writes", "--cwd", str(self.ws), "--cores", "16",
+        return self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.ws), "--cores", "16",
                       "--expected", "900", "--long", "a test", *extra, "--", "true")
 
     def set_busy(self, active: bool = True, age_s: float = 0.0) -> None:

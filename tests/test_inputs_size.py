@@ -47,13 +47,13 @@ class TestInputsInTheManifest(unittest.TestCase):
     def test_inputs_are_a_list_of_paths(self) -> None:
         for bad in ("src/a.lean", ["src/a.lean", 3], [""], [None]):
             with self.subTest(inputs=bad), self.assertRaisesRegex(UsageError, r"'inputs' must be list\[str\]"):
-                validate_manifest(self.manifest({"id": "s", "cmd": ["true"], "inputs": bad}))
-        norm, _ = validate_manifest(self.manifest({"id": "s", "cmd": ["true"], "inputs": ["src/a.lean"]}))
+                validate_manifest(self.manifest({"after": [], "id": "s", "cmd": ["true"], "inputs": bad}))
+        norm, _ = validate_manifest(self.manifest({"after": [], "id": "s", "cmd": ["true"], "inputs": ["src/a.lean"]}))
         self.assertEqual(norm["shards"][0]["inputs"], [str(self.ws / "src" / "a.lean")])
 
     def test_an_input_must_exist_or_be_written_by_an_ancestor(self) -> None:
         with self.assertRaisesRegex(UsageError, "does not exist and is not produced"):
-            validate_manifest(self.manifest({"id": "s", "cmd": ["true"], "inputs": ["src/gone.lean"]}))
+            validate_manifest(self.manifest({"after": [], "id": "s", "cmd": ["true"], "inputs": ["src/gone.lean"]}))
         validate_manifest(self.manifest(
             {"id": "b", "kind": "build", "cmd": ["true"], "outputs": ["out"]},
             {"id": "s", "cmd": ["true"], "after": ["b"], "inputs": ["out/gen.lean", "src/a.lean"]},
@@ -61,7 +61,7 @@ class TestInputsInTheManifest(unittest.TestCase):
 
     def test_validation_does_not_size_the_inputs(self) -> None:
         norm, _ = validate_manifest(self.manifest(
-            {"id": "s", "cmd": ["true"], "inputs": ["src/a.lean"], "inputs_size": {"files": 9}}))
+            {"after": [], "id": "s", "cmd": ["true"], "inputs": ["src/a.lean"], "inputs_size": {"files": 9}}))
         self.assertNotIn("inputs_size", norm["shards"][0])  # neither taken nor accepted from the manifest
 
     def test_size_counts_regular_files_and_the_rest_as_unknown(self) -> None:
@@ -89,8 +89,8 @@ class TestInputsInTheManifest(unittest.TestCase):
 
     def test_size_inputs_sets_only_shards_that_name_inputs(self) -> None:
         norm, _ = validate_manifest(self.manifest(
-            {"id": "s", "cmd": ["true"], "inputs": ["src/a.lean", "src/b.lean"]},
-            {"id": "t", "cmd": ["true"]},
+            {"after": [], "id": "s", "cmd": ["true"], "inputs": ["src/a.lean", "src/b.lean"]},
+            {"after": [], "id": "t", "cmd": ["true"]},
         ))
         qm.size_inputs(norm)
         by_id = {s["id"]: s for s in norm["shards"]}
@@ -163,7 +163,7 @@ class TestInputsThroughSubmitAndDispatch(unittest.TestCase):
             {"id": "use", "kind": "task", "after": ["gen"], "cores": 1, "expected_s": 30,
              "cmd": [sys.executable, "-c", "import time; time.sleep(1.2)", "use"],
              "inputs": ["a.lean", "b.lean", "out/gen.lean"]},
-            {"id": "plain", "kind": "task", "cores": 1, "expected_s": 30,
+            {"after": [], "id": "plain", "kind": "task", "cores": 1, "expected_s": 30,
              "cmd": [sys.executable, "-c", "import time; time.sleep(1.2)", "plain"]},
         ]
         mf = self.ws / "m.json"

@@ -25,11 +25,9 @@ from ..util import (
     EX_UNAVAILABLE,
     EX_USAGE,
     UsageError,
-    day_start,
     flatten_one_line,
     fmt_age,
     fmt_ts,
-    hour_of,
     now_ts,
     wait_slice_s,
 )
@@ -38,7 +36,6 @@ from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
     REMOTE_IGNORED,
-    TEST_ONLY_NOTE,
     load_manifest_data,
     normalize_cmd_tokens,
     single_shard_manifest,
@@ -163,6 +160,16 @@ EXCLUSIVE_HELP = ("why the job needs its host to itself (exclusive shards wait f
 REASON_HELP = ("why the job needs high priority (required with --prio high; it runs as medium "
                "until an architect approves)")
 ALLOW_HELP = "why a queue.toml submit rule that refuses this job does not apply (stored with the job)"
+AFTER_HELP = ("with --no-writes: the command needs no build (its shard states after = []); a command that "
+              "needs a build goes in a recipe or a manifest with that build shard")
+
+
+def single_after_missing(label: str) -> str:
+    """The refusal of a single command whose shard is no build (`--no-writes`) and that states no
+    `after`: the one option that states it, and where a command that needs a build goes."""
+    job = f"job {label!r}" if label else "its job (no label)"
+    return (f"shard 'main' of {job} states no 'after': pass --after none if the command needs no build; "
+            "a command that needs a build goes in a recipe or a manifest with that build shard")
 
 
 def _exclusive_shards(manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -384,9 +391,12 @@ def _submit_manifest(
     hist: History,
     rules_graph: QueueGraph | None,
     remote_ignored: bool,
+    submitted: dict[str, Any],
 ) -> int:
     """Check and queue a validated manifest (`queue run`, `queue submit`): the project's submit
-    rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print."""
+    rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print.
+    `submitted` is the manifest as submitted, before validation, which the job keeps for audit
+    (`jobs.submitted`)."""
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
@@ -415,8 +425,6 @@ def _submit_manifest(
               "queue has room: then submit it once, with anything else you held back", file=sys.stderr)
         return EX_BUSY
     notes = [REMOTE_IGNORED] if remote_ignored else []
-    if manifest.get("test_only"):
-        notes.append(TEST_ONLY_NOTE)
     notes += outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
     notes += checks.write_overlaps(manifest, store.list_jobs(queue_name=queue_name, active_only=True, limit=200))
     serial = checks.serial_hint(
@@ -441,6 +449,7 @@ def _submit_manifest(
         prio=prio,
         label=label,
         manifest=manifest,
+        submitted=submitted,
         notify_to=notify_to,
         notify_topic=notify_topic,
         notify_on=_notify_on(args),
@@ -521,29 +530,6 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
     for ch in (job.get("manifest") or {}).get("prio_changes") or []:
         lines.append(f"  prio: {ch['old']} -> {ch['new']} by {ch['by']}, {fmt_age(now_ts() - float(ch['t']))} ago")
     return lines
-
-
-def test_only_by_hour(store: Any, now: float, tz_name: str | None) -> dict[str, Any]:
-    """Today's jobs (in `tz_name`) by hour of submission: how many, and how many test-only
-    (`manifest.test_only_job`, as `job_submits` records it)."""
-    day, day_t = day_start(now, tz_name)
-    hours: dict[int, list[int]] = {}
-    for j in store.jobs_since(day_t):
-        h = hours.setdefault(hour_of(float(j["created_at"]), tz_name), [0, 0])
-        h[0] += 1
-        h[1] += int(bool(j["test_only"]))
-    return {"day": day, "hours": [{"hour": h, "jobs": n, "test_only": t} for h, (n, t) in sorted(hours.items())]}
-
-
-def format_test_only_by_hour(rows: dict[str, Any]) -> str:
-    def share(t: int, n: int) -> str:
-        return f"{t}/{n} ({round(100 * t / n)}%)" if n else "0/0"
-
-    lines = [f"test-only jobs (they name no build) on {rows['day']}, by hour of submission:"]
-    lines += [f"  {r['hour']:02d}  {share(r['test_only'], r['jobs'])}" for r in rows["hours"]]
-    total = [sum(r["test_only"] for r in rows["hours"]), sum(r["jobs"] for r in rows["hours"])]
-    lines.append(f"  day {share(*total)}")
-    return "\n".join(lines)
 
 
 def _format_job_oneline(job: dict[str, Any], local_name: str | None = None) -> str:
@@ -693,6 +679,7 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--profile", help="explicit history profile name for resource learning")
     ps.add_argument("--writes", action="append", default=[])
     ps.add_argument("--no-writes", action="store_true")
+    ps.add_argument("--after", choices=("none",), help=AFTER_HELP)
     ps.add_argument("--idempotent", action="store_true")
     ps.add_argument("--long", dest="long_reason")
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
@@ -732,9 +719,8 @@ def build_parser() -> StrictQueueParser:
     psh.add_argument("--tail", type=int, default=8)
 
     # status
-    pst = sub.add_parser("status", help="single-line job status; without a job, the queue's: today's share of "
-                                         "test-only jobs by hour")
-    pst.add_argument("job_id", nargs="?")
+    pst = sub.add_parser("status", help="single-line job status")
+    pst.add_argument("job_id")
 
     # wait
     pw = sub.add_parser("wait", help="wait for job completion")
@@ -1033,16 +1019,14 @@ def run_cli(argv: list[str] | None = None) -> int:
             if not bg:
                 raise UsageError("no queue.toml found (pass --file PATH)")
             hist = History(store.load_shard_history(queue_name=queue_name))
-            manifest, warns = bg.compile_target(
-                args.target,
-                params=_parse_kv_params(args.param),
-                queue_cfg=qcfg,
-                history_lookup=hist,
+            raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param))
+            manifest, warns = validate_manifest(
+                raw, base_dir=bg.path.parent, queue_cfg=qcfg, history_lookup=hist, label=args.label or None
             )
             return _submit_manifest(
                 store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
                 label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
-                remote_ignored=args.local_only or REMOTE_IGNORED in warns,
+                remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
             )
 
         if args.cmd == "submit":
@@ -1073,11 +1057,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                     profile=args.profile,
                     pools=pools or None,
                     label=args.label,
+                    after=[] if args.after == "none" else None,
                 )
+                if raw["shards"][0]["kind"] != "build" and args.after is None:
+                    raise UsageError(single_after_missing(raw["label"]))
                 base = Path(args.cwd).expanduser().resolve()
 
             manifest, warns = validate_manifest(
-                raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist
+                raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None
             )
             if args.verbose:
                 for w in warns:
@@ -1087,7 +1074,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
                 label=args.label or manifest.get("label"), hist=hist,
                 rules_graph=_rules_graph(args, bg, manifest["workspace"]),
-                remote_ignored=args.local_only or REMOTE_IGNORED in warns,
+                remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
             )
 
         if args.cmd == "list":
@@ -1160,13 +1147,6 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "status":
-            if args.job_id is None:
-                rows = test_only_by_hour(store, now_ts(), config.timezone)
-                if args.json:
-                    print(json.dumps(rows, indent=2))
-                else:
-                    print(format_test_only_by_hour(rows))
-                return 0
             job = store.get_job(job_id=args.job_id)
             if not job:
                 raise UsageError(f"job {args.job_id!r} not found")

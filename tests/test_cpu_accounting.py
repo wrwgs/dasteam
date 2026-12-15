@@ -141,7 +141,7 @@ class TestOutsideBusy(unittest.TestCase):
         ws = self.root / "ws"
         ws.mkdir()
         burn = "import time\nt = time.process_time()\nwhile time.process_time() - t < 0.3: pass\n"
-        shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", burn], "cores": 1, "expected_s": 1.0}
+        shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", burn], "cores": 1, "expected_s": 1.0, "after": []}
         m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=self.qcfg)
         self.store.submit_job(job_id="j", queue_name="q", who="Alice", team="default", prio="medium", label="burn",
                               manifest=m)
@@ -184,7 +184,7 @@ class TestRestBetweenTicks(unittest.TestCase):
             qcfg = QueueConfig(name="q", mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["q"] = qcfg
             shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(0.5)"],
-                     "cores": 1, "expected_s": 1.0}
+                     "cores": 1, "expected_s": 1.0, "after": []}
             m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
             store = LocalStore(cfg)
             store.submit_job(job_id="j", queue_name="q", who="Alice", team="default", prio="medium", label="nap",
