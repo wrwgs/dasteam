@@ -116,8 +116,9 @@ class TestFloor(unittest.TestCase):
 
     def test_b_a_command_without_kills_keeps_its_spread_reservation(self) -> None:
         """This pins the case of `W_CMD` (50) runs of a tight distribution: the floor (the second
-        largest of the 50) lets 1 run above it and is below the spread reservation, which stands
-        unchanged; with 40 runs the floor is their largest, below the spread reservation too."""
+        largest of the 50) lets 1 run above it and is below the reservation without the floor (at
+        50 clean runs the order-statistic bound, the largest score), which stands unchanged; with 40
+        runs the floor is their largest, below the t's reservation too."""
         for n in (mem_spread.W_CMD, 40):
             h = self._hist(n, [])
             f = h.mem_spread("p|tool c", "p|tool")
@@ -147,11 +148,14 @@ class TestFloor(unittest.TestCase):
         self.assertEqual(floor([3.0] * 48 + [5.0, 5.0], 0.02), 5.0)  # a tie at the top: none is above 5
         self.assertEqual(floor([1.0] * 71 + [2.0] * 29, 0.29), 1.0)  # 0.29 * 100 is 29 runs, not 28
         # through the history: a peak of 9 GiB (not a kill) among 49 runs is the floor; at the
-        # 50th run it may be the one run above it
+        # 50th run it may be the one run above the floor (the reservation stays at 9 GiB: at 50
+        # clean runs the order-statistic bound is the largest score, `TestRankBound`)
         h49 = self._hist(48, [_row(9000, "p|tool c", "p|tool", 9.0, 4.0)])
         self.assertGreaterEqual(h49.mem_reservation_gib("p|tool c", "p|tool", 4.0), 9.0)
         h50 = self._hist(48, [_row(9000, "p|tool c", "p|tool", 9.0, 4.0), _row(9001, "p|tool c", "p|tool", 4.0, 4.0)])
-        self.assertLess(h50.mem_reservation_gib("p|tool c", "p|tool", 4.0), 9.0)
+        f50 = h50.mem_spread("p|tool c", "p|tool")
+        assert f50 is not None and f50.floor_gib is not None
+        self.assertLess(f50.floor_gib, 9.0)
         # the window is the fit's: a kill followed by W_CMD runs no longer counts
         old = self._hist(0, [*self._kills(1, 9.0, 900), *_command(random.Random(1), "p|tool c", "p|tool", 50, 1000)])
         f = old.mem_spread("p|tool c", "p|tool")
@@ -165,6 +169,123 @@ class TestFloor(unittest.TestCase):
         pre["exit_code"] = 137  # preempted: a signal, not the memory-kill exit, after 10 s
         h = self._hist(40, [pre])
         self.assertEqual(h.mem_reservation_gib("p|tool c", "p|tool", 4.0), 6.5)
+
+
+class TestRankBound(unittest.TestCase):
+    """The order-statistic bound (`mem_spread.rank_bound`): once a command's window holds enough
+    clean runs, the `r`-th smallest of its scores, `r = ceil((1 - alpha) (n + 1))`, replaces the t
+    quantile; the floor stays under it."""
+
+    KEY, FAM = "p|tool c", "p|tool"
+
+    def _hist(self, rows: list[dict]) -> History:
+        return History(_background(random.Random(7)) + rows)
+
+    def _t_reservation(self, h: History, typ: float) -> float:
+        """What the t gives with the same fit and floor (the reservation of main)."""
+        f = h.mem_spread(self.KEY, self.FAM)
+        assert f is not None
+        t = mem_spread.reservation_gib(typ, f._replace(rank_s=None), h.spread.alpha)
+        return max(typ, min(t, h.mem_cap_gib(self.KEY, self.FAM)))
+
+    def test_a_fifty_clean_runs_reserve_their_order_statistic(self) -> None:
+        runs = _command(random.Random(1), self.KEY, self.FAM, 50, 1000)
+        h = self._hist(runs)
+        # n = 50, alpha 2 %: r = ceil(0.98 * 51) = ceil(49.98) = 50, the largest score
+        scores = sorted(math.log1p(r["anon_gib"]) - math.log1p(r["typ_gib"]) for r in runs)
+        s_r = scores[50 - 1]
+        floor = sorted(r["anon_gib"] for r in runs)[-2]  # floor(0.02 * 50) + 1 = 2nd largest
+        expected = max(4.0, floor, math.expm1(math.log1p(4.0) + max(0.0, s_r)))
+        self.assertAlmostEqual(expected, max(r["anon_gib"] for r in runs), places=12)  # planned at 4: the largest peak
+        got = h.mem_reservation_gib(self.KEY, self.FAM, 4.0)
+        self.assertAlmostEqual(got, expected, places=12)
+        self.assertLess(got, self._t_reservation(h, 4.0))
+        # the same at another planned typical where the floor does not bind
+        exp5 = max(5.0, floor, math.expm1(math.log1p(5.0) + max(0.0, s_r)))
+        self.assertGreater(exp5, floor)
+        self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, 5.0), exp5, places=12)
+
+    def test_b_48_clean_runs_keep_the_t(self) -> None:
+        h = self._hist(_command(random.Random(1), self.KEY, self.FAM, 48, 1000))
+        f = h.mem_spread(self.KEY, self.FAM)
+        assert f is not None
+        self.assertIsNone(f.rank_s)  # r = ceil(0.98 * 49) = 49 > 48
+        self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), self._t_reservation(h, 4.0))
+
+    def test_c_one_kill_in_the_window_keeps_the_t(self) -> None:
+        kill = _row(9000, self.KEY, self.FAM, 4.3, 4.0, censored=True)
+        h = self._hist([*_command(random.Random(1), self.KEY, self.FAM, 49, 1000), kill])
+        f = h.mem_spread(self.KEY, self.FAM)
+        assert f is not None and f.n == 50
+        self.assertIsNone(f.rank_s)  # r = 50 > 49 uncensored: the kill counts as +inf
+        self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), self._t_reservation(h, 4.0))
+        # once the kill has left the window (50 clean runs after it), the bound is back
+        later = self._hist([kill, *_command(random.Random(2), self.KEY, self.FAM, 50, 10000)])
+        self.assertIsNotNone(later.mem_spread(self.KEY, self.FAM).rank_s)  # type: ignore[union-attr]
+
+    def test_d_the_floor_still_applies(self) -> None:
+        runs = _command(random.Random(1), self.KEY, self.FAM, 50, 1000)
+        h = self._hist(runs)
+        floor = sorted(r["anon_gib"] for r in runs)[-2]
+        s_r = max(math.log1p(r["anon_gib"]) - math.log1p(r["typ_gib"]) for r in runs)
+        # planned at 3 GiB, the score bound gives about 3.2 GiB, below the floor of about 4.4
+        self.assertLess(math.expm1(math.log1p(3.0) + max(0.0, s_r)), floor)
+        self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 3.0), floor)
+
+    def test_e_coverage_without_a_tail_assumption(self) -> None:
+        """400 commands, each with 50 runs whose scores are drawn from a skewed Pareto (tail index
+        1.5, which the symmetric t does not model; the t with the floor passes 3.6 % to 4.1 % here),
+        then 50 more runs each against its reservation. For exchangeable scores a run passes the
+        order-statistic bound of 50 with a chance of exactly 1 / 51 = 1.96 %. The share past is
+        within alpha +- 0.5 %: the sd of the share is about 0.14 % (0.10 % from the bound's
+        spread across commands, sd 1.9 % / sqrt(400); 0.10 % binomial on 20,000 runs)."""
+        rng = random.Random(13)
+
+        def draw() -> float:
+            return math.expm1(math.log1p(4.0) + 0.05 * (rng.random() ** (-1.0 / 1.5) - 1.0))
+        rows = [_row(c * 50 + i, f"s|cmd {c}", f"s|fam {c}", draw(), 4.0) for c in range(400) for i in range(50)]
+        h = History(rows, QueueConfig(mem_exceed_target=0.02))
+        past = total = 0
+        for c in range(400):
+            bound = h.mem_reservation_gib(f"s|cmd {c}", f"s|fam {c}", 4.0)
+            assert bound is not None
+            for _ in range(50):
+                past += draw() > bound
+                total += 1
+        share = past / total
+        self.assertLessEqual(share, 0.02 + 0.005)
+        self.assertGreaterEqual(share, 0.02 - 0.005)
+
+    def test_f_the_bound_is_made_once_per_run_end(self) -> None:
+        h = self._hist(_command(random.Random(1), self.KEY, self.FAM, 60, 1000))
+        calls = [0]
+        real = mem_spread.rank_bound
+
+        def counting(*a, **k):
+            calls[0] += 1
+            return real(*a, **k)
+        with mock.patch.object(mem_spread, "rank_bound", counting):
+            first = h.mem_reservation_gib(self.KEY, self.FAM, 4.0)
+            self.assertEqual(calls[0], 1)
+            for _ in range(100):
+                self.assertEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), first)
+            self.assertEqual(calls[0], 1)  # nothing recorded: no sort, the cached bound
+            h.advance([_row(h.rows[-1]["id"] + 1, self.KEY, self.FAM, 9.0, 4.0)], 0.0)
+            self.assertAlmostEqual(h.mem_reservation_gib(self.KEY, self.FAM, 4.0), 9.0, places=12)  # the new largest score
+            self.assertEqual(calls[0], 2)
+
+    def test_g_edges_of_the_rank(self) -> None:
+        rb = mem_spread.rank_bound
+        scores = [float(i) for i in range(1, 101)]
+        self.assertIsNone(rb([], 0, 0.02))
+        self.assertIsNone(rb(scores[:48], 0, 0.02))  # r = 49 > 48
+        self.assertEqual(rb(scores[:49], 0, 0.02), 49.0)  # r = ceil(0.98 * 50) = 49: the largest
+        self.assertEqual(rb(scores[:50], 0, 0.02), 50.0)  # r = 50: the largest
+        self.assertIsNone(rb(scores[:49], 1, 0.02))  # n = 50, a censored score: r = 50 > 49
+        self.assertEqual(rb(scores, 0, 0.02), 99.0)  # n = 100: r = ceil(98.98) = 99, the second largest
+        self.assertEqual(rb(scores[:99], 1, 0.02), 99.0)  # the censored one is the largest; r = 99 <= 99
+        self.assertEqual(rb(list(reversed(scores[:50])), 0, 0.02), 50.0)  # order of the runs does not matter
+        self.assertEqual(rb(scores[:19], 0, 0.05), 19.0)  # alpha 5 %: n >= 19, r = ceil(0.95 * 20) = 19
 
 
 class TestFallbackChain(unittest.TestCase):
@@ -196,9 +317,10 @@ class TestFallbackChain(unittest.TestCase):
 class TestExceedanceTarget(unittest.TestCase):
     def test_d_the_share_of_runs_past_the_bound_is_the_target(self) -> None:
         """Scores from a t with NU degrees of freedom (location 0.05, scale 0.1) for 120 commands:
-        each fitted on 50 runs; 50 more runs each against the reservation. The share past it is
-        2 % within [1.2 %, 3.2 %] (binomial sd 0.2 % on 6,000 runs; the rest is the fit's error on
-        50 runs and the shrinkage)."""
+        each fitted on 48 runs (fewer than the 49 clean runs of the order-statistic bound: the t
+        applies); 50 more runs each against the reservation. The share past it is 2 % within
+        [1.2 %, 3.2 %] (binomial sd 0.2 % on 6,000 runs; the rest is the fit's error on 48 runs and
+        the shrinkage)."""
         rng = random.Random(11)
         nu = mem_spread.NU
 
@@ -208,7 +330,7 @@ class TestExceedanceTarget(unittest.TestCase):
             return z / math.sqrt(v / nu) if nu else z
         rows, i = [], 0
         for c in range(120):
-            for _ in range(50):
+            for _ in range(48):
                 rows.append(_row(i, f"s|cmd {c}", f"s|fam {c}", 4.0 * math.exp(0.05 + 0.1 * t_draw()) - 0.0, 4.0))
                 i += 1
         h = History(rows, QueueConfig(mem_exceed_target=0.02))
@@ -216,6 +338,7 @@ class TestExceedanceTarget(unittest.TestCase):
         for c in range(120):
             bound = h.mem_reservation_gib(f"s|cmd {c}", f"s|fam {c}", 4.0)
             assert bound is not None
+            self.assertIsNone(h.mem_spread(f"s|cmd {c}", f"s|fam {c}").rank_s)  # type: ignore[union-attr]
             for _ in range(50):
                 peak = math.expm1(math.log1p(4.0) + 0.05 + 0.1 * t_draw())
                 past += peak > bound
