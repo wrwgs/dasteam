@@ -235,7 +235,8 @@ class TestOwnerQuestionStore(unittest.TestCase):
         conn.commit()
         conn.close()
         self.store = LocalStore(self.cfg)  # migrates
-        self.assertEqual((SCHEMA_VERSION, self.store.query_sql("PRAGMA user_version")[0]["user_version"]), (33, 33))
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        self.assertGreaterEqual(SCHEMA_VERSION, 33)
         idx = self.store.query_sql("SELECT name FROM pragma_index_list('owner_questions')")
         self.assertIn("idx_owner_questions_state", {r["name"] for r in idx})
         q = self.store.ask_owner(topic="t1", sender="Hector", text="Ship it?")
