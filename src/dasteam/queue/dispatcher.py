@@ -177,6 +177,8 @@ class Dispatcher:
                                                  lambda line: print(line, file=sys.stderr, flush=True),
                                                  Calibrator(source=shadow_log.path))
         self._shadow = ShadowRecorder(self.qcfg, self._predictor_switch, shadow_log)
+        for key, why in sorted(self.qcfg.ignored.items()):
+            print(f"queue {queue_name}: setting {key} is not read ({why})", file=sys.stderr, flush=True)
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None
@@ -1131,7 +1133,7 @@ class Dispatcher:
         else:
             got = self.store.shard_history_after(queue_name=self.queue_name, cutoff=cutoff)
         if history is None or got["full"]:
-            history = self._history = History(got["rows"])
+            history = self._history = History(got["rows"], self.qcfg)
         self._history_mark = (int(got["last_id"]), int(got["rewrites"]), cutoff)
         return history
 
@@ -1294,6 +1296,8 @@ class Dispatcher:
                                 mean_cores=max(mean_cores, float(spec["cores"])),
                                 wall_s=wall_s,
                                 exit_code=MEMORY_KILL_EXIT,
+                                typ_gib=typical_gib,
+                                censored=True,
                             )
                             self.store.create_alert(
                                 kind="mem_kill",
@@ -1349,16 +1353,17 @@ class Dispatcher:
                             self._preemptions[key] = self._preemptions.get(key, 0) + 1
                             worker_preempted.add(wname)
                             preempted_keys.add(key)
-                            if peak_gib > bound_gib:
-                                self.store.record_shard_history(
-                                    queue_name=self.queue_name,
-                                    key_exact=spec["key_exact"],
-                                    key_family=spec["key_family"],
-                                    anon_gib=peak_gib,
-                                    mean_cores=mean_cores,
-                                    wall_s=wall_s,
-                                    exit_code=MEMORY_KILL_EXIT,
-                                )
+                            self.store.record_shard_history(
+                                queue_name=self.queue_name,
+                                key_exact=spec["key_exact"],
+                                key_family=spec["key_family"],
+                                anon_gib=peak_gib,
+                                mean_cores=mean_cores,
+                                wall_s=wall_s,
+                                exit_code=MEMORY_KILL_EXIT,
+                                typ_gib=typical_gib,
+                                censored=True,
+                            )
                             self.events.event(
                                 "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
                                 attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
@@ -1388,6 +1393,8 @@ class Dispatcher:
                             mean_cores=mean_cores,
                             wall_s=wall_s,
                             exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
+                            typ_gib=typical_gib,
+                            censored=oom_killed,
                         )
                         final_sh_state = (
                             "cancelled" if (cancel_all or sid in cancel_shards) else ("done" if rc == 0 else "failed")
@@ -1665,17 +1672,18 @@ class Dispatcher:
                         self._preemptions[key] = self._preemptions.get(key, 0) + 1
                         local_preempted = True
                         preempted_keys.add(key)
-                        # Only record upward signal so truncated early evictions don't pull bounds down
-                        if peak_gib > bound_gib:
-                            self.store.record_shard_history(
-                                queue_name=self.queue_name,
-                                key_exact=spec["key_exact"],
-                                key_family=spec["key_family"],
-                                anon_gib=peak_gib,
-                                mean_cores=mean_cores,
-                                wall_s=wall_s,
-                                exit_code=MEMORY_KILL_EXIT,
-                            )
+                        # A run ended by a memory path is recorded censored (its peak a lower bound), also below its bound
+                        self.store.record_shard_history(
+                            queue_name=self.queue_name,
+                            key_exact=spec["key_exact"],
+                            key_family=spec["key_family"],
+                            anon_gib=peak_gib,
+                            mean_cores=mean_cores,
+                            wall_s=wall_s,
+                            exit_code=MEMORY_KILL_EXIT,
+                            typ_gib=typical_gib,
+                            censored=True,
+                        )
                         self.events.event(
                             "preempt", now, reason="cgroup_oom", requeued=True, job=job["id"], shard=sid,
                             attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
@@ -1707,6 +1715,8 @@ class Dispatcher:
                         mean_cores=mean_cores,
                         wall_s=wall_s,
                         exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
+                        typ_gib=typical_gib,
+                        censored=oom_killed,
                     )
                     final_sh_state = (
                         "cancelled" if (cancel_all or sid in cancel_shards) else ("done" if rc == 0 else "failed")
@@ -1829,6 +1839,8 @@ class Dispatcher:
                         mean_cores=float(spec["cores"]),
                         wall_s=max(1.0, now - started_at),
                         exit_code=MEMORY_KILL_EXIT,
+                        typ_gib=typical_gib,
+                        censored=True,
                     )
                     self.store.create_alert(
                         kind="mem_kill",
@@ -2034,6 +2046,7 @@ class Dispatcher:
                     "prio": r.prio,
                     "mem_gib": r.mem_gib,
                     "bound_gib": r.bound_gib,
+                    "typical_gib": r.typical_gib,
                     "started_at": r.started_at,
                     "idempotent": r.idempotent,
                 }
@@ -2055,7 +2068,7 @@ class Dispatcher:
                     backend_for_unit(vunit, self.containment).kill_unit(vunit, pid=vpid, pgid=vpgid, grace_s=5.0)
                     backend_for_unit(vunit, self.containment).cleanup_unit(vunit)
                 ran_s = max(1.0, now - float(victim["started_at"]))
-                if vspec and float(victim["mem_gib"]) > float(victim["bound_gib"]):
+                if vspec:
                     self.store.record_shard_history(
                         queue_name=self.queue_name,
                         key_exact=vspec["key_exact"],
@@ -2064,6 +2077,8 @@ class Dispatcher:
                         mean_cores=float(vspec.get("cores", 1.0)),
                         wall_s=ran_s,
                         exit_code=MEMORY_KILL_EXIT,
+                        typ_gib=victim["typical_gib"],
+                        censored=True,
                     )
                 can_requeue = (
                     bool(vspec.get("idempotent"))
@@ -2160,6 +2175,7 @@ class Dispatcher:
                     "prio": r.prio,
                     "mem_gib": r.mem_gib,
                     "bound_gib": r.bound_gib,
+                    "typical_gib": r.typical_gib,
                     "started_at": r.started_at,
                     "idempotent": r.idempotent,
                 }
@@ -2181,7 +2197,7 @@ class Dispatcher:
                     if wname in next_runs:
                         next_runs[wname].pop(vtok, None)
             ran_s = max(1.0, now - float(victim["started_at"]))
-            if vspec and float(victim["mem_gib"]) > float(victim["bound_gib"]):
+            if vspec:
                 self.store.record_shard_history(
                     queue_name=self.queue_name,
                     key_exact=vspec["key_exact"],
@@ -2190,6 +2206,8 @@ class Dispatcher:
                     mean_cores=float(vspec.get("cores", 1.0)),
                     wall_s=ran_s,
                     exit_code=MEMORY_KILL_EXIT,
+                    typ_gib=victim["typical_gib"],
+                    censored=True,
                 )
             can_requeue = (
                 bool(vspec.get("idempotent"))

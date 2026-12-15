@@ -51,6 +51,12 @@ def parse_capabilities(raw: Any) -> dict[str, str]:
 
 # The values of a queue's `predictor` setting.
 PREDICTORS = ("default", "model")
+# Queue settings that were removed, with what replaced them: a config that still sets one is not an
+# error (the parser ignores keys it does not know), but the dispatcher names it at its start.
+REMOVED_QUEUE_KEYS = {
+    "mem_tail_k": "removed: each reservation is its command's peak quantile at 1 - mem_exceed_target "
+                  "and the tails add with factor 1; set mem_exceed_target instead",
+}
 
 
 @dataclass
@@ -70,8 +76,10 @@ class QueueConfig:
     # Multiplier on uncommitted expected growth (`typical - mem`) in statistical admission
     # (1.0 = assume simultaneous peaks; < 1.0 under cgroup containment + graceful preemption).
     mem_pending_factor: float = 1.0
-    # Multiplier on the quadrature tail term in statistical memory admission (0 = typical only).
-    mem_tail_k: float = 1.25
+    # The share of runs allowed past their memory reservation: each shard reserves its command's
+    # peak quantile at `1 - mem_exceed_target` (`queue/mem_spread.py`), and admission adds the
+    # tails above the typical peaks in quadrature with factor 1. Replaces `mem_tail_k`.
+    mem_exceed_target: float = 0.02
     # An explicit cap overrides automatic cgroup-aware pacing (0 = unlimited).
     max_starts_per_tick: int | None = None
     # Maximum times an idempotent shard is re-queued after aggregate memory pressure preemption.
@@ -154,6 +162,10 @@ class QueueConfig:
     # (`queue train-serve`, daemon `trainer`); none by default, so a host without PyTorch or
     # without the wish to train starts none.
     train_hosts: list[str] = field(default_factory=list)
+    # Settings of the queue's table that are no longer read (`REMOVED_QUEUE_KEYS`), with why; the
+    # dispatcher says so once at its start. Like any key the parser does not know, they change
+    # nothing.
+    ignored: dict[str, str] = field(default_factory=dict)
 
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
@@ -346,7 +358,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "mem_kill_gib",
         "mem_cgroup_reserve_gib",
         "mem_pending_factor",
-        "mem_tail_k",
+        "mem_exceed_target",
         "max_preemptions",
         "max_shard_mem_cap_gib",
         "shard_cap_margin",
@@ -364,6 +376,9 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     ):
         if k in raw:
             setattr(qc, k, type(getattr(qc, k))(raw[k]))
+    if not 0.0 < qc.mem_exceed_target < 0.5:
+        raise ValueError(f"queues.{name}.mem_exceed_target must be a share in (0, 0.5), not {qc.mem_exceed_target!r}")
+    qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}
     if "max_starts_per_tick" in raw:
         qc.max_starts_per_tick = int(raw["max_starts_per_tick"])
     if "job_cap" in raw:

@@ -465,15 +465,15 @@ class TestDeclaredMemory(unittest.TestCase):
         spec = {"key_exact": "p|tool x", "key_family": "p|tool", "mem_gib": 0.1, "expected_s": 30.0, "cores": 1}
         d = default_plan_estimate(History(), spec)
         self.assertEqual((d.typical_gib, d.bound_gib), (0.1, 0.1))
-        m = model_plan_estimate(BASE, BASE, spec)
+        m = model_plan_estimate(BASE, BASE, spec, History())
         self.assertEqual((m.typical_gib, m.bound_gib, m.src), (0.1, 0.1, "model"))
         big = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 3.0, 9.0)
-        m = model_plan_estimate(big, big, {**spec, "mem_gib": 4.0})
+        m = model_plan_estimate(big, big, {**spec, "mem_gib": 4.0}, History())
         self.assertEqual((m.typical_gib, m.bound_gib), (3.0, 4.0))  # measured: capped
-        m = model_plan_estimate(BASE, BASE, {**spec, "mem_gib": None})
+        m = model_plan_estimate(BASE, BASE, {**spec, "mem_gib": None}, History())
         self.assertEqual((m.typical_gib, m.bound_gib, m.mean_gib, m.cores, m.expected_s), (1.0, 1.0, 0.3, 1.0, 30.0))
         tiny = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 0.1, 0.2)
-        m = model_plan_estimate(tiny, tiny, {**spec, "mem_gib": None})
+        m = model_plan_estimate(tiny, tiny, {**spec, "mem_gib": None}, History())
         self.assertEqual((m.typical_gib, m.bound_gib), (0.25, 0.5))  # the floors
 
 

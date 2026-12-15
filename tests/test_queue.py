@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -608,19 +609,19 @@ class TestSchedulerPolicies(unittest.TestCase):
         self.assertEqual(typ, 6.0)
         self.assertEqual(bound, 12.0)  # p75=10.0 * 1.25 capped by max=12.0
 
-        # Single shard commitment never exceeds its own bound_gib even when tail_k > 1
-        c1, _, _ = committed_mem_gib([(0.0, 6.0, 12.0)], tail_k=1.25)
+        # Single shard commitment never exceeds its own bound_gib
+        c1, _, _ = committed_mem_gib([(0.0, 6.0, 12.0)])
         self.assertEqual(c1, 12.0)
         # Multiple shards multiplex their tail in quadrature (< deterministic linear sum 72 GiB)
-        c6, typ6, tail6 = committed_mem_gib([(0.0, 6.0, 12.0)] * 6, tail_k=1.25)
+        c6, typ6, tail6 = committed_mem_gib([(0.0, 6.0, 12.0)] * 6)
         self.assertEqual(typ6, 36.0)
         self.assertLess(c6, 60.0)
         self.assertGreater(c6, 48.0)
 
         # Peak-to-mean duty cycle (`pending_factor < 1.0`) discounts uncommitted typical growth
-        c6_pf, typ6_pf, _ = committed_mem_gib([(0.0, 6.0, 12.0)] * 6, pending_factor=0.5, tail_k=0.5)
+        c6_pf, typ6_pf, _ = committed_mem_gib([(0.0, 6.0, 12.0)] * 6, pending_factor=0.5)
         self.assertEqual(typ6_pf, 18.0)
-        self.assertLess(c6_pf, 26.0)
+        self.assertAlmostEqual(c6_pf, 18.0 + 6.0 * math.sqrt(6))  # the tails add with factor 1
 
         # Statistical admission admits a 4th shard where linear sum-of-bounds (4 * 12 = 48G) would block
         running = [
@@ -644,7 +645,7 @@ class TestSchedulerPolicies(unittest.TestCase):
         pr = plan(
             jobs=[job], running=running, cores_effective=16.0, outside_busy_cores=0.0,
             mem_headroom_gib=44.0, accounts=Accounts(), history=h,
-            cfg=QueueConfig(mem_reserve_gib=4.0, mem_tail_k=1.25), now=now,
+            cfg=QueueConfig(mem_reserve_gib=4.0), now=now,
         )
         self.assertEqual([s.job_id for s in pr.starts], ["j4"])
 
@@ -862,18 +863,18 @@ class TestMeanMemoryAdmission(unittest.TestCase):
 
     def test_commitment_uses_the_mean_and_keeps_the_peak_as_tail(self) -> None:
         peaky = [(0.0, 3.0, 3.0, 0.3)] * 16
-        by_peak, _, _ = committed_mem_gib([(0.0, 3.0, 3.0)] * 16, pending_factor=0.7, tail_k=0.7)
-        by_mean, typ, tail = committed_mem_gib(peaky, pending_factor=0.7, tail_k=0.7)
+        by_peak, _, _ = committed_mem_gib([(0.0, 3.0, 3.0)] * 16, pending_factor=0.7)
+        by_mean, typ, tail = committed_mem_gib(peaky, pending_factor=0.7)
         self.assertAlmostEqual(by_peak, 33.6)
         self.assertAlmostEqual(typ, 4.8)  # 16 * 0.3: the factor does not apply to a measured mean
-        self.assertAlmostEqual(tail, 0.7 * 2.7 * 4.0)  # quadrature of 16 tails of (3.0 - 0.3)
+        self.assertAlmostEqual(tail, 2.7 * 4.0)  # quadrature of 16 tails of (3.0 - 0.3)
         self.assertLess(by_mean, by_peak / 2)
         # a steady command (mean near its peak) reserves nearly its peak
-        steady, _, _ = committed_mem_gib([(0.0, 3.0, 3.0, 2.9)] * 16, pending_factor=0.7, tail_k=0.7)
+        steady, _, _ = committed_mem_gib([(0.0, 3.0, 3.0, 2.9)] * 16, pending_factor=0.7)
         self.assertGreater(steady, 46.0)
         # a shard already above its mean adds no growth; one shard never exceeds its bound
         self.assertEqual(committed_mem_gib([(3.0, 3.0, 3.0, 0.3)])[0], 0.0)
-        self.assertEqual(committed_mem_gib([(0.0, 3.0, 3.0, 0.3)], tail_k=5.0)[0], 3.0)
+        self.assertEqual(committed_mem_gib([(0.0, 3.0, 3.0, 0.3)])[0], 3.0)
         # a mean above a declared (lower) bound is held to the bound
         self.assertEqual(committed_mem_gib([(0.0, 1.0, 1.0, 2.0)])[0], 1.0)
 
@@ -1247,8 +1248,12 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 self.assertEqual(sh["state"], "ready")
                 self.assertEqual(sh["ready_at"], orig_ready_at)
                 self.assertEqual(sh["blocked_why"], "preempted")
-                # Truncated early-ramp preemption must NOT poison shard_history downward
-                self.assertEqual(store.load_shard_history(queue_name="testq"), [])
+                # A truncated early-ramp preemption is recorded censored (its size a lower bound of
+                # its peak): it widens the command's spread and stays out of its typical peak
+                hist_rows = store.load_shard_history(queue_name="testq")
+                self.assertEqual([(r["censored"], r["exit_code"]) for r in hist_rows], [(1, MEMORY_KILL_EXIT)])
+                self.assertEqual(History(hist_rows).mem_profile_gib(hist_rows[0]["key_exact"], hist_rows[0]["key_family"])[2],
+                                 "cold-default")
                 self.assertEqual([a for a in store.list_alerts(open_only=True) if a["kind"] == "mem_kill"], [])
 
                 # 2nd launch (after memory recovers) -> preempted again (exceeds max_preemptions=1) -> fails

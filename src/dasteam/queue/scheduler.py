@@ -43,6 +43,7 @@ from typing import Any, Callable
 from ..config import QueueConfig
 from .capabilities import needs_reason
 from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
+from .mem_spread import Fit, MemSpread
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -94,10 +95,18 @@ def declared_mem_gib(typical: float, upper: float, source: str, declared: Any) -
 
 
 class History:
-    """Learns memory bounds, mean cores, and median wall durations from measured runs."""
+    """Learns memory bounds, mean cores, and median wall durations from measured runs.
 
-    def __init__(self, rows: list[dict[str, Any]] | None = None) -> None:
+    A run ended by a memory path (`censored`) gives a lower bound of its peak: it widens its
+    command's spread (`mem_spread.py`) and stays out of the typical values (the median peak, the
+    mean memory and cores). `cfg` gives the exceedance target of the reservations
+    (`mem_exceed_target`) and the per-shard cap they stay under; None: the defaults."""
+
+    def __init__(self, rows: list[dict[str, Any]] | None = None, cfg: QueueConfig | None = None) -> None:
         self.rows = list(rows or [])
+        self.cfg = cfg if cfg is not None else QueueConfig()
+        self.spread = MemSpread(self.cfg.mem_exceed_target)
+        self._peaks: dict[str, tuple[tuple[Any, ...], float]] = {}  # key_exact -> (version, `mem_peak_gib`)
         self._by_exact: dict[str, list[dict[str, Any]]] = {}
         self._by_family: dict[str, list[dict[str, Any]]] = {}
         for r in self.rows:
@@ -134,6 +143,10 @@ class History:
                         del by[key]
                     else:
                         del by[key][:n]
+            gone_keys = [k for k in gone_exact if k not in self._by_exact]
+            self.spread.forget(gone_keys, [k for k in gone_family if k not in self._by_family])
+            for k in gone_keys:
+                self._peaks.pop(k, None)
         for r in new_rows:
             if r["recorded_at"] < cutoff:
                 continue
@@ -145,12 +158,61 @@ class History:
     def inputs_version(self, key_exact: str, key_family: str) -> tuple[Any, ...]:
         """What a shard's estimate from this history depends on, in O(1): for its command's runs and
         its family's (in the order they were recorded), how many and the first and the last
-        recorded. Equal for two histories when they hold the same runs of both, as the window of
-        the history only adds runs at its end and drops them at its start."""
+        recorded, and the version of the global spread (`MemSpread.global_fit`, made again when
+        due). Equal for two histories when they hold the same runs of both and the same global
+        spread, as the window of the history only adds runs at its end and drops them at its start."""
         out: list[Any] = []
         for rows in (self._by_exact.get(key_exact), self._by_family.get(key_family)):
             out.extend((len(rows), rows[0].get("recorded_at"), rows[-1].get("recorded_at")) if rows else (0, None, None))
+        out.append(self._global_spread()[0])
         return tuple(out)
+
+    @staticmethod
+    def _censored(r: dict[str, Any]) -> bool:
+        """Whether a run was ended by a memory path (its peak a lower bound)."""
+        return bool(r.get("censored"))
+
+    def _global_spread(self) -> tuple[tuple[Any, ...], Fit | None]:
+        return self.spread.global_fit(self.rows, self._valid_mem_row)
+
+    def mem_spread(self, key_exact: str, key_family: str) -> Fit | None:
+        """The fitted spread of this command's peaks above their planned typical (`mem_spread.py`:
+        its own runs shrunk to its family's, the family's to the global one); None while the
+        global fit has too few scored runs. O(1) while none of its inputs changed."""
+        g = self._global_spread()
+        if g[1] is None:
+            return None
+        fam = self.spread.family_fit(key_family, self._by_family.get(key_family), g, self._valid_mem_row)
+        return self.spread.command_fit(key_exact, self._by_exact.get(key_exact), fam, self._valid_mem_row)
+
+    def mem_cap_gib(self, key_exact: str, key_family: str, override_gib: float | None = None) -> float:
+        """The per-shard cap of a run of this command (`shard_mem_cap_gib`, with its manifest's
+        `mem_cap_gib` as `override_gib`). Its largest recent peak is kept under the version of the
+        command's and family's runs, so a lookup with none of them changed is O(1)."""
+        version = tuple(
+            (len(rows), rows[0].get("recorded_at"), rows[-1].get("recorded_at")) if rows else (0, None, None)
+            for rows in (self._by_exact.get(key_exact), self._by_family.get(key_family)))
+        got = self._peaks.get(key_exact)
+        if got is None or got[0] != (key_family, version):
+            got = self._peaks[key_exact] = ((key_family, version), self.mem_peak_gib(key_exact, key_family)[0])
+        return shard_mem_cap_gib(got[1], override_gib, self.cfg)
+
+    def mem_reservation_gib(self, key_exact: str, key_family: str, typical_gib: float,
+                            override_cap_gib: float | None = None) -> float | None:
+        """The reservation of a run of this command planned at `typical_gib`: its peak's quantile at
+        `1 - mem_exceed_target` under the command's spread (`mem_spread`) and at least the
+        command's floor (`mem_spread.floor_gib`: the size at most that share of its recent runs
+        went above), never below the typical nor above the shard's cap; None while there is no
+        spread (the predictor's own high estimate applies)."""
+        f = self.mem_spread(key_exact, key_family)
+        if f is None:
+            return None
+        cap = self.mem_cap_gib(key_exact, key_family, override_cap_gib)
+        return max(float(typical_gib), min(self.spread.reservation_gib(typical_gib, f), cap))
+
+    def shard_reservation_gib(self, spec: dict[str, Any], typical_gib: float) -> float | None:
+        """`mem_reservation_gib` for the shard `spec` (its cap override)."""
+        return self.mem_reservation_gib(spec["key_exact"], spec["key_family"], typical_gib, spec.get("mem_cap_gib"))
 
     def shard_bound_gib(self, spec: dict[str, Any]) -> tuple[float, str]:
         """Memory to reserve for a shard: the lower of what it declares (`mem_gib`) and what
@@ -173,12 +235,19 @@ class History:
             return True
         return float(r.get("wall_s") or 0.0) >= 2.0
 
-    def _recent(self, key_exact: str, key_family: str) -> tuple[list[float], str]:
-        """Sorted peaks of the last runs of this command, else of its family (3 or more)."""
-        exact = [r for r in self._by_exact.get(key_exact, []) if self._valid_mem_row(r)][-20:]
+    def _typical_row(self, r: dict[str, Any]) -> bool:
+        """A run its command's typical values are measured on: a valid one not ended by a memory
+        path (whose measurements stop at the kill)."""
+        return self._valid_mem_row(r) and not self._censored(r)
+
+    def _recent(self, key_exact: str, key_family: str, *, typical: bool = False) -> tuple[list[float], str]:
+        """Sorted peaks of the last runs of this command, else of its family (3 or more); with
+        `typical`, of the runs not ended by a memory path only (`_typical_row`)."""
+        keep = self._typical_row if typical else self._valid_mem_row
+        exact = [r for r in self._by_exact.get(key_exact, []) if keep(r)][-20:]
         if exact:
             return sorted(float(r["anon_gib"]) for r in exact), f"exact({len(exact)})"
-        fam = [r for r in self._by_family.get(key_family, []) if self._valid_mem_row(r)][-20:]
+        fam = [r for r in self._by_family.get(key_family, []) if keep(r)][-20:]
         if len(fam) >= 3:
             return sorted(float(r["anon_gib"]) for r in fam), f"family({len(fam)})"
         return [], ""
@@ -194,8 +263,10 @@ class History:
 
     def mem_bound_gib(self, key_exact: str, key_family: str) -> tuple[float, str]:
         """Return (reserved_gib, source_tag) purely from measured runs: the 75th percentile
-        of the recent peaks plus 25%, never above `mem_peak_gib`."""
-        peaks, source = self._recent(key_exact, key_family)
+        of the recent peaks plus 25%, never above their largest (with its margin while there are
+        few runs); of the runs not ended by a memory path. The reservation while the history has
+        no spread (`mem_reservation_gib`)."""
+        peaks, source = self._recent(key_exact, key_family, typical=True)
         if peaks:
             p75 = peaks[max(0, math.ceil(0.75 * len(peaks)) - 1)]
             margin = 1.25 if len(peaks) < 10 else 1.0
@@ -211,33 +282,38 @@ class History:
     def mem_profile_gib(self, key_exact: str, key_family: str) -> tuple[float, float, str]:
         """Return (typical_gib, upper_gib, source_tag) from measured runs for statistical admission.
 
-        `typical_gib` is the median peak; `upper_gib` is the upper bound (`mem_bound_gib`).
-        Cold commands without exact/family history fall back to the recent global (p50, p90)
-        distribution rather than treating every new command as global p95.
+        `typical_gib` is the median peak of the runs not ended by a memory path; cold commands
+        without exact/family history take the recent global median. `upper_gib` is the
+        reservation of the command's spread (`mem_reservation_gib`) on that typical value; while
+        there is no spread, the measured upper bound (`mem_bound_gib`; for a cold command the
+        recent global p90).
         """
-        peaks, source = self._recent(key_exact, key_family)
+        peaks, source = self._recent(key_exact, key_family, typical=True)
         if peaks:
             typical = max(0.25, round(float(statistics.median(peaks)), 3))
             upper, _ = self.mem_bound_gib(key_exact, key_family)
-            return typical, max(typical, upper), source
-
-        valid = [r for r in self.rows if self._valid_mem_row(r)][-200:]
-        if len(valid) >= 20:
-            vals = sorted(float(r["anon_gib"]) for r in valid)
-            p50 = vals[len(vals) // 2]
-            p90 = vals[min(len(vals) - 1, int(math.ceil(0.90 * len(vals))) - 1)]
-            typical = max(1.0, round(p50, 3))
-            upper = max(typical, round(p90, 3))
-            return typical, upper, "global-dist"
-        return 2.0, 4.0, "cold-default"
+        else:
+            valid = [r for r in self.rows if self._typical_row(r)][-200:]
+            if len(valid) >= 20:
+                vals = sorted(float(r["anon_gib"]) for r in valid)
+                p50 = vals[len(vals) // 2]
+                p90 = vals[min(len(vals) - 1, int(math.ceil(0.90 * len(vals))) - 1)]
+                typical = max(1.0, round(p50, 3))
+                upper, source = round(p90, 3), "global-dist"
+            else:
+                typical, upper, source = 2.0, 4.0, "cold-default"
+        reserved = self.mem_reservation_gib(key_exact, key_family, typical)
+        if reserved is not None:
+            upper = round(reserved, 3)
+        return typical, max(typical, upper), source
 
     def mem_mean_gib(self, key_exact: str, key_family: str) -> float | None:
         """The memory a run of this command holds averaged over its time (median of the recent
         runs that measured it, 3 or more), or None. A command at its peak only briefly has a
         mean far below it; a steady one has a mean close to it."""
-        rows = [r for r in self._by_exact.get(key_exact, []) if self._valid_mem_row(r)][-20:]
+        rows = [r for r in self._by_exact.get(key_exact, []) if self._typical_row(r)][-20:]
         if not rows:
-            rows = [r for r in self._by_family.get(key_family, []) if self._valid_mem_row(r)][-20:]
+            rows = [r for r in self._by_family.get(key_family, []) if self._typical_row(r)][-20:]
         means = [float(r["mean_gib"]) for r in rows if r.get("mean_gib") is not None]
         if len(means) < 3:
             return None
@@ -247,6 +323,8 @@ class History:
         """Return (typical_gib, upper_gib, source_tag) for a shard, honoring declared `mem_gib`
         when it is lower than a noisy family/cold estimate."""
         typical, upper, source = self.mem_profile_gib(spec["key_exact"], spec["key_family"])
+        if spec.get("mem_cap_gib") is not None:
+            upper = max(typical, min(upper, self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec["mem_cap_gib"])))
         return declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
 
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
@@ -505,7 +583,6 @@ def committed_mem_gib(
     items: list[tuple[float, ...]],
     *,
     pending_factor: float = 1.0,
-    tail_k: float = 1.25,
 ) -> tuple[float, float, float]:
     """Statistical uncommitted memory reservation for a set of shards `(mem_gib, typical_gib, bound_gib)`
     or `(mem_gib, typical_gib, bound_gib, mean_gib)`.
@@ -519,7 +596,9 @@ def committed_mem_gib(
     (peak-to-mean concurrency duty cycle; `1.0` = simultaneous peaks, `< 1.0` under cgroups +
     graceful preemption); tail uncertainty (`bound - max(mem, typical)`) adds in quadrature,
     never exceeding the deterministic linear sum so a single shard is never charged more than
-    its own `bound_gib`.
+    its own `bound_gib`. Each bound is its shard's peak at one quantile (`1 - mem_exceed_target`,
+    `mem_spread.py`), so for independent shards the quadrature of the tails is the sum's tail at
+    that quantile: the tails add with factor 1.
 
     Returns `(total_committed, typical_pending, tail_pending)`.
     """
@@ -530,7 +609,7 @@ def committed_mem_gib(
         linear += lin_i
         typ_sum += typ_i
         tail_sq += tail_sq_i
-    total = _mem_total(linear, typ_sum, tail_sq, tail_k)
+    total = _mem_total(linear, typ_sum, tail_sq)
     return total, typ_sum, max(0.0, total - typ_sum)
 
 
@@ -550,9 +629,9 @@ def _mem_terms(item: tuple[float, ...], pf: float) -> tuple[float, float, float]
     return max(0.0, eff_bound - mem), typ, tail * tail
 
 
-def _mem_total(linear: float, typ_sum: float, tail_sq: float, tail_k: float) -> float:
+def _mem_total(linear: float, typ_sum: float, tail_sq: float) -> float:
     """`committed_mem_gib`'s total from the summed terms."""
-    return min(linear, typ_sum + max(0.0, tail_k) * math.sqrt(max(0.0, tail_sq)))
+    return min(linear, typ_sum + math.sqrt(max(0.0, tail_sq)))
 
 
 def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> dict[str, Any]:
@@ -561,7 +640,7 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
     typical peak at once, `mean_sum_gib` over the `mean_known` shards with a measured mean, and
     the reservation for growth (`committed_gib`)."""
     committed, _, _ = committed_mem_gib(
-        [r.mem_item for r in running], pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
+        [r.mem_item for r in running], pending_factor=cfg.mem_pending_factor
     )
     known = [r for r in running if r.mean_gib is not None]
     return {
@@ -674,14 +753,16 @@ class PlanEstimate:
             return None
 
 
-def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any]) -> PlanEstimate:
+def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: History) -> PlanEstimate:
     """The plan estimate from the model's calibrated roll `pred` (a P: memory, memory high, CPU, CPU
     high, remaining s, remaining high s, peak, peak high) made of its raw roll `raw`: the typical
-    peak P[6] and the calibrated high peak P[7] as the reservation, floored as History floors them
+    peak P[6] and as the reservation the command's spread on it (`History.shard_reservation_gib`;
+    the calibrated high peak P[7] while `history` has no spread), floored as History floors them
     (typical >= 0.25, reservation >= max(0.5, typical)), then the declaration (`declared_mem_gib`,
     a measured estimate); the mean memory P[0], the cores P[2] and the expected seconds P[4]."""
     typical = max(0.25, float(pred[6]))
-    bound = max(0.5, typical, float(pred[7]))
+    reserved = history.shard_reservation_gib(spec, typical)
+    bound = max(0.5, typical, float(pred[7]) if reserved is None else reserved)
     typical, bound, _ = declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
     return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=float(pred[0]), cores=float(pred[2]),
                         expected_s=float(pred[4]), src="model", raw=tuple(float(v) for v in raw))
@@ -898,13 +979,12 @@ def _check_admission(
     new_committed, _, _ = committed_mem_gib(
         [*active_mem_items, cand.item_on(worker)],
         pending_factor=cfg.mem_pending_factor,
-        tail_k=cfg.mem_tail_k,
     )
     if new_committed > avail_room_gib:
         if w_count > 0:
             return "mem"
         cur_committed, _, _ = committed_mem_gib(
-            active_mem_items, pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
+            active_mem_items, pending_factor=cfg.mem_pending_factor
         )
         if (avail_room_gib - cur_committed) < 1.0:
             return "mem"
@@ -939,7 +1019,6 @@ def _fits_beside(
             held.item_on(worker),
         ],
         pending_factor=cfg.mem_pending_factor,
-        tail_k=cfg.mem_tail_k,
     )
     return (
         cand.est_on(worker).cores + held.est_on(worker).cores <= cpu_avail
@@ -978,7 +1057,6 @@ def _shadow_time(
         need_committed, _, _ = committed_mem_gib(
             [*rem_items, held.item_on(worker)],
             pending_factor=cfg.mem_pending_factor,
-            tail_k=cfg.mem_tail_k,
         )
         if (
             held.est_on(worker).cores <= cpu
@@ -1084,7 +1162,6 @@ class _HostTimeline:
     cpu_avail_raw: float
     room_gib: float
     pending_factor: float
-    tail_k: float
     # (end s from now, cores, memory held now in GiB, memory terms, writes), by end
     items: list[tuple[float, float, float, tuple[float, float, float], list[str]]] = field(default_factory=list)
     sums: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
@@ -1095,7 +1172,7 @@ class _HostTimeline:
         fits the room then, or the room is at least the 1 GiB on which admission admits any need
         on an empty host (`_check_admission`)."""
         room = self.room_gib + self.held_gib
-        return room >= 1.0 or _mem_total(*_mem_terms(mem_item, max(0.0, self.pending_factor)), self.tail_k) <= room
+        return room >= 1.0 or _mem_total(*_mem_terms(mem_item, max(0.0, self.pending_factor))) <= room
 
     def add(self, end_s: float, cores: float, mem_gib: float, mem_item: tuple[float, ...], writes: list[str]) -> None:
         """Work that holds `cores` and `mem_item` from now until `end_s`."""
@@ -1129,13 +1206,13 @@ class _HostTimeline:
                     last_write = i
         cpu, room, t = self.cpu_avail_raw, self.room_gib, 0.0
         for i, (end_s, it_cores, it_mem, (it_lin, it_typ, it_tsq), _) in enumerate(self.items):
-            if i > last_write and cores <= cpu and _mem_total(lin, typ, tsq, self.tail_k) <= room:
+            if i > last_write and cores <= cpu and _mem_total(lin, typ, tsq) <= room:
                 return t
             t = end_s
             cpu += it_cores
             room += it_mem
             lin, typ, tsq = lin - it_lin, typ - it_typ, tsq - it_tsq
-        if (cores <= cpu and _mem_total(lin, typ, tsq, self.tail_k) <= room) or self.admits_when_empty(mem_item):
+        if (cores <= cpu and _mem_total(lin, typ, tsq) <= room) or self.admits_when_empty(mem_item):
             return t
         return math.inf
 
@@ -1188,7 +1265,6 @@ def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueCon
     new_comm, _, _ = committed_mem_gib(
         [*ws.active_mem_items, cand.item_on(ws.name)],
         pending_factor=cfg.mem_pending_factor,
-        tail_k=cfg.mem_tail_k,
     )
     mem_after = max(0.0, ws.avail_room_gib - new_comm)
     mem_ratio = mem_after / max(1.0, ws.avail_room_gib)
@@ -1284,7 +1360,7 @@ def plan(
 
     if primary is not None:
         committed, typ_pend, tail_pend = committed_mem_gib(
-            primary.active_mem_items, pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k
+            primary.active_mem_items, pending_factor=cfg.mem_pending_factor
         )
         mem_room_raw = primary.avail_room_gib - committed
         p_cpu_budget = primary.cpu_budget
@@ -1450,7 +1526,7 @@ def plan(
             # Its free cores now are what is left beside its running shards.
             got = timelines[w.host] = _HostTimeline(
                 cpu_avail_raw=w.cpu_avail_raw + sum(r.counted_cores for r in w.running), room_gib=w.avail_room_gib,
-                pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k)
+                pending_factor=cfg.mem_pending_factor)
             for r in w.running:
                 got.add(r.remaining_s(now), r.counted_cores, r.mem_gib, r.mem_item, r.writes)
             # The work of the jobs bound here that has not started (it can run nowhere else), as a
