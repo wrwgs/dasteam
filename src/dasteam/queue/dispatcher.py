@@ -2494,6 +2494,9 @@ class Dispatcher:
             "cpu_budget": round(local_cpu_budget, 2),
             "mem_avail_gib": round(metrics.mem_avail_gib, 2),
             "avail_room_gib": round(local_avail_room, 2),
+            # The host's cores (its CPU limit) and swap, for its machine card (as a worker's heartbeat has them).
+            "cores_effective": round(metrics.cores_effective, 2),
+            "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
             "containment": self.containment.name,
             "backpressure": backpressure or ("preempted" if local_preempted else None),
             "exclusive": holds_exclusive(local_running, local_started),

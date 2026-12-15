@@ -129,6 +129,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .wchip .wn { color: var(--accent); font-weight: 600; }
 .wchip .wbp { color: var(--yellow); }
 .wchip .wx { color: var(--red); } .wchip .wx.pending { opacity: .6; }
+.wchip.off { opacity: .7; } .wchip.off .wn { color: var(--faint); }
 .shardcell .sub { font-family: var(--mono); font-size: 9.5px; color: var(--faint); margin-top: 2px; }
 .prio.high { color: var(--red); } .prio.medium { color: var(--yellow); } .prio.low { color: var(--muted); }
 .prio.excl { color: #fff; background: var(--red); padding: 0 4px; } .prio.excl.pending { color: var(--red); background: none; outline: 1px solid var(--red); }
@@ -244,6 +245,9 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 #card .ctext { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 6px; padding: 6px 8px; background: var(--hover); border-radius: 6px; }
 #card .hist { margin-top: 6px; font-size: 11.5px; } #card .hist div { overflow-wrap: anywhere; }
 #card .hist .num { color: var(--faint); margin-right: 6px; }
+#card .mload { margin-top: 6px; } #card .mlrow { display: grid; grid-template-columns: 9em 160px auto; gap: 8px; align-items: center; }
+#card .mlrow .num { color: var(--faint); }
+#card .mmem { margin-top: 6px; } #card .mmem .bar { margin: 2px 0 4px; }
 /* Mail to the team ([web] as): a button in the header opens the panel. */
 .hactions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
 .mailbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
@@ -622,6 +626,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #card .chead { font-size: 16px; margin-bottom: 6px; }
   #card .kv { gap: 4px 12px; }
   #card .hist { font-size: 13.5px; }
+  #card .mlrow { grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; }
+  #card .mlrow svg { grid-column: 1 / -1; grid-row: 2; width: 100%; height: 22px; }
 }
 @media (hover: none) {
   [data-card] { cursor: pointer; }
@@ -959,24 +965,26 @@ function renderModelCard(s) {
 // nodes (or a promise of them); the card follows the entry with the same key on redraws.
 let isTouch = window.matchMedia && window.matchMedia("(hover: none)").matches;
 window.addEventListener("touchstart", () => { isTouch = true; }, { passive: true, once: true });
-const card = { box: document.getElementById("card"), anchor: null, key: null, timer: 0, over: false };
+// `pinned`: opened by a click (`pinCard`), it stays when the pointer leaves.
+const card = { box: document.getElementById("card"), anchor: null, key: null, timer: 0, over: false, pinned: false };
 card.box.addEventListener("mouseenter", () => { card.over = true; clearTimeout(card.timer); });
 card.box.addEventListener("mouseleave", () => { card.over = false; leaveCard(); });
 document.addEventListener("click", ev => {
   if (card.box.classList.contains("on") && !card.box.contains(ev.target) && !(ev.target.closest && ev.target.closest("[data-card]"))) hideCard();
 });
 function armCard(e) {
+  if (card.pinned) return;
   clearTimeout(card.timer);
   card.timer = setTimeout(() => showCard(e), card.box.classList.contains("on") ? 60 : 350);
 }
 function leaveCard() {
   clearTimeout(card.timer);
-  card.timer = setTimeout(() => { if (!card.over) hideCard(); }, 200);
+  card.timer = setTimeout(() => { if (!card.over && !card.pinned) hideCard(); }, 200);
 }
-function hideCard() { card.box.classList.remove("on"); card.anchor = card.key = null; }
+function hideCard() { card.box.classList.remove("on"); card.anchor = card.key = null; card.pinned = false; }
 function showCard(e) {
   const fresh = card.key !== e.dataset.card;
-  card.anchor = e; card.key = e.dataset.card;
+  card.anchor = e; card.key = e.dataset.card; card.pinned = false;
   fillCard(e._card(), fresh);
 }
 function fillCard(content, place) {
@@ -1000,6 +1008,15 @@ function followCard() {
   if (n) { card.anchor = n; fillCard(n._card(), false); } else if (!card.over) hideCard();
 }
 window.addEventListener("scroll", () => { if (!card.over) hideCard(); }, true);
+// A click on an entry (`onclick: ev => pinCard(ev)` next to its `card`) opens its card and keeps it
+// until a click elsewhere or on the entry again; on touch the tap of `el`'s `card` does it.
+function pinCard(ev) {
+  if (isTouch) return;
+  ev.stopPropagation();
+  const e = ev.currentTarget;
+  if (card.pinned && card.key === e.dataset.card) return hideCard();
+  clearTimeout(card.timer); showCard(e); card.pinned = true;
+}
 const kv = rows => el("dl", { class: "kv" }, rows.filter(r => r && r[1] != null && r[1] !== "").flatMap(([k, v]) => [el("dt", { text: k }), el("dd", {}, v)]));
 function when(ts) {
   if (!ts) return null;
@@ -1021,15 +1038,21 @@ function spark(id, values, max, color) {
   svg.replaceChildren(line);
 }
 
+// The host's memory as the header bar splits it: the queue's shards, services, local servers
+// (as the guards report them), the rest in use, reclaimable slab (`snapshot.collect`'s
+// `queue.mem`; without it all used memory is rest); with free (headroom) they sum to the host's total. The local host's
+// machine card shows the same parts (`machineMemory`).
+function memParts(s) {
+  const h = s.host, slab = h.mem_slab_gib || 0, q = s.queue.mem;
+  return q ? [["shards", q.shards], ["services", q.services], ["local", q.local], ["rest", q.rest], ["slab", slab]]
+           : [["rest", h.mem_used_gib], ["slab", slab]];
+}
+
 function renderHeader(s) {
   const h = s.host, css = getComputedStyle(document.documentElement);
   setText("cpu", `${h.cpu_busy_pct.toFixed(0)}% of ${h.cores_effective}c · runq ${h.runq}`);
-  const used = h.mem_used_gib, slab = h.mem_slab_gib || 0, total = h.mem_total_gib;
+  const used = h.mem_used_gib, total = h.mem_total_gib, parts = memParts(s);
   setText("mem", `${used.toFixed(0)} / ${total.toFixed(0)}G used`);  // slab has its own segment in the bar
-  const q = s.queue.mem;
-  const parts = q
-    ? [["shards", q.shards], ["services", q.services], ["local", q.local], ["rest", q.rest], ["slab", slab]]
-    : [["rest", used], ["slab", slab]];
   replace("membar", parts.filter(p => p[1] > 0).map(([k, v]) =>
     el("span", { style: `width:${(100 * v / total).toFixed(2)}%;background:var(--${k})`, title: `${k} ${gib(v)}` })));
   replace("memlegend", parts.filter(p => p[1] > 0.05).map(([k, v]) =>
@@ -1112,22 +1135,120 @@ function jobWorkerBadge(j) {
 // One chip per host, the local host first: running shards, the queue's measured CPU against
 // the host's budget, memory, and ◆ while an exclusive shard holds it (◇ while it drains for one).
 // Backpressure is its glyph from the blocked-reason table, with the words as tooltip and label
-// (a reason outside the table: its name).
+// (a reason outside the table: its name). A host whose heartbeats stopped: its name, offline.
+// A click or tap opens the host's card (`machineCard`).
 function workerChip(w) {
+  const open = ["machine:" + w.queue + ":" + w.name, () => machineCard(w)];
+  if (w.online === false) {
+    return el("span", { class: "wchip off", card: open, onclick: ev => pinCard(ev) },
+      el("span", { class: "wn", text: "@" + w.name }), el("span", { class: "muted", text: "offline" }));
+  }
   const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
   const excl = w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
   const bp = w.backpressure_words || w.backpressure;
   const tip = (w.local ? `local host ${w.name} (${w.containment || "local"})` : `worker ${w.name} (${w.containment || "remote"}, accepts ${(w.accepts || ["task"]).join(",")})`)
     + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
-    + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "")
-    + (w.capabilities === null ? " · capabilities: probing" : w.capabilities && w.capabilities.length ? ` · has ${w.capabilities.join(", ")}` : "");
-  return el("span", { class: "wchip", title: tip },
+    + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "");
+  return el("span", { class: "wchip", title: tip, card: open, onclick: ev => pinCard(ev) },
     el("span", { class: "wn", text: "@" + w.name }),
     excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
     `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
     w.backpressure_glyph ? el("span", { class: "wbp", title: "backpressure: " + bp, "aria-label": "backpressure: " + bp, text: w.backpressure_glyph })
-      : w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null,
-    w.capabilities && w.capabilities.length ? el("span", { class: "muted", text: ` ⚙${w.capabilities.join(",")}` }) : null);
+      : w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null);
+}
+
+// A machine's card: what the snapshot has on it (`snapshot.local_machine`, `remote_machines`,
+// `machine_jobs`), the jobs running on it, and its queue CPU and memory available over the last
+// hour (`machine_series`). A row whose value is unknown is left out (`kv`); an offline machine
+// shows when it was last heard from and what does not change between heartbeats.
+function machineCard(w) {
+  const on = w.online !== false, t = snap.t, plural = (n, x) => `${n} ${x}${n === 1 ? "" : "s"}`;
+  const seen = w.seen_t != null ? `${age(t - w.seen_t)} ago` : null;
+  const caps = w.capabilities === null ? "probing" : Array.isArray(w.capabilities) ? (w.capabilities.join(", ") || "none") : null;
+  const lacks = Object.entries(w.capabilities_absent || {}).map(([k, why]) => `${k} (${why})`).join("; ");
+  const head = el("div", { class: "chead" }, "@" + w.name, " ",
+    el("span", { class: on ? "green" : "muted", text: on ? "online" : "offline" }));
+  const rows = kv([
+    ["Machine", w.local ? "local host (the dispatcher's)" : "remote worker" + (w.host && w.host !== w.name ? ` on ${w.host}` : "")],
+    [on ? "Heartbeat" : "Last heartbeat", seen],
+    ["Containment", w.containment],
+    ["Accepts", !w.local && Array.isArray(w.accepts) ? w.accepts.join(", ") : null],
+    ["Capabilities", caps],
+    ["Lacks", lacks || null],
+    ["CPU budget", on && w.cpu_budget != null ? cores(w.cpu_budget) : null],
+    ["CPU limit", w.cores_effective != null ? `${cores(w.cores_effective)} (its cores)` : null],
+    ["Queue CPU now", on && w.cpu_meas != null ? `${cores(w.cpu_meas)} measured` + (w.cpu_used != null ? ` · ${cores(w.cpu_used)} counted` : "") : null],
+    ["CPU throttled", on && w.throttled_cores > 0 ? cores(w.throttled_cores) : null],
+    ["Memory available", on && w.mem_avail_gib != null ? gib(w.mem_avail_gib) + (w.avail_room_gib != null ? ` · room ${gib(w.avail_room_gib)}` : "") : null],
+    ["Swap out", on && w.swap_out_mib_s != null ? `${w.swap_out_mib_s.toFixed(1)} MiB/s` : null],
+    ["Backpressure", on ? (w.backpressure ? w.backpressure_words || w.backpressure : "none") : null],
+    ["Exclusive", on ? (w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : "no") : null],
+    ["Running", on && w.running != null ? plural(w.running, "shard") : null],
+  ]);
+  const jobs = on && (w.jobs || []).length ? el("div", { class: "hist" }, w.jobs.map(j => el("div", {},
+    el("span", { class: "num", text: j.id }),
+    [j.label, plural(j.shards, "shard"), j.cores != null ? cores(j.cores) : null, j.mem_gib != null ? gib(j.mem_gib) : null]
+      .filter(x => x != null && x !== "").join(" · ")))) : null;
+  return [head, rows, on ? machineMemory(w) : null, jobs, machineLoad(w)];
+}
+
+const MEM_WORDS = { shards: "Queue shards", services: "Services", local: "Local servers", rest: "Rest",
+                    slab: "Slab (reclaimable)", free: "Free" };
+const REST_WORDS = "Rest: memory in use in the VM outside the queue shards, services and local servers: "
+  + "the agent CLIs (on Mac 1 the dev3 container, per the owner), other containers, kernel memory and VM overhead.";
+// A machine's memory by part: the local host's as the header bar splits it (`memParts`, with its
+// bar), a remote worker's the parts its heartbeat reports (its shards, free); the others left out.
+function machineMemory(w) {
+  const h = snap.host, parts = (w.local ? [...memParts(snap), ["free", h.mem_headroom_gib]]
+    : [["shards", w.queue_priv_gib], ["free", w.mem_headroom_gib]]).filter(p => p[1] != null);
+  if (!parts.length) return null;
+  return el("div", { class: "mmem" }, el("div", { class: "faint", text: "Memory" }),
+    w.local ? el("div", { class: "bar" }, parts.filter(p => p[0] !== "free" && p[1] > 0).map(([k, v]) =>
+      el("span", { style: `width:${(100 * v / h.mem_total_gib).toFixed(2)}%;background:var(--${k})` }))) : null,
+    kv(parts.map(([k, v]) => [MEM_WORDS[k], gib(v)])),
+    parts.some(p => p[0] === "rest") ? el("div", { class: "faint", text: REST_WORDS }) : null);
+}
+
+// The machine's last hour from the web process's ring buffer (`MachineSeries`): queue CPU and
+// memory available, one point per step, right-aligned at now; less than an hour while the web
+// process has run for less (it says so).
+function machineLoad(w) {
+  const ms = snap.machine_series, t = snap.t;
+  if (!ms) return null;
+  const sr = ((ms.machines || {})[w.queue] || {})[w.name];
+  const short = ms.end_t - ms.since < ms.slots * ms.step_s;
+  const span = short ? `since the web started ${age(t - ms.since)} ago` : "last hour";
+  if (!sr || !sr.cpu.length) return el("div", { class: "mload muted", text: `Load: no samples yet (${span})` });
+  const known = a => a.filter(v => v != null);
+  const cpu = known(sr.cpu), mem = known(sr.mem);
+  const range = (a, f) => a.length ? (Math.min(...a) === Math.max(...a) ? f(a[0]) : `${f(Math.min(...a))}–${f(Math.max(...a))}`) : "–";
+  return el("div", { class: "mload" }, el("div", { class: "faint", text: `Load, ${span}` }),
+    el("div", { class: "mlrow" }, el("span", { text: "Queue CPU" }), sparkNode(sr.cpu, ms.slots, Math.max(w.cpu_budget || 0, ...cpu), "--accent"),
+      el("span", { class: "num", text: range(cpu, cores) })),
+    el("div", { class: "mlrow" }, el("span", { text: "Memory available" }), sparkNode(sr.mem, ms.slots, Math.max(...mem, 0), "--cyan"),
+      el("span", { class: "num", text: range(mem, gib) })));
+}
+
+// A small line chart of `values` (null: no sample) in `slots` places, right-aligned, scaled to `top`;
+// a run of samples is one line, a single sample a dot.
+function sparkNode(values, slots, top, color) {
+  const ns = "http://www.w3.org/2000/svg", w = 160, h = 22, svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "mspark"); svg.setAttribute("width", w); svg.setAttribute("height", h);
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`); svg.setAttribute("preserveAspectRatio", "none");
+  const x = i => ((slots - values.length + i) / Math.max(1, slots - 1)) * w, y = v => h - 1 - (v / Math.max(top, 1e-9)) * (h - 2);
+  let run = [];
+  const flush = () => {
+    if (!run.length) return;
+    const pts = run.length === 1 ? [[run[0][0] - 1, run[0][1]], [run[0][0] + 1, run[0][1]]] : run;
+    const line = document.createElementNS(ns, "polyline");
+    line.setAttribute("points", pts.map(p => p.map(c => c.toFixed(1)).join(",")).join(" "));
+    line.setAttribute("style", `fill:none;stroke:var(${color});stroke-width:1.5`);
+    svg.append(line);
+    run = [];
+  };
+  values.forEach((v, i) => { if (v == null) flush(); else run.push([x(i), y(v)]); });
+  flush();
+  return svg;
 }
 
 function renderJobs(s) {

@@ -312,10 +312,14 @@ def fmt_cores(cores: float) -> str:
 
 def _format_workers_line(workers: list[dict[str, Any]], st: Style) -> str:
     """One run per host (the local host first): running shards, the queue's measured CPU against
-    the host's CPU budget (`–` before its dispatcher measures it), memory, and its exclusive mark."""
+    the host's CPU budget (`–` before its dispatcher measures it), memory, and its exclusive mark;
+    a host whose heartbeats stopped: `offline`."""
     parts: list[str] = []
     for wk in workers:
         name = str(wk.get("name") or "")
+        if wk.get("online") is False:
+            parts.append(f"{st.paint('@' + name, 'cyan')} offline")
+            continue
         run_n = int(wk.get("running") or 0)
         cm = wk.get("cpu_meas")
         cu = ("–" if st.glyphs else "-") if cm is None else f"{float(cm):.1f}"
