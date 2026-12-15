@@ -107,7 +107,7 @@ class TestSnapshot(unittest.TestCase):
             "workers": {"moderato": {"running": 1, "cpu_meas": 3.6, "cpu_used": 1.0, "cpu_budget": 14.0}},
         })
         snap = collect(self.store, self.cfg, _sampler(_metrics(32)))
-        split, fresh = snap["jobs"]  # ranked by measured CPU
+        split, fresh = snap["jobs"]  # both running and medium: the older first
         self.assertEqual((split["id"], split["cpu_cores"], split["cpu_by_host"]),
                          ("j-split", 12.2, {"presto": 8.6, "moderato": 3.6}))
         self.assertEqual(list(split["cpu_by_host"]), ["presto", "moderato"])  # largest first

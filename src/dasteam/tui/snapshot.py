@@ -15,7 +15,7 @@ from ..msg.service import capacity_text, down_tag, format_message_headline, stal
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler
 from ..queue import blocked
 from ..queue.eventlog import shadow_log_path
-from ..queue.scheduler import LOCAL_HOST, effective_prio
+from ..queue.scheduler import LOCAL_HOST, PRIO_RANK, effective_prio
 from ..queue.model_status import panel
 from ..queue.shadow import ShadowScore
 from ..queue.train_status import StatusReader, status_path
@@ -57,6 +57,18 @@ def order_roster(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out.extend(s for s in subs if s["parent"] == t["agent_key"])
     out.extend(s for s in subs if s["parent"] not in keys)
     return out
+
+
+def job_order(job: dict[str, Any]) -> tuple[bool, int, float, str]:
+    """The order of the snapshot's jobs (the web page and `top` show them in it):
+    (not running, effective priority rank, created_at, id). Running jobs (any shard running)
+    come before waiting ones; within each, high before medium before low by `effective_prio`
+    (a high job awaiting or denied an architect's approval counts as medium), then the oldest
+    first, then the id. Nothing measured (CPU, memory) is in the key: a row moves only when a
+    job starts or stops running, its effective priority changes (an approval), or a job is
+    submitted or ends."""
+    return (not job["running"], PRIO_RANK.get(job["eff_prio"], PRIO_RANK["medium"]),
+            float(job["created_at"]), str(job["id"]))
 
 
 def _add_delivered(acc: dict[str, Any] | None, last_tick: dict[str, Any], now: float) -> dict[str, Any] | None:
@@ -245,7 +257,7 @@ def collect(
     bodies: bool = False,
     mail_as: str | None = None,
 ) -> dict[str, Any]:
-    """One snapshot. Jobs come ranked by CPU, then running shards, then age; messages oldest
+    """One snapshot. Jobs come in `job_order` (running first, then priority, then age); messages oldest
     first; `tasks` adds the open tasks and `bodies` the message bodies (cut at BODY_PREVIEW);
     `mail_as` adds `mail`: the messages that name sent or received, in any team."""
     m = sampler.sample(0.0)
@@ -303,7 +315,7 @@ def collect(
     except Exception:
         local_gib = 0.0
 
-    ranked: list[tuple[float, int, float, dict[str, Any]]] = []
+    ranked: list[dict[str, Any]] = []
     for j in jobs:
         run_s = [s for s in j["shards"] if s["state"] == "running"]
         # Measured CPU by host, largest first; a job without running shards uses none.
@@ -320,7 +332,7 @@ def collect(
             else:
                 local_run += 1
         kinds = {str(sp.get("id")): sp.get("kind") or "task" for sp in ((j.get("manifest") or {}).get("shards") or [])}
-        ranked.append((cpu_cores, len(run_s), float(j["created_at"]), {
+        ranked.append({
             **{k: v for k, v in j.items() if k != "manifest"},
             "shards": [{**{k: s.get(k) for k in SHARD_FIELDS}, "worker": _shard_worker(s),
                         "kind": kinds.get(str(s.get("instance_of") or s.get("shard_id")), "task")} for s in j["shards"]],
@@ -341,8 +353,8 @@ def collect(
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
             "waits": [{"why": r, "glyph": blocked.describe(r)[0], "words": blocked.describe(r)[1]}
                       for r in blocked.job_reasons(j["shards"])],
-        }))
-    ranked.sort(key=lambda item: (-item[0], -item[1], item[2]))
+        })
+    ranked.sort(key=job_order)
 
     # Teams that still have a member who has not left or retired: a finished team's tasks and
     # alerts stay in the store but are not shown.
@@ -363,14 +375,14 @@ def collect(
                  "disk_summary": disk.summary() if disk else None},
         "queue": {
             "name": queue_name,
-            "running": sum(j["running"] for *_, j in ranked),
-            "ready": sum(j["ready"] for *_, j in ranked),
+            "running": sum(j["running"] for j in ranked),
+            "ready": sum(j["ready"] for j in ranked),
             "mem": mem,
             "workers": workers,
             "delivered": delivered,
             "model": model,
         },
-        "jobs": [j for *_, j in ranked],
+        "jobs": ranked,
         "prs": pr_groups(watches, config.web.get("pr_links", "github")),
         "roster": [{**r, "stale_min": stale_status_minutes(r, now), "down_text": down_tag(r, config.timezone).strip() or None,
                     "capacity": capacity_text(r)}

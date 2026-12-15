@@ -97,10 +97,21 @@ tr.click { cursor: pointer; } tr.click:hover { background: var(--hover); }
 td.wrap { white-space: normal; overflow-wrap: anywhere; min-width: 200px; }
 td.r, th.r { text-align: right; }
 .prio { font-size: 11px; font-weight: 600; padding: 0 2px; border-radius: 4px; }
-table.jobs { table-layout: auto; }
+/* Fixed column widths (the colgroup renderJobs emits), so that figures changing between refreshes
+   never resize a column or move a row. Widths count characters of the figures' mono font (ch) plus
+   the cells' 10px padding: CPU up to "128.0c" and, under it, the state cell (🔨 🏃 and one wait
+   glyph at 16px, at most 20px each; further glyphs wrap); memory up to "1234G"; age up to "123.4d";
+   priority one glyph; shards the 54px bar, its gap and "p999" at 10px; who takes the rest. */
+table.jobs { table-layout: fixed; }
+table.jobs colgroup { font-family: var(--mono); }
+table.jobs col.c-cpu { width: max(calc(6ch + 10px), calc(3 * 20px + 10px)); }
+table.jobs col.c-mem { width: calc(5ch + 10px); }
+table.jobs col.c-age { width: calc(6ch + 10px); }
+table.jobs col.c-prio { width: 26px; }
+table.jobs col.c-shards { width: calc(54px + 4px + 4 * 6.1px + 10px); }
 table.jobs td { padding: 3px 5px; vertical-align: middle; }
 table.jobs tr.job td { padding-bottom: 0; }
-table.jobs td.who { width: 100%; white-space: normal; overflow-wrap: anywhere; }
+table.jobs td.who { white-space: normal; overflow-wrap: anywhere; }
 table.jobs td.wrap { min-width: 0; }
 table.jobs tr.joblabel td { padding-top: 0; padding-bottom: 4px; font-size: 11.5px; line-height: 1.3; color: var(--muted); }
 tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
@@ -109,7 +120,7 @@ tr.joblabel:hover, tr.job:hover + tr.joblabel { background: var(--hover); }
 .sbar { display: flex; width: 54px; height: 6px; background: var(--free); border-radius: 3px; overflow: hidden; }
 .sbar .done { background: var(--green); } .sbar .run { background: var(--accent); }
 .pn { font-family: var(--mono); font-size: 10px; color: var(--accent); }
-table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var(--yellow); white-space: nowrap; vertical-align: top; }
+table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var(--yellow); white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
 .jstate .run { color: var(--green); }
 .wtag { display: inline-block; font-family: var(--mono); font-size: 10.5px; color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); border-radius: 4px; padding: 0 4px; margin-left: 5px; vertical-align: baseline; white-space: nowrap; }
 .workersbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 5px 12px; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--hover) 55%, transparent); }
@@ -454,6 +465,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .wchip { font-size: 13.5px; padding: 5px 9px; line-height: 1.35; white-space: normal; }
   .wtag { font-size: 12.5px; padding: 1px 6px; margin-left: 6px; }
   table.jobs, table.jobs tbody { display: block; width: 100%; }
+  table.jobs colgroup { display: none; }
   table.jobs td { padding: 0; }
   table.jobs tr.job { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center;
     gap: 6px 10px; padding: 12px 14px 4px; }
@@ -1107,7 +1119,10 @@ function renderJobs(s) {
         el("div", { class: "muted mono", text: `${j.id} · team ${j.team}` + (cpuSplit(j) ? ` · CPU ${cpuSplit(j)}` : "") }), el("div", { class: "shards" }, shards))));
     }
   }
-  replace("jobs", el("table", { class: "jobs" }, rows));
+  // The columns' fixed widths (CSS `table.jobs col.c-*`): figures that change between refreshes
+  // never resize a column.
+  const cols = el("colgroup", {}, ["cpu", "mem", "age", "prio", "shards", "who"].map(c => el("col", { class: "c-" + c })));
+  replace("jobs", el("table", { class: "jobs" }, cols, rows));
 }
 
 // An exclusive job holds its host, above every priority: ◆ once approved (or recorded
