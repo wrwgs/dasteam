@@ -203,6 +203,44 @@ assert.ok(/\n  \.member \.fold \{ min-height: 44px;/.test(mobile.slice(0, mobile
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_backpressure_as_glyphs(self) -> None:
+        # A host's backpressure shows as its glyph from the blocked-reason table, the words in its
+        # tooltip and label, not as the reason's name ("[cpu_throttled]", "[reclaim]"); a reason
+        # outside the table keeps its name.
+        from dasteam.queue.blocked import BLOCKED
+
+        self.store.set_queue_meta("default", "last_tick", {
+            "t": time.time(),
+            "local": {"name": "presto", "running": 1, "cpu_meas": 1.0, "cpu_budget": 8.0, "backpressure": "cpu_throttled"},
+            "workers": {"moderato": {"running": 1, "cpu_meas": 1.0, "cpu_budget": 8.0, "backpressure": "reclaim"},
+                        "vivace": {"running": 0, "cpu_meas": 0.0, "cpu_budget": 8.0, "backpressure": "swap_out"}},
+        })
+        workers = collect(self.store, self.cfg, HostSampler())["queue"]["workers"]
+        self.assertEqual([(w["name"], w.get("backpressure_glyph"), w.get("backpressure_words")) for w in workers],
+                         [("presto", *BLOCKED["cpu_throttled"]), ("moderato", *BLOCKED["reclaim"]), ("vivace", None, None)])
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const workers = JSON.parse(process.argv[2]);
+const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(Infinity).filter(k => k != null)});
+const text = n => typeof n === "string" ? n : (n.attrs.text || "") + n.kids.map(text).join("");
+const chip = eval(page.match(/^const gib = .*$/m)[0] + "\n" + page.match(/^const cores = .*$/m)[0] + "\n" +
+                  page.match(/^function workerChip\(.*?^}/ms)[0] + "\nworkerChip");
+const [presto, moderato, vivace] = workers.map(chip);
+const bp = c => c.kids.find(k => k.attrs && k.attrs.class === "wbp");
+for (const [c, glyph, words] of [[presto, "◔", "CPU throttled"], [moderato, "▤", "memory reclaim"]]) {
+  assert.equal(bp(c).attrs.text, glyph);
+  assert.equal(bp(c).attrs.title, "backpressure: " + words);
+  assert.equal(bp(c).attrs["aria-label"], "backpressure: " + words);
+  assert.ok(!/throttled|reclaim/.test(text(c)), text(c));
+  assert.ok(c.attrs.title.includes("backpressure: " + words), c.attrs.title);
+}
+assert.equal(bp(vivace).attrs.text, "[swap_out]");
+"""
+        subprocess.run(["node", "-e", script, str(page), json.dumps(workers)], check=True)
+
     def test_pr_links_in_chains_and_trees(self) -> None:
         from dasteam.tui.snapshot import pr_groups
 
