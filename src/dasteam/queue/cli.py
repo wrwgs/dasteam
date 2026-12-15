@@ -995,7 +995,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     if s["required_env"]:
                         print(f"  env req:    {', '.join(s['required_env'])}")
                 return 0
-            hist = History(store.load_shard_history(queue_name=queue_name))
+            hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
             manifest, warns = bg.compile_target(
                 args.target,
                 params=_parse_kv_params(args.param),
@@ -1015,7 +1015,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "validate":
             raw, base = load_manifest_data(args.file)
-            hist = History(store.load_shard_history(queue_name=queue_name))
+            hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
             norm, warns = validate_manifest(
                 raw,
                 base_dir=base,
@@ -1038,7 +1038,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         if args.cmd == "run":
             if not bg:
                 raise UsageError("no queue.toml found (pass --file PATH)")
-            hist = History(store.load_shard_history(queue_name=queue_name))
+            hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
             raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param))
             manifest, warns = validate_manifest(
                 raw, base_dir=bg.path.parent, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
@@ -1051,7 +1051,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             )
 
         if args.cmd == "submit":
-            hist = History(store.load_shard_history(queue_name=queue_name))
+            hist = History(store.load_shard_history(queue_name=queue_name), qcfg)
             if args.manifest:
                 raw, base = load_manifest_data(args.manifest)
             else:
@@ -1340,7 +1340,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "history":
             rows = store.load_shard_history(queue_name=queue_name)
-            hist = History(rows)
+            hist = History(rows, qcfg)
             seen_keys: dict[str, str] = {}
             for r in rows:
                 if args.pattern and args.pattern.lower() not in r["key_exact"].lower():
@@ -1348,7 +1348,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 seen_keys[r["key_exact"]] = r["key_family"]
             items = []
             for ek, fk in list(seen_keys.items())[: args.limit]:
-                bound, src = hist.mem_bound_gib(ek, fk)
+                _, bound, src = hist.mem_profile_gib(ek, fk)
                 exp = hist.expected_s(ek, fk, 60.0)
                 mc = hist.mean_cores(ek, fk, 1.0)
                 items.append({"key": ek, "mem_gib": bound, "source": src, "wall_s": round(exp, 1), "cores": round(mc, 2)})
@@ -1366,7 +1366,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             try:
                 status = switch.status(now)
                 info = switch.info(now)
-                pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name)), now)
+                pred = switch.predictor(History(store.load_shard_history(queue_name=queue_name), qcfg), now)
                 rows = _running_needs(store.list_jobs(queue_name=queue_name, active_only=True, limit=200), pred, now,
                                       config.queue_local_name)
             finally:

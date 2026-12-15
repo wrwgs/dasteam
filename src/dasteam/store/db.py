@@ -39,7 +39,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 31
+SCHEMA_VERSION = 32
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -155,7 +155,9 @@ CREATE TABLE IF NOT EXISTS shard_history (
     mean_cores  REAL NOT NULL,
     wall_s      REAL NOT NULL,
     exit_code   INTEGER NOT NULL,
-    recorded_at REAL NOT NULL
+    recorded_at REAL NOT NULL,
+    typ_gib     REAL,
+    censored    INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_history_exact ON shard_history(queue_name, key_exact, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_history_family ON shard_history(queue_name, key_family, recorded_at);
@@ -676,7 +678,12 @@ class LocalStore:
         submits must be stopped before the change: the daemon; one opening the store later
         recreates the table empty through its schema script, and nothing reads it); version 31 adds the
         `shard_history_rewrites` table and the triggers that count a deletion or change of a
-        `shard_history` row into it (created by the schema script). Since version 28 nothing writes
+        `shard_history` row into it (created by the schema script); version 32 adds
+        `shard_history.typ_gib` (the typical peak admission planned the run with) and
+        `shard_history.censored` (1: the run was ended by a memory path, its peak a lower bound),
+        both null for older rows (`queue/mem_spread.py` scores only the runs with a planned typical);
+        `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
+        schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
@@ -751,6 +758,10 @@ class LocalStore:
             hcols = {r[1] for r in conn.execute("PRAGMA table_info(shard_history)").fetchall()}
             if "mean_gib" not in hcols:  # version 20
                 conn.execute("ALTER TABLE shard_history ADD COLUMN mean_gib REAL")
+            if "typ_gib" not in hcols:  # version 32
+                conn.execute("ALTER TABLE shard_history ADD COLUMN typ_gib REAL")
+            if "censored" not in hcols:  # version 32
+                conn.execute("ALTER TABLE shard_history ADD COLUMN censored INTEGER")
             hookcols = {r[1] for r in conn.execute("PRAGMA table_info(stop_hook_state)").fetchall()}
             if "gave_up_ids" not in hookcols:  # version 23
                 conn.execute("ALTER TABLE stop_hook_state ADD COLUMN gave_up_ids TEXT")
@@ -4332,18 +4343,24 @@ class LocalStore:
         exit_code: int,
         recorded_at: float | None = None,
         mean_gib: float | None = None,
+        typ_gib: float | None = None,
+        censored: bool = False,
     ) -> None:
+        """One run of a shard: its peak (`anon_gib`; for a run ended by a memory path, `censored`,
+        its size at the kill), the typical peak admission planned it with (`typ_gib`; None when
+        unknown) and its other measurements."""
         ts = recorded_at if recorded_at is not None else now_ts()
         with self._tx(write=True) as conn:
             conn.execute(
                 """
                 INSERT INTO shard_history(
                     queue_name, key_exact, key_family, anon_gib, mean_cores, wall_s, exit_code, recorded_at,
-                    mean_gib
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mean_gib, typ_gib, censored
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts,
-                 None if mean_gib is None else float(mean_gib)),
+                 None if mean_gib is None else float(mean_gib), None if typ_gib is None else float(typ_gib),
+                 1 if censored else 0),
             )
 
     def load_shard_history(

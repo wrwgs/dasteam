@@ -4,7 +4,10 @@ A queue's `predictor` setting picks the implementation: `default` answers from t
 history exactly as the scheduler estimates today (`History`), `model` from the learned model's
 weights file (`model_weights`), with the default applying while there are no valid weights;
 the model's high estimates calibrated by the margins of the queue's one `Calibrator`
-(`calibration.py`), the same the shadow applies. `plan()` plans with the predictor's `plan_estimate` (`PlanEstimate`),
+(`calibration.py`), the same the shadow applies, except the high peak: with either predictor the
+reservation of a shard's peak is its command's spread on its typical peak
+(`History.mem_reservation_gib`, `mem_spread.py`), the calibrated high peak only while the history has
+no spread. `plan()` plans with the predictor's `plan_estimate` (`PlanEstimate`),
 per shard and worker; `PredictorSwitch.plan_predictor` gives the one a tick plans on.
 
 Stdlib only: the core never imports the trainer or PyTorch.
@@ -12,6 +15,7 @@ Stdlib only: the core never imports the trainer or PyTorch.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -134,7 +138,12 @@ class ModelPredictor:
             [(q.tokens, q.spec.get("profile") or None, q.elapsed_s, default_estimate(self.history, q.spec),
               input_size(q.spec.get("inputs_size"))) for q in shards], machine)
         margins = self.calibrator.margins(self.now)
-        return [ShardNeed(*calibrated(r, margins)) for r in rows]
+        out = []
+        for q, r in zip(shards, rows):
+            need = ShardNeed(*calibrated(r, margins))
+            reserved = self.history.shard_reservation_gib(dict(q.spec), max(0.25, need.peak_gib))
+            out.append(need if reserved is None else dataclasses.replace(need, peak_hi_gib=reserved))
+        return out
 
     def roll(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
              neighbours: Sequence[Sequence[str]], default: Sequence[float] | None = None) -> tuple[float, ...]:
@@ -147,9 +156,9 @@ class ModelPredictor:
                                  input_size(spec.get("inputs_size")))
 
     def from_roll(self, raw: Sequence[float], spec: Mapping[str, Any]) -> PlanEstimate:
-        """The plan estimate from a raw roll: calibrated by the margins at `now`
-        (`model_plan_estimate`)."""
-        return model_plan_estimate(calibrated(raw, self.calibrator.margins(self.now)), raw, dict(spec))
+        """The plan estimate from a raw roll: calibrated by the margins at `now`, the reservation
+        from the command's spread in the history (`model_plan_estimate`)."""
+        return model_plan_estimate(calibrated(raw, self.calibrator.margins(self.now)), raw, dict(spec), self.history)
 
     def plan_estimate(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,
                       neighbours: Sequence[Sequence[str]], now: float) -> PlanEstimate:
