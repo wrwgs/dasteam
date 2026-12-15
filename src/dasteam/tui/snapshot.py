@@ -6,6 +6,7 @@ it to the browser. Neither gathers anything itself, so the two cannot drift apar
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import asdict
 from typing import Any
 
@@ -19,6 +20,7 @@ from ..queue.scheduler import LOCAL_HOST, PRIO_RANK, effective_prio
 from ..queue.model_status import panel
 from ..queue.shadow import ShadowScore
 from ..queue.train_status import StatusReader, status_path
+from ..queue.worker import WORKER_STALE_S
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import fmt_ts, now_ts
@@ -236,6 +238,175 @@ def _backpressure_glyph(host: dict[str, Any]) -> dict[str, Any]:
     return host
 
 
+# A remote worker whose heartbeats stopped keeps its chip (marked offline) this long after its last
+# one, so its card still opens; the load series of the cards cover the same hour.
+OFFLINE_SHOWN_S = 3600.0
+# What an offline machine's card keeps: what does not change between heartbeats. Its last live
+# values (CPU, memory, shards, backpressure) would read as current, so they go.
+OFFLINE_KEYS = ("name", "queue", "local", "host", "accepts", "containment", "cores_effective", "capabilities")
+
+
+def worker_states(store: LocalStore | RemoteStore, queue_name: str) -> dict[str, tuple[dict[str, Any], float]]:
+    """Each remote worker's last heartbeat (`worker:<name>:state`) with the time it was written."""
+    out: dict[str, tuple[dict[str, Any], float]] = {}
+    for row in store.list_queue_meta(queue_name, prefix="worker:"):
+        parts = str(row.get("key") or "").split(":")
+        val = row.get("value")
+        if len(parts) == 3 and parts[2] == "state" and isinstance(val, dict):
+            out[parts[1]] = (val, float(row.get("updated_at") or val.get("t") or 0.0))
+    return out
+
+
+def _offline(entry: dict[str, Any], seen_t: float | None) -> dict[str, Any]:
+    return {**{k: entry[k] for k in OFFLINE_KEYS if entry.get(k) is not None}, "online": False, "seen_t": seen_t}
+
+
+def local_machine(lt: dict[str, Any], queue_name: str, now: float) -> dict[str, Any] | None:
+    """The local host's chip and card data: the dispatcher's summary of it (`last_tick.local`),
+    with the tick's time as its heartbeat. A dispatcher silent for longer than a worker may be
+    (`WORKER_STALE_S`) leaves it offline."""
+    local = lt.get("local")
+    if not isinstance(local, dict) or not local.get("name"):
+        return None
+    entry = _backpressure_glyph({**local, "name": str(local["name"]), "queue": queue_name, "local": True})
+    seen_t = float(lt["t"]) if lt.get("t") is not None else None
+    if seen_t is not None and now - seen_t > WORKER_STALE_S:
+        return _offline(entry, seen_t)
+    return {**entry, "online": True, "seen_t": seen_t}
+
+
+def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], float]], queue_name: str,
+                    now: float) -> list[dict[str, Any]]:
+    """The remote workers' chip and card data, by name: the dispatcher's summary of each worker it
+    counts online (`last_tick.workers`) with what the worker's own last heartbeat (`states`) adds:
+    its host name, cores, swap, throttling, the capabilities it lacks and why, and the heartbeat's
+    time. A worker whose heartbeat is older than `WORKER_STALE_S`, or that the dispatcher does
+    not list, is offline (`_offline`); it is left out `OFFLINE_SHOWN_S` after its last heartbeat,
+    and one the dispatcher does not list yet (a fresh heartbeat) waits for its next tick."""
+    out: list[dict[str, Any]] = []
+    listed = {str(k): v for k, v in (lt.get("workers") or {}).items() if isinstance(v, dict)}
+    for name in sorted(set(listed) | set(states)):
+        state, seen_t = states.get(name, ({}, None))
+        stale = seen_t is not None and now - seen_t > WORKER_STALE_S
+        entry: dict[str, Any] = {"name": name, "queue": queue_name, **listed.get(name, {}), "local": False}
+        for k in ("host", "cores_effective", "swap_out_mib_s", "throttled_cores"):
+            if state.get(k) is not None:
+                entry[k] = state[k]
+        for k in ("accepts", "containment"):
+            if entry.get(k) is None and state.get(k) is not None:
+                entry[k] = state[k]
+        caps = state.get("capabilities")
+        if name in listed and not stale:
+            if isinstance(entry.get("capabilities"), list) and isinstance(caps, dict) and caps.get("absent"):
+                entry["capabilities_absent"] = {str(k): str(v) for k, v in sorted(caps["absent"].items())}
+            out.append({**_backpressure_glyph(entry), "online": True, "seen_t": seen_t})
+        elif seen_t is not None and now - seen_t <= OFFLINE_SHOWN_S and (stale or name in listed):
+            if entry.get("capabilities") is None and isinstance(caps, dict):
+                entry["capabilities"] = sorted(str(c) for c in caps.get("has") or [])
+            out.append(_offline(entry, seen_t))
+    return out
+
+
+def machine_jobs(machines: list[dict[str, Any]], jobs: list[dict[str, Any]],
+                 states: dict[str, dict[str, tuple[dict[str, Any], float]]]) -> None:
+    """Add to each online machine the jobs running on it (`jobs`, in the snapshot's job order):
+    id, label, shards there, measured cores there (`cpu_by_host`, as the job rows) and memory.
+    A remote worker's memory is its units' (its heartbeat, `states`); the local host's is the
+    job's memory less its units on online remote workers. O(machines x jobs + units)."""
+    remote_mem: dict[tuple[str, str], float] = {}  # (job, worker) -> GiB
+    remote_job_mem: dict[str, float] = {}  # job -> GiB on all remote workers
+    for m in machines:
+        if m.get("online") and not m["local"]:
+            state = states.get(m["queue"], {}).get(m["name"], ({}, None))[0]
+            for u in (state.get("units") or {}).values():
+                if isinstance(u, dict) and u.get("alive", True) and u.get("job_id"):
+                    jid, g = str(u["job_id"]), float(u.get("mem_gib") or 0.0)
+                    remote_mem[(jid, m["name"])] = remote_mem.get((jid, m["name"]), 0.0) + g
+                    remote_job_mem[jid] = remote_job_mem.get(jid, 0.0) + g
+    for m in machines:
+        if not m.get("online"):
+            continue
+        rows = []
+        for j in jobs:
+            if str(j.get("queue_name") or "default") != m["queue"]:
+                continue
+            if m["local"]:
+                n = int(j.get("local_running") or 0)
+                mem = max(0.0, float(j.get("mem_gib") or 0.0) - remote_job_mem.get(j["id"], 0.0)) if n else None
+            else:
+                n = int((j.get("workers") or {}).get(m["name"], 0))
+                mem = remote_mem.get((j["id"], m["name"])) if n else None
+            if n:
+                rows.append({"id": j["id"], "label": j.get("label"), "shards": n,
+                             "cores": (j.get("cpu_by_host") or {}).get(m["name"]), "mem_gib": mem})
+        m["jobs"] = rows
+
+
+class MachineSeries:
+    """The last hour of each machine's queue CPU (`cpu_meas`) and memory available, for the
+    machine cards: a bounded ring buffer in the web process. A point is the mean of the snapshot
+    samples in one step of `STEP_S` seconds; a machine keeps at most `SLOTS` points (an hour), and
+    one without a sample for that long is dropped. Per snapshot the work is O(machines); when a
+    step ends, the published series is rebuilt, O(machines x SLOTS), and it holds the same.
+    Only ended steps are published, so the series changes once per step (the page receives a
+    changed section only). Lost when the web process restarts: `since` says from when it holds."""
+
+    STEP_S = 30.0
+    SLOTS = 120
+
+    def __init__(self, since: float) -> None:
+        self.since = since
+        self._open: dict[tuple[str, str], list[float]] = {}  # (queue, name) -> [step, cpu sum, n, mem sum, n]
+        self._ring: dict[tuple[str, str], deque[tuple[int, float | None, float | None]]] = {}
+        self._out: dict[str, Any] = self._publish(int(since // self.STEP_S))
+
+    def add(self, now: float, machines: list[dict[str, Any]]) -> dict[str, Any]:
+        """Take one snapshot's samples of the online machines; the series as published."""
+        step = int(now // self.STEP_S)
+        for m in machines:
+            if not m.get("online"):
+                continue
+            acc = self._open.setdefault((str(m["queue"]), str(m["name"])), [step, 0.0, 0, 0.0, 0])
+            if acc[0] != step:
+                self._close(acc, (str(m["queue"]), str(m["name"])))
+                acc[:] = [step, 0.0, 0, 0.0, 0]
+            for i, k in ((1, "cpu_meas"), (3, "mem_avail_gib")):
+                if m.get(k) is not None:
+                    acc[i] += float(m[k])
+                    acc[i + 1] += 1
+        ended = [key for key, acc in self._open.items() if acc[0] != step]
+        for key in ended:
+            self._close(self._open.pop(key), key)
+        if ended or step != self._out["step"]:
+            self._out = self._publish(step)
+        return self._out
+
+    def _close(self, acc: list[float], key: tuple[str, str]) -> None:
+        ring = self._ring.setdefault(key, deque(maxlen=self.SLOTS))
+        ring.append((int(acc[0]), acc[1] / acc[2] if acc[2] else None, acc[3] / acc[4] if acc[4] else None))
+
+    def _publish(self, step: int) -> dict[str, Any]:
+        """The ended steps of the last hour, oldest first, by queue and machine: `cpu` and `mem`
+        from a machine's first kept step to the last ended one (`end_t`), None where it had no
+        sample; at most `SLOTS` each."""
+        first = step - self.SLOTS
+        machines: dict[str, dict[str, Any]] = {}
+        for key in list(self._ring):
+            ring = self._ring[key]
+            kept = [p for p in ring if p[0] >= first]
+            if not kept:
+                del self._ring[key]
+                continue
+            at = {p[0]: p for p in kept}
+            steps = range(kept[0][0], step)
+            machines.setdefault(key[0], {})[key[1]] = {
+                "cpu": [None if s not in at or at[s][1] is None else round(at[s][1], 2) for s in steps],
+                "mem": [None if s not in at or at[s][2] is None else round(at[s][2], 2) for s in steps],
+            }
+        return {"step": step, "step_s": self.STEP_S, "slots": self.SLOTS, "end_t": step * self.STEP_S,
+                "since": self.since, "machines": machines}
+
+
 def shape_messages(msgs: list[dict[str, Any]], config: DasteamConfig, *, bodies: bool) -> list[dict[str, Any]]:
     """Messages as the dashboard shows them: a headline and local time, the body cut at BODY_PREVIEW."""
     out_list = []
@@ -287,6 +458,7 @@ def collect(
     services_gib = 0.0
     local_shards_gib: float | None = None
     workers: list[dict[str, Any]] = []
+    states: dict[str, dict[str, tuple[dict[str, Any], float]]] = {}  # queue -> worker -> last heartbeat
     delivered: dict[str, Any] | None = None
     model: dict[str, Any] | None = None
     qnames = {str(j.get("queue") or "default") for j in jobs}
@@ -303,13 +475,12 @@ def collect(
             if "local_shards_mem_gib" in lt:
                 local_shards_gib = (local_shards_gib or 0.0) + float(lt["local_shards_mem_gib"])
             services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
-            local = lt.get("local")
-            if isinstance(local, dict) and local.get("name"):
-                local_names[qn] = str(local["name"])
-                workers.append(_backpressure_glyph({**local, "name": str(local["name"]), "queue": qn, "local": True}))
-            for wname, wst in sorted((lt.get("workers") or {}).items()):
-                if isinstance(wst, dict):
-                    workers.append(_backpressure_glyph({"name": str(wname), "queue": qn, **wst, "local": False}))
+            local = local_machine(lt, qn, now)
+            if local is not None:
+                local_names[qn] = local["name"]
+                workers.append(local)
+            states[qn] = worker_states(store, qn)
+            workers.extend(remote_machines(lt, states[qn], qn, now))
             delivered = _add_delivered(delivered, lt, now)
             if qn == (queue_name or "default") and isinstance(lt.get("model"), dict):
                 model = dict(lt["model"])
@@ -365,6 +536,7 @@ def collect(
                       for r in blocked.job_reasons(j["shards"])],
         })
     ranked.sort(key=job_order)
+    machine_jobs(workers, ranked, states)
 
     # Teams that still have a member who has not left or retired: a finished team's tasks and
     # alerts stay in the store but are not shown.

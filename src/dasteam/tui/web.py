@@ -30,7 +30,7 @@ from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import Conflict, NotFound, StoreBusy, UsageError, fmt_ts, owner_name, validate_agent
-from .snapshot import collect, parse_pr_links
+from .snapshot import MachineSeries, collect, parse_pr_links
 
 PING_S = 15.0
 SEND_MAX = 65536  # bytes of mail the page may send at once
@@ -175,6 +175,7 @@ class Dashboard:
         self.stop = threading.Event()
         self.wake = threading.Event()  # refresh after a write, or stop
         self.token = secrets.token_urlsafe(24)  # the page's proof for writes; see the module doc
+        self.series = MachineSeries(time.time())  # the machine cards' last hour, since this process started
 
     def _config_mtime(self) -> float | None:
         try:
@@ -206,6 +207,8 @@ class Dashboard:
             snap = collect(self.store, self.config, self.sampler, queue_name=self.queue_name, job_limit=500,
                            alert_limit=200, msg_limit=self.msg_limit, tasks=True, bodies=True,
                            mail_as=self.ui["as"])
+            # Its own section: it changes once per step, so an open page receives it only then.
+            snap["machine_series"] = self.series.add(snap["t"], snap["queue"]["workers"])
             snap["timezone"] = self.config.timezone
             snap["ui"] = {**self.ui, "errors": self.ui_errors}
             snap["clock"] = fmt_ts(snap["t"], self.config.timezone, include_date=False)

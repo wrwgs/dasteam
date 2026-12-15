@@ -308,6 +308,30 @@ class TestRemoteShardCpu(_QueueCase):
         finally:
             self.disp._release_lock()
 
+    def test_machine_cards_from_a_real_tick(self) -> None:
+        # The machine cards' data from a real dispatcher and worker: each host's CPU limit and swap
+        # (the local host's from the dispatcher's tick, the worker's from its heartbeat), the
+        # heartbeat's time, and the job running on the worker with its memory there.
+        self.worker.tick()
+        self.submit("j")
+        self.disp._acquire_lock()
+        try:
+            self.disp.tick()  # dispatches the shard to the worker
+            self.worker.tick()  # starts it
+            tick = self.tick()
+            self.assertEqual((tick["local"]["cores_effective"], tick["local"]["swap_out_mib_s"]), (8.0, 0.0))
+            presto, moderato = collect(self.store, self.cfg, self.disp.sampler, queue_name="q")["queue"]["workers"]
+            self.assertEqual((presto["name"], presto["online"], presto["seen_t"], presto["cores_effective"], presto["jobs"]),
+                             ("presto", True, tick["t"], 8.0, []))
+            self.assertEqual((moderato["name"], moderato["online"], moderato["host"], moderato["cores_effective"],
+                              moderato["swap_out_mib_s"]), ("moderato", True, socket.gethostname(), 16.0, 0.0))
+            [unit] = self.units().values()
+            self.assertEqual(moderato["jobs"], [{"id": "j", "label": "j", "shards": 1, "cores": 0.0, "mem_gib": unit["mem_gib"]}])
+            self.cancel("j", worker=self.worker)
+            self.finish(self.worker)
+        finally:
+            self.disp._release_lock()
+
 
 if __name__ == "__main__":
     unittest.main()
