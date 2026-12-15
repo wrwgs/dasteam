@@ -11,6 +11,7 @@ import stat
 import tempfile
 import tomllib
 from collections import deque
+from collections.abc import Collection
 from pathlib import Path
 from typing import Any
 
@@ -446,6 +447,19 @@ def after_missing(sid: str, label: str) -> str:
             "or after = [] if it needs none")
 
 
+def unknown_capabilities(sid: str, unknown: list[str], defined: Collection[str]) -> str:
+    """The refusal of a shard requiring a name the dispatcher's `[capabilities]` does not define."""
+    names = ", ".join(unknown)
+    known = ", ".join(sorted(defined)) if defined else "none"
+    return (f"shard {sid!r} requires {names}: not a capability the dispatcher defines "
+            f"(defined: {known})")
+
+
+def job_requires(shards: list[dict[str, Any]]) -> frozenset[str]:
+    """The capabilities a job requires: every name its shards require (they run on one host)."""
+    return frozenset(n for s in shards for n in s.get("requires") or ())
+
+
 def no_build_job(shards: list[dict[str, Any]]) -> bool:
     """Whether a job names no build shard: on a remote worker it runs in the shared workspace,
     with no host tree to build."""
@@ -470,6 +484,7 @@ def single_shard_manifest(
     env: dict[str, str] | None = None,
     label: str = "",
     after: list[str] | None = None,
+    requires: list[str] | None = None,
 ) -> dict[str, Any]:
     cwd_p = Path(cwd).expanduser().resolve()
     if no_writes:
@@ -508,6 +523,8 @@ def single_shard_manifest(
         shard["env"] = dict(env)
     if after is not None:
         shard["after"] = list(after)
+    if requires:
+        shard["requires"] = list(requires)
 
     return {
         "version": 1,
@@ -558,6 +575,7 @@ def validate_manifest(
     check_paths: bool = True,
     history_lookup: Any = None,
     label: str | None = None,
+    capabilities: Collection[str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Validate & normalize a Job Manifest into canonical JSON.
 
@@ -566,6 +584,12 @@ def validate_manifest(
     naming the shard and the job: `label`, else the manifest's). The normalized form gives every
     shard its `after` list, so planning reads a missing key on a build shard as []. Cost: one key
     lookup per shard.
+
+    A shard may state `requires`: the names of the installed software it needs (capabilities,
+    `queue/capabilities.py`); its job is placed only on a host that has every name its shards
+    require. With `capabilities` (the names the dispatcher's config defines) a name not among
+    them is refused, naming the defined ones. The normalized shard keeps `requires` (sorted,
+    each name once) only when it names one, so a shard without it is stored as before.
 
     Returns (normalized_manifest, warnings). Raises UsageError on invalid schema/DAG/rules.
     """
@@ -641,6 +665,14 @@ def validate_manifest(
         after = list(merged.get("after") or [])
         if not all(isinstance(a, str) for a in after):
             raise UsageError(f"shard {sid}: 'after' must be list[str]")
+        requires_raw = merged.get("requires") or []
+        if not isinstance(requires_raw, list) or not all(isinstance(n, str) and n.strip() for n in requires_raw):
+            raise UsageError(f"shard {sid}: 'requires' must be a list of capability names")
+        requires = sorted({n.strip() for n in requires_raw})
+        if capabilities is not None:
+            unknown = sorted(n for n in requires if n not in capabilities)
+            if unknown:
+                raise UsageError(unknown_capabilities(sid, unknown, capabilities))
 
         has_outputs_key = "outputs" in merged
         raw_outputs = merged.get("outputs")
@@ -787,6 +819,8 @@ def validate_manifest(
             "key_exact": key_exact,
             "key_family": key_family,
         }
+        if requires:
+            shards_by_id[sid]["requires"] = requires
         ordered_ids.append(sid)
 
     # DAG check via Kahn's topological sort

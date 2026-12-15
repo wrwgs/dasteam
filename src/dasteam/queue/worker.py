@@ -32,6 +32,7 @@ from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
 from . import cache_prune, mirror
+from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, reclaim_thrashing
 
@@ -203,6 +204,10 @@ class QueueWorker:
         self._stop = False
         self._wake = threading.Event()
         self._sse_thread: threading.Thread | None = None
+        # Capabilities (`capabilities.py`): the dispatcher's probes, from its command (never this
+        # host's config), run once on the prober's thread when this worker first sees them, and
+        # again only when they change; their result is published in the state (`capabilities`).
+        self._prober = Prober()
 
     def _acquire_lock(self) -> None:
         lock_p = self.work_home / f"worker-{self.queue_name}-{self.name}.lock"
@@ -567,6 +572,10 @@ class QueueWorker:
             self._done_tokens.add(tok)
         for rid in cmd.get("ack_limits") or []:
             self._limits_restored.pop(str(rid), None)
+        probes = cmd.get("capabilities")
+        probes = {str(k): str(v) for k, v in probes.items()} if isinstance(probes, dict) else None
+        if probes:
+            self._prober.start(probes)
 
         kill_tokens = set(cmd.get("kill") or [])
         for tok in kill_tokens:
@@ -882,6 +891,12 @@ class QueueWorker:
         if self.host_trees is not None:
             state["host_trees"] = str(self.host_trees)
             state["trees"] = self._tree_snapshots()
+        if probes == {}:  # the dispatcher defines no capabilities
+            state["capabilities"] = {"probes": {}, "has": [], "absent": {}}
+        elif probes:
+            probed = self._prober.result()
+            if probed is not None:  # absent while the probes run: the empty set
+                state["capabilities"] = probed.to_dict()
         self.store.set_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name), value=state)
         return state
 

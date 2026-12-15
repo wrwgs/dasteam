@@ -24,6 +24,9 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "preempted": ("↯", "preempted"),
 }
 POOL = ("⊘", "pool")  # pool:<name>, pool:exclusive
+# needs:<names> (no online host has them), needs-all:<names> (no online host has them all):
+# the job requires capabilities (`queue.capabilities.needs_reason`).
+NEEDS = "⚙"
 
 
 def describe(reason: str) -> tuple[str, str]:
@@ -32,6 +35,12 @@ def describe(reason: str) -> tuple[str, str]:
         return BLOCKED[reason]
     if reason.startswith("pool:"):
         return POOL[0], f"{POOL[1]} {reason[5:]}"
+    if reason.startswith("needs:"):
+        names = reason[len("needs:"):].split(",")
+        return NEEDS, f"needs {', '.join(names)}: no online host has {'it' if len(names) == 1 else 'them'}"
+    if reason.startswith("needs-all:"):
+        names = reason[len("needs-all:"):].split(",")
+        return NEEDS, f"needs {', '.join(names)}: no online host has them all"
     return "·", reason
 
 
