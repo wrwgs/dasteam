@@ -160,7 +160,7 @@ class TestDispatcherDelivers(unittest.TestCase):
         qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, delivered_window_s=window_s)
         cfg.queues["testq"] = qcfg
         shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.3)"],
-                 "cores": 1, "expected_s": 2.0}
+                 "cores": 1, "expected_s": 2.0, "after": []}
         m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
         spec = m["shards"][0]
         store = LocalStore(cfg)

@@ -147,7 +147,7 @@ class TestShadowLog(unittest.TestCase):
                 path.write_bytes(bytes(raw))
         if shards is None:
             shards = [{"id": f"s{i}", "kind": "task", "cmd": [sys.executable, "-c", f"import time; time.sleep(1.{i})"],
-                       "cores": 1, "expected_s": 2.0} for i in range(2)]
+                       "cores": 1, "expected_s": 2.0, "after": []} for i in range(2)]
         m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": shards}, queue_cfg=qcfg)
         size_inputs(m)  # as `queue submit` does
         store = LocalStore(cfg)
@@ -218,7 +218,7 @@ class TestShadowLog(unittest.TestCase):
         # estimate, and the stored run carries it for training
         sleep = [sys.executable, "-c", "import time; time.sleep(1.2)"]
         spec = {"kind": "task", "cmd": sleep, "cores": 1, "expected_s": 9.0}
-        shards = [{"id": "a", **spec}, {"id": "b", **spec}, {"id": "c", **spec, "after": ["a"]},
+        shards = [{"id": "a", **spec, "after": []}, {"id": "b", **spec, "after": []}, {"id": "c", **spec, "after": ["a"]},
                   {"id": "d", **spec, "after": ["c"]}]
         with tempfile.TemporaryDirectory() as td:
             home, lines, m, err = self.run_two(td, shadow=True, weights=True, shards=shards)
@@ -264,9 +264,9 @@ class TestShadowLog(unittest.TestCase):
             (data / "a.bin").write_bytes(b"a" * (3 << 20))
             (data / "b.bin").write_bytes(b"b" * 1000)
             shards = [{"id": "s0", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.0)"],
-                       "cores": 1, "expected_s": 2.0, "inputs": [str(data / "a.bin"), str(data / "b.bin")]},
+                       "cores": 1, "expected_s": 2.0, "inputs": [str(data / "a.bin"), str(data / "b.bin")], "after": []},
                       {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.1)"],
-                       "cores": 1, "expected_s": 2.0}]
+                       "cores": 1, "expected_s": 2.0, "after": []}]
             home, lines, m, err = self.run_two(td, shadow=True, weights=True, shards=shards)
             self.assertNotIn("failed", err)
             specs = {s["id"]: s for s in m["shards"]}

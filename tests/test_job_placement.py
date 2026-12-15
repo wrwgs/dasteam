@@ -4,7 +4,7 @@ host of its earliest predicted finish (when the host has room for its first shar
 predicted remaining time of the work there, plus its predicted duration there; a tie goes to the
 dispatcher host), and all its shards run there; until then it waits unbound and is weighed again
 each tick. A job with a build outside the workspace or an exclusive shard is bound home; a
-test-only job may go to the worker (in the shared workspace) unless `test_only_home`; the binding
+job that names no build may go to the worker (in the shared workspace); the binding
 survives a dispatcher restart; a job whose worker is lost moves home, its done builds run again
 there and its done tasks stay done."""
 
@@ -254,24 +254,12 @@ class TestPlacement(_Case):
         job = self.ticks("j")
         self.assertEqual((job["host"], self.worker.started), (LOCAL_HOST, []))
 
-    def test_a_test_only_job_may_go_to_the_worker_in_the_shared_workspace(self) -> None:
-        self.submit("j", TEST_ONLY_JOB)
+    def test_a_job_that_names_no_build_may_go_to_the_worker_in_the_shared_workspace(self) -> None:
+        self.submit("j", NO_BUILD_JOB)
         job = self.ticks("j")
         self.assertEqual((job["state"], job["host"], sorted(self.worker.started)), ("done", "mac2", ["t1", "t2"]))
         self.assertEqual({r["tree"] for r in self.rows(job).values()}, {"home"})
         self.assertNotIn("tree", self.worker.runs[0])
-
-    def test_with_test_only_home_a_test_only_job_is_placed_home(self) -> None:
-        """A job with a build is not affected: it goes to mac2 as before."""
-        self.disp._release_lock()
-        self.cfg.queues[QUEUE].test_only_home = True
-        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
-        self.submit("j", TEST_ONLY_JOB)
-        job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
-        self.submit("k", BUILD_JOB)
-        job = self.ticks("k")
-        self.assertEqual((job["state"], job["host"], sorted(self.worker.started)), ("done", "mac2", ["B", "T1", "T2"]))
 
     def test_the_binding_survives_a_dispatcher_restart(self) -> None:
         self.worker.script = {"B": [(1, {})], "T1": [(0, None)], "T2": [(0, None)]}
@@ -304,8 +292,8 @@ class TestPlacement(_Case):
         self.assertEqual(sorted(self.worker.started), ["B", "T1", "T2"])
 
 
-TEST_ONLY_JOB = [{"id": "t1", "cmd": PASS, "cores": 1, "expected_s": 30},
-                 {"id": "t2", "cmd": PASS, "cores": 1, "expected_s": 30}]
+NO_BUILD_JOB = [{"id": "t1", "cmd": PASS, "cores": 1, "expected_s": 30, "after": []},
+                {"id": "t2", "cmd": PASS, "cores": 1, "expected_s": 30, "after": []}]
 
 
 def _pspec(sid: str, after: list[str] | None = None) -> dict:
@@ -468,7 +456,7 @@ class _Blocked(_Case):
     def filler(self, cores: int, worker_ticks: int = 3) -> None:
         """F runs on mac2 for `worker_ticks` of its ticks."""
         self.worker.script["F"] = [(worker_ticks, {})]
-        self.submit("f", [{"id": "F", "cmd": PASS, "cores": cores, "expected_s": 30}], cores_budget=16)
+        self.submit("f", [{"after": [], "id": "F", "cmd": PASS, "cores": cores, "expected_s": 30}], cores_budget=16)
         self.rounds(1)
         f = self.store.get_job("f")
         self.assertEqual((f["host"], self.rows(f)["F"]["state"]), ("mac2", "running"))
@@ -491,7 +479,7 @@ class TestBacklogSpreads(_Blocked):
         self.filler(8)
         jobs = [f"j{k}" for k in range(4)]
         for k, jid in enumerate(jobs):
-            self.submit(jid, [{"id": f"X{k}", "cmd": PASS, "cores": 4, "expected_s": 60}], cores_budget=16)
+            self.submit(jid, [{"after": [], "id": f"X{k}", "cmd": PASS, "cores": 4, "expected_s": 60}], cores_budget=16)
         self.rounds(1)
         for k, jid in enumerate(jobs):
             self.unbound_waiting(jid, f"X{k}")
@@ -507,7 +495,7 @@ class TestBacklogSpreads(_Blocked):
         as admission admits any need on an empty host."""
         self.blocker(2, 600)
         self.filler(8)
-        self.submit("j", [{"id": "X", "cmd": PASS, "cores": 12, "expected_s": 60}], cores_budget=16)
+        self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 12, "expected_s": 60}], cores_budget=16)
         self.rounds(1)
         self.unbound_waiting("j", "X")
         self.until(lambda: self.store.get_job("j")["state"] == "done")
@@ -519,7 +507,7 @@ class TestBacklogSpreads(_Blocked):
         bound home, where it runs once L has ended, and was never bound to mac2 (no `job_moved`)."""
         self.blocker(2, 600)
         self.filler(8)
-        self.submit("j", [{"id": "X", "cmd": PASS, "cores": 2, "expected_s": 60}], cores_budget=16)
+        self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 2, "expected_s": 60}], cores_budget=16)
         self.rounds(1)
         self.unbound_waiting("j", "X")
         with self.store._tx(write=True) as conn:
@@ -545,7 +533,7 @@ class TestBoundWork(_Blocked):
         tasks = [{"id": f"T{i}", "cmd": PASS, "after": ["L"], "cores": 1, "expected_s": 30} for i in range(80)]
         self.blocker(1, 30, tasks)
         self.filler(8)
-        self.submit("j", [{"id": "X", "cmd": PASS, "cores": 2, "expected_s": 60}], cores_budget=16)
+        self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 2, "expected_s": 60}], cores_budget=16)
         self.rounds(1)
         self.unbound_waiting("j", "X")
         self.until(lambda: self.store.get_job("j")["state"] == "done")
@@ -566,7 +554,7 @@ class TestSoonerThoughSlower(_Blocked):
     def test_the_slower_host_that_finishes_sooner_takes_the_job(self) -> None:
         self.blocker(1, 600)
         self.filler(6)
-        self.submit("j", [{"id": "X", "cmd": PASS, "cores": 4, "expected_s": 100}], cores_budget=16)
+        self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 4, "expected_s": 100}], cores_budget=16)
         self.rounds(1)
         self.unbound_waiting("j", "X")
         self.until(lambda: self.store.get_job("j")["state"] == "done")
@@ -587,7 +575,7 @@ class TestFastHostFreesSoon(_Blocked):
 
     def test_the_fast_host_wins_when_it_frees_soon(self) -> None:
         self.blocker(4, 120)
-        self.submit("j", [{"id": "X", "cmd": PASS, "cores": 2, "expected_s": 100}], cores_budget=16)
+        self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 2, "expected_s": 100}], cores_budget=16)
         self.rounds(3)
         self.unbound_waiting("j", "X")
         self.release()
@@ -599,7 +587,7 @@ class TestFastHostFreesSoon(_Blocked):
         log (60 s), not from the default's (120 s, which would make mac2 finish sooner): X still
         waits for this host."""
         self.blocker(4, 120)
-        self.submit("j", [{"id": "X", "cmd": PASS, "cores": 2, "expected_s": 100}], cores_budget=16)
+        self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 2, "expected_s": 100}], cores_budget=16)
         self.rounds(1)
         self.unbound_waiting("j", "X")
         runners = list(self.disp._runner_procs)  # L's runner: waited for below

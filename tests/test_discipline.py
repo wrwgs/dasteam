@@ -144,7 +144,7 @@ class TestDiscipline(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(io.StringIO()), \
                     in_session("h-sid"):
-                rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--cwd", str(self.home),
+                rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.home),
                                 "--json", *extra, "--", "true"])
             self.assertEqual(rc, 0, out.getvalue())
             jobs = self.store.list_jobs(active_only=False, limit=50)
@@ -962,7 +962,7 @@ class TestDiscipline(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(io.StringIO()), \
                 in_session("h-sid"):
-            rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--cwd", str(self.home),
+            rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.home),
                             "--json", *extra, "--", "true"])
         self.assertEqual(rc, 0, out.getvalue())
         return json.loads(out.getvalue())

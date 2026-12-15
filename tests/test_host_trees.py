@@ -213,7 +213,7 @@ class TestPlacementFields(TempDirCase):
 class TestSchema(TempDirCase):
     def upgraded(self, version: int) -> None:
         """A store at `version` (27: without `jobs.host`; 28: with the placement estimates)
-        migrates to 29: `jobs.host`, and neither `jobs.placed_core_s` nor `shards.start_core_s`."""
+        migrates to 30: `jobs.host`, and neither `jobs.placed_core_s` nor `shards.start_core_s`."""
         cfg = load_config(home=self.tmp / f"home{version}")
         LocalStore(cfg).close()
         conn = sqlite3.connect(cfg.db_path)
@@ -227,7 +227,7 @@ class TestSchema(TempDirCase):
         conn.close()
         store = LocalStore(cfg)  # migrates
         try:
-            self.assertEqual((SCHEMA_VERSION, store.query_sql("PRAGMA user_version")[0]["user_version"]), (29, 29))
+            self.assertEqual((SCHEMA_VERSION, store.query_sql("PRAGMA user_version")[0]["user_version"]), (30, 30))
             cols = {r["name"] for r in store.query_sql("SELECT name FROM pragma_table_info('jobs')")}
             cols |= {r["name"] for r in store.query_sql("SELECT name FROM pragma_table_info('shards')")}
             self.assertEqual(({"host", "placed_core_s", "start_core_s"} & cols), {"host"})

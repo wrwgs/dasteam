@@ -118,7 +118,8 @@ class TestSubmitterReachesTheToken(unittest.TestCase):
             cfg = load_config(home=root / "home", allow_unsafe_fs=True)
             store = LocalStore(cfg)
             out = root / "env.json"
-            shard = {"id": "dump", "kind": "task", "cmd": [sys.executable, "-c", DUMP, str(out)], "cores": 1, "expected_s": 1}
+            shard = {"id": "dump", "kind": "task", "cmd": [sys.executable, "-c", DUMP, str(out)], "cores": 1, "expected_s": 1,
+                     "after": []}
             manifest, _ = validate_manifest({"version": 2, "workspace": str(root), "shards": [shard]}, queue_cfg=QueueConfig(name="q"))
             store.submit_job(job_id="j1", queue_name="q", who="Alice", team="t", prio="medium", label="l", manifest=manifest)
             disp = Dispatcher(store, cfg, queue_name="q")

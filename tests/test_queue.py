@@ -106,7 +106,7 @@ class TestQueueManifestAndGraph(unittest.TestCase):
         long_m = {
             "version": 2,
             "workspace": str(self.ws),
-            "shards": [{"id": "slow", "cmd": ["true"], "expected_s": 400}],
+            "shards": [{"after": [], "id": "slow", "cmd": ["true"], "expected_s": 400}],
         }
         with self.assertRaises(UsageError):
             validate_manifest(long_m, check_paths=True)
@@ -115,7 +115,7 @@ class TestQueueManifestAndGraph(unittest.TestCase):
         big_cap = {
             "version": 2,
             "workspace": str(self.ws),
-            "shards": [{"id": "hog", "cmd": ["true"], "mem_cap_gib": 52.0}],
+            "shards": [{"after": [], "id": "hog", "cmd": ["true"], "mem_cap_gib": 52.0}],
         }
         with self.assertRaises(UsageError):
             validate_manifest(big_cap, queue_cfg=QueueConfig(max_shard_mem_cap_gib=24.0), check_paths=True)
@@ -243,7 +243,7 @@ generator = "tests"
                 "version": 2,
                 "workspace": str(self.ws),
                 "defaults": {"profile": "suite-a"},
-                "shards": [{"id": "s1", "cmd": ["true"]}],
+                "shards": [{"after": [], "id": "s1", "cmd": ["true"]}],
             },
             check_paths=True,
         )
@@ -251,7 +251,7 @@ generator = "tests"
         self.assertEqual(norm["shards"][0]["key_family"], "profile:suite-a")
         with self.assertRaises(UsageError):
             validate_manifest(
-                {"version": 2, "workspace": str(self.ws), "shards": [{"id": "s1", "cmd": ["true"], "profile": "   "}]},
+                {"version": 2, "workspace": str(self.ws), "shards": [{"after": [], "id": "s1", "cmd": ["true"], "profile": "   "}]},
                 check_paths=True,
             )
 
@@ -884,7 +884,7 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
             qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["testq"] = qcfg
-            shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(0.6)"],
+            shard = {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(0.6)"],
                      "cores": 1, "expected_s": 1.0}
             m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
             store = LocalStore(cfg)
@@ -970,7 +970,7 @@ class TestRunSeriesLog(unittest.TestCase):
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
             qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["testq"] = qcfg
-            shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.3)"],
+            shard = {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.3)"],
                      "cores": 1, "expected_s": 2.0}
             m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
             store = LocalStore(cfg)
@@ -1058,6 +1058,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
 
             def _manifest(expected_s: float, queue_cfg: QueueConfig) -> dict:
                 shard = {
+                    "after": [],
                     "id": "hang",
                     "kind": "task",
                     "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -1113,7 +1114,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             store = LocalStore(cfg)
             m, _ = validate_manifest(
                 {"version": 2, "workspace": str(ws), "shards": [
-                    {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "pass"], "cores": 1}
+                    {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "pass"], "cores": 1}
                 ]},
                 queue_cfg=qcfg,
             )
@@ -1157,7 +1158,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             store = LocalStore(cfg)
             m, _ = validate_manifest(
                 {"version": 2, "workspace": str(ws), "shards": [
-                    {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                    {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
                      "cores": 1}
                 ]},
                 queue_cfg=qcfg,
@@ -1214,7 +1215,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             store = LocalStore(cfg)
             m, _ = validate_manifest(
                 {"version": 2, "workspace": str(ws), "shards": [
-                    {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                    {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
                      "cores": 1, "idempotent": True}
                 ]},
                 queue_cfg=qcfg,
@@ -1294,9 +1295,9 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             store = LocalStore(cfg)
             m, _ = validate_manifest(
                 {"version": 2, "workspace": str(ws), "shards": [
-                    {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                    {"after": [], "id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
                      "cores": 1, "idempotent": True},
-                    {"id": "s2", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                    {"after": [], "id": "s2", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
                      "cores": 1, "idempotent": True},
                 ]},
                 queue_cfg=qcfg,
@@ -1369,7 +1370,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             store = LocalStore(cfg)
             m, _ = validate_manifest(
                 {"version": 2, "workspace": str(ws), "shards": [
-                    {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
+                    {"after": [], "id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
                      "cores": 1, "idempotent": True},
                 ]},
                 queue_cfg=qcfg,
@@ -1440,7 +1441,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             store = LocalStore(cfg)
             m, _ = validate_manifest(
                 {"version": 2, "workspace": str(ws), "shards": [
-                    {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "pass"],
+                    {"after": [], "id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "pass"],
                      "cores": 3, "env": {"RAYON_NUM_THREADS": "7"}}
                 ]},
                 queue_cfg=qcfg,
@@ -1497,7 +1498,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                     "version": 2,
                     "workspace": str(ws),
                     "shards": [
-                        {"id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "print('step1 ok')"], "cores": 1},
+                        {"after": [], "id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "print('step1 ok')"], "cores": 1},
                         {
                             "id": "s2",
                             "kind": "task",
@@ -1529,6 +1530,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                     "workspace": str(ws),
                     "shards": [
                         {
+                            "after": [],
                             "id": "hang",
                             "kind": "task",
                             "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
@@ -1604,7 +1606,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             cfg.queues["testq"] = qcfg
             store = LocalStore(cfg)
             m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [
-                {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"], "cores": 1}]},
+                {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"], "cores": 1}]},
                 queue_cfg=qcfg)
             store.submit_job(job_id="job-c", queue_name="testq", who="Alice", team="default", prio="medium",
                              label="c", manifest=m)

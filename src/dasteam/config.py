@@ -94,10 +94,6 @@ class QueueConfig:
     # submit` and `queue run` refuse jobs (exit 76). 0 turns admission control off.
     busy_core_h: float = 0.0
     room_core_h: float | None = None
-    # Placement of test-only jobs (`manifest.test_only_job`: the job names no build): when true,
-    # such a job is placed only on the dispatcher host; false (the default) lets it be placed on a
-    # remote worker too, where it runs in the shared workspace. The owner switches it on.
-    test_only_home: bool = False
     # What answers "what will this set of shards need on this machine over the next minutes"
     # (`dasteam.queue.predictor`): "default" (today's measured-history estimates) or "model"
     # (the learned model's weights file, the default applying while it has no valid weights).
@@ -374,8 +370,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
                              f"not {raw['train_half_life_h']!r}")
     if qc.train_replay < 0:
         raise ValueError(f"queues.{name}.train_replay must be a number of runs >= 0 (0: no replay)")
-    if "test_only_home" in raw:
-        qc.test_only_home = _bool(name, "test_only_home", raw["test_only_home"])
     if "predictor_shadow" in raw:
         qc.predictor_shadow = _bool(name, "predictor_shadow", raw["predictor_shadow"])
     if "predictor_per_machine" in raw:

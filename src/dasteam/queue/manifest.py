@@ -437,16 +437,18 @@ def normalize_cmd_keys(
 REMOTE_IGNORED = "remote/per_host/host_tree/--local-only are ignored: placement is the queue's"
 # The manifest fields of placement that the queue accepts and ignores
 PLACEMENT_FIELDS = ("remote", "per_host", "host_tree")
-# The one line for a submit of a test-only job (`test_only`)
-TEST_ONLY_NOTE = ("this job names no build: no worker can build for its tests; "
-                  "add the builds they need as its first shards (seconds when built)")
 
 
-def test_only_job(shards: list[dict[str, Any]]) -> bool:
-    """Whether a job is test-only: it names no build, so no worker can build for its tests. The
-    submit note (TEST_ONLY_NOTE), the monitor's `test_only_jobs` alert, the shares on the
-    dashboard and in `queue status`, and the placement under `test_only_home` read this one
-    predicate."""
+def after_missing(sid: str, label: str) -> str:
+    """The refusal of a non-build shard that states no `after`: it names the shard and its job."""
+    job = f"job {label!r}" if label else "its job (no label)"
+    return (f"shard {sid!r} of {job} states no 'after': name the build shards it needs, "
+            "or after = [] if it needs none")
+
+
+def no_build_job(shards: list[dict[str, Any]]) -> bool:
+    """Whether a job names no build shard: on a remote worker it runs in the shared workspace,
+    with no host tree to build."""
     return not any(s.get("kind") == "build" for s in shards)
 
 
@@ -467,6 +469,7 @@ def single_shard_manifest(
     pools: dict[str, int] | None = None,
     env: dict[str, str] | None = None,
     label: str = "",
+    after: list[str] | None = None,
 ) -> dict[str, Any]:
     cwd_p = Path(cwd).expanduser().resolve()
     if no_writes:
@@ -503,6 +506,8 @@ def single_shard_manifest(
         shard["pools"] = dict(pools)
     if env:
         shard["env"] = dict(env)
+    if after is not None:
+        shard["after"] = list(after)
 
     return {
         "version": 1,
@@ -552,8 +557,15 @@ def validate_manifest(
     cores_budget: int | None = None,
     check_paths: bool = True,
     history_lookup: Any = None,
+    label: str | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Validate & normalize a Job Manifest into canonical JSON.
+
+    Every non-build shard states `after` (its own or the defaults'): the build shards of its job
+    it needs, or [] when it needs none; a shard without the key is refused (`after_missing`,
+    naming the shard and the job: `label`, else the manifest's). The normalized form gives every
+    shard its `after` list, so planning reads a missing key on a build shard as []. Cost: one key
+    lookup per shard.
 
     Returns (normalized_manifest, warnings). Raises UsageError on invalid schema/DAG/rules.
     """
@@ -637,6 +649,8 @@ def validate_manifest(
             kind = "build" if raw_outputs else "task"
         if kind not in ("build", "task"):
             raise UsageError(f"shard {sid}: invalid kind {kind!r} (expected build|task)")
+        if kind != "build" and merged.get("after") is None:
+            raise UsageError(after_missing(sid, label or str(raw.get("label") or "")))
 
         if raw_outputs is None:
             if kind == "build":
@@ -841,6 +855,5 @@ def validate_manifest(
         "workspace": str(workspace),
         "packages": packages,
         "shards": [shards_by_id[sid] for sid in topo],
-        "test_only": test_only_job(list(shards_by_id.values())),
     }
     return normalized, warnings

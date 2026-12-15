@@ -210,15 +210,6 @@ def day_start(ts: float, tz_name: str | None = None) -> tuple[str, float]:
     return start.date().isoformat(), start.timestamp()
 
 
-def hour_of(ts: float, tz_name: str | None = None) -> int:
-    """The hour of the day `ts` falls in, in `tz_name` (as for `day_start`)."""
-    try:
-        tz = ZoneInfo(tz_name) if tz_name else datetime.now().astimezone().tzinfo
-    except Exception:
-        tz = timezone.utc
-    return datetime.fromtimestamp(ts, tz=tz).hour
-
-
 def fmt_age_short(seconds: float) -> str:
     """An age in at most 4 characters: 59s, 99m, 99h, 999d."""
     seconds = max(0.0, seconds)

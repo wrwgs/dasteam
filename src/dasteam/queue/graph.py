@@ -131,8 +131,27 @@ class QueueGraph:
         queue_cfg: QueueConfig | None = None,
         check_paths: bool = True,
         history_lookup: Any = None,
+        label: str | None = None,
     ) -> tuple[dict[str, Any], list[str]]:
         """Compile a recipe, generator, or static node name into a validated Job Manifest."""
+        return validate_manifest(
+            self.compile_raw(target, params=params, env_overrides=env_overrides),
+            base_dir=self.path.parent,
+            queue_cfg=queue_cfg,
+            check_paths=check_paths,
+            history_lookup=history_lookup,
+            label=label,
+        )
+
+    def compile_raw(
+        self,
+        target: str,
+        *,
+        params: dict[str, str] | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Compile a recipe, generator, or static node name into the Job Manifest it submits
+        (not validated: `compile_target` validates it)."""
         env_map = self.resolve_env(env_overrides)
         # QUEUE_TOML_DIR: this file's directory, so a recipe can name scripts kept beside it.
         full_env = {**os.environ, "QUEUE_TOML_DIR": str(self.path.parent), **env_map}
@@ -221,7 +240,7 @@ class QueueGraph:
                         sh["after"] = list(gen_after)
                 shards.append(sh)
 
-        manifest_raw: dict[str, Any] = {
+        return {
             "version": 1,
             "label": label,
             "workspace": workspace,
@@ -229,13 +248,6 @@ class QueueGraph:
             "defaults": default_block,
             "shards": shards,
         }
-        return validate_manifest(
-            manifest_raw,
-            base_dir=self.path.parent,
-            queue_cfg=queue_cfg,
-            check_paths=check_paths,
-            history_lookup=history_lookup,
-        )
 
     def summary(self) -> dict[str, Any]:
         return {

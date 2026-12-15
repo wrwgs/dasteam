@@ -51,7 +51,7 @@ class TestQueuePrio(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def submit(self, who: str, *extra: str) -> str:
-        rc, out, err = self.q("submit", "--who", who, "--no-writes", "--cwd", str(self.home), *extra, "--", "true")
+        rc, out, err = self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.home), *extra, "--", "true")
         self.assertEqual(rc, 0, err)
         return out.split()[0]
 
@@ -103,7 +103,8 @@ class TestQueuePrio(unittest.TestCase):
         manifest = self.home / "two.json"
         manifest.write_text(json.dumps({"version": 1, "label": "two", "workspace": str(self.home),
                                         "defaults": {"cores": 3, "writes": []},
-                                        "shards": [{"id": "s1", "cmd": ["true"]}, {"id": "s2", "cmd": ["true"]}]}))
+                                        "shards": [{"id": "s1", "cmd": ["true"], "after": []},
+                                                   {"id": "s2", "cmd": ["true"], "after": []}]}))
         rc, out, err = self.q("submit", "--who", "Hector", "--manifest", str(manifest))
         self.assertEqual(rc, 0, err)
         jid = out.split()[0]
