@@ -39,7 +39,9 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 30
+SCHEMA_VERSION = 31
+# The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
+SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -157,6 +159,20 @@ CREATE TABLE IF NOT EXISTS shard_history (
 );
 CREATE INDEX IF NOT EXISTS idx_history_exact ON shard_history(queue_name, key_exact, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_history_family ON shard_history(queue_name, key_family, recorded_at);
+
+-- How many rows of `shard_history` were ever deleted or changed (one row, id 0, absent before the
+-- first): runs are only appended, so a reader that holds the runs up to an id stays exact while this
+-- count does not change (`shard_history_after`).
+CREATE TABLE IF NOT EXISTS shard_history_rewrites (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    n  INTEGER NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS shard_history_ad AFTER DELETE ON shard_history BEGIN
+    INSERT INTO shard_history_rewrites(id, n) VALUES (0, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1;
+END;
+CREATE TRIGGER IF NOT EXISTS shard_history_au AFTER UPDATE ON shard_history BEGIN
+    INSERT INTO shard_history_rewrites(id, n) VALUES (0, 1) ON CONFLICT(id) DO UPDATE SET n = n + 1;
+END;
 
 CREATE TABLE IF NOT EXISTS queue_meta (
     queue_name  TEXT NOT NULL,
@@ -642,7 +658,9 @@ class LocalStore:
         validation, for audit: a key the submitter left out stays out; null for older rows) and
         drops `job_submits`, which only the test-only counts read (a process from before 30 that
         submits must be stopped before the change: the daemon; one opening the store later
-        recreates the table empty through its schema script, and nothing reads it). Since version 28 nothing writes
+        recreates the table empty through its schema script, and nothing reads it); version 31 adds the
+        `shard_history_rewrites` table and the triggers that count a deletion or change of a
+        `shard_history` row into it (created by the schema script). Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
@@ -4297,19 +4315,52 @@ class LocalStore:
             )
 
     def load_shard_history(
-        self, *, queue_name: str, window_s: float = 7 * 86400.0
+        self, *, queue_name: str, window_s: float = SHARD_HISTORY_WINDOW_S
     ) -> list[dict[str, Any]]:
+        """The runs of queue `queue_name` recorded in the last `window_s` seconds, in the order they
+        were recorded (by `recorded_at`, then `id`)."""
         cutoff = now_ts() - window_s
         with self._tx(write=False) as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM shard_history
                 WHERE queue_name = ? AND recorded_at >= ?
-                ORDER BY recorded_at ASC
+                ORDER BY recorded_at ASC, id ASC
                 """,
                 (queue_name, cutoff),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def shard_history_after(
+        self, *, queue_name: str, cutoff: float, after_id: int | None = None, rewrites: int | None = None
+    ) -> dict[str, Any]:
+        """The runs of queue `queue_name` recorded at `cutoff` or later, for a reader that keeps
+        them. `after_id` and `rewrites` are the `last_id` and `rewrites` of the reader's last call:
+        while the table's count of deleted or changed rows (`shard_history_rewrites`) is still
+        `rewrites` and its last id not below `after_id`, the runs up to `after_id` are the ones read
+        before, and only those with a higher id are returned, by id (`full` false); otherwise (and
+        with `after_id` None) all of them, in the order `load_shard_history` gives (`full` true).
+        With them, from the same snapshot: `last_id`, the highest id of the table (any queue; 0 when
+        empty), and `rewrites`. Reads the rows returned, by the primary key when not `full`, plus
+        two single-row lookups."""
+        with self._tx(write=False) as conn:
+            last_id = int(conn.execute("SELECT MAX(id) FROM shard_history").fetchone()[0] or 0)
+            got = conn.execute("SELECT n FROM shard_history_rewrites WHERE id = 0").fetchone()
+            now_rewrites = int(got[0]) if got else 0
+            full = after_id is None or rewrites != now_rewrites or last_id < int(after_id)
+            if full:
+                rows = conn.execute(
+                    "SELECT * FROM shard_history WHERE queue_name = ? AND recorded_at >= ? "
+                    "ORDER BY recorded_at ASC, id ASC",
+                    (queue_name, cutoff),
+                ).fetchall()
+            else:
+                # `+` keeps the planner off the indexes on `queue_name`: a scan of the id range only.
+                rows = conn.execute(
+                    "SELECT * FROM shard_history WHERE id > ? AND +queue_name = ? AND +recorded_at >= ? ORDER BY id ASC",
+                    (int(after_id), queue_name, cutoff),
+                ).fetchall()
+            return {"rows": [dict(r) for r in rows], "full": full, "last_id": last_id, "rewrites": now_rewrites}
 
     def hold_queue_result(
         self, *, job_id: str, queue_name: str, who: str, notify_to: str, notify_topic: str, subject: str, line: str,

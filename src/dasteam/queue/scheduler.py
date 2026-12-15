@@ -99,6 +99,44 @@ class History:
             self._by_exact.setdefault(r["key_exact"], []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
 
+    def advance(self, new_rows: list[dict[str, Any]], cutoff: float) -> bool:
+        """Move this history to what a history of the same runs built now holds: drop the runs
+        recorded before `cutoff` and append `new_rows` (runs recorded since this one was read, in the
+        order they were recorded: by id). The history's rows are in the order of `recorded_at`, so
+        that holds only while no new run was recorded before the last one held (or the one before it
+        among `new_rows`); otherwise it returns False and changes nothing, and the caller builds the
+        history anew. Work: O(d + k) for d runs dropped and k appended, plus moving the remaining
+        entries of each list that lost runs at its front."""
+        last = self.rows[-1]["recorded_at"] if self.rows else None
+        for r in new_rows:
+            t = r["recorded_at"]
+            if last is not None and t < last:
+                return False
+            last = t
+        drop = 0
+        while drop < len(self.rows) and self.rows[drop]["recorded_at"] < cutoff:
+            drop += 1
+        if drop:
+            gone_exact: dict[str, int] = {}
+            gone_family: dict[str, int] = {}
+            for r in self.rows[:drop]:
+                gone_exact[r["key_exact"]] = gone_exact.get(r["key_exact"], 0) + 1
+                gone_family[r["key_family"]] = gone_family.get(r["key_family"], 0) + 1
+            del self.rows[:drop]
+            for by, gone in ((self._by_exact, gone_exact), (self._by_family, gone_family)):
+                for key, n in gone.items():
+                    if n == len(by[key]):
+                        del by[key]
+                    else:
+                        del by[key][:n]
+        for r in new_rows:
+            if r["recorded_at"] < cutoff:
+                continue
+            self.rows.append(r)
+            self._by_exact.setdefault(r["key_exact"], []).append(r)
+            self._by_family.setdefault(r["key_family"], []).append(r)
+        return True
+
     def inputs_version(self, key_exact: str, key_family: str) -> tuple[Any, ...]:
         """What a shard's estimate from this history depends on, in O(1): for its command's runs and
         its family's (in the order they were recorded), how many and the first and the last
