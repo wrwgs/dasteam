@@ -564,6 +564,18 @@ def build_parser() -> StrictParser:
                          "the reason leads the body")
     ps.add_argument("text", nargs="*", help="inline body (or read stdin if omitted)")
 
+    # ask-owner
+    pao = sub.add_parser("ask-owner", help="ask the owner for a decision only the owner can make: shown on the "
+                                           "dashboard until answered; the answer comes as a decision mail")
+    pao.add_argument("text", nargs="*", help="the question (with --withdraw: why)")
+    pao.add_argument("--options", metavar="A,B,...",
+                     help="the answers to choose from (default yes,no); a free-text answer is always possible")
+    pao.add_argument("--task", type=int, help="link the question to task ID")
+    paog = pao.add_mutually_exclusive_group()
+    paog.add_argument("--withdraw", type=int, metavar="ID",
+                      help="withdraw open question ID (yours or your sub-agent's), e.g. when answered in chat")
+    paog.add_argument("--list", action="store_true", help="the open questions of your team")
+
     # ack
     pa = sub.add_parser("ack", help="non-waking receipt & task acceptance")
     pa.add_argument("message_id", type=int)
@@ -1224,6 +1236,45 @@ def run_cli(argv: list[str] | None = None) -> int:
             else:
                 for m in res["messages"]:
                     print(format_message_headline(m, tz))
+            return 0
+
+        if cmd == "ask-owner":
+            agent, topics, sid, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=True)
+            text = " ".join(args.text).strip()
+            if args.list:
+                if text or args.options is not None or args.task is not None:
+                    raise UsageError("--list takes no question, --options or --task")
+                rows = store.owner_questions(topics=topics)
+                if args.json:
+                    _emit_json(rows)
+                else:
+                    for q in rows:
+                        task_s = f" task #{q['task_id']}" if q.get("task_id") else ""
+                        print(f"#{q['id']} {fmt_age(now_ts() - q['created_at'])} {q['asker']} {q['topic']} "
+                              f"[{'|'.join(q['options'])}]{task_s}: {q['subject']}")
+                return 0
+            if args.withdraw is not None:
+                if args.options is not None or args.task is not None:
+                    raise UsageError("--withdraw takes only the reason")
+                if not text:
+                    raise UsageError(f'say why: msg ask-owner --withdraw {args.withdraw} "<reason>"')
+                res = store.withdraw_owner_question(question_id=args.withdraw, by=agent or "", reason=text, session_id=sid)
+                if args.json:
+                    _emit_json(res)
+                else:
+                    print(f"question #{res['id']} withdrawn")
+                return 0
+            if not text:
+                raise UsageError('msg ask-owner "<question>" [--options yes,no] [--task <id>]')
+            res = store.ask_owner(
+                topic=_one_topic(topics, "asking the owner"), sender=agent or "", text=text,
+                options=_split_csv([args.options]) if args.options is not None else None, task_id=args.task,
+                session_id=sid,
+            )
+            if args.json:
+                _emit_json(res)
+            else:
+                print(f"question #{res['id']} -> {res['owner']} [{'|'.join(res['options'])}]")
             return 0
 
         if cmd == "read":

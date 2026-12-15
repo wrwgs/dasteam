@@ -26,11 +26,14 @@ from ..util import (
     VALID_TASK_STATES,
     STAFFING_ROLES,
     TASK_MAIL_KINDS,
+    Conflict,
+    NotFound,
     StoreBusy,
     UsageError,
     clean_brief,
     flatten_one_line,
     now_ts,
+    owner_name,
     validate_agent,
     validate_kind,
     validate_repo,
@@ -39,7 +42,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 32
+SCHEMA_VERSION = 33
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -53,6 +56,10 @@ STATUS_HISTORY_KEEP_S = 90 * 86400.0
 # with `assigned`, what it has been given and not yet accepted.
 WIP_STATES = ("acked", "in_progress")
 ASSIGNED_WIP_STATES = ("assigned", "acked", "in_progress")
+# Owner questions (`ask_owner`): their states, and the bounds of their options.
+OWNER_QUESTION_STATES = ("open", "answered", "withdrawn")
+OWNER_QUESTION_MAX_OPTIONS = 8
+OWNER_QUESTION_OPTION_LEN = 40
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (
@@ -438,6 +445,22 @@ CREATE TABLE IF NOT EXISTS queue_room_waiters (
 CREATE INDEX IF NOT EXISTS idx_room_waiters_queue ON queue_room_waiters(queue_name, refused_at);
 CREATE INDEX IF NOT EXISTS idx_room_waiters_waiting ON queue_room_waiters(queue_name, who) WHERE mailed_at IS NULL;
 
+-- Questions for the owner (`msg ask-owner`, the dashboard's "Questions for you"): the state of
+-- an owner question. The question itself is its message (kind `owner_question`, to the owner
+-- named by `[web] as`): asker, team, text, task and time are that message's, stored once. An
+-- answer (`decision`) or a withdrawal is a reply to it (`reply_id`), which holds its text; the
+-- chosen option is `choice`. Readers select by state, and few questions are open at a time.
+CREATE TABLE IF NOT EXISTS owner_questions (
+    message_id  INTEGER PRIMARY KEY REFERENCES messages(id),
+    options     TEXT NOT NULL,
+    state       TEXT NOT NULL DEFAULT 'open',
+    choice      TEXT,
+    closed_by   TEXT,
+    closed_at   REAL,
+    reply_id    INTEGER REFERENCES messages(id)
+);
+CREATE INDEX IF NOT EXISTS idx_owner_questions_state ON owner_questions(state);
+
 -- Background services report here what they can do (e.g. `github:<host>:<pid>`, a monitor
 -- polling pull requests and whether it has credentials), so commands can refuse work no
 -- service would carry out. A report is current until `fresh_until`.
@@ -682,6 +705,8 @@ class LocalStore:
         `shard_history.typ_gib` (the typical peak admission planned the run with) and
         `shard_history.censored` (1: the run was ended by a memory path, its peak a lower bound),
         both null for older rows (`queue/mem_spread.py` scores only the runs with a planned typical);
+        version 33 adds the `owner_questions` table and its index on state (created by the schema
+        script);
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -2700,7 +2725,13 @@ class LocalStore:
         force: str = "",
         new_task: str = "",
         joined_only: bool = False,
+        question_options: list[str] | None = None,
+        closes_question: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        """Store and deliver one message (see `send_message`). `question_options`: the message asks
+        the owner a question with these options (`ask_owner`); `closes_question`: the message
+        answers or withdraws the open owner question `id` (`state`, `choice`, `by`), in the same
+        transaction, refused unless the question is open (`answer_owner_question`)."""
         topic_slug, _ = validate_topic(topic)
         sender_key, sender_disp = validate_agent(sender)
         kind_clean = validate_kind(kind)
@@ -2745,6 +2776,14 @@ class LocalStore:
             ).rowcount:
                 return {}  # unwatched, moved to another topic or already delivered
             self._check_replaced(conn, session_id)
+            if closes_question is not None:
+                qrow = conn.execute(
+                    "SELECT state FROM owner_questions WHERE message_id = ?", (closes_question["id"],)
+                ).fetchone()
+                if qrow is None:
+                    raise NotFound(f"no question #{closes_question['id']}")
+                if qrow["state"] != "open":
+                    raise Conflict(f"question #{closes_question['id']} is already {qrow['state']}")
             trow = conn.execute("SELECT 1 FROM topics WHERE name = ?", (topic_slug,)).fetchone()
             if not trow:
                 if create_topic:
@@ -2888,6 +2927,16 @@ class LocalStore:
                 conn.execute(
                     "INSERT INTO message_artifacts(message_id, path, sha256, size_bytes, kind) VALUES (?, ?, ?, ?, ?)",
                     (msg_id, art["path"], art["sha256"], int(art["size_bytes"]), art.get("kind", "file")),
+                )
+            if question_options is not None:
+                conn.execute("INSERT INTO owner_questions(message_id, options) VALUES (?, ?)",
+                             (msg_id, json.dumps(question_options)))
+            if closes_question is not None:
+                conn.execute(
+                    "UPDATE owner_questions SET state = ?, choice = ?, closed_by = ?, closed_at = ?, reply_id = ? "
+                    "WHERE message_id = ? AND state = 'open'",
+                    (closes_question["state"], closes_question.get("choice"), closes_question["by"], ts, msg_id,
+                     closes_question["id"]),
                 )
 
             # Update sender session status + warm cache timestamp
@@ -3408,6 +3457,178 @@ class LocalStore:
                 (slug, slug, slug, cutoff, max(1, min(int(limit), 100))),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Questions for the owner
+    # ------------------------------------------------------------------
+    #
+    # A decision only the owner can make is a record shown on the dashboard until it is answered
+    # (`msg ask-owner`). The question is a message of kind `owner_question` to the owner (`[web]
+    # as`), with its state in `owner_questions`; the answer is a `decision` reply to the asker,
+    # a withdrawal a passive reply to the owner. Cost: few questions are open at a time; a reader
+    # selects them by state (`idx_owner_questions_state`), so a dashboard snapshot reads O(open
+    # questions) rows, and its event stream sends the section only when it changes.
+
+    @staticmethod
+    def _question_options(options: list[str] | None) -> list[str]:
+        """The options of a question: yes and no unless given; 1 to OWNER_QUESTION_MAX_OPTIONS of
+        them, each one line of 1 to OWNER_QUESTION_OPTION_LEN characters, distinct (case aside)."""
+        opts = ["yes", "no"] if options is None else [" ".join(str(o).split()) for o in options]
+        if not 0 < len(opts) <= OWNER_QUESTION_MAX_OPTIONS:
+            raise UsageError(f"a question has 1 to {OWNER_QUESTION_MAX_OPTIONS} options")
+        if any(not 0 < len(o) <= OWNER_QUESTION_OPTION_LEN for o in opts):
+            raise UsageError(f"an option has 1 to {OWNER_QUESTION_OPTION_LEN} characters")
+        if len({o.lower() for o in opts}) != len(opts):
+            raise UsageError("the options must differ (case aside)")
+        return opts
+
+    def ask_owner(
+        self,
+        *,
+        topic: str,
+        sender: str,
+        text: str,
+        options: list[str] | None = None,
+        task_id: int | None = None,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Ask the owner (the name in `[web] as`) a question in team `topic`: a message of kind
+        `owner_question` to the owner, open until the owner answers it (`answer_owner_question`)
+        or its asker withdraws it (`withdraw_owner_question`). `options` default to yes and no;
+        an answer may also be free text. The text is what the owner reads on the dashboard: at
+        most `inline_body_limit` bytes, never cut. Returns the question (`owner_questions`)."""
+        named = self.config.web.get("as") if isinstance(self.config.web, dict) else None
+        if not named:
+            raise UsageError('no owner to ask: name one with [web] as = "<name>" in config.toml')
+        owner = validate_agent(owner_name(named))
+        if validate_agent(sender)[0] == owner[0]:
+            raise UsageError("the owner does not ask itself")
+        body = (text or "").strip()
+        if not body:
+            raise UsageError("the question is empty")
+        if len(body.encode()) > self.config.inline_body_limit:
+            raise UsageError(f"question too long (at most {self.config.inline_body_limit} bytes): the owner reads it "
+                             f"on the dashboard; put the details in a file and name it")
+        msg = self._send(
+            topic=topic, sender=sender, to_list=[owner], cc_list=[], broadcast=False, kind="owner_question",
+            subject="", body=body, priority="normal", reply_to=None, task_id=task_id, job_id=None, status=None,
+            session_id=session_id, attachments=None, create_topic=False, joined_only=True,
+            question_options=self._question_options(options),
+        )
+        return self._owner_question(int(msg["id"]))
+
+    def answer_owner_question(self, *, question_id: int, by: str, choice: str = "", text: str = "") -> dict[str, Any]:
+        """The owner `by` answers open question `question_id` with one of its options (`choice`,
+        case aside), a text, or both. The answer is mailed to the asker (as `route_recipients`
+        routes it: a sub-agent that is gone, to its parent) as kind `decision`, a reply to the
+        question, which closes it in the same transaction. Raises NotFound for no such question,
+        Conflict when it is no longer open. Returns the question."""
+        q = self._owner_question(question_id)
+        by_key, by_disp = validate_agent(by)
+        if by_key != validate_agent(q["owner"])[0]:
+            raise UsageError(f"only {q['owner']} answers question #{question_id}")
+        picked = None
+        if (choice or "").strip():
+            match = [o for o in q["options"] if o.lower() == " ".join(choice.split()).lower()]
+            if not match:
+                raise UsageError(f"{choice!r} is not an option of question #{question_id} ({', '.join(q['options'])})")
+            picked = match[0]
+        note = (text or "").strip()
+        if picked is None and not note:
+            raise UsageError("answer with an option, a text, or both")
+        to = self.route_recipients(topic=q["topic"], agents=[q["asker"]])["to"] or [q["asker"]]
+        self._send(
+            topic=q["topic"], sender=by_disp, to_list=[validate_agent(r) for r in to], cc_list=[], broadcast=False,
+            kind="decision", subject=f"Answer to #{question_id}: {picked or note.splitlines()[0]}",
+            body="\n\n".join(x for x in (picked, note) if x), priority="normal", reply_to=question_id, task_id=None,
+            job_id=None, status=None, session_id=None, attachments=None, create_topic=False,
+            closes_question={"id": question_id, "state": "answered", "choice": picked, "by": by_disp},
+        )
+        return self._owner_question(question_id)
+
+    def withdraw_owner_question(
+        self, *, question_id: int, by: str, reason: str, session_id: str | None = None
+    ) -> dict[str, Any]:
+        """The asker of open question `question_id`, or its parent, withdraws it (e.g. answered in
+        chat): a passive reply (priority fyi) to the owner, whose body is `reason`, closes it in the
+        same transaction. Raises NotFound for no such question, Conflict when it is no longer open.
+        Returns the question."""
+        q = self._owner_question(question_id)
+        by_key, by_disp = validate_agent(by)
+        if by_key != q["asker_key"] and not q["asker_key"].startswith(by_key + "."):
+            raise UsageError(f"only {q['asker']} or its parent withdraws question #{question_id}")
+        why = (reason or "").strip()
+        if not why:
+            raise UsageError(f'say why: msg ask-owner --withdraw {question_id} "<reason>"')
+        self._send(
+            topic=q["topic"], sender=by_disp, to_list=[validate_agent(q["owner"])], cc_list=[], broadcast=False,
+            kind="withdrawn", subject=f"Withdrawn #{question_id}: {why}", body=why, priority="fyi",
+            reply_to=question_id, task_id=None, job_id=None, status=None, session_id=session_id, attachments=None,
+            create_topic=False, closes_question={"id": question_id, "state": "withdrawn", "choice": None, "by": by_disp},
+        )
+        return self._owner_question(question_id)
+
+    def owner_questions(
+        self,
+        *,
+        state: str = "open",
+        topics: list[str] | None = None,
+        to: str | None = None,
+        ids: list[int] | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        """Owner questions, oldest first: in `state` (open, answered, withdrawn; `all`), of teams
+        `topics`, asked of `to`, with ids `ids`. Each: `id` (its message), `topic`, `asker`,
+        `asker_key`, `owner`, `subject`, `text`, `options`, `task_id`, `created_at`, `state`,
+        `choice`, `closed_by`, `closed_at`, `reply_id`, and the reply's text as `answer` (answered)
+        or `reason` (withdrawn)."""
+        where: list[str] = []
+        params: list[Any] = []
+        if state != "all":
+            if state not in OWNER_QUESTION_STATES:
+                raise UsageError(f"invalid state {state!r} (expected {'|'.join(OWNER_QUESTION_STATES)}|all)")
+            where.append("q.state = ?")
+            params.append(state)
+        if topics:
+            canon = [validate_topic(t)[0] for t in topics]
+            where.append(f"m.topic IN ({','.join('?' for _ in canon)})")
+            params += canon
+        if to:
+            where.append("EXISTS (SELECT 1 FROM message_recipients r WHERE r.message_id = q.message_id "
+                         "AND r.recipient = ? AND r.delivery = 'to')")
+            params.append(validate_agent(to)[0])
+        if ids is not None:
+            if not ids:
+                return []
+            where.append(f"q.message_id IN ({','.join('?' for _ in ids)})")
+            params += [int(i) for i in ids]
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT q.message_id, q.options, q.state, q.choice, q.closed_by, q.closed_at, q.reply_id, m.topic, "
+                "m.sender, m.sender_disp, m.subject, m.body, m.task_id, m.created_at, rep.body AS reply_body, "
+                "(SELECT r.recipient_disp FROM message_recipients r WHERE r.message_id = m.id AND r.delivery = 'to' "
+                " ORDER BY r.rowid LIMIT 1) AS owner "
+                "FROM owner_questions q JOIN messages m ON m.id = q.message_id "
+                "LEFT JOIN messages rep ON rep.id = q.reply_id"
+                + (" WHERE " + " AND ".join(where) if where else "")
+                + " ORDER BY m.created_at, q.message_id LIMIT ?",
+                (*params, max(1, int(limit))),
+            ).fetchall()
+        return [{
+            "id": r["message_id"], "topic": r["topic"], "asker": r["sender_disp"], "asker_key": r["sender"],
+            "owner": r["owner"], "subject": r["subject"], "text": r["body"], "options": json.loads(r["options"]),
+            "task_id": r["task_id"], "created_at": r["created_at"], "state": r["state"], "choice": r["choice"],
+            "closed_by": r["closed_by"], "closed_at": r["closed_at"], "reply_id": r["reply_id"],
+            "answer": r["reply_body"] if r["state"] == "answered" else None,
+            "reason": r["reply_body"] if r["state"] == "withdrawn" else None,
+        } for r in rows]
+
+    def _owner_question(self, question_id: int) -> dict[str, Any]:
+        """Question `question_id` in any state; NotFound if there is none."""
+        found = self.owner_questions(state="all", ids=[int(question_id)])
+        if not found:
+            raise NotFound(f"no question #{question_id}")
+        return found[0]
 
     # ------------------------------------------------------------------
     # Tasks / Handoffs

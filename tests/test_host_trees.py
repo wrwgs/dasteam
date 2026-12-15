@@ -227,7 +227,7 @@ class TestSchema(TempDirCase):
         conn.close()
         store = LocalStore(cfg)  # migrates
         try:
-            self.assertEqual((SCHEMA_VERSION, store.query_sql("PRAGMA user_version")[0]["user_version"]), (32, 32))
+            self.assertEqual((SCHEMA_VERSION, store.query_sql("PRAGMA user_version")[0]["user_version"]), (33, 33))
             cols = {r["name"] for r in store.query_sql("SELECT name FROM pragma_table_info('jobs')")}
             cols |= {r["name"] for r in store.query_sql("SELECT name FROM pragma_table_info('shards')")}
             self.assertEqual(({"host", "placed_core_s", "start_core_s"} & cols), {"host"})

@@ -29,7 +29,7 @@ from ..config import DasteamConfig, load_config
 from ..platform.metrics import HostSampler
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import StoreBusy, UsageError, fmt_ts, owner_name, validate_agent
+from ..util import Conflict, NotFound, StoreBusy, UsageError, fmt_ts, owner_name, validate_agent
 from .snapshot import collect, parse_pr_links
 
 PING_S = 15.0
@@ -311,6 +311,18 @@ class Dashboard:
         self.wake.set()
         return {"id": msg["id"], "topic": msg["topic"], "to": msg.get("to") or to}
 
+    def answer_question(self, *, question_id: int, choice: str = "", text: str = "") -> dict[str, Any]:
+        """The person at the page (`[web] as`) answers an open question asked of them: an option,
+        a text, or both (see `answer_owner_question`); the asker is mailed the decision."""
+        owner = self.ui["as"]
+        if not owner:
+            raise UsageError('answering is off: set [web] as = "<your name>" in config.toml')
+        if len(text.encode()) > SEND_MAX:
+            raise UsageError(f"answer too long (at most {SEND_MAX // 1024} KiB)")
+        result = self.store.answer_owner_question(question_id=question_id, by=owner, choice=choice, text=text)
+        self.wake.set()
+        return {k: result[k] for k in ("id", "state", "choice", "reply_id", "topic", "asker")}
+
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]
 
@@ -478,7 +490,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 self._json({"error": "stale page: reload it"}, 403)
                 return
             path = self.path.split("?", 1)[0]
-            if path not in ("/api/send", "/api/alerts/resolve"):
+            if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer"):
                 self._json({"error": "not found"}, 404)
                 return
             try:
@@ -494,10 +506,22 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         raise UsageError("invalid alert ID")
                     self._json(dash.dismiss_alert(alert_id))
                     return
+                if path == "/api/questions/answer":
+                    qid, choice, text = req.get("id"), req.get("choice"), req.get("text")
+                    if type(qid) is not int or not 0 < qid < 2**63:
+                        raise UsageError("invalid question ID")
+                    if not isinstance(choice, (str, type(None))) or not isinstance(text, (str, type(None))):
+                        raise UsageError("choice and text are strings")
+                    self._json(dash.answer_question(question_id=qid, choice=choice or "", text=text or ""))
+                    return
                 reply_to = req.get("reply_to")
                 self._json(dash.send(team=str(req.get("team") or ""), text=str(req.get("text") or ""),
                                      to=str(req["to"]) if req.get("to") else None,
                                      reply_to=int(reply_to) if reply_to is not None else None))
+            except NotFound as e:
+                self._json({"error": str(e)}, 404)
+            except Conflict as e:
+                self._json({"error": str(e)}, 409)
             except (UsageError, ValueError) as e:
                 self._json({"error": str(e)}, 400)
             except StoreBusy as e:

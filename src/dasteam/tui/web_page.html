@@ -230,6 +230,36 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .mailbtn[hidden] { display: none; }
 .mailbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
 .mailbtn .badge:empty { display: none; }
+/* Questions for you (`msg ask-owner`): the header badge, the panel above the sections, the popup. */
+.qbtn { border: 1px solid var(--red); background: var(--panel); color: var(--red); border-radius: 6px;
+  padding: 3px 9px; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
+.qbtn[hidden] { display: none; }
+.qbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
+#sec-questions { margin: 12px 16px 0; border-color: var(--red); }
+#sec-questions[hidden] { display: none; }
+.qlist { padding: 4px 12px 10px; }
+.q { padding: 8px 0; border-top: 1px solid var(--line); }
+.team + .q { border-top: 0; }
+.q .line { display: flex; align-items: baseline; gap: 7px; font-size: 12px; }
+.q .age { margin-left: auto; white-space: nowrap; }
+.q .qbody { margin: 4px 0 8px; overflow-wrap: anywhere; }
+.q .qacts { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-start; }
+.q .qopt, .q .qsend { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
+  padding: 4px 12px; font: inherit; cursor: pointer; }
+.q .qopt[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, var(--panel)); }
+.q .qsend { border: 0; background: var(--accent); color: #fff; font-weight: 600; }
+.q button:disabled { opacity: .6; cursor: progress; }
+.q .qtext { flex: 1 1 220px; min-height: 2.4em; max-height: 30vh; resize: vertical; font: inherit; color: var(--text);
+  background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 7px; }
+.q .qerr { color: var(--red); font-size: 12px; margin-top: 4px; }
+#qmodal { position: fixed; inset: 0; z-index: 7; background: rgb(0 0 0 / .45); display: flex; align-items: flex-start;
+  justify-content: center; padding: 8vh 12px 12px; }
+#qmodal[hidden] { display: none; }
+#qmodal .qmbox { background: var(--panel); border: 1px solid var(--red); border-radius: 10px; width: min(680px, 100%);
+  max-height: 82vh; overflow: auto; box-shadow: 0 10px 40px rgb(0 0 0 / .35); }
+#qmodal .qmhead { display: flex; align-items: center; padding: 10px 12px 4px; }
+#qmodal .qmhead h2 { margin: 0; font-size: 14px; }
+#qmodal .qmhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 .filterbtn, .queuebtn, .mobbar, .fhead, .sheet-close, #backdrop { display: none; }
 .modelchip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
   padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
@@ -579,6 +609,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
+    <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button>
     <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter team or search">Filter <span class="fbadge" id="filterbadge"></span></button>
     <button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
   </div>
@@ -607,6 +638,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 <div class="err" id="err"></div>
 <!-- Areas; `[web] layout` in config.toml places the sections in them (hidden: left out). -->
 <div class="layout">
+<section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
 <div class="toprow col" id="area-top" hidden></div>
 <main>
   <div class="col" id="area-left">
@@ -627,6 +659,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   <div id="modelbody"></div>
 </aside>
 <div id="card"></div>
+<div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
+  <div class="qmhead"><h2>Questions for you</h2><button type="button" class="x" id="qmodalclose" title="dismiss (Esc)">×</button></div>
+  <div id="qmodalbody"></div></div></div>
 <script>
 "use strict";
 const HIST = 180;
@@ -1645,10 +1680,103 @@ document.getElementById("maildraft").addEventListener("keydown", e => { if (e.ke
 document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if (mail.open) setMailOpen(false);
+    if (quest.modal) setQuestionsOpen(false);
+    else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
   }
 });
+
+// Questions for you (`msg ask-owner`): open questions asked of `[web] as`, in any team (the team
+// filter does not hide them). The header badge counts them; the popup opens on load while any is
+// open and when one arrives that this browser has not shown; the panel lists them until answered.
+const quest = { shown: new Set(), loaded: false, modal: false, drafts: new Map(), choice: new Map(), state: new Map() };
+try { quest.shown = new Set(JSON.parse(localStorage.getItem("dasteam-questions-shown") || "[]")); } catch (e) {}
+// By agent (with its teams), the agent with the oldest question first; each one's oldest first.
+function questionGroups(qs) {
+  const by = new Map();
+  for (const q of [...qs].sort((a, b) => a.created_at - b.created_at || a.id - b.id)) {
+    if (!by.has(q.asker)) by.set(q.asker, { asker: q.asker, teams: [], questions: [] });
+    const g = by.get(q.asker);
+    g.questions.push(q);
+    if (!g.teams.includes(q.topic)) g.teams.push(q.topic);
+  }
+  return [...by.values()].map(g => ({ ...g, teams: g.teams.sort() }));
+}
+// The questions that open the popup: all open ones on load, later those not shown before.
+function questionsToShow(qs, shown, onLoad) {
+  return qs.filter(q => onLoad || !shown.has(q.id)).map(q => q.id);
+}
+function questionCard(q, s, where) {
+  const st = quest.state.get(q.id) || {}, picked = quest.choice.get(q.id) || "";
+  const task = q.task_id ? (s.tasks || []).find(t => t.id === q.task_id) : null;
+  const text = el("textarea", { class: "qtext", "data-qid": q.id, "data-where": where, rows: 2,
+    placeholder: "Your answer (optional with an option); ⌘/Ctrl+Enter submits",
+    oninput: e => quest.drafts.set(q.id, e.target.value),
+    onkeydown: e => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); answerQuestion(q.id); } } });
+  text.value = quest.drafts.get(q.id) || "";
+  return el("div", { class: "q" },
+    el("div", { class: "line" },
+      el("span", { class: "num faint", text: "#" + q.id }),
+      el("span", { class: "muted", text: q.topic }),
+      q.task_id ? el("span", { class: "num faint", text: "task #" + q.task_id, card: task ? ["task:" + q.task_id, () => taskCard(task)] : null }) : null,
+      el("span", { class: "num faint age", title: q.time, text: age(s.t - q.created_at) })),
+    el("div", { class: "qbody md" }, md(q.text)),
+    el("div", { class: "qacts" },
+      q.options.map(o => el("button", { type: "button", class: "qopt", "aria-pressed": String(picked === o), disabled: st.pending,
+        text: o, onclick: () => { quest.choice.set(q.id, picked === o ? "" : o); memo.questions = null; render(); } })),
+      text,
+      el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Submit",
+        onclick: () => answerQuestion(q.id) })),
+    st.error ? el("div", { class: "qerr", role: "alert", text: st.error }) : null);
+}
+function questionList(qs, s, where) {
+  return el("div", { class: "qlist tasklist" }, questionGroups(qs).map(g => el("div", { class: "teamnode" },
+    el("div", { class: "team", text: g.asker + " · " + g.teams.join(", ") }),
+    g.questions.map(q => questionCard(q, s, where)))));
+}
+function renderQuestions(s) {
+  const all = s.questions || [], ids = new Set(all.map(q => q.id));
+  for (const m of [quest.drafts, quest.choice, quest.state]) for (const k of [...m.keys()]) if (!ids.has(k)) m.delete(k);
+  const open = all.filter(q => !(quest.state.get(q.id) || {}).done);
+  if (questionsToShow(open, quest.shown, !quest.loaded).length) quest.modal = true;
+  quest.loaded = true;
+  quest.shown = new Set([...quest.shown].filter(id => ids.has(id)).concat(open.map(q => q.id)));
+  try { localStorage.setItem("dasteam-questions-shown", JSON.stringify([...quest.shown])); } catch (e) {}
+  if (!open.length) quest.modal = false;
+  setText("qbadge", open.length ? String(open.length) : "");
+  setText("qnum", open.length ? String(open.length) : "");
+  document.getElementById("qbtn").hidden = !open.length;
+  document.getElementById("sec-questions").hidden = !open.length;
+  // A rebuild keeps the answer being typed: its draft, and the caret where it was.
+  const a = document.activeElement, focus = a && a.dataset && a.dataset.qid
+    ? { id: a.dataset.qid, where: a.dataset.where, start: a.selectionStart, end: a.selectionEnd } : null;
+  replace("questions", open.length ? questionList(open, s, "panel") : null);
+  replace("qmodalbody", quest.modal ? questionList(open, s, "modal") : null);
+  document.getElementById("qmodal").hidden = !quest.modal;
+  if (focus) {
+    const t = document.querySelector(`textarea[data-qid="${focus.id}"][data-where="${focus.where}"]`);
+    if (t) { t.focus(); try { t.setSelectionRange(focus.start, focus.end); } catch (e) {} }
+  }
+}
+function setQuestionsOpen(open) { quest.modal = open; memo.questions = null; render(); }
+async function answerQuestion(id) {
+  const st = quest.state.get(id) || {};
+  if (!snap?.token || st.pending) return;
+  const choice = quest.choice.get(id) || "", text = (quest.drafts.get(id) || "").trim();
+  if (!choice && !text) { quest.state.set(id, { error: "Choose an option or write an answer." }); memo.questions = null; render(); return; }
+  quest.state.set(id, { pending: true }); memo.questions = null; render();
+  try {
+    const r = await fetch("api/questions/answer", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token }, body: JSON.stringify({ id, choice, text }) });
+    const res = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+    quest.state.set(id, { done: true });  // gone from the page now; the next snapshot drops it
+  } catch (e) { quest.state.set(id, { error: `Could not answer. ${e.message || e}` }); }
+  memo.questions = null; render();
+}
+document.getElementById("qbtn").addEventListener("click", () => setQuestionsOpen(!quest.modal));
+document.getElementById("qmodalclose").addEventListener("click", () => setQuestionsOpen(false));
+document.getElementById("qmodal").addEventListener("click", e => { if (e.target.id === "qmodal") setQuestionsOpen(false); });
 
 function render() {
   if (!snap) return;
@@ -1663,6 +1791,7 @@ function render() {
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
   section("mail", [s.mail, mail.open, mail.team, mail.seen], () => renderMail(s));
+  section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;
   section("modelchip", [mp && mp.chip, mp && mp.state, activePopup === "model"], () => renderModelChip(s));
   section("model", [mp, s.queue.model && s.queue.model.accuracy, activePopup === "model", ui.modelWin, ui.modelMachines,

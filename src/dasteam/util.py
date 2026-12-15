@@ -81,6 +81,15 @@ class UsageError(Exception):
     """CLI usage / validation error (exits with EX_USAGE=64)."""
 
 
+class NotFound(UsageError):
+    """The record a request names does not exist (the dashboard answers 404, the daemon too)."""
+
+
+class Conflict(UsageError):
+    """The record is no longer in the state the request needs, e.g. a question already answered
+    (the dashboard answers 409, the daemon too)."""
+
+
 class ServiceUnavailable(Exception):
     """A service the command relies on is missing or cannot work (exits with EX_UNAVAILABLE=69)."""
 

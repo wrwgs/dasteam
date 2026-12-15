@@ -259,7 +259,8 @@ def collect(
 ) -> dict[str, Any]:
     """One snapshot. Jobs come in `job_order` (running first, then priority, then age); messages oldest
     first; `tasks` adds the open tasks and `bodies` the message bodies (cut at BODY_PREVIEW);
-    `mail_as` adds `mail`: the messages that name sent or received, in any team."""
+    `mail_as` adds `mail`: the messages that name sent or received, in any team, and fills
+    `questions` (`owner_questions`): the open questions asked of that name, in any team."""
     m = sampler.sample(0.0)
     now = now_ts()
     jobs = store.list_jobs(queue_name=queue_name, active_only=True, limit=job_limit)
@@ -395,7 +396,17 @@ def collect(
                                                                   config, bodies=True)}
     if tasks:
         snap["tasks"] = [t for t in store.list_tasks(states=["backlog", "open"]) if t["topic"] in live]
+    snap["questions"] = owner_questions(store, config, mail_as) if mail_as else []
     return snap
+
+
+def owner_questions(store: LocalStore | RemoteStore, config: DasteamConfig, owner: str) -> list[dict[str, Any]]:
+    """The open questions asked of `owner`, oldest first, as the dashboard shows them: each whole
+    (a question is at most `inline_body_limit` bytes), with its local time. Few are open, and the
+    store selects them by state, so this is O(open questions)."""
+    keys = ("id", "topic", "asker", "asker_key", "subject", "text", "options", "task_id", "created_at")
+    return [{**{k: q[k] for k in keys}, "time": fmt_ts(q["created_at"], config.timezone, include_date=True)}
+            for q in store.owner_questions(to=owner)]
 
 
 def host_metrics(snap: dict[str, Any]) -> HostMetrics:
