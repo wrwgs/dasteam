@@ -200,9 +200,10 @@ class History:
     def mem_reservation_gib(self, key_exact: str, key_family: str, typical_gib: float,
                             override_cap_gib: float | None = None) -> float | None:
         """The reservation of a run of this command planned at `typical_gib`: its peak's quantile at
-        `1 - mem_exceed_target` under the command's spread (`mem_spread`), never below the typical
-        nor above the shard's cap; None while there is no spread (the predictor's own high
-        estimate applies)."""
+        `1 - mem_exceed_target` under the command's spread (`mem_spread`) and at least the
+        command's floor (`mem_spread.floor_gib`: the size at most that share of its recent runs
+        went above), never below the typical nor above the shard's cap; None while there is no
+        spread (the predictor's own high estimate applies)."""
         f = self.mem_spread(key_exact, key_family)
         if f is None:
             return None

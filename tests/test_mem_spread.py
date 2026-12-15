@@ -39,6 +39,14 @@ def _command(rng: random.Random, key: str, fam: str, n: int, start: int, typ: fl
     return [_row(start + i, key, fam, typ * math.exp(rng.gauss(0.0, 0.05)), typ) for i in range(n)]
 
 
+def _spread_only(h: History, key: str, fam: str, typ: float) -> float:
+    """The reservation `h` gives a run of `key` planned at `typ` without the command's floor."""
+    f = h.mem_spread(key, fam)
+    assert f is not None
+    spread = mem_spread.reservation_gib(typ, f._replace(floor_gib=None), h.spread.alpha)
+    return max(typ, min(spread, h.mem_cap_gib(key, fam)))
+
+
 class TestKillWidensTheBound(unittest.TestCase):
     def setUp(self) -> None:
         rng = random.Random(7)
@@ -54,17 +62,19 @@ class TestKillWidensTheBound(unittest.TestCase):
         typ0, bound0, _ = before.mem_profile_gib("p|tool c", "p|tool")
         typ1, bound1, _ = after.mem_profile_gib("p|tool c", "p|tool")
         self.assertEqual(typ1, typ0)
-        # The t fit takes one kill among 40 tight runs as a tail event: it widens the bound, by
-        # less than the normal would (here 4.74 -> 4.78 GiB; the normal: 4.46 -> 5.53).
+        # The t fit takes one kill among 40 tight runs as a tail event: it widens the spread, by
+        # less than the normal would (here 4.74 -> 4.78 GiB; the normal: 4.46 -> 5.53); the floor
+        # of 41 runs is their largest size, the kill's 9 GiB (`TestFloor`).
         self.assertGreater(bound1, bound0)
+        self.assertEqual(bound1, 9.0)
         # the model predictor plans with the same spread on its own typical
         m0, m1 = self._model(before), self._model(after)
         self.assertEqual((m0.typical_gib, m1.typical_gib), (4.0, 4.0))
         self.assertGreater(m1.bound_gib, m0.bound_gib)
-        # each further kill widens it further
-        bounds = [History([*self.base, *[_row(9000 + i, "p|tool c", "p|tool", 9.0, 4.0, censored=True)
-                                         for i in range(k)]]).mem_profile_gib("p|tool c", "p|tool")[1] for k in (1, 2, 5)]
-        self.assertEqual(bounds, sorted(set(bounds)))
+        # each further kill widens the spread further
+        spreads = [_spread_only(History([*self.base, *[_row(9000 + i, "p|tool c", "p|tool", 9.0, 4.0, censored=True)
+                                                       for i in range(k)]]), "p|tool c", "p|tool", 4.0) for k in (1, 2, 5)]
+        self.assertEqual(spreads, sorted(set(spreads)))
 
     def test_many_kills_do_not_move_the_typical(self) -> None:
         kills = [_row(9000 + i, "p|tool c", "p|tool", 8.0, 4.0, censored=True) for i in range(40)]
@@ -83,6 +93,78 @@ class TestKillWidensTheBound(unittest.TestCase):
         self.assertGreaterEqual(d1, d0)
         self.assertLess((d1 - d0) / d0, 0.02)
         self.assertEqual(before.mem_profile_gib("p|tool d", "p|tool")[0], after.mem_profile_gib("p|tool d", "p|tool")[0])
+
+
+class TestFloor(unittest.TestCase):
+    """The per-command floor (`mem_spread.floor_gib`): the reservation is at least the smallest size
+    that at most `floor(alpha * n)` of the command's last `W_CMD` runs went above."""
+
+    def _hist(self, n_runs: int, extra: list[dict], seed: int = 7) -> History:
+        rng = random.Random(seed)
+        return History(_background(rng) + _command(rng, "p|tool c", "p|tool", n_runs, 1000) + extra)
+
+    @staticmethod
+    def _kills(n: int, size: float, start: int = 9000) -> list[dict]:
+        return [_row(start + i, "p|tool c", "p|tool", size, 4.0, censored=True) for i in range(n)]
+
+    def test_a_five_kills_in_45_runs_lift_the_reservation_to_their_size(self) -> None:
+        h = self._hist(40, self._kills(5, 9.0))
+        # the spread alone puts the 5 kills into its tail: 4.87 GiB
+        self.assertLess(_spread_only(h, "p|tool c", "p|tool", 4.0), 5.0)
+        self.assertGreaterEqual(h.mem_reservation_gib("p|tool c", "p|tool", 4.0), 9.0)
+        self.assertGreaterEqual(h.mem_profile_gib("p|tool c", "p|tool")[1], 9.0)
+
+    def test_b_a_command_without_kills_keeps_its_spread_reservation(self) -> None:
+        """This pins the case of `W_CMD` (50) runs of a tight distribution: the floor (the second
+        largest of the 50) lets 1 run above it and is below the spread reservation, which stands
+        unchanged; with 40 runs the floor is their largest, below the spread reservation too."""
+        for n in (mem_spread.W_CMD, 40):
+            h = self._hist(n, [])
+            f = h.mem_spread("p|tool c", "p|tool")
+            assert f is not None and f.floor_gib is not None
+            sizes = [r["anon_gib"] for r in h._by_exact["p|tool c"]]
+            self.assertLessEqual(sum(s > f.floor_gib for s in sizes), math.floor(0.02 * n))
+            spread = _spread_only(h, "p|tool c", "p|tool", 4.0)
+            self.assertLess(f.floor_gib, spread)
+            self.assertEqual(h.mem_reservation_gib("p|tool c", "p|tool", 4.0), spread)
+
+    def test_c_one_kill_in_50_runs_does_not_lift_it(self) -> None:
+        h = self._hist(49, self._kills(1, 9.0))
+        f = h.mem_spread("p|tool c", "p|tool")
+        assert f is not None
+        self.assertLess(f.floor_gib, 5.0)  # the largest of the 49 runs that finished
+        res = h.mem_reservation_gib("p|tool c", "p|tool", 4.0)
+        self.assertEqual(res, _spread_only(h, "p|tool c", "p|tool", 4.0))
+        self.assertLess(res, 9.0)
+
+    def test_d_edges_of_the_rank(self) -> None:
+        floor = mem_spread.floor_gib
+        self.assertIsNone(floor([], 0.02))
+        sizes = [float(i) for i in range(1, 101)]
+        self.assertEqual(floor(sizes[:49], 0.02), 49.0)  # n < 1/alpha: the largest
+        self.assertEqual(floor(sizes[:50], 0.02), 49.0)  # n = 50: one may be above, the second largest
+        self.assertEqual(floor(sizes, 0.02), 98.0)  # n = 100: two may be above
+        self.assertEqual(floor([3.0] * 48 + [5.0, 5.0], 0.02), 5.0)  # a tie at the top: none is above 5
+        self.assertEqual(floor([1.0] * 71 + [2.0] * 29, 0.29), 1.0)  # 0.29 * 100 is 29 runs, not 28
+        # through the history: a peak of 9 GiB (not a kill) among 49 runs is the floor; at the
+        # 50th run it may be the one run above it
+        h49 = self._hist(48, [_row(9000, "p|tool c", "p|tool", 9.0, 4.0)])
+        self.assertGreaterEqual(h49.mem_reservation_gib("p|tool c", "p|tool", 4.0), 9.0)
+        h50 = self._hist(48, [_row(9000, "p|tool c", "p|tool", 9.0, 4.0), _row(9001, "p|tool c", "p|tool", 4.0, 4.0)])
+        self.assertLess(h50.mem_reservation_gib("p|tool c", "p|tool", 4.0), 9.0)
+        # the window is the fit's: a kill followed by W_CMD runs no longer counts
+        old = self._hist(0, [*self._kills(1, 9.0, 900), *_command(random.Random(1), "p|tool c", "p|tool", 50, 1000)])
+        f = old.mem_spread("p|tool c", "p|tool")
+        assert f is not None and f.floor_gib is not None
+        self.assertLess(f.floor_gib, 5.0)
+
+    def test_e_a_killed_or_preempted_run_counts_at_the_size_it_reached(self) -> None:
+        h = self._hist(40, self._kills(1, 7.5))
+        self.assertEqual(h.mem_reservation_gib("p|tool c", "p|tool", 4.0), 7.5)
+        pre = _row(9000, "p|tool c", "p|tool", 6.5, 4.0, censored=True)
+        pre["exit_code"] = 137  # preempted: a signal, not the memory-kill exit, after 10 s
+        h = self._hist(40, [pre])
+        self.assertEqual(h.mem_reservation_gib("p|tool c", "p|tool", 4.0), 6.5)
 
 
 class TestFallbackChain(unittest.TestCase):
