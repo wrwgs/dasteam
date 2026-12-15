@@ -9,6 +9,7 @@ The team, the queue and the machine on one live page, without waking an agent. `
 - [Remote access and security](#remote-access-and-security)
 - [Mail from the page](#mail-from-the-page)
 - [Owner questions](#owner-questions)
+- [The job menu](#the-job-menu)
 - [What the marks mean](#what-the-marks-mean)
 - [`dasteam top`](#dasteam-top)
 
@@ -69,6 +70,27 @@ The question is a message of kind `owner_question` in the asker's team; its stat
 - **Ask back** with text alone: the asker gets a `question` mail and the question waits on the agent, which answers with `msg ask-owner --reply <id> "..."`; then it waits on you again.
 - The asker (or its parent) may withdraw it (`msg ask-owner --withdraw <id> "answered in chat"`). `msg ask-owner --list` shows the open ones.
 - The question text is at most `inline_body_limit` (4 KB) and never cut: details go in a file it names.
+
+## The job menu
+
+Right-click a job in the Queue section (on a phone or tablet: hold a finger on it for half a second) for a menu on that job:
+
+- **Priority**: `high`, `medium`, `low`, the classes of `queue prio`, with the current one marked. One click moves the job; the row changes with the next snapshot.
+- **Cancel job…**: a confirmation names the job and its label (**Cancel job** or **Keep**), then cancels it as `queue cancel` does.
+
+The menu is offered only for a queued or running job, and only with `[web] as` set. Esc, a click outside, scrolling or resizing closes it; an error shows in the menu. A plain click on the row still opens the job's details.
+
+The person at the page acts as the owner: they may change any job's class, and their raise to `high` needs no architect's approval. The change is recorded under the `[web] as` name like a CLI change ([queue.md](queue.md#priorities-approval-and-exclusive-shards)), with the reason "the owner's decision on the dashboard". These rights come only from the page, behind its token and `Origin` check ([Remote access and security](#remote-access-and-security)). `queue prio <job> high --who <owner>` on the CLI does not grant them: that name gets ordinary rights (its own jobs only, and a raise to `high` waits for an architect).
+
+The page sends `POST /api/jobs/prio` `{"id", "prio"}` and `POST /api/jobs/cancel` `{"id"}`. Responses:
+
+| Code | When |
+|---|---|
+| 200 | done |
+| 400 | a malformed request, an unknown class, no `[web] as`, or a change the queue refuses (for example, raising a job with exclusive shards) |
+| 403 | no or stale token, or a foreign `Origin` |
+| 404 | no such job |
+| 409 | the job has ended, or already has that class |
 
 ## What the marks mean
 

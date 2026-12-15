@@ -4518,14 +4518,16 @@ class LocalStore:
             return {"job_id": job_id, "shard_id": shard_id, "requested": True}
 
     def change_job_prio(self, *, job_id: str, prio: str, old: str, by: str, approval: str | None,
-                        approved_by: str | None, reason: str | None = None) -> dict[str, Any]:
+                        approved_by: str | None, reason: str | None = None, as_owner: bool = False) -> dict[str, Any]:
         """Move a queued or running job from class `old` to `prio` on behalf of `by`, with the
         approval the caller decided (`queue prio`: `_approval` when raising to high). `reason` is
         why it asks for high; any earlier high reason is dropped with the class. Only the job's
-        submitter, or a manager or architect of its team, changes it; a job no longer in `old`
-        (changed meanwhile) is refused. The change is appended to the manifest's `prio_changes`
-        (`t`, `by`, `old`, `new`, `approval`) for `queue show`, and logged as a `prio` event in the
-        queue's event log. Returns the job."""
+        submitter, or a manager or architect of its team, changes it; `as_owner` (the dashboard's
+        job menu, behind its page token; never the CLI) changes any job. Raises
+        NotFound for no such job and Conflict for a job that has ended or is no longer in `old`
+        (changed meanwhile). The change is appended to the manifest's `prio_changes` (`t`, `by`,
+        `old`, `new`, `approval`) for `queue show`, and logged as a `prio` event in the queue's
+        event log. Returns the job."""
         if prio not in VALID_QUEUE_PRIOS:
             raise UsageError(f"invalid prio {prio!r} (expected one of {', '.join(VALID_QUEUE_PRIOS)})")
         if approval not in (None, "pending", "approved", "denied"):
@@ -4536,12 +4538,12 @@ class LocalStore:
             row = conn.execute("SELECT queue_name, who, team, prio, state, manifest FROM jobs WHERE id = ?",
                                (job_id,)).fetchone()
             if not row:
-                raise UsageError(f"job {job_id!r} not found")
+                raise NotFound(f"job {job_id!r} not found")
             if row["state"] not in ("queued", "running"):
-                raise UsageError(f"job {job_id} is {row['state']}: only a queued or running job changes class")
+                raise Conflict(f"job {job_id} is {row['state']}: only a queued or running job changes class")
             if row["prio"] != old:
-                raise UsageError(f"job {job_id} is {row['prio']} now, not {old}")
-            if not self._may_change_job(conn, row, by_key):
+                raise Conflict(f"job {job_id} is {row['prio']} now, not {old}")
+            if not as_owner and not self._may_change_job(conn, row, by_key):
                 raise UsageError(f"only the job's submitter ({row['who']}), or a manager or architect of team "
                                  f"{row['team']}, changes the class of job {job_id}")
             manifest = json.loads(row["manifest"])
