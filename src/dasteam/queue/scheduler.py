@@ -15,15 +15,16 @@ Core invariants:
 - A `high` job is scheduled as `medium` until an architect approves it (`effective_prio`); one
   admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
 - Priority-aware memory pressure victim selection & per-shard runaway cap
-- One host per job: a job is placed the first tick it may start a shard (`job_host`, persisted
-  as `jobs.host`), on the eligible host with the most free cores less the work already placed
-  there and not started (by the plan's estimate, spread over PLACEMENT_HORIZON_S; a tie goes to
-  the local host), whether or not that host admits the shard this tick, and all its shards run
-  there, each when that host admits it. On a remote worker a job with builds runs in that
-  worker's per-job copy of the workspace (its host tree, one snapshot per job), so its builds run
-  once, there; a test-only job runs in the shared workspace. `home_reason` keeps a job on the
-  local host: a test-only job under `test_only_home`, one with an exclusive shard, one with a
-  build outside the workspace
+- One host per job: a job is bound to a host when its first shard starts (`job_host`, persisted
+  as `jobs.host`), and all its shards run there. Until then it is weighed every tick on each
+  eligible host by its predicted finish there (when the host has room for its first shard, by the
+  predicted remaining time of the work there, plus its predicted duration there; a tie goes to
+  the local host), and its first shard may start only on the host of the earliest finish, when
+  that host admits it. On a remote worker a job with builds runs in that worker's per-job copy of
+  the workspace (its host tree, one snapshot per job), so its builds run once, there; a
+  test-only job runs in the shared workspace. `home_reason` keeps a job on the local host: a
+  test-only job under `test_only_home`, one with an exclusive shard, one with a build outside the
+  workspace
 """
 
 from __future__ import annotations
@@ -54,9 +55,6 @@ TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
 # The local host (the dispatcher's) in the plan's worker list and in a job's placement (`jobs.host`).
 LOCAL_HOST = "__local__"
-# Placement looks this far ahead: a host's score is its free cores less the work placed on it and
-# not started, spread over this horizon.
-PLACEMENT_HORIZON_S = 600.0
 MEMORY_KILL_EXIT = 3
 TIMEOUT_EXIT = 124
 # An attempt that could not use its host tree (the sync failed, the tree is gone, a path into the
@@ -101,6 +99,16 @@ class History:
         for r in self.rows:
             self._by_exact.setdefault(r["key_exact"], []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
+
+    def inputs_version(self, key_exact: str, key_family: str) -> tuple[Any, ...]:
+        """What a shard's estimate from this history depends on, in O(1): for its command's runs and
+        its family's (in the order they were recorded), how many and the first and the last
+        recorded. Equal for two histories when they hold the same runs of both, as the window of
+        the history only adds runs at its end and drops them at its start."""
+        out: list[Any] = []
+        for rows in (self._by_exact.get(key_exact), self._by_family.get(key_family)):
+            out.extend((len(rows), rows[0].get("recorded_at"), rows[-1].get("recorded_at")) if rows else (0, None, None))
+        return tuple(out)
 
     def shard_bound_gib(self, spec: dict[str, Any]) -> tuple[float, str]:
         """Memory to reserve for a shard: the lower of what it declares (`mem_gib`) and what
@@ -477,26 +485,35 @@ def committed_mem_gib(
     Returns `(total_committed, typical_pending, tail_pending)`.
     """
     pf = max(0.0, pending_factor)
-    tk = max(0.0, tail_k)
-    linear = 0.0
-    typ_sum = 0.0
-    tail_sq = 0.0
+    linear = typ_sum = tail_sq = 0.0
     for item in items:
-        mem, typical, bound = item[0], item[1], item[2]
-        mean = item[3] if len(item) > 3 else None
-        eff_bound = max(bound, typical)
-        linear += max(0.0, eff_bound - mem)
-        if mean is not None:
-            level = min(float(mean), eff_bound)
-            typ_sum += max(0.0, level - mem)
-        else:
-            level = typical
-            typ_sum += pf * max(0.0, typical - mem)
-        tail = max(0.0, eff_bound - max(mem, level))
-        tail_sq += tail * tail
-    quad = typ_sum + tk * math.sqrt(tail_sq)
-    total = min(linear, quad)
+        lin_i, typ_i, tail_sq_i = _mem_terms(item, pf)
+        linear += lin_i
+        typ_sum += typ_i
+        tail_sq += tail_sq_i
+    total = _mem_total(linear, typ_sum, tail_sq, tail_k)
     return total, typ_sum, max(0.0, total - typ_sum)
+
+
+def _mem_terms(item: tuple[float, ...], pf: float) -> tuple[float, float, float]:
+    """One shard's terms of `committed_mem_gib` (its linear bound, its expected growth and its
+    squared tail), which add over shards."""
+    mem, typical, bound = item[0], item[1], item[2]
+    mean = item[3] if len(item) > 3 else None
+    eff_bound = max(bound, typical)
+    if mean is not None:
+        level = min(float(mean), eff_bound)
+        typ = max(0.0, level - mem)
+    else:
+        level = typical
+        typ = pf * max(0.0, typical - mem)
+    tail = max(0.0, eff_bound - max(mem, level))
+    return max(0.0, eff_bound - mem), typ, tail * tail
+
+
+def _mem_total(linear: float, typ_sum: float, tail_sq: float, tail_k: float) -> float:
+    """`committed_mem_gib`'s total from the summed terms."""
+    return min(linear, typ_sum + max(0.0, tail_k) * math.sqrt(max(0.0, tail_sq)))
 
 
 def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> dict[str, Any]:
@@ -693,8 +710,8 @@ class CandidateShard:
     typical_gib: float = 0.0
     worker: str | None = None
     mean_gib: float | None = None  # measured time-averaged memory of this command, if known
-    # The host its job is placed on (LOCAL_HOST or a worker's name); None: not placed yet (the plan
-    # places it before it picks any start).
+    # The host its job is bound to (LOCAL_HOST or a worker's name); for a job not bound yet, None
+    # until the plan's binding pass sets the host it may start on this tick.
     job_host: str | None = None
     # Its job may be placed only on the local host (`home_reason`).
     home_only: bool = False
@@ -774,8 +791,8 @@ class PlanResult:
     committed_tail_gib: float = 0.0
     # The hosts (worker names) draining for a waiting exclusive shard this tick.
     draining: list[str | None] = field(default_factory=list)
-    # The jobs placed this tick, whether or not a shard of theirs starts in it: job id -> {"host",
-    # "scores" (each eligible host's), "core_s"}.
+    # The jobs bound this tick (a shard of theirs starts in it): job id -> {"host", "wait_s" and
+    # "run_s" (its predicted wait for room and duration there), "finish_s" (each eligible host's)}.
     placements: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
@@ -1009,6 +1026,114 @@ def _exclusive_units(running: list[RunningShardView]) -> int:
     return sum(r.pools.get("exclusive", 0) for r in running)
 
 
+@dataclass
+class _HostTimeline:
+    """A host's work in the order it is predicted to end, from now: its running shards, each at its
+    predicted remaining time (`RunningShardView.remaining_s`), the not-started work of the jobs
+    bound to it, and the jobs weighed onto it earlier in this tick's binding pass, each job holding
+    its width until its predicted finish (`add`). It keeps
+    the sums of the memory model's terms (`_mem_terms`), so that `wait_s` walks the work once."""
+
+    cpu_avail_raw: float
+    room_gib: float
+    pending_factor: float
+    tail_k: float
+    # (end s from now, cores, memory held now in GiB, memory terms, writes), by end
+    items: list[tuple[float, float, float, tuple[float, float, float], list[str]]] = field(default_factory=list)
+    sums: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    held_gib: float = 0.0  # the memory its work holds now, which its ends give back
+
+    def admits_when_empty(self, mem_item: tuple[float, ...]) -> bool:
+        """Whether a shard of `mem_item` is admitted here once all its work has ended: its memory
+        fits the room then, or the room is at least the 1 GiB on which admission admits any need
+        on an empty host (`_check_admission`)."""
+        room = self.room_gib + self.held_gib
+        return room >= 1.0 or _mem_total(*_mem_terms(mem_item, max(0.0, self.pending_factor)), self.tail_k) <= room
+
+    def add(self, end_s: float, cores: float, mem_gib: float, mem_item: tuple[float, ...], writes: list[str]) -> None:
+        """Work that holds `cores` and `mem_item` from now until `end_s`."""
+        terms = _mem_terms(mem_item, max(0.0, self.pending_factor))
+        i = len(self.items)
+        while i > 0 and self.items[i - 1][0] > end_s:
+            i -= 1
+        self.items.insert(i, (end_s, cores, mem_gib, terms, writes))
+        self.cpu_avail_raw -= cores
+        self.held_gib += mem_gib
+        for k in range(3):
+            self.sums[k] += terms[k]
+
+    def empty_s(self) -> float:
+        """When all its work has ended."""
+        return self.items[-1][0] if self.items else 0.0
+
+    def wait_s(self, cores: float, mem_item: tuple[float, ...], writes: list[str]) -> float:
+        """When a shard of `cores`, `mem_item` and `writes` finds room here: the first end after
+        which its cores and its memory (`committed_mem_gib`, as admission counts it) fit beside
+        the work still running and no write set of that work overlaps its own, at the latest when
+        all of it has ended, as admission admits any need on an empty host that has 1 GiB of
+        memory room (`_check_admission`); never (infinity) on a host that lacks even that room
+        when empty, which no end of work here changes."""
+        lin_c, typ_c, tsq_c = _mem_terms(mem_item, max(0.0, self.pending_factor))
+        lin, typ, tsq = self.sums[0] + lin_c, self.sums[1] + typ_c, self.sums[2] + tsq_c
+        last_write = -1
+        if writes:
+            for i, it in enumerate(self.items):
+                if it[4] and write_sets_overlap(it[4], writes):
+                    last_write = i
+        cpu, room, t = self.cpu_avail_raw, self.room_gib, 0.0
+        for i, (end_s, it_cores, it_mem, (it_lin, it_typ, it_tsq), _) in enumerate(self.items):
+            if i > last_write and cores <= cpu and _mem_total(lin, typ, tsq, self.tail_k) <= room:
+                return t
+            t = end_s
+            cpu += it_cores
+            room += it_mem
+            lin, typ, tsq = lin - it_lin, typ - it_typ, tsq - it_tsq
+        if (cores <= cpu and _mem_total(lin, typ, tsq, self.tail_k) <= room) or self.admits_when_empty(mem_item):
+            return t
+        return math.inf
+
+
+def _secs(s: float) -> float | None:
+    """Seconds as the plan reports them: rounded, None for never (infinity)."""
+    return None if math.isinf(s) else round(s, 1)
+
+
+def _critical_path(shards: list[CandidateShard], worker: str | None) -> tuple[float, float]:
+    """A job's predicted duration on `worker` from now and its work there in core-seconds, over its
+    shards not started yet (`shards`, a ready shard's own candidate among them): the longest chain
+    of `after` among them by each one's estimate there (`est_on`), and the sum of its expected
+    seconds x cores. A dependency that is not among them (done, or running) adds nothing."""
+    by_id = {c.shard_id: c for c in shards}
+    finish: dict[str, float] = {}
+    core_s = 0.0
+    for c in _dag_order(shards):
+        e = c.est_on(worker)
+        core_s += e.expected_s * e.cores
+        finish[c.shard_id] = e.expected_s + max(
+            (finish[d] for d in c.spec.get("after") or [] if d in by_id), default=0.0)
+    return max(finish.values(), default=0.0), core_s
+
+
+def _dag_order(shards: list[CandidateShard]) -> list[CandidateShard]:
+    """`shards` with each after its dependencies among them (the manifest's `after` is acyclic)."""
+    by_id = {c.shard_id: c for c in shards}
+    order: list[CandidateShard] = []
+    seen: set[str] = set()
+    for root in shards:
+        stack = [(root, False)]
+        while stack:
+            c, expanded = stack.pop()
+            if c.shard_id in seen:
+                continue
+            if expanded:
+                seen.add(c.shard_id)
+                order.append(c)
+                continue
+            stack.append((c, True))
+            stack.extend((by_id[d], False) for d in c.spec.get("after") or [] if d in by_id and d not in seen)
+    return order
+
+
 def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueConfig) -> tuple[float, float, int]:
     """Higher score = better host to place `cand` (balances proportional CPU & RAM slack)."""
     cpu_after = max(0.0, ws.cpu_avail - cand.est_on(ws.name).cores)
@@ -1125,36 +1250,7 @@ def plan(
         committed_tail_gib=round(tail_pend, 2),
     )
 
-    def job_core_s(job: dict[str, Any], host: str) -> float:
-        """The work of `job` not started yet on `host`, in core-seconds, by the estimate the plan
-        uses (`estimate`, else the default's): expected seconds x cores of each pending or ready
-        shard. Asked once per job, at its placement (`placed_core_s`), on its host only."""
-        specs = shard_specs(job)
-        total = 0.0
-        for sh in job["shards"]:
-            spec = specs.get(sh["shard_id"])
-            if spec is None or sh["state"] not in ("pending", "ready"):
-                continue
-            if estimate is None:
-                e = default_plan_estimate(history, spec)
-            else:
-                e = estimate(CandidateShard(
-                    job_id=job["id"], shard_id=sh["shard_id"], who=job["who"], team=job.get("team", "default"),
-                    prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
-                    expected_s=0.0), host)
-            total += e.expected_s * e.cores
-        return total
-
-    # The work placed on each host and not started, against which jobs not placed yet are placed:
-    # a placed job's work as estimated at its placement (`placed_core_s`), less the start
-    # estimate of each of its shards that has started (`start_core_s`, kept with the start)
     jobs_by_id = {job["id"]: job for job in jobs}
-    pinned: dict[str, float] = {}
-    for job in jobs:
-        if job.get("host") and job["state"] in ("queued", "running") and not job.get("cancel_requested"):
-            started = sum(float(sh.get("start_core_s") or 0.0) for sh in job["shards"]
-                          if sh["state"] in STARTED_SHARD_STATES)
-            pinned[job["host"]] = pinned.get(job["host"], 0.0) + max(0.0, float(job.get("placed_core_s") or 0.0) - started)
 
     # Build ready candidate list
     candidates: list[CandidateShard] = []
@@ -1272,35 +1368,133 @@ def plan(
             c.ready_at,
         )
 
-    def _placement_score(w: _WorkerState, c: CandidateShard) -> float:
-        """A host's room for `c`'s job, not placed yet: its free cores less the work placed on it
-        and not started, spread over PLACEMENT_HORIZON_S. A host that an exclusive shard holds
-        (running there, or the host draining for one of `c`'s class or a higher one) has no free
-        cores for it: an exclusive shard runs alone."""
-        free = 0.0 if (w.exclusive_running > 0 or not _usable(w, c)) else w.cpu_avail
-        return free - pinned.get(w.host, 0.0) / PLACEMENT_HORIZON_S
+    # Binding: a job is bound to a host when its first shard starts. Each tick, every job not
+    # bound yet that may start a shard (it passed stage 1) is weighed, in stage 3's order, on each
+    # host that may run all its ready shards: its predicted finish there is when that host has room
+    # for its first ready shard (`_HostTimeline.wait_s`: the host's running shards by their
+    # predicted remaining time, the not-started work of the jobs bound to it, and the jobs
+    # weighed onto it earlier in this pass) plus its
+    # predicted duration there (the longer of its critical path, `_critical_path`, and its work
+    # over the host's budget). Its ready shards may start this tick only on the
+    # host of the earliest finish (a tie goes to the local host), by the admission rules; one that
+    # starts binds the job there (`placements`), otherwise the job waits unbound and is weighed
+    # again next tick. A host that runs an exclusive shard has room once it is empty; one draining
+    # for an exclusive shard of the job's class or a higher one, once that shard has run there too;
+    # one under backpressure, not before the first end of its running shards (never while none
+    # runs there).
+    targets: dict[str, dict[str, Any]] = {}
+    timelines: dict[str, _HostTimeline] = {}
+    not_started: dict[str, list[CandidateShard]] = {}
 
-    # Placement: a job not placed yet that may start a shard this tick (it passed stage 1) is placed
-    # now, in stage 3's order, on the best placement score among the hosts eligible for its ready
-    # shards (a tie goes to the local host), whether or not that host admits one of them this tick.
-    # Its shards then wait there by the admission rules (aging and EASY included), as every shard
-    # of a placed job does.
+    def _timeline(w: _WorkerState) -> _HostTimeline:
+        got = timelines.get(w.host)
+        if got is None:
+            # Its free cores now are what is left beside its running shards.
+            got = timelines[w.host] = _HostTimeline(
+                cpu_avail_raw=w.cpu_avail_raw + sum(r.counted_cores for r in w.running), room_gib=w.avail_room_gib,
+                pending_factor=cfg.mem_pending_factor, tail_k=cfg.mem_tail_k)
+            for r in w.running:
+                got.add(r.remaining_s(now), r.counted_cores, r.mem_gib, r.mem_item, r.writes)
+            # The work of the jobs bound here that has not started (it can run nowhere else), as a
+            # job bound in this pass: its width from now until its predicted finish here.
+            for job in jobs:
+                if job.get("host") == w.host and job["state"] in ("queued", "running") \
+                        and not job.get("cancel_requested"):
+                    shards = _not_started(job["id"])
+                    if shards:
+                        run_s, core_s = _duration(shards, w)
+                        if run_s < math.inf:
+                            got.add(run_s, min(w.cpu_budget, core_s / run_s if run_s > 0 else 0.0), 0.0,
+                                    (0.0, 0.0, 0.0), [])
+        return got
+
+    def _duration(shards: list[CandidateShard], w: _WorkerState) -> tuple[float, float]:
+        """A job's predicted duration on `w` over its shards not started yet, and its work there in
+        core-seconds: at least its critical path, and at least its work spread over all the host's
+        cores (the two lower bounds of a schedule's length); never ending (infinity) on a host that
+        does not admit one of its shards even when empty."""
+        path_s, core_s = _critical_path(shards, w.name)
+        if not all(_timeline(w).admits_when_empty(o.item_on(w.name)) for o in shards):
+            return math.inf, core_s
+        return max(path_s, core_s / w.cpu_budget), core_s
+
+    def _not_started(job_id: str) -> list[CandidateShard]:
+        """The job's shards not started yet (pending or ready, not cancelled) as candidates: a ready
+        shard's own, a pending one's made once, so that each asks its estimate on a host once."""
+        got = not_started.get(job_id)
+        if got is not None:
+            return got
+        job = jobs_by_id[job_id]
+        specs = shard_specs(job)
+        cancel_shards = set(job.get("cancel_shards") or [])
+        ready = {o.shard_id: o for o in by_job.get(job_id, [])}
+        got = not_started[job_id] = []
+        for sh in job["shards"]:
+            sid = sh["shard_id"]
+            if sid in cancel_shards or sid not in specs or sh["state"] not in ("pending", "ready"):
+                continue
+            o = ready.get(sid)
+            if o is None:
+                o = CandidateShard(
+                    job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
+                    prio=effective_prio(job), spec=specs[sid], ready_at=0.0, bound_gib=0.0, need_cores=0.0,
+                    expected_s=0.0, est=default_plan_estimate(history, specs[sid]) if estimate is None else None)
+                if estimate is not None:
+                    o.estimator = functools.partial(estimate, o)
+            got.append(o)
+        return got
+
+    def _wait_s(w: _WorkerState, c: CandidateShard) -> float:
+        """When host `w` has room for `c`, the first ready shard of a job not bound yet. A host under
+        backpressure (CPU throttling, memory reclaim, swapping, preemption) admits nothing until
+        its load drops: not before the first predicted end of its running shards, and never
+        (infinity) while nothing of the queue runs there to end (the pressure comes from outside)."""
+        tl = _timeline(w)
+        if w.exclusive_running > 0:
+            wait = tl.empty_s()
+        elif not _usable(w, c):  # draining for an exclusive shard ahead of `c`
+            assert drain_lead is not None
+            wait = tl.empty_s() + drain_lead.est_on(w.name).expected_s
+        else:
+            e = c.est_on(w.name)
+            wait = tl.wait_s(e.cores, c.item_on(w.name), c.spec.get("writes") or [])
+        if w.backpressure is not None:
+            wait = max(wait, min((r.remaining_s(now) for r in w.running), default=math.inf))
+        return wait
+
+    unbindable: set[str] = set()
     for c in sorted(pool_cands, key=_fair_order):
-        if c.job_host is not None:
+        if c.job_host is not None or c.job_id in targets or c.job_id in unbindable:
             continue
         mine = by_job[c.job_id]
         hosts = [w for w in worker_states if all(w.eligible(o) for o in mine)]
         if not hosts:
+            unbindable.add(c.job_id)
             continue
-        scores = {w.host: _placement_score(w, c) for w in hosts}
-        best = max(hosts, key=lambda w: (round(scores[w.host], 6), w.is_local))
-        core_s = job_core_s(jobs_by_id[c.job_id], best.host)
-        res.placements[c.job_id] = {
-            "host": best.host, "core_s": round(core_s, 1), "scores": {h: round(v, 2) for h, v in scores.items()},
+        shards = _not_started(c.job_id)
+        pred: dict[str, tuple[float, float, float]] = {}
+        for w in hosts:
+            run_s, core_s = _duration(shards, w)
+            pred[w.host] = (_wait_s(w, c), run_s, core_s)
+        best = min(hosts, key=lambda w: (round(pred[w.host][0] + pred[w.host][1], 3), not w.is_local))
+        wait_s, run_s, core_s = pred[best.host]
+        targets[c.job_id] = {
+            "host": best.host, "wait_s": _secs(wait_s), "run_s": _secs(run_s),
+            "finish_s": {h: _secs(v[0] + v[1]) for h, v in pred.items()},
         }
-        pinned[best.host] = pinned.get(best.host, 0.0) + core_s
+        # The job holds its average width on the host (at least its first shard's cores, at most
+        # the host's budget) from now until its predicted finish there.
+        e = c.est_on(best.name)
+        width = min(best.cpu_budget, max(e.cores, core_s / run_s if 0 < run_s < math.inf else 0.0))
+        _timeline(best).add(wait_s + run_s, width, 0.0, c.item_on(best.name), c.spec.get("writes") or [])
         for o in mine:
             o.job_host = best.host
+    if unbindable:
+        # Its ready shards may not all run on one host: it cannot be bound.
+        for c in pool_cands:
+            if c.job_id in unbindable:
+                res.blocked_reasons[(c.job_id, c.shard_id)] = "no-worker"
+        pool_cands = [c for c in pool_cands if c.job_id not in unbindable]
 
     def _pick_worker(
         cand: CandidateShard,
@@ -1514,6 +1708,9 @@ def plan(
         _commit(picked[0], picked[1])
         remaining = [c for c in remaining if (c.job_id, c.shard_id) != (picked[0].job_id, picked[0].shard_id)]
 
+    for c in res.starts:
+        if c.job_id in targets:
+            res.placements.setdefault(c.job_id, targets[c.job_id])
     return res
 
 

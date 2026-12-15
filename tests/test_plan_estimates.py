@@ -497,25 +497,23 @@ class TestRolls(unittest.TestCase):
                     return real(self, *a, **k)
 
                 with mock.patch.object(ModelWeights, "roll", counted):
-                    # Each job is placed first (the tasks on w1, which has more free cores; the
-                    # builds on the dispatcher's host), and its work weighed there: one roll per
-                    # shard on its host only. Admission then asks the same pairs: memo hits. All
-                    # wait on mem.
+                    # Each job not bound yet is weighed on each host that may run it: the tasks on
+                    # both hosts, the builds on the dispatcher's host only; one roll per shard and
+                    # host, which admission then takes from the candidate. All wait on mem.
                     h.tick()
                     est = tick_events(h)[-1]["est"]
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2 * n, 2 * n, 2 * n))
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (3 * n, 3 * n, 0))
                     calls.clear()
                     h.tick()  # nothing started or ended
                     est = tick_events(h)[-1]["est"]
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (0, 0, 2 * n))
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (0, 0, 3 * n))
                     h.submit("j-x", [{"id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
                     calls.clear()
                     h.tick()  # S starts on w1 (the host has room for 0.6 GiB only): its rolls, none at its start
                     est = tick_events(h)[-1]["est"]
                     self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")
-                    # S's job is placed on w1 (one roll, its work there), and S's admission there
-                    # takes the same estimate from the memo
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (1, 1, 2 * n + 1))
+                    # S is weighed on both hosts (two rolls); the backlog's rolls are kept
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2, 2, 3 * n))
                     w1 = h.workers["w1"]
                     tok = next(t for t, u in w1.units.items() if u["shard"] == "S")
                     w1.units[tok].update(left=1, receipt=X_RECEIPT)
@@ -525,6 +523,38 @@ class TestRolls(unittest.TestCase):
                 line = next(x for x in h.shadow_lines() if x.get("shard") == "S")
                 self.assertEqual(line["raw"], [round(v, 4) for v in ev["est"]["raw"]])
                 self.assertEqual(ev["shadow"]["raw"], line["raw"])
+            finally:
+                h.close()
+
+
+class TestRollsOnce(unittest.TestCase):
+    def test_4_b_a_waiting_shard_is_rolled_once_per_host(self) -> None:
+        """A waiting shard is rolled once per host, not again when the running set of a host
+        changes: A0..A2 wait (on mem, the model's peak of 30 GiB) while S starts on w1; the ticks
+        after their first roll S's own rolls, and none of theirs."""
+        with tempfile.TemporaryDirectory() as td:
+            h = model_harness(Path(td), "model", {BIG: {7: 30.0}})
+            try:
+                filled(h)
+                h.submit("j-a", [{"id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
+                                  "expected_s": 30} for i in range(3)])
+                rolled: list[str] = []
+                real = ModelWeights.roll
+
+                def counted(self: ModelWeights, *a: Any, **k: Any) -> Any:
+                    rolled.append(next((t for t in a[0] if t in ("a0", "a1", "a2", "s")), "?"))
+                    return real(self, *a, **k)
+
+                with mock.patch.object(ModelWeights, "roll", counted):
+                    h.tick()
+                    self.assertEqual(sorted(set(rolled)), ["a0", "a1", "a2"])
+                    rolled.clear()
+                    h.submit("j-x", [{"id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
+                    for _ in range(3):
+                        h.tick()
+                    self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")  # w1's running set changed
+                    self.assertEqual({s["state"] for s in h.store.get_job("j-a")["shards"]}, {"ready"})
+                    self.assertEqual(sorted(set(rolled)), ["s"])
             finally:
                 h.close()
 

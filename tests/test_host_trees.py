@@ -4,6 +4,7 @@ worker's path rewrite and tree removal, and schema 28."""
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -206,33 +207,45 @@ class TestPlacementFields(TempDirCase):
 
 
 # ------------------------------------------------------------------
-# Schema 28 (jobs.host); instance rows from before
+# Schema 28 (jobs.host) and 29 (no placement estimates); instance rows from before
 # ------------------------------------------------------------------
 
 class TestSchema(TempDirCase):
-    def test_upgrade_from_27_adds_the_placement_columns(self) -> None:
-        cfg = load_config(home=self.tmp / "home")
+    def upgraded(self, version: int) -> None:
+        """A store at `version` (27: without `jobs.host`; 28: with the placement estimates)
+        migrates to 29: `jobs.host`, and neither `jobs.placed_core_s` nor `shards.start_core_s`."""
+        cfg = load_config(home=self.tmp / f"home{version}")
         LocalStore(cfg).close()
         conn = sqlite3.connect(cfg.db_path)
-        conn.execute("ALTER TABLE jobs DROP COLUMN host")
-        conn.execute("ALTER TABLE jobs DROP COLUMN placed_core_s")
-        conn.execute("ALTER TABLE shards DROP COLUMN start_core_s")
-        conn.execute("PRAGMA user_version = 27")
+        if version == 27:
+            conn.execute("ALTER TABLE jobs DROP COLUMN host")
+        else:
+            conn.execute("ALTER TABLE jobs ADD COLUMN placed_core_s REAL")
+            conn.execute("ALTER TABLE shards ADD COLUMN start_core_s REAL")
+        conn.execute(f"PRAGMA user_version = {version}")
         conn.commit()
         conn.close()
         store = LocalStore(cfg)  # migrates
         try:
-            self.assertEqual((SCHEMA_VERSION, store.query_sql("PRAGMA user_version")[0]["user_version"]), (28, 28))
+            self.assertEqual((SCHEMA_VERSION, store.query_sql("PRAGMA user_version")[0]["user_version"]), (29, 29))
+            cols = {r["name"] for r in store.query_sql("SELECT name FROM pragma_table_info('jobs')")}
+            cols |= {r["name"] for r in store.query_sql("SELECT name FROM pragma_table_info('shards')")}
+            self.assertEqual(({"host", "placed_core_s", "start_core_s"} & cols), {"host"})
             manifest = {"workspace": "/w", "shards": [{"id": "b", "cmd": "x"}]}
             store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
                              label="x", manifest=manifest)
             self.assertIsNone(store.get_job("j1")["host"])
-            store.update_job_state(job_id="j1", state="running", host="mac2", placed_core_s=120.0,
-                                   shards=[{"shard_id": "b", "state": "running", "start_core_s": 60.0}])
-            job = store.get_job("j1")
-            self.assertEqual((job["host"], job["placed_core_s"], job["shards"][0]["start_core_s"]), ("mac2", 120.0, 60.0))
+            store.update_job_state(job_id="j1", state="running", host="mac2",
+                                   shards=[{"shard_id": "b", "state": "running"}])
+            self.assertEqual(store.get_job("j1")["host"], "mac2")
         finally:
             store.close()
+
+    def test_upgrade_from_27(self) -> None:
+        self.upgraded(27)
+
+    def test_upgrade_from_28_drops_the_placement_estimates(self) -> None:
+        self.upgraded(28)
 
 
 # ------------------------------------------------------------------
@@ -263,7 +276,8 @@ class TestEndToEndJobTree(TempDirCase):
         self.ws.mkdir()
         (self.ws / "src.txt").write_text("v1")
         self.cfg = load_config(home=self.tmp / "home1")
-        # One core here, sixteen on mac2: the job is placed there
+        # One core here, sixteen on mac2: the job (B of 4 cores: 180 core-s, 90 s on its critical
+        # path) finishes sooner there
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
                                                  cpu_limit_cores=1.0)
         self.store = LocalStore(self.cfg)
@@ -290,12 +304,15 @@ class TestEndToEndJobTree(TempDirCase):
             "env": {"WS_ROOT": str(self.ws)},
             "shards": [
                 {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": ".",
-                 "outputs": ["out"], "cores": 1, "mem_gib": 0.5, "expected_s": 30},
+                 "outputs": ["out"], "cores": 4, "mem_gib": 0.5, "expected_s": 30},
                 {"id": "T1", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "cmd": task},
                 {"id": "T2", "after": ["T1"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "cmd": task},
             ],
         }
-        manifest, _ = validate_manifest(raw, base_dir=self.ws, queue_cfg=self.cfg.queue_config("default"))
+        # Submitted from a host of 16 cores (the declared cores are not clamped to this host's 1)
+        manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
+                                        queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
+                                                                      cpu_limit_cores=None))
         self.store.submit_job(job_id="j-ht", queue_name="default", who="alice", team="default", prio="medium",
                               label="host-trees", manifest=manifest)
 
@@ -343,7 +360,7 @@ class TestEndToEndJobTree(TempDirCase):
         self.assertEqual({starts[s]["snapshot"] for s in ("T1", "T2")} - {None}, {starts["T2"]["snapshot"]})
         [placed] = [e for e in self.events() if e["ev"] == "job_placed"]
         self.assertEqual((placed["job"], placed["host"]), ("j-ht", "mac2"))
-        self.assertGreater(placed["scores"]["mac2"], placed["scores"][self.cfg.queue_local_name])
+        self.assertLess(placed["finish_s"]["mac2"], placed["finish_s"][self.cfg.queue_local_name])
         self.assertFalse(mirror.job_trees_dir(self.trees, "j-ht").exists())
 
 
