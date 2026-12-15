@@ -24,6 +24,10 @@ Core invariants:
   the workspace (its host tree, one snapshot per job), so its builds run once, there; a job
   that names no build runs in the shared workspace. `home_reason` keeps a job on the local host:
   one with an exclusive shard, one with a build outside the workspace
+- Capabilities: a job is placed only on a host whose capabilities (the installed software its
+  probes found, `capabilities.py`) hold every name its shards `require`; while no online host
+  has them, its shards wait with the reason `needs:<names>` (`needs_reason`). A job that
+  requires nothing is placed as before
 """
 
 from __future__ import annotations
@@ -37,7 +41,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import QueueConfig
-from .manifest import no_build_job, paths_inside, write_sets_overlap
+from .capabilities import needs_reason
+from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -714,6 +719,9 @@ class CandidateShard:
     # On a remote worker it runs in that worker's copy of the workspace (its job has builds); the
     # shard of a job that names no build runs in the shared workspace.
     in_tree: bool = True
+    # The capabilities its job requires (all its shards', `job_requires`): it runs only on a host
+    # that has every one.
+    requires: frozenset[str] = frozenset()
     tree: str = "home"  # where it runs once placed: `home` (the workspace) or `host`
     est: PlanEstimate | None = None  # the estimate its fields hold, which its start records
     # The estimate on each worker (by name), asked lazily at its first use and kept for the plan:
@@ -771,6 +779,8 @@ class WorkerView:
     running: list[RunningShardView] = field(default_factory=list)
     backpressure: str | None = None
     max_starts: int | None = None  # None => inherit cfg.max_starts_per_tick; 0 => unlimited
+    # The capabilities its probes found (`capabilities.host_set`); empty until they have run.
+    capabilities: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -992,6 +1002,7 @@ class _WorkerState:
     draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
     host_trees: bool = False
+    capabilities: frozenset[str] = frozenset()
 
     @property
     def host(self) -> str:
@@ -999,6 +1010,8 @@ class _WorkerState:
         return LOCAL_HOST if self.is_local else str(self.name)
 
     def eligible(self, cand: CandidateShard) -> bool:
+        if not cand.requires <= self.capabilities:  # one set inclusion
+            return False
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
             return False
         if cand.job_host is not None:
@@ -1160,6 +1173,7 @@ def plan(
     queue_mem_room_gib: float | None = None,
     workers: list[WorkerView] | None = None,
     estimate: Callable[[CandidateShard, str | None], PlanEstimate] | None = None,
+    capabilities: frozenset[str] = frozenset(),
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
     `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any.
@@ -1168,7 +1182,8 @@ def plan(
     `estimate`: a candidate's estimate on a worker (by name), the queue's predictor's
     (`Predictor.plan_estimate`), asked at its first use for that pair; when omitted, the default's
     from `history` (`default_plan_estimate`), one for every worker. `history` also gives the
-    measured peak a started shard's kill cap is set from (containment, not planning)."""
+    measured peak a started shard's kill cap is set from (containment, not planning).
+    `capabilities`: the local host's, when `workers` is omitted (else each view's own)."""
     worker_states: list[_WorkerState] = []
     if workers is None:
         cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
@@ -1199,6 +1214,7 @@ def plan(
                 backpressure=None,
                 max_starts=cfg.start_limit(queue_mem_room_gib),
                 exclusive_running=_exclusive_units(running),
+                capabilities=frozenset(capabilities),
             )
         )
         primary = worker_states[0]
@@ -1223,6 +1239,7 @@ def plan(
                     max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
                     exclusive_running=_exclusive_units(w.running),
                     host_trees=bool(w.host_trees),
+                    capabilities=frozenset(w.capabilities),
                 )
             )
         primary = next((w for w in worker_states if w.is_local), worker_states[0] if worker_states else None)
@@ -1263,6 +1280,7 @@ def plan(
         job_host = job.get("host")
         home_only = job_host is None and home_reason(job) is not None
         in_tree = not no_build_job(job["manifest"]["shards"])
+        requires = job_requires(job["manifest"]["shards"])
         for sh in job["shards"]:
             sid = sh["shard_id"]
             if sid in cancel_shards or sid not in spec_by_id or sh["state"] != "ready":
@@ -1295,6 +1313,7 @@ def plan(
                     job_host=job_host,
                     home_only=home_only,
                     in_tree=in_tree,
+                    requires=requires,
                 )
             )
 
@@ -1332,13 +1351,18 @@ def plan(
             and PRIO_RANK[c.prio] >= PRIO_RANK[drain_lead.prio]
         )
 
+    def _no_host_reason(c: CandidateShard) -> str:
+        """Why no host is eligible for `c`: the capabilities no online host has, else no worker."""
+        return needs_reason(c.requires, (w.capabilities for w in worker_states)) or "no-worker"
+
     if any(w.draining for w in worker_states):
         kept: list[CandidateShard] = []
         for c in candidates:
             if any(_usable(w, c) for w in worker_states):
                 kept.append(c)
             else:
-                res.blocked_reasons[(c.job_id, c.shard_id)] = "drain-for-exclusive"
+                res.blocked_reasons[(c.job_id, c.shard_id)] = (
+                    needs_reason(c.requires, (w.capabilities for w in worker_states)) or "drain-for-exclusive")
         candidates = kept
 
     # Stage 1: Job-cap & class draining (global)
@@ -1486,10 +1510,11 @@ def plan(
         for o in mine:
             o.job_host = best.host
     if unbindable:
-        # Its ready shards may not all run on one host: it cannot be bound.
+        # Its ready shards may not all run on one host: it cannot be bound. When no online host
+        # has every capability it requires, it waits for one (`needs_reason`).
         for c in pool_cands:
             if c.job_id in unbindable:
-                res.blocked_reasons[(c.job_id, c.shard_id)] = "no-worker"
+                res.blocked_reasons[(c.job_id, c.shard_id)] = _no_host_reason(c)
         pool_cands = [c for c in pool_cands if c.job_id not in unbindable]
 
     def _pick_worker(
@@ -1523,7 +1548,7 @@ def plan(
                 if write_sets_overlap(cand.spec["writes"], ws):
                     return None, "writes"
         if not elig:
-            return None, "no-worker"
+            return None, _no_host_reason(cand)
 
         admitting: list[_WorkerState] = []
         reasons: list[str] = []

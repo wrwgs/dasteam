@@ -31,7 +31,7 @@ from ..util import (
     now_ts,
     wait_slice_s,
 )
-from . import blocked, cache_prune, checks
+from . import blocked, cache_prune, capabilities, checks
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
@@ -559,6 +559,10 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: in
     lines = [_format_job_oneline(job), *_reason_lines(job)]
     for sid, words in (waits or {}).items():
         lines.append(f"  {sid} {words}")
+    for sh in job["shards"]:  # waiting for a host with the capabilities it requires
+        why = str(sh.get("blocked_why") or "")
+        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:")):
+            lines.append(f"  {sh['shard_id']} {blocked.describe(why)[1]}")
     for sh in job["shards"]:
         st = sh["state"]
         if st in ("running", "failed"):
@@ -573,6 +577,26 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: in
     if job["state"] in ("done", "failed", "cancelled"):
         lines.extend(f"  {h}" for h in checks.result_hints(job, long_step_s))
     return "\n".join(lines)
+
+
+def _defined_capabilities(store: Any, queue_name: str) -> dict[str, str]:
+    """The capabilities the queue's dispatcher defines (its `[capabilities]`, which it publishes
+    at its start): name -> probe. None defined while no dispatcher has published them."""
+    meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
+    probes = meta.get("probes") if isinstance(meta, dict) else None
+    return {str(k): str(v) for k, v in probes.items()} if isinstance(probes, dict) else {}
+
+
+def _capability_words(published: Any, probes: dict[str, str]) -> str:
+    """A host's capabilities for `queue workers`: `has=a,b` (`-`: none), `probing` while its
+    probes of the dispatcher's current set run, and each absent name with its reason."""
+    if not probes:
+        return ""
+    if not isinstance(published, dict) or published.get("probes") != probes:
+        return " capabilities=probing"
+    has = ",".join(sorted(capabilities.host_set(published, probes))) or "-"
+    absent = "; ".join(f"no {n}: {why}" for n, why in sorted((published.get("absent") or {}).items()))
+    return f" has={has}" + (f" ({absent})" if absent else "")
 
 
 def _writes_waits(store: Any, job: dict[str, Any]) -> dict[str, str]:
@@ -680,6 +704,9 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--writes", action="append", default=[])
     ps.add_argument("--no-writes", action="store_true")
     ps.add_argument("--after", choices=("none",), help=AFTER_HELP)
+    ps.add_argument("--requires", action="append", default=[], metavar="NAME",
+                    help="installed software the command needs, a capability the dispatcher's [capabilities] "
+                         "defines (repeatable): the job runs only on a host that has it")
     ps.add_argument("--idempotent", action="store_true")
     ps.add_argument("--long", dest="long_reason")
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
@@ -1003,6 +1030,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 queue_cfg=qcfg,
                 check_paths=not args.no_check_paths,
                 history_lookup=hist,
+                capabilities=_defined_capabilities(store, queue_name),
             )
             if args.json:
                 print(json.dumps({"manifest": norm, "warnings": warns}, indent=2))
@@ -1021,7 +1049,8 @@ def run_cli(argv: list[str] | None = None) -> int:
             hist = History(store.load_shard_history(queue_name=queue_name))
             raw = bg.compile_raw(args.target, params=_parse_kv_params(args.param))
             manifest, warns = validate_manifest(
-                raw, base_dir=bg.path.parent, queue_cfg=qcfg, history_lookup=hist, label=args.label or None
+                raw, base_dir=bg.path.parent, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
+                capabilities=_defined_capabilities(store, queue_name),
             )
             return _submit_manifest(
                 store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
@@ -1058,13 +1087,15 @@ def run_cli(argv: list[str] | None = None) -> int:
                     pools=pools or None,
                     label=args.label,
                     after=[] if args.after == "none" else None,
+                    requires=args.requires or None,
                 )
                 if raw["shards"][0]["kind"] != "build" and args.after is None:
                     raise UsageError(single_after_missing(raw["label"]))
                 base = Path(args.cwd).expanduser().resolve()
 
             manifest, warns = validate_manifest(
-                raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None
+                raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
+                capabilities=_defined_capabilities(store, queue_name),
             )
             if args.verbose:
                 for w in warns:
@@ -1229,6 +1260,9 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "workers":
             now = now_ts()
+            caps_meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
+            probes = _defined_capabilities(store, queue_name)
+            local_caps = caps_meta.get("local") if isinstance(caps_meta.get("local"), dict) else {}
             rows = store.list_queue_meta(queue_name=queue_name, prefix="worker:")
             items: list[dict[str, Any]] = []
             for row in rows:
@@ -1254,10 +1288,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                     "avail_room_gib": val.get("avail_room_gib"),
                     "backpressure": val.get("backpressure"),
                     "pressure_reason": val.get("pressure_reason"),
+                    "capabilities": val.get("capabilities"),
                 })
             if args.json:
-                print(json.dumps({"queue": queue_name, "workers": items}, indent=2))
+                print(json.dumps({"queue": queue_name, "capabilities": probes, "local": local_caps,
+                                  "workers": items}, indent=2))
                 return 0
+            if probes:
+                print(f"capabilities: {', '.join(sorted(probes))} (the dispatcher's [capabilities])")
+                print(f"{str(local_caps.get('name') or 'local'):<14} {'dispatcher':<12}"
+                      f"{_capability_words(local_caps.get('probed'), probes)}")
             if not items:
                 print(f"(no remote workers registered for queue {queue_name})")
                 return 0
@@ -1270,7 +1310,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
                     f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-                    f"({it.get('containment') or '-'}){bp}{pr}"
+                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}"
                 )
             return 0
 

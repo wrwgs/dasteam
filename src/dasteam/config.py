@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import socket
 import sys
 import tomllib
@@ -26,6 +27,26 @@ UNSAFE_SQLITE_FSTYPES = frozenset({
     "fuse.sshfs",
     "9p",
 })
+
+
+# A capability's name (`[capabilities]`, a shard's `requires`).
+CAPABILITY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def parse_capabilities(raw: Any) -> dict[str, str]:
+    """`[capabilities]`: name -> probe command (a shell command line; exit 0 = present)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('[capabilities] must be a table of name = "probe command"')
+    out: dict[str, str] = {}
+    for name, cmd in raw.items():
+        if not CAPABILITY_NAME_RE.match(str(name)):
+            raise ValueError(f"[capabilities] name {name!r}: use 1-64 chars of [A-Za-z0-9._-]")
+        if not isinstance(cmd, str) or not cmd.strip():
+            raise ValueError(f"[capabilities] {name} must be a non-empty probe command string")
+        out[str(name)] = cmd.strip()
+    return out
 
 
 # The values of a queue's `predictor` setting.
@@ -223,6 +244,10 @@ class DasteamConfig:
     queue_local_name: str = field(default_factory=default_local_name)
     # `[levels]`: the level of each model (and effort), authoritative (see `dasteam.levels`).
     levels: LevelTable = field(default_factory=lambda: LevelTable.from_config(None))
+    # `[capabilities]`: name -> probe command (exit 0: present), the installed software a shard
+    # may `require`; the dispatcher's alone (its workers and `queue submit` take them from it,
+    # see `queue/capabilities.py`).
+    capabilities: dict[str, str] = field(default_factory=dict)
 
     @property
     def db_path(self) -> Path:
@@ -471,6 +496,7 @@ def load_config(
         web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
         queue_local_name=_queue_local_name(merged.get("queue")),
         levels=LevelTable.from_config(merged.get("levels")),
+        capabilities=parse_capabilities(merged.get("capabilities")),
     )
 
 
