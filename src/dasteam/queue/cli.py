@@ -7,8 +7,7 @@ import json
 import os
 import sys
 import time
-import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, NoReturn, Sequence
 
@@ -69,11 +68,6 @@ class StrictQueueParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         print(f"queue: {message}", file=sys.stderr)
         raise SystemExit(EX_USAGE)
-
-
-def _new_job_id() -> str:
-    stamp = datetime.now(timezone.utc).strftime("%m%d-%H%M%S")
-    return f"{stamp}-{uuid.uuid4().hex[:4]}"
 
 
 def _waiter(store: Any) -> str | None:
@@ -400,12 +394,10 @@ def _submit_manifest(
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
-    jid = _new_job_id()
-    label = label or jid
     if args.allow is not None and not args.allow.strip():
         raise UsageError('--allow needs a reason: --allow "<reason>"')
     rules = rules_graph.submit_rules if rules_graph else []
-    outcome = checks.apply_submit_rules(rules, manifest, label=label, prio_given=args.prio is not None, allow=args.allow)
+    outcome = checks.apply_submit_rules(rules, manifest, label=label or "", prio_given=args.prio is not None, allow=args.allow)
     if args.allow and not outcome.allowed:
         raise UsageError("--allow: no queue.toml submit rule refuses this job")
     prio = args.prio or outcome.prio or "medium"
@@ -418,7 +410,7 @@ def _submit_manifest(
     if busy and prio == "high" and approval == "pending":
         busy_admission = "admitted"
     elif busy and not (prio == "high" and approval == "approved"):
-        sub = _add_room_waiter(store, queue_name, who, team, label)
+        sub = _add_room_waiter(store, queue_name, who, team, label or "")
         if args.json:
             print(json.dumps({"refused": "busy", "busy": busy, **sub}, indent=2))
         print(f"queue busy: {_busy_words(busy)}; the job is not queued. You get one queue_room mail when the "
@@ -442,7 +434,6 @@ def _submit_manifest(
         manifest["reasons"] = reasons
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
     job = store.submit_job(
-        job_id=jid,
         queue_name=queue_name,
         who=who,
         team=team,
@@ -457,6 +448,7 @@ def _submit_manifest(
         approved_by=approved_by,
         busy_admission=busy_admission,
     )
+    jid = job["id"]  # the store assigns the id
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:
