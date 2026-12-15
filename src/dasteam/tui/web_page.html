@@ -1567,6 +1567,13 @@ const mailTeams = s => {
   return [...teams].sort();
 };
 const incoming = s => s.mail.messages.filter(m => m.sender_disp.toLowerCase() !== s.mail.as.toLowerCase());
+// The incoming mail the badge counts: not the messages of an owner question (the question, kind
+// `owner_question`, and the messages that reply to it), which the Questions badge tracks; the mail
+// panel still lists them. A question is known by its message in the mail or as an open question.
+function unseenMail(s) {
+  const asked = new Set([...s.mail.messages.filter(m => m.kind === "owner_question").map(m => m.id), ...(s.questions || []).map(q => q.id)]);
+  return incoming(s).filter(m => m.id > mail.seen && !asked.has(m.id) && !asked.has(m.reply_to)).length;
+}
 function setMailOpen(open) {
   if (open && activePopup) setPopup(null);
   if (!open) stopDictation();
@@ -1594,7 +1601,7 @@ function renderMail(s) {
   btn.hidden = !s.mail;
   if (!s.mail) { box.hidden = true; return; }
   markSeen(s);
-  const unseen = incoming(s).filter(m => m.id > mail.seen).length;
+  const unseen = unseenMail(s);
   setText("mailbadge", unseen ? String(unseen) : "");
   btn.classList.toggle("on", mail.open);
   box.hidden = !mail.open;
@@ -1860,7 +1867,7 @@ function render() {
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
-  section("mail", [s.mail, mail.open, mail.team, mail.seen], () => renderMail(s));
+  section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
   section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;
   section("modelchip", [mp && mp.chip, mp && mp.state, activePopup === "model"], () => renderModelChip(s));
