@@ -174,6 +174,9 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .member .rolename { font-size: 11px; color: var(--faint); }
 .member .cli { font-family: var(--mono); font-size: 11px; color: var(--faint); }
 .member .age { margin-left: auto; font-size: 11px; }
+.member .fold { flex: none; border: 1px solid var(--line); border-radius: 5px; padding: 0 6px;
+  font: inherit; font-size: 11px; line-height: 16px; color: var(--muted); background: var(--panel); cursor: pointer; }
+.member .fold:hover { color: var(--text); background: var(--hover); }
 .tasklist { padding: 6px 12px 8px; }
 .task { padding: 3px 0 4px; border-top: 1px solid var(--line); }
 .team + .task { border-top: 0; }
@@ -550,6 +553,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .member .line { flex-wrap: wrap; gap: 4px 8px; min-height: 26px; }
   .member .name { font-size: 16.5px; }
   .member .rolename, .member .cli, .member .age { font-size: 13.5px; }
+  .member .fold { min-height: 44px; padding: 5px 12px; font-size: 14px; }
   .state i { width: 10px; height: 10px; }
   .member .status { font-size: 15px; line-height: 1.45; margin-top: 4px; }
   .stale, .capacity, .member .status .down { font-size: 13.5px; }
@@ -675,7 +679,7 @@ const HIST = 180;
 let LIST_MAX = 20;  // messages shown, after filtering: [web] list_max
 const more = n => n > 0 ? el("div", { class: "more faint", text: `+${n} more` }) : null;
 const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
-  modelWin: "hour", modelMachines: false, modelDetails: false };
+  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -690,6 +694,8 @@ let snap = null;
 let ownTheme = null, ownTopic = false;
 try { ownTheme = localStorage.getItem("dasteam-theme"); if (ownTheme) document.documentElement.dataset.theme = ownTheme; } catch (e) {}
 try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
+// The roster members whose sub-agents this browser opened (by agent_key); the others are folded.
+try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
 
 // Settings from [web] in config.toml, sent with every snapshot.
 let applied = "";
@@ -1075,6 +1081,27 @@ function jobWorkerBadge(j) {
   return el("span", { class: "wtag", title, text });
 }
 
+// One chip per host, the local host first: running shards, the queue's measured CPU against
+// the host's budget, memory, and ◆ while an exclusive shard holds it (◇ while it drains for one).
+// Backpressure is its glyph from the blocked-reason table, with the words as tooltip and label
+// (a reason outside the table: its name).
+function workerChip(w) {
+  const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
+  const excl = w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
+  const bp = w.backpressure_words || w.backpressure;
+  const tip = (w.local ? `local host ${w.name} (${w.containment || "local"})` : `worker ${w.name} (${w.containment || "remote"}, accepts ${(w.accepts || ["task"]).join(",")})`)
+    + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
+    + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "")
+    + (w.capabilities === null ? " · capabilities: probing" : w.capabilities && w.capabilities.length ? ` · has ${w.capabilities.join(", ")}` : "");
+  return el("span", { class: "wchip", title: tip },
+    el("span", { class: "wn", text: "@" + w.name }),
+    excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
+    `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
+    w.backpressure_glyph ? el("span", { class: "wbp", title: "backpressure: " + bp, "aria-label": "backpressure: " + bp, text: w.backpressure_glyph })
+      : w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null,
+    w.capabilities && w.capabilities.length ? el("span", { class: "muted", text: ` ⚙${w.capabilities.join(",")}` }) : null);
+}
+
 function renderJobs(s) {
   const jobs = s.jobs.filter(j => inTopic(j.team) && matches(j.who, j.label, j.id, j.team, ...Object.keys(j.workers || {}).map(w => "@" + w),
     ...(j.local_running && j.local_name ? ["@" + j.local_name] : [])));
@@ -1104,22 +1131,7 @@ function renderJobs(s) {
   const qworkers = document.getElementById("qworkers");
   qworkers.hidden = !workers.length;
   if (workers.length) {
-    // One chip per host, the local host first: running shards, the queue's measured CPU against
-    // the host's budget, memory, and ◆ while an exclusive shard holds it (◇ while it drains for one).
-    replace("qworkers", ...workers.map(w => {
-      const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
-      const excl = w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
-      const tip = (w.local ? `local host ${w.name} (${w.containment || "local"})` : `worker ${w.name} (${w.containment || "remote"}, accepts ${(w.accepts || ["task"]).join(",")})`)
-        + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
-        + (excl ? ` · ${excl}` : "") + (w.backpressure ? ` · backpressure: ${w.backpressure}` : "")
-        + (w.capabilities === null ? " · capabilities: probing" : w.capabilities && w.capabilities.length ? ` · has ${w.capabilities.join(", ")}` : "");
-      return el("span", { class: "wchip", title: tip },
-        el("span", { class: "wn", text: "@" + w.name }),
-        excl ? el("span", { class: "wx" + (w.exclusive ? "" : " pending"), text: w.exclusive ? "◆" : "◇" }) : null,
-        `${w.running || 0}r · ${w.cpu_meas == null ? "–" : w.cpu_meas.toFixed(1)}/${(w.cpu_budget || 0).toFixed(1)}c${mem}`,
-        w.backpressure ? el("span", { class: "wbp", text: `[${w.backpressure}]` }) : null,
-        w.capabilities && w.capabilities.length ? el("span", { class: "muted", text: ` ⚙${w.capabilities.join(",")}` }) : null);
-    }));
+    replace("qworkers", ...workers.map(workerChip));
   } else {
     replace("qworkers");
   }
@@ -1266,7 +1278,8 @@ function memberCard(r) {
         ["last turn", when(r.last_turn_at)], ["status set", when(r.status_at)]]),
     r.status ? el("div", { class: "ctext", text: r.status }) : null];
 }
-function memberEntry(r) {
+// `fold`: the entry's toggle for its sub-agents, or null when it shows none.
+function memberEntry(r, fold) {
   return el("div", { class: "member" },
     el("div", { class: "line" },
       el("b", { class: "name", text: r.agent, card: ["member:" + r.agent_key, () => memberCard(r)] }),
@@ -1274,6 +1287,7 @@ function memberEntry(r) {
       el("span", { class: "state " + r.state, title: r.state }, el("i")),
       el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model_label ? "\n" + r.model_label : "") },
         r.cli + (r.model ? "/" + shortModel(r.model) : "") + (r.level != null ? " L" + r.level : "")),
+      fold,
       el("span", { class: "num faint age", title: "last seen", text: age(r.age_s) })),
     r.status || r.stale_min != null || r.capacity || r.down_text ? el("div", { class: "status" },
       r.stale_min != null ? el("span", { class: "stale", title: "status older than the work", text: `≥${r.stale_min}m` }) : null,
@@ -1297,9 +1311,38 @@ function renderRoster(s) {
     if (!teams.has(t)) teams.set(t, []);
     teams.get(t).push(node);
   }
-  const branch = list => el("ul", { class: "kids" }, list.map(n => el("li", {}, memberEntry(n.r), n.kids.length ? branch(n.kids) : null)));
+  // A member with sub-agents is folded unless this browser opened it (ui.openKids). Folded, its toggle
+  // shows how many sub-agents it hides: those the roster shows under the current team and search
+  // filter, at every depth (a sub-agent's own sub-agents count in its parent's total). Opened, each
+  // sub-agent with sub-agents of its own has its own toggle.
+  const size = n => n.size ??= n.kids.reduce((a, k) => a + 1 + size(k), 0);  // once per node
+  const toggles = new Map();
+  const entry = n => {
+    if (!n.kids.length) return memberEntry(n.r, null);
+    const key = n.r.agent_key, open = ui.openKids.has(key), count = size(n);
+    const words = count === 1 ? "1 sub-agent" : `${count} sub-agents`;
+    const b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
+      title: open ? "fold the sub-agents" : "show the sub-agents", onclick: () => toggleKids(key) }, open ? "▾" : "▸ " + words);
+    b._fold = key;
+    toggles.set(key, b);
+    return memberEntry(n.r, b);
+  };
+  const branch = list => el("ul", { class: "kids" }, list.map(n =>
+    el("li", {}, entry(n), n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n.kids) : null)));
+  // A rebuild keeps the keyboard focus on the toggle that had it.
+  const a = document.activeElement, focus = a && a.classList && a.classList.contains("fold") ? a._fold : null;
   replace("roster", el("div", { class: "tree" }, [...teams].map(([t, list]) =>
     el("div", { class: "teamnode" }, el("div", { class: "team", text: t || "(no team)" }), branch(list)))));
+  if (focus && toggles.has(focus)) toggles.get(focus).focus();
+}
+// Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
+// those of members on the roster now, so the list does not grow with members that left.
+function toggleKids(key) {
+  if (ui.openKids.has(key)) ui.openKids.delete(key); else ui.openKids.add(key);
+  const here = new Set((snap ? snap.roster : []).map(r => r.agent_key));
+  for (const k of ui.openKids) if (!here.has(k)) ui.openKids.delete(k);
+  try { localStorage.setItem("dasteam-roster-open", JSON.stringify([...ui.openKids])); } catch (e) {}
+  render();
 }
 
 const alertClears = new Map();
@@ -1530,6 +1573,13 @@ const mailTeams = s => {
   return [...teams].sort();
 };
 const incoming = s => s.mail.messages.filter(m => m.sender_disp.toLowerCase() !== s.mail.as.toLowerCase());
+// The incoming mail the badge counts: not the messages of an owner question (the question, kind
+// `owner_question`, and the messages that reply to it), which the Questions badge tracks; the mail
+// panel still lists them. A question is known by its message in the mail or as an open question.
+function unseenMail(s) {
+  const asked = new Set([...s.mail.messages.filter(m => m.kind === "owner_question").map(m => m.id), ...(s.questions || []).map(q => q.id)]);
+  return incoming(s).filter(m => m.id > mail.seen && !asked.has(m.id) && !asked.has(m.reply_to)).length;
+}
 function setMailOpen(open) {
   if (open && activePopup) setPopup(null);
   if (!open) stopDictation();
@@ -1557,7 +1607,7 @@ function renderMail(s) {
   btn.hidden = !s.mail;
   if (!s.mail) { box.hidden = true; return; }
   markSeen(s);
-  const unseen = incoming(s).filter(m => m.id > mail.seen).length;
+  const unseen = unseenMail(s);
   setText("mailbadge", unseen ? String(unseen) : "");
   btn.classList.toggle("on", mail.open);
   box.hidden = !mail.open;
@@ -1819,11 +1869,11 @@ function render() {
   section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("prs", s.prs, () => renderPRs(s));
-  section("roster", s.roster, () => renderRoster(s));
+  section("roster", [s.roster, [...ui.openKids]], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
-  section("mail", [s.mail, mail.open, mail.team, mail.seen], () => renderMail(s));
+  section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
   section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;
   section("modelchip", [mp && mp.chip, mp && mp.state, activePopup === "model"], () => renderModelChip(s));
