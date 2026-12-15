@@ -234,6 +234,8 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .qbtn { border: 1px solid var(--red); background: var(--panel); color: var(--red); border-radius: 6px;
   padding: 3px 9px; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .qbtn[hidden] { display: none; }
+/* Mail and Questions: one set of elements, laid out by whichever row holds them (placePageActions). */
+.pageactions { display: contents; }
 .qbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
 #sec-questions { margin: 12px 16px 0; border-color: var(--red); }
 #sec-questions[hidden] { display: none; }
@@ -393,8 +395,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     font: inherit; font-size: 15px; font-weight: 550; cursor: pointer; }
   .filterbtn.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
   .filterbtn .fbadge { background: var(--accent); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 12px; font-weight: 650; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .mailbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
-  .mailbtn .badge { font-size: 12px; padding: 1px 7px; }
+  .mailbtn, .qbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
+  .mailbtn .badge, .qbtn .badge { font-size: 12px; padding: 1px 7px; }
 
   .metric { min-width: 0; gap: 3px; }
   .metric-cpu { order: 4; flex: 1 1 52%; }
@@ -634,8 +636,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 </aside>
 <div class="filters" id="filters">
   <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="fclear" id="filterclear" hidden>clear</button><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
-  <button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
-  <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button>
+  <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
+  <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
   <span id="chips" style="display:contents"></span>
   <input class="search" id="search" type="search" placeholder="filter…">
   <span class="spacer"></span><span class="muted" id="clock"></span>
@@ -1675,6 +1677,16 @@ async function sendMail() {
   } catch (e) { note.className = "bad"; note.textContent = String(e.message || e); }
   mail.sending = false; document.getElementById("mailsend").disabled = false;
 }
+// Mail and Questions (`#pageactions`, one set of elements and ids): on a phone (the narrow layout,
+// whose stylesheet hides the second line: it is the Filter sheet there) in the header's actions
+// after Filter; on wider screens on the second line, before the team selector.
+function placePageActions(narrow) {
+  const box = document.getElementById("pageactions");
+  if (narrow) document.querySelector("header .hactions").append(box);
+  else document.getElementById("chips").before(box);
+}
+placePageActions(narrowLayout());
+if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", () => placePageActions(narrowLayout()));
 document.getElementById("mailbtn").addEventListener("click", () => setMailOpen(!mail.open));
 document.getElementById("mailclose").addEventListener("click", () => setMailOpen(false));
 document.getElementById("mailreplyx").addEventListener("click", () => setReply(null));
