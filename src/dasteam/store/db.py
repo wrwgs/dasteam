@@ -39,7 +39,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 28
+SCHEMA_VERSION = 29
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
 ABSENCE_ALERTS = ("listener_dead", "stop_hook_giveup", "member_idle", "member_unresponsive", "member_capacity", "member_down")
 # `who` states of a member who is there: listening for mail, active within `who_stale_s`, or with a
@@ -115,8 +115,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at  REAL,
     ended_at    REAL,
     archived    INTEGER NOT NULL DEFAULT 0,
-    host        TEXT,
-    placed_core_s REAL
+    host        TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_queue_state ON jobs(queue_name, state, archived);
 
@@ -151,7 +150,6 @@ CREATE TABLE IF NOT EXISTS shards (
     attempt_host TEXT,
     instance_of TEXT,
     tree        TEXT,
-    start_core_s REAL,
     PRIMARY KEY (job_id, shard_id)
 );
 
@@ -646,10 +644,11 @@ class LocalStore:
         `H`; null for a manifest's own shards) and `shards.tree` (the tree an attempt runs in:
         `home`, the workspace, or `host`, a worker's per-job copy; null before it starts); version 27
         adds the `job_submits` table (created by the schema script; a row per job submitted since,
-        with whether it is test-only); version 28 adds `jobs.host` (the host a job is placed on;
-        null before), `jobs.placed_core_s` (the job's work on that host, in
-        core-seconds, estimated at placement) and `shards.start_core_s` (a start's estimate,
-        expected seconds x cores; overwritten by each start). Since version 28 nothing writes
+        with whether it is test-only); version 28 adds `jobs.host` (the host a job is bound to;
+        null before); version 29 drops `jobs.placed_core_s` and `shards.start_core_s`, which
+        version 28 added for placement by score and which nothing reads since jobs are bound at
+        their first start (a process from before 29 that writes them must be stopped before the
+        change: the dispatcher). Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
@@ -728,8 +727,8 @@ class LocalStore:
             if "gave_up_ids" not in hookcols:  # version 23
                 conn.execute("ALTER TABLE stop_hook_state ADD COLUMN gave_up_ids TEXT")
             shcols = {r[1] for r in conn.execute("PRAGMA table_info(shards)").fetchall()}
-            if "start_core_s" not in shcols:  # version 28
-                conn.execute("ALTER TABLE shards ADD COLUMN start_core_s REAL")
+            if "start_core_s" in shcols:  # version 29
+                conn.execute("ALTER TABLE shards DROP COLUMN start_core_s")
             if "instance_of" not in shcols:  # version 26
                 conn.execute("ALTER TABLE shards ADD COLUMN instance_of TEXT")
                 conn.execute("ALTER TABLE shards ADD COLUMN tree TEXT")
@@ -741,8 +740,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE jobs ADD COLUMN busy_admission TEXT")
             if "host" not in jcols:  # version 28
                 conn.execute("ALTER TABLE jobs ADD COLUMN host TEXT")
-            if "placed_core_s" not in jcols:  # version 28
-                conn.execute("ALTER TABLE jobs ADD COLUMN placed_core_s REAL")
+            if "placed_core_s" in jcols:  # version 29
+                conn.execute("ALTER TABLE jobs DROP COLUMN placed_core_s")
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
                 "WHERE origin_topic IS NOT NULL"
@@ -4229,20 +4228,15 @@ class LocalStore:
         archived: bool | None = None,
         shards: list[dict[str, Any]] | None = None,
         host: str | None = None,
-        placed_core_s: float | None = None,
     ) -> None:
-        """Update a job and its shards in one transaction. `host`: the host the job is placed on
-        (written when it is placed, or when it moves home), with `placed_core_s`, its work
-        there as estimated at placement."""
+        """Update a job and its shards in one transaction. `host`: the host the job is bound to
+        (written with its first start, or when it moves home)."""
         with self._tx(write=True) as conn:
             sets: list[str] = []
             params: list[Any] = []
             if host is not None:
                 sets.append("host = ?")
                 params.append(host)
-            if placed_core_s is not None:
-                sets.append("placed_core_s = ?")
-                params.append(placed_core_s)
             if state is not None:
                 sets.append("state = ?")
                 params.append(state)
@@ -4279,7 +4273,6 @@ class LocalStore:
                     "attempt_pgid",
                     "attempt_host",
                     "tree",
-                    "start_core_s",
                 ):
                     if col in sh:
                         sh_sets.append(f"{col} = ?")

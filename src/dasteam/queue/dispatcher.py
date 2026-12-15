@@ -188,9 +188,10 @@ class Dispatcher:
         # `shadow`) of that start; None when nothing was read back.
         self._restored: dict[tuple[str, str], tuple[int, str, PlanEstimate | None, dict[str, Any] | None]] | None = None
         self._est_found = 0  # of the running shards the first tick after the read-back met, how many it restored
-        # The model's raw rolls by (weights version, job, shard, attempt, machine, generation of the
-        # machine's running set, the default's estimate): kept from tick to tick while used.
-        self._roll_memo: dict[tuple[Any, ...], tuple[float, ...]] = {}
+        # The plan's estimates of waiting shards by (weights version, job, shard, attempt, machine or
+        # the default's source, history version): kept from tick to tick while the shard waits in
+        # that attempt (`_plan_estimator`); the model's with its raw roll and the margins applied.
+        self._est_memo: dict[tuple[Any, ...], Any] = {}
         self._roll_failed: str | None = None
         # Runners this dispatcher started -> the read end of each one's exit pipe, until it is
         # found at its end (see `_rest`).
@@ -552,8 +553,9 @@ class Dispatcher:
         return shard_env
 
     def _spawn_shard(self, job: dict[str, Any], cand: CandidateShard, bound_gib: float, now: float,
-                     shadow: dict[str, Any] | None, default: dict[str, Any]) -> None:
-        """Start a shard on the local host."""
+                     shadow: dict[str, Any] | None, default: dict[str, Any], *, bind_host: str | None = None) -> None:
+        """Start a shard on the local host. `bind_host`: the host the job is bound to by this start,
+        its first (`jobs.host`)."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
@@ -643,6 +645,7 @@ class Dispatcher:
             job_id=job["id"],
             state="running",
             started_at=now,
+            host=bind_host,
             shards=[{
                 "shard_id": cand.shard_id,
                 "state": "running",
@@ -653,7 +656,6 @@ class Dispatcher:
                 "attempt_token": token,
                 "attempt_host": socket.gethostname(),
                 "tree": "home",
-                "start_core_s": round(cand.expected_s * cand.need_cores, 1),
             }],
         )
 
@@ -667,8 +669,11 @@ class Dispatcher:
         now: float,
         shadow: dict[str, Any] | None,
         default: dict[str, Any],
+        *,
+        bind_host: str | None = None,
     ) -> dict[str, Any]:
-        """Assign a shard to a remote `queue worker` and return its declarative `run` spec."""
+        """Assign a shard to a remote `queue worker` and return its declarative `run` spec.
+        `bind_host`: the host the job is bound to by this start, its first (`jobs.host`)."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
@@ -744,6 +749,7 @@ class Dispatcher:
             job_id=job["id"],
             state="running",
             started_at=now,
+            host=bind_host,
             shards=[{
                 "shard_id": cand.shard_id,
                 "state": "running",
@@ -754,7 +760,6 @@ class Dispatcher:
                 "attempt_token": token,
                 "attempt_host": f"{REMOTE_HOST_PREFIX}{worker_name}",
                 "tree": cand.tree,
-                "start_core_s": round(cand.expected_s * cand.need_cores, 1),
             }],
         )
         return run_spec
@@ -769,54 +774,68 @@ class Dispatcher:
 
     def _plan_estimator(self, pred: Predictor, src: str, history: History, attempts: dict[tuple[str, str], int],
                         stats: dict[str, Any]) -> Any:
-        """The estimate of a candidate on a worker for `plan()` this tick, from `pred` (source
-        `src`). The default is the same on every worker: once per candidate. The model rolls once
-        per (candidate, worker) at its first use, beside the shards running on the worker when the
-        tick began (not those it starts), the raw roll memoized from tick to tick under the weights'
-        version, the attempt, the machine's running-set generation and the default's estimate, its
-        margins applied after the memo. A roll that raises gives that candidate the default's
-        estimate (`default (error)`), said once. `stats` counts the rolls, the memo's hits and the
-        milliseconds the rolls took."""
+        """The estimate of a shard not started yet on a worker for `plan()` this tick, from `pred`
+        (source `src`), made once per shard and worker while the shard waits (`_est_memo`): kept
+        under the shard, its attempt, the machine, the weights' version and the version of the
+        history it is made from (`History.inputs_version`), so that a tick estimates only the
+        shards new to it (or in a new attempt, or whose command or family has new runs) and all
+        after new weights. The default is the same on every worker. The model rolls beside the
+        shards running on the worker in the tick of the roll; the calibrator's margins are applied
+        after the memo (a change of them recalibrates the kept roll, without a new roll). A roll
+        that raises gives that shard the default's estimate (`default (error)`), said once.
+        `stats` counts the rolls, the memo's hits and the milliseconds the rolls took. Running
+        shards are not estimated: their remaining time is the one their start estimate gives
+        (`RunningShardView.remaining_s`). Work per (shard, worker) asked: one history version and
+        one dictionary lookup; a roll only on a miss."""
         local_name = self.config.queue_local_name
-        defaults: dict[tuple[str, str], PlanEstimate] = {}
         neighbours: dict[str, list[tuple[str, ...]]] = {}
-        memo_in, memo_out = self._roll_memo, {}
-        self._roll_memo = memo_out
         stamp = self._predictor_switch.weights_stamp
+        # Keep the estimates of the shards that still wait, in their attempt, under these weights.
+        memo = self._est_memo = {k: v for k, v in self._est_memo.items()
+                                 if k[0] == stamp and attempts.get((k[1], k[2])) == k[3]}
 
         def default_of(cand: CandidateShard, why: str) -> PlanEstimate:
-            key = (cand.job_id, cand.shard_id)
-            got = defaults.get(key)
+            spec = cand.spec
+            key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), why,
+                   history.inputs_version(spec["key_exact"], spec["key_family"]))
+            got = memo.get(key)
             if got is None:
-                got = default_plan_estimate(history, cand.spec)
+                got = default_plan_estimate(history, spec)
                 if why != "default":
                     got = dataclasses.replace(got, src=why)
-                defaults[key] = got
+                memo[key] = got
             return got
 
         if not isinstance(pred, ModelPredictor):
             return lambda cand, worker: default_of(cand, src)
+        margins = pred.calibrator.margins(pred.now)
 
         def estimate(cand: CandidateShard, worker: str | None) -> PlanEstimate:
             machine = local_name if worker in (None, LOCAL_WORKER_NAME) else str(worker)
-            if machine not in neighbours:
-                neighbours[machine] = self._neighbours.running(machine, ("", ""))
-            key = (cand.job_id, cand.shard_id)
+            spec = cand.spec
+            key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), machine,
+                   history.inputs_version(spec["key_exact"], spec["key_family"]))
             try:
-                d = default_estimate(history, cand.spec)
-                mkey = (stamp, *key, attempts.get(key, 1), machine, self._neighbours.generation(machine), d)
-                raw = memo_out.get(mkey) or memo_in.get(mkey)
-                if raw is None:
-                    t0 = time.perf_counter()
-                    try:
-                        raw = pred.roll(cand.spec, self._tokens(cand.spec), machine, neighbours[machine], d)
-                    finally:
-                        stats["rolls"] += 1
-                        stats["ms"] += (time.perf_counter() - t0) * 1000.0
-                else:
+                got = memo.get(key)
+                if got is not None:
                     stats["memo_hits"] += 1
-                memo_out[mkey] = raw
-                return pred.from_roll(raw, cand.spec)
+                    raw, at_margins, est = got
+                    if at_margins != margins:
+                        est = pred.from_roll(raw, spec)
+                        memo[key] = (raw, margins, est)
+                    return est
+                if machine not in neighbours:
+                    neighbours[machine] = self._neighbours.running(machine, ("", ""))
+                d = default_estimate(history, spec)
+                t0 = time.perf_counter()
+                try:
+                    raw = pred.roll(spec, self._tokens(spec), machine, neighbours[machine], d)
+                finally:
+                    stats["rolls"] += 1
+                    stats["ms"] += (time.perf_counter() - t0) * 1000.0
+                est = pred.from_roll(raw, spec)
+                memo[key] = (raw, margins, est)
+                return est
             except Exception as e:  # never fail a tick over a prediction
                 if str(e) != self._roll_failed:
                     print(f"queue {self.queue_name}: model estimate failed, the default applies: {e!r}",
@@ -2308,21 +2327,18 @@ class Dispatcher:
             mem_detail.update(cg_bd)
 
         jobs_by_id = {j["id"]: j for j in active_jobs}
-        # A job placed this tick is pinned to its host now, whether or not a shard of it starts
-        # in this tick: its shards wait there.
-        for job_id, place in plan_res.placements.items():
-            j = jobs_by_id[job_id]
-            if j.get("host"):
-                continue
-            j["host"], j["placed_core_s"] = place["host"], place["core_s"]
-            self.store.update_job_state(job_id=job_id, host=place["host"], placed_core_s=place["core_s"])
-            self.events.event(
-                "job_placed", now, job=job_id, who=j["who"], host=self._host_label(place["host"]),
-                scores={self._host_label(h): v for h, v in place["scores"].items()}, core_s=place["core_s"])
         started_n = 0
         if not skip_starts:
             for cand in plan_res.starts:
                 j = jobs_by_id[cand.job_id]
+                # The first start of a job binds it to its host, in the start's transaction.
+                bind = plan_res.placements.get(cand.job_id) if not j.get("host") else None
+                if bind is not None:
+                    j["host"] = bind["host"]
+                    self.events.event(
+                        "job_placed", now, job=j["id"], who=j["who"], host=self._host_label(bind["host"]),
+                        wait_s=bind["wait_s"], run_s=bind["run_s"],
+                        finish_s={self._host_label(h): v for h, v in bind["finish_s"].items()})
                 attempt_n = int(next(s for s in j["shards"] if s["shard_id"] == cand.shard_id)["attempts"]) + 1
                 key = (j["id"], cand.shard_id)
                 local = cand.worker in (None, LOCAL_WORKER_NAME)
@@ -2333,11 +2349,13 @@ class Dispatcher:
                                               self._neighbours.running(machine, key), history, now,
                                               raw=cand.est.raw if cand.est is not None else None)
                 default = self._default_event(history, cand.spec)
+                bind_host = None if bind is None else bind["host"]
                 if local:
-                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default)
+                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, bind_host=bind_host)
                 else:
                     spec_run = self._dispatch_remote_shard(
-                        j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default)
+                        j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default,
+                        bind_host=bind_host)
                     next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                     if cand.tree == "host" and machine in tree_jobs:
                         tree_jobs[machine].add(j["id"])
