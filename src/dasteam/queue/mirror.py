@@ -444,9 +444,9 @@ class MirrorStore:
 
     # ---- writable trees ----
 
-    def sync_tree(self, workspace: str | Path, dest: str | Path, exclude: frozenset[str] = TREE_EXCLUDE) -> str:
+    def sync_tree(self, workspace: str | Path, dest: str | Path, exclude: frozenset[str] = TREE_EXCLUDE) -> tuple[str, int]:
         """Materialize a snapshot of `workspace` (without `exclude`) as the writable tree `dest`,
-        which must not exist; returns the snapshot id (module docstring, Writable trees)."""
+        which must not exist; returns the snapshot id and regular-file count."""
         src = os.path.realpath(workspace)
         if not os.path.isdir(src):
             raise MirrorError(f"workspace {workspace} is not a directory")
@@ -461,7 +461,7 @@ class MirrorStore:
                 tree, listing = self._snapshot(src, sdir, exclude)
             os.utime(tree)
             self._materialize(listing, dest_p)
-        return tree.name
+        return tree.name, len(listing["files"])
 
     def _materialize(self, listing: dict[str, Any], dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -610,11 +610,21 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
         fcntl.flock(fd, fcntl.LOCK_EX)
         rec = tree_record(dest_p)
         if rec is not None and rec.get("source") == src and dest_p.is_dir():
+            if "file_count" not in rec:
+                # Markers written by older workers have no count. Exclude generated trees just
+                # as the source snapshot does, and retain the result for subsequent shards.
+                count = 0
+                for _, dirs, files in os.walk(dest_p, followlinks=False):
+                    dirs[:] = [d for d in dirs if d not in TREE_EXCLUDE]
+                    count += sum(1 for f in files if f not in TREE_EXCLUDE)
+                rec["file_count"] = count
+                atomic_write_text(dest_p.parent / f"{dest_p.name}.json", json.dumps(rec))
             return {**rec, "reused": True}
         if os.path.lexists(dest_p):
             _remove_tree(dest_p)  # an interrupted sync, or the tree of another source
-        snap = MirrorStore(root).sync_tree(src, dest_p)
-        rec = {"source": src, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3)}
+        snap, file_count = MirrorStore(root).sync_tree(src, dest_p)
+        rec = {"source": src, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3),
+               "file_count": file_count}
         atomic_write_text(dest_p.parent / f"{dest_p.name}.json", json.dumps(rec))
         return {**rec, "reused": False}
     finally:

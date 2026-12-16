@@ -125,6 +125,38 @@ def detect_build_root(cwd: Path) -> Path:
     return cur
 
 
+def _checkout_root(path: Path) -> Path | None:
+    path = path.resolve()
+    # Use the outermost enclosing checkout so a vendored repository is part of its owner.
+    return next((p for p in (*reversed(path.parents), path) if (p / ".git").exists()), None)
+
+
+def _check_build_workspace(workspace: Path, build_cwds: list[Path]) -> None:
+    """Reject a tree snapshot spanning independent checkouts."""
+    workspace = workspace.resolve()
+    cwd_roots = [_checkout_root(cwd) for cwd in dict.fromkeys(build_cwds)]
+    roots = {root for root in cwd_roots if root is not None}
+    enclosing = _checkout_root(workspace)
+    if enclosing is not None:
+        roots.add(enclosing)
+    else:
+        for directory, subdirs, files in os.walk(workspace):
+            if ".git" in subdirs or ".git" in files:
+                roots.add(Path(directory))
+                subdirs.clear()
+            else:
+                subdirs[:] = sorted(name for name in subdirs if name not in {".lake", "target", ".cache"})
+            if len(roots) > 1:
+                break
+    if len(roots) > 1:
+        choices = ", ".join(str(root) for root in sorted(roots))
+        narrow = next((root for root in cwd_roots if root is not None), min(roots))
+        raise UsageError(
+            f"build workspace {workspace} spans multiple checkouts ({choices}). "
+            f"Set 'workspace' to one checkout, for example {narrow}, and adjust shard paths accordingly."
+        )
+
+
 def _norm_path(raw: str, base: Path) -> str:
     p = Path(raw).expanduser()
     if not p.is_absolute():
@@ -922,6 +954,9 @@ def validate_manifest(
 
     # Static input existence / ancestor write check
     if check_paths:
+        build_cwds = [Path(shard["cwd"]) for shard in shards_by_id.values() if shard["kind"] == "build"]
+        if build_cwds:
+            _check_build_workspace(workspace, build_cwds)
         for sid in topo:
             anc_writes = [w for a in ancestors[sid] for w in shards_by_id[a]["writes"]]
             for inp in shards_by_id[sid]["inputs"]:
