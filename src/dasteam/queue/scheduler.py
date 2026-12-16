@@ -33,6 +33,7 @@ Core invariants:
 from __future__ import annotations
 
 import functools
+import copy
 import math
 import re
 import statistics
@@ -110,8 +111,34 @@ class History:
         self._by_exact: dict[str, list[dict[str, Any]]] = {}
         self._by_family: dict[str, list[dict[str, Any]]] = {}
         for r in self.rows:
-            self._by_exact.setdefault(r["key_exact"], []).append(r)
+            for key in self._exact_keys(r):
+                self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
+
+    def _exact_keys(self, row: dict[str, Any]) -> tuple[str, ...]:
+        workload = row.get("key_workload") if (self.cfg.workload_identity or self.cfg.workload_model_collect) else None
+        return (row["key_exact"], workload) if workload else (row["key_exact"],)
+
+    def workload_view(self) -> History:
+        """Share the current rows and fits while selecting workload memory keys for comparisons."""
+        if self.cfg.workload_identity:
+            return self
+        view = copy.copy(self)
+        view.cfg = copy.copy(self.cfg)
+        view.cfg.workload_identity = True
+        return view
+
+    def memory_key(self, spec: dict[str, Any]) -> str:
+        if self.cfg.workload_enabled(spec.get("profile")):
+            return spec.get("key_workload") or spec["key_exact"]
+        return spec["key_exact"]
+
+    def shard_inputs_version(self, spec: dict[str, Any]) -> tuple[Any, ...]:
+        legacy = self.inputs_version(spec["key_exact"], spec["key_family"])
+        memory = self.memory_key(spec)
+        if memory == spec["key_exact"]:
+            return legacy
+        return (*legacy, memory, *self.inputs_version(memory, spec["key_family"]))
 
     def advance(self, new_rows: list[dict[str, Any]], cutoff: float) -> bool:
         """Move this history to what a history of the same runs built now holds: drop the runs
@@ -134,7 +161,8 @@ class History:
             gone_exact: dict[str, int] = {}
             gone_family: dict[str, int] = {}
             for r in self.rows[:drop]:
-                gone_exact[r["key_exact"]] = gone_exact.get(r["key_exact"], 0) + 1
+                for key in self._exact_keys(r):
+                    gone_exact[key] = gone_exact.get(key, 0) + 1
                 gone_family[r["key_family"]] = gone_family.get(r["key_family"], 0) + 1
             del self.rows[:drop]
             for by, gone in ((self._by_exact, gone_exact), (self._by_family, gone_family)):
@@ -151,7 +179,8 @@ class History:
             if r["recorded_at"] < cutoff:
                 continue
             self.rows.append(r)
-            self._by_exact.setdefault(r["key_exact"], []).append(r)
+            for key in self._exact_keys(r):
+                self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
         return True
 
@@ -203,7 +232,7 @@ class History:
         return shard_mem_cap_gib(got[1], override_gib, self.cfg)
 
     def mem_reservation_gib(self, key_exact: str, key_family: str, typical_gib: float,
-                            override_cap_gib: float | None = None) -> float | None:
+                            override_cap_gib: float | None = None, *, cap_key: str | None = None) -> float | None:
         """The reservation of a run of this command planned at `typical_gib`: its peak's quantile at
         `1 - mem_exceed_target` under the command's spread (`mem_spread`) and at least the
         command's floor (`mem_spread.floor_gib`: the size at most that share of its recent runs
@@ -212,17 +241,18 @@ class History:
         f = self.mem_spread(key_exact, key_family)
         if f is None:
             return None
-        cap = self.mem_cap_gib(key_exact, key_family, override_cap_gib)
+        cap = self.mem_cap_gib(cap_key or key_exact, key_family, override_cap_gib)
         return max(float(typical_gib), min(self.spread.reservation_gib(typical_gib, f), cap))
 
     def shard_reservation_gib(self, spec: dict[str, Any], typical_gib: float) -> float | None:
         """`mem_reservation_gib` for the shard `spec` (its cap override)."""
-        return self.mem_reservation_gib(spec["key_exact"], spec["key_family"], typical_gib, spec.get("mem_cap_gib"))
+        return self.mem_reservation_gib(self.memory_key(spec), spec["key_family"], typical_gib,
+                                        spec.get("mem_cap_gib"), cap_key=spec["key_exact"])
 
     def shard_bound_gib(self, spec: dict[str, Any]) -> tuple[float, str]:
         """Memory to reserve for a shard: the lower of what it declares (`mem_gib`) and what
         runs of this command measured. Without a measurement of its own the declaration stands."""
-        bound, source = self.mem_bound_gib(spec["key_exact"], spec["key_family"])
+        bound, source = self.mem_bound_gib(self.memory_key(spec), spec["key_family"])
         declared = spec.get("mem_gib")
         if declared is None:
             return bound, source
@@ -284,7 +314,7 @@ class History:
             return max(2.0, round(p95, 3)), "global-p95"
         return 4.0, "cold-default"
 
-    def mem_profile_gib(self, key_exact: str, key_family: str) -> tuple[float, float, str]:
+    def mem_profile_gib(self, key_exact: str, key_family: str, *, cap_key: str | None = None) -> tuple[float, float, str]:
         """Return (typical_gib, upper_gib, source_tag) from measured runs for statistical admission.
 
         `typical_gib` is the median peak of the runs not ended by a memory path; cold commands
@@ -307,7 +337,7 @@ class History:
                 upper, source = round(p90, 3), "global-dist"
             else:
                 typical, upper, source = 2.0, 4.0, "cold-default"
-        reserved = self.mem_reservation_gib(key_exact, key_family, typical)
+        reserved = self.mem_reservation_gib(key_exact, key_family, typical, cap_key=cap_key)
         if reserved is not None:
             upper = round(reserved, 3)
         return typical, max(typical, upper), source
@@ -327,7 +357,7 @@ class History:
     def shard_mem_profile_gib(self, spec: dict[str, Any]) -> tuple[float, float, str]:
         """Return (typical_gib, upper_gib, source_tag) for a shard, honoring declared `mem_gib`
         when it is lower than a noisy family/cold estimate."""
-        typical, upper, source = self.mem_profile_gib(spec["key_exact"], spec["key_family"])
+        typical, upper, source = self.mem_profile_gib(self.memory_key(spec), spec["key_family"], cap_key=spec["key_exact"])
         if spec.get("mem_cap_gib") is not None:
             upper = max(typical, min(upper, self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec["mem_cap_gib"])))
         return declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
@@ -738,6 +768,7 @@ class PlanEstimate:
     expected_s: float
     src: str = "default"
     raw: tuple[float, ...] | None = None
+    roll_neighbours: tuple[tuple[str, ...], ...] | None = None  # workload model input, retained with the memo
 
     def to_event(self) -> dict[str, Any]:
         """As the `start` event's `est` records it."""
@@ -779,7 +810,7 @@ def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimat
     typical, bound, _ = history.shard_mem_profile_gib(spec)
     exp_s, cores = history.shard_estimate(spec)
     return PlanEstimate(typical_gib=typical, bound_gib=bound,
-                        mean_gib=history.mem_mean_gib(spec["key_exact"], spec["key_family"]),
+                        mean_gib=history.mem_mean_gib(history.memory_key(spec), spec["key_family"]),
                         cores=cores, expected_s=exp_s)
 
 

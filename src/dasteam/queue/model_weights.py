@@ -51,6 +51,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .workload_model import token_terms
+
 MAGIC = b"DQMODELW"
 FORMAT_VERSION = 5
 HEADER_SIZE = 128
@@ -58,6 +60,7 @@ HEADER_SIZE = 128
 # outputs, flags, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
 _HEADER = struct.Struct("<8sIIIIIIIIIIIdddQQ32s")
 FLAG_PER_MACHINE = 1  # trained with a vector per machine (else one shared, zero, vector)
+FLAG_WORKLOAD_V2 = 8  # versioned workload vocabulary and weighted quantity terms
 DEFAULT_INPUTS = 4  # the default's estimate: typical peak GiB, high peak GiB, cores, expected s
 SIZE_SCALARS = 3  # the input size (`size_scalars`): log1p(files), log1p(MiB), missing-size indicator
 # The scalar inputs: log1p(elapsed_s), log1p(neighbours), the default's estimate (`default_inputs`)
@@ -97,9 +100,11 @@ class Dims:
     q_hi: float = 0.9
     per_machine: bool = False  # a vector per machine (`FLAG_PER_MACHINE`); else zero for every machine
 
+    workload_v2: bool = False
+
     @property
     def flags(self) -> int:
-        return FLAG_PER_MACHINE if self.per_machine else 0
+        return (FLAG_PER_MACHINE if self.per_machine else 0) | (FLAG_WORKLOAD_V2 if self.workload_v2 else 0)
 
     @property
     def inputs(self) -> int:
@@ -127,13 +132,14 @@ def bucket(name: str, n: int) -> int:
     return zlib.crc32(name.encode("utf-8", "surrogatepass")) % n
 
 
-def key_profile(key_exact: str) -> str | None:
+def key_profile(key_exact: str, *, workload_v2: bool = False) -> str | None:
     """The declared profile a history key is scoped to (`profile:<name>|...`), or None. A key
     carries one only when its shard declared it (`normalize_cmd_keys`): a run record names its
     declared profile so, and a key without one gives no profile vector, never a vector of its own."""
     if not key_exact.startswith("profile:"):
         return None
-    return key_exact[len("profile:"):].split("|", 1)[0] or None
+    text = key_exact[len("profile:"):]
+    return (text.rsplit("|", 1)[0] if workload_v2 else text.split("|", 1)[0]) or None
 
 
 def default_inputs(default: Sequence[float]) -> list[float]:
@@ -217,8 +223,8 @@ class ModelWeights:
             raise WeightsInvalid(f"unknown format version {version}")
         dims = Dims(buckets=buckets, embed=embed, profiles=profiles, machines=machines, machine_dim=machine_dim,
                     scalars=scalars, hidden=hidden, outputs=outputs, q_lo=q_lo, q_hi=q_hi,
-                    per_machine=bool(flags & FLAG_PER_MACHINE))
-        if flags & ~FLAG_PER_MACHINE:
+                    per_machine=bool(flags & FLAG_PER_MACHINE), workload_v2=bool(flags & FLAG_WORKLOAD_V2))
+        if flags & ~(FLAG_PER_MACHINE | FLAG_WORKLOAD_V2):
             raise WeightsInvalid(f"unknown flags {flags:#x}")
         if (header_size != HEADER_SIZE or scalars != SCALARS or outputs != OUTPUTS
                 or min(buckets, embed, profiles, machines, machine_dim, hidden) < 1):
@@ -258,10 +264,11 @@ class ModelWeights:
 
     def token_sum(self, tokens: Sequence[str]) -> list[float]:
         acc = [0.0] * self.dims.embed
-        for tok in tokens:
+        terms = token_terms(tokens) if self.dims.workload_v2 else ((token, 1.0) for token in tokens)
+        for tok, weight in terms:
             row = self._row.unpack_from(self._map, self._tok_off + 4 * self.dims.embed * bucket(tok, self.dims.buckets))
             for k in range(self.dims.embed):
-                acc[k] += row[k]
+                acc[k] += row[k] * weight
         return acc
 
     def machine_vector(self, machine: str) -> tuple[float, ...]:

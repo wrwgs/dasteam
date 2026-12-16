@@ -21,6 +21,10 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli
 from dasteam.queue.dispatcher import LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, size_inputs, validate_manifest
+from dasteam.queue.rundata import records_from_logs
+from dasteam.queue.runstore import RunStoreReader, runs_path
+from dasteam.queue.workload_model import NAMESPACE
+from dasteam.queue.shadow import ShadowRecorder
 from dasteam.queue.scheduler import (
     Accounts,
     History,
@@ -473,6 +477,23 @@ class TestWorkerMemoryPressure(unittest.TestCase):
 
 class TestEndToEndRemoteWorker(unittest.TestCase):
     def test_e2e_http_worker_shared_remote_dir_dag_and_cli(self) -> None:
+        self._run_workload_worker(collection_only=False)
+
+    def test_collection_only_restart_and_optional_shadow_failure(self) -> None:
+        predict = ShadowRecorder.predict
+        failures = []
+
+        def fail_workload_shadow(shadow, *args, **kwargs):
+            if shadow.switch.workload_v2:
+                failures.append(True)
+                raise RuntimeError("injected optional shadow failure")
+            return predict(shadow, *args, **kwargs)
+
+        with mock.patch.object(ShadowRecorder, "predict", fail_workload_shadow):
+            self._run_workload_worker(collection_only=True)
+        self.assertEqual(failures, [True])
+
+    def _run_workload_worker(self, *, collection_only: bool) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(os.path.realpath(td))
             home1 = root / "home1"
@@ -488,6 +509,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 mem_reserve_gib=1.0,
                 mem_kill_gib=0.5,
                 max_starts_per_tick=4,
+                workload_identity=not collection_only,
+                workload_model_collect=collection_only,
             )
             store1 = LocalStore(cfg1)
 
@@ -601,6 +624,10 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                 disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
                                 disp.sampler = sampler
                                 disp._acquire_lock()
+                                self.assertIsNotNone(disp._workload_neighbours)
+                                other_tokens = disp._workload_neighbours.running("mac2", ("j-e2e", "build1"))
+                                self.assertIn(manifest["shards"][1]["key_workload"],
+                                              [tokens[0] for tokens in other_tokens if tokens])
                             saw_remote_running = True
                             # Dispatcher must NOT treat worker:mac2 as a foreign dispatcher
                             self.assertEqual(disp.foreign_running_shards(), {})
@@ -652,7 +679,26 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         if event.get("shard") == "build1":
                             self.assertNotIn("key_workload", event)
                             self.assertNotIn("workload", event)
-                    self.assertIn(expected["key_exact"], {row["key_exact"] for row in hist_rows})
+                    [tagged_history] = [row for row in hist_rows if row["key_exact"] == expected["key_exact"]]
+                    self.assertEqual(tagged_history["key_workload"], expected["key_workload"])
+                    if collection_only:
+                        self.assertEqual(start["est"]["src"], "default")
+                        self.assertEqual(start["est"], start["workload_model"]["legacy_est"])
+                        self.assertIn("workload_est", start["workload_model"])
+                        self.assertNotIn("shadow", start["workload_model"])
+                    else:
+                        self.assertEqual(start["est"]["src"], f"{NAMESPACE} default")
+                    self.assertEqual(start["workload_model"]["tokens"][0], expected["key_workload"])
+                    self.assertEqual(start["tokens"], remote_run["tokens"])
+                    with RunStoreReader(runs_path(home1 / NAMESPACE, "default")) as reader:
+                        [trained] = list(reader)
+                    self.assertEqual(trained.tokens, tuple(start["workload_model"]["tokens"]))
+                    self.assertEqual(trained.machine, "mac2")
+                    [rebuilt] = records_from_logs([disp.events.path], [disp.series_log.path],
+                                                  cfg1.queue_local_name, workload=True)
+                    self.assertEqual(rebuilt, trained)
+                    self.assertEqual([list(nb.tokens) for nb in trained.neighbours if nb.offset_s <= 0],
+                                     start["workload_model"]["neighbours"])
 
                     # Smoke-test `queue workers` CLI over HTTP+token
                     buf = io.StringIO()
@@ -671,6 +717,15 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertIn(f"workers: @{cfg1.queue_local_name} ", frame)
                     self.assertIn(" | @mac2 ", frame)
                     self.assertEqual(snap["queue"]["delivered"]["window_s"], 300.0)
+                    # Roll back both optional settings against the same durable keys.
+                    disp._release_lock()
+                    cfg1.queues["default"].workload_identity = False
+                    cfg1.queues["default"].workload_model_collect = False
+                    disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
+                    disp._acquire_lock()
+                    self.assertIsNone(disp._workload_run_store)
+                    self.assertIsNone(disp._workload_switch)
+                    self.assertEqual(disp._current_history(time.time()).memory_key(expected), expected["key_exact"])
                     self.assertIn("delivered 0 s / 5 min (+", frame)
             finally:
                 if worker._trash_thread is not None:
