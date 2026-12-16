@@ -24,6 +24,7 @@ from dasteam.queue.manifest import single_shard_manifest, size_inputs, validate_
 from dasteam.queue.rundata import records_from_logs
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.workload_model import NAMESPACE
+from dasteam.queue.collection_window import arm, permit_path, stop
 from dasteam.queue.shadow import ShadowRecorder
 from dasteam.queue.scheduler import (
     Accounts,
@@ -493,7 +494,15 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             self._run_workload_worker(collection_only=True)
         self.assertEqual(failures, [True])
 
-    def _run_workload_worker(self, *, collection_only: bool) -> None:
+    def test_collection_early_stop_and_rollback_finish_remote_receipt(self) -> None:
+        self._run_workload_worker(collection_only=True, stop_during_run="stop")
+
+    def test_collection_expiry_and_restart_finish_remote_receipt(self) -> None:
+        self._run_workload_worker(collection_only=True, stop_during_run="expire")
+
+    def _run_workload_worker(self, *, collection_only: bool, stop_during_run: str = "") -> None:
+        if not hasattr(time, "CLOCK_BOOTTIME"):
+            self.enterContext(mock.patch("dasteam.queue.collection_window._elapsed_ns", time.monotonic_ns))
         with tempfile.TemporaryDirectory() as td:
             root = Path(os.path.realpath(td))
             home1 = root / "home1"
@@ -512,6 +521,9 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 workload_identity=not collection_only,
                 workload_model_collect=collection_only,
             )
+            home1.mkdir(parents=True, exist_ok=True)
+            window_path = permit_path(home1, "default")
+            arm(window_path, time.time() + 60)
             store1 = LocalStore(cfg1)
 
             srv, _ = start_daemon(cfg1, host="127.0.0.1", port=0, token="tok-e2e")
@@ -620,10 +632,20 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                                  manifest["shards"][1])
                                 # Restore the attempt while the worker still owns it.
                                 disp._release_lock()
+                                if stop_during_run == "stop":
+                                    stop(window_path)
+                                    cfg1.queues["default"].workload_model_collect = False
+                                elif stop_during_run == "expire":
+                                    with mock.patch("dasteam.queue.collection_window._wall_ns",
+                                                    return_value=time.time_ns() + 120_000_000_000):
+                                        self.assertFalse(disp._collection_open())
+                                    self.assertFalse(window_path.exists())
                                 sampler = disp.sampler
                                 disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
                                 disp.sampler = sampler
                                 disp._acquire_lock()
+                                if stop_during_run:
+                                    self.assertFalse(disp._collection_open())
                                 self.assertIsNotNone(disp._workload_neighbours)
                                 other_tokens = disp._workload_neighbours.running("mac2", ("j-e2e", "build1"))
                                 self.assertIn(manifest["shards"][1]["key_workload"],

@@ -136,6 +136,69 @@ the chosen legacy estimate. An optional prediction failure leaves the start
 and its available training inputs intact. Collection scores available
 workload weights for calibration even when legacy shadow logging is off.
 
+#### Fixed collection window
+
+New versioned records require a local permit in addition to the collection
+or rollout setting. The operator defines one absolute UTC deadline before
+starting the dispatcher. Create the permit in the dispatcher's own clock
+namespace and native state directory. For example, from the approved
+checkout:
+
+```sh
+PYTHONPATH=src python3 - /path/to/state default 2026-12-31T22:00:00Z <<'PYTHON'
+from datetime import datetime, timezone
+from pathlib import Path
+import sys
+from dasteam.queue.collection_window import arm, permit_path
+
+deadline = datetime.fromisoformat(sys.argv[3])
+if deadline.utcoffset() != timezone.utc.utcoffset(None):
+    raise SystemExit("the deadline must be in UTC")
+arm(permit_path(Path(sys.argv[1]), sys.argv[2]), deadline.timestamp())
+PYTHON
+```
+
+The permit also stores the boot identity and the corresponding deadline
+on the suspend-inclusive boot clock. Both clocks must still be before their
+deadlines. The absolute deadline assumes the wall clock was accurate when
+the operator created the permit. The dispatcher checks at startup and at each start, including a
+final check before logging a prepared payload. Same-boot restarts reuse
+the original deadlines. A changed boot, unavailable boot clock, invalid
+permit, or missing permit closes collection. This prototype requires
+`CLOCK_BOOTTIME` and a native boot identity. The dispatcher never creates
+or extends a permit. A remote worker may receive its start assignment
+later than the dispatcher records that decision.
+
+To stop early, run the following on the dispatcher host. Collection
+stops for subsequent start decisions. The dispatcher still processes
+receipts for already-recorded starts, including after restart when the
+start is in its event replay window. Older retained starts can be combined
+with the series logs by the offline trainer.
+
+```sh
+PYTHONPATH=src python3 - /path/to/state default <<'PYTHON'
+from pathlib import Path
+import sys
+from dasteam.queue.collection_window import permit_path, stop
+
+stop(permit_path(Path(sys.argv[1]), sys.argv[2]))
+PYTHON
+```
+
+Observed expiry removes the permit and syncs the directory. If the removal
+cannot be made durable, the current dispatcher still closes collection.
+Before restarting after a revocation error, verify durable removal. A
+storage rollback that restores an old permit is outside the guarantee.
+A forward wall-clock excursion between checks may go unobserved, but
+cannot extend the boot-clock deadline. On reboot, a new collection requires
+a new explicit permit. Do not replace an active permit in place.
+
+For a binary rollback to a release that predates these checks, stop the
+dispatcher, durably remove the permit, and disable the workload flags
+before launching the prior release. Retained workload starts and series
+still support offline reconstruction in the newer release. The permit
+does not change admission, placement, or the ordinary tagged history rows.
+
 Both collection and rollout record a versioned `workload_model` entry with
 each eligible start. The entry records the exact neighbour token lists used in
 the workload roll, including any context retained with a cached prediction.
