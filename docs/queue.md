@@ -36,6 +36,21 @@ Shard fields beyond the basics: `timeout_s` (exit 124), `mem_gib` (lowers the me
 
 Every shard has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a shard there whatever it declares. Only the queue's configuration raises it.
 
+## Build outcome
+
+A shard can report what happened by writing `$QUEUE_OUT/outcome.json` as
+`{"version": 1, "work_done": false}` when every requested target was already up to date.
+Compiling, linking, or restoring a cache counts as work (`true`). The runner clears an old
+outcome before each attempt. Missing, malformed, or unknown-version files and unsuccessful or
+memory-killed runs count as work; invalid files are noted in the shard log. This report never
+changes the exit code or dependencies.
+
+With `exclude_noop_build_memory = true`, successful reported no-ops do not enter memory history
+or spread. They still contribute to CPU and duration history. The existing trained model may
+already reflect earlier no-ops; select `memory_predictor = "history"` for memory estimates based
+entirely on the filtered history. This leaves model CPU and duration predictions in place when
+`predictor = "model"`.
+
 ## Workload metadata
 
 A shard in a job manifest, a static queue node, or a generator's output may declare a stable logical workload
@@ -207,6 +222,8 @@ Each tick also publishes a summary to the store (`last_tick`): per host the runn
 | `mem_cgroup_reserve_gib` | 2 | Cushion below `mem_limit_gib` |
 | `mem_kill_gib` | 4 | Host headroom below which a shard is evicted |
 | `mem_pending_factor` | 1.0 | Weight of running shards' growth to their typical peak |
+| `memory_predictor` | `model` | `history` uses history for memory while retaining model CPU and duration |
+| `exclude_noop_build_memory` | false | Exclude successful reported no-ops from memory history and spread |
 | `workload_model_collect` | false | Collect tagged workload training and prospective estimates before enabling workload planning |
 | `workload_identity` | false | Use tagged workload identity in memory planning ([prediction.md](prediction.md#tagged-workload-identity)) |
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |

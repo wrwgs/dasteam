@@ -202,13 +202,13 @@ class History:
         return bool(r.get("censored"))
 
     def _global_spread(self) -> tuple[tuple[Any, ...], Fit | None]:
-        return self.spread.global_fit(self.rows, self._valid_mem_row)
+        return self.spread.global_fit(self.rows, self._valid_memory_sample)
 
     def _family_spread(self, key_family: str) -> tuple[tuple[Any, ...], Fit | None]:
         global_fit = self._global_spread()
         if global_fit[1] is None:
             return global_fit
-        return self.spread.family_fit(key_family, self._by_family.get(key_family), global_fit, self._valid_mem_row)
+        return self.spread.family_fit(key_family, self._by_family.get(key_family), global_fit, self._valid_memory_sample)
 
     def mem_spread(self, key_exact: str, key_family: str) -> Fit | None:
         """The fitted spread of this command's peaks above their planned typical (`mem_spread.py`:
@@ -217,7 +217,7 @@ class History:
         family = self._family_spread(key_family)
         if family[1] is None:
             return None
-        return self.spread.command_fit(key_exact, self._by_exact.get(key_exact), family, self._valid_mem_row)
+        return self.spread.command_fit(key_exact, self._by_exact.get(key_exact), family, self._valid_memory_sample)
 
     def mem_cap_gib(self, key_exact: str, key_family: str, override_gib: float | None = None) -> float:
         """The per-shard cap of a run of this command (`shard_mem_cap_gib`, with its manifest's
@@ -270,15 +270,21 @@ class History:
             return True
         return float(r.get("wall_s") or 0.0) >= 2.0
 
+    def _valid_memory_sample(self, r: dict[str, Any]) -> bool:
+        """Skip successful reported no-ops only for memory; failures remain evidence."""
+        noop = (self.cfg.exclude_noop_build_memory and r.get("work_done") is not None
+                and r.get("work_done") == 0 and r.get("exit_code") == 0 and not self._censored(r))
+        return self._valid_mem_row(r) and not noop
+
     def _typical_row(self, r: dict[str, Any]) -> bool:
         """A run its command's typical values are measured on: a valid one not ended by a memory
         path (whose measurements stop at the kill)."""
-        return self._valid_mem_row(r) and not self._censored(r)
+        return self._valid_memory_sample(r) and not self._censored(r)
 
     def _recent(self, key_exact: str, key_family: str, *, typical: bool = False) -> tuple[list[float], str]:
         """Sorted peaks of the last runs of this command, else of its family (3 or more); with
         `typical`, of the runs not ended by a memory path only (`_typical_row`)."""
-        keep = self._typical_row if typical else self._valid_mem_row
+        keep = self._typical_row if typical else self._valid_memory_sample
         exact = [r for r in self._by_exact.get(key_exact, []) if keep(r)][-20:]
         if exact:
             return sorted(float(r["anon_gib"]) for r in exact), f"exact({len(exact)})"
@@ -307,7 +313,7 @@ class History:
             margin = 1.25 if len(peaks) < 10 else 1.0
             return max(0.5, round(min(p75 * 1.25, peaks[-1] * margin), 3)), source
 
-        valid = [r for r in self.rows if self._valid_mem_row(r)][-200:]
+        valid = [r for r in self.rows if self._valid_memory_sample(r)][-200:]
         if len(valid) >= 20:
             vals = sorted(float(r["anon_gib"]) for r in valid)
             p95 = vals[min(len(vals) - 1, int(math.ceil(0.95 * len(vals))) - 1)]
@@ -796,6 +802,12 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
     the calibrated high peak P[7] while `history` has no spread), floored as History floors them
     (typical >= 0.25, reservation >= max(0.5, typical)), then the declaration (`declared_mem_gib`,
     a measured estimate); the mean memory P[0], the cores P[2] and the expected seconds P[4]."""
+    if history.cfg.memory_predictor == "history":
+        typical, bound, _ = history.shard_mem_profile_gib(spec)
+        mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
+        return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=float(pred[2]),
+                            expected_s=float(pred[4]), src="model (history memory)",
+                            raw=tuple(float(v) for v in raw))
     typical = max(0.25, float(pred[6]))
     reserved = history.shard_reservation_gib(spec, typical)
     bound = max(0.5, typical, float(pred[7]) if reserved is None else reserved)

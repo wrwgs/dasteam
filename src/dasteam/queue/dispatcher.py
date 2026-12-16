@@ -686,6 +686,8 @@ class Dispatcher:
         if spec.get("inputs_size"):
             fields["inputs_size"] = spec["inputs_size"]
         fields.update(self._workload_fields(spec))
+        if type(rec.get("work_done")) is bool and rc == 0:
+            fields["work_done"] = rec["work_done"]
         line = self.series_log.run(
             now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
             kind=spec.get("kind"), cores=spec["cores"],
@@ -1626,7 +1628,7 @@ class Dispatcher:
                             continue
 
                         self._record_shard_history(spec, now,
-                            anon_gib=peak_gib,
+                            anon_gib=peak_gib, work_done=rec.get("work_done"),
                             mean_gib=rec.get("mean_gib"),
                             mean_cores=mean_cores,
                             wall_s=wall_s,
@@ -1944,7 +1946,7 @@ class Dispatcher:
 
                     # Record history (even on memory kill so bound adjusts immediately)
                     self._record_shard_history(spec, now,
-                        anon_gib=peak_gib,
+                        anon_gib=peak_gib, work_done=rec.get("work_done"),
                         mean_gib=rec.get("mean_gib"),
                         mean_cores=mean_cores,
                         wall_s=wall_s,

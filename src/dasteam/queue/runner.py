@@ -192,6 +192,23 @@ def run_gate(argv: list[str]) -> int:
     return 127  # unreachable
 
 
+def _read_work_outcome(path: Path) -> tuple[bool | None, str | None]:
+    """Read the versioned recipe outcome; absent or invalid is unknown (treated as work)."""
+    try:
+        if path.stat().st_size > 65536:
+            return None, "outcome.json exceeds 64 KiB"
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None, None
+    except (OSError, UnicodeError, ValueError) as exc:
+        return None, f"invalid outcome.json: {exc}"
+    if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
+        return None, "invalid outcome.json: unknown or missing version"
+    if type(data.get("work_done")) is not bool:
+        return None, "invalid outcome.json: work_done must be a boolean"
+    return data["work_done"], None
+
+
 def run_attempt(token_path: str | Path) -> int:
     """Claim attempt atomically, spawn gated child, monitor timeout/rusage, write receipt."""
     tpath = Path(token_path)
@@ -211,6 +228,16 @@ def run_attempt(token_path: str | Path) -> int:
         return 0
 
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = (spec.get("env") or {}).get("QUEUE_OUT")
+    outcome_path = Path(out_dir) / "outcome.json" if out_dir else None
+    outcome_error = None
+    if outcome_path is not None:
+        try:
+            outcome_path.unlink(missing_ok=True)
+        except OSError as exc:
+            # An old result could otherwise be mistaken for this attempt's outcome.
+            outcome_error = f"cannot clear outcome.json: {exc}"
+            outcome_path = None
     r_pipe, w_pipe = os.pipe()
     os.set_inheritable(r_pipe, True)
 
@@ -304,8 +331,20 @@ def run_attempt(token_path: str | Path) -> int:
         backend.cleanup_unit(unit)
 
         sampled_s = last_sample - start_mono
+        work_done = None
+        if outcome_path is not None:
+            work_done, outcome_error = _read_work_outcome(outcome_path)
+        if exit_code != 0 or timed_out or unit_oom or oom_killed:
+            work_done = None
+        if outcome_error:
+            try:
+                with log_path.open("a", encoding="utf-8") as log:
+                    log.write(f"dasteam: {outcome_error}\n")
+            except OSError:
+                pass
         receipt = {
             "token": spec["token"],
+            "work_done": work_done,
             "exit_code": exit_code,
             "timed_out": timed_out,
             "unit_oom": unit_oom,
