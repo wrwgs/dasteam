@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict, deque
+from collections.abc import Sequence
 import math
 from time import perf_counter_ns
 from typing import Any
@@ -13,7 +14,8 @@ from .mem_spread import Fit
 from .predictor import ModelPredictor, Predictor
 from .scheduler import CandidateShard, History, model_plan_estimate
 
-MAX_WORKLOADS = 256
+MAX_WORKLOADS = 512
+MAX_SELECTION_KEYS = 2048
 MAX_ROWS = 64
 MAX_CHECKS_PER_TICK = 8
 TICK_BUDGET_NS = 4_000_000
@@ -48,6 +50,8 @@ class WorkloadReservationShadow:
         self.first_observation: float | None = None
         self.evicted_workloads = 0
         self.overwritten_rows = 0
+        self.selection_age: OrderedDict[str, int] = OrderedDict()
+        self.selection_round = 0
 
     def observe(self, spec: dict[str, Any], now: float, row: dict[str, Any]) -> None:
         key = spec.get("key_workload")
@@ -78,6 +82,41 @@ class WorkloadShadowTick:
         self.view: _WorkloadHistory | None = None
         self.checks = 0
         self.elapsed_ns = 0
+
+    def compare_plan(self, starts: Sequence[CandidateShard]) -> dict[tuple[str, str], dict[str, Any]]:
+        """Rotate comparison opportunities without mutating or reordering the production plan."""
+        result: dict[tuple[str, str], dict[str, Any]] = {}
+        eligible: list[tuple[bool, int, CandidateShard]] = []
+        first: set[str] = set()
+        ages = self.shadow.selection_age
+        self.shadow.selection_round += 1
+        offered_age = 2 * self.shadow.selection_round
+        for candidate in starts:
+            key = candidate.spec.get("key_workload")
+            if not isinstance(key, str):
+                continue
+            if not isinstance(self.predictor, ModelPredictor) or candidate.est is None or candidate.est.raw is None:
+                result[(candidate.job_id, candidate.shard_id)] = {"status": "model_unavailable"}
+                continue
+            age = ages.setdefault(key, offered_age)
+            ages.move_to_end(key)
+            if len(ages) > MAX_SELECTION_KEYS:
+                ages.popitem(last=False)
+            eligible.append((key in first, age, candidate))
+            first.add(key)
+        # The stable sort keeps planner order for ties. Give distinct identities
+        # the first opportunities, then spend any spare budget on repeats.
+        eligible.sort(key=lambda entry: (entry[0], entry[1]))
+        for _, _, candidate in eligible:
+            before = self.checks
+            fields = self.compare(candidate)
+            if fields is not None:
+                result[(candidate.job_id, candidate.shard_id)] = fields
+            if self.checks > before:
+                key = candidate.spec["key_workload"]
+                if key in ages:
+                    ages[key] = offered_age + 1
+        return result
 
     def compare(self, candidate: CandidateShard) -> dict[str, Any] | None:
         key = candidate.spec.get("key_workload")

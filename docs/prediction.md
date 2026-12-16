@@ -115,7 +115,7 @@ order-statistic rules. It does not reroll the model, change starts,
 modify queue state or write new training data.
 
 Exact observations come from successful production history writes seen by
-this dispatcher. The shadow keeps at most 256 workload digests and 64
+this dispatcher. The shadow keeps at most 512 workload digests and 64
 observations per digest, expiring evidence older than the production
 history window and excluding completions from the current tick. Capacity
 evicts the least recently observed digest or the oldest row of a retained
@@ -128,8 +128,15 @@ The event log records `workload_reservation_shadow` alongside launched
 attempts, joined by job, shard and attempt. A compared row gives the actual
 bound, the legacy parity bound, the workload bound, the fixed cap, observed
 row and censor counts, rank-bound use, retention counters, and comparison
-time. Other statuses give the reason for an absent result. A tick performs
-at most eight comparisons, and starts another comparison only while its
+time. Other statuses give the reason for an absent result. The shadow
+compares workloads that have waited longest for a comparison first, with
+one opportunity per distinct eligible identity before it spends budget on
+duplicates. It keeps selection order for up to 2,048 recently eligible
+identities. The launch order still follows the production plan. Fairness
+is across offered starts and can lose continuity when identities leave
+the selection cache or the dispatcher restarts.
+
+A tick performs at most eight comparisons, and starts another comparison only while its
 accumulated comparison time is below 4 ms. One comparison can cross that
 soft time limit. An exception escaping the shadow's observation, setup,
 comparison entry or event emission disables the comparison for that

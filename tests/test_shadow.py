@@ -417,6 +417,47 @@ class TestShadowLog(unittest.TestCase):
                     self.assertIsNone(self.disp._workload_reservation_shadow)
                     self.assertEqual(comparisons, [])
 
+    def test_workload_rotation_does_not_reorder_dispatch_or_start_events(self) -> None:
+        from dasteam.queue import dispatcher
+        from dasteam.queue.workload_shadow import WorkloadShadowTick
+        from test_worker import _fake_metrics
+
+        plan, compare_plan, compare = dispatcher.plan, WorkloadShadowTick.compare_plan, WorkloadShadowTick.compare
+        planned, compared = [], []
+
+        def record_plan(*args, **kwargs):
+            result = plan(*args, **kwargs)
+            planned.extend(c.shard_id for c in result.starts)
+            return result
+
+        def rotate(tick, starts):
+            for i, candidate in enumerate(starts):
+                tick.shadow.selection_age[candidate.spec["key_workload"]] = -i
+            return compare_plan(tick, starts)
+
+        def record_comparison(tick, candidate):
+            compared.append(candidate.shard_id)
+            return compare(tick, candidate)
+
+        with tempfile.TemporaryDirectory() as td:
+            self.calibration_window(td, time.time())
+            shards = [
+                {"id": f"case{i}", "after": [], "cmd": [sys.executable, "-c", "pass"], "profile": "example",
+                 "workload": {"version": 1, "items": [f"example/{i}"]}}
+                for i in range(3)
+            ]
+            with mock.patch.object(HostSampler, "sample", return_value=_fake_metrics()), \
+                    mock.patch.object(dispatcher, "plan", side_effect=record_plan), \
+                    mock.patch.object(WorkloadShadowTick, "compare_plan", new=rotate), \
+                    mock.patch.object(WorkloadShadowTick, "compare", new=record_comparison):
+                home, _, _, _ = self.run_two(td, shadow=False, weights=True, predictor="model",
+                                             shards=shards, workload_shadow=True)
+            events = [json.loads(line) for line in (home / "logs" / "queue-testq.jsonl").read_text().splitlines()]
+            self.assertEqual(len(planned), len(shards))
+            self.assertEqual(compared, list(reversed(planned)))
+            self.assertEqual([e["shard"] for e in events if e["ev"] == "start"], planned)
+            self.assertEqual([e["shard"] for e in events if e["ev"] == "workload_reservation_shadow"], planned)
+
     def test_workload_shadow_errors_do_not_interrupt_production(self) -> None:
         from dasteam.queue.eventlog import QueueEventLog
         from dasteam.queue.workload_shadow import WorkloadReservationShadow, WorkloadShadowTick
