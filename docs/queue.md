@@ -63,9 +63,35 @@ maximum mapped sample may come from different processes, so their difference can
 private peak; the recorded value is never below the sampled private peak. Missing mapped data is
 reported as null rather than zero; on platforms without that measurement the RSS fallback is
 kept conservative. Rebuilding old series marks their sampled private maximum `sampled_only`.
-Existing `peak_gib` and `anon_gib` retain their previous meaning, and these new fields do not
-change admission. Worker status also reports per-tree mapped samples and cgroup working set
-when available, to support a later host-safety comparison.
+Existing `peak_gib` and `anon_gib` retain their previous meaning. These fields do not change
+admission unless `private_memory_admission` is on. Worker status also reports per-tree mapped
+samples and the cgroup working set, so a replay can compare `file_mapped` with the charge.
+
+With `private_memory_admission = true` (default false), a qualifying shard reserves its private
+peak and the queue charges mapped files once per checkout. The private bound and the mapped
+expectation come from the same level only: the command's own runs when those include an
+`rss_adjusted` mapped figure, otherwise its family when the family has one and at least three
+non-censored private peaks. A bound that would come from the global distribution, a level with
+no adjusted mapped figure, or a `cwd` that is not inside a checkout keeps today's combined
+reservation and adds no tree charge. The checkout is the directory the files are mapped from:
+the nearest parent of the shard's `cwd` that contains `.git`, not the job's workspace.
+`rss_conservative` rows and rows with no `memory_v1` stay out of the private series.
+`sampled_only` private peaks count only at a level that also has an adjusted mapped figure.
+When the predictor is the model, cores and expected seconds stay the model's; its memory
+numbers, which were fitted to combined peaks, are replaced only for a qualifying shard. A
+shard that does not qualify keeps the model's memory.
+
+The charge for a checkout is its largest expected mapped size minus the largest size resident
+in one of its shards, and at least zero. It is added linearly beside `committed_mem_gib`,
+without `mem_pending_factor`, and it does not enter the quadrature of the private tails. One
+maximum per checkout is an assumption: shards of one tree that map disjoint libraries (a
+`verex-move` package and a `verex-rust` package) can need more than that maximum. Two
+checkouts that share files are both charged. A job running in a per-job host tree is charged
+on its own key, because it maps its own copy. The per-shard kill cap stays on the combined
+peak (`mem_peak_gib` over `anon_gib`).
+
+The Allegro queue in force sets `mem_reserve_gib` 3.0, `mem_kill_gib` 2.0 and
+`mem_cgroup_reserve_gib` 6.0. The code defaults in the table below stay 8, 4 and 2.
 
 ## Workload metadata
 
@@ -240,6 +266,7 @@ Each tick also publishes a summary to the store (`last_tick`): per host the runn
 | `mem_pending_factor` | 1.0 | Weight of running shards' growth to their typical peak |
 | `memory_predictor` | `model` | `history` uses history for memory while retaining model CPU and duration |
 | `exclude_noop_build_memory` | false | Exclude successful reported no-ops from memory history and spread |
+| `private_memory_admission` | false | Reserve a qualifying shard's private peak and charge mapped files once per checkout ([above](#versioned-memory-measurements)) |
 | `workload_model_collect` | false | Collect tagged workload training and prospective estimates before enabling workload planning |
 | `workload_identity` | false | Use tagged workload identity in memory planning ([prediction.md](prediction.md#tagged-workload-identity)) |
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |

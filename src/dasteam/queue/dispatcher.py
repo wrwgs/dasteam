@@ -21,7 +21,7 @@ from .checks import result_hints
 from .delivered import LOCAL as DELIVERED_LOCAL
 from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog, QueueShadowLog
-from .manifest import normalize_cmd_tokens
+from .manifest import no_build_job, normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, NeighbourTracker, log_files, record_from_series, run_events
 from .calibration import Calibrator
 from . import capabilities as caps
@@ -33,7 +33,15 @@ from .workload_shadow import WorkloadReservationShadow
 from .queue_cpu import QueueCpuMeter
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
-from ..platform.metrics import HostSampler, NfsSampler, boot_id, linux_mem_breakdown, named_tree_private_gib, process_table
+from ..platform.metrics import (
+    HostSampler,
+    NfsSampler,
+    boot_id,
+    linux_mem_breakdown,
+    mapped_file_sample,
+    named_tree_private_gib,
+    process_table,
+)
 from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from .graph import QueueGraph
@@ -57,6 +65,7 @@ from .scheduler import (
     pick_memory_victim,
     plan,
     mem_model_summary,
+    running_charge,
     reclaim_thrashing,
     shard_mem_cap_gib,
     shard_specs,
@@ -68,6 +77,27 @@ LOCAL_WORKER_NAME = LOCAL_HOST
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
 REMOTE_HOST_PREFIX = "worker:"
+
+
+def _mapped_fields(
+    est: PlanEstimate, job_id: str, *, private_copy: bool, resident: float,
+) -> dict[str, Any]:
+    """The running view's checkout key, expected mapped size and resident mapped size.
+
+    A missing sample is resident 0, which over-charges the tree rather than dropping it."""
+    checkout, mapped, res = running_charge(est, job_id, private_copy=private_copy, resident=resident)
+    return {"checkout": checkout, "mapped_gib": mapped, "mapped_resident_gib": res}
+
+
+def _live_mapped_resident(pids: list[int]) -> float:
+    """Largest file-backed resident size of the live pids.
+
+    A vanished or zombie pid is skipped, as the worker's sample skips it. An unreadable
+    live pid, or no measurement, counts as resident 0, which over-charges the tree."""
+    mapped, complete = mapped_file_sample(pids)
+    if not complete or mapped is None:
+        return 0.0
+    return float(mapped)
 
 DEFAULT_THREAD_ENV_VARS = (
     "RAYON_NUM_THREADS",
@@ -1502,6 +1532,7 @@ class Dispatcher:
                 if sh_host.startswith(REMOTE_HOST_PREFIX):
                     wname = sh_host[len(REMOTE_HOST_PREFIX) :]
                     tok = str(sh.get("attempt_token") or "")
+                    remote_private = not no_build_job(job["manifest"]["shards"])
                     wstate = worker_states.get(wname)
                     w_online = wname in online_workers
                     w_receipts = (wstate.get("receipts") or {}) if isinstance(wstate, dict) else {}
@@ -1770,6 +1801,10 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                **_mapped_fields(
+                                    est, job["id"], private_copy=remote_private,
+                                    resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
+                                ),
                             )
                         )
                         prev_peak = float(sh.get("peak_gib") or 0.0)
@@ -1807,6 +1842,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
                             )
                         )
                         continue
@@ -1868,6 +1904,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
                             )
                         )
                     continue
@@ -2069,6 +2106,7 @@ class Dispatcher:
                             expected_s=est.expected_s,
                             timeout_s=spec.get("timeout_s"),
                             idempotent=bool(spec.get("idempotent")),
+                            **_mapped_fields(est, job["id"], private_copy=False, resident=0.0),
                         )
                     )
                     continue
@@ -2187,6 +2225,9 @@ class Dispatcher:
                         expected_s=est.expected_s,
                         timeout_s=spec.get("timeout_s"),
                         idempotent=bool(spec.get("idempotent")),
+                        **_mapped_fields(
+                            est, job["id"], private_copy=False, resident=_live_mapped_resident(st.pids),
+                        ),
                     )
                 )
                 prev_peak = float(sh.get("peak_gib") or 0.0)

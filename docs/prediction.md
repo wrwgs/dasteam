@@ -66,6 +66,8 @@ A new shard is admitted when the running shards' committed memory plus its own f
 
 Since every bound is its shard's peak at the same quantile, for independent shards the quadrature of the tails is the sum's tail at that quantile: the factor on it is 1. (The former `mem_tail_k` is ignored and named at the dispatcher's start.) An empty host admits any need once its room is at least 1 GiB.
 
+With `private_memory_admission`, a qualifying shard's bound is that level's private peak, and the mapped files of its checkout are one charge beside `committed_mem_gib`: linear, not scaled by `mem_pending_factor`, and outside the tail quadrature ([queue.md](queue.md#versioned-memory-measurements)).
+
 ## Start estimates
 
 A running shard is planned with the estimate made at its start (typical and reserved peak, mean memory, cores, expected seconds), not with the history grown since. The `start` event records it, so a restarted dispatcher reads the running shards' estimates back from the event log; a shard whose start it does not find gets the default estimate.
