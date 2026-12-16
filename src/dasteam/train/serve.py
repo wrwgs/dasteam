@@ -99,6 +99,10 @@ def serve(trainer: Trainer, poll: Callable[[], Iterable[RunRecord]], *, interval
     while not stop():
         now = clock()
         runs = list(poll())
+        if trainer.model.dims.workload_v2 and log is not None:
+            incompatible = sum(not trainer.compatible_context(rec) for rec in runs)
+            if incompatible:
+                log.line(now, phase="online", event="incompatible_context", skipped=incompatible)
         losses: list[float] = []
         learned = replayed = 0
         if status is not None:

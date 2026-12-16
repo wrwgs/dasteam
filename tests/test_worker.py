@@ -21,6 +21,7 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli
 from dasteam.queue.dispatcher import LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, size_inputs, validate_manifest
+from dasteam.queue.rundata import records_from_logs
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.workload_model import NAMESPACE
 from dasteam.queue.shadow import ShadowRecorder
@@ -686,13 +687,18 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         self.assertIn("workload_est", start["workload_model"])
                         self.assertNotIn("shadow", start["workload_model"])
                     else:
-                        self.assertEqual(start["est"]["src"], "workload-v2 default")
+                        self.assertEqual(start["est"]["src"], f"{NAMESPACE} default")
                     self.assertEqual(start["workload_model"]["tokens"][0], expected["key_workload"])
                     self.assertEqual(start["tokens"], remote_run["tokens"])
                     with RunStoreReader(runs_path(home1 / NAMESPACE, "default")) as reader:
                         [trained] = list(reader)
                     self.assertEqual(trained.tokens, tuple(start["workload_model"]["tokens"]))
                     self.assertEqual(trained.machine, "mac2")
+                    [rebuilt] = records_from_logs([disp.events.path], [disp.series_log.path],
+                                                  cfg1.queue_local_name, workload=True)
+                    self.assertEqual(rebuilt, trained)
+                    self.assertEqual([list(nb.tokens) for nb in trained.neighbours if nb.offset_s <= 0],
+                                     start["workload_model"]["neighbours"])
 
                     # Smoke-test `queue workers` CLI over HTTP+token
                     buf = io.StringIO()

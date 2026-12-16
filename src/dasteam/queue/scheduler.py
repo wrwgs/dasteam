@@ -768,6 +768,7 @@ class PlanEstimate:
     expected_s: float
     src: str = "default"
     raw: tuple[float, ...] | None = None
+    roll_neighbours: tuple[tuple[str, ...], ...] | None = None  # workload model input, retained with the memo
 
     def to_event(self) -> dict[str, Any]:
         """As the `start` event's `est` records it."""

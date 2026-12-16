@@ -10,9 +10,10 @@ from contextlib import closing
 from pathlib import Path
 
 from dasteam.config import QueueConfig, load_config
+from dasteam.queue.eventlog import QueueEventLog, QueueSeriesLog
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.mem_spread import GLOBAL_EVERY, GLOBAL_MIN
-from dasteam.queue.rundata import NEIGHBOURS_MAX, NeighbourTracker, record_from_series
+from dasteam.queue.rundata import NEIGHBOURS_MAX, NeighbourTracker, record_from_series, records_from_logs
 from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreWriter
 from dasteam.queue.scheduler import History
@@ -116,7 +117,10 @@ class TestWorkload(unittest.TestCase):
                     key_exact=spec["key_exact"], wall_s=4, exit=0)
         tracker.observe(start)
         self.assertIsNone(record_from_series(line, tracker))
-        tracker.observe(dict(start, workload_model={**features, "typical_gib": 2, "bound_gib": 3,
+        tracker.observe(dict(start, workload_model={**features, "machine": "worker", "typical_gib": 2,
+                                                   "bound_gib": 3, "need_cores": 1, "expected_s": 4}))
+        self.assertIsNone(record_from_series(line, tracker))
+        tracker.observe(dict(start, workload_model={**features, "neighbours": [], "machine": "worker", "typical_gib": 2, "bound_gib": 3,
                                                    "need_cores": 1, "expected_s": 4}))
         self.assertEqual(tracker.running("worker", ("", "")), [tuple(features["tokens"])])
         self.assertIsNone(record_from_series(dict(line, attempt=1), tracker))
@@ -125,6 +129,72 @@ class TestWorkload(unittest.TestCase):
         self.assertEqual(record.tokens, tuple(features["tokens"]))
         self.assertEqual(record.key_exact, features["key_exact"])
         self.assertEqual(record.default, (2, 3, 1, 4))
+
+    def test_training_neighbours_freeze_memoized_roll_across_event_boundaries(self):
+        spec = self.normalize(dict(self.shard, workload=self.workload))
+        features = {**identity(spec), "machine": "mac2", "neighbours": [["memoized"], ["second"]],
+                    "typical_gib": 2, "bound_gib": 3, "need_cores": 1, "expected_s": 4}
+        target = dict(job="job", shard="target", worker="mac2", attempt=1, key_workload=spec["key_workload"])
+        events = [
+            dict(ev="start", t=9, job="job", shard="build", worker="mac2", attempt=1, tokens=["built"]),
+            dict(ev="end", t=10.001, job="job", shard="build", worker="mac2", attempt=1),
+            dict(ev="start", t=10.001, **target, tokens=["command"], workload_model=features,
+                 typical_gib=7, bound_gib=9, need_cores=3, expected_s=9),
+            dict(ev="start", t=10.001, job="job", shard="tied", worker="mac2", attempt=1, tokens=["tied"]),
+            dict(ev="start", t=11.25, job="job", shard="later", worker="mac2", attempt=1, tokens=["later"]),
+            dict(ev="end", t=14, **target),
+            dict(ev="start", t=14, job="job", shard="after", worker="mac2", attempt=1, tokens=["after"]),
+        ]
+        line = dict(t=14, **target, started_at=10.0006, wall_s=4, exit=0, tokens=["command"],
+                    key_exact=spec["key_exact"], series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1})
+        # The original legacy reconstruction sees both the rounded build end and the tied start.
+        legacy = NeighbourTracker("local")
+        online = NeighbourTracker("local", workload=True)
+        for event in events[:-1]:
+            online.observe(event)
+            legacy.observe(event)
+        base = record_from_series(line, legacy)
+        self.assertIn(Neighbour(("built",), -1.001), base.neighbours)
+        self.assertIn(Neighbour(("tied",), 0), base.neighbours)
+        expected = (Neighbour(("memoized",), 0), Neighbour(("second",), 0))
+        run = record_from_series(line, online)
+        self.assertEqual(run.neighbours, expected)
+        with tempfile.TemporaryDirectory() as td:
+            event_log = QueueEventLog(Path(td), "default")
+            series_log = QueueSeriesLog(Path(td), "default")
+            for event in events:
+                fields = {k: v for k, v in event.items() if k not in ("ev", "t")}
+                event_log.event(event["ev"], event["t"], **fields)
+            series_log.run(line["t"], **{k: v for k, v in line.items() if k != "t"})
+
+            stats = {}
+            [rebuilt] = records_from_logs([event_log.path], [series_log.path], "local", stats, workload=True)
+            self.assertEqual(stats["workload_incompatible"], 0)
+            self.assertEqual(rebuilt, run)
+            [legacy_rebuilt] = records_from_logs([event_log.path], [series_log.path], "local")
+            self.assertEqual(legacy_rebuilt, base)
+            incompatible = {**line, "attempt": 2}
+            series_log.run(line["t"] + 1, **{k: v for k, v in incompatible.items() if k != "t"})
+            [rebuilt] = records_from_logs([event_log.path], [series_log.path], "local", stats, workload=True)
+            self.assertEqual(stats["workload_incompatible"], 1)
+
+    def test_workload_offline_terminal_ties_keep_retried_attempts_separate(self):
+        spec = self.normalize(dict(self.shard, workload=self.workload))
+        base = {**identity(spec), "machine": "mac2", "typical_gib": 2, "bound_gib": 3, "need_cores": 1, "expected_s": 4}
+        fields = dict(job="job", shard="retry", worker="mac2", key_workload=spec["key_workload"])
+        with tempfile.TemporaryDirectory() as td:
+            event_log = QueueEventLog(Path(td), "default")
+            series_log = QueueSeriesLog(Path(td), "default")
+            for attempt in (1, 2):
+                event_log.event("start", 10, **fields, attempt=attempt,
+                                workload_model={**base, "neighbours": [[str(attempt)]]})
+                event_log.event("end", 10, **fields, attempt=attempt)
+                series_log.run(10, **fields, attempt=attempt, started_at=9.9998, wall_s=1, exit=0,
+                               key_exact=spec["key_exact"],
+                               series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1})
+            rebuilt = list(records_from_logs([event_log.path], [series_log.path], "local", workload=True))
+        self.assertEqual([run.neighbours for run in rebuilt],
+                         [(Neighbour(("1",), 0),), (Neighbour(("2",), 0),)])
 
     def test_memory_history_fallback_expiration_and_rollback(self):
         spec = self.normalize(dict(self.shard, workload=self.workload))

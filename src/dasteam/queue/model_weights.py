@@ -60,7 +60,7 @@ HEADER_SIZE = 128
 # outputs, flags, q_lo, q_hi, written_at, steps, payload length, payload SHA-256
 _HEADER = struct.Struct("<8sIIIIIIIIIIIdddQQ32s")
 FLAG_PER_MACHINE = 1  # trained with a vector per machine (else one shared, zero, vector)
-FLAG_WORKLOAD_V2 = 4  # versioned workload vocabulary and weighted quantity terms
+FLAG_WORKLOAD_V2 = 8  # versioned workload vocabulary and weighted quantity terms
 DEFAULT_INPUTS = 4  # the default's estimate: typical peak GiB, high peak GiB, cores, expected s
 SIZE_SCALARS = 3  # the input size (`size_scalars`): log1p(files), log1p(MiB), missing-size indicator
 # The scalar inputs: log1p(elapsed_s), log1p(neighbours), the default's estimate (`default_inputs`)

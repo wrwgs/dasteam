@@ -141,7 +141,7 @@ class TestTrainInit(unittest.TestCase):
     def test_workload_training_rebuild_uses_only_versioned_starts(self) -> None:
         spec = {"profile": "example|route", "key_workload": "workload:v1:new",
                 "workload": {"items": ["example/a"], "quantities": {"size": 13}}}
-        model = {**identity(spec), "typical_gib": 2, "bound_gib": 3, "need_cores": 1, "expected_s": 4}
+        model = {**identity(spec), "machine": "allegro", "neighbours": [], "typical_gib": 2, "bound_gib": 3, "need_cores": 1, "expected_s": 4}
         fields = dict(job="tagged", shard="s", attempt=1, key_workload=spec["key_workload"], worker="allegro")
         QueueEventLog(self.logs, "qm").event("start", 20000, **fields, workload_model=model)
         QueueSeriesLog(self.logs, "qm").run(

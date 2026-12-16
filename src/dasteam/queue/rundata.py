@@ -5,11 +5,14 @@ The dispatcher and the rebuild build records by the same code from the same line
 tracker follows the event log's `start` events and the events that end a run (`end`, `cancel`,
 `lost`, `kill`, `preempt`), and `record_from_series` turns a series line into a `RunRecord`
 with the neighbours the tracker knows at that moment. The rebuild replays the logs (archive,
-previous file, current file) merged by time, a series line before the events of the same
-time, as the dispatcher writes a run's series line right after its `end` event.
+previous file, current file) merged by time. With workload records, a series tied to
+its terminal event follows that event in journal order. Legacy reconstruction keeps
+its original series-first ordering.
 
-Neighbours of a run: the other runs on its machine whose time overlaps it, at most
-`NEIGHBOURS_MAX`, those with the longest overlap (ties: earlier start first). A run's default
+Legacy neighbours are the other runs on its machine whose time overlaps it.
+Workload records freeze the actual start prediction's neighbours for all slots.
+Legacy reconstruction keeps at most `NEIGHBOURS_MAX` inferred neighbours by
+duration of overlap (ties: earlier start first). A run's default
 estimate (`RunRecord.default`) is its `start` event's, which the tracker keeps until the run's
 record is built (at most `DEFAULTS_MAX` runs, oldest dropped first).
 """
@@ -21,6 +24,7 @@ import gzip
 import heapq
 import json
 import os
+from itertools import groupby
 from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -56,7 +60,7 @@ class NeighbourTracker:
     def __init__(self, local_name: str, *, workload: bool = False) -> None:
         self.local_name = local_name
         self.workload = workload
-        self._workload_starts: dict[tuple[str, str], tuple[Any, Any, dict[str, Any]]] = {}
+        self._workload_starts: dict[tuple[str, str, int], tuple[Any, str, dict[str, Any]]] = {}
         self._open: dict[str, dict[tuple[str, str], _Interval]] = {}  # by machine, in start order
         self._closed: dict[str, deque[_Interval]] = {}  # by machine, in end order
         self._machine_of: dict[tuple[str, str], str] = {}
@@ -80,12 +84,15 @@ class NeighbourTracker:
             context = rec
             if self.workload:
                 payload = rec.get("workload_model")
-                self._workload_starts.pop(key, None)
+                attempt = rec.get("attempt")
                 if isinstance(payload, dict) and payload.get("version") == WORKLOAD_MODEL_VERSION:
                     context = payload
-                    self._workload_starts[key] = (rec.get("attempt"), rec.get("key_workload"), payload)
-                    if len(self._workload_starts) > DEFAULTS_MAX:
-                        del self._workload_starts[next(iter(self._workload_starts))]
+                    if type(attempt) is int:
+                        attempt_key = (*key, attempt)
+                        self._workload_starts.pop(attempt_key, None)
+                        self._workload_starts[attempt_key] = (rec.get("key_workload"), m, payload)
+                        if len(self._workload_starts) > DEFAULTS_MAX:
+                            del self._workload_starts[next(iter(self._workload_starts))]
             tokens = tuple(context.get("tokens") or ())
             if self.workload and context is rec:
                 tokens = tuple("legacy:" + token for token in tokens)
@@ -127,10 +134,14 @@ class NeighbourTracker:
             self._drop_open(key)
 
     def take_workload(self, key: tuple[str, str], line: dict[str, Any]) -> dict[str, Any] | None:
-        row = self._workload_starts.get(key)
-        if row is None or row[:2] != (line.get("attempt"), line.get("key_workload")):
+        attempt = line.get("attempt")
+        if type(attempt) is not int:
             return None
-        self._workload_starts.pop(key)
+        attempt_key = (*key, attempt)
+        row = self._workload_starts.get(attempt_key)
+        if row is None or row[:2] != (line.get("key_workload"), self.machine(line.get("worker"))):
+            return None
+        self._workload_starts.pop(attempt_key)
         return row[2]
 
     def take_default(self, key: tuple[str, str]) -> tuple[float, float, float, float] | None:
@@ -187,11 +198,27 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
     default = tracker.take_default(key) if not tracker.workload else None
     if tracker.workload:
         workload = tracker.take_workload(key, line)
-        if workload is None or start_default(workload) is None:
+        if workload is None or workload.get("machine") != machine:
             return None
         default = start_default(workload)
-        tokens = tuple(workload["tokens"])
-        key_exact = workload["key_exact"]
+        if default is None:
+            return None
+        snapshot = workload.get("neighbours")
+        if not isinstance(snapshot, (list, tuple)) or any(
+            not isinstance(peer, (list, tuple)) or any(not isinstance(token, str) for token in peer)
+            for peer in snapshot
+        ):
+            return None
+        neighbours = tuple(Neighbour(tuple(peer), 0.0) for peer in snapshot)
+        workload_tokens, workload_key = workload.get("tokens"), workload.get("key_exact")
+        if (not isinstance(workload_tokens, (tuple, list)) or not workload_tokens
+                or any(not isinstance(token, str) for token in workload_tokens)
+                or not isinstance(workload_key, str)):
+            return None
+        tokens = tuple(workload_tokens)
+        key_exact = workload_key
+    else:
+        neighbours = tracker.neighbours(key, machine, start, end)
     status = line.get("state") or ("done" if exit_code == 0 else "failed")
     peak, peak_at = line.get("peak_gib"), line.get("peak_at_s")
     inputs = line.get("inputs_size")
@@ -199,12 +226,12 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
     return RunRecord(
         tokens=tokens, key_exact=key_exact, machine=machine, start=start, wall_s=wall_s, status=str(status),
         exit_code=exit_code, interval_s=interval_s, mem_gib=mem, cpu_cores=cpu,
-        neighbours=tracker.neighbours(key, machine, start, end),
+        neighbours=neighbours,
         peak_gib=float(peak) if isinstance(peak, (int, float)) else None,
         peak_at_s=float(peak_at) if isinstance(peak_at, (int, float)) else None,
         input_files=_count(inputs.get("files")), input_bytes=_count(inputs.get("bytes")),
         input_unknown=_count(inputs.get("unknown")),
-        default=default,
+        default=default, workload_context=WORKLOAD_MODEL_VERSION if tracker.workload else None,
     )
 
 
@@ -302,6 +329,25 @@ def _line_start(line: dict[str, Any]) -> float | None:
     return float(line["t"]) - float(wall) if isinstance(wall, (int, float)) else None
 
 
+def _ordered_workload_lines(merged: Iterable[tuple[float, int, int, dict[str, Any]]]
+                            ) -> Iterator[tuple[float, int, int, dict[str, Any]]]:
+    """At a timestamp tie place a workload series after its matching terminal event."""
+    for _, group in groupby(merged, key=lambda row: row[0]):
+        series: dict[tuple[Any, Any, Any], list[tuple[float, int, int, dict[str, Any]]]] = {}
+        for row in group:
+            rec = row[3]
+            if row[1] == 0:
+                key = (rec.get("job"), rec.get("shard"), rec.get("attempt"))
+                series.setdefault(key, []).append(row)
+                continue
+            yield row
+            if rec.get("ev") in CLOSE_EVS:
+                key = (rec.get("job"), rec.get("shard"), rec.get("attempt"))
+                yield from series.pop(key, ())
+        for pending in series.values():
+            yield from pending
+
+
 def records_from_logs(event_files: list[Path], series_files: list[Path], local_name: str,
                       stats: dict[str, float] | None = None, *, workload: bool = False) -> Iterator[RunRecord]:
     """Every run record the logs hold, in the order the dispatcher wrote them. With `stats`, it
@@ -330,11 +376,14 @@ def records_from_logs(event_files: list[Path], series_files: list[Path], local_n
             if ev.get("ev") == "end" and ev.get("peak_at_s") is not None:
                 peak_at[(str(ev.get("job")), str(ev.get("shard")), ev.get("attempt"))] = ev["peak_at_s"]
     tracker = NeighbourTracker(local_name, workload=workload)
+    if workload and stats is not None:
+        stats["workload_incompatible"] = 0
     merged = heapq.merge(
         ((float(s["t"]), 0, i, s) for i, s in enumerate(series_lines(series_files))),
         ((float(e["t"]), 1, i, e) for i, e in enumerate(run_events(event_files))),
     )
-    for _, kind, _, rec in merged:
+    lines = _ordered_workload_lines(merged) if workload else merged
+    for _, kind, _, rec in lines:
         if kind == 1:
             if rec.get("ev") == START_EV and "tokens" not in rec:
                 rec["tokens"] = old_tokens.get((str(rec.get("job")), str(rec.get("shard")), rec.get("attempt")), ())
@@ -347,6 +396,8 @@ def records_from_logs(event_files: list[Path], series_files: list[Path], local_n
             if stats is not None and "tokens" not in rec:
                 stats["key_tokens"] = stats.get("key_tokens", 0) + 1
             yield run
+        elif stats is not None and workload and rec.get("key_workload"):
+            stats["workload_incompatible"] = stats.get("workload_incompatible", 0) + 1
 
 
 def rebuild(path: Path, event_files: list[Path], series_files: list[Path], local_name: str) -> tuple[int, int]:

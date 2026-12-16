@@ -12,6 +12,7 @@ import unittest
 import warnings
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from dasteam.config import QueueConfig
 from dasteam.queue.eventlog import QueueTrainLog
@@ -21,7 +22,7 @@ from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreWriter, runs_path
 from dasteam.queue.scheduler import History
 from dasteam.queue.eventlog import QueueTrainLog
-from dasteam.queue.workload_model import identity
+from dasteam.queue.workload_model import VERSION as WORKLOAD_MODEL_VERSION, identity
 from dasteam.queue.train_status import TrainStatus, read_status, status_path
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
@@ -97,6 +98,40 @@ class TestTrainer(unittest.TestCase):
             outputs.append(actual[0])
         self.assertNotEqual(outputs[0], outputs[1])
         self.assertNotEqual(outputs[1], outputs[2])
+
+    def test_workload_start_and_every_training_slot_use_frozen_roll_neighbours(self) -> None:
+        trainer = Trainer(self.path, workload_v2=True, seed=9)
+        model = trainer.model
+        write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=1)
+        weights = ModelWeights(self.path)
+        self.addCleanup(weights.close)
+        peer_tokens = ("peer:one", "peer:two")
+        rec = replace(_run("test", random.Random(4)), key_exact="profile:route|workload:v1:item",
+                      tokens=("workload:v1:item",), neighbours=(Neighbour(peer_tokens, 0.0),) * 2,
+                      workload_context=WORKLOAD_MODEL_VERSION)
+        self.assertTrue(trainer.trains_on(rec))
+        self.assertFalse(trainer.trains_on(replace(rec, workload_context=None)))
+        self.assertFalse(trainer.trains_on(replace(rec, neighbours=(Neighbour(peer_tokens, 1.0),))))
+        original = model.net
+        captured = []
+
+        def collect(*args, **kwargs):
+            out = original(*args, **kwargs)
+            captured.append(out.detach())
+            return out
+
+        with torch.no_grad(), mock.patch.object(model, "net", side_effect=collect):
+            first = model.start_outputs([rec]).tolist()[0]
+            self.assertIsNotNone(model.run_loss(rec))
+        for i, row in enumerate(captured[-1].tolist()):
+            elapsed = i * rec.interval_s
+            query = [(rec.tokens, "route", elapsed, DFLT, None),
+                     (peer_tokens, None, 0, DFLT, None), (peer_tokens, None, 0, DFLT, None)]
+            expected = weights.raw_outputs(query, rec.machine)[0]
+            for got, want in zip(row, expected):
+                self.assertAlmostEqual(got, want, delta=TOLERANCE)
+        for got, want in zip(first, captured[-1][0].tolist()):
+            self.assertAlmostEqual(got, want, delta=TOLERANCE)
 
     def test_plain_python_forward_pass_equals_pytorch_on_the_same_weights(self) -> None:
         for per_machine in (False, True):

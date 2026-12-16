@@ -137,9 +137,15 @@ and its available training inputs intact. Collection scores available
 workload weights for calibration even when legacy shadow logging is off.
 
 Both collection and rollout record a versioned `workload_model` entry with
-each eligible start. To train the workload model, use `queue train-init --workload-model`
+each eligible start. The entry records the exact neighbour token lists used in
+the workload roll, including any context retained with a cached prediction.
+Both online training records and the offline rebuild use that snapshot at
+every slot, matching the roll's fixed neighbour context. Later starts remain in
+the event log. Earlier workload-v2 draft starts that lack the snapshot
+are skipped and counted during offline training. This revision uses a separate `workload-v2-roll`
+directory and weights flag for fresh training and calibration. To train the workload model, use `queue train-init --workload-model`
 after recording representative runs. The trainer requires a matching versioned
-start for each training series. It writes weights under `<state>/workload-v2/`.
+start for each training series. It writes weights under `<state>/workload-v2-roll/`.
 Both `train-init` and `train-serve` select the original model by default.
 `queue train-serve --workload-model` follows the separate workload-v2 run store.
 The feature flag embedded in each weights file protects against opening a legacy
@@ -147,7 +153,7 @@ file in the workload-v2 path or the reverse. A tagged training record that
 exceeds the online ring's slot size remains available via the logs for
 `train-init --workload-model`. The dispatcher records a `workload_training_drop`
 event with the attempt and reason. Separate shadow
-scores under `<logs>/workload-v2/` calibrate the new weights when
+scores under `<logs>/workload-v2-roll/` calibrate the new weights when
 `predictor_shadow` is enabled. A tagged shard uses its workload-aware history
 estimate until valid workload-v2 weights and sufficient calibration are available.
 CPU and duration still use the legacy predictor. An old weights file belongs only

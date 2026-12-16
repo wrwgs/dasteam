@@ -68,6 +68,7 @@ class Counts:
     unfinished: Counter[str] = field(default_factory=Counter)  # cancelled, or without a series
     no_default: Counter[str] = field(default_factory=Counter)  # its start event recorded no default estimate
     key_tokens: int = 0  # runs of the logs without a full token list (key_exact's eight tokens)
+    workload_incompatible: int | None = None
     first_start: float | None = None  # the earliest and latest start of a run used
     last_start: float | None = None
     loss: float | None = None  # the mean loss of the last pass's last stretch (its last loss line)
@@ -78,11 +79,18 @@ class Counts:
         parts = [f"{m}: {self.used[m]} used, {self.unmatched[m]} before the event log, {self.excluded[m]} excluded, "
                  f"{self.unfinished[m]} cancelled or without series, {self.no_default[m]} without the default's "
                  f"estimate" for m in machines]
-        return "; ".join(parts) + f"; {self.key_tokens} runs of the logs with key_exact's eight tokens only"
+        out = "; ".join(parts) + f"; {self.key_tokens} runs of the logs with key_exact's eight tokens only"
+        if self.workload_incompatible is not None:
+            out += f"; {self.workload_incompatible} tagged runs without a compatible roll snapshot"
+        return out
 
     def as_dict(self) -> dict[str, object]:
-        return {"used": dict(self.used), "unmatched": dict(self.unmatched), "excluded": dict(self.excluded),
-                "unfinished": dict(self.unfinished), "no_default": dict(self.no_default), "key_tokens": self.key_tokens}
+        out: dict[str, object] = {"used": dict(self.used), "unmatched": dict(self.unmatched),
+                                  "excluded": dict(self.excluded), "unfinished": dict(self.unfinished),
+                                  "no_default": dict(self.no_default), "key_tokens": self.key_tokens}
+        if self.workload_incompatible is not None:
+            out["workload_incompatible"] = self.workload_incompatible
+        return out
 
 
 def selected(records: Iterator[RunRecord], trainer: Trainer, covered_from: float | None, include_unmatched: bool,
@@ -179,6 +187,8 @@ def train_init(trainer: Trainer, records: Callable[[dict[str, float]], Iterator[
         line()
         if first:
             counts.key_tokens = int(stats.get("key_tokens", 0))
+            if "workload_incompatible" in stats:
+                counts.workload_incompatible = int(stats["workload_incompatible"])
     log.line(clock(), phase="init", event="end", steps=trainer.steps, **counts.as_dict())
     return counts
 

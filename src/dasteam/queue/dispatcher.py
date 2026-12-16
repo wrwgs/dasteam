@@ -1005,7 +1005,8 @@ class Dispatcher:
                     stats["memo_hits"] += 1
                     raw, at_margins, est = got
                     if at_margins != margins:
-                        est = pred.from_roll(raw, spec)
+                        calibrated = pred.from_roll(raw, spec)
+                        est = dataclasses.replace(calibrated, roll_neighbours=est.roll_neighbours) if workload else calibrated
                         memo[key] = (raw, margins, est)
                     return est
                 if machine not in neighbours:
@@ -1020,6 +1021,8 @@ class Dispatcher:
                     stats["rolls"] += 1
                     stats["ms"] += (time.perf_counter() - t0) * 1000.0
                 est = pred.from_roll(raw, spec)
+                if workload:
+                    est = dataclasses.replace(est, roll_neighbours=tuple(neighbours[machine]))
                 memo[key] = (raw, margins, est)
                 return est
             except Exception as e:  # never fail a tick over a prediction
@@ -1039,7 +1042,7 @@ class Dispatcher:
         try:
             canonical = workload_model.default_spec(cand.spec)
             payload = {**workload_model.identity(cand.spec), **self._default_event(history, canonical),
-                       "history_rows": history.exact_runs(cand.spec["key_workload"])}
+                       "history_rows": history.exact_runs(cand.spec["key_workload"]), "machine": machine}
         except Exception as exc:
             self._note_workload_failure("collect training inputs", exc)
             return None
@@ -1047,6 +1050,7 @@ class Dispatcher:
         legacy = cand.start_estimate(cand.bound_gib)
         payload["legacy_est"] = legacy.to_event()
         workload_raw = None
+        roll_neighbours = None
         try:
             if tagged:
                 legacy = legacy_estimate(cand, cand.worker)
@@ -1057,16 +1061,21 @@ class Dispatcher:
                     proposed, cores=legacy.cores, expected_s=legacy.expected_s,
                 ).to_event()
                 workload_raw = proposed.raw
+                roll_neighbours = proposed.roll_neighbours
         except Exception as exc:
             self._note_workload_failure("compare planned reservations", exc)
         try:
             assert self._workload_neighbours is not None and self._workload_model_shadow is not None
-            prediction = self._workload_model_shadow.predict(
-                machine, cand.spec, payload["tokens"], self._workload_neighbours.running(machine, key),
-                history, now, raw=workload_raw, default_spec=canonical,
-            )
-            if prediction is not None:
-                payload["shadow"] = prediction
+            if workload_raw is None:
+                roll_neighbours = tuple(self._workload_neighbours.running(machine, key))
+            if roll_neighbours is not None:
+                payload["neighbours"] = roll_neighbours
+                prediction = self._workload_model_shadow.predict(
+                    machine, cand.spec, payload["tokens"], roll_neighbours,
+                    history, now, raw=workload_raw, default_spec=canonical,
+                )
+                if prediction is not None:
+                    payload["shadow"] = prediction
         except Exception as exc:
             self._note_workload_failure("collect shadow prediction", exc)
         return payload

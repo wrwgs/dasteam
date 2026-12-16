@@ -140,6 +140,7 @@ class TestWeightsFile(unittest.TestCase):
             (lambda: self._corrupt(8, struct.pack("<I", 3)), "unknown format version 3"),  # before the default's input
             (lambda: self._corrupt(8, struct.pack("<I", 4)), "unknown format version 4"),  # before the input size
             (lambda: self._corrupt(48, struct.pack("<I", 2)), "unknown flags 0x2"),
+            (lambda: self._corrupt(48, struct.pack("<I", 4)), "unknown flags 0x4"),
             (lambda: self._corrupt(0, b"XXXXXXXX"), "not a weights file"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:-4]), "does not fit"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:60]), "short file"),

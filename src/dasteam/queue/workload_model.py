@@ -6,8 +6,8 @@ import math
 from typing import Any, Iterator, Mapping, Sequence
 
 
-VERSION = 2
-NAMESPACE = "workload-v2"
+VERSION = 3
+NAMESPACE = "workload-v2-roll"
 
 
 def identity(spec: Mapping[str, Any]) -> dict[str, Any]:
