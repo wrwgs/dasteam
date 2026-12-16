@@ -5,6 +5,7 @@ How work is described, admitted, placed, run and contained. The `queue` skill te
 ## Contents
 
 - [Jobs, shards and manifests](#jobs-shards-and-manifests)
+- [Workload metadata](#workload-metadata)
 - [Submit-time checks](#submit-time-checks)
 - [Priorities, approval and exclusive shards](#priorities-approval-and-exclusive-shards)
 - [`after`: builds a shard needs](#after-builds-a-shard-needs)
@@ -34,6 +35,40 @@ The store assigns the job id (`MMDD-HHMMSS-xxxx`, UTC) in the transaction that i
 Shard fields beyond the basics: `timeout_s` (exit 124), `mem_gib` (lowers the memory estimate, never raises a measured one), `mem_cap_gib` (bounded by `max_shard_mem_cap_gib`), `idempotent` (may be re-queued after preemption), `always` (cleanup shards), `long` (with a reason, above `long_step_s`), `profile` (groups runs whose command lines differ per submission), named `pools`, `requires` and `inputs`.
 
 Every shard has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a shard there whatever it declares. Only the queue's configuration raises it.
+
+## Workload metadata
+
+A shard in a job manifest, a static queue node, or a generator's output may declare a stable logical workload
+alongside its history profile.
+
+```json
+{
+  "profile": "smoke/fixtures/development-compiled",
+  "workload": {
+    "version": 1,
+    "items": ["maps/insert", "maps/remove"],
+    "categories": {"suite": "maps"},
+    "quantities": {"case_count": 2}
+  }
+}
+```
+
+- Use integer version `1` and an ordered list of 1–128 logical item names. Repeated items
+  are allowed and affect identity. Sort the list in the generator if execution order
+  is immaterial. Use stable names that include semantic variants and survive checkout
+  moves and input-list reordering.
+- Profile, item and feature names and categorical values are printable strings of 1–256
+  UTF-8 bytes without leading or trailing whitespace. Keep secrets and transient paths
+  out of these strings because the queue logs them.
+- `categories` and `quantities` are optional objects with up to 32 entries each. Quantities
+  are finite nonnegative numbers. Recipe authors define the units and should use names
+  such as `case_count` and `archive_bytes`. An absent quantity has a different meaning
+  from zero. Input-file counts and bytes are measured separately from declared `inputs`.
+- `key_workload` is `workload:v1:` followed by the SHA-256 digest of compact UTF-8 JSON
+  `[profile, items]`. The normalized profile and the ordered item names determine the
+  digest. The queue records both history keys, the workload digest and its original
+  features with the attempt. Pair the event and series records by `job`, `shard` and
+  `attempt`. The queue retains its existing admission and training behavior.
 
 ## Submit-time checks
 

@@ -516,6 +516,17 @@ class Dispatcher:
             for sname, names in self._service_names.items()
         }
 
+    @staticmethod
+    def _workload_fields(spec: dict[str, Any], *, attempt: int | None = None) -> dict[str, Any]:
+        if "key_workload" not in spec:
+            return {}
+        fields = {name: spec[name] for name in ("key_workload", "workload", "key_exact", "key_family")}
+        if attempt is not None:
+            fields["attempt"] = attempt
+        if "inputs_size" in spec:
+            fields["inputs_size"] = spec["inputs_size"]
+        return fields
+
     def _log_series(
         self,
         now: float,
@@ -537,13 +548,17 @@ class Dispatcher:
         series = rec.get("series")
         if not isinstance(series, dict):
             return
+        fields: dict[str, Any] = {"key_exact": spec["key_exact"], "key_family": spec["key_family"]}
+        if spec.get("inputs_size"):
+            fields["inputs_size"] = spec["inputs_size"]
+        fields.update(self._workload_fields(spec))
         line = self.series_log.run(
             now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
-            key_exact=spec["key_exact"], key_family=spec["key_family"], kind=spec.get("kind"), cores=spec["cores"],
+            kind=spec.get("kind"), cores=spec["cores"],
             wall_s=round(wall_s, 3), exit=rc, state=state, peak_gib=round(peak_gib, 4), mean_gib=rec.get("mean_gib"),
             peak_at_s=rec.get("peak_at_s"),
             started_at=sh.get("started_at"), series=series, tokens=self._tokens(spec), **_nfs_fields(rec),
-            **({"inputs_size": spec["inputs_size"]} if spec.get("inputs_size") else {}),
+            **fields,
         )
         self._store_run(line)
 
@@ -880,7 +895,7 @@ class Dispatcher:
         that record it: `est`, and `shadow` when the shadow predicted for this start."""
         est = cand.start_estimate(bound_gib)
         self._start_est[(cand.job_id, cand.shard_id)] = (attempt, est)
-        out: dict[str, Any] = {"est": est.to_event()}
+        out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec)}
         if shadow is not None:
             out["shadow"] = shadow
         return out
@@ -1287,6 +1302,7 @@ class Dispatcher:
                                 "kill", now, reason="cap", worker=wname, job=job["id"], shard=sid, attempt=att_n,
                                 who=job["who"], mem_gib=round(peak_gib, 2), cap_gib=round(cap_gib, 2),
                                 bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1),
+                                **self._workload_fields(spec),
                             )
                             self.store.record_shard_history(
                                 queue_name=self.queue_name,
@@ -1328,7 +1344,7 @@ class Dispatcher:
                             # Its host tree could not be used: the job moves home, and the shard
                             # runs again there. Never a failure of the shard or the job.
                             self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
-                                              attempt=att_n)
+                                              attempt=att_n, **self._workload_fields(spec))
                             if job.get("host") != LOCAL_HOST:
                                 shard_updates.extend(self._move_home(job, "tree unusable", now))
                                 moved_home = True
@@ -1368,6 +1384,7 @@ class Dispatcher:
                                 "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
                                 attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
                                 bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
+                                **self._workload_fields(spec),
                             )
                             sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
                             sh["blocked_why"] = "preempted"
@@ -1406,6 +1423,7 @@ class Dispatcher:
                             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
+                            **self._workload_fields(spec),
                             **({"tree": "host", "snapshot": rec.get("snapshot")} if sh.get("tree") == "host" else {}),
                         )
                         self._shadow.end((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
@@ -1436,7 +1454,7 @@ class Dispatcher:
                     if cancel_all or sid in cancel_shards:
                         self.events.event(
                             "cancel", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                            ran_s=round(now - started_at, 1),
+                            ran_s=round(now - started_at, 1), **self._workload_fields(spec),
                         )
                         if tok:
                             next_kills.setdefault(wname, set()).add(tok)
@@ -1564,7 +1582,7 @@ class Dispatcher:
                         self.events.event(
                             "lost", now, worker=wname, reason="worker_stale" if not w_online else "unit_gone",
                             job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                            ran_s=round(elapsed, 1), retry=retry,
+                            ran_s=round(elapsed, 1), retry=retry, **self._workload_fields(spec),
                         )
                         if tok:
                             next_kills.setdefault(wname, set()).add(tok)
@@ -1688,6 +1706,7 @@ class Dispatcher:
                             "preempt", now, reason="cgroup_oom", requeued=True, job=job["id"], shard=sid,
                             attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
+                            **self._workload_fields(spec),
                         )
                         sh["state"] = "ready"
                         sh["blocked_why"] = "preempted"
@@ -1728,6 +1747,7 @@ class Dispatcher:
                         mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         backend=unit.get("backend", "posix"), **_nfs_fields(rec),
+                        **self._workload_fields(spec),
                     )
                     self._shadow.end((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
                                       mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=now)
@@ -1761,7 +1781,7 @@ class Dispatcher:
                 # command right after, so the cancel waits for the claim (or the runner's loss).
                 if (cancel_all or sid in cancel_shards) and pid and pgid:
                     self.events.event("cancel", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                                      ran_s=round(now - float(sh.get("started_at") or now), 1))
+                                      ran_s=round(now - float(sh.get("started_at") or now), 1), **self._workload_fields(spec))
                     backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=self.qcfg.reap_grace_s)
                     backend_for_unit(unit, self.containment).cleanup_unit(unit)
                     sh["state"] = "cancelled"
@@ -1783,7 +1803,7 @@ class Dispatcher:
                     if (now - started_at) > 5.0 and (now - lost_t) >= 5.0:
                         retry = bool(spec.get("idempotent") and att_n < self.qcfg.max_attempts)
                         self.events.event("lost", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                                          ran_s=round(now - started_at, 1), retry=retry)
+                                          ran_s=round(now - started_at, 1), retry=retry, **self._workload_fields(spec))
                         if retry:
                             sh["state"] = "ready"
                             sh["ready_at"] = now
@@ -1828,7 +1848,7 @@ class Dispatcher:
                 if st.mem_gib > cap_gib:
                     self.events.event("kill", now, reason="cap", job=job["id"], shard=sid, attempt=att_n,
                                       who=job["who"], mem_gib=round(st.mem_gib, 2), cap_gib=round(cap_gib, 2),
-                                      bound_gib=round(bound_gib, 2), ran_s=round(now - started_at, 1))
+                                      bound_gib=round(bound_gib, 2), ran_s=round(now - started_at, 1), **self._workload_fields(spec))
                     backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=5.0)
                     backend_for_unit(unit, self.containment).cleanup_unit(unit)
                     self.store.record_shard_history(
@@ -2084,6 +2104,10 @@ class Dispatcher:
                     bool(vspec.get("idempotent"))
                     and self._preemptions.get(vkey, 0) < self.qcfg.max_preemptions
                 )
+                workload_fields = {}
+                if "key_workload" in vspec:
+                    attempt = next(row["attempts"] for row in vjob["shards"] if row["shard_id"] == vkey[1])
+                    workload_fields = self._workload_fields(vspec, attempt=int(attempt))
                 if can_requeue:
                     self._preemptions[vkey] = self._preemptions.get(vkey, 0) + 1
                     preempted_keys.add(vkey)
@@ -2095,6 +2119,7 @@ class Dispatcher:
                         headroom_gib=round(headroom, 2),
                         queue_mem_room_gib=None if queue_mem_room is None else round(queue_mem_room, 2),
                         floor_gib=cg_kill_floor if pressure_reason == "cgroup_floor" else self.qcfg.mem_kill_gib,
+                        **workload_fields,
                     )
                     self.store.update_job_state(
                         job_id=victim["job_id"],
@@ -2113,6 +2138,7 @@ class Dispatcher:
                         headroom_gib=round(headroom, 2),
                         queue_mem_room_gib=None if queue_mem_room is None else round(queue_mem_room, 2),
                         floor_gib=cg_kill_floor if pressure_reason == "cgroup_floor" else self.qcfg.mem_kill_gib,
+                        **workload_fields,
                     )
                     if pressure_reason == "host_floor":
                         detail = (
@@ -2213,6 +2239,10 @@ class Dispatcher:
                 bool(vspec.get("idempotent"))
                 and self._preemptions.get(vkey, 0) < self.qcfg.max_preemptions
             )
+            workload_fields = {}
+            if "key_workload" in vspec:
+                attempt = next(row["attempts"] for row in vjob["shards"] if row["shard_id"] == vkey[1])
+                workload_fields = self._workload_fields(vspec, attempt=int(attempt))
             if can_requeue:
                 self._preemptions[vkey] = self._preemptions.get(vkey, 0) + 1
                 preempted_keys.add(vkey)
@@ -2225,6 +2255,7 @@ class Dispatcher:
                     bound_gib=round(victim["bound_gib"], 2), ran_s=round(ran_s, 1),
                     headroom_gib=wstate.get("mem_headroom_gib"),
                     queue_mem_room_gib=wstate.get("queue_mem_room_gib"),
+                    **workload_fields,
                 )
                 self.store.update_job_state(
                     job_id=victim["job_id"],
@@ -2245,6 +2276,7 @@ class Dispatcher:
                     mem_gib=round(victim["mem_gib"], 2), bound_gib=round(victim["bound_gib"], 2),
                     headroom_gib=wstate.get("mem_headroom_gib"),
                     queue_mem_room_gib=wstate.get("queue_mem_room_gib"),
+                    **workload_fields,
                 )
                 detail = (
                     f"{wstate.get('pressure_detail') or f'worker {wname} {w_reason}'}; "

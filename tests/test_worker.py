@@ -20,7 +20,7 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli
 from dasteam.queue.dispatcher import LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
-from dasteam.queue.manifest import single_shard_manifest, validate_manifest
+from dasteam.queue.manifest import single_shard_manifest, size_inputs, validate_manifest
 from dasteam.queue.scheduler import (
     Accounts,
     History,
@@ -480,6 +480,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             remote_dir = root / "shared-remote"
             work_dir = root / "repo"
             work_dir.mkdir(parents=True)
+            (work_dir / "fixture.txt").touch()
 
             cfg1 = load_config(home=home1)
             cfg1.queues["default"] = QueueConfig(
@@ -539,7 +540,13 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                             },
                             {
                                 "id": "task1",
+                                "profile": "example",
+                                "workload": {
+                                    "version": 1, "items": ["fixture/a (variant)", "fixture/b"],
+                                    "categories": {"suite": "fixtures"}, "quantities": {"case_count": 2},
+                                },
                                 "kind": "task",
+                                "inputs": ["fixture.txt"],
                                 "after": ["build1"],
                                 "cmd": [
                                     "python3",
@@ -559,7 +566,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         ],
                     }
                     manifest, _ = validate_manifest(raw, base_dir=work_dir, queue_cfg=cfg1.queue_config("default"))
-                    store1.submit_job(
+                    size_inputs(manifest)
+                    rstore.submit_job(
                         job_id="j-e2e",
                         queue_name="default",
                         who="alice",
@@ -584,6 +592,15 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         assert job is not None
                         tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
                         if tsh["state"] == "running" and tsh.get("attempt_host") == f"{REMOTE_HOST_PREFIX}mac2":
+                            if not saw_remote_running:
+                                self.assertEqual(rstore.get_job(job_id="j-e2e")["manifest"]["shards"][1],
+                                                 manifest["shards"][1])
+                                # Restore the attempt while the worker still owns it.
+                                disp._release_lock()
+                                sampler = disp.sampler
+                                disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
+                                disp.sampler = sampler
+                                disp._acquire_lock()
                             saw_remote_running = True
                             # Dispatcher must NOT treat worker:mac2 as a foreign dispatcher
                             self.assertEqual(disp.foreign_running_shards(), {})
@@ -621,6 +638,21 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     [remote_run] = [r for r in runs if r["shard"] == "task1"]
                     self.assertEqual(remote_run["worker"], "mac2")
                     self.assertTrue(remote_run["series"]["mem_gib"])
+                    events = [json.loads(line) for line in disp.events.path.read_text().splitlines()]
+                    [start, end] = [event for event in events if event.get("shard") == "task1"
+                                    and event["ev"] in {"start", "end"}]
+                    self.assertEqual([start["ev"], end["ev"]], ["start", "end"])
+                    expected = manifest["shards"][1]
+                    for record in (start, end, remote_run):
+                        self.assertEqual((record["job"], record["shard"], record["attempt"], record["worker"]),
+                                         ("j-e2e", "task1", 1, "mac2"))
+                        for field in ("key_workload", "workload", "key_exact", "key_family", "inputs_size"):
+                            self.assertEqual(record[field], expected[field])
+                    for event in events:
+                        if event.get("shard") == "build1":
+                            self.assertNotIn("key_workload", event)
+                            self.assertNotIn("workload", event)
+                    self.assertIn(expected["key_exact"], {row["key_exact"] for row in hist_rows})
 
                     # Smoke-test `queue workers` CLI over HTTP+token
                     buf = io.StringIO()
