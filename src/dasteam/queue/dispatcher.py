@@ -28,6 +28,7 @@ from . import capabilities as caps
 from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
+from .workload_shadow import WorkloadReservationShadow
 from .queue_cpu import QueueCpuMeter
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
@@ -177,6 +178,9 @@ class Dispatcher:
                                                  lambda line: print(line, file=sys.stderr, flush=True),
                                                  Calibrator(source=shadow_log.path))
         self._shadow = ShadowRecorder(self.qcfg, self._predictor_switch, shadow_log)
+        self._workload_reservation_shadow = (
+            WorkloadReservationShadow() if self.qcfg.workload_reservation_shadow else None
+        )
         for key, why in sorted(self.qcfg.ignored.items()):
             print(f"queue {queue_name}: setting {key} is not read ({why})", file=sys.stderr, flush=True)
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
@@ -808,6 +812,13 @@ class Dispatcher:
         )
         return run_spec
 
+    def _record_shard_history(self, spec: dict[str, Any], now: float, **result: Any) -> None:
+        self.store.record_shard_history(
+            queue_name=self.queue_name, key_exact=spec["key_exact"], key_family=spec["key_family"], **result,
+        )
+        if self._workload_reservation_shadow is not None:
+            self._workload_reservation_shadow.observe(spec, now, result)
+
     @staticmethod
     def _default_event(history: History, spec: dict[str, Any]) -> dict[str, Any]:
         """The `start` event's fields of the default's estimate for `spec`, whatever the scheduler
@@ -1304,10 +1315,7 @@ class Dispatcher:
                                 bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1),
                                 **self._workload_fields(spec),
                             )
-                            self.store.record_shard_history(
-                                queue_name=self.queue_name,
-                                key_exact=spec["key_exact"],
-                                key_family=spec["key_family"],
+                            self._record_shard_history(spec, now,
                                 anon_gib=peak_gib,
                                 mean_cores=max(mean_cores, float(spec["cores"])),
                                 wall_s=wall_s,
@@ -1369,10 +1377,7 @@ class Dispatcher:
                             self._preemptions[key] = self._preemptions.get(key, 0) + 1
                             worker_preempted.add(wname)
                             preempted_keys.add(key)
-                            self.store.record_shard_history(
-                                queue_name=self.queue_name,
-                                key_exact=spec["key_exact"],
-                                key_family=spec["key_family"],
+                            self._record_shard_history(spec, now,
                                 anon_gib=peak_gib,
                                 mean_cores=mean_cores,
                                 wall_s=wall_s,
@@ -1401,10 +1406,7 @@ class Dispatcher:
                             self._lost_since.pop(key, None)
                             continue
 
-                        self.store.record_shard_history(
-                            queue_name=self.queue_name,
-                            key_exact=spec["key_exact"],
-                            key_family=spec["key_family"],
+                        self._record_shard_history(spec, now,
                             anon_gib=peak_gib,
                             mean_gib=rec.get("mean_gib"),
                             mean_cores=mean_cores,
@@ -1691,10 +1693,7 @@ class Dispatcher:
                         local_preempted = True
                         preempted_keys.add(key)
                         # A run ended by a memory path is recorded censored (its peak a lower bound), also below its bound
-                        self.store.record_shard_history(
-                            queue_name=self.queue_name,
-                            key_exact=spec["key_exact"],
-                            key_family=spec["key_family"],
+                        self._record_shard_history(spec, now,
                             anon_gib=peak_gib,
                             mean_cores=mean_cores,
                             wall_s=wall_s,
@@ -1725,10 +1724,7 @@ class Dispatcher:
                         continue
 
                     # Record history (even on memory kill so bound adjusts immediately)
-                    self.store.record_shard_history(
-                        queue_name=self.queue_name,
-                        key_exact=spec["key_exact"],
-                        key_family=spec["key_family"],
+                    self._record_shard_history(spec, now,
                         anon_gib=peak_gib,
                         mean_gib=rec.get("mean_gib"),
                         mean_cores=mean_cores,
@@ -1851,10 +1847,7 @@ class Dispatcher:
                                       bound_gib=round(bound_gib, 2), ran_s=round(now - started_at, 1), **self._workload_fields(spec))
                     backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=5.0)
                     backend_for_unit(unit, self.containment).cleanup_unit(unit)
-                    self.store.record_shard_history(
-                        queue_name=self.queue_name,
-                        key_exact=spec["key_exact"],
-                        key_family=spec["key_family"],
+                    self._record_shard_history(spec, now,
                         anon_gib=st.mem_gib,
                         mean_cores=float(spec["cores"]),
                         wall_s=max(1.0, now - started_at),
@@ -2089,10 +2082,7 @@ class Dispatcher:
                     backend_for_unit(vunit, self.containment).cleanup_unit(vunit)
                 ran_s = max(1.0, now - float(victim["started_at"]))
                 if vspec:
-                    self.store.record_shard_history(
-                        queue_name=self.queue_name,
-                        key_exact=vspec["key_exact"],
-                        key_family=vspec["key_family"],
+                    self._record_shard_history(vspec, now,
                         anon_gib=float(victim["mem_gib"]),
                         mean_cores=float(vspec.get("cores", 1.0)),
                         wall_s=ran_s,
@@ -2224,10 +2214,7 @@ class Dispatcher:
                         next_runs[wname].pop(vtok, None)
             ran_s = max(1.0, now - float(victim["started_at"]))
             if vspec:
-                self.store.record_shard_history(
-                    queue_name=self.queue_name,
-                    key_exact=vspec["key_exact"],
-                    key_family=vspec["key_family"],
+                self._record_shard_history(vspec, now,
                     anon_gib=float(victim["mem_gib"]),
                     mean_cores=float(vspec.get("cores", 1.0)),
                     wall_s=ran_s,
@@ -2434,6 +2421,9 @@ class Dispatcher:
 
         jobs_by_id = {j["id"]: j for j in active_jobs}
         started_n = 0
+        workload_tick = None
+        if self._workload_reservation_shadow is not None and not skip_starts and plan_res.starts:
+            workload_tick = self._workload_reservation_shadow.tick(history, predictor, now)
         if not skip_starts:
             for cand in plan_res.starts:
                 j = jobs_by_id[cand.job_id]
@@ -2456,6 +2446,7 @@ class Dispatcher:
                                               raw=cand.est.raw if cand.est is not None else None)
                 default = self._default_event(history, cand.spec)
                 bind_host = None if bind is None else bind["host"]
+                comparison = workload_tick.compare(cand) if workload_tick is not None else None
                 if local:
                     self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, bind_host=bind_host)
                 else:
@@ -2465,6 +2456,10 @@ class Dispatcher:
                     next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                     if cand.tree == "host" and machine in tree_jobs:
                         tree_jobs[machine].add(j["id"])
+                if comparison is not None:
+                    self.events.event("workload_reservation_shadow", now, job=j["id"], shard=cand.shard_id,
+                                      attempt=attempt_n, worker=machine, key_workload=cand.spec["key_workload"],
+                                      **comparison)
                 if shadow is not None:
                     self._shadow.hold(key, attempt_n, machine, shadow)
                 accounts.aged_dispatches += 1

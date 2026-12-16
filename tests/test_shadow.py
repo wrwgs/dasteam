@@ -129,13 +129,14 @@ class TestCalibrator(unittest.TestCase):
 
 class TestShadowLog(unittest.TestCase):
     def run_two(self, td: str, *, shadow: bool, weights: bool, shards: list[dict] | None = None,
-                version: int | None = None, predictor: str = "default") -> tuple[Path, list[dict], dict, str]:
+                version: int | None = None, predictor: str = "default",
+                workload_shadow: bool = False) -> tuple[Path, list[dict], dict, str]:
         """Real ticks of a dispatcher until the job is done; the dispatcher stays as `self.disp`."""
         ws = Path(td) / "ws"
         ws.mkdir()
         cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
         qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, predictor_shadow=shadow,
-                           predictor=predictor)
+                           predictor=predictor, workload_reservation_shadow=workload_shadow)
         cfg.queues["testq"] = qcfg
         if weights:
             cfg.home.mkdir(parents=True, exist_ok=True)
@@ -379,6 +380,42 @@ class TestShadowLog(unittest.TestCase):
                 self.assertEqual(len(again._predictor_switch.calibrator), CAL_MIN_RUNS + 10 + 2)
             finally:
                 w.close()
+
+    def test_workload_reservation_events_are_opt_in_and_keep_start_bounds(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as td:
+                self.calibration_window(td, time.time())
+                shards = [
+                    {"id": sid, "after": after, "cmd": [sys.executable, "-c", "pass"],
+                     "profile": "example", "workload": {"version": 1, "items": ["example/a", "example/b"]}}
+                    for sid, after in (("first", []), ("repeat", ["first"]), ("later", ["repeat"]))
+                ]
+                home, _, _, _ = self.run_two(td, shadow=False, weights=True, predictor="model",
+                                             shards=shards, workload_shadow=enabled)
+                cfg = load_config(home=home, allow_unsafe_fs=True)
+                events = [json.loads(x) for x in (cfg.logs_dir / "queue-testq.jsonl").read_text().splitlines()]
+                starts = [e for e in events if e["ev"] == "start"]
+                comparisons = [e for e in events if e["ev"] == "workload_reservation_shadow"]
+                self.assertEqual([e["shard"] for e in starts], ["first", "repeat", "later"])
+                self.assertTrue(all(e["est"]["src"] == "model" for e in starts))
+                self.assertTrue(all("workload_reservation_shadow" not in e for e in starts))
+                rows = LocalStore(cfg).load_shard_history(queue_name="testq")
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(all("key_workload" not in row for row in rows))
+                if enabled:
+                    ends = [e for e in events if e["ev"] == "end"]
+                    expected = [sum(end["t"] < start["t"] for end in ends) for start in starts]
+                    self.assertGreater(expected[-1], 0)
+                    self.assertEqual([e["retained_rows"] for e in comparisons], expected)
+                    for start, event in zip(starts, comparisons):
+                        self.assertEqual((start["job"], start["shard"], start["attempt"], start["key_workload"]),
+                                         (event["job"], event["shard"], event["attempt"], event["key_workload"]))
+                        self.assertEqual(event["status"], "compared")
+                        self.assertEqual(event["actual_bound_gib"], start["est"]["bound"])
+                        self.assertEqual(event["legacy_bound_gib"], start["est"]["bound"])
+                else:
+                    self.assertIsNone(self.disp._workload_reservation_shadow)
+                    self.assertEqual(comparisons, [])
 
     def test_the_model_predictor_without_calibration_data_is_the_raw_model(self) -> None:
         # real ticks with predictor = model, the shadow off: no run is scored, no margins, no failure

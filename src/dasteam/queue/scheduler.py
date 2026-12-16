@@ -175,15 +175,20 @@ class History:
     def _global_spread(self) -> tuple[tuple[Any, ...], Fit | None]:
         return self.spread.global_fit(self.rows, self._valid_mem_row)
 
+    def _family_spread(self, key_family: str) -> tuple[tuple[Any, ...], Fit | None]:
+        global_fit = self._global_spread()
+        if global_fit[1] is None:
+            return global_fit
+        return self.spread.family_fit(key_family, self._by_family.get(key_family), global_fit, self._valid_mem_row)
+
     def mem_spread(self, key_exact: str, key_family: str) -> Fit | None:
         """The fitted spread of this command's peaks above their planned typical (`mem_spread.py`:
         its own runs shrunk to its family's, the family's to the global one); None while the
         global fit has too few scored runs. O(1) while none of its inputs changed."""
-        g = self._global_spread()
-        if g[1] is None:
+        family = self._family_spread(key_family)
+        if family[1] is None:
             return None
-        fam = self.spread.family_fit(key_family, self._by_family.get(key_family), g, self._valid_mem_row)
-        return self.spread.command_fit(key_exact, self._by_exact.get(key_exact), fam, self._valid_mem_row)
+        return self.spread.command_fit(key_exact, self._by_exact.get(key_exact), family, self._valid_mem_row)
 
     def mem_cap_gib(self, key_exact: str, key_family: str, override_gib: float | None = None) -> float:
         """The per-shard cap of a run of this command (`shard_mem_cap_gib`, with its manifest's
