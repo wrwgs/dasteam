@@ -13,6 +13,7 @@ from torch import nn
 from ..queue.model_weights import (
     Dims, ModelWeights, Shard, WeightsInvalid, bucket, default_inputs, key_profile, size_scalars, write_weights,
 )
+from ..queue.workload_model import token_terms
 from ..queue.runrecord import RunRecord
 
 # The runs trained on: a cancelled run's series ends when it was stopped, not when its work did.
@@ -95,18 +96,27 @@ class ShardModel(nn.Module):
     def token_sum(self, tokens: Sequence[str]) -> torch.Tensor:
         if not tokens:
             return torch.zeros(self.dims.embed)
+        if self.dims.workload_v1:
+            return self.token_sums([tokens])[0]
         idx = torch.tensor([bucket(t, self.dims.buckets) for t in tokens])
         return self.tokens[idx].sum(0)
 
     def token_sums(self, lists: Sequence[Sequence[str]]) -> torch.Tensor:
         """`token_sum` of each token list, `[len(lists), embed]`, in one gather (an empty list: zero)."""
-        idx = [bucket(t, self.dims.buckets) for toks in lists for t in toks]
+        weights = None
+        if self.dims.workload_v1:
+            terms = [(bucket(token, self.dims.buckets), weight)
+                     for toks in lists for token, weight in token_terms(toks)]
+            idx = [index for index, _ in terms]
+            weights = torch.tensor([weight for _, weight in terms], dtype=self.tokens.dtype)
+        else:
+            idx = [bucket(t, self.dims.buckets) for toks in lists for t in toks]
         offsets, at = [], 0
         for toks in lists:
             offsets.append(at)
             at += len(toks)
         return nn.functional.embedding_bag(torch.tensor(idx, dtype=torch.long), self.tokens,
-                                           torch.tensor(offsets, dtype=torch.long), mode="sum")
+                                           torch.tensor(offsets, dtype=torch.long), mode="sum", per_sample_weights=weights)
 
     def net(self, shard: torch.Tensor, neigh: torch.Tensor, elapsed: torch.Tensor, n_neigh: torch.Tensor,
             default: torch.Tensor, size: torch.Tensor, machine: str) -> torch.Tensor:
@@ -143,7 +153,7 @@ class ShardModel(nn.Module):
             return torch.zeros(0, self.dims.outputs)
         shard = self.token_sums([r.tokens for r in recs])
         for i, rec in enumerate(recs):
-            profile = key_profile(rec.key_exact)
+            profile = key_profile(rec.key_exact, workload_v1=self.dims.workload_v1)
             if profile:
                 shard[i] = shard[i] + self.profiles[bucket(profile, self.dims.profiles)]
         lists = [[nb.tokens for nb in rec.neighbours if nb.offset_s <= 0.0] for rec in recs]
@@ -177,7 +187,7 @@ class ShardModel(nn.Module):
             return None
         t = torch.arange(n, dtype=torch.float32) * float(rec.interval_s)
         shard = self.token_sum(rec.tokens)
-        profile = key_profile(rec.key_exact)
+        profile = key_profile(rec.key_exact, workload_v1=self.dims.workload_v1)
         if profile:
             shard = shard + self.profiles[bucket(profile, self.dims.profiles)]
         shard = shard.expand(n, -1)
@@ -248,7 +258,7 @@ class Trainer:
 
     def __init__(self, weights_path: Path, dims: Dims | None = None, *, per_machine: bool = False,
                  exclude: Mapping[str, float | None] | None = None, lr: float = 1e-3,
-                 max_grad_norm: float = 1.0, seed: int = 0) -> None:
+                 max_grad_norm: float = 1.0, seed: int = 0, workload_v1: bool = False) -> None:
         torch.manual_seed(seed)
         self.exclude = dict(exclude or {})
         self.weights_path = Path(weights_path)
@@ -265,7 +275,10 @@ class Trainer:
                 trained = "per machine" if resumed[0].per_machine else "machine-generic"
                 resumed = dims = None
                 self.resume_note = f"weights trained {trained}: starting afresh"
-        self.model = ShardModel(dims or Dims(per_machine=per_machine))
+            if resumed is not None and resumed[0].workload_v1 != workload_v1:
+                resumed = dims = None
+                self.resume_note = "weights use another feature schema: starting afresh"
+        self.model = ShardModel(dims or Dims(per_machine=per_machine, workload_v1=workload_v1))
         if resumed is not None:
             self.model.load_params(resumed[1])
             self.steps = resumed[2]

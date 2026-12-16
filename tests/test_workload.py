@@ -1,10 +1,23 @@
 """The optional workload contract preserves the command history keys."""
 
 import hashlib
+import sqlite3
+import random
+import string
+import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 
+from dasteam.config import QueueConfig, load_config
 from dasteam.queue.manifest import validate_manifest
+from dasteam.queue.mem_spread import GLOBAL_EVERY, GLOBAL_MIN
+from dasteam.queue.rundata import NEIGHBOURS_MAX, NeighbourTracker, record_from_series
+from dasteam.queue.runrecord import Neighbour, RunRecord
+from dasteam.queue.runstore import RunStoreWriter
+from dasteam.queue.scheduler import History
+from dasteam.queue.workload_model import identity
+from dasteam.store.db import LocalStore, SCHEMA_VERSION
 from dasteam.util import UsageError
 
 
@@ -70,3 +83,130 @@ class TestWorkload(unittest.TestCase):
                 self.normalize(dict(self.shard, workload=value))
         with self.assertRaisesRegex(UsageError, "requires a printable profile"):
             self.normalize(dict(self.shard, profile=None, workload=self.workload))
+
+
+    def test_model_features_ignore_paths_and_distinguish_workload(self):
+        spec = self.normalize(dict(self.shard, workload=self.workload))
+        moved = self.normalize(dict(self.shard, cmd=["example", "--out", "new-destination"],
+                                    workload=self.workload), root="/second")
+        self.assertNotEqual(spec["cmd"], moved["cmd"])
+        self.assertEqual(identity(spec), identity(moved))
+        for change in ({"profile": "other"}, {"workload": dict(self.workload, items=["new"])}):
+            other = self.normalize({**self.shard, "workload": self.workload, **change})
+            self.assertNotEqual(identity(spec), identity(other))
+
+    def test_logical_dependency_relocation_and_same_basename(self):
+        framework = dict(self.workload, items=["fixture", "dep:framework/modules/map"])
+        initial = self.normalize(dict(self.shard, cmd=["example", "/one/modules/map"], workload=framework))
+        moved = self.normalize(dict(self.shard, cmd=["example", "/two/modules/map"], workload=framework),
+                               root="/relocated")
+        changed = self.normalize(dict(self.shard, cmd=["example", "/other/modules/map"],
+                                      workload=dict(framework, items=["fixture", "dep:stdlib/modules/map"])))
+        self.assertEqual(identity(initial), identity(moved))
+        self.assertNotEqual(initial["key_workload"], changed["key_workload"])
+        self.assertNotEqual(identity(initial), identity(changed))
+
+    def test_versioned_training_uses_start_features_and_matching_attempt(self):
+        spec = self.normalize(dict(self.shard, workload=self.workload))
+        features = identity(spec)
+        tracker = NeighbourTracker("local", workload=True)
+        start = dict(ev="start", t=10, job="job", shard="case", worker="worker", attempt=2,
+                     key_workload=spec["key_workload"], tokens=["legacy", "out"])
+        line = dict(start, t=14, series={"mem_gib": [2], "cpu_cores": [1], "interval_s": 1},
+                    key_exact=spec["key_exact"], wall_s=4, exit=0)
+        tracker.observe(start)
+        self.assertIsNone(record_from_series(line, tracker))
+        tracker.observe(dict(start, workload_model={**features, "typical_gib": 2, "bound_gib": 3,
+                                                   "need_cores": 1, "expected_s": 4}))
+        self.assertEqual(tracker.running("worker", ("", "")), [tuple(features["tokens"])])
+        self.assertIsNone(record_from_series(dict(line, attempt=1), tracker))
+        record = record_from_series(line, tracker)
+        self.assertIsNotNone(record)
+        self.assertEqual(record.tokens, tuple(features["tokens"]))
+        self.assertEqual(record.key_exact, features["key_exact"])
+        self.assertEqual(record.default, (2, 3, 1, 4))
+
+    def test_memory_history_fallback_expiration_and_rollback(self):
+        spec = self.normalize(dict(self.shard, workload=self.workload))
+        other = self.normalize(dict(self.shard, cmd=["example", "--out", "another-output"],
+                                     workload=self.workload))
+        self.assertNotEqual(spec["key_exact"], other["key_exact"])
+        legacy = dict(spec, key_workload=None, anon_gib=6, mean_cores=3, wall_s=15, exit_code=0,
+                      recorded_at=100)
+        tagged = dict(other, anon_gib=2, mean_cores=1, wall_s=5, exit_code=0, recorded_at=101)
+        hist = History([legacy], QueueConfig(workload_identity=True))
+        self.assertEqual(hist.shard_mem_profile_gib(spec)[0], 2)
+        self.assertEqual(hist.mem_peak_gib(spec["key_exact"], spec["key_family"])[0], 7.5)
+        historical_version = hist.shard_inputs_version(spec)
+        self.assertTrue(hist.advance([tagged], 99))
+        self.assertNotEqual(hist.shard_inputs_version(spec), historical_version)
+        self.assertEqual(hist.shard_mem_profile_gib(spec)[2], "exact(1)")
+        self.assertEqual(hist.shard_estimate(spec), (15, 3))
+        self.assertEqual(hist.mem_peak_gib(spec["key_exact"], spec["key_family"])[0], 7.5)
+        disabled = History([legacy, tagged])
+        self.assertEqual(disabled.shard_mem_profile_gib(spec)[0], 6)
+        self.assertEqual(disabled.shard_estimate(spec), hist.shard_estimate(spec))
+        other_profile = History([legacy, tagged], QueueConfig(workload_identity=True,
+                                                               workload_identity_profiles=["another"]))
+        self.assertEqual(other_profile.shard_mem_profile_gib(spec), disabled.shard_mem_profile_gib(spec))
+        self.assertTrue(hist.advance([], 102))
+        self.assertEqual(hist.shard_mem_profile_gib(spec)[2], "cold-default")
+
+
+    def test_production_workload_rank_threshold_and_censored_peak(self):
+        spec = self.normalize(dict(self.shard, workload=self.workload))
+        def row(i, *, peak=2, censored=False, workload=None):
+            return {"id": i + GLOBAL_EVERY - GLOBAL_MIN, "recorded_at": i, "key_exact": f"legacy:{i}",
+                    "key_workload": workload, "key_family": spec["key_family"],
+                    "anon_gib": peak, "typ_gib": 1, "wall_s": 10, "mean_cores": 1,
+                    "censored": censored, "exit_code": 137 if censored else 0}
+
+        key = spec["key_workload"]
+        family = spec["key_family"]
+        hist = History([row(i) for i in range(100)] + [row(i, workload=key) for i in range(100, 148)],
+                       QueueConfig(workload_identity=True))
+        self.assertIsNone(hist.mem_spread(key, family).rank_size_gib)
+        self.assertTrue(hist.advance([row(148, workload=key)], 0))
+        self.assertEqual(hist.mem_spread(key, family).rank_size_gib, 2)
+        self.assertEqual(hist.shard_reservation_gib({**spec, "mem_cap_gib": 1.5}, 1), 1.5)
+        self.assertTrue(hist.advance([row(149, peak=5, censored=True, workload=key)], 0))
+        self.assertIsNone(hist.mem_spread(key, family).rank_size_gib)
+        self.assertEqual(hist.shard_mem_profile_gib(spec)[0], 2)
+        self.assertEqual(len(hist.rows), 150)
+        self.assertEqual(hist.family_spread(family)[0], 150)
+
+    def test_previous_database_rows_keep_legacy_keys_on_migration(self):
+        with tempfile.TemporaryDirectory() as home:
+            cfg = load_config(home=Path(home))
+            store = LocalStore(cfg)
+            result = dict(queue_name="default", key_exact="legacy", key_family="family",
+                          anon_gib=2, mean_cores=1, wall_s=5, exit_code=0)
+            store.record_shard_history(**result)
+            store.close()
+            with closing(sqlite3.connect(cfg.db_path)) as connection, connection:
+                connection.execute("ALTER TABLE shard_history DROP COLUMN key_workload")
+                connection.execute("PRAGMA user_version = 33")
+            migrated = LocalStore(cfg)
+            migrated.record_shard_history(**result, key_workload="workload:v1:observed")
+            old, new = migrated.load_shard_history(queue_name="default")
+            self.assertEqual(migrated.query_sql("PRAGMA user_version"), [{"user_version": SCHEMA_VERSION}])
+            self.assertIsNone(old["key_workload"])
+            self.assertEqual(new["key_workload"], "workload:v1:observed")
+            for row in (old, new):
+                self.assertEqual(row["key_exact"], "legacy")
+                self.assertEqual(row["key_family"], "family")
+
+
+    def test_maximum_legal_input_and_neighbour_count_respect_ring_limit(self):
+        rng = random.Random(7)
+        names = ["".join(rng.choices(string.ascii_letters, k=256)) for _ in range(128)]
+        workload = dict(self.workload, items=names)
+        spec = self.normalize(dict(self.shard, workload=workload))
+        tokens = tuple(identity(spec)["tokens"])
+        neighbour = Neighbour(tokens=tokens, offset_s=0)
+        record = RunRecord(tokens=tokens, key_exact=spec["key_workload"], machine="worker",
+                           start=1, wall_s=2, status="done", exit_code=0, interval_s=1,
+                           mem_gib=(1, 1), cpu_cores=(1, 1), neighbours=(neighbour,) * NEIGHBOURS_MAX)
+        with tempfile.TemporaryDirectory() as directory:
+            with RunStoreWriter(Path(directory) / "runs", sets=1, ways=1, ring=1) as writer:
+                self.assertFalse(writer.append(record))

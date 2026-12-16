@@ -401,7 +401,7 @@ class TestShadowLog(unittest.TestCase):
                 self.assertTrue(all("workload_reservation_shadow" not in e for e in starts))
                 rows = LocalStore(cfg).load_shard_history(queue_name="testq")
                 self.assertEqual(len(rows), 3)
-                self.assertTrue(all("key_workload" not in row for row in rows))
+                self.assertEqual({row["key_workload"] for row in rows}, {starts[0]["key_workload"]})
                 if enabled:
                     ends = [e for e in events if e["ev"] == "end"]
                     expected = [sum(end["t"] < start["t"] for end in ends) for start in starts]

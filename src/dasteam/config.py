@@ -135,6 +135,8 @@ class QueueConfig:
     # the default: a job's memory and CPU do not differ between machines). The weights file
     # records how it was trained; a file trained the other way is invalid (the default applies).
     predictor_per_machine: bool = False
+    workload_identity: bool = False  # separate tagged exact memory history and predictor
+    workload_identity_profiles: list[str] = field(default_factory=list)
     # Shadow logging: with valid weights, the dispatcher also asks the model about each shard it
     # starts and logs the prediction next to the default's and the outcome when the shard ends
     # (`<logs>/queue-<name>-shadow.jsonl`, see `queue/shadow.py`). It decides nothing.
@@ -167,6 +169,11 @@ class QueueConfig:
     # dispatcher says so once at its start. Like any key the parser does not know, they change
     # nothing.
     ignored: dict[str, str] = field(default_factory=dict)
+
+    def workload_enabled(self, profile: str | None) -> bool:
+        """Whether this profile can use its admitted workload identity."""
+        return self.workload_identity and (
+            not self.workload_identity_profiles or profile in self.workload_identity_profiles)
 
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
@@ -411,6 +418,13 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
                              f"not {raw['train_half_life_h']!r}")
     if qc.train_replay < 0:
         raise ValueError(f"queues.{name}.train_replay must be a number of runs >= 0 (0: no replay)")
+    if "workload_identity" in raw:
+        qc.workload_identity = _bool(name, "workload_identity", raw["workload_identity"])
+    if "workload_identity_profiles" in raw:
+        profiles = raw["workload_identity_profiles"]
+        if not isinstance(profiles, list) or any(not isinstance(profile, str) or not profile for profile in profiles):
+            raise ValueError(f"queues.{name}.workload_identity_profiles must be a list of profile names")
+        qc.workload_identity_profiles = profiles.copy()
     if "predictor_shadow" in raw:
         qc.predictor_shadow = _bool(name, "predictor_shadow", raw["predictor_shadow"])
     if "workload_reservation_shadow" in raw:

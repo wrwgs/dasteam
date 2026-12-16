@@ -21,6 +21,7 @@ from dasteam.queue.runrecord import Neighbour, RunRecord
 from dasteam.queue.runstore import RunStoreWriter, runs_path
 from dasteam.queue.scheduler import History
 from dasteam.queue.eventlog import QueueTrainLog
+from dasteam.queue.workload_model import identity
 from dasteam.queue.train_status import TrainStatus, read_status, status_path
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
@@ -68,6 +69,34 @@ class TestTrainer(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._td.cleanup()
+
+    def test_workload_quantities_and_neighbours_match_python_and_torch(self) -> None:
+        torch.manual_seed(9)
+        model = ShardModel(Dims(workload_v1=True))
+        write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=1)
+        weights = ModelWeights(self.path)
+        self.addCleanup(weights.close)
+        spec = {"profile": "route", "key_workload": "workload:v1:batch",
+                "workload": {"items": ["dep:framework/module"], "quantities": {"files": 12}}}
+        quantities = [0, 12, 48]
+        outputs = []
+        for count in quantities:
+            spec["workload"]["quantities"]["files"] = count
+            tokens = identity(spec)["tokens"]
+            shards = [(tokens, "route", 0, DFLT, None), (("legacy:example",), None, 0, DFLT, None)]
+            actual = weights.raw_outputs(shards, "worker")
+            with torch.no_grad():
+                expected = model.forward_set(shards, "worker").tolist()
+                summed = model.token_sums([tokens, []]).tolist()
+            for left, right in zip(actual, expected):
+                for a, b in zip(left, right):
+                    self.assertAlmostEqual(a, b, delta=TOLERANCE)
+            for a, b in zip(weights.token_sum(tokens), summed[0]):
+                self.assertAlmostEqual(a, b, delta=TOLERANCE)
+            self.assertEqual(summed[1], [0.0] * model.dims.embed)
+            outputs.append(actual[0])
+        self.assertNotEqual(outputs[0], outputs[1])
+        self.assertNotEqual(outputs[1], outputs[2])
 
     def test_plain_python_forward_pass_equals_pytorch_on_the_same_weights(self) -> None:
         for per_machine in (False, True):

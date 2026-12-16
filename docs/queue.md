@@ -207,6 +207,7 @@ Each tick also publishes a summary to the store (`last_tick`): per host the runn
 | `mem_cgroup_reserve_gib` | 2 | Cushion below `mem_limit_gib` |
 | `mem_kill_gib` | 4 | Host headroom below which a shard is evicted |
 | `mem_pending_factor` | 1.0 | Weight of running shards' growth to their typical peak |
+| `workload_identity` | false | Use tagged workload identity in memory planning ([prediction.md](prediction.md#tagged-workload-identity)) |
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |
 | `max_shard_mem_cap_gib`, `shard_cap_margin` | 24, 1.25 | Per-shard memory cap |
 | `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |

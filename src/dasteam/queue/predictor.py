@@ -104,7 +104,7 @@ class DefaultPredictor:
     def shard_need(self, q: ShardQuery) -> ShardNeed:
         spec = q.spec
         typical, bound, _ = self.history.shard_mem_profile_gib(dict(spec))
-        mean = self.history.mem_mean_gib(spec["key_exact"], spec["key_family"])
+        mean = self.history.mem_mean_gib(self.history.memory_key(spec), spec["key_family"])
         hi = max(bound, typical)
         level = min(mean, hi) if mean is not None else typical
         exp_s, cores = self.history.shard_estimate(dict(spec))
@@ -180,6 +180,7 @@ class PredictorSwitch:
     weights_path: Path
     log: Callable[[str], None]
     calibrator: Calibrator = field(default_factory=Calibrator)
+    workload_v1: bool = False
     _reason: str | None = field(default=None, init=False)
     _stamp: tuple[int, int, int] | None = field(default=None, init=False)
     _weights: ModelWeights | None = field(default=None, init=False)
@@ -258,6 +259,7 @@ class PredictorSwitch:
                 f"{d.param_count} parameters, {weights.steps} steps, written {max(0.0, now - weights.written_at):.0f}s ago")
 
     def close(self) -> None:
+        self._stamp = None
         if self._weights is not None:
             self._weights.close()
             self._weights = None
@@ -283,6 +285,9 @@ class PredictorSwitch:
                 self._stamp, self._invalid = None, f"unreadable: {e}"
         if self._weights is None:
             return None, f"weights invalid: {self._invalid}"
+        if self._weights.dims.workload_v1 != self.workload_v1:
+            expected = "workload-v1" if self.workload_v1 else "legacy"
+            return None, f"weights invalid: expected {expected} feature schema"
         if self._weights.dims.per_machine != self.cfg.predictor_per_machine:
             return None, (f"weights invalid: trained {_kind(self._weights.dims.per_machine)}, "
                           f"the queue predicts {_kind(self.cfg.predictor_per_machine)}")

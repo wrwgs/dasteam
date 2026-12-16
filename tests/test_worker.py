@@ -21,6 +21,8 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli
 from dasteam.queue.dispatcher import LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, size_inputs, validate_manifest
+from dasteam.queue.runstore import RunStoreReader, runs_path
+from dasteam.queue.workload_model import NAMESPACE
 from dasteam.queue.scheduler import (
     Accounts,
     History,
@@ -488,6 +490,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 mem_reserve_gib=1.0,
                 mem_kill_gib=0.5,
                 max_starts_per_tick=4,
+                workload_identity=True,
             )
             store1 = LocalStore(cfg1)
 
@@ -601,6 +604,10 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                 disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
                                 disp.sampler = sampler
                                 disp._acquire_lock()
+                                self.assertIsNotNone(disp._workload_neighbours)
+                                other_tokens = disp._workload_neighbours.running("mac2", ("j-e2e", "build1"))
+                                self.assertIn(manifest["shards"][1]["key_workload"],
+                                              [tokens[0] for tokens in other_tokens if tokens])
                             saw_remote_running = True
                             # Dispatcher must NOT treat worker:mac2 as a foreign dispatcher
                             self.assertEqual(disp.foreign_running_shards(), {})
@@ -652,7 +659,15 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         if event.get("shard") == "build1":
                             self.assertNotIn("key_workload", event)
                             self.assertNotIn("workload", event)
-                    self.assertIn(expected["key_exact"], {row["key_exact"] for row in hist_rows})
+                    [tagged_history] = [row for row in hist_rows if row["key_exact"] == expected["key_exact"]]
+                    self.assertEqual(tagged_history["key_workload"], expected["key_workload"])
+                    self.assertEqual(start["est"]["src"], "workload-v1 default")
+                    self.assertEqual(start["workload_model"]["tokens"][0], expected["key_workload"])
+                    self.assertEqual(start["tokens"], remote_run["tokens"])
+                    with RunStoreReader(runs_path(home1 / NAMESPACE, "default")) as reader:
+                        [trained] = list(reader)
+                    self.assertEqual(trained.tokens, tuple(start["workload_model"]["tokens"]))
+                    self.assertEqual(trained.machine, "mac2")
 
                     # Smoke-test `queue workers` CLI over HTTP+token
                     buf = io.StringIO()

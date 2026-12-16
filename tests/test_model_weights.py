@@ -7,6 +7,7 @@ import struct
 import tempfile
 import unittest
 from pathlib import Path
+from dataclasses import replace
 
 from dasteam.config import QueueConfig
 from dasteam.queue.model_weights import (
@@ -137,7 +138,7 @@ class TestWeightsFile(unittest.TestCase):
             (lambda: self._corrupt(8, struct.pack("<I", 2)), "unknown format version 2"),  # before the peak output
             (lambda: self._corrupt(8, struct.pack("<I", 3)), "unknown format version 3"),  # before the default's input
             (lambda: self._corrupt(8, struct.pack("<I", 4)), "unknown format version 4"),  # before the input size
-            (lambda: self._corrupt(48, struct.pack("<I", 2)), "unknown flags 0x2"),
+            (lambda: self._corrupt(48, struct.pack("<I", 4)), "unknown flags 0x4"),
             (lambda: self._corrupt(0, b"XXXXXXXX"), "not a weights file"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:-4]), "does not fit"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:60]), "short file"),
@@ -287,6 +288,19 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertIn("weights invalid: bad checksum", self.logged[-1])
         self.assertEqual(len(self.logged), 5)
         self.assertIn("default applies (weights invalid: bad checksum)", self.sw.status(NOW + 3603))
+
+    def test_workload_weights_are_incompatible_in_both_directions(self) -> None:
+        workload = PredictorSwitch(self.sw.cfg, self.path, self.logged.append, workload_v1=True)
+        self.addCleanup(workload.close)
+        write_weights(self.path, TINY, _params(TINY, 9), written_at=NOW, steps=1)
+        self.assertIsInstance(self.sw.predictor(self.hist, NOW), ModelPredictor)
+        self.assertIsInstance(workload.predictor(self.hist, NOW), DefaultPredictor)
+        self.assertIn("expected workload-v1 feature schema", self.logged[-1])
+        dims = replace(TINY, workload_v1=True)
+        write_weights(self.path, dims, _params(dims, 10), written_at=NOW, steps=2)
+        self.assertIsInstance(workload.predictor(self.hist, NOW), ModelPredictor)
+        self.assertIsInstance(self.sw.predictor(self.hist, NOW), DefaultPredictor)
+        self.assertIn("expected legacy feature schema", self.logged[-1])
 
     def test_weights_trained_the_other_way_are_invalid(self) -> None:
         per_machine = Dims(**{**TINY.__dict__, "per_machine": True})

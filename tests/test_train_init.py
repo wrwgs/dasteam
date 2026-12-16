@@ -20,6 +20,7 @@ from dasteam.queue.predictor import weights_path
 from dasteam.queue.rundata import log_files, records_from_logs
 from dasteam.queue.runrecord import RunRecord
 from dasteam.queue.runstore import runs_path
+from dasteam.queue.workload_model import NAMESPACE, identity
 from dasteam.queue.train_status import read_status, status_path
 
 HAVE_TORCH = importlib.util.find_spec("torch") is not None
@@ -136,6 +137,24 @@ class TestTrainInit(unittest.TestCase):
         self.assertEqual(rc, 0, err.getvalue())
         self.assertIn("moderato: 10 used, 0 before the event log, 10 excluded", err.getvalue())
         self.assertTrue(weights_path(self.home, "qm").exists())
+
+    def test_workload_training_rebuild_uses_only_versioned_starts(self) -> None:
+        spec = {"profile": "example|route", "key_workload": "workload:v1:new",
+                "workload": {"items": ["example/a"], "quantities": {"size": 13}}}
+        model = {**identity(spec), "typical_gib": 2, "bound_gib": 3, "need_cores": 1, "expected_s": 4}
+        fields = dict(job="tagged", shard="s", attempt=1, key_workload=spec["key_workload"], worker="allegro")
+        QueueEventLog(self.logs, "qm").event("start", 20000, **fields, workload_model=model)
+        QueueSeriesLog(self.logs, "qm").run(
+            20004, **fields, key_exact="legacy", wall_s=4, exit=0, started_at=20000,
+            series={"interval_s": 2, "mem_gib": [1, 2], "cpu_cores": [1, 1]},
+        )
+        rc, err = self.init(workload_model=True)
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(weights_path(self.home, "qm").exists())
+        weights = ModelWeights(weights_path(self.home / NAMESPACE, "qm"))
+        self.addCleanup(weights.close)
+        self.assertTrue(weights.dims.workload_v1)
+        self.assertEqual(weights.steps, 4)
 
     def test_the_logs_give_the_newest_start_before_the_first_record(self) -> None:
         stats: dict[str, float] = {}

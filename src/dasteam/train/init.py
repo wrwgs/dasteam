@@ -45,6 +45,7 @@ from ..config import QueueConfig, exclusion_text
 from ..queue.eventlog import QueueTrainLog
 from ..queue.model_weights import Dims
 from ..queue.predictor import weights_path
+from ..queue.workload_model import NAMESPACE
 from ..queue.runrecord import RunRecord
 from ..queue.rundata import first_t, log_files, records_from_logs
 from ..queue.train_status import TrainStatus, status_path
@@ -197,22 +198,27 @@ def status_of(counts: Counts, trainer: Trainer, now: float, half_life_h: float =
 
 def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str, qcfg: QueueConfig, *,
                    epochs: int = EPOCHS, batch: int = BATCH, shuffle: int = SHUFFLE, lr: float = 1e-3,
-                   include_unmatched: bool = False, seed: int = 0) -> int:
+                   include_unmatched: bool = False, seed: int = 0, workload_model: bool = False) -> int:
     """`queue train-init`: under the queue's trainer lock (refused while `train-serve` runs),
     train afresh on the logs and write the weights file."""
     if min(epochs, batch, shuffle) < 1:
         print("queue: train-init: --epochs, --batch and --shuffle must be at least 1", file=sys.stderr)
         return 64
     say = lambda line: print(f"queue {queue_name}: train-init: {line}", file=sys.stderr, flush=True)  # noqa: E731
+    training_home = home / NAMESPACE if workload_model else home
+    training_logs = logs_dir / NAMESPACE if workload_model else logs_dir
     try:
-        with TrainerLock(lock_path(home, queue_name)):
+        if workload_model:
+            training_home.mkdir(parents=True, exist_ok=True)
+            training_logs.mkdir(parents=True, exist_ok=True)
+        with TrainerLock(lock_path(training_home, queue_name)):
             limit_resources(qcfg)
             archive = logs_dir / "archive"
             events = log_files(logs_dir / f"queue-{queue_name}.jsonl", archive)
             series = log_files(logs_dir / f"queue-{queue_name}-series.jsonl", archive)
             covered_from = first_t(events)
-            wpath = weights_path(home, queue_name)
-            trainer = Trainer(wpath, Dims(per_machine=qcfg.predictor_per_machine), exclude=qcfg.train_exclude,
+            wpath = weights_path(training_home, queue_name)
+            trainer = Trainer(wpath, Dims(per_machine=qcfg.predictor_per_machine, workload_v1=workload_model), exclude=qcfg.train_exclude,
                               lr=lr, seed=seed)
             say(f"{len(events)} event and {len(series)} series log files; event log from "
                 f"{time.strftime('%Y-%m-%d %H:%M:%S %Z', time.localtime(covered_from)) if covered_from else 'nowhere'}"
@@ -220,9 +226,9 @@ def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str,
                 + (f"; half-life {qcfg.train_half_life_h:g} h" if qcfg.train_half_life_h > 0 else "; no fading"))
 
             def records(stats: dict[str, float]) -> Iterator[RunRecord]:
-                return records_from_logs(events, series, local_name, stats)
+                return records_from_logs(events, series, local_name, stats, workload=workload_model)
 
-            counts = train_init(trainer, records, covered_from, QueueTrainLog(logs_dir, queue_name), epochs=epochs,
+            counts = train_init(trainer, records, covered_from, QueueTrainLog(training_logs, queue_name), epochs=epochs,
                                 batch=batch, shuffle=shuffle, half_life_h=qcfg.train_half_life_h,
                                 include_unmatched=include_unmatched, seed=seed, say=say)
             if not trainer.steps:
@@ -230,7 +236,7 @@ def run_train_init(home: Path, logs_dir: Path, queue_name: str, local_name: str,
                 return 1
             now = time.time()
             trainer.save(now)
-            status_of(counts, trainer, now, qcfg.train_half_life_h).write(status_path(home, queue_name), now)
+            status_of(counts, trainer, now, qcfg.train_half_life_h).write(status_path(training_home, queue_name), now)
             say(f"{counts.summary()}")
             say(f"weights {wpath}: {trainer.steps} steps")
     except TrainerRunning as e:

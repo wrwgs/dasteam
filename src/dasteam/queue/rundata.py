@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .workload_model import VERSION as WORKLOAD_MODEL_VERSION
 from .runrecord import Neighbour, RunRecord, start_default
 from .runstore import RunStoreError, RunStoreWriter
 
@@ -52,8 +53,10 @@ class NeighbourTracker:
     Work: O(1) per event amortized; a `start` also drops the ended runs no running run
     overlaps any more. `neighbours` visits the machine's retained runs once."""
 
-    def __init__(self, local_name: str) -> None:
+    def __init__(self, local_name: str, *, workload: bool = False) -> None:
         self.local_name = local_name
+        self.workload = workload
+        self._workload_starts: dict[tuple[str, str], tuple[Any, Any, dict[str, Any]]] = {}
         self._open: dict[str, dict[tuple[str, str], _Interval]] = {}  # by machine, in start order
         self._closed: dict[str, deque[_Interval]] = {}  # by machine, in end order
         self._machine_of: dict[tuple[str, str], str] = {}
@@ -74,11 +77,23 @@ class NeighbourTracker:
             self._drop_open(key)
             m = self.machine(rec.get("worker"))
             opened = self._open.setdefault(m, {})
-            opened[key] = _Interval(key, float(t), tuple(rec.get("tokens") or ()))
+            context = rec
+            if self.workload:
+                payload = rec.get("workload_model")
+                self._workload_starts.pop(key, None)
+                if isinstance(payload, dict) and payload.get("version") == WORKLOAD_MODEL_VERSION:
+                    context = payload
+                    self._workload_starts[key] = (rec.get("attempt"), rec.get("key_workload"), payload)
+                    if len(self._workload_starts) > DEFAULTS_MAX:
+                        del self._workload_starts[next(iter(self._workload_starts))]
+            tokens = tuple(context.get("tokens") or ())
+            if self.workload and context is rec:
+                tokens = tuple("legacy:" + token for token in tokens)
+            opened[key] = _Interval(key, float(t), tokens)
             self._machine_of[key] = m
             self._prune(m)
             self._defaults.pop(key, None)
-            d = start_default(rec)
+            d = start_default(context)
             if d is not None:
                 self._defaults[key] = d
                 if len(self._defaults) > DEFAULTS_MAX:
@@ -110,6 +125,13 @@ class NeighbourTracker:
         dispatcher ran, replayed from the log without its end)."""
         for key in [k for k in self._machine_of if k not in running]:
             self._drop_open(key)
+
+    def take_workload(self, key: tuple[str, str], line: dict[str, Any]) -> dict[str, Any] | None:
+        row = self._workload_starts.get(key)
+        if row is None or row[:2] != (line.get("attempt"), line.get("key_workload")):
+            return None
+        self._workload_starts.pop(key)
+        return row[2]
 
     def take_default(self, key: tuple[str, str]) -> tuple[float, float, float, float] | None:
         """The default's estimate the run's `start` event recorded, forgotten as it is taken."""
@@ -162,6 +184,14 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
     start = float(started) if isinstance(started, (int, float)) else end - wall_s
     machine = tracker.machine(line.get("worker"))
     tokens = tuple(line.get("tokens") or key_tokens(key_exact))
+    default = tracker.take_default(key) if not tracker.workload else None
+    if tracker.workload:
+        workload = tracker.take_workload(key, line)
+        if workload is None or start_default(workload) is None:
+            return None
+        default = start_default(workload)
+        tokens = tuple(workload["tokens"])
+        key_exact = workload["key_exact"]
     status = line.get("state") or ("done" if exit_code == 0 else "failed")
     peak, peak_at = line.get("peak_gib"), line.get("peak_at_s")
     inputs = line.get("inputs_size")
@@ -174,7 +204,7 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
         peak_at_s=float(peak_at) if isinstance(peak_at, (int, float)) else None,
         input_files=_count(inputs.get("files")), input_bytes=_count(inputs.get("bytes")),
         input_unknown=_count(inputs.get("unknown")),
-        default=tracker.take_default(key),
+        default=default,
     )
 
 
@@ -273,7 +303,7 @@ def _line_start(line: dict[str, Any]) -> float | None:
 
 
 def records_from_logs(event_files: list[Path], series_files: list[Path], local_name: str,
-                      stats: dict[str, float] | None = None) -> Iterator[RunRecord]:
+                      stats: dict[str, float] | None = None, *, workload: bool = False) -> Iterator[RunRecord]:
     """Every run record the logs hold, in the order the dispatcher wrote them. With `stats`, it
     counts under `key_tokens` the records whose series line has no full token list (written
     before lines carried `tokens`), which take the first eight tokens `key_exact` holds, and
@@ -299,7 +329,7 @@ def records_from_logs(event_files: list[Path], series_files: list[Path], local_n
         for ev in run_events(event_files):
             if ev.get("ev") == "end" and ev.get("peak_at_s") is not None:
                 peak_at[(str(ev.get("job")), str(ev.get("shard")), ev.get("attempt"))] = ev["peak_at_s"]
-    tracker = NeighbourTracker(local_name)
+    tracker = NeighbourTracker(local_name, workload=workload)
     merged = heapq.merge(
         ((float(s["t"]), 0, i, s) for i, s in enumerate(series_lines(series_files))),
         ((float(e["t"]), 1, i, e) for i, e in enumerate(run_events(event_files))),
