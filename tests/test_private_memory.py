@@ -141,13 +141,13 @@ class MappedCharge(unittest.TestCase):
             nested.mkdir()
             cache: dict[str, str | None] = {}
             calls = {"n": 0}
-            real = os.path.exists
+            real = os.path.realpath
 
-            def counting(path: str) -> bool:
+            def counting(path: str) -> str:
                 calls["n"] += 1
                 return real(path)
 
-            with mock.patch("dasteam.queue.scheduler.os.path.exists", side_effect=counting):
+            with mock.patch("dasteam.queue.checkout.os.path.realpath", side_effect=counting):
                 first = checkout_root(str(nested), cache)
                 seen = calls["n"]
                 self.assertGreater(seen, 0)

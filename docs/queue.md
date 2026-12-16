@@ -76,9 +76,11 @@ as the combined reservation: the command shrunk to its family, the family to the
 private fit, at the same exceedance target. The order statistic applies only once the
 command's own window defines one. A level with no private spread fit, a global private
 distribution on its own, a level with no adjusted mapped figure, or a `cwd` that is not
-inside a checkout keeps today's combined reservation and adds no tree charge. The checkout
-is the directory the files are mapped from:
-the nearest parent of the shard's `cwd` that contains `.git`, not the job's workspace.
+inside a checkout keeps today's combined reservation and adds no tree charge. The checkout is the working tree the shard's `cwd` belongs to
+(`checkout.checkout_root`), not the job's workspace. A `.git` directory or a
+linked-worktree gitfile ends the walk. A verified submodule gitfile does not, so
+the submodule belongs to its owner. A gitfile that cannot be verified stays its
+own root.
 `rss_conservative` rows and rows with no `memory_v1` stay out of the private series.
 `sampled_only` private peaks enter the spread only once the history holds an adjusted
 mapped figure, and a level still needs its own adjusted figure to qualify.

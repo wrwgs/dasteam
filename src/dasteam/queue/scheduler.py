@@ -35,7 +35,6 @@ from __future__ import annotations
 import functools
 import copy
 import math
-import os
 import re
 import statistics
 from dataclasses import dataclass, field
@@ -44,6 +43,7 @@ from typing import Any, Callable
 
 from ..config import QueueConfig
 from .capabilities import needs_reason
+from .checkout import checkout_root
 from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
 from .mem_spread import Fit, MemSpread
 
@@ -94,40 +94,6 @@ def declared_mem_gib(typical: float, upper: float, source: str, declared: Any) -
     if measured and upper <= decl:
         return typical, upper, source
     return (min(typical, decl) if measured else decl), decl, "declared"
-
-
-def checkout_root(cwd: str | None, cache: dict[str, str | None] | None = None) -> str | None:
-    """The checkout the shard's `cwd` sits in: the nearest parent directory that contains `.git`
-    (a directory, or a file in a linked worktree). None when `cwd` is missing, not a directory,
-    or not inside a checkout. Admission groups mapped files by this directory, not by the job's
-    workspace, which can hold several unrelated checkouts.
-
-    Called on the dispatcher host, where the workspace is local, so the walk sees the checkout
-    the files are mapped from. `cache` keeps one answer per `cwd` for this history."""
-    if not cwd:
-        return None
-    if cache is not None and cwd in cache:
-        return cache[cwd]
-    found = _checkout_walk(cwd)
-    if cache is not None:
-        cache[cwd] = found
-    return found
-
-
-def _checkout_walk(cwd: str) -> str | None:
-    try:
-        cur = os.path.realpath(cwd)
-    except OSError:
-        return None
-    if not os.path.isdir(cur):
-        return None
-    while True:
-        if os.path.exists(os.path.join(cur, ".git")):
-            return cur
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return None
-        cur = parent
 
 
 def own_host_tree(*, is_local: bool, in_tree: bool, host_trees: bool) -> bool:
