@@ -2435,10 +2435,11 @@ class Dispatcher:
 
         jobs_by_id = {j["id"]: j for j in active_jobs}
         started_n = 0
-        workload_tick = None
+        workload_comparisons = {}
         if self._workload_reservation_shadow is not None and not skip_starts and plan_res.starts:
             try:
                 workload_tick = self._workload_reservation_shadow.tick(history, predictor, now)
+                workload_comparisons = workload_tick.compare_plan(plan_res.starts)
             except Exception as exc:
                 self._disable_workload_shadow(exc)
         if not skip_starts:
@@ -2463,13 +2464,7 @@ class Dispatcher:
                                               raw=cand.est.raw if cand.est is not None else None)
                 default = self._default_event(history, cand.spec)
                 bind_host = None if bind is None else bind["host"]
-                comparison = None
-                if workload_tick is not None:
-                    try:
-                        comparison = workload_tick.compare(cand)
-                    except Exception as exc:
-                        self._disable_workload_shadow(exc)
-                        workload_tick = None
+                comparison = workload_comparisons.get(key)
                 if local:
                     self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, bind_host=bind_host)
                 else:
@@ -2486,7 +2481,7 @@ class Dispatcher:
                                           **comparison)
                     except Exception as exc:
                         self._disable_workload_shadow(exc)
-                        workload_tick = None
+                        workload_comparisons.clear()
                 if shadow is not None:
                     self._shadow.hold(key, attempt_n, machine, shadow)
                 accounts.aged_dispatches += 1

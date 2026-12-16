@@ -1,5 +1,7 @@
 """Workload comparisons, production parity, and bounded shadow history."""
 
+from dataclasses import replace
+from itertools import count
 from unittest import TestCase, mock
 
 from dasteam.config import QueueConfig
@@ -136,3 +138,106 @@ class WorkloadShadowTests(TestCase):
             self.assertEqual(tick.compare(cand)["status"], "budget")
             self.assertEqual(self.shadow.tick(self.history, DefaultPredictor(self.history), NOW).compare(cand),
                              {"status": "model_unavailable"})
+
+    def test_rotates_between_identical_start_lists_without_reordering_them(self):
+        starts = [
+            replace(candidate(self.history, dict(SPEC, key_workload=f"workload:v1:{i}")), shard_id=str(i))
+            for i in range(16)
+        ]
+        order = list(starts)
+        with mock.patch.object(workload_shadow, "perf_counter_ns", return_value=0):
+            results = [self.shadow.tick(self.history, self.predictor, NOW).compare_plan(starts) for _ in range(2)]
+        compared = [{key[1] for key, row in tick.items() if row["status"] == "compared"} for tick in results]
+        self.assertEqual([len(group) for group in compared], [8, 8])
+        self.assertTrue(compared[0].isdisjoint(compared[1]))
+        self.assertEqual(compared[0] | compared[1], {str(i) for i in range(16)})
+        self.assertEqual(starts, order)
+
+    def test_variable_alternating_offers_do_not_starve_workloads_under_soft_budget(self):
+        offered = {
+            profile: [
+                replace(candidate(self.history, dict(SPEC, key_family=profile, key_workload=f"{profile}:{i}")),
+                        job_id=profile, shard_id=str(i)) for i in range(n)
+            ] for profile, n in (("small", 11), ("large", 23))
+        }
+        per_profile = {profile: set() for profile in offered}
+        with mock.patch.object(workload_shadow, "perf_counter_ns", side_effect=count(step=720_000)):
+            for start_count in (14, 23, 7, 18, 23, 23, 23):
+                for profile, starts in offered.items():
+                    eligible = starts[:start_count]
+                    tick = self.shadow.tick(self.history, self.predictor, NOW)
+                    fields = tick.compare_plan(eligible)
+                    # Six 720-us checks finish before an additional check is skipped.
+                    self.assertEqual(tick.checks, min(len(eligible), 6))
+                    per_profile[profile].update(key[1] for key, row in fields.items() if row["status"] == "compared")
+        self.assertEqual(per_profile, {profile: {c.shard_id for c in starts} for profile, starts in offered.items()})
+
+    def test_duplicate_workload_does_not_displace_other_identities(self):
+        candidates = [
+            replace(candidate(self.history, dict(SPEC, key_workload=key)), shard_id=str(i))
+            for i, key in enumerate(["same"] * 8 + ["b", "c", "d"])
+        ]
+        with mock.patch.object(workload_shadow, "perf_counter_ns", return_value=0):
+            fields = self.shadow.tick(self.history, self.predictor, NOW).compare_plan(candidates)
+        self.assertTrue(all(fields[("job", str(i))]["status"] == "compared" for i in (8, 9, 10)))
+        self.assertEqual(sum(row["status"] == "compared" for row in fields.values()), 8)
+
+    def test_fresh_distinct_batches_cover_all_plan_positions_reproducibly(self):
+        original = candidate(self.history)
+
+        def selections():
+            state = workload_shadow.WorkloadReservationShadow()
+            history = []
+            for round_number in range(40):
+                starts = [
+                    replace(original, spec=dict(SPEC, key_workload=f"workload:v1:{round_number}:{i}"), shard_id=str(i))
+                    for i in range(20)
+                ]
+                fields = state.tick(self.history, self.predictor, NOW).compare_plan(starts)
+                chosen = {pos for (_, pos), outcome in fields.items() if outcome["status"] == "compared"}
+                self.assertEqual(len(chosen), 8)
+                self.assertEqual([start.shard_id for start in starts], [str(i) for i in range(20)])
+                history.append(chosen)
+            return history
+
+        with mock.patch.object(workload_shadow, "perf_counter_ns", return_value=0):
+            first = selections()
+            self.assertEqual(first, selections())
+        self.assertEqual(set.union(*first), {str(i) for i in range(20)})
+        self.assertGreater(len({frozenset(chosen) for chosen in first}), 1)
+
+    def test_identical_workload_representative_rotates_across_all_positions(self):
+        original = candidate(self.history)
+        starts = [replace(original, shard_id=str(i)) for i in range(20)]
+        chosen = set()
+        with mock.patch.object(workload_shadow, "MAX_CHECKS_PER_TICK", 1), \
+                mock.patch.object(workload_shadow, "perf_counter_ns", return_value=0):
+            for _ in range(128):
+                fields = self.shadow.tick(self.history, self.predictor, NOW).compare_plan(starts)
+                [pick] = [pos for (_, pos), row in fields.items() if row["status"] == "compared"]
+                chosen.add(pick)
+        self.assertEqual(chosen, {str(i) for i in range(20)})
+
+    def test_retains_alternating_profiles_and_bounds_history_and_queue_ages(self):
+        def observe(profile, i):
+            self.shadow.observe(dict(SPEC, key_family=profile, key_workload=f"{profile}:{i}"),
+                                NOW - 1, result(2.0))
+
+        for _ in range(2):
+            for profile, count_in_profile in (("small", 51), ("large", 421)):
+                for i in range(count_in_profile):
+                    observe(profile, i)
+        self.assertEqual(len(self.shadow.recent), 472)
+        self.assertEqual(self.shadow.evicted_workloads, 0)
+        self.assertTrue(all(len(rows) == 2 for rows in self.shadow.recent.values()))
+        for i in range(42):
+            observe("additional", i)
+        self.assertEqual(len(self.shadow.recent), 512)
+        self.assertEqual(self.shadow.evicted_workloads, 2)
+        self.assertNotIn("small:0", self.shadow.recent)
+        self.assertNotIn("small:1", self.shadow.recent)
+        with mock.patch.object(workload_shadow, "MAX_SELECTION_KEYS", 2):
+            offered = [replace(candidate(self.history, dict(SPEC, key_workload=str(i))), shard_id=str(i))
+                       for i in range(3)]
+            self.shadow.tick(self.history, self.predictor, NOW).compare_plan(offered)
+        self.assertEqual(len(self.shadow.selection_age), 2)
