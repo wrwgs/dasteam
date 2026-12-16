@@ -45,7 +45,7 @@ from typing import Any, Callable
 from ..config import QueueConfig
 from .capabilities import needs_reason
 from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
-from .mem_spread import Fit, MemSpread, rank_bound
+from .mem_spread import Fit, MemSpread
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -96,13 +96,25 @@ def declared_mem_gib(typical: float, upper: float, source: str, declared: Any) -
     return (min(typical, decl) if measured else decl), decl, "declared"
 
 
-def checkout_root(cwd: str | None) -> str | None:
+def checkout_root(cwd: str | None, cache: dict[str, str | None] | None = None) -> str | None:
     """The checkout the shard's `cwd` sits in: the nearest parent directory that contains `.git`
     (a directory, or a file in a linked worktree). None when `cwd` is missing, not a directory,
     or not inside a checkout. Admission groups mapped files by this directory, not by the job's
-    workspace, which can hold several unrelated checkouts."""
+    workspace, which can hold several unrelated checkouts.
+
+    Called on the dispatcher host, where the workspace is local, so the walk sees the checkout
+    the files are mapped from. `cache` keeps one answer per `cwd` for this history."""
     if not cwd:
         return None
+    if cache is not None and cwd in cache:
+        return cache[cwd]
+    found = _checkout_walk(cwd)
+    if cache is not None:
+        cache[cwd] = found
+    return found
+
+
+def _checkout_walk(cwd: str) -> str | None:
     try:
         cur = os.path.realpath(cwd)
     except OSError:
@@ -116,6 +128,15 @@ def checkout_root(cwd: str | None) -> str | None:
         if parent == cur:
             return None
         cur = parent
+
+
+def own_host_tree(*, is_local: bool, in_tree: bool, host_trees: bool) -> bool:
+    """Whether the shard runs in its own per-job copy of the workspace.
+
+    A remote worker that keeps host trees does, for a job that has a build. The dispatcher
+    host, a worker without host trees, and a job with no build do not. A running shard and a
+    waiting shard of one job use this same predicate, so they share one charge key."""
+    return (not is_local) and in_tree and host_trees
 
 
 def mapped_tree_charge(parts: Any) -> float:
@@ -151,7 +172,7 @@ def candidate_mapped(
     est = cand.est_on(worker)
     if est.mapped_gib is None or not est.checkout:
         return (None, None, 0.0)
-    private_copy = (not is_local) and cand.in_tree and host_trees
+    private_copy = own_host_tree(is_local=is_local, in_tree=cand.in_tree, host_trees=host_trees)
     key = f"{cand.job_id}:{est.checkout}" if private_copy else est.checkout
     return (key, float(est.mapped_gib), 0.0)
 
@@ -179,6 +200,9 @@ class History:
         self.rows = list(rows or [])
         self.cfg = cfg if cfg is not None else QueueConfig()
         self.spread = MemSpread(self.cfg.mem_exceed_target)
+        self.private_spread = MemSpread(self.cfg.mem_exceed_target, peak="private_peak_v1_gib")
+        self._checkout_cache: dict[str, str | None] = {}
+        self._has_adjusted: bool | None = None
         self._peaks: dict[str, tuple[tuple[Any, ...], float]] = {}  # key_exact -> (version, `mem_peak_gib`)
         self._by_exact: dict[str, list[dict[str, Any]]] = {}
         self._by_family: dict[str, list[dict[str, Any]]] = {}
@@ -244,7 +268,10 @@ class History:
                     else:
                         del by[key][:n]
             gone_keys = [k for k in gone_exact if k not in self._by_exact]
-            self.spread.forget(gone_keys, [k for k in gone_family if k not in self._by_family])
+            dropped_families = [k for k in gone_family if k not in self._by_family]
+            self.spread.forget(gone_keys, dropped_families)
+            self.private_spread.forget(gone_keys, dropped_families)
+            self._has_adjusted = None
             for k in gone_keys:
                 self._peaks.pop(k, None)
         for r in new_rows:
@@ -254,6 +281,8 @@ class History:
             for key in self._exact_keys(r):
                 self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
+        if new_rows:
+            self._has_adjusted = None
         return True
 
     def inputs_version(self, key_exact: str, key_family: str) -> tuple[Any, ...]:
@@ -266,6 +295,8 @@ class History:
         for rows in (self._by_exact.get(key_exact), self._by_family.get(key_family)):
             out.extend((len(rows), rows[0].get("recorded_at"), rows[-1].get("recorded_at")) if rows else (0, None, None))
         out.append(self._global_spread()[0])
+        if self.cfg.private_memory_admission:
+            out.append(self.private_spread.global_fit(self.rows, self._private_scored)[0])
         return tuple(out)
 
     @staticmethod
@@ -458,11 +489,43 @@ class History:
         peak = r.get("private_peak_v1_gib")
         return None if peak is None else float(peak)
 
-    def _level_private(self, rows: list[dict[str, Any]]) -> tuple[list[float], float, list[float], int] | None:
-        """Private peaks of one level and that level's largest adjusted mapped size, or None when
-        the level has no adjusted mapped figure or no non-censored private peak. Returns the last
-        20 non-censored private peaks, the mapped maximum, the private sizes of the last 50 valid
-        private samples and how many of those are censored."""
+    def _history_has_adjusted(self) -> bool:
+        """Whether this history holds an `rss_adjusted` mapped figure.
+
+        A `sampled_only` private peak is scored only then. Cleared when rows are appended or
+        dropped (`advance`)."""
+        if self._has_adjusted is None:
+            self._has_adjusted = any(self._adjusted_mapped(r) is not None for r in self.rows)
+        return self._has_adjusted
+
+    def _private_scored(self, r: dict[str, Any]) -> bool:
+        """A row the private spread scores: a valid sample with a private peak.
+
+        `sampled_only` counts only once the history holds an adjusted mapped figure.
+        `rss_conservative` and a row with no private peak do not."""
+        if not self._valid_memory_sample(r) or self._private_peak(r) is None:
+            return False
+        if r.get("private_source_v1") == "sampled_only" and not self._history_has_adjusted():
+            return False
+        return True
+
+    def _private_spread(self, key_exact: str, key_family: str) -> Fit | None:
+        """The private-peak spread, the same chain as `mem_spread`: the command shrunk to its
+        family, the family to the global private fit. None while that global fit has too few
+        scored runs. The global fit is the shrinkage prior only; it does not qualify a shard."""
+        global_fit = self.private_spread.global_fit(self.rows, self._private_scored)
+        if global_fit[1] is None:
+            return None
+        family = self.private_spread.family_fit(
+            key_family, self._by_family.get(key_family), global_fit, self._private_scored)
+        if family[1] is None:
+            return None
+        return self.private_spread.command_fit(
+            key_exact, self._by_exact.get(key_exact), family, self._private_scored)
+
+    def _level_private(self, rows: list[dict[str, Any]]) -> tuple[list[float], float] | None:
+        """The last 20 non-censored private peaks of one level and that level's largest adjusted
+        mapped size, or None when the level has no adjusted mapped figure or no such peak."""
         valid = [r for r in rows if self._valid_memory_sample(r)]
         mapped = [m for r in valid if (m := self._adjusted_mapped(r)) is not None]
         if not mapped:
@@ -470,58 +533,41 @@ class History:
         peaks = [p for r in valid if not self._censored(r) and (p := self._private_peak(r)) is not None]
         if not peaks:
             return None
-        sizes: list[float] = []
-        n_censored = 0
-        for r in valid[-50:]:
-            peak = self._private_peak(r)
-            if peak is None:
-                continue
-            if self._censored(r):
-                n_censored += 1
-            else:
-                sizes.append(peak)
-        return peaks[-20:], max(mapped), sizes, n_censored
-
-    def _bound_from_private(self, peaks: list[float], sizes: list[float], n_censored: int) -> tuple[float, float]:
-        """The typical and upper bound of one level's own private peaks: the same median and
-        p75-plus-margin rule as `mem_bound_gib`, replaced by the order-statistic bound when this
-        level itself defines one. No family or global fit: those are other levels, and a global
-        private fallback is not used."""
-        ordered = sorted(peaks)
-        p75 = ordered[max(0, math.ceil(0.75 * len(ordered)) - 1)]
-        margin = 1.25 if len(ordered) < 10 else 1.0
-        upper = max(0.5, round(min(p75 * 1.25, ordered[-1] * margin), 3))
-        typical = max(0.25, round(float(statistics.median(ordered)), 3))
-        rank = rank_bound(sizes, n_censored, self.cfg.mem_exceed_target)
-        if rank is not None:
-            return typical, max(typical, float(rank))
-        return typical, max(typical, upper)
+        return peaks[-20:], max(mapped)
 
     def shard_private_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
-        """`(typical, upper, source, mapped)` when private admission can reserve this shard from
-        one level, else None (keep today's combined reservation and add no tree charge).
+        """`(typical, upper, source, mapped)` when private admission can reserve this shard,
+        else None (keep today's combined reservation and add no tree charge).
 
-        The private bound and the mapped expectation come from the same level: the command's own
-        runs when those include an adjusted mapped figure, else its family's when the family has
-        one and at least three private peaks. A level with private peaks but no adjusted mapped
-        figure, and a bound that would come from the global distribution, do not qualify."""
+        The private typical and the mapped expectation come from the same level: the command's
+        own runs when those include an adjusted mapped figure, else its family's when the family
+        has one and at least three private peaks. The upper bound is that typical under the
+        private spread (`_private_spread`): the same exceedance target as the combined
+        reservation, with the order statistic only once the command's own window defines one.
+        No private spread fit, and the shard keeps the combined reservation. A global private
+        distribution does not by itself qualify a shard."""
         if not self.cfg.private_memory_admission:
             return None
         key = self.memory_key(spec)
         exact = self._level_private(self._by_exact.get(key, []))
         if exact is not None:
-            peaks, mapped, sizes, n_censored = exact
+            peaks, mapped = exact
             source = f"exact({len(peaks)})"
         else:
             family = self._level_private(self._by_family.get(spec["key_family"], []))
             if family is None:
                 return None
-            peaks, mapped, sizes, n_censored = family
+            peaks, mapped = family
             if len(peaks) < 3:
                 return None
             source = f"family({len(peaks)})"
-        typical, upper = self._bound_from_private(peaks, sizes, n_censored)
-        return typical, upper, source, mapped
+        typical = max(0.25, round(float(statistics.median(sorted(peaks))), 3))
+        fit = self._private_spread(key, spec["key_family"])
+        if fit is None:
+            return None
+        cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
+        reserved = max(typical, min(self.private_spread.reservation_gib(typical, fit), cap))
+        return typical, max(typical, round(reserved, 3)), source, mapped
 
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
         """Median wall time of the last successful runs of this command, else of its family
@@ -1002,7 +1048,7 @@ def private_plan_memory(
     if profile is None:
         return None
     typical, upper, source, mapped = profile
-    checkout = checkout_root(spec.get("cwd"))
+    checkout = checkout_root(spec.get("cwd"), history._checkout_cache)
     if checkout is None:
         return None
     typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
@@ -1130,11 +1176,17 @@ class CandidateShard:
         self.need_cores, self.expected_s = e.cores, e.expected_s
 
     def start_estimate(self, bound_gib: float) -> PlanEstimate:
-        """The estimate it starts with: its fields, reserving `bound_gib`, from the source of `est`."""
+        """The estimate it starts with: its fields, reserving `bound_gib`, from the source of `est`.
+
+        The mapped size and checkout come from `est` as well, so a started shard keeps the tree
+        charge frozen at admission."""
+        est = self.est
         return PlanEstimate(typical_gib=self.typical_gib, bound_gib=bound_gib, mean_gib=self.mean_gib,
                             cores=self.need_cores, expected_s=self.expected_s,
-                            src=self.est.src if self.est is not None else "default",
-                            raw=self.est.raw if self.est is not None else None)
+                            src=est.src if est is not None else "default",
+                            raw=est.raw if est is not None else None,
+                            mapped_gib=None if est is None else est.mapped_gib,
+                            checkout=None if est is None else est.checkout)
 
 
 @dataclass

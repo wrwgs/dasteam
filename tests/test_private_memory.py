@@ -1,8 +1,9 @@
-"""Private-memory admission: same-level bounds and one linear mapped charge per checkout."""
+"""Private-memory admission: spread bounds and one linear mapped charge per checkout."""
 
 from __future__ import annotations
 
 import os
+import statistics
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,19 +13,42 @@ from dasteam.config import QueueConfig
 from dasteam.queue.dispatcher import _live_mapped_resident
 from dasteam.queue.scheduler import (
     Accounts,
+    CandidateShard,
     History,
     PlanEstimate,
     RunningShardView,
     _committed_with_charge,
+    candidate_mapped,
     checkout_root,
     committed_mem_gib,
     default_plan_estimate,
     mapped_tree_charge,
     model_plan_estimate,
+    own_host_tree,
     plan,
     running_charge,
     shard_mem_cap_gib,
 )
+
+
+def _stamp(rows: list[dict]) -> list[dict]:
+    """Float `recorded_at` and no integer id, so the global fit counts every scored row.
+
+    A missing `typ_gib` becomes that row's private peak: the planned typical the spread scores
+    against."""
+    for i, row in enumerate(rows):
+        row["recorded_at"] = float(i) + 1.0
+        if row.get("typ_gib") is None and row.get("private_peak_v1_gib") is not None:
+            row["typ_gib"] = float(row["private_peak_v1_gib"])
+    return rows
+
+
+def _prior(n: int = 50) -> list[dict]:
+    """Other commands' adjusted rows: a private spread prior, not this command's level."""
+    return [
+        _row(f"other|{i}", "other|f", anon=1.0, private=1.0, mapped=1.0, source="rss_adjusted")
+        for i in range(n)
+    ]
 
 
 def _row(
@@ -109,6 +133,61 @@ class MappedCharge(unittest.TestCase):
         self.assertIsNone(checkout_root("/no/such/checkout"))
         self.assertIsNone(checkout_root(None))
 
+    def test_checkout_root_is_cached_per_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            nested = root / "pkg"
+            nested.mkdir()
+            cache: dict[str, str | None] = {}
+            calls = {"n": 0}
+            real = os.path.exists
+
+            def counting(path: str) -> bool:
+                calls["n"] += 1
+                return real(path)
+
+            with mock.patch("dasteam.queue.scheduler.os.path.exists", side_effect=counting):
+                first = checkout_root(str(nested), cache)
+                seen = calls["n"]
+                self.assertGreater(seen, 0)
+                second = checkout_root(str(nested), cache)
+                self.assertEqual(calls["n"], seen)
+            self.assertEqual(first, second)
+            self.assertEqual(first, os.path.realpath(tmp))
+
+    def test_running_and_waiting_host_tree_shards_share_a_key(self) -> None:
+        est = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
+        cand = CandidateShard(
+            "job", "s", "t", "default", "medium", {}, 0.0, 1.0, 1.0, 30.0,
+            in_tree=True, est=est,
+        )
+        waiting = candidate_mapped(cand, worker="w", is_local=False, host_trees=True)
+        running = running_charge(
+            est, "job",
+            private_copy=own_host_tree(is_local=False, in_tree=cand.in_tree, host_trees=True),
+            resident=0.0,
+        )
+        self.assertEqual(waiting[0], "job:/src")
+        self.assertEqual(running[0], waiting[0])
+        shared_waiting = candidate_mapped(cand, worker="w", is_local=False, host_trees=False)
+        shared_running = running_charge(
+            est, "job",
+            private_copy=own_host_tree(is_local=False, in_tree=cand.in_tree, host_trees=False),
+            resident=0.0,
+        )
+        self.assertEqual(shared_waiting[0], "/src")
+        self.assertEqual(shared_running[0], shared_waiting[0])
+
+    def test_start_keeps_the_mapped_charge(self) -> None:
+        est = PlanEstimate(1.0, 1.5, None, 1.0, 30.0, src="private", mapped_gib=3.0, checkout="/src")
+        cand = CandidateShard(
+            "job", "s", "t", "default", "medium", {}, 0.0,
+            est.bound_gib, est.cores, est.expected_s, est=est,
+        )
+        started = cand.start_estimate(est.bound_gib)
+        self.assertEqual((started.mapped_gib, started.checkout, started.src), (3.0, "/src", "private"))
+
     def test_host_tree_copy_does_not_share_a_key(self) -> None:
         est = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
         self.assertEqual(running_charge(est, "job", private_copy=True, resident=1.0), ("job:/src", 3.0, 1.0))
@@ -143,6 +222,16 @@ class PrivateProfile(unittest.TestCase):
                   private: float = 1.0, mapped: float = 3.0) -> list[dict]:
         return [_row(key, "k|f", anon=anon, private=private, mapped=mapped, source="rss_adjusted") for _ in range(n)]
 
+    def _spread_upper(self, hist: History, spec: dict, peaks: list[float]) -> float:
+        """The reservation `shard_private_profile` must return: the private spread, not p75."""
+        typical = max(0.25, round(float(statistics.median(peaks)), 3))
+        fit = hist._private_spread(hist.memory_key(spec), spec["key_family"])
+        self.assertIsNotNone(fit)
+        cap = hist.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
+        assert fit is not None
+        reserved = max(typical, min(hist.private_spread.reservation_gib(typical, fit), cap))
+        return max(typical, round(reserved, 3))
+
     def test_family_private_without_a_mapped_figure_stays_combined(self) -> None:
         rows = [
             _row("k|sib", "k|f", anon=4.0, private=0.1, mapped=None, source="sampled_only")
@@ -156,22 +245,37 @@ class PrivateProfile(unittest.TestCase):
         self.assertIsNone(est.mapped_gib)
         self.assertEqual(est.bound_gib, hist.shard_mem_profile_gib(spec)[1])
 
+    def test_three_private_runs_without_a_prior_stay_combined(self) -> None:
+        peaks = [1.0, 2.0, 8.0]
+        rows = [
+            _row("k|child", "k|f", anon=4.0, private=peak, mapped=3.0, source="rss_adjusted")
+            for peak in peaks
+        ]
+        hist = History(_stamp(rows), QueueConfig(private_memory_admission=True))
+        spec = _spec("/tmp")
+        self.assertIsNone(hist.shard_private_profile(spec))
+        est = default_plan_estimate(hist, spec)
+        self.assertIsNone(est.mapped_gib)
+        self.assertEqual(est.bound_gib, hist.shard_mem_profile_gib(spec)[1])
+        self.assertNotEqual(est.bound_gib, 10.0)
+
     def test_exact_adjusted_row_reserves_private_and_mapped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / ".git").mkdir()
             cfg = QueueConfig(private_memory_admission=True)
-            hist = History(self._adjusted(), cfg)
+            hist = History(_stamp(_prior() + self._adjusted()), cfg)
             spec = _spec(str(root))
             est = default_plan_estimate(hist, spec)
             self.assertEqual(est.src, "private")
-            self.assertEqual(est.bound_gib, 1.0)
+            self.assertEqual(est.bound_gib, self._spread_upper(hist, spec, [1.0] * 10))
+            self.assertNotEqual(est.bound_gib, 1.25)
             self.assertEqual(est.mapped_gib, 3.0)
             self.assertEqual(est.checkout, os.path.realpath(tmp))
 
     def test_no_checkout_keeps_the_combined_reservation(self) -> None:
         cfg = QueueConfig(private_memory_admission=True)
-        hist = History(self._adjusted(), cfg)
+        hist = History(_stamp(_prior() + self._adjusted()), cfg)
         spec = _spec("/no/such/checkout")
         self.assertIsNotNone(hist.shard_private_profile(spec))
         est = default_plan_estimate(hist, spec)
@@ -190,15 +294,23 @@ class PrivateProfile(unittest.TestCase):
             self.assertNotEqual(est.src, "private")
 
     def test_family_adjusted_figure_is_used_when_the_command_has_none(self) -> None:
-        rows = self._adjusted(3, key="k|sib", anon=9.0, private=2.0, mapped=5.0)
+        peaks = [1.0, 2.0, 8.0]
+        rows = _stamp(_prior() + [
+            {
+                **_row("k|sib", "k|f", anon=9.0, private=peak, mapped=5.0, source="rss_adjusted"),
+                "typ_gib": 2.0,
+            }
+            for peak in peaks
+        ])
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".git").mkdir()
             hist = History(rows, QueueConfig(private_memory_admission=True))
             spec = _spec(tmp)
             est = default_plan_estimate(hist, spec)
-            self.assertEqual(est.bound_gib, 2.5)
+            self.assertEqual(est.bound_gib, self._spread_upper(hist, spec, peaks))
+            self.assertNotEqual(est.bound_gib, 10.0)
             self.assertEqual(est.mapped_gib, 5.0)
-            self.assertGreater(hist.shard_mem_profile_gib(spec)[1], 11.0)
+            self.assertGreater(hist.shard_mem_profile_gib(spec)[1], est.bound_gib)
 
     def test_two_family_rows_do_not_qualify(self) -> None:
         rows = self._adjusted(2, key="k|sib", anon=9.0, private=2.0, mapped=5.0)
@@ -230,11 +342,12 @@ class PrivateProfile(unittest.TestCase):
     def test_qualifying_shard_keeps_the_model_cores(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".git").mkdir()
-            hist = History(self._adjusted(), QueueConfig(private_memory_admission=True))
+            hist = History(_stamp(_prior() + self._adjusted()), QueueConfig(private_memory_admission=True))
             pred = [9.0, 9.0, 2.0, 2.0, 40.0, 40.0, 8.0, 12.0]
-            est = model_plan_estimate(pred, pred, _spec(tmp), hist)
+            spec = _spec(tmp)
+            est = model_plan_estimate(pred, pred, spec, hist)
             self.assertEqual(est.src, "private")
-            self.assertEqual(est.bound_gib, 1.0)
+            self.assertEqual(est.bound_gib, self._spread_upper(hist, spec, [1.0] * 10))
             self.assertEqual(est.mapped_gib, 3.0)
             self.assertEqual((est.cores, est.expected_s), (2.0, 40.0))
 
@@ -255,35 +368,61 @@ class PrivateAdmission(unittest.TestCase):
         )
         return sorted(shard.job_id for shard in result.starts)
 
+    def _two(self, typical: float, bound: float, mapped: float | None) -> float:
+        items = [(0.0, typical, bound, None), (0.0, typical, bound, None)]
+        parts = [] if mapped is None else [( "tree", mapped, 0.0), ("tree", mapped, 0.0)]
+        return _committed_with_charge(items, parts, 1.0)
+
     def test_one_checkout_starts_both_shards_only_when_the_flag_is_on(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".git").mkdir()
-            rows = [
+            rows = _stamp(_prior() + [
                 _row("k|child", "k|f", anon=4.0, private=1.0, mapped=3.0, source="rss_adjusted")
                 for _ in range(10)
-            ]
+            ])
             jobs = [_job("a", tmp), _job("b", tmp)]
             on = History(rows, QueueConfig(private_memory_admission=True, mem_reserve_gib=0.0))
             off = History(rows, QueueConfig(mem_reserve_gib=0.0))
-            self.assertEqual(self._plan(jobs, on, room=6.0), ["a", "b"])
-            self.assertEqual(self._plan(jobs, off, room=6.0), ["a"])
+            spec = _spec(tmp)
+            priv = default_plan_estimate(on, spec)
+            comb = default_plan_estimate(off, spec)
+            two_on = self._two(priv.typical_gib, priv.bound_gib, priv.mapped_gib)
+            two_off = self._two(comb.typical_gib, comb.bound_gib, None)
+            self.assertLess(two_on, two_off)
+            room = (two_on + two_off) / 2.0
+            self.assertEqual(self._plan(jobs, on, room=room), ["a", "b"])
+            self.assertEqual(self._plan(jobs, off, room=room), ["a"])
 
     def test_a_running_shard_shares_its_tree_charge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = os.path.realpath(tmp)
             (Path(tmp) / ".git").mkdir()
-            rows = [
+            rows = _stamp(_prior() + [
                 _row("k|child", "k|f", anon=4.0, private=1.0, mapped=3.0, source="rss_adjusted")
                 for _ in range(10)
-            ]
+            ])
             hist = History(rows, QueueConfig(private_memory_admission=True, mem_reserve_gib=0.0))
+            est = default_plan_estimate(hist, _spec(tmp))
+            assert est.mapped_gib is not None
             running = [RunningShardView(
                 job_id="live", shard_id="s", who="t", team="default", prio="medium",
-                writes=[], pools={}, bound_gib=1.0, typical_gib=1.0, mem_gib=1.0,
-                counted_cores=1.0, started_at=1_700_000_000.0 - 10, expected_s=30.0,
-                checkout=root, mapped_gib=3.0, mapped_resident_gib=0.0,
+                writes=[], pools={}, bound_gib=est.bound_gib, typical_gib=est.typical_gib,
+                mem_gib=0.0, counted_cores=1.0, started_at=1_700_000_000.0 - 10, expected_s=30.0,
+                checkout=root, mapped_gib=est.mapped_gib, mapped_resident_gib=0.0,
             )]
-            self.assertEqual(self._plan([_job("next", tmp)], hist, room=4.0, running=running), ["next"])
+            shared = self._two(est.typical_gib, est.bound_gib, est.mapped_gib)
+            separate = _committed_with_charge(
+                [(0.0, est.typical_gib, est.bound_gib, None), (0.0, est.typical_gib, est.bound_gib, None)],
+                [(root, est.mapped_gib, 0.0), ("/other", est.mapped_gib, 0.0)],
+                1.0,
+            )
+            self.assertLess(shared, separate)
+            self.assertEqual(
+                self._plan([_job("next", tmp)], hist, room=shared + 0.05, running=running), ["next"],
+            )
+            self.assertEqual(
+                self._plan([_job("next", tmp)], hist, room=shared - 0.05, running=running), [],
+            )
 
 
 if __name__ == "__main__":

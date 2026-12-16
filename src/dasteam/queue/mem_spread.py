@@ -26,7 +26,8 @@ Floor. The fitted model can put a command's repeated kills down to a tail it doe
 is also at least its floor (`floor_gib`): over the same window as its fit (its last `W_CMD` scored
 runs, censored ones included), the smallest size `r` such that at most `floor(alpha * n)` of its
 `n` runs were above `r`, a run ended by a memory path counted at the size it reached at the kill
-(`anon_gib`; GiB in and out). That is the `floor(alpha * n) + 1`-th largest size: the largest
+(the peak column the fit scores, `anon_gib` or `private_peak_v1_gib`; GiB in and out). That is
+the `floor(alpha * n) + 1`-th largest size: the largest
 while `n < 1 / alpha` (50 runs at 2 %), the second largest at 50, so one kill in 50 runs does not
 lift it. It is empirical and absolute (not relative to the typical), and the command's fit carries
 it (`Fit.floor_gib`); a family's and the global fit carry none.
@@ -326,12 +327,13 @@ def _rid(r: Row) -> Any:
 
 
 def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
-           upto: Any = None) -> tuple[list[float], list[float], Any, list[float], list[float]]:
+           upto: Any = None, *, peak: str = "anon_gib") -> tuple[list[float], list[float], Any, list[float], list[float]]:
     """The scores of the last `limit` scored runs of `rows` (in the order recorded; with `upto`,
-    of those up to that id): a run with a planned typical (`typ_gib`) that `valid` keeps;
-    (uncensored, censored, the id of the first one used, the sizes in GiB of the uncensored runs
-    (their peaks) and of the censored ones (their sizes at the kill)). Reads the rows from the end
-    until it has `limit`."""
+    of those up to that id): a run with a planned typical (`typ_gib`) and a `peak` size that
+    `valid` keeps; (uncensored, censored, the id of the first one used, the sizes in GiB of the
+    uncensored runs (their peaks) and of the censored ones (their sizes at the kill)). Reads the
+    rows from the end until it has `limit`. `peak` is `anon_gib` for the combined reservation and
+    `private_peak_v1_gib` for the private one; a row without that size is not scored."""
     unc: list[float] = []
     cen: list[float] = []
     unc_sizes: list[float] = []
@@ -339,9 +341,10 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
     first = None
     for r in reversed(rows):
         typ = r.get("typ_gib")
-        if typ is None or not valid(r) or (upto is not None and _rid(r) > upto):
+        size = r.get(peak)
+        if typ is None or size is None or not valid(r) or (upto is not None and _rid(r) > upto):
             continue
-        size = float(r["anon_gib"])
+        size = float(size)
         s = score(size, float(typ))
         if r.get("censored"):
             cen.append(s)
@@ -366,11 +369,12 @@ class MemSpread:
     (see the module docstring for the chain and the cost). `alpha` is the share of runs a
     reservation lets pass it (`QueueConfig.mem_exceed_target`)."""
 
-    def __init__(self, alpha: float, nu: float | None = NU) -> None:
+    def __init__(self, alpha: float, nu: float | None = NU, *, peak: str = "anon_gib") -> None:
         if not 0.0 < alpha < 0.5:
             raise ValueError(f"the exceedance target must be in (0, 0.5), not {alpha!r}")
         self.alpha = alpha
         self.nu = nu
+        self.peak = peak
         self._cmd: dict[str, tuple[tuple[Any, ...], Fit | None]] = {}
         self._fam: dict[str, tuple[tuple[Any, ...], Fit | None]] = {}
         self._global: tuple[tuple[Any, ...], Fit | None] | None = None
@@ -396,7 +400,7 @@ class MemSpread:
         got = self._global
         if got is not None and got[0][0] == upto and (got[0][1] is None or _rid(rows[0]) <= got[0][1]):
             return got
-        unc, cen, first, _, _ = scored(rows, W_ALL, valid, upto)
+        unc, cen, first, _, _ = scored(rows, W_ALL, valid, upto, peak=self.peak)
         n = len(unc) + len(cen)
         self._global = got = ((upto, first, n), fit(unc, cen, None, nu=self.nu) if n >= GLOBAL_MIN else None)
         return got
@@ -409,7 +413,7 @@ class MemSpread:
         got = self._fam.get(key_family)
         if got is not None and got[0] == version:
             return got
-        unc, cen, _, _, _ = scored(rows or (), W_FAM, valid)
+        unc, cen, _, _, _ = scored(rows or (), W_FAM, valid, peak=self.peak)
         f = fit(unc, cen, g[1], nu=self.nu) if g[1] is not None and len(unc) + len(cen) >= FAM_MIN else g[1]
         self._fam[key_family] = got = (version, f)
         return got
@@ -424,7 +428,7 @@ class MemSpread:
         got = self._cmd.get(key_exact)
         if got is not None and got[0] == version:
             return got[1]
-        unc, cen, _, unc_sizes, cen_sizes = scored(rows or (), W_CMD, valid)
+        unc, cen, _, unc_sizes, cen_sizes = scored(rows or (), W_CMD, valid, peak=self.peak)
         f = fam[1]
         if f is not None and (unc or cen):
             own = fit(unc, cen, f, nu=self.nu)

@@ -65,6 +65,7 @@ from .scheduler import (
     pick_memory_victim,
     plan,
     mem_model_summary,
+    own_host_tree,
     running_charge,
     reclaim_thrashing,
     shard_mem_cap_gib,
@@ -1532,8 +1533,12 @@ class Dispatcher:
                 if sh_host.startswith(REMOTE_HOST_PREFIX):
                     wname = sh_host[len(REMOTE_HOST_PREFIX) :]
                     tok = str(sh.get("attempt_token") or "")
-                    remote_private = not no_build_job(job["manifest"]["shards"])
                     wstate = worker_states.get(wname)
+                    remote_private = own_host_tree(
+                        is_local=False,
+                        in_tree=not no_build_job(job["manifest"]["shards"]),
+                        host_trees=bool(wstate.get("host_trees")) if isinstance(wstate, dict) else False,
+                    )
                     w_online = wname in online_workers
                     w_receipts = (wstate.get("receipts") or {}) if isinstance(wstate, dict) else {}
                     w_units = (wstate.get("units") or {}) if isinstance(wstate, dict) else {}

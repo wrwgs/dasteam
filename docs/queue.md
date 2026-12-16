@@ -67,16 +67,21 @@ Existing `peak_gib` and `anon_gib` retain their previous meaning. These fields d
 admission unless `private_memory_admission` is on. Worker status also reports per-tree mapped
 samples and the cgroup working set, so a replay can compare `file_mapped` with the charge.
 
-With `private_memory_admission = true` (default false), a qualifying shard reserves its private
-peak and the queue charges mapped files once per checkout. The private bound and the mapped
-expectation come from the same level only: the command's own runs when those include an
-`rss_adjusted` mapped figure, otherwise its family when the family has one and at least three
-non-censored private peaks. A bound that would come from the global distribution, a level with
-no adjusted mapped figure, or a `cwd` that is not inside a checkout keeps today's combined
-reservation and adds no tree charge. The checkout is the directory the files are mapped from:
+With `private_memory_admission = true` (default false), a qualifying shard reserves the spread
+of its private peaks and the queue charges mapped files once per checkout. The private typical
+and the mapped expectation come from the same level only: the command's own runs when those
+include an `rss_adjusted` mapped figure, otherwise its family when the family has one and at
+least three non-censored private peaks. The bound is that typical under the same spread rule
+as the combined reservation: the command shrunk to its family, the family to the global
+private fit, at the same exceedance target. The order statistic applies only once the
+command's own window defines one. A level with no private spread fit, a global private
+distribution on its own, a level with no adjusted mapped figure, or a `cwd` that is not
+inside a checkout keeps today's combined reservation and adds no tree charge. The checkout
+is the directory the files are mapped from:
 the nearest parent of the shard's `cwd` that contains `.git`, not the job's workspace.
 `rss_conservative` rows and rows with no `memory_v1` stay out of the private series.
-`sampled_only` private peaks count only at a level that also has an adjusted mapped figure.
+`sampled_only` private peaks enter the spread only once the history holds an adjusted
+mapped figure, and a level still needs its own adjusted figure to qualify.
 When the predictor is the model, cores and expected seconds stay the model's; its memory
 numbers, which were fitted to combined peaks, are replaced only for a qualifying shard. A
 shard that does not qualify keeps the model's memory.
@@ -266,7 +271,7 @@ Each tick also publishes a summary to the store (`last_tick`): per host the runn
 | `mem_pending_factor` | 1.0 | Weight of running shards' growth to their typical peak |
 | `memory_predictor` | `model` | `history` uses history for memory while retaining model CPU and duration |
 | `exclude_noop_build_memory` | false | Exclude successful reported no-ops from memory history and spread |
-| `private_memory_admission` | false | Reserve a qualifying shard's private peak and charge mapped files once per checkout ([above](#versioned-memory-measurements)) |
+| `private_memory_admission` | false | Reserve a qualifying shard by the spread of its private peaks and charge mapped files once per checkout ([above](#versioned-memory-measurements)) |
 | `workload_model_collect` | false | Collect tagged workload training and prospective estimates before enabling workload planning |
 | `workload_identity` | false | Use tagged workload identity in memory planning ([prediction.md](prediction.md#tagged-workload-identity)) |
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |

@@ -133,8 +133,9 @@ class QueueConfig:
     # Keep CPU and duration on the selected predictor while choosing memory independently.
     memory_predictor: str = "model"  # model, or history-only
     exclude_noop_build_memory: bool = False
-    # Reserve each shard's private peak and charge mapped files once per checkout on the host.
-    # Off: admission stays on the combined peak (`anon_gib`) and ignores `memory_v1`.
+    # Reserve a qualifying shard by the spread of its private peaks, and charge mapped files
+    # once per checkout on the host. Off: admission stays on the combined peak (`anon_gib`)
+    # and ignores `memory_v1`. No private spread fit keeps the combined reservation.
     private_memory_admission: bool = False
     # Weights written longer ago than this are stale: the default applies until the trainer
     # writes new ones.
