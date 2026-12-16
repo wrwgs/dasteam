@@ -54,6 +54,12 @@ run's end `state` (`done`, `failed`, `cancelled`), for the run-data file (`runst
 A series line of a shard that names `inputs` carries `inputs_size` (`files`, `bytes`,
 `unknown`; `manifest.inputs_size`), taken once when its job was submitted.
 
+For shards with workload metadata, attempt events and series lines carry `key_workload`
+and `workload` (the submitted schema version, ordered items and features). Attempt events
+also carry the legacy `key_exact`, `key_family`, and the submission's `inputs_size` when
+available. Pair records by job, shard and attempt. The series log retains the features for
+offline replay.
+
 The event log is rotated at ROTATE_BYTES, the series log at SERIES_ROTATE_BYTES (one previous
 file, `.1`, is kept of each). With an archive (`LogArchive`, the queue's `log_archive_gib`), a
 rotation moves the previous file into `<logs>/archive/` as `<name>.<rotation epoch ms>` instead

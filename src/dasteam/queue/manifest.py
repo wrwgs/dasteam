@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
 import shlex
 import stat
+import sys
 import tempfile
 import tomllib
 from collections import deque
@@ -408,6 +410,46 @@ def normalize_cmd_tokens(cmd: list[str] | str) -> list[str]:
     return [_norm_path_token(tok, tmp_re) for tok in core]
 
 
+def _workload_name(value: object) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= 256 and value.isprintable()
+            and value == value.strip() and len(value.encode("utf-8")) <= 256)
+
+
+def _validate_workload(raw: Any, profile: str | None, sid: str) -> dict[str, Any]:
+    prefix = f"shard {sid}: 'workload'"
+    if not _workload_name(profile):
+        raise UsageError(f"{prefix} requires a printable profile of at most 256 UTF-8 bytes")
+    if not isinstance(raw, dict) or raw.keys() - {"version", "items", "categories", "quantities"}:
+        raise UsageError(f"{prefix} must contain only version, items, categories and quantities")
+    if type(raw.get("version")) is not int or raw["version"] != 1:
+        raise UsageError(f"{prefix}.version must be the integer 1")
+    items = raw.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= 128 or not all(map(_workload_name, items)):
+        raise UsageError(f"{prefix}.items must be an ordered list of 1 to 128 valid names")
+
+    workload: dict[str, Any] = {"version": 1, "items": list(items)}
+    for field in ("categories", "quantities"):
+        if field not in raw:
+            continue
+        features = raw[field]
+        if not isinstance(features, dict) or len(features) > 32 or not all(map(_workload_name, features)):
+            raise UsageError(f"{prefix}.{field} must be an object with at most 32 valid feature names")
+        if field == "categories" and not all(map(_workload_name, features.values())):
+            raise UsageError(f"{prefix}.categories values must be valid names")
+        if field == "quantities" and not all(
+            type(value) in (int, float) and 0 <= value <= sys.float_info.max
+            for value in features.values()
+        ):
+            raise UsageError(f"{prefix}.quantities values must be finite nonnegative numbers")
+        workload[field] = dict(features)
+    return workload
+
+
+def _workload_key(profile: str, items: list[str]) -> str:
+    encoded = json.dumps([profile, items], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return "workload:v1:" + hashlib.sha256(encoded).hexdigest()
+
+
 def normalize_cmd_keys(
     cmd: list[str] | str, cwd: str, *, profile: str | None = None
 ) -> tuple[str, str]:
@@ -763,7 +805,11 @@ def validate_manifest(
             if not isinstance(profile, str) or not profile.strip():
                 raise UsageError(f"shard {sid}: 'profile' must be a non-empty string")
             profile = profile.strip()
-
+        workload_fields: dict[str, Any] = {}
+        if "workload" in merged:
+            workload = _validate_workload(merged["workload"], profile, sid)
+            assert profile is not None  # required by workload validation
+            workload_fields = {"workload": workload, "key_workload": _workload_key(profile, workload["items"])}
 
         shard_env = {str(k): str(v) for k, v in top_env.items()}
         for k, v in (rsh.get("env") or {}).items():
@@ -818,6 +864,7 @@ def validate_manifest(
             "label": str(merged.get("label") or sid),
             "key_exact": key_exact,
             "key_family": key_family,
+            **workload_fields,
         }
         if requires:
             shards_by_id[sid]["requires"] = requires
