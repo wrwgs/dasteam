@@ -34,6 +34,7 @@ class _Case(unittest.TestCase):
         self.root = Path(os.path.realpath(self.tmp.name))
         self.ws = self.root / "ws"
         self.ws.mkdir()
+        (self.ws / ".git").mkdir()
         self.home = self.root / "home"
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.cfg.queues[QUEUE] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8)

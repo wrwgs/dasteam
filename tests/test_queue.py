@@ -58,6 +58,7 @@ class TestQueueManifestAndGraph(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self.tmp.name) / "repo"
         self.ws.mkdir()
+        (self.ws / ".git").mkdir()
 
     def tearDown(self) -> None:
         self.tmp.cleanup()

@@ -444,7 +444,8 @@ class MirrorStore:
 
     # ---- writable trees ----
 
-    def sync_tree(self, workspace: str | Path, dest: str | Path, exclude: frozenset[str] = TREE_EXCLUDE) -> tuple[str, int]:
+    def sync_tree(self, workspace: str | Path, dest: str | Path, exclude: frozenset[str] = TREE_EXCLUDE,
+                  *, checkouts: list[str] | None = None) -> tuple[str, int]:
         """Materialize a snapshot of `workspace` (without `exclude`) as the writable tree `dest`,
         which must not exist; returns the snapshot id and regular-file count."""
         src = os.path.realpath(workspace)
@@ -455,13 +456,47 @@ class MirrorStore:
             raise MirrorError(f"tree {dest_p} exists")
         self.prepare()
         with self.resolving():  # objects found now stay until the tree links them
-            sdir = self.srcs / _hash(json.dumps([src, sorted(exclude)]))
-            sdir.mkdir(parents=True, exist_ok=True)
-            with self._flock(sdir / "lock", fcntl.LOCK_EX):
-                tree, listing = self._snapshot(src, sdir, exclude)
-            os.utime(tree)
+            if not checkouts:
+                sdir = self.srcs / _hash(json.dumps([src, sorted(exclude)]))
+                sdir.mkdir(parents=True, exist_ok=True)
+                with self._flock(sdir / "lock", fcntl.LOCK_EX):
+                    tree, listing = self._snapshot(src, sdir, exclude)
+                os.utime(tree)
+                snapshot = tree.name
+            else:
+                workspace_p = Path(src)
+                roots = [Path(os.path.realpath(p)) for p in checkouts]
+                if (len(set(roots)) != len(roots) or any(
+                    not p.is_dir() or p == workspace_p or not p.is_relative_to(workspace_p)
+                    for p in roots) or any(a.is_relative_to(b) or b.is_relative_to(a)
+                    for i, a in enumerate(roots) for b in roots[i + 1:])):
+                    raise MirrorError("invalid checkout roots for host tree")
+                dirs: set[str] = set()
+                files: dict[str, str] = {}
+                links: dict[str, str] = {}
+                for checkout in roots:
+                    rel = checkout.relative_to(workspace_p)
+                    dirs.update(str(p) for p in (rel, *rel.parents) if str(p) != '.')
+                    sdir = self.srcs / _hash(json.dumps([str(checkout), sorted(exclude)]))
+                    sdir.mkdir(parents=True, exist_ok=True)
+                    with self._flock(sdir / "lock", fcntl.LOCK_EX):
+                        tree, part = self._snapshot(str(checkout), sdir, exclude)
+                    os.utime(tree)
+                    dirs.update(str(rel / p) for p in part["dirs"])
+                    files.update({str(rel / p): obj for p, obj in part["files"].items()})
+                    for p, target in part["links"].items():
+                        # A relative link across declared roots remains inside
+                        # the host tree rather than reading the shared source.
+                        target_p = Path(target)
+                        if target_p.is_absolute() and any(target_p.is_relative_to(r) for r in roots):
+                            host_link = workspace_p / rel / p
+                            target = os.path.relpath(target_p, host_link.parent)
+                        links[str(rel / p)] = target
+                listing = {"dirs": sorted(dirs, key=lambda p: (len(Path(p).parts), p)),
+                           "files": files, "links": links}
+                snapshot = _hash(json.dumps(listing, sort_keys=True))
             self._materialize(listing, dest_p)
-        return tree.name, len(listing["files"])
+        return snapshot, len(listing["files"])
 
     def _materialize(self, listing: dict[str, Any], dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -598,7 +633,8 @@ def tree_record(dest: str | Path) -> dict[str, Any] | None:
     return rec if isinstance(rec, dict) else None
 
 
-def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, job: str | None = None) -> dict[str, Any]:
+def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, job: str | None = None,
+                checkouts: list[str] | None = None) -> dict[str, Any]:
     """The writable tree `dest` of `workspace`: synced from the store under `root` by the first
     caller, reused by later ones (module docstring, Writable trees). Returns its record with
     `reused`: whether it existed."""
@@ -609,7 +645,8 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         rec = tree_record(dest_p)
-        if rec is not None and rec.get("source") == src and dest_p.is_dir():
+        wanted = [os.path.realpath(p) for p in checkouts] if checkouts else None
+        if rec is not None and rec.get("source") == src and rec.get("checkouts") == wanted and dest_p.is_dir():
             if "file_count" not in rec:
                 # Markers written by older workers have no count. Exclude generated trees just
                 # as the source snapshot does, and retain the result for subsequent shards.
@@ -622,8 +659,8 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
             return {**rec, "reused": True}
         if os.path.lexists(dest_p):
             _remove_tree(dest_p)  # an interrupted sync, or the tree of another source
-        snap, file_count = MirrorStore(root).sync_tree(src, dest_p)
-        rec = {"source": src, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3),
+        snap, file_count = MirrorStore(root).sync_tree(src, dest_p, checkouts=wanted)
+        rec = {"source": src, "checkouts": wanted, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3),
                "file_count": file_count}
         atomic_write_text(dest_p.parent / f"{dest_p.name}.json", json.dumps(rec))
         return {**rec, "reused": False}

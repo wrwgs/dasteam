@@ -886,6 +886,7 @@ class CandidateShard:
     # On a remote worker it runs in that worker's copy of the workspace (its job has builds); the
     # shard of a job that names no build runs in the shared workspace.
     in_tree: bool = True
+    scoped_tree: bool = False  # the job declares a subset of checkout roots
     # The capabilities its job requires (all its shards', `job_requires`): it runs only on a host
     # that has every one.
     requires: frozenset[str] = frozenset()
@@ -940,6 +941,7 @@ class WorkerView:
     allow_exclusive: bool = False
     is_local: bool = False
     host_trees: bool = False  # it keeps per-job copies of the workspace (`queue worker --host-trees`)
+    scoped_trees: bool = False  # understands declared checkout subsets
     cpu_budget: float = 1.0
     cpu_used: float = 0.0
     avail_room_gib: float = 0.0
@@ -1166,6 +1168,7 @@ class _WorkerState:
     draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
     host_trees: bool = False
+    scoped_trees: bool = False
     capabilities: frozenset[str] = frozenset()
 
     @property
@@ -1174,6 +1177,8 @@ class _WorkerState:
         return LOCAL_HOST if self.is_local else str(self.name)
 
     def eligible(self, cand: CandidateShard) -> bool:
+        if cand.scoped_tree and not self.is_local and not self.scoped_trees:
+            return False
         if not cand.requires <= self.capabilities:  # one set inclusion
             return False
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
@@ -1401,6 +1406,7 @@ def plan(
                     max_starts=w.max_starts if w.max_starts is not None else cfg.start_limit(),
                     exclusive_running=_exclusive_units(w.running),
                     host_trees=bool(w.host_trees),
+                    scoped_trees=bool(w.scoped_trees),
                     capabilities=frozenset(w.capabilities),
                 )
             )
@@ -1475,6 +1481,7 @@ def plan(
                     job_host=job_host,
                     home_only=home_only,
                     in_tree=in_tree,
+                    scoped_tree=in_tree and bool(job["manifest"].get("checkouts")),
                     requires=requires,
                 )
             )

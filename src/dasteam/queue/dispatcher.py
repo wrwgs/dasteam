@@ -900,6 +900,7 @@ class Dispatcher:
             # The worker runs it in its copy of the workspace (`workspace` mapped to its host tree).
             run_spec["tree"] = "host"
             run_spec["workspace"] = str(job["manifest"].get("workspace") or "")
+            run_spec["checkouts"] = job["manifest"].get("checkouts") or []
             snapshot = (worker_state.get("trees") or {}).get(job["id"])
             # One snapshot per job and host: the tree is synced (or reused, `mirror.ensure_tree`)
             # until a shard of the job has finished in it; after that a shard uses that tree and
@@ -2594,6 +2595,7 @@ class Dispatcher:
                     allow_exclusive=False,
                     is_local=False,
                     host_trees=bool(wstate.get("host_trees")),
+                    scoped_trees=bool(wstate.get("scoped_trees")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),
                     cpu_used=sum(r.counted_cores for r in w_running),
                     avail_room_gib=float(wstate.get("avail_room_gib") or 0.0),

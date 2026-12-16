@@ -121,6 +121,7 @@ class Harness:
         self.root = root
         self.ws = root / "ws"
         self.ws.mkdir(exist_ok=True)
+        (self.ws / ".git").mkdir(exist_ok=True)
         self.cfg = load_config(home=root / "home", allow_unsafe_fs=True)
         self.cfg.queues[QUEUE] = qcfg
         if weights:

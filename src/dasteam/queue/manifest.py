@@ -131,62 +131,14 @@ def _checkout_root(path: Path) -> Path | None:
     return Path(found) if found else None
 
 
-def _check_build_workspace(workspace: Path, shards: list[dict[str, Any]]) -> None:
-    """Reject snapshots containing checkouts not named by any shard.
-
-    References are explicit cwd, input, output, environment and command strings.
-    A shell script can discover further paths dynamically; this check cannot infer
-    those references, so producers should declare such paths in inputs or env.
-    """
-    workspace = workspace.resolve()
-    references: list[str] = []
-    for shard in shards:
-        for field in ('cwd', 'inputs', 'writes', 'cmd', 'env'):
-            value = shard.get(field)
-            if isinstance(value, dict):
-                references.extend(str(v) for v in value.values())
-            elif isinstance(value, list):
-                references.extend(str(v) for v in value)
-            elif value is not None:
-                references.append(str(value))
-    def named(root: Path) -> bool:
-        # Require a complete path component: /repo-extra is not /repo.
-        pattern = re.compile(r'(?<![\w./-])' + re.escape(str(root)) + r'(?=$|[/\s\"\'=:,;])')
-        return any(pattern.search(ref) for ref in references)
-
-    seen: set[Path] = set()
-    # Breadth-first traversal finds sibling checkouts before spending the whole
-    # scan budget inside one large checkout. Never follow links or build caches.
-    pending = deque([workspace])
-    visited = 0
-    while pending:
-        if visited >= 100000:
-            return  # inconclusive, not evidence to reject
-        directory = pending.popleft()
-        visited += 1
-        marker = directory / '.git'
-        if marker.exists():
-            root = _checkout_root(directory)
-            owner = _checkout_root(directory.parent) if marker.is_dir() else None
-            # Nested vendored repositories are copied as part of a named owner.
-            # Linked worktrees use gitfiles and remain independently checked.
-            if owner is not None and named(owner):
-                root = owner
-            if root is not None and root not in seen:
-                seen.add(root)
-                if not named(root):
-                    raise UsageError(
-                        f"build workspace {workspace} contains a checkout not named by shards ({root}). "
-                        "Use a narrower workspace or declare paths used by the job in inputs or env."
-                    )
-        try:
-            with os.scandir(directory) as entries:
-                children = sorted(entry.path for entry in entries
-                                  if entry.name not in {'.git', '.lake', 'target', '.cache'}
-                                  and entry.is_dir(follow_symlinks=False))
-        except OSError:
-            return  # an unreadable subtree is inconclusive
-        pending.extend(Path(child) for child in children)
+def _check_build_workspace(workspace: Path, checkouts: list[str]) -> None:
+    """Require a checkout-scoped workspace or explicit checkout roots."""
+    if checkouts or _checkout_root(workspace) is not None:
+        return
+    raise UsageError(
+        f"build workspace {workspace} is not inside a checkout; set workspace inside one "
+        "checkout or declare 'checkouts' as the checkout roots under the workspace"
+    )
 
 
 def _norm_path(raw: str, base: Path) -> str:
@@ -720,6 +672,24 @@ def validate_manifest(
         raise UsageError("manifest 'defaults' must be a mapping")
 
     packages = [_norm_path(str(p), workspace) for p in (raw.get("packages") or [])]
+    raw_checkouts = raw.get("checkouts", [])
+    if not isinstance(raw_checkouts, list) or not all(isinstance(p, str) and p for p in raw_checkouts):
+        raise UsageError("manifest 'checkouts' must be a list of checkout roots")
+    checkouts = [os.path.realpath(_norm_path(p, workspace)) for p in raw_checkouts]
+    if len(set(checkouts)) != len(checkouts):
+        raise UsageError("manifest 'checkouts' contains duplicate roots")
+    if check_paths:
+        ws_real = workspace.resolve()
+        for path in checkouts:
+            root = Path(path)
+            if not root.is_relative_to(ws_real) or root == ws_real:
+                raise UsageError(f"checkout {path} must be strictly under workspace {workspace}")
+            if not root.is_dir() or _checkout_root(root) != root:
+                raise UsageError(f"checkout {path} is not a checkout root")
+        for i, path in enumerate(checkouts):
+            if any(Path(path).is_relative_to(other) or Path(other).is_relative_to(path)
+                   for other in checkouts[i + 1:]):
+                raise UsageError("manifest 'checkouts' must not overlap")
 
     raw_shards = raw.get("shards")
     if not isinstance(raw_shards, list) or not raw_shards:
@@ -988,7 +958,7 @@ def validate_manifest(
     if check_paths:
         build_cwds = [Path(shard["cwd"]) for shard in shards_by_id.values() if shard["kind"] == "build"]
         if build_cwds:
-            _check_build_workspace(workspace, list(shards_by_id.values()))
+            _check_build_workspace(workspace, checkouts)
         for sid in topo:
             anc_writes = [w for a in ancestors[sid] for w in shards_by_id[a]["writes"]]
             for inp in shards_by_id[sid]["inputs"]:
@@ -1001,6 +971,7 @@ def validate_manifest(
         "version": 1,
         "label": str(raw.get("label") or ""),
         "workspace": str(workspace),
+        "checkouts": checkouts,
         "packages": packages,
         "shards": [shards_by_id[sid] for sid in topo],
     }

@@ -189,7 +189,7 @@ class QueueGraph:
         default_block = {
             k: _interpolate(v, full_env)
             for k, v in self.defaults.items()
-            if k != "cwd_base"
+            if k not in ("cwd_base", "checkouts")
         }
 
         shards: list[dict[str, Any]] = []
@@ -244,6 +244,7 @@ class QueueGraph:
             "version": 1,
             "label": label,
             "workspace": workspace,
+            "checkouts": _interpolate(self.defaults.get("checkouts", []), full_env),
             "env": env_map,
             "defaults": default_block,
             "shards": shards,

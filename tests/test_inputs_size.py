@@ -35,6 +35,7 @@ class TestInputsInTheManifest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self.tmp.name) / "ws"
         (self.ws / "src").mkdir(parents=True)
+        (self.ws / ".git").mkdir()
         (self.ws / "src" / "a.lean").write_bytes(b"x" * 100)
         (self.ws / "src" / "b.lean").write_bytes(b"y" * 23)
 

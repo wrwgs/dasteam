@@ -275,6 +275,7 @@ class TestEndToEndJobTree(TempDirCase):
         super().setUp()
         self.ws = self.tmp / "ws"
         self.ws.mkdir()
+        (self.ws / ".git").mkdir()
         (self.ws / "src.txt").write_text("v1")
         self.cfg = load_config(home=self.tmp / "home1")
         # One core here, sixteen on mac2: the job (B of 4 cores: 180 core-s, 90 s on its critical
@@ -334,6 +335,35 @@ class TestEndToEndJobTree(TempDirCase):
 
     def events(self) -> list[dict]:
         return [json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()]
+
+    def test_declared_checkout_paths_reach_remote_runner(self) -> None:
+        workspace = self.tmp / "pair"
+        first, second = workspace / "first", workspace / "second"
+        for root in (first, second):
+            (root / ".git").mkdir(parents=True)
+            (root / "source").write_text(root.name)
+        (workspace / "not-copied").write_text("unrelated")
+        command = [sys.executable, "-c", (
+            "from pathlib import Path; "
+            "assert Path('../second/source').read_text() == 'second'; "
+            "assert not Path('../not-copied').exists(); "
+            "Path('out').write_text('built')")]
+        raw = {"workspace": str(workspace), "checkouts": [str(first), str(second)], "shards": [
+            {"id": "B", "kind": "build", "cmd": command, "cwd": str(first),
+             "outputs": [str(first / "out")], "after": [], "cores": 4, "expected_s": 30}
+        ]}
+        manifest, _ = validate_manifest(raw, base_dir=workspace, cores_budget=16,
+                                        queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
+                                                                      cpu_limit_cores=None))
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            self.worker.tick()
+            self.store.submit_job(job_id="j-ht", queue_name="default", who="alice", team="default",
+                                  prio="medium", label="scoped tree", manifest=manifest)
+            job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "scoped tree")
+        self.assertEqual((job["state"], job["host"]), ("done", "mac2"))
+        self.assertEqual(self.row(job, "B")["tree"], "host")
+        self.assertFalse((first / "out").exists())
 
     def test_the_whole_job_runs_in_one_snapshot_of_its_tree(self) -> None:
         with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \

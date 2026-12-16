@@ -31,6 +31,7 @@ optional = true
 
 [defaults]
 cwd_base   = "${REPO_ROOT}"         # base dir for relative cwd/outputs/inputs (default: file dir)
+# checkouts = ["${VEREX_ROOT}", "${APTOS_CORE_ROOT}"]  # checkout roots below cwd_base, when needed
 idempotent = true                   # retry on lost runner (up to 3 attempts)
 kind       = "build"
 timeout_s  = 600
