@@ -162,6 +162,7 @@ A job is bound to a host when its first shard starts, and every shard of the job
 - A host under backpressure (CPU throttling, memory reclaim, swapping) has room no earlier than its first predicted end, and never while nothing runs there.
 - A job with an exclusive shard, or with a build that writes outside the workspace (a Cargo target elsewhere, an artifact cache), is placed on the dispatcher's host.
 - A remote worker takes a job with builds only into its host trees, where the whole job runs in a per-job copy of the workspace ([machines.md](machines.md#host-trees)); a job that names no build runs in the shared workspace on a worker that accepts its shards' kind.
+- Build workspaces must not include unrelated checkouts: the queue checks shard working directories, commands, inputs, writes and environment for references before accepting the snapshot. A job that discovers another checkout indirectly should declare its path in an input or environment variable. Several named checkouts in one workspace are supported.
 - When a job's worker goes offline, or a shard cannot use its tree (exit 69), the job moves home: its builds run again there, its other unfinished shards wait for them, its done tasks stay done.
 
 `queue status`, `queue list` and the dashboard show a job's host (`@host`).

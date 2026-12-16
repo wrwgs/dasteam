@@ -10,6 +10,7 @@ import unittest
 
 from dasteam.queue.runner import run_attempt
 from dasteam.queue.scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
+from dasteam.config import QueueConfig
 
 
 class TreePreparationTests(unittest.TestCase):
@@ -68,3 +69,13 @@ class TreePreparationTests(unittest.TestCase):
         self.assertEqual(receipt["exit_code"], TIMEOUT_EXIT)
         self.assertTrue(receipt["timed_out"])
         self.assertTrue(receipt["tree_preparation"]["ok"])
+
+    def test_hard_ceiling_starts_after_preparation(self):
+        # Both local and remote dispatch paths send this clamped timeout to the runner.
+        limit = QueueConfig(max_shard_s=0.7).shard_timeout_s(10)
+        receipt, log = self._run_with_locked_tree(
+            1.2, 5, limit, "import time; print('command started', flush=True); time.sleep(5)")
+        self.assertEqual(receipt["exit_code"], TIMEOUT_EXIT)
+        self.assertTrue(receipt["timed_out"])
+        self.assertIn("command started", log)
+        self.assertGreater(receipt["tree_preparation"]["duration_s"], limit)

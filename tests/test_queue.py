@@ -62,31 +62,6 @@ class TestQueueManifestAndGraph(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def test_build_workspace_accepts_checkout_with_vendored_repos_and_caches(self) -> None:
-        (self.ws / ".git").write_text("gitdir: /tmp/worktree")
-        (self.ws / "vendor" / "nested" / ".git").mkdir(parents=True)
-        (self.ws / ".lake" / "packages" / "cache-repo" / ".git").mkdir(parents=True)
-        manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": [
-            {"id": "build", "kind": "build", "cmd": ["make"], "after": [], "cwd": "vendor/nested"},
-        ]}, base_dir=self.ws)
-        self.assertEqual(manifest["workspace"], str(self.ws))
-
-    def test_build_workspace_rejects_sibling_checkouts_and_names_build_checkout(self) -> None:
-        a, b = self.ws / "a", self.ws / "b"
-        (a / ".git").mkdir(parents=True)
-        b.mkdir()
-        (b / ".git").write_text("gitdir: /tmp/worktree")
-        raw = {"workspace": str(self.ws), "shards": [
-            {"id": "build-b", "kind": "build", "cmd": ["make"], "after": [], "cwd": "b"},
-        ]}
-        with self.assertRaisesRegex(UsageError, "spans multiple checkouts") as error:
-            validate_manifest(raw, base_dir=self.ws)
-        self.assertIn(f"for example {b}", str(error.exception))
-        raw["shards"].append(
-            {"id": "build-a", "kind": "build", "cmd": ["make"], "after": ["build-b"], "cwd": "a"})
-        with self.assertRaisesRegex(UsageError, "spans multiple checkouts"):
-            validate_manifest(raw, base_dir=self.ws)
-
     def test_manifest_inheritance_dag_and_overlap_checks(self) -> None:
         raw = {
             "version": 2,

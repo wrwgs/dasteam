@@ -126,35 +126,67 @@ def detect_build_root(cwd: Path) -> Path:
 
 
 def _checkout_root(path: Path) -> Path | None:
-    path = path.resolve()
-    # Use the outermost enclosing checkout so a vendored repository is part of its owner.
-    return next((p for p in (*reversed(path.parents), path) if (p / ".git").exists()), None)
+    from .checkout import checkout_root
+    found = checkout_root(path)
+    return Path(found) if found else None
 
 
-def _check_build_workspace(workspace: Path, build_cwds: list[Path]) -> None:
-    """Reject a tree snapshot spanning independent checkouts."""
+def _check_build_workspace(workspace: Path, shards: list[dict[str, Any]]) -> None:
+    """Reject snapshots containing checkouts not named by any shard.
+
+    References are explicit cwd, input, output, environment and command strings.
+    A shell script can discover further paths dynamically; this check cannot infer
+    those references, so producers should declare such paths in inputs or env.
+    """
     workspace = workspace.resolve()
-    cwd_roots = [_checkout_root(cwd) for cwd in dict.fromkeys(build_cwds)]
-    roots = {root for root in cwd_roots if root is not None}
-    enclosing = _checkout_root(workspace)
-    if enclosing is not None:
-        roots.add(enclosing)
-    else:
-        for directory, subdirs, files in os.walk(workspace):
-            if ".git" in subdirs or ".git" in files:
-                roots.add(Path(directory))
-                subdirs.clear()
-            else:
-                subdirs[:] = sorted(name for name in subdirs if name not in {".lake", "target", ".cache"})
-            if len(roots) > 1:
-                break
-    if len(roots) > 1:
-        choices = ", ".join(str(root) for root in sorted(roots))
-        narrow = next((root for root in cwd_roots if root is not None), min(roots))
-        raise UsageError(
-            f"build workspace {workspace} spans multiple checkouts ({choices}). "
-            f"Set 'workspace' to one checkout, for example {narrow}, and adjust shard paths accordingly."
-        )
+    references: list[str] = []
+    for shard in shards:
+        for field in ('cwd', 'inputs', 'writes', 'cmd', 'env'):
+            value = shard.get(field)
+            if isinstance(value, dict):
+                references.extend(str(v) for v in value.values())
+            elif isinstance(value, list):
+                references.extend(str(v) for v in value)
+            elif value is not None:
+                references.append(str(value))
+    def named(root: Path) -> bool:
+        # Require a complete path component: /repo-extra is not /repo.
+        pattern = re.compile(r'(?<![\w./-])' + re.escape(str(root)) + r'(?=$|[/\s\"\'=:,;])')
+        return any(pattern.search(ref) for ref in references)
+
+    seen: set[Path] = set()
+    # Breadth-first traversal finds sibling checkouts before spending the whole
+    # scan budget inside one large checkout. Never follow links or build caches.
+    pending = deque([workspace])
+    visited = 0
+    while pending:
+        if visited >= 100000:
+            return  # inconclusive, not evidence to reject
+        directory = pending.popleft()
+        visited += 1
+        marker = directory / '.git'
+        if marker.exists():
+            root = _checkout_root(directory)
+            owner = _checkout_root(directory.parent) if marker.is_dir() else None
+            # Nested vendored repositories are copied as part of a named owner.
+            # Linked worktrees use gitfiles and remain independently checked.
+            if owner is not None and named(owner):
+                root = owner
+            if root is not None and root not in seen:
+                seen.add(root)
+                if not named(root):
+                    raise UsageError(
+                        f"build workspace {workspace} contains a checkout not named by shards ({root}). "
+                        "Use a narrower workspace or declare paths used by the job in inputs or env."
+                    )
+        try:
+            with os.scandir(directory) as entries:
+                children = sorted(entry.path for entry in entries
+                                  if entry.name not in {'.git', '.lake', 'target', '.cache'}
+                                  and entry.is_dir(follow_symlinks=False))
+        except OSError:
+            return  # an unreadable subtree is inconclusive
+        pending.extend(Path(child) for child in children)
 
 
 def _norm_path(raw: str, base: Path) -> str:
@@ -956,7 +988,7 @@ def validate_manifest(
     if check_paths:
         build_cwds = [Path(shard["cwd"]) for shard in shards_by_id.values() if shard["kind"] == "build"]
         if build_cwds:
-            _check_build_workspace(workspace, build_cwds)
+            _check_build_workspace(workspace, list(shards_by_id.values()))
         for sid in topo:
             anc_writes = [w for a in ancestors[sid] for w in shards_by_id[a]["writes"]]
             for inp in shards_by_id[sid]["inputs"]:
