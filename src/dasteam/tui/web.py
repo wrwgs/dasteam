@@ -340,6 +340,15 @@ class Dashboard:
         sent = result["reply_id"] or (result["thread"][-1]["id"] if result["thread"] else None)
         return {**{k: result[k] for k in ("id", "state", "choice", "reply_id", "topic", "asker")}, "sent": sent}
 
+    def discuss_question(self, *, question_id: int) -> dict[str, Any]:
+        """Move an owner question to the original asker's CLI for discussion."""
+        owner = self.ui["as"]
+        if not owner:
+            raise UsageError('discussing is off: set [web] as = "<your name>" in config.toml')
+        result = self.store.discuss_owner_question(question_id=question_id, by=owner)
+        self.wake.set()
+        return {k: result[k] for k in ("id", "state", "reply_id", "topic", "asker")}
+
     def _acting_owner(self, what: str) -> str:
         """The person at the page (`[web] as`), who acts on jobs as the owner; UsageError if none."""
         owner = self.ui["as"]
@@ -541,7 +550,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 self._json({"error": "stale page: reload it"}, 403)
                 return
             path = self.path.split("?", 1)[0]
-            if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/jobs/prio",
+            if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
                             "/api/jobs/cancel"):
                 self._json({"error": "not found"}, 404)
                 return
@@ -565,6 +574,12 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     if not isinstance(choice, (str, type(None))) or not isinstance(text, (str, type(None))):
                         raise UsageError("choice and text are strings")
                     self._json(dash.answer_question(question_id=qid, choice=choice or "", text=text or ""))
+                    return
+                if path == "/api/questions/discuss":
+                    qid = req.get("id")
+                    if type(qid) is not int or not 0 < qid < 2**63:
+                        raise UsageError("invalid question ID")
+                    self._json(dash.discuss_question(question_id=qid))
                     return
                 if path in ("/api/jobs/prio", "/api/jobs/cancel"):
                     job_id = req.get("id")

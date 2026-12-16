@@ -59,7 +59,7 @@ ASSIGNED_WIP_STATES = ("assigned", "acked", "in_progress")
 # Owner questions (`ask_owner`): their states (the open ones: waiting on the owner or on the agent),
 # and the bounds of their options.
 OPEN_QUESTION_STATES = ("waiting_owner", "waiting_agent")
-OWNER_QUESTION_STATES = (*OPEN_QUESTION_STATES, "answered", "withdrawn")
+OWNER_QUESTION_STATES = (*OPEN_QUESTION_STATES, "answered", "withdrawn", "discuss")
 OWNER_QUESTION_MAX_OPTIONS = 8
 OWNER_QUESTION_OPTION_LEN = 40
 
@@ -3570,6 +3570,28 @@ class LocalStore:
             kind="question", subject=f"Follow-up on #{question_id}: {note.splitlines()[0]}", body=note,
             priority="normal", reply_to=question_id, task_id=None, job_id=None, status=None, session_id=None,
             attachments=None, create_topic=False, question_change={"id": question_id, "state": "waiting_agent"},
+        )
+        return self._owner_question(question_id)
+
+    def discuss_owner_question(self, *, question_id: int, by: str) -> dict[str, Any]:
+        """Close the dashboard question and ask its original asker to discuss it in its CLI.
+
+        The notification is durable and is committed in the same transaction as the close.
+        It targets the original asker rather than rerouting a departed asker to its parent.
+        """
+        q = self._owner_question(question_id)
+        by_disp = self._check_owner(q, by, "discusses")
+        self._send(
+            topic=q["topic"], sender=by_disp, to_list=[validate_agent(q["asker"])], cc_list=[],
+            broadcast=False, kind="question", subject=f"Discuss question #{question_id} in your CLI",
+            body=(f"The owner chose Discuss for question #{question_id}. Read the original question "
+                  f"with `msg read {question_id}` and use these options: {json.dumps(q['options'], ensure_ascii=False)}. "
+                  "Present them to the owner in your CLI's "
+                  "interactive discussion dialog. The dashboard question is closed; do not post it again."),
+            priority="normal", reply_to=question_id, task_id=None, job_id=None, status=None,
+            session_id=None, attachments=None, create_topic=False,
+            question_change={"id": question_id, "state": "discuss", "closes": True,
+                             "choice": None, "by": by_disp},
         )
         return self._owner_question(question_id)
 

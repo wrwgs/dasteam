@@ -2101,6 +2101,8 @@ function questionCard(q, s, where) {
     el("div", { class: "qacts" },
       q.options.map(o => el("button", { type: "button", class: "qopt", disabled: st.pending, title: "answer " + o + " (with the text, if any)",
         text: o, onclick: () => answerQuestion(q.id, o) })),
+      el("button", { type: "button", class: "qopt", disabled: st.pending,
+        title: "Discuss this question in the asker's CLI", text: "Discuss", onclick: () => discussQuestion(q.id) }),
       text,
       el("button", { type: "button", class: "qsend", disabled: st.pending, text: st.pending ? "Sending…" : "Send follow-up",
         onclick: () => answerQuestion(q.id, "") })),
@@ -2153,6 +2155,20 @@ async function answerQuestion(id, choice) {
     // Answered: gone from the page now (the next snapshot drops it); a follow-up: it stays.
     if (res.state === "answered") quest.state.set(id, { done: true }); else quest.state.delete(id);
   } catch (e) { quest.state.set(id, { error: `Could not send. ${e.message || e}` }); }
+  memo.questions = null; render();
+}
+async function discussQuestion(id) {
+  const st = quest.state.get(id) || {};
+  if (!snap?.token || st.pending) return;
+  quest.state.set(id, { pending: true }); memo.questions = null; render();
+  try {
+    const r = await fetch("api/questions/discuss", { method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token }, body: JSON.stringify({ id }) });
+    const res = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(res?.error || `Unexpected dashboard response (HTTP ${r.status}).`);
+    quest.drafts.delete(id);
+    quest.state.set(id, { done: true });
+  } catch (e) { quest.state.set(id, { error: `Could not request discussion. ${e.message || e}` }); }
   memo.questions = null; render();
 }
 document.getElementById("qbtn").addEventListener("click", () => setQuestionsOpen(!quest.modal));

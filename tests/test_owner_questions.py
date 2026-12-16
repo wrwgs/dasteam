@@ -211,6 +211,25 @@ class TestOwnerQuestionStore(unittest.TestCase):
         with self.assertRaises(NotFound):
             self.store.answer_owner_question(question_id=m["id"], by="Wolf", choice="yes")
 
+    def test_discuss_closes_and_notifies_the_original_asker(self) -> None:
+        q = self.store.ask_owner(topic="t1", sender="Hector.sub", text="Which approach?",
+                                 options=["first", "second"])
+        with self.assertRaises(UsageError):
+            self.store.discuss_owner_question(question_id=q["id"], by="Priam")
+        self.assertEqual(self.store.owner_questions()[0]["state"], "waiting_owner")
+        result = self.store.discuss_owner_question(question_id=q["id"], by="Wolf")
+        self.assertEqual((result["state"], result["choice"], result["closed_by"]), ("discuss", None, "Wolf"))
+        self.assertEqual(self.store.owner_questions(), [])
+        [message] = self.store.read_messages([result["reply_id"]])
+        self.assertEqual((message["kind"], message["to"], message["reply_to"]),
+                         ("question", ["Hector.sub"], q["id"]))
+        self.assertIn(f"msg read {q['id']}", message["body"])
+        self.assertIn('["first", "second"]', message["body"])
+        with self.assertRaises(Conflict):
+            self.store.discuss_owner_question(question_id=q["id"], by="Wolf")
+        with self.assertRaises(Conflict):
+            self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="first")
+
     def test_over_the_daemon(self) -> None:
         srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0)
         threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
@@ -223,6 +242,8 @@ class TestOwnerQuestionStore(unittest.TestCase):
                 remote.answer_owner_question(question_id=q["id"], by="Wolf", choice="yes")
             with self.assertRaises(NotFound):
                 remote.withdraw_owner_question(question_id=q["id"] + 1000, by="Hector", reason="x")
+            other = remote.ask_owner(topic="t1", sender="Hector", text="Discuss this?")
+            self.assertEqual(remote.discuss_owner_question(question_id=other["id"], by="Wolf")["state"], "discuss")
         finally:
             srv.shutdown()
             srv.server_close()
@@ -347,7 +368,8 @@ class TestOwnerQuestionsOnThePage(unittest.TestCase):
         finally:
             conn.close()
 
-    def post(self, body: object, token: str | None, origin: str | None = None) -> tuple[int, dict]:
+    def post(self, body: object, token: str | None, origin: str | None = None,
+             path: str = "/api/questions/answer") -> tuple[int, dict]:
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         headers = {"Host": f"localhost:{self.port}", "Content-Type": "application/json"}
         if token is not None:
@@ -355,7 +377,7 @@ class TestOwnerQuestionsOnThePage(unittest.TestCase):
         if origin is not None:
             headers["Origin"] = origin
         try:
-            conn.request("POST", "/api/questions/answer", body=json.dumps(body), headers=headers)
+            conn.request("POST", path, body=json.dumps(body), headers=headers)
             r = conn.getresponse()
             return r.status, json.loads(r.read() or b"{}")
         finally:
@@ -415,6 +437,25 @@ class TestOwnerQuestionsOnThePage(unittest.TestCase):
         withdrawn = self.store.ask_owner(topic="t1", sender="Hector", text="Other?")
         self.store.withdraw_owner_question(question_id=withdrawn["id"], by="Hector", reason="answered in chat")
         self.assertEqual(self.post({"id": withdrawn["id"], "choice": "yes"}, token)[0], 409)
+
+    def test_discuss_from_page_closes_and_wakes_asker(self) -> None:
+        self.dash.next_payload(0, 5.0)
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Discuss the release?",
+                                 options=["today", "tomorrow"])
+        snap = self.wait_for(lambda s: s["questions"])
+        token = snap["token"]
+        path = "/api/questions/discuss"
+        self.assertEqual(self.post({"id": q["id"]}, None, path=path)[0], 403)
+        self.assertEqual(self.post({"id": True}, token, path=path)[0], 400)
+        status, result = self.post({"id": q["id"]}, token, path=path)
+        self.assertEqual((status, result["state"]), (200, "discuss"))
+        [message] = self.store.read_messages([result["reply_id"]])
+        self.assertEqual((message["kind"], message["to"]), ("question", ["Hector"]))
+        self.assertIn("interactive discussion dialog", message["body"])
+        unread = self.store.unread(agent="Hector", topics=["t1"], session_id="h")
+        self.assertIn(message["id"], [m["id"] for m in unread["messages"]])
+        self.wait_for(lambda s: not s["questions"])
+        self.assertEqual(self.post({"id": q["id"]}, token, path=path)[0], 409)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_question_mail_is_not_unread_mail(self) -> None:
@@ -529,7 +570,7 @@ const card = eval(page.match(/^function questionCard\(.*?^}/ms)[0] + "\nquestion
 const all = n => [n, ...(n.kids || []).flatMap(k => typeof k === "object" ? all(k) : [])];
 const nodes = all(card), texts = nodes.map(n => n.attrs && n.attrs.text);
 // One button per option (answers and closes, with the text), the text field and a follow-up button.
-assert.deepEqual(nodes.filter(n => n.attrs.class === "qopt").map(n => n.attrs.text), ["yes", "no"]);
+assert.deepEqual(nodes.filter(n => n.attrs.class === "qopt").map(n => n.attrs.text), ["yes", "no", "Discuss"]);
 assert.ok(texts.includes("Send follow-up") && texts.includes("task #3") && texts.includes("60s") && texts.includes("#7"));
 assert.ok(texts.includes("waiting on Hector"));
 // The exchange as a short thread, oldest first, after the question.
