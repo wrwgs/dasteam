@@ -32,24 +32,36 @@ lift it. It is empirical and absolute (not relative to the typical), and the com
 it (`Fit.floor_gib`); a family's and the global fit carry none.
 
 Order-statistic bound. The t is a model for a command with few runs, where a tail has to be
-assumed. Once a command has enough runs, its own scores bound the next one with no tail assumption
+assumed. Once a command has enough runs, its own runs bound the next one with no tail assumption
 (the split-conformal bound): over the window of its fit (its last `W_CMD` scored runs), `n` runs,
-`r = ceil((1 - alpha) (n + 1))`, a censored score counted as `+inf` (its score is unknown above the
-kill), the bound `s_r` is the `r`-th smallest score, defined when `r` is at most the number of
-uncensored runs (`rank_bound`; `log1p` units in and out). If the command's scores are exchangeable,
-a next score is above `s_r` with a chance of at most `(n + 1 - r) / (n + 1) <= alpha`, for any
-distribution. At alpha 2 % that needs `n >= 49` and no censored run in the window, and at `n = 50`
-`s_r` is the largest score. The command's fit carries it (`Fit.rank_s`), else None (then the t
-applies); a family's and the global fit carry none. The floor stays under it: scores are not
-exchangeable when one command key covers programs the typical mis-scales.
+`r = ceil((1 - alpha) (n + 1))`, a censored run counted as `+inf` (its peak is unknown above the
+kill), the bound is the `r`-th smallest value, defined when `r` is at most the number of
+uncensored runs (`rank_bound`). If the command's runs are exchangeable, a next run is above it
+with a chance of at most `(n + 1 - r) / (n + 1) <= alpha`, for any distribution. At alpha 2 %
+that needs `n >= 49` and no censored run in the window, and at `n = 50` it is the largest value,
+passed with a chance of 1 / 51 = 1.96 %. The command's fit carries it for its peak sizes
+(`Fit.rank_size_gib`, GiB) and for its scores (`Fit.rank_s`, `log1p` units), defined together
+(the same `r` over the same runs), else None (then the t applies); a family's and the global fit
+carry none.
 
-Reservation. `bound = max(floor, expm1(log1p(typ) + max(0, s)))` with `s` the command's
-order-statistic bound where it is defined, else `s = loc + q * scale`, `q` the t quantile at
-`1 - alpha` (the smallest buffer at which the fitted model puts a run's chance of passing its
-reservation at `alpha`); at least the command's floor. Never below `typ`; the caller caps it at
-the shard's cap (a reservation beyond the cap protects nothing). A kill (censored score) moves the
-command's location and scale and its floor, not its typical value, and ends its order-statistic
-bound until it leaves the window.
+The reservation takes the bound of the sizes, not the bound of the scores scaled from the
+typical: that assumes `peak / typ` is one distribution across runs, and it is not for a key that
+mixes no-op runs and real builds (0.14 GiB and 5 to 7 GiB under one command): a real build
+planned at the no-ops' typical has a large score, and scaled from a larger typical it reserved
+10 to 24 GiB, while the sizes themselves bound the next run at the largest real build. The bound
+of the sizes is the predictive bound for the next exchangeable run whatever the typical; the
+typical still decides admission. Commands whose runs are not exchangeable pass it more often: a
+fixture sweep (one command over hundreds of fixtures, in order) passed it at 3 to 3.7 % in a
+replay of 15,102 starts; the remedy there is a finer command identity, not a larger bound.
+
+Reservation. Where the command's order-statistic bound is defined, `bound = max(typ, size_r)`,
+`size_r` its bound of the sizes: no scaling from the typical and no floor (the floor, the
+`floor(alpha * n) + 1`-th largest size, is never above it). Otherwise `bound = max(typ, floor,
+expm1(log1p(typ) + max(0, loc + q * scale)))`, `q` the t quantile at `1 - alpha` (the smallest
+buffer at which the fitted model puts a run's chance of passing its reservation at `alpha`). GiB
+in and out. The caller caps it at the shard's cap (a reservation beyond the cap protects nothing).
+A kill (censored score) moves the command's location and scale and its floor, not its typical
+value, and ends its order-statistic bound until it leaves the window.
 
 Cost, with n the scored runs a fit reads (`W_CMD`, `W_FAM`, `W_ALL` at most) and `ITERS` EM
 iterations: a fit is O(n * ITERS) (a censored score's E-step evaluates the t's survival function, a
@@ -58,12 +70,12 @@ global, each under the version of the runs it was made from: a command's fit is 
 after a run of its command or family was recorded or left the window (or the global fit was
 redone), that is once per run end, O(W_CMD * ITERS + W_FAM * ITERS); the command's floor with it,
 from the sizes the same scan reads, a sort of at most `W_CMD` values, O(W_CMD log W_CMD), and the
-order-statistic bound from the scores it reads, a sort of at most `W_CMD` values, O(W_CMD log
-W_CMD), both cached and invalidated with the fit (nothing per tick); the global fit once per
-`GLOBAL_EVERY` runs recorded, O(W_ALL * ITERS) plus its scan back to its `W_ALL`-th scored run
-(the whole window only while it holds fewer: in the hour after the schema change). A lookup with
-an unchanged version is O(1). Memory: one fit per command and family of the window; a command's
-fit holds two floats more (its floor and its order-statistic bound).
+order-statistic bounds of the scores and of the sizes it reads, a sort of at most `W_CMD` values
+each, O(W_CMD log W_CMD), all cached and invalidated with the fit (nothing per tick); the global
+fit once per `GLOBAL_EVERY` runs recorded, O(W_ALL * ITERS) plus its scan back to its `W_ALL`-th
+scored run (the whole window only while it holds fewer: in the hour after the schema change). A
+lookup with an unchanged version is O(1). Memory: one fit per command and family of the window; a command's
+fit holds three floats more (its floor and its two order-statistic bounds).
 
 Stdlib only.
 """
@@ -95,14 +107,16 @@ _ND = NormalDist()
 class Fit(NamedTuple):
     """A fitted score distribution: location and scale (`log1p` units) of the t (or normal), and
     the number of scored runs it was fitted on (the pseudo-runs not counted); for a command's own
-    fit, its floor (`floor_gib`, GiB) and its order-statistic bound (`rank_s`, `log1p` units; None
-    while its window has too few uncensored runs), else None."""
+    fit, its floor (`floor_gib`, GiB) and its order-statistic bounds of the scores (`rank_s`,
+    `log1p` units) and of the sizes (`rank_size_gib`, GiB), both None while its window has too few
+    uncensored runs; else None."""
 
     loc: float
     scale: float
     n: int
     floor_gib: float | None = None
     rank_s: float | None = None
+    rank_size_gib: float | None = None
 
 
 def score(peak_gib: float, typ_gib: float) -> float:
@@ -276,11 +290,12 @@ def floor_gib(sizes: Sequence[float], alpha: float) -> float | None:
 
 
 def rank_bound(uncensored: Sequence[float], n_censored: int, alpha: float) -> float | None:
-    """The order-statistic bound of a command's scores (module docstring, "Order-statistic bound"):
-    of its `n` scores, `uncensored` and `n_censored` censored ones counted as `+inf`, the `r`-th
-    smallest, `r = ceil((1 - alpha) (n + 1))`; None when `r` is above the number of uncensored
-    scores (too few runs, or a censored one among the top `n + 1 - r`). Cost: a sort of the
-    uncensored scores. (`(1 - alpha) (n + 1)` is ceiled with a guard of 1e-9, as `floor_gib`.)"""
+    """The order-statistic bound of a command's runs (module docstring, "Order-statistic bound"),
+    of their scores or of their sizes: of the `n` values, `uncensored` and `n_censored` censored
+    ones counted as `+inf`, the `r`-th smallest, `r = ceil((1 - alpha) (n + 1))`; None when `r` is
+    above the number of uncensored values (too few runs, or a censored one among the top
+    `n + 1 - r`). Cost: a sort of the uncensored values. (`(1 - alpha) (n + 1)` is ceiled with a
+    guard of 1e-9, as `floor_gib`.)"""
     r = math.ceil((1.0 - alpha) * (len(uncensored) + n_censored + 1) - 1e-9)
     if r > len(uncensored):
         return None
@@ -288,10 +303,13 @@ def rank_bound(uncensored: Sequence[float], n_censored: int, alpha: float) -> fl
 
 
 def reservation_gib(typ_gib: float, f: Fit, alpha: float, nu: float | None = NU) -> float:
-    """The reservation of a run planned at `typ_gib` under the fit `f`: the `1 - alpha` quantile of
-    its peak, by the fit's order-statistic bound where it has one, else by the t; at least the fit's
-    floor, never below `typ_gib`."""
-    q = f.rank_s if f.rank_s is not None else f.loc + t_quantile(1.0 - alpha, nu) * f.scale
+    """The reservation of a run planned at `typ_gib` under the fit `f` (module docstring,
+    "Reservation"): the fit's order-statistic bound of the sizes where it has one, else the
+    `1 - alpha` quantile of the peak under the t, at least the fit's floor; never below
+    `typ_gib`. The caller caps it at the shard's cap."""
+    if f.rank_size_gib is not None:
+        return max(float(typ_gib), f.rank_size_gib)
+    q = f.loc + t_quantile(1.0 - alpha, nu) * f.scale
     spread = math.expm1(math.log1p(max(0.0, float(typ_gib))) + max(0.0, q))
     return max(float(typ_gib), spread, f.floor_gib if f.floor_gib is not None else 0.0)
 
@@ -308,15 +326,16 @@ def _rid(r: Row) -> Any:
 
 
 def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
-           upto: Any = None) -> tuple[list[float], list[float], Any, list[float]]:
+           upto: Any = None) -> tuple[list[float], list[float], Any, list[float], list[float]]:
     """The scores of the last `limit` scored runs of `rows` (in the order recorded; with `upto`,
     of those up to that id): a run with a planned typical (`typ_gib`) that `valid` keeps;
-    (uncensored, censored, the id of the first one used, the sizes of the same runs in GiB: a
-    peak, or the size at the kill of a censored run). Reads the rows from the end until it has
-    `limit`."""
+    (uncensored, censored, the id of the first one used, the sizes in GiB of the uncensored runs
+    (their peaks) and of the censored ones (their sizes at the kill)). Reads the rows from the end
+    until it has `limit`."""
     unc: list[float] = []
     cen: list[float] = []
-    sizes: list[float] = []
+    unc_sizes: list[float] = []
+    cen_sizes: list[float] = []
     first = None
     for r in reversed(rows):
         typ = r.get("typ_gib")
@@ -324,12 +343,16 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
             continue
         size = float(r["anon_gib"])
         s = score(size, float(typ))
-        (cen if r.get("censored") else unc).append(s)
-        sizes.append(size)
+        if r.get("censored"):
+            cen.append(s)
+            cen_sizes.append(size)
+        else:
+            unc.append(s)
+            unc_sizes.append(size)
         first = _rid(r)
         if len(unc) + len(cen) >= limit:
             break
-    return unc, cen, first, sizes
+    return unc, cen, first, unc_sizes, cen_sizes
 
 
 def _version(rows: Sequence[Row] | None) -> tuple[Any, ...]:
@@ -373,7 +396,7 @@ class MemSpread:
         got = self._global
         if got is not None and got[0][0] == upto and (got[0][1] is None or _rid(rows[0]) <= got[0][1]):
             return got
-        unc, cen, first, _ = scored(rows, W_ALL, valid, upto)
+        unc, cen, first, _, _ = scored(rows, W_ALL, valid, upto)
         n = len(unc) + len(cen)
         self._global = got = ((upto, first, n), fit(unc, cen, None, nu=self.nu) if n >= GLOBAL_MIN else None)
         return got
@@ -386,7 +409,7 @@ class MemSpread:
         got = self._fam.get(key_family)
         if got is not None and got[0] == version:
             return got
-        unc, cen, _, _ = scored(rows or (), W_FAM, valid)
+        unc, cen, _, _, _ = scored(rows or (), W_FAM, valid)
         f = fit(unc, cen, g[1], nu=self.nu) if g[1] is not None and len(unc) + len(cen) >= FAM_MIN else g[1]
         self._fam[key_family] = got = (version, f)
         return got
@@ -394,18 +417,21 @@ class MemSpread:
     def command_fit(self, key_exact: str, rows: Sequence[Row] | None, fam: tuple[tuple[Any, ...], Fit | None],
                     valid: Callable[[Row], bool]) -> Fit | None:
         """The fit of a command: its scored runs shrunk to its family's fit `fam`, with the floor of
-        their sizes (`floor_gib`) and the order-statistic bound of their scores (`rank_s`); the
+        their sizes (`floor_gib`) and the order-statistic bounds of their scores (`rank_s`) and of
+        their sizes (`rank_size_gib`), defined together (the same `r` over the same runs); the
         family's without one."""
         version = (_version(rows), fam[0])
         got = self._cmd.get(key_exact)
         if got is not None and got[0] == version:
             return got[1]
-        unc, cen, _, sizes = scored(rows or (), W_CMD, valid)
+        unc, cen, _, unc_sizes, cen_sizes = scored(rows or (), W_CMD, valid)
         f = fam[1]
         if f is not None and (unc or cen):
             own = fit(unc, cen, f, nu=self.nu)
             assert own is not None  # a prior and scores: a fit
-            f = own._replace(floor_gib=floor_gib(sizes, self.alpha), rank_s=rank_bound(unc, len(cen), self.alpha))
+            f = own._replace(floor_gib=floor_gib(unc_sizes + cen_sizes, self.alpha),
+                             rank_s=rank_bound(unc, len(cen), self.alpha),
+                             rank_size_gib=rank_bound(unc_sizes, len(cen_sizes), self.alpha))
         self._cmd[key_exact] = (version, f)
         return f
 
