@@ -885,7 +885,8 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
             qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["testq"] = qcfg
-            shard = {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(0.6)"],
+            shard = {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c",
+                     "import os,pathlib,time; (pathlib.Path(os.environ['QUEUE_OUT'])/'outcome.json').write_text('{\"version\":1,\"work_done\":false}'); time.sleep(0.6)"],
                      "cores": 1, "expected_s": 1.0}
             m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
             store = LocalStore(cfg)
@@ -904,6 +905,7 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             finally:
                 disp._release_lock()
             [row] = store.load_shard_history(queue_name="testq")
+            self.assertEqual(row["work_done"], 0)  # runner receipt reached local dispatcher history
             self.assertIsNotNone(row["mean_gib"])
             self.assertLessEqual(row["mean_gib"], row["anon_gib"])
             [end] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"end"' in ln]

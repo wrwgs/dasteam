@@ -1,0 +1,77 @@
+"""A recipe's post-run outcome affects only memory histories when explicitly enabled."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from dasteam.config import QueueConfig, _merge_queue_cfg, load_config
+from dasteam.queue.runner import _read_work_outcome, run_attempt
+from dasteam.queue.scheduler import History, model_plan_estimate
+from dasteam.store.db import LocalStore
+
+
+def row(i, peak, work, *, exit_code=0, censored=False, wall=10):
+    return {'id':i,'recorded_at':float(i),'key_exact':'p|build','key_family':'p|build',
+            'anon_gib':peak,'typ_gib':peak,'mean_gib':peak/2,'mean_cores':i,
+            'wall_s':wall,'exit_code':exit_code,'censored':censored,'work_done':work}
+
+
+class TestBuildOutcomes(unittest.TestCase):
+    def test_outcome_reader_requires_exact_version_and_boolean(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'outcome.json'
+            self.assertEqual(_read_work_outcome(p),(None,None))
+            for value in ({'version':1,'work_done':False},{'version':1,'work_done':True}):
+                p.write_text(json.dumps(value));self.assertEqual(_read_work_outcome(p),(value['work_done'],None))
+            for value in ({'version':True,'work_done':False},{'version':2,'work_done':False},
+                          {'version':1,'work_done':0},{'version':1}):
+                p.write_text(json.dumps(value));self.assertIsNone(_read_work_outcome(p)[0]);self.assertIsNotNone(_read_work_outcome(p)[1])
+            p.write_text('{broken');self.assertIsNotNone(_read_work_outcome(p)[1])
+            p.write_text('x'*65537);self.assertIsNotNone(_read_work_outcome(p)[1])
+
+    def test_runner_clears_old_file_and_failed_run_cannot_report_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp);out=root/'out';out.mkdir()
+            for n,cmd in enumerate(([sys.executable,'-c','pass'],
+                    [sys.executable,'-c','import os,json,sys; open(os.path.join(os.environ["QUEUE_OUT"],"outcome.json"),"w").write(json.dumps({"version":1,"work_done":False})); sys.exit(1)'],
+                    [sys.executable,'-c','import os,json; open(os.path.join(os.environ["QUEUE_OUT"],"outcome.json"),"w").write(json.dumps({"version":1,"work_done":False}))'],
+                    [sys.executable,'-c','import os; open(os.path.join(os.environ["QUEUE_OUT"],"outcome.json"),"w").write("{bad")'])):
+                (out/'outcome.json').write_text('{"version":1,"work_done":false}')
+                spec={'token':str(n),'claim_path':str(root/f'claim{n}'),'receipt_path':str(root/f'receipt{n}'),
+                      'log_path':str(root/f'log{n}'),'cmd':cmd,'cwd':tmp,'cores':1,'unit':{},'env':{'QUEUE_OUT':str(out)}}
+                token=root/f'token{n}';token.write_text(json.dumps(spec));self.assertEqual(run_attempt(token),0)
+                receipt=json.loads((root/f'receipt{n}').read_text())
+                self.assertEqual(receipt['work_done'],False if n==2 else None)
+                self.assertEqual(receipt['exit_code'],1 if n==1 else 0)
+                if n==3:self.assertIn('invalid outcome.json',(root/f'log{n}').read_text())
+
+    def test_store_and_history_exclude_only_successful_reported_noops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home=Path(tmp);(home/'config.toml').write_text('')
+            store=LocalStore(load_config(home=home,allow_unsafe_fs=True))
+            try:
+                for done,exit_code,censored in ((False,0,False),(False,1,False),(False,0,True),(None,0,False),(True,0,False)):
+                    store.record_shard_history(queue_name='default',key_exact='p|build',key_family='p|build',
+                       anon_gib=1,mean_cores=1,wall_s=10,exit_code=exit_code,work_done=done,censored=censored)
+                rs=store.load_shard_history(queue_name='default')
+                self.assertEqual([r['work_done'] for r in rs],[0,None,None,None,1])
+            finally:store.close()
+        rows=[row(1,10,1,wall=100),row(2,0.1,0,wall=1),row(3,8,None,wall=20)]
+        off=History(rows,QueueConfig());on=History(rows,QueueConfig(exclude_noop_build_memory=True))
+        self.assertEqual(off.mem_profile_gib('p|build','p|build')[0],8)
+        self.assertEqual(on.mem_profile_gib('p|build','p|build')[0],9)
+        self.assertEqual(on.typical_s('p|build','p|build'),off.typical_s('p|build','p|build'))
+        self.assertEqual(on.mean_cores('p|build','p|build',1),off.mean_cores('p|build','p|build',1))
+        self.assertTrue(on._valid_memory_sample(row(4,8,0,exit_code=1,censored=True)))
+
+    def test_history_memory_keeps_model_cpu_and_duration(self):
+        spec={'key_exact':'p|build','key_family':'p|build','cores':1}
+        cfg=_merge_queue_cfg('default',{'memory_predictor':'history','exclude_noop_build_memory':True})
+        h=History([row(1,10,1),row(2,0.1,0),row(3,8,None)],cfg)
+        raw=(0.2,0.4,1.7,2.0,42,50,1,3)
+        result=model_plan_estimate(raw,raw,spec,h)
+        self.assertEqual((result.typical_gib,result.bound_gib),h.shard_mem_profile_gib(spec)[:2])
+        self.assertEqual((result.cores,result.expected_s),(1.7,42))
+        with self.assertRaises(ValueError):_merge_queue_cfg('default',{'memory_predictor':'bad'})
+        with self.assertRaises(ValueError):_merge_queue_cfg('default',{'exclude_noop_build_memory':'yes'})

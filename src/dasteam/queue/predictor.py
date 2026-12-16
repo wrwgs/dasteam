@@ -141,8 +141,15 @@ class ModelPredictor:
         out = []
         for q, r in zip(shards, rows):
             need = ShardNeed(*calibrated(r, margins))
-            reserved = self.history.shard_reservation_gib(dict(q.spec), max(0.25, need.peak_gib))
-            out.append(need if reserved is None else dataclasses.replace(need, peak_hi_gib=reserved))
+            if self.history.cfg.memory_predictor == "history":
+                spec = dict(q.spec)
+                typical, bound, _ = self.history.shard_mem_profile_gib(spec)
+                mean = self.history.mem_mean_gib(self.history.memory_key(spec), spec["key_family"])
+                out.append(dataclasses.replace(need, mem_gib=mean if mean is not None else typical,
+                                               mem_hi_gib=bound, peak_gib=typical, peak_hi_gib=bound))
+            else:
+                reserved = self.history.shard_reservation_gib(dict(q.spec), max(0.25, need.peak_gib))
+                out.append(need if reserved is None else dataclasses.replace(need, peak_hi_gib=reserved))
         return out
 
     def roll(self, spec: Mapping[str, Any], tokens: Sequence[str], machine: str,

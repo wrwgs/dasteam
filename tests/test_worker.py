@@ -588,6 +588,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                     "-c",
                                     "import os, pathlib, time; "
                                     "time.sleep(0.3); "  # long enough for the runner to sample it
+                                    "(pathlib.Path(os.environ['QUEUE_OUT']) / 'outcome.json').write_text('{\"version\":1,\"work_done\":false}'); "
                                     "p = pathlib.Path(os.environ['QUEUE_OUT']) / 'artifact.txt'; "
                                     "p.write_text('from:' + os.environ.get('QUEUE_WORKER', '')); "
                                     "print('ran on', os.environ.get('QUEUE_WORKER'))",
@@ -682,6 +683,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     # History was recorded for the remote shard too
                     hist_rows = store1.load_shard_history(queue_name="default")
                     self.assertGreaterEqual(len(hist_rows), 2)
+                    remote_key = manifest["shards"][1]["key_exact"]
+                    self.assertEqual([r["work_done"] for r in hist_rows if r["key_exact"] == remote_key], [0])
                     # The remote shard's resource series reached the dispatcher's series log
                     runs = [json.loads(ln) for ln in disp.series_log.path.read_text(encoding="utf-8").splitlines()]
                     [remote_run] = [r for r in runs if r["shard"] == "task1"]

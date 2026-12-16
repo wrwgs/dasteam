@@ -128,6 +128,9 @@ class QueueConfig:
     # (the learned model's weights file, the default applying while it has no valid weights).
     # The scheduler does not consult it yet.
     predictor: str = "default"
+    # Keep CPU and duration on the selected predictor while choosing memory independently.
+    memory_predictor: str = "model"  # model, or history-only
+    exclude_noop_build_memory: bool = False
     # Weights written longer ago than this are stale: the default applies until the trainer
     # writes new ones.
     predictor_max_age_s: float = 86400.0
@@ -408,6 +411,14 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor = str(raw["predictor"]).strip()
         if qc.predictor not in PREDICTORS:
             raise ValueError(f"queues.{name}.predictor must be one of {', '.join(PREDICTORS)}, not {raw['predictor']!r}")
+    if "exclude_noop_build_memory" in raw:
+        if not isinstance(raw["exclude_noop_build_memory"], bool):
+            raise ValueError(f"queues.{name}.exclude_noop_build_memory must be a boolean")
+        qc.exclude_noop_build_memory = raw["exclude_noop_build_memory"]
+    if "memory_predictor" in raw:
+        qc.memory_predictor = str(raw["memory_predictor"]).strip()
+        if qc.memory_predictor not in ("model", "history"):
+            raise ValueError(f"queues.{name}.memory_predictor must be model or history")
     if "predictor_max_age_s" in raw:
         qc.predictor_max_age_s = float(raw["predictor_max_age_s"])
     if "train_hosts" in raw:
