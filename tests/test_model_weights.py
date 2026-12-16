@@ -16,6 +16,7 @@ from dasteam.queue.model_weights import (
 )
 from dasteam.queue.predictor import DefaultPredictor, ModelPredictor, PredictorSwitch, ShardQuery, default_estimate
 from dasteam.queue.scheduler import History
+from dasteam.queue import workload_model
 
 NOW = 1_000_000.0
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
@@ -138,7 +139,7 @@ class TestWeightsFile(unittest.TestCase):
             (lambda: self._corrupt(8, struct.pack("<I", 2)), "unknown format version 2"),  # before the peak output
             (lambda: self._corrupt(8, struct.pack("<I", 3)), "unknown format version 3"),  # before the default's input
             (lambda: self._corrupt(8, struct.pack("<I", 4)), "unknown format version 4"),  # before the input size
-            (lambda: self._corrupt(48, struct.pack("<I", 4)), "unknown flags 0x4"),
+            (lambda: self._corrupt(48, struct.pack("<I", 2)), "unknown flags 0x2"),
             (lambda: self._corrupt(0, b"XXXXXXXX"), "not a weights file"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:-4]), "does not fit"),
             (lambda: self.path.write_bytes(self.path.read_bytes()[:60]), "short file"),
@@ -289,14 +290,53 @@ class TestModelPredictorSwitch(unittest.TestCase):
         self.assertEqual(len(self.logged), 5)
         self.assertIn("default applies (weights invalid: bad checksum)", self.sw.status(NOW + 3603))
 
+    def test_workload_default_and_raw_roll_ignore_divergent_legacy_histories(self) -> None:
+        left = {"key_exact": "route|cmd /first/output", "key_family": "route",
+                "key_workload": "workload:v1:ordered", "profile": "route",
+                "workload": {"items": ["fixture"]}, "cores": 1, "expected_s": 30}
+        right = {**left, "key_exact": "route|cmd /second/output"}
+        history_rows = [{"key_exact": spec["key_exact"], "key_family": "route",
+                         "key_workload": spec["key_workload"], "anon_gib": memory,
+                         "mean_cores": cores, "wall_s": duration, "exit_code": 0}
+                        for spec, memory, cores, duration in ((left, 2, 1, 12), (right, 18, 7, 220))]
+        hist = History(history_rows, QueueConfig(workload_model_collect=True, max_shard_mem_cap_gib=4))
+        self.assertNotEqual(default_estimate(hist, left), default_estimate(hist, right))
+        self.assertNotEqual(hist.mem_cap_gib(left["key_exact"], "route"),
+                            hist.mem_cap_gib(right["key_exact"], "route"))
+        dims = replace(TINY, workload_v2=True)
+        write_weights(self.path, dims, _params(dims, 9), written_at=NOW, steps=1)
+        weights = ModelWeights(self.path)
+        self.addCleanup(weights.close)
+        model = ModelPredictor(weights, hist, self.sw.calibrator, NOW)
+
+        def inputs(spec):
+            return (workload_model.identity(spec)["tokens"], spec["profile"],
+                    default_estimate(hist, workload_model.default_spec(spec)), None)
+
+        self.assertEqual(inputs(left), inputs(right))
+        self.assertEqual(inputs(left)[2], (10.0, 22.5, 4.0, 116.0))
+        self.assertEqual(model.roll(left, inputs(left)[0], "worker", [("neighbour",)], inputs(left)[2]),
+                         model.roll(right, inputs(right)[0], "worker", [("neighbour",)], inputs(right)[2]))
+        self.assertEqual(hist.shard_estimate(left), (12, 1))
+        self.assertEqual(hist.shard_estimate(right), (220, 7))
+        self.assertEqual(hist.memory_key(left), left["key_exact"])
+        self.assertEqual(hist.workload_view().memory_key(left), left["key_workload"])
+        filler = {**history_rows[0], "key_exact": "filler", "key_workload": None, "typ_gib": 1}
+        fitted = History([{**row, "typ_gib": 1} for row in history_rows] + [filler] * 60, hist.cfg)
+        self.assertEqual(default_estimate(fitted, workload_model.default_spec(left)),
+                         default_estimate(fitted, workload_model.default_spec(right)))
+        self.assertEqual(fitted.workload_view().shard_reservation_gib(left, 1), 4)
+        self.assertGreater(fitted.workload_view().shard_reservation_gib(right, 1), 4)
+
+
     def test_workload_weights_are_incompatible_in_both_directions(self) -> None:
-        workload = PredictorSwitch(self.sw.cfg, self.path, self.logged.append, workload_v1=True)
+        workload = PredictorSwitch(self.sw.cfg, self.path, self.logged.append, workload_v2=True)
         self.addCleanup(workload.close)
         write_weights(self.path, TINY, _params(TINY, 9), written_at=NOW, steps=1)
         self.assertIsInstance(self.sw.predictor(self.hist, NOW), ModelPredictor)
         self.assertIsInstance(workload.predictor(self.hist, NOW), DefaultPredictor)
-        self.assertIn("expected workload-v1 feature schema", self.logged[-1])
-        dims = replace(TINY, workload_v1=True)
+        self.assertIn("expected workload-v2 feature schema", self.logged[-1])
+        dims = replace(TINY, workload_v2=True)
         write_weights(self.path, dims, _params(dims, 10), written_at=NOW, steps=2)
         self.assertIsInstance(workload.predictor(self.hist, NOW), ModelPredictor)
         self.assertIsInstance(self.sw.predictor(self.hist, NOW), DefaultPredictor)

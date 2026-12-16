@@ -72,7 +72,7 @@ class TestTrainer(unittest.TestCase):
 
     def test_workload_quantities_and_neighbours_match_python_and_torch(self) -> None:
         torch.manual_seed(9)
-        model = ShardModel(Dims(workload_v1=True))
+        model = ShardModel(Dims(workload_v2=True))
         write_weights(self.path, model.dims, model.params(), written_at=NOW, steps=1)
         weights = ModelWeights(self.path)
         self.addCleanup(weights.close)

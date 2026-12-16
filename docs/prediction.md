@@ -115,34 +115,50 @@ commands, build keys, and legacy log fields use their existing inputs. Untagged
 shards stay on the legacy path. The earlier `workload_reservation_shadow` comparison
 runs only while `workload_identity` is off.
 
-With the model selected, tagged shards use a separate workload-v1 predictor for
+With the model selected, tagged shards use a separate workload-v2 predictor for
 memory. Its input includes the digest, item tokens, named category tokens,
 and named quantity embeddings scaled by `log(1 + quantity)`.
 The recipe defines the units for each name. A supplied zero gets a token and an
 omitted quantity contributes none. The model still receives the declared profile,
-existing measured input size, worker and neighbour context, and historical
-default estimate. Commands and output destinations are absent from the tagged
+existing measured input size and worker and neighbour context. All four
+default inputs use the workload digest with existing family and global
+fallbacks. That includes the history-derived cap used in the model's upper
+default input. Admission and containment continue to use the legacy shard
+cap. Commands and output destinations are absent from the tagged
 shard's own feature list. Untagged neighbours use a namespaced legacy token list.
 
-An opt-in queue records a versioned `workload_model` entry with each tagged
-start. To train the workload model, use `queue train-init --workload-model`
+Set `workload_model_collect = true` while leaving `workload_identity = false`
+to collect evidence before the rollout. It uses the same profile allowlist.
+Admission, placement, and the estimates frozen at each start remain on the
+legacy path. After the legacy planner selects starts, the collector records
+their canonical training inputs and any prospective workload estimate beside
+the chosen legacy estimate. An optional prediction failure leaves the start
+and its available training inputs intact. Collection scores available
+workload weights for calibration even when legacy shadow logging is off.
+
+Both collection and rollout record a versioned `workload_model` entry with
+each eligible start. To train the workload model, use `queue train-init --workload-model`
 after recording representative runs. The trainer requires a matching versioned
-start for each training series. It writes weights under `<state>/workload-v1/`.
+start for each training series. It writes weights under `<state>/workload-v2/`.
 Both `train-init` and `train-serve` select the original model by default.
-`queue train-serve --workload-model` follows the separate workload-v1 run store.
+`queue train-serve --workload-model` follows the separate workload-v2 run store.
 The feature flag embedded in each weights file protects against opening a legacy
-file in the workload-v1 path or the reverse. A tagged training record that
+file in the workload-v2 path or the reverse. A tagged training record that
 exceeds the online ring's slot size remains available via the logs for
 `train-init --workload-model`. The dispatcher records a `workload_training_drop`
 event with the attempt and reason. Separate shadow
-scores under `<logs>/workload-v1/` calibrate the new weights when
+scores under `<logs>/workload-v2/` calibrate the new weights when
 `predictor_shadow` is enabled. A tagged shard uses its workload-aware history
-estimate until valid workload-v1 weights and sufficient calibration are available.
+estimate until valid workload-v2 weights and sufficient calibration are available.
 CPU and duration still use the legacy predictor. An old weights file belongs only
-in the legacy location.
+in the legacy location. Workload-v1 draft weights and calibration used
+legacy-derived default inputs. Version 2 uses fresh checkpoints and its
+own training and calibration paths.
 
 To roll back, set `workload_identity = false` and restart the dispatcher. New
-starts select the legacy model and memory keys. Running attempts retain the
+starts select the legacy model and memory keys. Leave collection on if
+more evidence is needed. To stop collecting, also set
+`workload_model_collect = false`. Running attempts retain the
 estimate recorded at their start. Both history keys remain available for later
 use, and no database rewrite or legacy weight reset is needed.
 
@@ -218,6 +234,7 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | `predictor_per_machine` | false | A model vector per machine |
 | `predictor_shadow` | false | Log model and default predictions beside outcomes |
 | `workload_identity` | false | Use tagged workload memory history and the versioned workload predictor |
+| `workload_model_collect` | false | Collect versioned workload training and prospective estimates while leaving legacy planning in force when workload identity is off |
 | `workload_identity_profiles` | `[]` | Allowlisted profiles for workload identity. An empty list allows every tagged profile |
 | `workload_reservation_shadow` | false | Compare legacy and workload-keyed memory reservations for model-planned starts |
 | `train_hosts` | `[]` | Hosts where `dasteam_ctrl` runs the trainer |

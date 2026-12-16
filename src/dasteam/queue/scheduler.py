@@ -33,6 +33,7 @@ Core invariants:
 from __future__ import annotations
 
 import functools
+import copy
 import math
 import re
 import statistics
@@ -115,8 +116,17 @@ class History:
             self._by_family.setdefault(r["key_family"], []).append(r)
 
     def _exact_keys(self, row: dict[str, Any]) -> tuple[str, ...]:
-        workload = row.get("key_workload") if self.cfg.workload_identity else None
+        workload = row.get("key_workload") if (self.cfg.workload_identity or self.cfg.workload_model_collect) else None
         return (row["key_exact"], workload) if workload else (row["key_exact"],)
+
+    def workload_view(self) -> History:
+        """Share the current rows and fits while selecting workload memory keys for comparisons."""
+        if self.cfg.workload_identity:
+            return self
+        view = copy.copy(self)
+        view.cfg = copy.copy(self.cfg)
+        view.cfg.workload_identity = True
+        return view
 
     def memory_key(self, spec: dict[str, Any]) -> str:
         if self.cfg.workload_enabled(spec.get("profile")):

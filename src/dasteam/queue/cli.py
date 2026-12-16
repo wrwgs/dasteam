@@ -876,7 +876,7 @@ def build_parser() -> StrictQueueParser:
     ppr.add_argument("--machines", action="store_true", help="the accuracy for each machine too")
     ppr.add_argument("--details", action="store_true", help="the exact figures, for developers")
     pts = sub.add_parser("train-serve", help="run the queue's model trainer (needs the extra dasteam[train])")
-    pts.add_argument("--workload-model", action="store_true", help="train on the separate workload-v1 run store")
+    pts.add_argument("--workload-model", action="store_true", help="train on the separate workload-v2 run store")
     pts.add_argument("--interval", type=float, default=10.0, help="seconds between looks for finished runs")
     pti = sub.add_parser("train-init", help="train the queue's model afresh on its logs and write the weights "
                                             "(needs the extra dasteam[train]; refused while train-serve runs)")
@@ -885,7 +885,7 @@ def build_parser() -> StrictQueueParser:
     pti.add_argument("--shuffle", type=int, default=4096, help="runs held to shuffle the order (default: 4096)")
     pti.add_argument("--lr", type=float, default=1e-3, help="Adam's learning rate (default: 0.001)")
     pti.add_argument("--workload-model", action="store_true",
-                     help="train the separate workload-v1 model from versioned tagged start records")
+                     help="train the separate workload-v2 model from versioned tagged start records")
     pti.add_argument("--include-unmatched", action="store_true",
                      help="also learn from runs that started before the event log (with no neighbours)")
     pte = sub.add_parser("train-eval", help="score a training setting on the most recent runs of the queue's logs, "
@@ -1441,7 +1441,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if args.workload_model:
                     home.mkdir(parents=True, exist_ok=True)
                 return run_train_serve(home, config.logs_dir / namespace, qcfg, interval_s=args.interval,
-                                       workload_v1=args.workload_model)
+                                       workload_v2=args.workload_model)
             if args.cmd == "train-eval":
                 return run_train_eval(
                     Path(args.logs) if args.logs else config.logs_dir, queue_name, config.queue_local_name, qcfg,

@@ -136,6 +136,7 @@ class QueueConfig:
     # records how it was trained; a file trained the other way is invalid (the default applies).
     predictor_per_machine: bool = False
     workload_identity: bool = False  # separate tagged exact memory history and predictor
+    workload_model_collect: bool = False
     workload_identity_profiles: list[str] = field(default_factory=list)
     # Shadow logging: with valid weights, the dispatcher also asks the model about each shard it
     # starts and logs the prediction next to the default's and the outcome when the shard ends
@@ -173,6 +174,10 @@ class QueueConfig:
     def workload_enabled(self, profile: str | None) -> bool:
         """Whether this profile can use its admitted workload identity."""
         return self.workload_identity and (
+            not self.workload_identity_profiles or profile in self.workload_identity_profiles)
+
+    def workload_collects(self, profile: str | None) -> bool:
+        return (self.workload_identity or self.workload_model_collect) and (
             not self.workload_identity_profiles or profile in self.workload_identity_profiles)
 
     def room_threshold_core_h(self) -> float:
@@ -420,6 +425,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.train_replay must be a number of runs >= 0 (0: no replay)")
     if "workload_identity" in raw:
         qc.workload_identity = _bool(name, "workload_identity", raw["workload_identity"])
+    if "workload_model_collect" in raw:
+        qc.workload_model_collect = _bool(name, "workload_model_collect", raw["workload_model_collect"])
     if "workload_identity_profiles" in raw:
         profiles = raw["workload_identity_profiles"]
         if not isinstance(profiles, list) or any(not isinstance(profile, str) or not profile for profile in profiles):

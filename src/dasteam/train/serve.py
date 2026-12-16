@@ -289,7 +289,7 @@ class StoreFollower:
             self._reader = None
 
 
-def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s: float = 10.0, workload_v1: bool = False) -> int:
+def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s: float = 10.0, workload_v2: bool = False) -> int:
     """`queue train-serve`: under the queue's lock, train on the runs as they finish and write the
     weights file. A trainer starting afresh learns from every stored run first; one resuming
     from its weights follows the runs that finish from now on. Stops on SIGTERM or SIGINT."""
@@ -299,7 +299,7 @@ def run_train_serve(home: Path, logs_dir: Path, qcfg: QueueConfig, *, interval_s
             limit_resources(qcfg)
             wpath = weights_path(home, queue_name)
             trainer = Trainer(wpath, per_machine=qcfg.predictor_per_machine, exclude=qcfg.train_exclude,
-                              workload_v1=workload_v1)
+                              workload_v2=workload_v2)
             pool = None
             if qcfg.train_replay > 0:
                 pool = ReplayPool(lambda r: trainer.trains_on(r) and bool(r.mem_gib) and bool(r.cpu_cores),

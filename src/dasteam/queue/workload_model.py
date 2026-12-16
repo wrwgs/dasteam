@@ -6,8 +6,8 @@ import math
 from typing import Any, Iterator, Mapping, Sequence
 
 
-VERSION = 1
-NAMESPACE = "workload-v1"
+VERSION = 2
+NAMESPACE = "workload-v2"
 
 
 def identity(spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -22,6 +22,14 @@ def identity(spec: Mapping[str, Any]) -> dict[str, Any]:
         tokens.append(_token("quantity-value", [key, math.log1p(value)]))
     return {"version": VERSION, "tokens": tokens,
             "key_exact": f"profile:{spec['profile']}|{spec['key_workload']}"}
+
+
+def default_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Select canonical history for every model input, including the reservation's input cap.
+
+    Admission and the effective kill cap use the original spec.
+    """
+    return {**spec, "key_exact": spec["key_workload"], "key_workload": None}
 
 
 def _token(kind: str, value: Any) -> str:

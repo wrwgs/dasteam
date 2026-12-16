@@ -180,7 +180,7 @@ class PredictorSwitch:
     weights_path: Path
     log: Callable[[str], None]
     calibrator: Calibrator = field(default_factory=Calibrator)
-    workload_v1: bool = False
+    workload_v2: bool = False
     _reason: str | None = field(default=None, init=False)
     _stamp: tuple[int, int, int] | None = field(default=None, init=False)
     _weights: ModelWeights | None = field(default=None, init=False)
@@ -285,8 +285,8 @@ class PredictorSwitch:
                 self._stamp, self._invalid = None, f"unreadable: {e}"
         if self._weights is None:
             return None, f"weights invalid: {self._invalid}"
-        if self._weights.dims.workload_v1 != self.workload_v1:
-            expected = "workload-v1" if self.workload_v1 else "legacy"
+        if self._weights.dims.workload_v2 != self.workload_v2:
+            expected = "workload-v2" if self.workload_v2 else "legacy"
             return None, f"weights invalid: expected {expected} feature schema"
         if self._weights.dims.per_machine != self.cfg.predictor_per_machine:
             return None, (f"weights invalid: trained {_kind(self._weights.dims.per_machine)}, "

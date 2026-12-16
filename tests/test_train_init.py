@@ -153,7 +153,7 @@ class TestTrainInit(unittest.TestCase):
         self.assertFalse(weights_path(self.home, "qm").exists())
         weights = ModelWeights(weights_path(self.home / NAMESPACE, "qm"))
         self.addCleanup(weights.close)
-        self.assertTrue(weights.dims.workload_v1)
+        self.assertTrue(weights.dims.workload_v2)
         self.assertEqual(weights.steps, 4)
 
     def test_the_logs_give_the_newest_start_before_the_first_record(self) -> None:
