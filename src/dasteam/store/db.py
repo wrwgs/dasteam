@@ -59,7 +59,7 @@ ASSIGNED_WIP_STATES = ("assigned", "acked", "in_progress")
 # Owner questions (`ask_owner`): their states (the open ones: waiting on the owner or on the agent),
 # and the bounds of their options.
 OPEN_QUESTION_STATES = ("waiting_owner", "waiting_agent")
-OWNER_QUESTION_STATES = (*OPEN_QUESTION_STATES, "answered", "withdrawn")
+OWNER_QUESTION_STATES = (*OPEN_QUESTION_STATES, "answered", "withdrawn", "discuss")
 OWNER_QUESTION_MAX_OPTIONS = 8
 OWNER_QUESTION_OPTION_LEN = 40
 
@@ -453,7 +453,7 @@ CREATE INDEX IF NOT EXISTS idx_room_waiters_waiting ON queue_room_waiters(queue_
 -- named by `[web] as`): asker, team, text, task and time are that message's, stored once. Its
 -- exchange is the messages that reply to it (`reply_to`): the owner's follow-ups and the agent's
 -- replies, then the answer (`decision`) or the withdrawal that closed it (`reply_id`); each holds
--- its own text. `state`: waiting_owner, waiting_agent (both open), answered, withdrawn; the chosen
+-- its own text. `state`: waiting_owner, waiting_agent (both open), answered, withdrawn, discuss; the chosen
 -- option is `choice`. Readers select by state, and few questions are open at a time.
 CREATE TABLE IF NOT EXISTS owner_questions (
     message_id  INTEGER PRIMARY KEY REFERENCES messages(id),
@@ -3573,6 +3573,31 @@ class LocalStore:
         )
         return self._owner_question(question_id)
 
+    def discuss_owner_question(self, *, question_id: int, by: str, text: str = "") -> dict[str, Any]:
+        """Close the dashboard question and ask its original asker to discuss it in its CLI.
+
+        The notification is durable and is committed in the same transaction as the close.
+        A departed sub-agent or retired member is represented by a parent or manager.
+        """
+        q = self._owner_question(question_id)
+        by_disp = self._check_owner(q, by, "discusses")
+        note = (text or "").strip()
+        self._send(
+            topic=q["topic"], sender=by_disp, to_list=self._discussion_route(q), cc_list=[],
+            broadcast=False, kind="question", subject=f"Discuss question #{question_id} in your CLI",
+            body=(f"The owner chose Discuss for question #{question_id} from {q['asker']}. "
+                  f"Read the original with `msg read {question_id}` and the exchange with `msg thread {question_id}`. "
+                  "Present the question and its options to the owner in your CLI's interactive discussion dialog. "
+                  "The dashboard question is closed; do not post it again. "
+                  f"Options: {json.dumps(q['options'], ensure_ascii=False)}."
+                  + (f"\n\nOwner's note:\n{note}" if note else "")),
+            priority="normal", reply_to=question_id, task_id=None, job_id=None, status=None,
+            session_id=None, attachments=None, create_topic=False,
+            question_change={"id": question_id, "state": "discuss", "closes": True,
+                             "choice": None, "by": by_disp},
+        )
+        return self._owner_question(question_id)
+
     def reply_owner_question(
         self, *, question_id: int, by: str, text: str, session_id: str | None = None
     ) -> dict[str, Any]:
@@ -3630,6 +3655,19 @@ class LocalStore:
         if by_key != q["asker_key"] and not q["asker_key"].startswith(by_key + "."):
             raise UsageError(f"only {q['asker']} or its parent {what} question #{q['id']}")
         return by_disp
+
+    def _discussion_route(self, q: dict[str, Any]) -> list[tuple[str, str]]:
+        """Choose one CLI: keep a restarting member; replace an ended agent."""
+        key, _ = validate_agent(q["asker"])
+        states = {r["agent"]: r for r in self.agent_states()}
+        state = states.get(key, {}).get("state")
+        if state == "active" or ("." not in key and state in (None, "retired")):
+            return [validate_agent(q["asker"])]
+        routed = self.route_recipients(topic=q["topic"], agents=[q["asker"]])["to"]
+        # Prefer a live stand-in, avoiding two simultaneous discussions.
+        standins = [name for name in routed if validate_agent(name)[0] != key]
+        live = [name for name in standins if states.get(validate_agent(name)[0], {}).get("state") == "active"]
+        return [validate_agent((live or standins or [q["asker"]])[0])]
 
     def _asker_route(self, q: dict[str, Any]) -> list[tuple[str, str]]:
         """Who receives the owner's mail to the asker of `q` now (`route_recipients`)."""

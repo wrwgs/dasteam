@@ -78,11 +78,12 @@ An architect or manager asks the owner (`[web] as`) for a decision only the owne
 msg ask-owner "Ship the API change this week?" --options yes,no,later --task 12
 ```
 
-The question is a message of kind `owner_question` in the asker's team; its state (`owner_questions`: waiting on the owner or on the agent, answered, withdrawn) moves in the same transaction as each message of its exchange.
+The question is a message of kind `owner_question` in the asker's team; its state (`owner_questions`: waiting on the owner or on the agent, answered, withdrawn, or sent for discussion) moves in the same transaction as each message of its exchange.
 
 - The page shows the open questions in a **Questions for you** panel above the sections, with a badge counting those waiting on you and a popup when one is new or replied to.
 - **Answer** with one of its options (default yes and no) and optional text: the asker gets a `decision` mail (a sub-agent that is gone: its parent) and the question closes.
 - **Ask back** with text alone: the asker gets a `question` mail and the question waits on the agent, which answers with `msg ask-owner --reply <id> "..."`; then it waits on you again.
+- **Discuss** closes the dashboard question and sends its original asker an actionable message to present the question and options in its CLI's interactive discussion. If that session is unavailable, the message remains in its mailbox until it returns.
 - The asker (or its parent) may withdraw it (`msg ask-owner --withdraw <id> "answered in chat"`). `msg ask-owner --list` shows the open ones.
 - The question text is at most `inline_body_limit` (4 KB) and never cut: details go in a file it names.
 
