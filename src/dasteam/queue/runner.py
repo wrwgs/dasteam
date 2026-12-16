@@ -155,6 +155,7 @@ def run_gate(argv: list[str]) -> int:
         print(f"dasteam thp: cannot disable transparent huge pages: {thp_err}", flush=True)
 
     tree = spec.get("tree")
+    source_tree = None
     if tree:
         # A shard of a job placed on this worker runs in its per-job copy of the workspace. Until
         # a shard of the job has finished in it, a shard syncs it or reuses it (inside the attempt,
@@ -175,6 +176,7 @@ def run_gate(argv: list[str]) -> int:
                       f"(snapshot {rec.get('snapshot')}, expected {want})", flush=True)
                 return TREE_UNUSABLE_EXIT
             how = "used"
+        source_tree = mirror.source_tree_id(rec.get("source_tree"))
         print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
 
     cwd = spec.get("cwd") or os.getcwd()
@@ -188,6 +190,9 @@ def run_gate(argv: list[str]) -> int:
         env["QUEUE_WHO"] = str(spec["who"])
     for k, v in (spec.get("env") or {}).items():
         env[str(k)] = str(v)
+    env.pop(mirror.SOURCE_TREE_ENV, None)
+    if source_tree is not None:
+        env[mirror.SOURCE_TREE_ENV] = source_tree
     os.execvpe(cmd[0], cmd, env)
     return 127  # unreachable
 
