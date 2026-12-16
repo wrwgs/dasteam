@@ -42,7 +42,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 35
+SCHEMA_VERSION = 36
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -168,7 +168,10 @@ CREATE TABLE IF NOT EXISTS shard_history (
     typ_gib     REAL,
     censored    INTEGER,
     key_workload TEXT,
-    work_done INTEGER
+    work_done INTEGER,
+    private_peak_v1_gib REAL,
+    mapped_peak_v1_gib REAL,
+    private_source_v1 TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_history_exact ON shard_history(queue_name, key_exact, recorded_at);
 CREATE INDEX IF NOT EXISTS idx_history_family ON shard_history(queue_name, key_family, recorded_at);
@@ -713,7 +716,8 @@ class LocalStore:
         both null for older rows (`queue/mem_spread.py` scores only the runs with a planned typical);
         version 33 adds the `owner_questions` table and its index on state (created by the schema
         script); version 34 adds nullable `shard_history.key_workload` for tagged attempts;
-        version 35 adds nullable `shard_history.work_done` for reported outcomes.
+        version 35 adds nullable `shard_history.work_done` for reported outcomes; version 36
+        adds private and mapped v1 peak fields without changing older measurements.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -798,6 +802,10 @@ class LocalStore:
                 conn.execute("ALTER TABLE shard_history ADD COLUMN key_workload TEXT")
             if "work_done" not in hcols:  # version 35
                 conn.execute("ALTER TABLE shard_history ADD COLUMN work_done INTEGER")
+            if "private_peak_v1_gib" not in hcols:  # version 36
+                conn.execute("ALTER TABLE shard_history ADD COLUMN private_peak_v1_gib REAL")
+                conn.execute("ALTER TABLE shard_history ADD COLUMN mapped_peak_v1_gib REAL")
+                conn.execute("ALTER TABLE shard_history ADD COLUMN private_source_v1 TEXT")
             hookcols = {r[1] for r in conn.execute("PRAGMA table_info(stop_hook_state)").fetchall()}
             if "gave_up_ids" not in hookcols:  # version 23
                 conn.execute("ALTER TABLE stop_hook_state ADD COLUMN gave_up_ids TEXT")
@@ -4701,6 +4709,7 @@ class LocalStore:
         censored: bool = False,
         key_workload: str | None = None,
         work_done: bool | None = None,
+        memory_v1: dict[str, Any] | None = None,
     ) -> None:
         """One run of a shard: its peak (`anon_gib`; for a run ended by a memory path, `censored`,
         its size at the kill), the typical peak admission planned it with (`typ_gib`; None when
@@ -4711,13 +4720,15 @@ class LocalStore:
                 """
                 INSERT INTO shard_history(
                     queue_name, key_exact, key_family, anon_gib, mean_cores, wall_s, exit_code, recorded_at,
-                    mean_gib, typ_gib, censored, key_workload, work_done
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    mean_gib, typ_gib, censored, key_workload, work_done, private_peak_v1_gib, mapped_peak_v1_gib, private_source_v1
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts,
                  None if mean_gib is None else float(mean_gib), None if typ_gib is None else float(typ_gib),
                  1 if censored else 0, key_workload,
-                 int(work_done) if type(work_done) is bool and exit_code == 0 and not censored else None),
+                 int(work_done) if type(work_done) is bool and exit_code == 0 and not censored else None,
+                 (memory_v1 or {}).get("private_peak_gib"), (memory_v1 or {}).get("mapped_peak_gib"),
+                 (memory_v1 or {}).get("source")),
             )
 
     def load_shard_history(

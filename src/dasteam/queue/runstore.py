@@ -107,6 +107,8 @@ def encode(rec: RunRecord) -> bytes:
         "input_files": rec.input_files, "input_bytes": rec.input_bytes, "input_unknown": rec.input_unknown,
         "default": None if rec.default is None else list(rec.default),
     }
+    if rec.memory_v1 is not None:
+        obj["memory_v1"] = rec.memory_v1
     if rec.workload_context is not None:
         obj["workload_context"] = rec.workload_context
     return zlib.compress(json.dumps(obj, separators=(",", ":")).encode("utf-8"), 6)
@@ -123,7 +125,7 @@ def decode(payload: bytes) -> RunRecord:
         input_files=obj.get("input_files"), input_bytes=obj.get("input_bytes"),  # likewise
         input_unknown=obj.get("input_unknown"),
         default=_default(obj.get("default")),  # absent in records stored before
-        workload_context=obj.get("workload_context"),
+        workload_context=obj.get("workload_context"), memory_v1=obj.get("memory_v1"),
     )
 
 

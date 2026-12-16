@@ -996,8 +996,10 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertEqual(
                 set(run) - {"nfs_meta_ops_s", "nfs_meta_exec_ms"},  # present only on a host with NFS traffic
                 {"t", "job", "shard", "attempt", "worker", "who", "key_exact", "key_family", "kind", "cores",
-                 "wall_s", "exit", "state", "peak_gib", "mean_gib", "peak_at_s", "started_at", "series", "tokens"},
+                 "wall_s", "exit", "state", "peak_gib", "mean_gib", "peak_at_s", "started_at", "series", "tokens",
+                 "memory_v1"},
             )
+            self.assertIsNotNone(run["memory_v1"]["private_peak_gib"])
             self.assertEqual((run["state"], run["tokens"]), ("done", normalize_cmd_tokens(shard["cmd"])))
             [start] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"start"' in ln]
             self.assertEqual(start["tokens"], run["tokens"])
@@ -1005,6 +1007,7 @@ class TestRunSeriesLog(unittest.TestCase):
             self.assertIsNone(disp.run_store)  # closed with the dispatcher's lock
             with RunStoreReader(runs_path(cfg.home, "testq")) as rd:
                 [stored] = list(rd)
+            self.assertEqual(stored.memory_v1, run["memory_v1"])
             self.assertEqual((stored.key_exact, stored.machine, stored.status, list(stored.tokens), stored.neighbours),
                              (m["shards"][0]["key_exact"], cfg.queue_local_name, "done", run["tokens"], ()))
             self.assertEqual(list(stored.mem_gib), run["series"]["mem_gib"])

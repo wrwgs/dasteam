@@ -688,6 +688,8 @@ class Dispatcher:
         fields.update(self._workload_fields(spec))
         if type(rec.get("work_done")) is bool and rc == 0:
             fields["work_done"] = rec["work_done"]
+        if isinstance(rec.get("memory_v1"), dict):
+            fields["memory_v1"] = rec["memory_v1"]
         line = self.series_log.run(
             now, job=job["id"], shard=sh["shard_id"], attempt=attempt, worker=worker, who=job["who"],
             kind=spec.get("kind"), cores=spec["cores"],
@@ -1599,7 +1601,7 @@ class Dispatcher:
                             worker_preempted.add(wname)
                             preempted_keys.add(key)
                             self._record_shard_history(spec, now,
-                                anon_gib=peak_gib,
+                                anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
                                 mean_cores=mean_cores,
                                 wall_s=wall_s,
                                 exit_code=MEMORY_KILL_EXIT,
@@ -1628,7 +1630,7 @@ class Dispatcher:
                             continue
 
                         self._record_shard_history(spec, now,
-                            anon_gib=peak_gib, work_done=rec.get("work_done"),
+                            anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
                             mean_gib=rec.get("mean_gib"),
                             mean_cores=mean_cores,
                             wall_s=wall_s,
@@ -1915,7 +1917,7 @@ class Dispatcher:
                         preempted_keys.add(key)
                         # A run ended by a memory path is recorded censored (its peak a lower bound), also below its bound
                         self._record_shard_history(spec, now,
-                            anon_gib=peak_gib,
+                            anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
                             mean_cores=mean_cores,
                             wall_s=wall_s,
                             exit_code=MEMORY_KILL_EXIT,
@@ -1946,7 +1948,7 @@ class Dispatcher:
 
                     # Record history (even on memory kill so bound adjusts immediately)
                     self._record_shard_history(spec, now,
-                        anon_gib=peak_gib, work_done=rec.get("work_done"),
+                        anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
                         mean_gib=rec.get("mean_gib"),
                         mean_cores=mean_cores,
                         wall_s=wall_s,
@@ -2819,6 +2821,9 @@ class Dispatcher:
                 "cpu_budget": round(float(wstate.get("cpu_budget") or 0.0), 2),
                 "mem_avail_gib": wstate.get("mem_avail_gib"),
                 "avail_room_gib": wstate.get("avail_room_gib"),
+                "queue_working_set_v1_gib": wstate.get("queue_working_set_v1_gib"),
+                "queue_priv_gib": wstate.get("queue_priv_gib"),
+                "mapped_v1_by_tree": wstate.get("mapped_v1_by_tree"),
                 "accepts": wstate.get("accepts") or ["task"],
                 "containment": wstate.get("containment"),
                 "backpressure": wstate.get("backpressure"),

@@ -92,6 +92,10 @@ class ContainmentBackend:
         """Current private memory of all this queue's shards from cgroup accounting, or None."""
         return None
 
+    def queue_working_set_gib(self) -> float | None:
+        """Actual queue working set, including resident mapped pages, or None if unavailable."""
+        return None
+
     def queue_mem_pressure(self) -> dict[str, float] | None:
         """Cgroup v2 memory PSI (`some10`, `full10` percentages), or None where unavailable."""
         return None
@@ -265,6 +269,12 @@ class CgroupV2Backend(ContainmentBackend):
     def queue_mem_priv_gib(self) -> float | None:
         try:
             return _private_gib(self.root)
+        except (OSError, ValueError):
+            return None
+
+    def queue_working_set_gib(self) -> float | None:
+        try:
+            return _working_set_gib(self.root)
         except (OSError, ValueError):
             return None
 

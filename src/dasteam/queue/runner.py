@@ -20,7 +20,7 @@ from ..platform.containment import (
     backend_for_unit,
     disable_transparent_hugepages,
 )
-from ..platform.metrics import NfsSampler, nfs_meta_overall, ru_maxrss_gib
+from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
 from . import mirror
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
@@ -278,6 +278,9 @@ def run_attempt(token_path: str | Path) -> int:
         os.close(w_pipe)
 
     peak_gib = 0.0
+    mapped_peak_gib = 0.0
+    mapped_complete = True
+    mapped_sampled = False
     peak_at_s: float | None = None  # when the sampled peak was reached
     mem_gib_s = 0.0  # memory held, integrated over the run
     last_sample = start_mono
@@ -295,6 +298,12 @@ def run_attempt(token_path: str | Path) -> int:
             if st.mem_gib > peak_gib:
                 peak_gib = st.mem_gib
                 peak_at_s = time.monotonic() - start_mono
+            if st.pids:
+                mapped, complete = mapped_file_sample(st.pids)
+                mapped_complete = mapped_complete and complete
+                if mapped is not None:
+                    mapped_sampled = True
+                    mapped_peak_gib = max(mapped_peak_gib, mapped)
             sampled = time.monotonic()
             mem_gib_s += st.mem_gib * (sampled - last_sample)
             last_sample = sampled
@@ -314,9 +323,15 @@ def run_attempt(token_path: str | Path) -> int:
             time.sleep(0.25)
     finally:
         wall_s = max(0.01, time.monotonic() - start_mono)
+        private_peak_gib = peak_gib
+        rss_available = False
         try:
             ru = resource.getrusage(resource.RUSAGE_CHILDREN)
             ru_gib = ru_maxrss_gib(ru.ru_maxrss)
+            rss_available = True
+            # If mapped memory is unavailable, count all RSS as private: it is conservative.
+            private_peak_gib = max(private_peak_gib, ru_gib - mapped_peak_gib
+                                   if mapped_sampled and mapped_complete else ru_gib)
             if ru_gib > peak_gib:
                 peak_gib = ru_gib
             ru_cpu = float(ru.ru_utime + ru.ru_stime)
@@ -351,6 +366,10 @@ def run_attempt(token_path: str | Path) -> int:
             "oom_killed": oom_killed,
             "wall_s": round(wall_s, 3),
             "peak_gib": round(peak_gib, 4),
+            "memory_v1": {"private_peak_gib": round(private_peak_gib, 4),
+                          "mapped_peak_gib": round(mapped_peak_gib, 4) if mapped_sampled and mapped_complete else None,
+                          "source": ("sampled_only" if not rss_available else
+                                     "rss_adjusted" if mapped_sampled and mapped_complete else "rss_conservative")},
             # averaged over the sampled time; a run too short for a sample has none
             "mean_gib": round(min(peak_gib, mem_gib_s / sampled_s), 4) if sampled_s > 0 else None,
             "peak_at_s": None if peak_at_s is None else round(peak_at_s, 2),

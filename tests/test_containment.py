@@ -151,6 +151,7 @@ class TestContainment(unittest.TestCase):
         (qdir / "memory.events").write_text("high 10\nmax 2\n")
         (qdir / "cpu.stat").write_text("usage_usec 100\nthrottled_usec 2500000\n")
         self.assertEqual(backend.queue_mem_room_gib(), 23.0)  # 48 - (20 anon + 5 file_mapped)
+        self.assertEqual(backend.queue_working_set_gib(), 25.0)
         self.assertEqual(backend.queue_reclaim_stats(), {"pgscan_direct": 12345, "refault_file": 6789, "high": 10, "max": 2})
         self.assertEqual(backend.queue_cpu_throttled_s(), 2.5)
         backend.set_mem_limit(None)
