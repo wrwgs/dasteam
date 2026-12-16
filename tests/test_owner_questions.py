@@ -224,11 +224,41 @@ class TestOwnerQuestionStore(unittest.TestCase):
         self.assertEqual((message["kind"], message["to"], message["reply_to"]),
                          ("question", ["Hector.sub"], q["id"]))
         self.assertIn(f"msg read {q['id']}", message["body"])
+        self.assertIn(f"msg thread {q['id']}", message["body"])
         self.assertIn('["first", "second"]', message["body"])
         with self.assertRaises(Conflict):
             self.store.discuss_owner_question(question_id=q["id"], by="Wolf")
         with self.assertRaises(Conflict):
             self.store.answer_owner_question(question_id=q["id"], by="Wolf", choice="first")
+
+    def test_discuss_routes_one_recipient_for_departed_askers(self) -> None:
+        for asker, session, done, expected in (
+            ("Hector", None, None, "Hector"),
+            ("Hector", "h", None, "Hector"),
+            ("Hector.sub", "hs", "[DONE] finished", "Hector"),
+            ("Hector", "h2", "[DONE] finished", "Priam"),
+        ):
+            with self.subTest(asker=asker, done=done):
+                q = self.store.ask_owner(topic="t1", sender=asker, text="Which approach?")
+                if session:
+                    self.store.leave_session(session_id=session, done_status=done)
+                result = self.store.discuss_owner_question(question_id=q["id"], by="Wolf", text="Please consider B")
+                [message] = self.store.read_messages([result["reply_id"]])
+                self.assertEqual(message["to"], [expected])
+                self.assertIn("Please consider B", message["body"])
+                self.assertIn(asker, message["body"])
+                if session == "h" and done is None:
+                    self.store.join_session(session_id="h2", agent="Hector", topics=["t1"])
+                elif session == "h2":
+                    break
+
+    def test_discuss_long_note_keeps_instructions_and_offloads_full_text(self) -> None:
+        q = self.store.ask_owner(topic="t1", sender="Hector", text="Which?")
+        result = self.store.discuss_owner_question(question_id=q["id"], by="Wolf", text="z" * 10000)
+        [message] = self.store.read_messages([result["reply_id"]])
+        self.assertIn("interactive discussion dialog", message["body"])
+        self.assertIn("full text saved to artifact", message["body"])
+        self.assertIn("z" * 10000, Path(message["artifacts"][0]["resolved_path"]).read_text())
 
     def test_over_the_daemon(self) -> None:
         srv, _ = start_daemon(self.cfg, host="127.0.0.1", port=0)
@@ -447,11 +477,15 @@ class TestOwnerQuestionsOnThePage(unittest.TestCase):
         path = "/api/questions/discuss"
         self.assertEqual(self.post({"id": q["id"]}, None, path=path)[0], 403)
         self.assertEqual(self.post({"id": True}, token, path=path)[0], 400)
-        status, result = self.post({"id": q["id"]}, token, path=path)
+        self.assertEqual(self.post({"id": q["id"], "text": 123}, token, path=path)[0], 400)
+        self.assertEqual(self.post({"id": q["id"], "text": "x" * (SEND_MAX + 1)}, token, path=path)[0], 400)
+        self.assertEqual(self.store.owner_questions()[0]["state"], "waiting_owner")
+        status, result = self.post({"id": q["id"], "text": "Please consider tomorrow"}, token, path=path)
         self.assertEqual((status, result["state"]), (200, "discuss"))
         [message] = self.store.read_messages([result["reply_id"]])
         self.assertEqual((message["kind"], message["to"]), ("question", ["Hector"]))
         self.assertIn("interactive discussion dialog", message["body"])
+        self.assertIn("Please consider tomorrow", message["body"])
         unread = self.store.unread(agent="Hector", topics=["t1"], session_id="h")
         self.assertIn(message["id"], [m["id"] for m in unread["messages"]])
         self.wait_for(lambda s: not s["questions"])
@@ -530,6 +564,29 @@ assert.equal(byId.mailbadge.textContent, "1");  // the plain message only
             self.assertEqual([x["id"] for x in ev["questions"]], [q["id"]])
         finally:
             conn.close()
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_discuss_sends_draft_and_keeps_it_on_failure(self) -> None:
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const quest = {state: new Map(), drafts: new Map([[7, "A note"]])};
+const snap = {token: "token"}, memo = {};
+const render = () => {};
+let sent, ok = false;
+const fetch = async (_, req) => { sent = JSON.parse(req.body); return {ok, status: 500, json: async () => ({})}; };
+eval(page.match(/^async function discussQuestion\(.*?^}/ms)[0] + "\nglobalThis.discussQuestion = discussQuestion;");
+(async () => {
+  await discussQuestion(7);
+  assert.deepEqual(sent, {id: 7, text: "A note"});
+  assert.equal(quest.drafts.get(7), "A note");
+  ok = true;
+  await discussQuestion(7);
+  assert.equal(quest.drafts.has(7), false);
+  assert.equal(quest.state.get(7).done, true);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_page_groups_and_popup(self) -> None:

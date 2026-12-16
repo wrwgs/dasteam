@@ -340,12 +340,14 @@ class Dashboard:
         sent = result["reply_id"] or (result["thread"][-1]["id"] if result["thread"] else None)
         return {**{k: result[k] for k in ("id", "state", "choice", "reply_id", "topic", "asker")}, "sent": sent}
 
-    def discuss_question(self, *, question_id: int) -> dict[str, Any]:
+    def discuss_question(self, *, question_id: int, text: str = "") -> dict[str, Any]:
         """Move an owner question to the original asker's CLI for discussion."""
         owner = self.ui["as"]
         if not owner:
             raise UsageError('discussing is off: set [web] as = "<your name>" in config.toml')
-        result = self.store.discuss_owner_question(question_id=question_id, by=owner)
+        if len(text.encode()) > SEND_MAX:
+            raise UsageError(f"message too long (at most {SEND_MAX // 1024} KiB)")
+        result = self.store.discuss_owner_question(question_id=question_id, by=owner, text=text)
         self.wake.set()
         return {k: result[k] for k in ("id", "state", "reply_id", "topic", "asker")}
 
@@ -579,7 +581,10 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     qid = req.get("id")
                     if type(qid) is not int or not 0 < qid < 2**63:
                         raise UsageError("invalid question ID")
-                    self._json(dash.discuss_question(question_id=qid))
+                    text = req.get("text")
+                    if not isinstance(text, (str, type(None))):
+                        raise UsageError("text is a string")
+                    self._json(dash.discuss_question(question_id=qid, text=text or ""))
                     return
                 if path in ("/api/jobs/prio", "/api/jobs/cancel"):
                     job_id = req.get("id")
