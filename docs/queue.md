@@ -73,7 +73,10 @@ and the mapped expectation come from the same level only: the command's own runs
 include an `rss_adjusted` mapped figure, otherwise its family when the family has one and at
 least three non-censored private peaks. The bound is that typical under the same spread rule
 as the combined reservation: the command shrunk to its family, the family to the global
-private fit, at the same exceedance target. The order statistic applies only once the
+private fit, at the same exceedance target. A run's score compares its private peak with the
+private typical that level would have planned from earlier private peaks (the last twenty,
+the same median, 0.25 GiB floor and rounding), not with the stored combined `typ_gib`. A run
+with no such prior typical is not scored. The order statistic applies only once the
 command's own window defines one. A level with no private spread fit, a global private
 distribution on its own, a level with no adjusted mapped figure, or a `cwd` that is not
 inside a checkout keeps today's combined reservation and adds no tree charge. The checkout is the working tree the shard's `cwd` belongs to
@@ -87,6 +90,14 @@ mapped figure, and a level still needs its own adjusted figure to qualify.
 When the predictor is the model, cores and expected seconds stay the model's; its memory
 numbers, which were fitted to combined peaks, are replaced only for a qualifying shard. A
 shard that does not qualify keeps the model's memory.
+
+Every start records `private_shadow` on its `start` event whether or not admission uses it:
+`typical_gib`, `bound_gib`, `source`, `checkout` and `mapped_gib` of the private profile,
+beside `actual_bound_gib` and `actual_src` of the reservation the start used. `status` is
+`reserved` when the level qualifies and the `cwd` is inside a checkout, and `unavailable`
+when either is missing (those fields are then null). A failure of the shadow is `error`
+and does not stop the start. Admission stays on the combined reservation while the flag
+is off.
 
 The charge for a checkout is its largest expected mapped size minus the largest size resident
 in one of its shards, and at least zero. It is added linearly beside `committed_mem_gib`,

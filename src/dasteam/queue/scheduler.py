@@ -37,6 +37,7 @@ import copy
 import math
 import re
 import statistics
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -166,7 +167,10 @@ class History:
         self.rows = list(rows or [])
         self.cfg = cfg if cfg is not None else QueueConfig()
         self.spread = MemSpread(self.cfg.mem_exceed_target)
-        self.private_spread = MemSpread(self.cfg.mem_exceed_target, peak="private_peak_v1_gib")
+        self._private_typ: dict[int, float | None] | None = None
+        self.private_spread = MemSpread(
+            self.cfg.mem_exceed_target, peak="private_peak_v1_gib",
+            typical=self._planned_private_typical)
         self._checkout_cache: dict[str, str | None] = {}
         self._has_adjusted: bool | None = None
         self._peaks: dict[str, tuple[tuple[Any, ...], float]] = {}  # key_exact -> (version, `mem_peak_gib`)
@@ -188,6 +192,12 @@ class History:
         view = copy.copy(self)
         view.cfg = copy.copy(self.cfg)
         view.cfg.workload_identity = True
+        # The private spread's scores depend on the identity this cfg selects, so the view
+        # does not share that fit cache. The combined spread does not, and stays shared.
+        view._private_typ = None
+        view.private_spread = MemSpread(
+            view.cfg.mem_exceed_target, peak="private_peak_v1_gib",
+            typical=view._planned_private_typical)
         return view
 
     def memory_key(self, spec: dict[str, Any]) -> str:
@@ -238,6 +248,7 @@ class History:
             self.spread.forget(gone_keys, dropped_families)
             self.private_spread.forget(gone_keys, dropped_families)
             self._has_adjusted = None
+            self._private_typ = None
             for k in gone_keys:
                 self._peaks.pop(k, None)
         for r in new_rows:
@@ -249,6 +260,7 @@ class History:
             self._by_family.setdefault(r["key_family"], []).append(r)
         if new_rows:
             self._has_adjusted = None
+            self._private_typ = None
         return True
 
     def inputs_version(self, key_exact: str, key_family: str) -> tuple[Any, ...]:
@@ -475,6 +487,60 @@ class History:
             return False
         return True
 
+    def _reconstruct_private_typicals(self) -> dict[int, float | None]:
+        """The private typical admission would have planned for each row, from earlier rows only.
+
+        The same rule as `shard_private_profile`: the memory key's own last 20 non-censored
+        private peaks when that key already has an adjusted mapped figure, else the family's
+        when it has one and at least three such peaks, else none (the row is not scored).
+        The median is floored at 0.25 GiB and rounded to 3 decimals, as the planned typical is.
+        The windows are the rows `_by_exact` and `_by_family` hold, so a row filed under both
+        an exact key and a workload key updates both. `typ_gib` is left alone: it is the
+        combined reservation's planned typical."""
+        exact_peaks: dict[str, deque[float]] = {}
+        exact_mapped: dict[str, bool] = {}
+        fam_peaks: dict[str, deque[float]] = {}
+        fam_mapped: dict[str, bool] = {}
+        out: dict[int, float | None] = {}
+        for r in self.rows:
+            key = self.memory_key(r)
+            fam = r["key_family"]
+            ep = exact_peaks.get(key)
+            if exact_mapped.get(key) and ep:
+                typical: float | None = max(0.25, round(float(statistics.median(ep)), 3))
+            else:
+                fp = fam_peaks.get(fam)
+                if fam_mapped.get(fam) and fp is not None and len(fp) >= 3:
+                    typical = max(0.25, round(float(statistics.median(fp)), 3))
+                else:
+                    typical = None
+            out[id(r)] = typical
+            if not self._valid_memory_sample(r):
+                continue
+            peak = None if self._censored(r) else self._private_peak(r)
+            mapped = self._adjusted_mapped(r) is not None
+            if peak is None and not mapped:
+                continue
+            for k in self._exact_keys(r):
+                if peak is not None:
+                    exact_peaks.setdefault(k, deque(maxlen=20)).append(peak)
+                if mapped:
+                    exact_mapped[k] = True
+            if peak is not None:
+                fam_peaks.setdefault(fam, deque(maxlen=20)).append(peak)
+            if mapped:
+                fam_mapped[fam] = True
+        return out
+
+    def _planned_private_typical(self, row: dict[str, Any]) -> float | None:
+        """The private typical reconstructed for `row` (`MemSpread`'s score baseline).
+
+        Built once per history change (`advance` clears it). A row with no prior typical
+        returns None and is not scored."""
+        if self._private_typ is None:
+            self._private_typ = self._reconstruct_private_typicals()
+        return self._private_typ.get(id(row))
+
     def _private_spread(self, key_exact: str, key_family: str) -> Fit | None:
         """The private-peak spread, the same chain as `mem_spread`: the command shrunk to its
         family, the family to the global private fit. None while that global fit has too few
@@ -505,15 +571,24 @@ class History:
         """`(typical, upper, source, mapped)` when private admission can reserve this shard,
         else None (keep today's combined reservation and add no tree charge).
 
+        Off unless `private_memory_admission` is set. The profile itself is
+        `private_admission_profile`, which a start records even then."""
+        if not self.cfg.private_memory_admission:
+            return None
+        return self.private_admission_profile(spec)
+
+    def private_admission_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
+        """`(typical, upper, source, mapped)` for `spec`, whether or not admission uses it.
+
         The private typical and the mapped expectation come from the same level: the command's
         own runs when those include an adjusted mapped figure, else its family's when the family
         has one and at least three private peaks. The upper bound is that typical under the
         private spread (`_private_spread`): the same exceedance target as the combined
         reservation, with the order statistic only once the command's own window defines one.
-        No private spread fit, and the shard keeps the combined reservation. A global private
+        Each past run is scored against the private typical that rule would have planned from
+        earlier peaks, not against the stored combined `typ_gib`.
+        No private spread fit, and the profile is None. A global private
         distribution does not by itself qualify a shard."""
-        if not self.cfg.private_memory_admission:
-            return None
         key = self.memory_key(spec)
         exact = self._level_private(self._by_exact.get(key, []))
         if exact is not None:
@@ -534,6 +609,31 @@ class History:
         cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
         reserved = max(typical, min(self.private_spread.reservation_gib(typical, fit), cap))
         return typical, max(typical, round(reserved, 3)), source, mapped
+
+    def private_shadow(self, spec: dict[str, Any], actual_bound_gib: float,
+                       actual_src: str | None) -> dict[str, Any]:
+        """The private reservation a start would have used, beside the one it did use.
+
+        Recorded on every start while `private_memory_admission` is off, so a replay can see
+        the decision admission did not apply. `status` is `reserved` when the level qualifies
+        and `cwd` is inside a checkout; otherwise `unavailable`. A missing profile leaves the
+        private numbers None; a missing checkout leaves `checkout` None. The flag does not
+        change this."""
+        profile = self.private_admission_profile(spec)
+        checkout = checkout_root(spec.get("cwd"), self._checkout_cache)
+        typical = bound = source = mapped = None
+        if profile is not None:
+            typical, bound, source, mapped = profile
+        return {
+            "status": "reserved" if profile is not None and checkout is not None else "unavailable",
+            "typical_gib": typical,
+            "bound_gib": bound,
+            "source": source,
+            "checkout": checkout,
+            "mapped_gib": mapped,
+            "actual_bound_gib": actual_bound_gib,
+            "actual_src": actual_src,
+        }
 
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
         """Median wall time of the last successful runs of this command, else of its family

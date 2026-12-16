@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import os
+import random
 import statistics
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ from unittest import mock
 
 from dasteam.config import QueueConfig
 from dasteam.queue.dispatcher import _live_mapped_resident
+from dasteam.queue.mem_spread import MemSpread
 from dasteam.queue.scheduler import (
     Accounts,
     CandidateShard,
@@ -34,8 +37,8 @@ from dasteam.queue.scheduler import (
 def _stamp(rows: list[dict]) -> list[dict]:
     """Float `recorded_at` and no integer id, so the global fit counts every scored row.
 
-    A missing `typ_gib` becomes that row's private peak: the planned typical the spread scores
-    against."""
+    A missing `typ_gib` becomes that row's private peak. The combined spread still scores
+    against `typ_gib`; the private spread reconstructs its own typical and does not read it."""
     for i, row in enumerate(rows):
         row["recorded_at"] = float(i) + 1.0
         if row.get("typ_gib") is None and row.get("private_peak_v1_gib") is not None:
@@ -43,8 +46,11 @@ def _stamp(rows: list[dict]) -> list[dict]:
     return rows
 
 
-def _prior(n: int = 50) -> list[dict]:
-    """Other commands' adjusted rows: a private spread prior, not this command's level."""
+def _prior(n: int = 60) -> list[dict]:
+    """Other commands' adjusted rows: a private spread prior, not this command's level.
+
+    The first rows of a level have no prior private typical and are not scored, so the
+    prior is longer than the global fit's minimum."""
     return [
         _row(f"other|{i}", "other|f", anon=1.0, private=1.0, mapped=1.0, source="rss_adjusted")
         for i in range(n)
@@ -100,6 +106,29 @@ def _job(jid: str, cwd: str, *, key: str = "k|child") -> dict:
 
 def _spec(cwd: str | None, *, key: str = "k|child") -> dict:
     return {"key_exact": key, "key_family": "k|f", "cwd": cwd, "cores": 1, "expected_s": 30.0}
+
+
+def _varied_family(n: int = 80, seed: int = 0) -> list[dict]:
+    """One sibling command's private peaks, lognormal, each planned at a combined typical of 30 GiB.
+
+    The child `k|child` has no rows, so its reservation is the family fit: no floor and no
+    order statistic. Scoring those peaks against 30 GiB makes every score negative."""
+    rng = random.Random(seed)
+    rows = []
+    for i in range(n):
+        peak = round(math.exp(rng.gauss(0.0, 0.55)), 3)
+        row = _row("k|sib", "k|f", anon=40.0, private=peak, mapped=1.0, source="rss_adjusted")
+        row["typ_gib"] = 30.0
+        row["recorded_at"] = float(i) + 1.0
+        rows.append(row)
+    return rows
+
+
+def _empirical_floor(sizes: list[float], alpha: float) -> float:
+    """The smallest size at most `floor(alpha * n)` of `sizes` exceed (the spread's floor)."""
+    n = len(sizes)
+    k = math.floor(alpha * n + 1e-9)
+    return float(sorted(sizes)[n - 1 - k])
 
 
 class MappedCharge(unittest.TestCase):
@@ -350,6 +379,99 @@ class PrivateProfile(unittest.TestCase):
             self.assertEqual(est.bound_gib, self._spread_upper(hist, spec, [1.0] * 10))
             self.assertEqual(est.mapped_gib, 3.0)
             self.assertEqual((est.cores, est.expected_s), (2.0, 40.0))
+
+    def test_constant_private_peaks_reserve_the_typical(self) -> None:
+        rows = _stamp([
+            {
+                **_row("k|child", "k|f", anon=4.0, private=1.0, mapped=1.0, source="rss_adjusted"),
+                "typ_gib": 20.0,
+            }
+            for _ in range(60)
+        ])
+        hist = History(rows, QueueConfig(private_memory_admission=True))
+        profile = hist.shard_private_profile(_spec(None))
+        self.assertIsNotNone(profile)
+        assert profile is not None
+        typical, upper, source, _mapped = profile
+        self.assertEqual(source[:5], "exact")
+        self.assertEqual(typical, 1.0)
+        self.assertEqual(upper, 1.0)
+
+    def test_family_spread_covers_the_empirical_private_quantile(self) -> None:
+        rows = _varied_family()
+        hist = History(rows, QueueConfig(private_memory_admission=True))
+        profile = hist.shard_private_profile(_spec(None))
+        self.assertIsNotNone(profile)
+        assert profile is not None
+        typical, upper, source, _mapped = profile
+        self.assertEqual(source[:6], "family")
+        fit = hist._private_spread("k|child", "k|f")
+        self.assertIsNotNone(fit)
+        assert fit is not None
+        self.assertIsNone(fit.floor_gib)
+        self.assertIsNone(fit.rank_size_gib)
+        scored = [float(r["private_peak_v1_gib"]) for r in rows
+                  if hist._planned_private_typical(r) is not None]
+        empirical = _empirical_floor(scored, hist.cfg.mem_exceed_target)
+        self.assertGreater(empirical, typical)
+        self.assertGreaterEqual(upper, empirical)
+
+    def test_combined_typical_scoring_reserves_the_median(self) -> None:
+        """The old score, private peak against the stored combined typical, has no positive tail.
+
+        The family fit carries no floor, so that score reserves the median. The reconstructed
+        private typical does not."""
+        rows = _varied_family()
+        hist = History(rows, QueueConfig(private_memory_admission=True))
+        profile = hist.shard_private_profile(_spec(None))
+        assert profile is not None
+        typical, upper, _source, _mapped = profile
+        old = MemSpread(hist.cfg.mem_exceed_target, peak="private_peak_v1_gib")
+        global_fit = old.global_fit(hist.rows, hist._private_scored)
+        family = old.family_fit("k|f", hist._by_family["k|f"], global_fit, hist._private_scored)
+        fit = old.command_fit("k|child", None, family, hist._private_scored)
+        assert fit is not None
+        old_bound = old.reservation_gib(typical, fit)
+        self.assertAlmostEqual(old_bound, typical)
+        self.assertGreater(upper, old_bound)
+
+    def test_shadow_records_the_private_profile_while_the_flag_is_off(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".git").mkdir()
+            rows = _stamp(_prior() + self._adjusted())
+            off = History(rows, QueueConfig())
+            on = History(rows, QueueConfig(private_memory_admission=True))
+            spec = _spec(tmp)
+            self.assertIsNone(off.shard_private_profile(spec))
+            shadow = off.private_shadow(spec, 4.0, "model")
+            profile = on.shard_private_profile(spec)
+            self.assertIsNotNone(profile)
+            assert profile is not None
+            self.assertEqual(shadow["status"], "reserved")
+            self.assertEqual(
+                (shadow["typical_gib"], shadow["bound_gib"], shadow["source"], shadow["mapped_gib"]),
+                profile)
+            self.assertEqual(shadow["checkout"], os.path.realpath(tmp))
+            self.assertEqual((shadow["actual_bound_gib"], shadow["actual_src"]), (4.0, "model"))
+
+    def test_shadow_without_a_checkout_names_the_profile_and_stays_unavailable(self) -> None:
+        hist = History(_stamp(_prior() + self._adjusted()), QueueConfig())
+        shadow = hist.private_shadow(_spec("/no/such/checkout"), 4.0, "model")
+        self.assertEqual(shadow["status"], "unavailable")
+        self.assertIsNotNone(shadow["typical_gib"])
+        self.assertIsNone(shadow["checkout"])
+
+    def test_shadow_is_unavailable_without_a_private_profile(self) -> None:
+        rows = _stamp([
+            _row("k|child", "k|f", anon=4.0, private=peak, mapped=3.0, source="rss_adjusted")
+            for peak in (1.0, 2.0, 8.0)
+        ])
+        hist = History(rows, QueueConfig())
+        shadow = hist.private_shadow(_spec("/tmp"), 4.0, "history")
+        self.assertEqual(shadow["status"], "unavailable")
+        self.assertIsNone(shadow["typical_gib"])
+        self.assertIsNone(shadow["bound_gib"])
+        self.assertIsNone(shadow["mapped_gib"])
 
 
 class PrivateAdmission(unittest.TestCase):

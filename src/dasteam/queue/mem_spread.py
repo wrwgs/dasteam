@@ -3,8 +3,12 @@ with, and the reservation that a run passes with a chance of `alpha`.
 
 Score. A run's score is `s = log1p(peak) - log1p(typ)` (GiB in, `log1p` units out), `typ` the
 typical peak admission planned the run with (`shard_history.typ_gib`, from whichever predictor
-planned it). A run ended by a memory path (a kernel OOM, the per-shard cap, a floor, thrash or PSI
-eviction, a preemption: `shard_history.censored`) is right-censored: its peak was at least its size
+planned it). The private spread does not use that field: `typ_gib` is the combined reservation's
+typical, and a private peak is an order smaller, so the score would be negative and the fitted
+quantile would fall away. It passes the private typical that level would have planned, reconstructed
+from earlier private peaks. A run ended by a memory path (a kernel OOM, the per-shard cap, a floor,
+thrash or PSI eviction, a preemption: `shard_history.censored`) is right-censored: its peak was at
+least its size
 at the kill, `s >= s_kill`. Runs recorded without a planned typical (before the schema had one) are
 not scored.
 
@@ -327,20 +331,25 @@ def _rid(r: Row) -> Any:
 
 
 def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
-           upto: Any = None, *, peak: str = "anon_gib") -> tuple[list[float], list[float], Any, list[float], list[float]]:
+           upto: Any = None, *, peak: str = "anon_gib",
+           typical: Callable[[Row], float | None] | None = None,
+           ) -> tuple[list[float], list[float], Any, list[float], list[float]]:
     """The scores of the last `limit` scored runs of `rows` (in the order recorded; with `upto`,
-    of those up to that id): a run with a planned typical (`typ_gib`) and a `peak` size that
-    `valid` keeps; (uncensored, censored, the id of the first one used, the sizes in GiB of the
-    uncensored runs (their peaks) and of the censored ones (their sizes at the kill)). Reads the
-    rows from the end until it has `limit`. `peak` is `anon_gib` for the combined reservation and
-    `private_peak_v1_gib` for the private one; a row without that size is not scored."""
+    of those up to that id): a run with a planned typical and a `peak` size that `valid` keeps;
+    (uncensored, censored, the id of the first one used, the sizes in GiB of the uncensored runs
+    (their peaks) and of the censored ones (their sizes at the kill)). Reads the rows from the end
+    until it has `limit`. `peak` is `anon_gib` for the combined reservation and
+    `private_peak_v1_gib` for the private one; a row without that size is not scored. The typical
+    is `typ_gib` unless `typical` supplies it. The private spread does: `typ_gib` is the combined
+    reservation's planned typical, and a private peak scored against it is not a private score.
+    A run whose typical is missing is not scored."""
     unc: list[float] = []
     cen: list[float] = []
     unc_sizes: list[float] = []
     cen_sizes: list[float] = []
     first = None
     for r in reversed(rows):
-        typ = r.get("typ_gib")
+        typ = r.get("typ_gib") if typical is None else typical(r)
         size = r.get(peak)
         if typ is None or size is None or not valid(r) or (upto is not None and _rid(r) > upto):
             continue
@@ -369,12 +378,14 @@ class MemSpread:
     (see the module docstring for the chain and the cost). `alpha` is the share of runs a
     reservation lets pass it (`QueueConfig.mem_exceed_target`)."""
 
-    def __init__(self, alpha: float, nu: float | None = NU, *, peak: str = "anon_gib") -> None:
+    def __init__(self, alpha: float, nu: float | None = NU, *, peak: str = "anon_gib",
+                 typical: Callable[[Row], float | None] | None = None) -> None:
         if not 0.0 < alpha < 0.5:
             raise ValueError(f"the exceedance target must be in (0, 0.5), not {alpha!r}")
         self.alpha = alpha
         self.nu = nu
         self.peak = peak
+        self.typical = typical
         self._cmd: dict[str, tuple[tuple[Any, ...], Fit | None]] = {}
         self._fam: dict[str, tuple[tuple[Any, ...], Fit | None]] = {}
         self._global: tuple[tuple[Any, ...], Fit | None] | None = None
@@ -400,7 +411,7 @@ class MemSpread:
         got = self._global
         if got is not None and got[0][0] == upto and (got[0][1] is None or _rid(rows[0]) <= got[0][1]):
             return got
-        unc, cen, first, _, _ = scored(rows, W_ALL, valid, upto, peak=self.peak)
+        unc, cen, first, _, _ = scored(rows, W_ALL, valid, upto, peak=self.peak, typical=self.typical)
         n = len(unc) + len(cen)
         self._global = got = ((upto, first, n), fit(unc, cen, None, nu=self.nu) if n >= GLOBAL_MIN else None)
         return got
@@ -413,7 +424,7 @@ class MemSpread:
         got = self._fam.get(key_family)
         if got is not None and got[0] == version:
             return got
-        unc, cen, _, _, _ = scored(rows or (), W_FAM, valid, peak=self.peak)
+        unc, cen, _, _, _ = scored(rows or (), W_FAM, valid, peak=self.peak, typical=self.typical)
         f = fit(unc, cen, g[1], nu=self.nu) if g[1] is not None and len(unc) + len(cen) >= FAM_MIN else g[1]
         self._fam[key_family] = got = (version, f)
         return got
@@ -428,7 +439,7 @@ class MemSpread:
         got = self._cmd.get(key_exact)
         if got is not None and got[0] == version:
             return got[1]
-        unc, cen, _, unc_sizes, cen_sizes = scored(rows or (), W_CMD, valid, peak=self.peak)
+        unc, cen, _, unc_sizes, cen_sizes = scored(rows or (), W_CMD, valid, peak=self.peak, typical=self.typical)
         f = fam[1]
         if f is not None and (unc or cen):
             own = fit(unc, cen, f, nu=self.nu)

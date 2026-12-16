@@ -766,7 +766,8 @@ class Dispatcher:
         return shard_env
 
     def _spawn_shard(self, job: dict[str, Any], cand: CandidateShard, bound_gib: float, now: float,
-                     shadow: dict[str, Any] | None, default: dict[str, Any], *, bind_host: str | None = None) -> None:
+                     shadow: dict[str, Any] | None, default: dict[str, Any], history: History, *,
+                     bind_host: str | None = None) -> None:
         """Start a shard on the local host. `bind_host`: the host the job is bound to by this start,
         its first (`jobs.host`)."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
@@ -840,7 +841,8 @@ class Dispatcher:
             **default, cap_gib=round(cap_gib, 2),
             waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=self.containment.name,
-            tokens=self._tokens(cand.spec), tree="home", **self._start_fields(cand, bound_gib, attempt_n, shadow),
+            tokens=self._tokens(cand.spec), tree="home",
+            **self._start_fields(cand, bound_gib, attempt_n, shadow, history),
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_cpu_used.pop((job["id"], cand.shard_id), None)
@@ -885,6 +887,7 @@ class Dispatcher:
         now: float,
         shadow: dict[str, Any] | None,
         default: dict[str, Any],
+        history: History,
         *,
         bind_host: str | None = None,
     ) -> dict[str, Any]:
@@ -951,7 +954,7 @@ class Dispatcher:
             waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
             tokens=self._tokens(cand.spec), tree=cand.tree, snapshot=snapshot,
-            **self._start_fields(cand, bound_gib, attempt_n, shadow),
+            **self._start_fields(cand, bound_gib, attempt_n, shadow, history),
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_units[(job["id"], cand.shard_id)] = {
@@ -1159,15 +1162,28 @@ class Dispatcher:
         return payload
 
     def _start_fields(self, cand: CandidateShard, bound_gib: float, attempt: int,
-                      shadow: dict[str, Any] | None) -> dict[str, Any]:
+                      shadow: dict[str, Any] | None, history: History) -> dict[str, Any]:
         """Freeze the estimate `cand` starts with (`_start_est`) and give the `start` event's fields
-        that record it: `est`, and `shadow` when the shadow predicted for this start."""
+        that record it: `est`, `private_shadow` (the private reservation, flag or not), and `shadow`
+        when the model shadow predicted for this start."""
         est = cand.start_estimate(bound_gib)
         self._start_est[(cand.job_id, cand.shard_id)] = (attempt, est)
-        out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec)}
+        out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec),
+                               "private_shadow": self._private_shadow_event(history, cand, bound_gib)}
         if shadow is not None:
             out["shadow"] = shadow
         return out
+
+    def _private_shadow_event(self, history: History, cand: CandidateShard, bound_gib: float) -> dict[str, Any]:
+        """The private profile beside the reservation this start used. A failure is recorded
+        and does not stop the start."""
+        src = cand.est.src if cand.est is not None else None
+        try:
+            return history.private_shadow(cand.spec, bound_gib, src)
+        except Exception as exc:
+            return {"status": "error", "error_type": type(exc).__name__,
+                    "typical_gib": None, "bound_gib": None, "source": None, "checkout": None,
+                    "mapped_gib": None, "actual_bound_gib": bound_gib, "actual_src": src}
 
     def _running_est(self, key: tuple[str, str], attempt: int, spec: dict[str, Any], history: History) -> PlanEstimate:
         """The estimate a running shard's attempt started with: frozen at its start, read back after
@@ -2777,11 +2793,11 @@ class Dispatcher:
                 bind_host = None if bind is None else bind["host"]
                 comparison = workload_comparisons.get(key)
                 if local:
-                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, bind_host=bind_host)
+                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, history, bind_host=bind_host)
                 else:
                     spec_run = self._dispatch_remote_shard(
                         j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default,
-                        bind_host=bind_host)
+                        history, bind_host=bind_host)
                     next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                     if cand.tree == "host" and machine in tree_jobs:
                         tree_jobs[machine].add(j["id"])
