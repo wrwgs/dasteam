@@ -46,7 +46,9 @@ memory-killed runs count as work; invalid files are noted in the shard log. This
 changes the exit code or dependencies.
 
 With `exclude_noop_build_memory = true`, successful reported no-ops do not enter memory history
-or spread. They still contribute to CPU and duration history. The existing trained model may
+or spread. Runs recorded before the outcome field existed count as work, so filtering takes
+full effect only after they leave the seven-day history window. They still contribute to CPU
+and duration history. The existing trained model may
 already reflect earlier no-ops; select `memory_predictor = "history"` for memory estimates based
 entirely on the filtered history. This leaves model CPU and duration predictions in place when
 `predictor = "model"`.
