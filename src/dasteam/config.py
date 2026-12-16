@@ -139,6 +139,7 @@ class QueueConfig:
     # starts and logs the prediction next to the default's and the outcome when the shard ends
     # (`<logs>/queue-<name>-shadow.jsonl`, see `queue/shadow.py`). It decides nothing.
     predictor_shadow: bool = False
+    workload_reservation_shadow: bool = False
     # Runs the trainer does not learn from, in its first pass and online alike, by machine (a
     # worker's name, or `[queue] local_name` for the dispatcher's host): `{ <machine> = "all" }`
     # or `{ <machine> = "before <ISO-8601 time with its UTC offset>" }` (runs started before it).
@@ -412,6 +413,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.train_replay must be a number of runs >= 0 (0: no replay)")
     if "predictor_shadow" in raw:
         qc.predictor_shadow = _bool(name, "predictor_shadow", raw["predictor_shadow"])
+    if "workload_reservation_shadow" in raw:
+        qc.workload_reservation_shadow = _bool(name, "workload_reservation_shadow", raw["workload_reservation_shadow"])
     if "predictor_per_machine" in raw:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "remote_dir" in raw:

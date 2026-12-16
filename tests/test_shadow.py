@@ -129,13 +129,14 @@ class TestCalibrator(unittest.TestCase):
 
 class TestShadowLog(unittest.TestCase):
     def run_two(self, td: str, *, shadow: bool, weights: bool, shards: list[dict] | None = None,
-                version: int | None = None, predictor: str = "default") -> tuple[Path, list[dict], dict, str]:
+                version: int | None = None, predictor: str = "default",
+                workload_shadow: bool = False) -> tuple[Path, list[dict], dict, str]:
         """Real ticks of a dispatcher until the job is done; the dispatcher stays as `self.disp`."""
         ws = Path(td) / "ws"
         ws.mkdir()
         cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
         qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, predictor_shadow=shadow,
-                           predictor=predictor)
+                           predictor=predictor, workload_reservation_shadow=workload_shadow)
         cfg.queues["testq"] = qcfg
         if weights:
             cfg.home.mkdir(parents=True, exist_ok=True)
@@ -379,6 +380,95 @@ class TestShadowLog(unittest.TestCase):
                 self.assertEqual(len(again._predictor_switch.calibrator), CAL_MIN_RUNS + 10 + 2)
             finally:
                 w.close()
+
+    def test_workload_reservation_events_are_opt_in_and_keep_start_bounds(self) -> None:
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled), tempfile.TemporaryDirectory() as td:
+                self.calibration_window(td, time.time())
+                shards = [
+                    {"id": sid, "after": after, "cmd": [sys.executable, "-c", "pass"],
+                     "profile": "example", "workload": {"version": 1, "items": ["example/a", "example/b"]}}
+                    for sid, after in (("first", []), ("repeat", ["first"]), ("later", ["repeat"]))
+                ]
+                home, _, _, _ = self.run_two(td, shadow=False, weights=True, predictor="model",
+                                             shards=shards, workload_shadow=enabled)
+                cfg = load_config(home=home, allow_unsafe_fs=True)
+                events = [json.loads(x) for x in (cfg.logs_dir / "queue-testq.jsonl").read_text().splitlines()]
+                starts = [e for e in events if e["ev"] == "start"]
+                comparisons = [e for e in events if e["ev"] == "workload_reservation_shadow"]
+                self.assertEqual([e["shard"] for e in starts], ["first", "repeat", "later"])
+                self.assertTrue(all(e["est"]["src"] == "model" for e in starts))
+                self.assertTrue(all("workload_reservation_shadow" not in e for e in starts))
+                rows = LocalStore(cfg).load_shard_history(queue_name="testq")
+                self.assertEqual(len(rows), 3)
+                self.assertTrue(all("key_workload" not in row for row in rows))
+                if enabled:
+                    ends = [e for e in events if e["ev"] == "end"]
+                    expected = [sum(end["t"] < start["t"] for end in ends) for start in starts]
+                    self.assertGreater(expected[-1], 0)
+                    self.assertEqual([e["retained_rows"] for e in comparisons], expected)
+                    for start, event in zip(starts, comparisons):
+                        self.assertEqual((start["job"], start["shard"], start["attempt"], start["key_workload"]),
+                                         (event["job"], event["shard"], event["attempt"], event["key_workload"]))
+                        self.assertEqual(event["status"], "compared")
+                        self.assertEqual(event["actual_bound_gib"], start["est"]["bound"])
+                        self.assertEqual(event["legacy_bound_gib"], start["est"]["bound"])
+                else:
+                    self.assertIsNone(self.disp._workload_reservation_shadow)
+                    self.assertEqual(comparisons, [])
+
+    def test_workload_shadow_errors_do_not_interrupt_production(self) -> None:
+        from dasteam.queue.eventlog import QueueEventLog
+        from dasteam.queue.workload_shadow import WorkloadReservationShadow, WorkloadShadowTick
+
+        original_event = QueueEventLog.event
+
+        def fail_shadow_event(log, event, now, **fields):
+            if event == "workload_reservation_shadow":
+                raise RuntimeError("injected log failure")
+            return original_event(log, event, now, **fields)
+
+        failures = (
+            ("setup", mock.patch("dasteam.queue.dispatcher.WorkloadReservationShadow",
+                                 side_effect=RuntimeError("injected setup failure"))),
+            ("observation", mock.patch.object(WorkloadReservationShadow, "observe",
+                                               side_effect=RuntimeError("injected observation failure"))),
+            ("tick", mock.patch.object(WorkloadReservationShadow, "tick",
+                                       side_effect=RuntimeError("injected tick failure"))),
+            ("comparison", mock.patch.object(WorkloadShadowTick, "compare",
+                                             side_effect=RuntimeError("injected comparison failure"))),
+            ("event", mock.patch.object(QueueEventLog, "event", new=fail_shadow_event)),
+        )
+        for stage, failure in failures:
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as td:
+                self.calibration_window(td, time.time())
+                shards = [
+                    {"id": sid, "after": after, "cmd": [sys.executable, "-c", "pass"],
+                     "profile": "example", "workload": {"version": 1, "items": ["example/a"]}}
+                    for sid, after in (("first", []), ("next", ["first"]))
+                ]
+                # Constructing the dispatcher itself logs outside run_two's tick redirect.
+                outside = io.StringIO()
+                with failure, contextlib.redirect_stderr(outside):
+                    home, _, manifest, err = self.run_two(
+                        td, shadow=False, weights=True, predictor="model", shards=shards, workload_shadow=True,
+                    )
+                cfg = load_config(home=home, allow_unsafe_fs=True)
+                store = LocalStore(cfg)
+                job = store.get_job("job-shadow")
+                self.assertEqual(job["state"], "done")
+                self.assertEqual([(shard["state"], shard["attempts"]) for shard in job["shards"]],
+                                 [("done", 1), ("done", 1)])
+                history = store.load_shard_history(queue_name="testq")
+                self.assertEqual([row["key_exact"] for row in history], [shard["key_exact"] for shard in manifest["shards"]])
+                path = cfg.logs_dir / "queue-testq.jsonl"
+                events = [json.loads(line) for line in path.read_text().splitlines()]
+                transitions = [(e["ev"], e["shard"], e["attempt"]) for e in events
+                               if e["ev"] in {"start", "end"}]
+                self.assertEqual(transitions, [("start", "first", 1), ("end", "first", 1),
+                                               ("start", "next", 1), ("end", "next", 1)])
+                self.assertIsNone(self.disp._workload_reservation_shadow)
+                self.assertEqual((outside.getvalue() + err).count("workload reservation shadow disabled"), 1)
 
     def test_the_model_predictor_without_calibration_data_is_the_raw_model(self) -> None:
         # real ticks with predictor = model, the shadow off: no run is scored, no margins, no failure

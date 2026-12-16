@@ -12,6 +12,7 @@ The queue admits and places work by predicted memory, CPU and time. This page co
 - [The predictor: default or model](#the-predictor-default-or-model)
 - [The trainer](#the-trainer)
 - [Shadow predictions and calibration](#shadow-predictions-and-calibration)
+- [Workload reservation shadow](#workload-reservation-shadow)
 - [Evaluating by replay](#evaluating-by-replay)
 - [The model's status](#the-models-status)
 - [Settings](#settings)
@@ -96,6 +97,45 @@ With `predictor_shadow = true` and valid weights, the dispatcher asks both the m
 
 The model's high estimates of peak, CPU and remaining time are calibrated by split conformal prediction: each is moved, in `log1p` units, by the margin that would have made it cover 90 % of the runs scored in the last two hours (none before 50 runs). The dispatcher holds one calibrator, used by the shadow and by the model predictor alike.
 
+## Workload reservation shadow
+
+Set `workload_reservation_shadow = true` under a queue to compare memory
+reservations before selected shards launch. The switch defaults to false.
+A shard qualifies when it carries `workload` metadata and the active model
+supplied its planning estimate. The comparison reuses that model roll and
+calibration. It first recomputes the bound from the production legacy
+history and checks it against the actual plan. Only a matching legacy
+bound gets a workload result.
+
+The workload branch substitutes the exact workload's retained rows into the
+production reservation function. Family and global history, the effective
+legacy memory cap, the shard's memory declaration, and the model's
+prediction stay fixed. The branch uses the production censoring and
+order-statistic rules. It does not reroll the model, change starts,
+modify queue state or write new training data.
+
+Exact observations come from successful production history writes seen by
+this dispatcher. The shadow keeps at most 256 workload digests and 64
+observations per digest, expiring evidence older than the production
+history window and excluding completions from the current tick. Capacity
+evicts the least recently observed digest or the oldest row of a retained
+digest. Restart begins an empty index. The shadow does not reconstruct old
+workloads from legacy history. Its family and global inputs are the live
+production history even during this cold period. Workload coverage may be
+incomplete after restart, eviction, or truncation.
+
+The event log records `workload_reservation_shadow` alongside launched
+attempts, joined by job, shard and attempt. A compared row gives the actual
+bound, the legacy parity bound, the workload bound, the fixed cap, observed
+row and censor counts, rank-bound use, retention counters, and comparison
+time. Other statuses give the reason for an absent result. A tick performs
+at most eight comparisons, and starts another comparison only while its
+accumulated comparison time is below 4 ms. One comparison can cross that
+soft time limit. An exception escaping the shadow's observation, setup,
+comparison entry or event emission disables the comparison for that
+dispatcher process. Production history writes and shard transitions continue.
+Candidates that did not launch have no row.
+
 ## Evaluating by replay
 
 Settings are chosen by replaying the queue's own history, split in time and never at random:
@@ -120,6 +160,7 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | `predictor_max_age_s` | 86400 | Weights older than this are stale |
 | `predictor_per_machine` | false | A model vector per machine |
 | `predictor_shadow` | false | Log model and default predictions beside outcomes |
+| `workload_reservation_shadow` | false | Compare legacy and workload-keyed memory reservations for model-planned starts |
 | `train_hosts` | `[]` | Hosts where `dasteam_ctrl` runs the trainer |
 | `train_threads` | 2 | PyTorch threads |
 | `train_replay` | 4 | Older runs replayed per online step (0: none) |
