@@ -69,7 +69,7 @@ class NeighbourTracker:
     def machine(self, worker: Any) -> str:
         return str(worker) if worker else self.local_name
 
-    def observe(self, rec: dict[str, Any]) -> None:
+    def observe(self, rec: dict[str, Any], *, workload_tokens: list[str] | None = None) -> None:
         ev = rec.get("ev")
         if ev != START_EV and ev not in CLOSE_EVS:
             return
@@ -94,7 +94,9 @@ class NeighbourTracker:
                         if len(self._workload_starts) > DEFAULTS_MAX:
                             del self._workload_starts[next(iter(self._workload_starts))]
             tokens = tuple(context.get("tokens") or ())
-            if self.workload and context is rec:
+            if workload_tokens is not None:
+                tokens = tuple(workload_tokens)
+            elif self.workload and context is rec:
                 tokens = tuple("legacy:" + token for token in tokens)
             opened[key] = _Interval(key, float(t), tokens)
             self._machine_of[key] = m
@@ -132,6 +134,10 @@ class NeighbourTracker:
         dispatcher ran, replayed from the log without its end)."""
         for key in [k for k in self._machine_of if k not in running]:
             self._drop_open(key)
+
+    def has_workload_start(self, line: dict[str, Any]) -> bool:
+        """Only a start captured for this attempt is eligible to yield a workload record."""
+        return (str(line.get("job")), str(line.get("shard")), line.get("attempt")) in self._workload_starts
 
     def take_workload(self, key: tuple[str, str], line: dict[str, Any]) -> dict[str, Any] | None:
         attempt = line.get("attempt")

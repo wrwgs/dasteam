@@ -10,7 +10,7 @@ VERSION = 3
 NAMESPACE = "workload-v2-roll"
 
 
-def identity(spec: Mapping[str, Any]) -> dict[str, Any]:
+def model_tokens(spec: Mapping[str, Any]) -> list[str]:
     """Use only admitted logical inputs. The model encodes input size separately."""
     workload = spec["workload"]
     tokens = [spec["key_workload"]]
@@ -20,7 +20,11 @@ def identity(spec: Mapping[str, Any]) -> dict[str, Any]:
     for key, value in sorted(workload.get("quantities", {}).items()):
         tokens.append(_token("quantity-present", key))
         tokens.append(_token("quantity-value", [key, math.log1p(value)]))
-    return {"version": VERSION, "tokens": tokens,
+    return tokens
+
+
+def identity(spec: Mapping[str, Any]) -> dict[str, Any]:
+    return {"version": VERSION, "tokens": model_tokens(spec),
             "key_exact": f"profile:{spec['profile']}|{spec['key_workload']}"}
 
 

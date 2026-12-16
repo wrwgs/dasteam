@@ -25,7 +25,7 @@ from .manifest import normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, NeighbourTracker, log_files, record_from_series, run_events
 from .calibration import Calibrator
 from . import capabilities as caps
-from . import workload_model
+from . import collection_window, workload_model
 from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
@@ -185,22 +185,11 @@ class Dispatcher:
         self._shadow = ShadowRecorder(self.qcfg, self._predictor_switch, shadow_log)
         self._workload_switch = None
         self._workload_model_shadow = None
+        self._collection_window = None
         if self.qcfg.workload_identity or self.qcfg.workload_model_collect:
-            try:
-                workload_cfg = dataclasses.replace(
-                    self.qcfg, predictor_shadow=self.qcfg.predictor_shadow or self.qcfg.workload_model_collect)
-                workload_log = QueueShadowLog(config.logs_dir / workload_model.NAMESPACE, queue_name)
-                self._workload_neighbours = NeighbourTracker(config.queue_local_name, workload=True)
-                self._workload_switch = PredictorSwitch(
-                    workload_cfg, weights_path(config.home / workload_model.NAMESPACE, queue_name),
-                    lambda line: print(f"{workload_model.NAMESPACE}: {line}", file=sys.stderr, flush=True),
-                    Calibrator(source=workload_log.path), workload_v2=True,
-                )
-                self._workload_model_shadow = ShadowRecorder(workload_cfg, self._workload_switch, workload_log)
-            except Exception as exc:
-                self._workload_switch = None
-                self._workload_model_shadow = None
-                self._note_workload_failure("initialize", exc)
+            self._collection_window = collection_window.CollectionWindow(
+                collection_window.permit_path(config.home, queue_name))
+            self._init_workload_model()
         self._workload_est_memo: dict[tuple[Any, ...], Any] = {}
         self._workload_reservation_shadow: WorkloadReservationShadow | None = None
         if self.qcfg.workload_reservation_shadow and not self.qcfg.workload_identity:
@@ -363,6 +352,35 @@ class Dispatcher:
         self._write_lease()
         self._open_run_store()
 
+    def _init_workload_model(self) -> None:
+        try:
+            workload_cfg = dataclasses.replace(
+                self.qcfg, predictor_shadow=self.qcfg.predictor_shadow or self.qcfg.workload_model_collect)
+            workload_log = QueueShadowLog(self.config.logs_dir / workload_model.NAMESPACE, self.queue_name)
+            self._workload_neighbours = NeighbourTracker(self.config.queue_local_name, workload=True)
+            self._workload_switch = PredictorSwitch(
+                workload_cfg, weights_path(self.config.home / workload_model.NAMESPACE, self.queue_name),
+                lambda line: print(f"{workload_model.NAMESPACE}: {line}", file=sys.stderr, flush=True),
+                Calibrator(source=workload_log.path), workload_v2=True,
+            )
+            self._workload_model_shadow = ShadowRecorder(workload_cfg, self._workload_switch, workload_log)
+        except Exception as exc:
+            self._workload_switch = None
+            self._workload_model_shadow = None
+            self._note_workload_failure("initialize", exc)
+
+    def _collection_open(self) -> bool:
+        window = self._collection_window
+        if window is not None and window.allows_start():
+            return True
+        if window is not None:
+            self._note_workload_failure("collect new starts: " + (window.closed_reason or "closed"), ValueError())
+        return False
+
+    def _check_collection_at_start(self, default: dict[str, Any]) -> None:
+        if "workload_model" in default and not self._collection_open():
+            default.pop("workload_model")
+
     def _open_run_store(self) -> None:
         """Open the run-data file as its writer and replay the event log (current and previous
         file) into the neighbour tracker, so runs that started before this dispatcher get their
@@ -385,13 +403,22 @@ class Dispatcher:
                     continue
                 restored[key] = (attempt, self._neighbours.machine(rec.get("worker")),
                                  PlanEstimate.from_event(rec.get("est")), shadow if isinstance(shadow, dict) else None)
-                workload_open[key] = rec.get("workload_model")
+                workload_open.pop(key, None)
+                payload = rec.get("workload_model")
+                if isinstance(payload, dict) and payload.get("version") == workload_model.VERSION:
+                    workload_open[key] = rec
             elif ev in CLOSE_EVS:
                 restored.pop(key, None)
                 workload_open.pop(key, None)
-        for key, payload in workload_open.items():
+        if workload_open and self._workload_neighbours is None:
+            # Both flags may have been switched off since these starts. Keep receipt handling alive.
+            self._init_workload_model()
+            if self._workload_neighbours is not None:
+                for rec in workload_open.values():
+                    self._observe_workload_event(rec)
+        for key, rec in workload_open.items():
             attempt, machine, _, _ = restored[key]
-            self._hold_workload_shadow(key, attempt, machine, payload)
+            self._hold_workload_shadow(key, attempt, machine, rec["workload_model"])
         self._restored = restored
         if self.log_archive is not None:
             self.log_archive.kick()
@@ -409,9 +436,19 @@ class Dispatcher:
 
     def _observe_run_event(self, rec: dict[str, Any]) -> None:
         self._neighbours.observe(rec)
+        self._observe_workload_event(rec)
+
+    def _observe_workload_event(self, rec: dict[str, Any]) -> None:
         if self._workload_neighbours is not None:
             try:
-                self._workload_neighbours.observe(rec)
+                # Workload admission may use this neighbour even when its training snapshot
+                # was withheld. Use the validated manifest fields already in the start event.
+                tokens = None
+                if self.qcfg.workload_identity and rec.get("ev") == START_EV and rec.get("key_workload"):
+                    profile = str(rec.get("key_family", "")).removeprefix("profile:")
+                    if self.qcfg.workload_enabled(profile):
+                        tokens = workload_model.model_tokens(rec)
+                self._workload_neighbours.observe(rec, workload_tokens=tokens)
             except Exception as exc:
                 self._note_workload_failure("observe start or outcome", exc)
 
@@ -433,11 +470,12 @@ class Dispatcher:
             except Exception as exc:
                 self._note_workload_failure("score outcome", exc)
 
-    def _store_run(self, line: dict[str, Any], *, workload: bool = False) -> None:
+    def _store_run(self, line: dict[str, Any]) -> None:
         """Store the finished run in each enabled training stream."""
         if self.run_store is not None:
             self._append_run(self.run_store, self._neighbours, line, "_run_store_failed")
-        if workload and self._workload_run_store is not None and self._workload_neighbours is not None:
+        if (self._workload_run_store is not None and self._workload_neighbours is not None
+                and self._workload_neighbours.has_workload_start(line)):
             try:
                 self._append_run(self._workload_run_store, self._workload_neighbours, line,
                                  "_workload_run_store_failed")
@@ -656,8 +694,7 @@ class Dispatcher:
             started_at=sh.get("started_at"), series=series, tokens=self._tokens(spec), **_nfs_fields(rec),
             **fields,
         )
-        self._store_run(line, workload=bool(spec.get("key_workload"))
-                        and self.qcfg.workload_collects(spec.get("profile")))
+        self._store_run(line)
 
     def _attempt_paths(self, job_id: str, shard_id: str, attempt_n: int) -> tuple[Path, Path, Path, Path]:
         safe_sh = "".join(c if c.isalnum() or c in "-_." else "_" for c in shard_id)
@@ -759,6 +796,7 @@ class Dispatcher:
             os.close(exit_w)
         self._runner_procs[proc] = exit_r
 
+        self._check_collection_at_start(default)
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
             team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
@@ -866,6 +904,7 @@ class Dispatcher:
                 r["state"] == "done" and r.get("tree") == "host" and r.get("attempt_host") == here for r in job["shards"])
             run_spec["snapshot"] = snapshot
 
+        self._check_collection_at_start(default)
         self.events.event(
             "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
             team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
@@ -2641,7 +2680,7 @@ class Dispatcher:
                 self._disable_workload_shadow(exc)
         if self.qcfg.workload_model_collect and not self.qcfg.workload_identity and not skip_starts:
             if any(cand.spec.get("key_workload") and self.qcfg.workload_collects(cand.spec.get("profile"))
-                   for cand in plan_res.starts):
+                   for cand in plan_res.starts) and self._collection_open():
                 workload_estimate = prepare_workload_estimate({"rolls": 0, "memo_hits": 0, "ms": 0.0})
         if not skip_starts:
             for cand in plan_res.starts:
@@ -2668,7 +2707,8 @@ class Dispatcher:
                                               raw=None if tagged else raw)
                 default = self._default_event(history, legacy_spec)
                 if (self._workload_neighbours is not None and self._workload_model_shadow is not None
-                        and cand.spec.get("key_workload") and self.qcfg.workload_collects(cand.spec.get("profile"))):
+                        and cand.spec.get("key_workload") and self.qcfg.workload_collects(cand.spec.get("profile"))
+                        and self._collection_open()):
                     payload = self._workload_start_payload(
                         history, cand, machine, key, now, tagged, legacy_estimate, workload_estimate)
                     if payload is not None:
