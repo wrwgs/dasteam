@@ -156,6 +156,7 @@ def run_gate(argv: list[str]) -> int:
 
     tree = spec.get("tree")
     tree_prep_record = None
+    source_tree = None
     if tree:
         prep_start = time.monotonic()
         prep_path = Path(str(spec["receipt_path"]) + ".tree-prep")
@@ -183,6 +184,7 @@ def run_gate(argv: list[str]) -> int:
                                   "file_count": None, "reason": "expected host tree unavailable", "ok": False}))
                 return TREE_UNUSABLE_EXIT
             how = "used"
+        source_tree = mirror.source_tree_id(rec.get("source_tree"))
         print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
         tree_prep_record = {"duration_s": round(time.monotonic() - prep_start, 3),
                             "file_count": rec.get("file_count"), "action": how, "ok": True}
@@ -198,6 +200,9 @@ def run_gate(argv: list[str]) -> int:
         env["QUEUE_WHO"] = str(spec["who"])
     for k, v in (spec.get("env") or {}).items():
         env[str(k)] = str(v)
+    env.pop(mirror.SOURCE_TREE_ENV, None)
+    if source_tree is not None:
+        env[mirror.SOURCE_TREE_ENV] = source_tree
     if tree_prep_record is not None:
         tree_prep_record["command_start_mono"] = time.monotonic()
         atomic_write_text(prep_path, json.dumps(tree_prep_record))
