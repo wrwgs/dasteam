@@ -771,6 +771,44 @@ def proc_mapped_file_gib(pid: int) -> float | None:
     return None
 
 
+def proc_gone_or_zombie(pid: int) -> bool:
+    """True only when a process no longer exists or Linux reports it is a zombie."""
+    if sys.platform == "linux":
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+            end = stat.rfind(")")
+            if end >= 0:
+                fields = stat[end + 1 :].split()
+                if fields and fields[0] in ("Z", "X"):
+                    return True
+        except OSError:
+            pass
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (PermissionError, OSError):
+        pass
+    return False
+
+
+def mapped_file_sample(pids: list[int]) -> tuple[float | None, bool]:
+    """Largest mapped sample and completeness: exited/zombie PIDs need no sample.
+
+    An inaccessible or unsupported live process makes the sample incomplete; an empty
+    or entirely exited set is complete but supplies no measurement.
+    """
+    largest: float | None = None
+    for pid in pids:
+        value = proc_mapped_file_gib(pid)
+        if value is None:
+            if proc_gone_or_zombie(pid):
+                continue
+            return None, False
+        largest = value if largest is None else max(largest, value)
+    return largest, True
+
+
 def proc_private_gib(pid: int) -> float:
     """Measure private anonymous (+shmem+swap/compressed) footprint of one PID in GiB."""
     if sys.platform == "linux":

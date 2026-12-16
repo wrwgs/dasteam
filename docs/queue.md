@@ -58,7 +58,9 @@ entirely on the filtered history. This leaves model CPU and duration predictions
 Attempt receipts and run-data records carry `memory_v1`: the sampled private peak, raised
 when possible by the largest child's maximum RSS minus the largest sampled per-process mapped
 file size, and the largest sampled per-process mapped size. `source` identifies an adjusted
-RSS measurement, a conservative RSS fallback, or a sampled-only result. Missing mapped data is
+RSS measurement, a conservative RSS fallback, or a sampled-only result. The maximum RSS and the
+maximum mapped sample may come from different processes, so their difference can understate the
+private peak; the recorded value is never below the sampled private peak. Missing mapped data is
 reported as null rather than zero; on platforms without that measurement the RSS fallback is
 kept conservative. Rebuilding old series marks their sampled private maximum `sampled_only`.
 Existing `peak_gib` and `anon_gib` retain their previous meaning, and these new fields do not

@@ -1,5 +1,7 @@
 """Versioned runner measurements preserve legacy RSS and safe missing-data behavior."""
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -19,6 +21,61 @@ class MemoryMeasurements(unittest.TestCase):
         with mock.patch('sys.platform', 'darwin'):
             self.assertIsNone(proc_mapped_file_gib(123))
 
+    def test_mapped_sample_skips_dead_or_zombie_and_rejects_unreadable_live(self):
+        from dasteam.platform import metrics
+        with mock.patch.object(metrics, 'proc_mapped_file_gib', side_effect=[1.25, None, None]), \
+             mock.patch.object(metrics, 'proc_gone_or_zombie', side_effect=[True, True]):
+            self.assertEqual(metrics.mapped_file_sample([1, 2, 3]), (1.25, True))
+        with mock.patch.object(metrics, 'proc_mapped_file_gib', side_effect=[1.25, None]), \
+             mock.patch.object(metrics, 'proc_gone_or_zombie', return_value=False):
+            self.assertEqual(metrics.mapped_file_sample([1, 2]), (None, False))
+        with mock.patch('sys.platform', 'linux'), mock.patch.object(Path, 'read_text', return_value='42 (child name) Z 1 1'):
+            self.assertTrue(metrics.proc_gone_or_zombie(42))
+        with mock.patch('sys.platform', 'linux'), mock.patch.object(Path, 'read_text', side_effect=FileNotFoundError), \
+             mock.patch('os.kill', side_effect=ProcessLookupError):
+            self.assertTrue(metrics.proc_gone_or_zombie(42))
+        with mock.patch('sys.platform', 'linux'), mock.patch.object(Path, 'read_text', side_effect=PermissionError), \
+             mock.patch('os.kill', side_effect=PermissionError):
+            self.assertFalse(metrics.proc_gone_or_zombie(42))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'requires Linux file-backed RSS accounting')
+    def test_file_mapping_survives_short_lived_and_zombie_children(self):
+        script = """import mmap, os, sys, time
+with open(sys.argv[1], 'w+b') as f:
+    f.truncate(96 * 1024 * 1024)
+    with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        total = sum(data[i] for i in range(0, len(data), 4096))
+        children = []
+        for _ in range(8):
+            pid = os.fork()
+            if pid == 0:
+                os._exit(0)
+            children.append(pid)
+        time.sleep(1.0)
+        for pid in children:
+            os.waitpid(pid, 0)
+        time.sleep(0.5)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            spec={'token':'mapped-children','claim_path':str(root/'claim'), 'receipt_path':str(root/'receipt'),
+                  'log_path':str(root/'log'), 'cmd':[sys.executable,'-c',script,str(root/'mapped-file')],
+                  'cwd':tmp,'cores':1,'unit':{}}
+            token=root/'token.json';token.write_text(json.dumps(spec))
+            # The real queue starts a fresh runner for each attempt. A direct call from the
+            # test process would include maximum RSS of unrelated earlier test children.
+            env=os.environ.copy()
+            src=str(Path(runner.__file__).resolve().parents[2])
+            env['PYTHONPATH']=os.pathsep.join((src,env.get('PYTHONPATH','')))
+            proc=subprocess.run([sys.executable,'-m','dasteam.queue.runner','_run',str(token)],
+                                cwd=tmp,env=env,capture_output=True,text=True,check=False)
+            self.assertEqual(proc.returncode,0,proc.stderr)
+            receipt=json.loads((root/'receipt').read_text())
+            self.assertEqual(receipt['exit_code'],0,(root/'log').read_text())
+            self.assertEqual(receipt['memory_v1']['source'],'rss_adjusted')
+            self.assertGreater(receipt['memory_v1']['mapped_peak_gib'],0.06)
+            self.assertLess(receipt['memory_v1']['private_peak_gib'],0.06)
+
     def test_runner_preserves_rss_and_falls_back_when_mapped_is_missing(self):
         for mapped, private in ((0.5, 1.5), (None, 2.0)):
             with self.subTest(mapped=mapped), tempfile.TemporaryDirectory() as tmp:
@@ -28,7 +85,7 @@ class MemoryMeasurements(unittest.TestCase):
                       'cmd':[sys.executable,'-c','import time; time.sleep(0.6)'],
                       'cwd':tmp,'cores':1,'unit':{}}
                 token=root/'token.json';token.write_text(json.dumps(spec))
-                with mock.patch.object(runner,'proc_mapped_file_gib',return_value=mapped), \
+                with mock.patch.object(runner,'mapped_file_sample',return_value=(mapped, mapped is not None)), \
                      mock.patch.object(runner,'ru_maxrss_gib',return_value=2.0):
                     self.assertEqual(runner.run_attempt(token),0)
                 receipt=json.loads((root/'receipt.json').read_text())
@@ -86,10 +143,14 @@ class VersionedMemoryPersistence(unittest.TestCase):
             store.record_shard_history(queue_name='default',key_exact='p|x',key_family='p|x',
                                        anon_gib=4,mean_cores=1,wall_s=2,exit_code=0,work_done=False)
             store.close()
-            with sqlite3.connect(cfg.db_path) as conn:
+            conn=sqlite3.connect(cfg.db_path)
+            try:
                 for name in ('private_peak_v1_gib','mapped_peak_v1_gib','private_source_v1'):
                     conn.execute(f'ALTER TABLE shard_history DROP COLUMN {name}')
                 conn.execute('PRAGMA user_version = 35')
+                conn.commit()
+            finally:
+                conn.close()
             store=LocalStore(cfg)
             try:
                 [old]=store.load_shard_history(queue_name='default')

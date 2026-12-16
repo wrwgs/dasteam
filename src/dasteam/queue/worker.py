@@ -27,7 +27,7 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, NfsSampler, boot_id, proc_mapped_file_gib
+from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sample
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
@@ -754,8 +754,9 @@ class QueueWorker:
             if st.alive:
                 queue_ema_cores += ema
 
-            mapped = [proc_mapped_file_gib(p) for p in st.pids]
-            mapped_gib = max(mapped) if mapped and all(v is not None for v in mapped) else None
+            mapped_gib, mapped_complete = mapped_file_sample(st.pids)
+            if not mapped_complete:
+                mapped_gib = None
             units_pub[tok] = {
                 "job_id": entry["job_id"],
                 "shard_id": entry["shard_id"],

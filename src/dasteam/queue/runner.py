@@ -20,7 +20,7 @@ from ..platform.containment import (
     backend_for_unit,
     disable_transparent_hugepages,
 )
-from ..platform.metrics import NfsSampler, nfs_meta_overall, proc_mapped_file_gib, ru_maxrss_gib
+from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
 from . import mirror
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
@@ -299,12 +299,11 @@ def run_attempt(token_path: str | Path) -> int:
                 peak_gib = st.mem_gib
                 peak_at_s = time.monotonic() - start_mono
             if st.pids:
-                values = [proc_mapped_file_gib(pid) for pid in st.pids]
-                mapped_complete = mapped_complete and all(v is not None for v in values)
-                present = [v for v in values if v is not None]
-                if present:
+                mapped, complete = mapped_file_sample(st.pids)
+                mapped_complete = mapped_complete and complete
+                if mapped is not None:
                     mapped_sampled = True
-                    mapped_peak_gib = max(mapped_peak_gib, max(present))
+                    mapped_peak_gib = max(mapped_peak_gib, mapped)
             sampled = time.monotonic()
             mem_gib_s += st.mem_gib * (sampled - last_sample)
             last_sample = sampled
