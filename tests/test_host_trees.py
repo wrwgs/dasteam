@@ -102,7 +102,9 @@ class TestGitTreeIdentity(TempDirCase):
 
     def test_tracked_changes_suppress_tree_id_but_untracked_files_do_not(self) -> None:
         self.file.write_text("edited")
-        self.assertNotIn("source_tree", self.sync(name="dirty"))
+        dirty = self.sync(name="dirty")
+        self.assertNotIn("source_tree", dirty)
+        self.assertEqual(dirty["source_tree_reason"], "tracked changes")
         self.file.write_text("original")
         (self.ws / "untracked").write_text("new")
         self.assertEqual(self.sync(name="untracked")["source_tree"], self.tree)
@@ -118,7 +120,9 @@ class TestGitTreeIdentity(TempDirCase):
         self.assertNotIn("source_tree", self.sync(child, "child-job"))
         external = self.tmp / "non-git"
         external.mkdir()
-        self.assertNotIn("source_tree", self.sync(external, "external-job"))
+        no_git = self.sync(external, "external-job")
+        self.assertNotIn("source_tree", no_git)
+        self.assertEqual(no_git["source_tree_reason"], "no Git metadata")
 
     def test_clean_tree_change_during_sync_omits_identity(self) -> None:
         sync_tree = MirrorStore.sync_tree
@@ -130,8 +134,16 @@ class TestGitTreeIdentity(TempDirCase):
             return snapshot
 
         with mock.patch.object(MirrorStore, "sync_tree", change_after_copy):
-            self.assertNotIn("source_tree", self.sync())
+            result = self.sync()
+            self.assertNotIn("source_tree", result)
+            self.assertEqual(result["source_tree_reason"], "Git tree changed during sync")
         self.assertNotEqual(_git(self.ws, "rev-parse", "HEAD^{tree}").decode().strip(), self.tree)
+
+    def test_git_errors_are_recorded(self) -> None:
+        with mock.patch("dasteam.queue.mirror.subprocess.check_output", side_effect=OSError("git unavailable")):
+            result = self.sync()
+        self.assertNotIn("source_tree", result)
+        self.assertIn("git unavailable", result["source_tree_reason"])
 
 
 class TestTreeSync(TempDirCase):

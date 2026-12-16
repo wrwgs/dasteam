@@ -597,25 +597,36 @@ def source_tree_id(value: object) -> str | None:
     return None
 
 
-def _clean_git_tree(source: str) -> str | None:
-    """Observe the Git tree of a clean checkout rooted exactly at source."""
+def _clean_git_tree(source: str) -> tuple[str | None, str | None]:
+    """Observe the tracked Git tree at source, or return a diagnostic."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["GIT_OPTIONAL_LOCKS"] = "0"
 
     def git(*args: str) -> bytes:
         return subprocess.check_output(
-            ["git", "-C", source, *args], env=env, stderr=subprocess.DEVNULL, timeout=10,
+            ["git", "-C", source, *args], env=env, stderr=subprocess.PIPE,
         )
 
     try:
         identity = git("rev-parse", "--show-toplevel", "HEAD^{tree}")
         top, sep, tree = identity.rstrip(b"\n").rpartition(b"\n")
         if not sep or os.path.realpath(os.fsdecode(top)) != source:
-            return None
-        git("diff", "--quiet", "HEAD", "--")
-        return source_tree_id(os.fsdecode(tree))
-    except (OSError, subprocess.SubprocessError):
-        return None
+            return None, "workspace is not the checkout root"
+        try:
+            git("diff", "--quiet", "HEAD", "--")
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:
+                return None, "tracked changes"
+            raise
+        value = source_tree_id(os.fsdecode(tree))
+        return (value, None) if value else (None, "invalid Git tree ID")
+    except subprocess.CalledProcessError as exc:
+        detail = os.fsdecode(exc.stderr or b'').strip().replace('\n', ' ')[:300]
+        if not os.path.exists(os.path.join(source, '.git')) and 'not a git repository' in detail.lower():
+            return None, "no Git metadata"
+        return None, f"git error: {detail or exc.returncode}"
+    except OSError as exc:
+        return None, f"git error: {exc}"
 
 
 def tree_record(dest: str | Path) -> dict[str, Any] | None:
@@ -643,11 +654,14 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
             return {**rec, "reused": True}
         if os.path.lexists(dest_p):
             _remove_tree(dest_p)  # an interrupted sync, or the tree of another source
-        before = _clean_git_tree(src)
+        before, before_reason = _clean_git_tree(src)
         snap = MirrorStore(root).sync_tree(src, dest_p)
         rec = {"source": src, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3)}
-        if before is not None and before == _clean_git_tree(src):
+        after, after_reason = _clean_git_tree(src)
+        if before is not None and before == after:
             rec["source_tree"] = before
+        else:
+            rec["source_tree_reason"] = before_reason or after_reason or "Git tree changed during sync"
         atomic_write_text(dest_p.parent / f"{dest_p.name}.json", json.dumps(rec))
         return {**rec, "reused": False}
     finally:
