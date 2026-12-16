@@ -113,6 +113,14 @@ class WorkloadShadowTests(TestCase):
         self.assertEqual(after.view._by_exact[SPEC["key_workload"]][0]["anon_gib"], 4)
         self.assertIsNot(tick.view, after.view)
 
+    def test_time_budget_allows_an_inflight_comparison_to_finish(self):
+        tick = self.shadow.tick(self.history, self.predictor, NOW)
+        cand = candidate(self.history)
+        with mock.patch.object(workload_shadow, "perf_counter_ns",
+                               side_effect=[0, workload_shadow.TICK_BUDGET_NS + 1]):
+            self.assertEqual(tick.compare(cand)["status"], "compared")
+            self.assertEqual(tick.compare(cand)["status"], "budget")
+
     def test_limits_and_default_source(self):
         with mock.patch.object(workload_shadow, "MAX_WORKLOADS", 2), \
                 mock.patch.object(workload_shadow, "MAX_ROWS", 2), \

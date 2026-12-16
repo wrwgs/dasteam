@@ -131,7 +131,10 @@ row and censor counts, rank-bound use, retention counters, and comparison
 time. Other statuses give the reason for an absent result. A tick performs
 at most eight comparisons, and starts another comparison only while its
 accumulated comparison time is below 4 ms. One comparison can cross that
-soft time limit. Candidates that did not launch have no row.
+soft time limit. An exception escaping the shadow's observation, setup,
+comparison entry or event emission disables the comparison for that
+dispatcher process. Production history writes and shard transitions continue.
+Candidates that did not launch have no row.
 
 ## Evaluating by replay
 

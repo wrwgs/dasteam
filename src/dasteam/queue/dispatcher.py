@@ -178,9 +178,12 @@ class Dispatcher:
                                                  lambda line: print(line, file=sys.stderr, flush=True),
                                                  Calibrator(source=shadow_log.path))
         self._shadow = ShadowRecorder(self.qcfg, self._predictor_switch, shadow_log)
-        self._workload_reservation_shadow = (
-            WorkloadReservationShadow() if self.qcfg.workload_reservation_shadow else None
-        )
+        self._workload_reservation_shadow: WorkloadReservationShadow | None = None
+        if self.qcfg.workload_reservation_shadow:
+            try:
+                self._workload_reservation_shadow = WorkloadReservationShadow()
+            except Exception as exc:
+                self._disable_workload_shadow(exc)
         for key, why in sorted(self.qcfg.ignored.items()):
             print(f"queue {queue_name}: setting {key} is not read ({why})", file=sys.stderr, flush=True)
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
@@ -817,7 +820,18 @@ class Dispatcher:
             queue_name=self.queue_name, key_exact=spec["key_exact"], key_family=spec["key_family"], **result,
         )
         if self._workload_reservation_shadow is not None:
-            self._workload_reservation_shadow.observe(spec, now, result)
+            try:
+                self._workload_reservation_shadow.observe(spec, now, result)
+            except Exception as exc:
+                self._disable_workload_shadow(exc)
+
+    def _disable_workload_shadow(self, exc: Exception) -> None:
+        self._workload_reservation_shadow = None
+        try:
+            print(f"queue {self.queue_name}: workload reservation shadow disabled ({type(exc).__name__})",
+                  file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # The diagnostic must not interrupt a production transition.
 
     @staticmethod
     def _default_event(history: History, spec: dict[str, Any]) -> dict[str, Any]:
@@ -2423,7 +2437,10 @@ class Dispatcher:
         started_n = 0
         workload_tick = None
         if self._workload_reservation_shadow is not None and not skip_starts and plan_res.starts:
-            workload_tick = self._workload_reservation_shadow.tick(history, predictor, now)
+            try:
+                workload_tick = self._workload_reservation_shadow.tick(history, predictor, now)
+            except Exception as exc:
+                self._disable_workload_shadow(exc)
         if not skip_starts:
             for cand in plan_res.starts:
                 j = jobs_by_id[cand.job_id]
@@ -2446,7 +2463,13 @@ class Dispatcher:
                                               raw=cand.est.raw if cand.est is not None else None)
                 default = self._default_event(history, cand.spec)
                 bind_host = None if bind is None else bind["host"]
-                comparison = workload_tick.compare(cand) if workload_tick is not None else None
+                comparison = None
+                if workload_tick is not None:
+                    try:
+                        comparison = workload_tick.compare(cand)
+                    except Exception as exc:
+                        self._disable_workload_shadow(exc)
+                        workload_tick = None
                 if local:
                     self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, bind_host=bind_host)
                 else:
@@ -2457,9 +2480,13 @@ class Dispatcher:
                     if cand.tree == "host" and machine in tree_jobs:
                         tree_jobs[machine].add(j["id"])
                 if comparison is not None:
-                    self.events.event("workload_reservation_shadow", now, job=j["id"], shard=cand.shard_id,
-                                      attempt=attempt_n, worker=machine, key_workload=cand.spec["key_workload"],
-                                      **comparison)
+                    try:
+                        self.events.event("workload_reservation_shadow", now, job=j["id"], shard=cand.shard_id,
+                                          attempt=attempt_n, worker=machine, key_workload=cand.spec["key_workload"],
+                                          **comparison)
+                    except Exception as exc:
+                        self._disable_workload_shadow(exc)
+                        workload_tick = None
                 if shadow is not None:
                     self._shadow.hold(key, attempt_n, machine, shadow)
                 accounts.aged_dispatches += 1
