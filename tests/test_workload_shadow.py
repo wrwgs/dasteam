@@ -148,7 +148,9 @@ class WorkloadShadowTests(TestCase):
         with mock.patch.object(workload_shadow, "perf_counter_ns", return_value=0):
             results = [self.shadow.tick(self.history, self.predictor, NOW).compare_plan(starts) for _ in range(2)]
         compared = [{key[1] for key, row in tick.items() if row["status"] == "compared"} for tick in results]
-        self.assertEqual(compared, [{str(i) for i in range(8)}, {str(i) for i in range(8, 16)}])
+        self.assertEqual([len(group) for group in compared], [8, 8])
+        self.assertTrue(compared[0].isdisjoint(compared[1]))
+        self.assertEqual(compared[0] | compared[1], {str(i) for i in range(16)})
         self.assertEqual(starts, order)
 
     def test_variable_alternating_offers_do_not_starve_workloads_under_soft_budget(self):
@@ -177,8 +179,44 @@ class WorkloadShadowTests(TestCase):
         ]
         with mock.patch.object(workload_shadow, "perf_counter_ns", return_value=0):
             fields = self.shadow.tick(self.history, self.predictor, NOW).compare_plan(candidates)
-        self.assertTrue(all(fields[("job", str(i))]["status"] == "compared" for i in (0, 8, 9, 10)))
+        self.assertTrue(all(fields[("job", str(i))]["status"] == "compared" for i in (8, 9, 10)))
         self.assertEqual(sum(row["status"] == "compared" for row in fields.values()), 8)
+
+    def test_fresh_distinct_batches_cover_all_plan_positions_reproducibly(self):
+        original = candidate(self.history)
+
+        def selections():
+            state = workload_shadow.WorkloadReservationShadow()
+            history = []
+            for round_number in range(40):
+                starts = [
+                    replace(original, spec=dict(SPEC, key_workload=f"workload:v1:{round_number}:{i}"), shard_id=str(i))
+                    for i in range(20)
+                ]
+                fields = state.tick(self.history, self.predictor, NOW).compare_plan(starts)
+                chosen = {pos for (_, pos), outcome in fields.items() if outcome["status"] == "compared"}
+                self.assertEqual(len(chosen), 8)
+                self.assertEqual([start.shard_id for start in starts], [str(i) for i in range(20)])
+                history.append(chosen)
+            return history
+
+        with mock.patch.object(workload_shadow, "perf_counter_ns", return_value=0):
+            first = selections()
+            self.assertEqual(first, selections())
+        self.assertEqual(set.union(*first), {str(i) for i in range(20)})
+        self.assertGreater(len({frozenset(chosen) for chosen in first}), 1)
+
+    def test_identical_workload_representative_rotates_across_all_positions(self):
+        original = candidate(self.history)
+        starts = [replace(original, shard_id=str(i)) for i in range(20)]
+        chosen = set()
+        with mock.patch.object(workload_shadow, "MAX_CHECKS_PER_TICK", 1), \
+                mock.patch.object(workload_shadow, "perf_counter_ns", return_value=0):
+            for _ in range(128):
+                fields = self.shadow.tick(self.history, self.predictor, NOW).compare_plan(starts)
+                [pick] = [pos for (_, pos), row in fields.items() if row["status"] == "compared"]
+                chosen.add(pick)
+        self.assertEqual(chosen, {str(i) for i in range(20)})
 
     def test_retains_alternating_profiles_and_bounds_history_and_queue_ages(self):
         def observe(profile, i):

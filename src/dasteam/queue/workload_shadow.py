@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict, deque
 from collections.abc import Sequence
 import math
+from random import Random
 from time import perf_counter_ns
 from typing import Any
 
@@ -86,8 +87,7 @@ class WorkloadShadowTick:
     def compare_plan(self, starts: Sequence[CandidateShard]) -> dict[tuple[str, str], dict[str, Any]]:
         """Rotate comparison opportunities without mutating or reordering the production plan."""
         result: dict[tuple[str, str], dict[str, Any]] = {}
-        eligible: list[tuple[bool, int, CandidateShard]] = []
-        first: set[str] = set()
+        eligible: list[tuple[int, str, CandidateShard]] = []
         ages = self.shadow.selection_age
         self.shadow.selection_round += 1
         offered_age = 2 * self.shadow.selection_round
@@ -102,20 +102,30 @@ class WorkloadShadowTick:
             ages.move_to_end(key)
             if len(ages) > MAX_SELECTION_KEYS:
                 ages.popitem(last=False)
-            eligible.append((key in first, age, candidate))
-            first.add(key)
-        # The stable sort keeps planner order for ties. Give distinct identities
-        # the first opportunities, then spend any spare budget on repeats.
-        eligible.sort(key=lambda entry: (entry[0], entry[1]))
-        for _, _, candidate in eligible:
+            eligible.append((age, key, candidate))
+        if not eligible:
+            return result
+        # Give distinct identities the first opportunities. Shuffle before the
+        # stable age sort so each round breaks ties and picks representatives
+        # independently of where they appeared in the production plan.
+        Random(self.shadow.selection_round).shuffle(eligible)
+        first: dict[str, tuple[int, str, CandidateShard]] = {}
+        repeated = []
+        for entry in eligible:
+            key = entry[1]
+            if key in first:
+                repeated.append(entry)
+            else:
+                first[key] = entry
+        ordered = sorted(first.values(), key=lambda entry: entry[0])
+        ordered.extend(sorted(repeated, key=lambda entry: entry[0]))
+        for _, key, candidate in ordered:
             before = self.checks
             fields = self.compare(candidate)
             if fields is not None:
                 result[(candidate.job_id, candidate.shard_id)] = fields
-            if self.checks > before:
-                key = candidate.spec["key_workload"]
-                if key in ages:
-                    ages[key] = offered_age + 1
+            if self.checks > before and key in ages:
+                ages[key] = offered_age + 1
         return result
 
     def compare(self, candidate: CandidateShard) -> dict[str, Any] | None:

@@ -131,10 +131,11 @@ row and censor counts, rank-bound use, retention counters, and comparison
 time. Other statuses give the reason for an absent result. The shadow
 compares workloads that have waited longest for a comparison first, with
 one opportunity per distinct eligible identity before it spends budget on
-duplicates. It keeps selection order for up to 2,048 recently eligible
-identities. The launch order still follows the production plan. Fairness
-is across offered starts and can lose continuity when identities leave
-the selection cache or the dispatcher restarts.
+duplicates. A reproducible permutation changes each selection round to
+break equal-age ties and choose the representative for a repeated digest.
+It keeps selection order for up to 2,048 recently eligible identities.
+Launch order follows the production plan. Selection can lose continuity
+when identities leave the selection cache or the dispatcher restarts.
 
 A tick performs at most eight comparisons, and starts another comparison only while its
 accumulated comparison time is below 4 ms. One comparison can cross that
