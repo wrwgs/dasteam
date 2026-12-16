@@ -10,6 +10,7 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -62,6 +63,76 @@ class TempDirCase(unittest.TestCase):
 # ------------------------------------------------------------------
 # dasteam tree sync / gc
 # ------------------------------------------------------------------
+
+def _git(workspace: Path, *args: str) -> bytes:
+    return subprocess.check_output(["git", "-C", str(workspace), *args], stderr=subprocess.STDOUT)
+
+
+def _commit_workspace(workspace: Path) -> str:
+    _git(workspace, "init", "--quiet")
+    _git(workspace, "add", ".")
+    _git(workspace, "-c", "user.name=Queue Test", "-c", "user.email=queue@example.com",
+         "-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "source")
+    return _git(workspace, "rev-parse", "HEAD^{tree}").decode().strip()
+
+
+class TestGitTreeIdentity(TempDirCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.ws = self.tmp / "checkout"
+        self.ws.mkdir()
+        self.file = self.ws / "src.txt"
+        self.file.write_text("original")
+        (self.ws / ".gitignore").write_text("ignored.txt\n")
+        self.tree = _commit_workspace(self.ws)
+
+    def sync(self, source: Path | None = None, name: str = "job") -> dict:
+        return mirror.ensure_tree(self.tmp / "mirror", source or self.ws, self.tmp / name)
+
+    def test_clean_linked_worktree_and_reuse_after_source_change(self) -> None:
+        linked = self.tmp / "linked"
+        _git(self.ws, "worktree", "add", "--detach", str(linked), "HEAD")
+        self.assertTrue((linked / ".git").is_file())
+        first = self.sync(linked)
+        (linked / "src.txt").write_text("edited later")
+        again = self.sync(linked)
+        self.assertEqual(first["source_tree"], self.tree)
+        self.assertEqual(again["source_tree"], self.tree)
+        self.assertTrue(again["reused"])
+
+    def test_dirty_and_untracked_checkouts_have_no_tree_id(self) -> None:
+        self.file.write_text("edited")
+        self.assertNotIn("source_tree", self.sync(name="dirty"))
+        self.file.write_text("original")
+        (self.ws / "untracked").write_text("new")
+        self.assertNotIn("source_tree", self.sync(name="untracked"))
+
+    def test_ignored_content_is_not_covered_by_git_tree_id(self) -> None:
+        (self.ws / "ignored.txt").write_text("outside the Git tree")
+        self.assertEqual(self.sync()["source_tree"], self.tree)
+        self.assertTrue((self.tmp / "job" / "ignored.txt").is_file())
+
+    def test_git_metadata_must_describe_the_synced_root(self) -> None:
+        child = self.ws / "child"
+        child.mkdir()
+        self.assertNotIn("source_tree", self.sync(child, "child-job"))
+        external = self.tmp / "non-git"
+        external.mkdir()
+        self.assertNotIn("source_tree", self.sync(external, "external-job"))
+
+    def test_clean_tree_change_during_sync_omits_identity(self) -> None:
+        sync_tree = MirrorStore.sync_tree
+
+        def change_after_copy(store, source, destination):
+            snapshot = sync_tree(store, source, destination)
+            self.file.write_text("replacement")
+            _commit_workspace(self.ws)
+            return snapshot
+
+        with mock.patch.object(MirrorStore, "sync_tree", change_after_copy):
+            self.assertNotIn("source_tree", self.sync())
+        self.assertNotEqual(_git(self.ws, "rev-parse", "HEAD^{tree}").decode().strip(), self.tree)
+
 
 class TestTreeSync(TempDirCase):
     def setUp(self) -> None:
@@ -264,6 +335,7 @@ TASK = (
     "print('root', os.environ['WS_ROOT'])\n"
     "print('src', open('src.txt').read())\n"
     "print('read', open(sys.argv[1]).read())\n"
+    "print('source tree', os.environ.get('QUEUE_SOURCE_TREE'))\n"
 )
 
 
@@ -302,7 +374,7 @@ class TestEndToEndJobTree(TempDirCase):
         task = [sys.executable, "-c", TASK, str(self.ws / "out" / "x")]
         raw = {
             "workspace": str(self.ws),
-            "env": {"WS_ROOT": str(self.ws)},
+            "env": {"WS_ROOT": str(self.ws), "QUEUE_SOURCE_TREE": "f" * 40},
             "shards": [
                 {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": ".",
                  "outputs": ["out"], "cores": 4, "mem_gib": 0.5, "expected_s": 30},
@@ -336,6 +408,12 @@ class TestEndToEndJobTree(TempDirCase):
         return [json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()]
 
     def test_the_whole_job_runs_in_one_snapshot_of_its_tree(self) -> None:
+        self._check_job_tree(_commit_workspace(self.ws))
+
+    def test_manifest_cannot_supply_identity_when_metadata_is_missing(self) -> None:
+        self._check_job_tree(None)
+
+    def _check_job_tree(self, source_tree: str | None) -> None:
         with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
                 mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
@@ -354,6 +432,7 @@ class TestEndToEndJobTree(TempDirCase):
             log = Path(self.row(job, sid)["log_path"]).read_text()
             self.assertIn(f"cwd {tree}\n", log)
             self.assertIn(f"root {tree}\n", log)
+            self.assertIn(f"source tree {source_tree}\n", log)
             self.assertIn("src v1\n", log)  # the snapshot taken at placement, also after the change
             self.assertIn(f"read built from v1 in {tree}\n", log)  # B's output, built once, in the tree
         self.assertFalse((self.ws / "out").exists())  # nothing ran in the home workspace
