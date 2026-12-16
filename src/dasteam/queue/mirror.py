@@ -612,8 +612,7 @@ def _clean_git_tree(source: str) -> str | None:
         top, sep, tree = identity.rstrip(b"\n").rpartition(b"\n")
         if not sep or os.path.realpath(os.fsdecode(top)) != source:
             return None
-        if git("status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none"):
-            return None
+        git("diff", "--quiet", "HEAD", "--")
         return source_tree_id(os.fsdecode(tree))
     except (OSError, subprocess.SubprocessError):
         return None

@@ -100,12 +100,12 @@ class TestGitTreeIdentity(TempDirCase):
         self.assertEqual(again["source_tree"], self.tree)
         self.assertTrue(again["reused"])
 
-    def test_dirty_and_untracked_checkouts_have_no_tree_id(self) -> None:
+    def test_tracked_changes_suppress_tree_id_but_untracked_files_do_not(self) -> None:
         self.file.write_text("edited")
         self.assertNotIn("source_tree", self.sync(name="dirty"))
         self.file.write_text("original")
         (self.ws / "untracked").write_text("new")
-        self.assertNotIn("source_tree", self.sync(name="untracked"))
+        self.assertEqual(self.sync(name="untracked")["source_tree"], self.tree)
 
     def test_ignored_content_is_not_covered_by_git_tree_id(self) -> None:
         (self.ws / "ignored.txt").write_text("outside the Git tree")
