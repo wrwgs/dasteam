@@ -755,6 +755,22 @@ def _darwin_phys_footprint_gib(pid: int) -> float | None:
     return None
 
 
+def proc_mapped_file_gib(pid: int) -> float | None:
+    """File-backed resident memory of one Linux process, or None when unavailable.
+
+    A missing measurement is not zero: the caller must retain a conservative fallback.
+    """
+    if sys.platform != "linux":
+        return None
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith("RssFile:"):
+                return float(line.split()[1]) / (1024.0 * 1024.0)
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def proc_private_gib(pid: int) -> float:
     """Measure private anonymous (+shmem+swap/compressed) footprint of one PID in GiB."""
     if sys.platform == "linux":

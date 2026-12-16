@@ -53,6 +53,18 @@ already reflect earlier no-ops; select `memory_predictor = "history"` for memory
 entirely on the filtered history. This leaves model CPU and duration predictions in place when
 `predictor = "model"`.
 
+## Versioned memory measurements
+
+Attempt receipts and run-data records carry `memory_v1`: the sampled private peak, raised
+when possible by the largest child's maximum RSS minus the largest sampled per-process mapped
+file size, and the largest sampled per-process mapped size. `source` identifies an adjusted
+RSS measurement, a conservative RSS fallback, or a sampled-only result. Missing mapped data is
+reported as null rather than zero; on platforms without that measurement the RSS fallback is
+kept conservative. Rebuilding old series marks their sampled private maximum `sampled_only`.
+Existing `peak_gib` and `anon_gib` retain their previous meaning, and these new fields do not
+change admission. Worker status also reports per-tree mapped samples and cgroup working set
+when available, to support a later host-safety comparison.
+
 ## Workload metadata
 
 A shard in a job manifest, a static queue node, or a generator's output may declare a stable logical workload

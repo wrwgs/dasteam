@@ -54,6 +54,7 @@ class RunRecord:
     # history of the runs finished before it); None when the event has none.
     default: tuple[float, float, float, float] | None = None
     workload_context: int | None = None  # version of a validated decision-time context
+    memory_v1: dict[str, Any] | None = None  # private and mapped peaks, when measured
 
     @property
     def input_size(self) -> tuple[int, int] | None:

@@ -238,6 +238,8 @@ def record_from_series(line: dict[str, Any], tracker: NeighbourTracker) -> RunRe
         input_files=_count(inputs.get("files")), input_bytes=_count(inputs.get("bytes")),
         input_unknown=_count(inputs.get("unknown")),
         default=default, workload_context=WORKLOAD_MODEL_VERSION if tracker.workload else None,
+        memory_v1=(line["memory_v1"] if isinstance(line.get("memory_v1"), dict) else
+                   {"private_peak_gib": max(mem), "mapped_peak_gib": None, "source": "sampled_only"} if mem else None),
     )
 
 

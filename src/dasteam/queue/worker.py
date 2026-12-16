@@ -27,7 +27,7 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, NfsSampler, boot_id
+from ..platform.metrics import HostSampler, NfsSampler, boot_id, proc_mapped_file_gib
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
@@ -39,6 +39,21 @@ from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, recla
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
 MAX_LOG_TAIL_BYTES = 16384
+
+
+def _mapped_by_tree(units: dict[str, dict[str, Any]]) -> dict[str, float | None]:
+    """Largest per-process mapped sample per tree; unknown stays unknown."""
+    out: dict[str, float | None] = {}
+    for tok, item in units.items():
+        tree = item.get("tree_v1") or f"unknown:{tok}"
+        value = item.get("mapped_v1_gib")
+        if tree not in out:
+            out[tree] = value
+        elif value is None or out[tree] is None:
+            out[tree] = None
+        else:
+            out[tree] = max(out[tree], value)
+    return out
 
 
 def validate_worker_name(name: str) -> str:
@@ -739,12 +754,16 @@ class QueueWorker:
             if st.alive:
                 queue_ema_cores += ema
 
+            mapped = [proc_mapped_file_gib(p) for p in st.pids]
+            mapped_gib = max(mapped) if mapped and all(v is not None for v in mapped) else None
             units_pub[tok] = {
                 "job_id": entry["job_id"],
                 "shard_id": entry["shard_id"],
                 "attempt": entry["attempt"],
                 "alive": bool(st.alive),
                 "mem_gib": round(st.mem_gib, 4),
+                "mapped_v1_gib": None if mapped_gib is None else round(mapped_gib, 4),
+                "tree_v1": entry.get("tree_path"),
                 "cpu_s": round(st.cpu_s, 3),
                 "cpu_used_s": round(self._cpu_used[tok], 3),
                 "ema_cores": round(ema, 3),
@@ -791,6 +810,7 @@ class QueueWorker:
 
         headroom = float(metrics.mem_headroom_gib or 0.0)
         queue_mem_room = self.containment.queue_mem_room_gib()
+        queue_working_set = self.containment.queue_working_set_gib()
         queue_priv = self.containment.queue_mem_priv_gib()
         if queue_priv is None:
             queue_priv = sum(float(u["mem_gib"]) for u in units_pub.values())
@@ -857,6 +877,7 @@ class QueueWorker:
             self._done_tokens = self._done_tokens & (active_cmd_tokens | kill_tokens | set(self._receipts.keys()))
 
         state: dict[str, Any] = {
+            "mapped_v1_by_tree": _mapped_by_tree(units_pub),
             "name": self.name,
             "host": socket.gethostname(),
             "boot": boot_id(),
@@ -873,6 +894,7 @@ class QueueWorker:
             "mem_avail_gib": round(metrics.mem_avail_gib, 2),
             "mem_headroom_gib": round(headroom, 2),
             "queue_mem_room_gib": None if queue_mem_room is None else round(queue_mem_room, 2),
+            "queue_working_set_v1_gib": None if queue_working_set is None else round(queue_working_set, 2),
             "queue_priv_gib": round(queue_priv, 2),
             "avail_room_gib": round(avail_room, 2),
             "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
