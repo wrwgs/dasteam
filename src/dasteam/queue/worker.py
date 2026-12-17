@@ -16,6 +16,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -138,12 +139,24 @@ class QueueWorker:
         cgroups, as `[local] host_cgroups` in its home's config says (either suffices)."""
         self.store = store
         self.config = config
+        # A default container hostname may change on restart and orphan an
+        # otherwise bounded pool, so persistent support requires an explicit name.
+        self._persistent_stable_name = bool(name)
         self.name = validate_worker_name(name or socket.gethostname())
         self.queue_name = queue_name
         self.accepts = sorted({str(a).strip() for a in (accepts or {"task"}) if str(a).strip()})
         if not self.accepts:
             raise UsageError("worker must accept at least one shard kind (e.g. task)")
         self.qcfg: QueueConfig = qcfg_override or config.queue_config(queue_name)
+        self._persistent_retry_at = 0.0
+        self._persistent_pool = None
+        self._persistent_reservation_cursor = 0
+        self._persistent_release_cursor = 0
+        self._persistent_maintenance_thread: threading.Thread | None = None
+        self._persistent_maintenance_retry_at = 0.0
+        self._persistent_size_retry_at = 0.0
+        self._persistent_eviction_retry_at = 0.0
+        self._persistent_reservation_results: dict[str, tuple[str | None, dict[str, Any]]] = {}
         self.containment = containment or select_containment_backend(
             prefer_cgroup=host_cgroups or config.local.host_cgroups,
             queue=f"{queue_name}-w-{self.name}",
@@ -303,6 +316,126 @@ class QueueWorker:
             except OSError:
                 pass
 
+    def _get_persistent_pool(self, *, create: bool):
+        if self._persistent_pool is not None:
+            return self._persistent_pool
+        if self.host_trees is None:
+            return None
+        from .persistent_pool import PersistentTreePool
+        # All workers sharing this local tree parent share one bounded pool;
+        # changing a worker alias must not silently orphan another pool.
+        root = self.host_trees.parent / '.dasteam-persistent'
+        if not create and not os.path.lexists(root):
+            return None
+        self._persistent_pool = PersistentTreePool(root, max_trees=self.qcfg.persistent_tree_limit)
+        return self._persistent_pool
+
+    def _persistent_owner(self) -> str:
+        return json.dumps([self.queue_name, self.name], separators=(',', ':'))
+
+    def _persistent_reservations(self, requests: object) -> dict[str, dict[str, Any]]:
+        """Process at most one declarative lease request per heartbeat.
+
+        Leases are never automatically released when a request disappears.
+        """
+        if (not self.qcfg.persistent_trees_enabled or self.containment.name != 'cgroupv2'
+                or not isinstance(requests, dict) or len(requests) > 64):
+            self._persistent_reservation_results.clear()
+            return {}
+        keys = sorted(key for key in requests if isinstance(key, str) and 0 < len(key) <= 256)
+        self._persistent_reservation_results = {key: value for key, value in self._persistent_reservation_results.items()
+                                                if key in keys}
+        if not keys:
+            return {}
+        def fingerprint(value: object) -> str | None:
+            if not isinstance(value, dict) or set(value) != {'job', 'checkout', 'compatibility', 'host', 'boot'}:
+                return None
+            limits = {'job': 256, 'checkout': 4096, 'compatibility': 69, 'host': 256, 'boot': 128}
+            if any(not isinstance(value[key], str) or not 0 < len(value[key]) <= limit
+                   for key, limit in limits.items()):
+                return None
+            return json.dumps(value, sort_keys=True, separators=(',', ':'))
+
+        key = keys[self._persistent_reservation_cursor % len(keys)]
+        self._persistent_reservation_cursor += 1
+        req = requests[key]
+        try:
+            digest = fingerprint(req)
+            if (digest is None or not self._persistent_stable_name or self.host_trees is None
+                    or req.get('host') != socket.gethostname() or req.get('boot') != boot_id()
+                    or not isinstance(req.get('job'), str) or not 0 < len(req['job']) <= 256
+                    or not isinstance(req.get('checkout'), str) or len(req['checkout']) > 4096
+                    or not os.path.isabs(req['checkout'])
+                    or not isinstance(req.get('compatibility'), str)
+                    or not re.fullmatch(r'lake:[0-9a-f]{64}', req['compatibility'])):
+                raise UsageError('invalid or unqualified persistent reservation')
+            pool = self._get_persistent_pool(create=True)
+            assert pool is not None
+            # A missing key cannot be recreated once a generation exists.
+            # Initialize it while the pool is still empty, before reserving.
+            pool.environment_key(boot=boot_id())
+            checkout = os.path.realpath(req['checkout'])
+            row = pool.reserve(checkout=checkout, compatibility=req['compatibility'], owner=self._persistent_owner(),
+                               job=req['job'], token=key, boot=boot_id())
+            if row is None:
+                self._start_persistent_maintenance(pool, checkout=checkout)
+            response = {'state': 'waiting'} if row is None else {
+                'state': 'leased', 'generation': row['id'], 'checkout': checkout,
+                'compatibility': req['compatibility'], 'lease_token': key,
+                'job': req['job'], 'host': socket.gethostname(), 'boot': boot_id(),
+            }
+        except (OSError, ValueError, TypeError, UsageError, sqlite3.Error) as exc:
+            digest = fingerprint(req)
+            code = getattr(exc, 'sqlite_errorcode', 0) or 0
+            if isinstance(exc, sqlite3.OperationalError) and ((code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                                                              or 'locked' in str(exc).lower() or 'busy' in str(exc).lower()):
+                response = {'state': 'waiting'}
+            else:
+                response = {'state': 'rejected', 'reason': str(exc)}
+        self._persistent_reservation_results[key] = (digest, response)
+        # A response belongs only to its exact request; do not publish a cached
+        # success if a command with the same token was changed.
+        out: dict[str, dict[str, Any]] = {}
+        for request_id in keys:
+            cached = self._persistent_reservation_results.get(request_id)
+            if cached is None:
+                continue
+            current = fingerprint(requests[request_id])
+            if cached[0] == current:
+                if cached[1].get('state') == 'leased' and (
+                        cached[1].get('host') != socket.gethostname() or cached[1].get('boot') != boot_id()):
+                    continue
+                out[request_id] = cached[1]
+        return out
+
+    def _start_persistent_maintenance(self, pool: Any, *, checkout: str | None = None) -> None:
+        """Run one eviction or one logical-size scan away from the heartbeat."""
+        if self._persistent_maintenance_thread and self._persistent_maintenance_thread.is_alive():
+            return
+        if time.monotonic() < self._persistent_maintenance_retry_at:
+            return
+        if checkout is None and time.monotonic() < self._persistent_size_retry_at:
+            return
+        if checkout is not None and time.monotonic() < self._persistent_eviction_retry_at:
+            return
+        def maintain() -> None:
+            try:
+                if checkout is not None:
+                    if not pool.evict_for_capacity(checkout=checkout, boot=boot_id()):
+                        self._persistent_eviction_retry_at = time.monotonic() + 5.0
+                else:
+                    if pool.evict_for_capacity(checkout=None, boot=boot_id()):
+                        return
+                    generation = pool.next_unmeasured_ready()
+                    if generation is None or not pool.measure_ready_size(generation=generation):
+                        self._persistent_size_retry_at = time.monotonic() + 30.0
+            except (OSError, ValueError, UsageError, sqlite3.Error) as exc:
+                self._persistent_maintenance_retry_at = time.monotonic() + 30.0
+                print(f'queue worker: persistent maintenance deferred: {exc}', file=sys.stderr, flush=True)
+        self._persistent_maintenance_thread = threading.Thread(target=maintain,
+                                                               name=f'worker-persistent-{self.name}', daemon=True)
+        self._persistent_maintenance_thread.start()
+
     def _spawn_attempt(self, spec: dict[str, Any], now: float) -> None:
         token = str(spec["token"])
         job_id = str(spec["job_id"])
@@ -317,8 +450,39 @@ class QueueWorker:
             job_id, shard_id, attempt_n, token
         )
         tree: dict[str, Any] | None = None
+        persistent = spec.get('persistent_tree')
+        if persistent is not None and spec.get('tree') != 'host':
+            self._receipts[token] = {
+                'token': token, 'exit_code': TREE_UNUSABLE_EXIT, 'timed_out': False,
+                'unit_oom': False, 'oom_killed': False, 'wall_s': 0.01, 'peak_gib': 0.0,
+                'cpu_s': 0.0, 'ended_at': now, 'log_tail': 'queue worker: persistent trees are unavailable\n',
+            }
+            self._done_tokens.add(token)
+            return
+        frozen_fields = ('frozen_source', 'frozen_snapshot', 'frozen_tree_id')
+        if spec.get('tree') != 'host' and any(key in spec for key in frozen_fields):
+            self._receipts[token] = {
+                'token': token, 'exit_code': TREE_UNUSABLE_EXIT, 'timed_out': False,
+                'unit_oom': False, 'oom_killed': False, 'wall_s': 0.01, 'peak_gib': 0.0,
+                'cpu_s': 0.0, 'ended_at': now, 'log_tail': 'queue worker: frozen source needs a host tree\n',
+            }
+            self._done_tokens.add(token)
+            return
         if spec.get("tree") == "host":
             workspace = str(spec.get("workspace") or "")
+            frozen_source = spec.get('frozen_source')
+            generation = spec.get('frozen_tree_id')
+            tree_owner = job_id
+            if any(key in spec for key in frozen_fields) and not all(
+                    isinstance(value, str) and value for value in
+                    (frozen_source, generation, spec.get('frozen_snapshot'), tree_owner)):
+                self._receipts[token] = {
+                    "token": token, "exit_code": TREE_UNUSABLE_EXIT, "timed_out": False,
+                    "unit_oom": False, "oom_killed": False, "wall_s": 0.01, "peak_gib": 0.0,
+                    "cpu_s": 0.0, "ended_at": now, "log_tail": "queue worker: incomplete frozen source\n",
+                }
+                self._done_tokens.add(token)
+                return
             if self.host_trees is None or not workspace:
                 why = "this worker has no host trees" if self.host_trees is None else "the run names no workspace"
                 self._receipts[token] = {
@@ -328,7 +492,55 @@ class QueueWorker:
                 }
                 self._done_tokens.add(token)
                 return
-            tree_path = str(mirror.job_tree_path(self.host_trees, job_id, workspace))
+            tree_path_obj = mirror.job_tree_path(self.host_trees, tree_owner, workspace)
+            if persistent is not None:
+                if time.monotonic() < self._persistent_retry_at:
+                    return
+                try:
+                    if (not isinstance(persistent, dict) or not frozen_source or not spec.get('frozen_snapshot')
+                            or not self._persistent_stable_name
+                            or not isinstance(persistent.get('compatibility'), str)
+                            or not persistent['compatibility'].startswith('lake:')
+                            or persistent['compatibility'] == 'lake:'
+                            or persistent.get('checkout') != os.path.realpath(workspace)
+                            or persistent.get('host') != socket.gethostname()
+                            or persistent.get('boot') != boot_id()):
+                        raise UsageError('incomplete or unqualified persistent tree')
+                    # Turning the switch off prevents new reservations, but
+                    # already leased jobs must retain their frozen tree.
+                    pool = self._get_persistent_pool(create=self.qcfg.persistent_trees_enabled)
+                    if pool is None:
+                        raise UsageError('persistent tree pool is unavailable')
+                    if not pool.pin_attempt(generation=persistent.get('generation'), checkout=persistent['checkout'],
+                                            compatibility=persistent['compatibility'], owner=self._persistent_owner(),
+                                            job=tree_owner, token=persistent.get('lease_token'), attempt_token=token,
+                                            boot=boot_id()):
+                        raise UsageError('persistent tree lease is unavailable')
+                    tree_path_obj = pool.root / persistent['generation']
+                except (OSError, ValueError, UsageError, sqlite3.Error) as e:
+                    code = getattr(e, 'sqlite_errorcode', 0) or 0
+                    if (isinstance(e, sqlite3.OperationalError)
+                            and ((code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+                                 or 'locked' in str(e).lower() or 'busy' in str(e).lower())):
+                        # The dispatcher will resend the still-unacknowledged
+                        # attempt. Limit a busy registry to one short wait per
+                        # tick instead of failing or blocking the heartbeat.
+                        self._persistent_retry_at = time.monotonic() + 1.0
+                        return
+                    self._receipts[token] = {
+                        'token': token, 'exit_code': TREE_UNUSABLE_EXIT, 'timed_out': False,
+                        'unit_oom': False, 'oom_killed': False, 'wall_s': 0.01, 'peak_gib': 0.0,
+                        'cpu_s': 0.0, 'ended_at': now, 'log_tail': f'queue worker: persistent tree refused: {e}\n',
+                    }
+                    self._done_tokens.add(token)
+                    return
+            elif generation:
+                # Keep all generations under the job's GC directory while never
+                # reusing a lost generation's writable path.
+                import hashlib
+                suffix = hashlib.sha256(str(generation).encode()).hexdigest()[:20]
+                tree_path_obj = tree_path_obj.with_name(tree_path_obj.name + '-frozen-' + suffix)
+            tree_path = str(tree_path_obj)
             try:
                 spec = rewrite_run_spec(spec, workspace, tree_path)
             except mirror.MirrorError as e:
@@ -340,8 +552,21 @@ class QueueWorker:
                 self._done_tokens.add(token)
                 return
             cwd = str(spec.get("cwd") or tree_path)
-            tree = {"root": self.mirror_root, "workspace": workspace, "path": tree_path, "job": job_id,
+            frozen = spec.get('frozen_source')
+            tree = {"root": self.mirror_root, "workspace": str(frozen or workspace), "path": tree_path, "job": tree_owner,
                     "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot")}
+            if frozen:
+                tree['frozen_snapshot'] = spec.get('frozen_snapshot')
+                tree['source_tree'] = spec.get('frozen_source_tree')
+            if persistent is not None:
+                tree['persistent'] = True
+                tree['snapshot'] = spec.get('frozen_snapshot')
+                tree['compatibility'] = persistent['compatibility']
+                tree['persistent_lease'] = {
+                    'generation': persistent['generation'], 'owner': self._persistent_owner(),
+                    'job': tree_owner, 'token': persistent['lease_token'], 'attempt_token': token,
+                    'boot': boot_id(),
+                }
         if tree is None and not Path(cwd).is_dir():
             self._receipts[token] = {
                 "token": token,
@@ -413,26 +638,57 @@ class QueueWorker:
         }
         if tree is not None:
             token_payload["tree"] = tree
-        atomic_write_text(token_p, json.dumps(token_payload))
-
-        spawn_env = dict(os.environ)
-        for k in unset_env:
-            spawn_env.pop(k, None)
-        pkg_src = str(Path(__file__).resolve().parents[2])
-        existing_pp = spawn_env.get("PYTHONPATH", "")
-        pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
-        if pkg_src not in pp_parts:
-            spawn_env["PYTHONPATH"] = os.pathsep.join([pkg_src, *pp_parts]) if pp_parts else pkg_src
-
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=spawn_env,
-            start_new_session=True,
-            close_fds=True,
-        )
+        held_cgroup = None
+        if persistent is not None:
+            from .persistent_pool import HeldCgroup
+            held_cgroup = HeldCgroup.open(unit)
+            if held_cgroup is None:
+                self.containment.cleanup_unit(unit)
+                self._receipts[token] = {
+                    'token': token, 'exit_code': TREE_UNUSABLE_EXIT, 'timed_out': False,
+                    'unit_oom': False, 'oom_killed': False, 'wall_s': 0.01, 'peak_gib': 0.0,
+                    'cpu_s': 0.0, 'ended_at': now, 'log_tail': 'queue worker: cannot hold persistent cgroup\n',
+                }
+                self._done_tokens.add(token)
+                return
+        try:
+            from .shard_environment import runner_process_environment, effective_shard_environment
+            pkg_src = str(Path(__file__).resolve().parents[2])
+            spawn_env = runner_process_environment(os.environ, unset=unset_env, package_source=pkg_src)
+            if persistent is not None:
+                try:
+                    from .environment_identity import queue_origin_environment_identity
+                    source = tree.get('source_tree')
+                    origin = self.queue_environment_origin(spec, out_dir, in_tree=True, source_tree=source)
+                    if origin is None:
+                        raise UsageError('cannot establish queue environment origin')
+                    effective = effective_shard_environment(spawn_env, who=spec.get('who'), explicit=shard_env,
+                                                            source_tree=mirror.source_tree_id(source))
+                    key = pool.environment_key(boot=boot_id())
+                    tree['environment_proof'] = {'origin': origin,
+                        'identity': queue_origin_environment_identity(effective, key=key, injected=origin),
+                        'pool_limit': self.qcfg.persistent_tree_limit}
+                except (OSError, ValueError, UsageError, mirror.MirrorError, sqlite3.Error) as exc:
+                    self._close_held_cgroup({'held_cgroup': held_cgroup})
+                    self.containment.cleanup_unit(unit)
+                    self._receipts[token] = {'token': token, 'exit_code': TREE_UNUSABLE_EXIT, 'timed_out': False,
+                        'unit_oom': False, 'oom_killed': False, 'wall_s': 0.01, 'peak_gib': 0.0,
+                        'cpu_s': 0.0, 'ended_at': now, 'log_tail': f'queue worker: environment refused: {exc}\n'}
+                    self._done_tokens.add(token)
+                    return
+            atomic_write_text(token_p, json.dumps(token_payload))
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=spawn_env,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except BaseException:
+            self._close_held_cgroup({'held_cgroup': held_cgroup})
+            raise
         self._runner_procs.append(proc)
         self._units[token] = {
             "token": token,
@@ -453,6 +709,10 @@ class QueueWorker:
             "pid": None,
             "pgid": None,
             "tree_path": tree["path"] if tree is not None else None,
+            "tree_job": tree["job"] if tree is not None else job_id,
+            "persistent_lease": tree.get('persistent_lease') if tree is not None else None,
+            "held_cgroup": held_cgroup,
+            "runner_proc": proc if persistent is not None else None,
         }
 
     def shard_env(self, spec: dict[str, Any], out_dir: Path, *, in_tree: bool) -> dict[str, str]:
@@ -465,6 +725,111 @@ class QueueWorker:
         env["VQ_OUT"] = str(out_dir)
         env["QUEUE_WORKER"] = self.name
         return env
+
+    def queue_environment_origin(self, spec: dict[str, Any], out_dir: Path, *, in_tree: bool,
+                                 source_tree: object) -> dict[str, str] | None:
+        """Derive queue-provided values, retaining any later host overrides.
+
+        This is a preview from the dispatcher's run spec. Authentication and
+        a comparison with the gated process remain necessary before reuse.
+        """
+        from .shard_environment import dispatcher_queue_environment
+        try:
+            if type(in_tree) is not bool or not isinstance(spec.get('env'), dict):
+                return None
+            job = spec['job_id']
+            shard, token, attempt, cores = spec['shard_id'], spec['token'], spec['attempt'], spec['cores']
+            if (not all(isinstance(value, str) and value for value in (job, shard, token))
+                    or type(attempt) is not int or attempt < 1 or type(cores) is not int or cores < 1):
+                return None
+            original = dispatcher_queue_environment(job=job, shard=shard, attempt=attempt,
+                                                    token=token, jobs=str(cores), out=None)
+            if any(spec['env'].get(name) != value for name, value in original.items()):
+                return None
+            overwritten = self.tree_env if in_tree else {}
+            injected = {name: value for name, value in original.items() if name not in overwritten}
+            injected.update({'QUEUE_OUT': str(out_dir), 'VQ_OUT': str(out_dir), 'QUEUE_WORKER': self.name})
+            # QUEUE_WHO reflects the submitter: keep it in the fingerprint.
+            source = mirror.source_tree_id(source_tree) if in_tree else None
+            if source is not None:
+                injected[mirror.SOURCE_TREE_ENV] = source
+            return injected
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _close_held_cgroup(entry: dict[str, Any]) -> None:
+        held = entry.pop('held_cgroup', None)
+        if held is not None:
+            try:
+                held.close()
+            except OSError as exc:
+                print(f'queue worker: cannot close persistent cgroup handle: {exc}', file=sys.stderr, flush=True)
+
+    def _unpin_completed_attempt(self, entry: dict[str, Any], receipt: object) -> bool:
+        """Fence a trusted attempt by its exited runner and empty held cgroup."""
+        from .persistent_pool import persistent_attachment_evidence
+        lease, held, proc, unit = (entry.get('persistent_lease'), entry.get('held_cgroup'),
+                                   entry.get('runner_proc'), entry.get('unit'))
+        if (not isinstance(lease, dict) or held is None or proc is None or proc.poll() is None
+                or not isinstance(receipt, dict) or receipt.get('token') != entry.get('token')):
+            return False
+        preparation = receipt.get('tree_preparation')
+        evidence = preparation.get('persistent_attachment') if isinstance(preparation, dict) else None
+        attachment = evidence.get('cgroup_identity') if isinstance(evidence, dict) else None
+        expected = persistent_attachment_evidence(unit, entry.get('token'), lease, attachment)
+        if expected is None or evidence != expected or not held.stopped(attachment=attachment):
+            return False
+        try:
+            pool = self._get_persistent_pool(create=False)
+            return bool(pool and pool.unpin_attempt(generation=lease['generation'], owner=lease['owner'],
+                        token=lease['token'], attempt_token=lease['attempt_token'], boot=lease['boot']))
+        except (KeyError, OSError, ValueError, UsageError, sqlite3.Error):
+            return False
+
+    def _release_terminal_persistent_lease(self) -> None:
+        """Reconcile at most one of this worker's leases per heartbeat."""
+        try:
+            pool = self._get_persistent_pool(create=False)
+            if pool is None:
+                return
+            owner, boot = self._persistent_owner(), boot_id()
+            leases = [row for row in pool.list() if row.get('state') == 'leased'
+                      and row.get('lease_owner') == owner and row.get('boot') == boot]
+            if not leases:
+                return
+            row = leases[self._persistent_release_cursor % len(leases)]
+            self._persistent_release_cursor += 1
+            job = self.store.get_job(job_id=row['lease_job'])
+            if (not isinstance(job, dict) or job.get('queue_name') != self.queue_name
+                    or job.get('state') not in ('done', 'failed', 'cancelled')):
+                return
+            pool.release(generation=row['id'], owner=owner, job=row['lease_job'], token=row['lease_token'],
+                         boot=boot, valid=job['state'] == 'done', size_bytes=0)
+        except Exception:
+            # Failure or uncertain state leaves the lease pinned for recovery.
+            return
+
+    def preview_environment_identity(self, spec: dict[str, Any], out_dir: Path, *, in_tree: bool,
+                                     source_tree: object, key: bytes, ignored: frozenset[str]) -> str:
+        """Fingerprint a post-rewrite run spec without exporting its environment.
+
+        This prediction is not authorization: the caller must use an approved
+        exclusion policy and compare against the gated runner's actual values.
+        """
+        from .environment_identity import queue_build_environment_identity
+        from .shard_environment import effective_shard_environment, runner_process_environment
+        if type(in_tree) is not bool:
+            raise UsageError('runtime environment preview needs an explicit tree mode')
+        if not isinstance(ignored, frozenset) or ignored:
+            raise UsageError('per-build environment exclusions are not allowed')
+        unset = [str(name) for name in (spec.get('unset_env') or [])]
+        package_source = str(Path(__file__).resolve().parents[2])
+        inherited = runner_process_environment(os.environ, unset=unset, package_source=package_source)
+        explicit = self.shard_env(spec, out_dir, in_tree=in_tree)
+        effective = effective_shard_environment(inherited, who=spec.get('who'), explicit=explicit,
+                                                source_tree=mirror.source_tree_id(source_tree) if in_tree else None)
+        return queue_build_environment_identity(effective, key=key)
 
     def _kill_unit_entry(self, entry: dict[str, Any], *, grace_s: float | None = None) -> None:
         unit = entry["unit"]
@@ -479,6 +844,7 @@ class QueueWorker:
                 pass
         be = backend_for_unit(unit, self.containment)
         be.kill_unit(unit, pid=pid, pgid=pgid, grace_s=grace_s if grace_s is not None else float(entry.get("reap_grace_s", 5.0)))
+        self._close_held_cgroup(entry)
         be.cleanup_unit(unit)
 
     def _rehydrate_existing(self) -> None:
@@ -550,6 +916,8 @@ class QueueWorker:
                     "pid": pid,
                     "pgid": pgid,
                     "tree_path": (data.get("tree") or {}).get("path"),
+                    "tree_job": (data.get("tree") or {}).get("job") or str(data.get("job_id") or ""),
+                    "persistent_lease": (data.get("tree") or {}).get('persistent_lease'),
                 }
             elif claim_p.is_file():
                 # Old dead claim without receipt: prevent re-spawn on stale cmd
@@ -583,6 +951,7 @@ class QueueWorker:
         # 1. Read declarative command from dispatcher
         cmd = self.store.get_queue_meta(queue_name=self.queue_name, key=worker_cmd_key(self.name)) or {}
         seen_cmd_t = float(cmd.get("t") or 0.0)
+        persistent_reservations = self._persistent_reservations(cmd.get('persistent_reserve'))
         ack_tokens = set(cmd.get("ack_receipts") or [])
         for tok in ack_tokens:
             self._receipts.pop(tok, None)
@@ -600,7 +969,10 @@ class QueueWorker:
             self._done_tokens.add(tok)
             entry = self._units.pop(tok, None)
             if entry is not None:
-                self._kill_unit_entry(entry, grace_s=5.0)
+                try:
+                    self._kill_unit_entry(entry, grace_s=5.0)
+                finally:
+                    self._close_held_cgroup(entry)
                 self._unlink_quiet([
                     Path(entry["token_path"]),
                     Path(entry["claim_path"]),
@@ -649,9 +1021,15 @@ class QueueWorker:
                     rec = json.loads(receipt_p.read_text(encoding="utf-8"))
                 except Exception:
                     rec = {"token": tok, "exit_code": 1, "wall_s": 1.0, "peak_gib": 0.0, "cpu_s": 0.0}
+                runner_proc = entry.get('runner_proc')
+                if entry.get('persistent_lease') and runner_proc is not None and runner_proc.poll() is None:
+                    continue
                 # What it used since it was last seen (all of it if it never was)
                 self._queue_cpu.add(float(rec.get("cpu_s") or 0.0) - self._cpu_used.get(tok, 0.0))
                 be.kill_unit(unit, pid=pid, pgid=pgid, grace_s=float(entry.get("reap_grace_s", 5.0)))
+                if entry.get('persistent_lease'):
+                    self._unpin_completed_attempt(entry, rec)
+                self._close_held_cgroup(entry)
                 be.cleanup_unit(unit)
                 if not entry.get("shared_io"):
                     rec["log_tail"] = _read_log_tail(log_p)
@@ -666,6 +1044,7 @@ class QueueWorker:
                     Path(str(receipt_p) + ".tree-prep"),
                 ]
                 self._done_tokens.add(tok)
+                self._close_held_cgroup(entry)
                 self._units.pop(tok, None)
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
@@ -679,6 +1058,7 @@ class QueueWorker:
                 dead_t = self._dead_since.setdefault(tok, now)
                 if (now - dead_t) >= 15.0:
                     # Runner disappeared without ever flushing receipt_p; clean up unit to avoid leaking cgroups
+                    self._close_held_cgroup(entry)
                     be.cleanup_unit(unit)
                     self._unlink_quiet([
                         Path(entry["token_path"]),
@@ -687,6 +1067,7 @@ class QueueWorker:
                         Path(entry["wreceipt_path"]),
                     ])
                     self._done_tokens.add(tok)
+                    self._close_held_cgroup(entry)
                     self._units.pop(tok, None)
                     self._cpu_prev.pop(tok, None)
                     self._cpu_ema.pop(tok, None)
@@ -729,6 +1110,7 @@ class QueueWorker:
                     wreceipt_p,
                 ]
                 self._done_tokens.add(tok)
+                self._close_held_cgroup(entry)
                 self._units.pop(tok, None)
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
@@ -887,6 +1269,9 @@ class QueueWorker:
             active_cmd_tokens = set(run_map.keys()) if isinstance(run_map, dict) else set()
             self._done_tokens = self._done_tokens & (active_cmd_tokens | kill_tokens | set(self._receipts.keys()))
 
+        self._release_terminal_persistent_lease()
+        if self.qcfg.persistent_trees_enabled and self._persistent_pool is not None:
+            self._start_persistent_maintenance(self._persistent_pool)
         state: dict[str, Any] = {
             "mapped_v1_by_tree": _mapped_by_tree(units_pub),
             "name": self.name,
@@ -920,6 +1305,17 @@ class QueueWorker:
             "receipts": dict(self._receipts),
             "limits_restored": dict(self._limits_restored),
         }
+        if self.qcfg.persistent_trees_enabled and isinstance(cmd.get('persistent_reserve'), dict):
+            state['persistent_reservations'] = persistent_reservations
+        if self.qcfg.persistent_trees_enabled and self._persistent_pool is not None:
+            try:
+                state['persistent_pool'] = self._persistent_pool.size_summary()
+            except (OSError, ValueError, UsageError, sqlite3.Error):
+                pass
+        if (self.qcfg.persistent_trees_enabled and self._persistent_stable_name and self.host_trees is not None
+                and self.containment.name == 'cgroupv2' and state['host'].strip() == state['host'] and state['host']
+                and state['boot'].strip() == state['boot'] and state['boot'].casefold() not in ('', 'unknown', 'none', 'null')):
+            state['persistent_trees'] = True
         if nfs is not None:
             state["nfs"] = nfs
         if self.host_trees is not None:
@@ -941,6 +1337,8 @@ class QueueWorker:
         assert self.host_trees is not None
         keep = {mirror.job_trees_dir(self.host_trees, j).name for j in keep_jobs}
         keep |= {mirror.job_trees_dir(self.host_trees, str(e["job_id"])).name for e in self._units.values()}
+        keep |= {mirror.job_trees_dir(self.host_trees, str(e.get("tree_job") or e["job_id"])).name
+                 for e in self._units.values()}
         for d in sorted(self.host_trees.iterdir()):
             if d.name in keep or d.name.startswith(".") or not d.is_dir() or d.is_symlink():
                 continue
@@ -977,6 +1375,27 @@ class QueueWorker:
             rec = mirror.tree_record(marker.with_suffix(""))
             if rec and rec.get("job") and rec.get("snapshot"):
                 out[str(rec["job"])] = str(rec["snapshot"])
+        if self.host_trees is not None:
+            try:
+                pool = self._get_persistent_pool(create=False)
+                rows = pool.list() if pool is not None else ()
+                for row in rows:
+                    if (row['state'] != 'leased' or row['lease_owner'] != self._persistent_owner()
+                            or row['boot'] != boot_id() or not isinstance(row['id'], str)
+                            or not re.fullmatch(r'[0-9a-f]{32}', row['id'])
+                            or not isinstance(row['lease_job'], str) or not row['lease_job']):
+                        continue
+                    path = pool.root / row['id']
+                    rec = mirror.tree_record(path) or {}
+                    if (not path.is_symlink() and path.is_dir()
+                            and not os.path.lexists(pool.root / f".{row['id']}.dirty")
+                            and rec.get('job') == row['lease_job']
+                            and rec.get('compatibility') == row['compatibility']
+                            and isinstance(rec.get('snapshot'), str) and rec['snapshot']):
+                        out[str(row['lease_job'])] = str(rec['snapshot'])
+            except (OSError, UsageError, sqlite3.Error):
+                # A missing or busy registry must not invent a tree snapshot.
+                pass
         return out
 
     def _collect_host_volume(self, now: float) -> None:
@@ -1088,7 +1507,12 @@ class QueueWorker:
                         self._kill_unit_entry(entry, grace_s=3.0)
                     except Exception:
                         pass
+                    finally:
+                        self._close_held_cgroup(entry)
                 self._units.clear()
+            else:
+                for entry in self._units.values():
+                    self._close_held_cgroup(entry)
             if not self._units and not self._receipts:
                 try:
                     self.store.delete_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name))

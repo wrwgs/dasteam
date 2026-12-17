@@ -241,6 +241,15 @@ class MappedCharge(unittest.TestCase):
         self.assertEqual(shared_waiting[0], "/src")
         self.assertEqual(shared_running[0], shared_waiting[0])
 
+    def test_frozen_local_tree_gets_its_own_mapped_charge(self) -> None:
+        est = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout='/src')
+        cand = CandidateShard('job', 's', 't', 'default', 'medium', {}, 0.0, 1.0, 1.0, 30.0,
+                              in_tree=True, isolated_local=True, est=est)
+        waiting = candidate_mapped(cand, worker=None, is_local=True, host_trees=False)
+        running = running_charge(est, 'job', private_copy=True, resident=0.0)
+        self.assertEqual(waiting[0], 'job:/src')
+        self.assertEqual(running[0], waiting[0])
+
     def test_start_keeps_the_mapped_charge(self) -> None:
         est = PlanEstimate(1.0, 1.5, None, 1.0, 30.0, src="private", mapped_gib=3.0, checkout="/src")
         cand = CandidateShard(

@@ -139,7 +139,8 @@ def candidate_mapped(
     est = cand.est_on(worker)
     if est.mapped_gib is None or not est.checkout:
         return (None, None, 0.0)
-    private_copy = own_host_tree(is_local=is_local, in_tree=cand.in_tree, host_trees=host_trees)
+    private_copy = (is_local and cand.isolated_local) or own_host_tree(
+        is_local=is_local, in_tree=cand.in_tree, host_trees=host_trees)
     key = f"{cand.job_id}:{est.checkout}" if private_copy else est.checkout
     return (key, float(est.mapped_gib), 0.0)
 
@@ -1400,6 +1401,8 @@ class CandidateShard:
     # On a remote worker it runs in that worker's copy of the workspace (its job has builds); the
     # shard of a job that names no build runs in the shared workspace.
     in_tree: bool = True
+    # Opt-in frozen-source jobs use a private per-job tree even on the dispatcher host.
+    isolated_local: bool = False
     # The capabilities its job requires (all its shards', `job_requires`): it runs only on a host
     # that has every one.
     requires: frozenset[str] = frozenset()
@@ -1409,6 +1412,7 @@ class CandidateShard:
     # None, the one `est` for every worker.
     estimator: Callable[[str | None], PlanEstimate] | None = field(default=None, repr=False, compare=False)
     _on: dict[str | None, PlanEstimate] = field(default_factory=dict, repr=False, compare=False)
+    persistent_workers: frozenset[str] = frozenset()
 
     @property
     def mem_item(self) -> tuple[float, ...]:
@@ -1783,6 +1787,8 @@ class _WorkerState:
         return LOCAL_HOST if self.is_local else str(self.name)
 
     def eligible(self, cand: CandidateShard) -> bool:
+        if cand.persistent_workers and (self.is_local or self.name not in cand.persistent_workers):
+            return False
         # Even a bound job cannot start a host-tree shard on an old worker
         # that cannot enforce the file limit.
         if cand.in_tree and not self.is_local and not self.host_trees:
@@ -1792,7 +1798,7 @@ class _WorkerState:
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
             return False
         if cand.job_host is not None:
-            return self.host == cand.job_host  # all of a job's shards run on its host
+            return self.host == cand.job_host
         return self.may_host(cand)
 
     def may_host(self, cand: CandidateShard) -> bool:
@@ -2134,7 +2140,9 @@ def plan(
                     job_host=job_host,
                     home_only=home_only,
                     in_tree=in_tree,
+                    isolated_local=bool(job.get('_persistent_preparation')),
                     requires=requires,
+                    persistent_workers=frozenset(job.get('_persistent_workers') or ()) if not home_only else frozenset(),
                 )
             )
 

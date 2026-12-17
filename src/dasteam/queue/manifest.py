@@ -641,6 +641,9 @@ def validate_manifest(
     ver = raw.get("version", 1)
     if ver not in (1, 2):
         raise UsageError(f"unsupported manifest version {ver!r} (expected 1 or 2)")
+    persistent_tree = raw.get('persistent_tree', False)
+    if type(persistent_tree) is not bool:
+        raise UsageError("manifest 'persistent_tree' must be a boolean")
 
     base = (base_dir or Path.cwd()).resolve()
     ws_raw = raw.get("workspace")
@@ -937,4 +940,6 @@ def validate_manifest(
         "packages": packages,
         "shards": [shards_by_id[sid] for sid in topo],
     }
+    if persistent_tree:
+        normalized['persistent_tree'] = True
     return normalized, warnings

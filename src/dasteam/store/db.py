@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import math
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -42,7 +45,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -152,6 +155,23 @@ CREATE TABLE IF NOT EXISTS shards (
     instance_of TEXT,
     tree        TEXT,
     PRIMARY KEY (job_id, shard_id)
+);
+
+CREATE TABLE IF NOT EXISTS persistent_preparations (
+    job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+    state TEXT NOT NULL,
+    token TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    snapshot TEXT,
+    path TEXT,
+    source_tree TEXT,
+    duration_s REAL,
+    source_bytes_copied INTEGER,
+    snapshot_bytes INTEGER
+);
+CREATE TABLE IF NOT EXISTS persistent_attempt_tokens (
+    token TEXT PRIMARY KEY,
+    job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS shard_history (
@@ -757,6 +777,7 @@ class LocalStore:
         adds the `managed_teams` and `managed_members` tables (created by the schema script);
         version 38 adds `sessions.cli_pid` and `sessions.turn_end_at` (the CLI's process and the
         last turn end the Stop hook let happen; unknown for older rows).
+        Version 39 adds persistent source preparation and fencing tables.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -4690,6 +4711,230 @@ class LocalStore:
             return False
         joined = self._joined(conn, by_key, team)
         return bool(joined and joined["role"] in STAFFING_ROLES)
+
+    def create_persistent_preparation(self, *, job_id: str) -> bool:
+        """Queue one frozen source for an explicitly qualified, unplaced Lake job."""
+        from ..queue.persistent_lake import lake_manifest_eligible, qualification_request_key
+        with self._tx(write=True) as conn:
+            job = conn.execute('SELECT queue_name,state,cancel_requested,host,approval,manifest FROM jobs WHERE id=?',
+                               (job_id,)).fetchone()
+            if not job or job['state'] != 'queued' or job['cancel_requested'] or job['host'] or job['approval'] == 'pending':
+                return False
+            qcfg = self.config.queue_config(job['queue_name'])
+            if (not qcfg.persistent_trees_enabled or not lake_manifest_eligible(
+                    json.loads(job['manifest']), approved_targets=frozenset(qcfg.persistent_lake_targets))):
+                return False
+            cur = conn.execute('INSERT OR IGNORE INTO persistent_preparations(job_id,state) VALUES (?,?)',
+                               (job_id, 'pending'))
+            if cur.rowcount == 1:
+                conn.execute('INSERT OR REPLACE INTO queue_meta(queue_name,key,value_json,updated_at) VALUES (?,?,?,?)',
+                             (job['queue_name'], qualification_request_key(job_id),
+                              json.dumps({'job': job_id, 'requested': True}), now_ts()))
+            return cur.rowcount == 1
+
+    def claim_persistent_reservation(self, *, job_id: str, worker: str, host: str, boot: str,
+                                     placement: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Persist one target before asking a worker to reserve a generation."""
+        from ..queue.persistent_lake import (lake_manifest_eligible, qualification_result_key,
+                                              reservation_key, valid_placement, valid_reservation)
+        from ..queue.worker import WORKER_STALE_S, worker_state_key
+        if (not all(isinstance(v, str) and v and v.strip() == v for v in (job_id, worker, host, boot))
+                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', worker)
+                or boot.casefold() in ('unknown', 'none', 'null')):
+            raise UsageError('invalid persistent reservation target')
+        if placement is not None and not valid_placement(placement, worker=worker):
+            raise UsageError('invalid persistent reservation placement')
+        with self._tx(write=True) as conn:
+            job = conn.execute('SELECT queue_name,state,cancel_requested,host,approval,manifest FROM jobs WHERE id=?',
+                               (job_id,)).fetchone()
+            if not job or job['state'] != 'queued' or job['cancel_requested'] or job['host'] or job['approval'] == 'pending':
+                return None
+            qcfg = self.config.queue_config(job['queue_name'])
+            manifest = json.loads(job['manifest'])
+            if (not qcfg.persistent_trees_enabled or not lake_manifest_eligible(
+                    manifest, approved_targets=frozenset(qcfg.persistent_lake_targets))):
+                return None
+            prep = conn.execute('SELECT state,snapshot FROM persistent_preparations WHERE job_id=?', (job_id,)).fetchone()
+            qual = conn.execute('SELECT value_json FROM queue_meta WHERE queue_name=? AND key=?',
+                                (job['queue_name'], qualification_result_key(job_id))).fetchone()
+            state = conn.execute('SELECT value_json,updated_at FROM queue_meta WHERE queue_name=? AND key=?',
+                                 (job['queue_name'], worker_state_key(worker))).fetchone()
+            if not prep or prep['state'] != 'done' or not prep['snapshot'] or not qual or not state:
+                return None
+            qualified = json.loads(qual['value_json'])
+            current = json.loads(state['value_json'])
+            if not isinstance(qualified, dict):
+                return None
+            compatibility = qualified.get('compatibility')
+            if (not isinstance(current, dict) or now_ts() - float(state['updated_at']) > WORKER_STALE_S
+                    or (current.get('host'), current.get('boot')) != (host, boot) or not current.get('host_trees')
+                    or current.get('persistent_trees') is not True
+                    or qualified.get('job') != job_id or qualified.get('snapshot') != prep['snapshot']
+                    or not isinstance(compatibility, str) or not re.fullmatch(r'lake:[0-9a-f]{64}', compatibility)):
+                return None
+            key = reservation_key(job_id)
+            old = conn.execute('SELECT value_json FROM queue_meta WHERE queue_name=? AND key=?',
+                               (job['queue_name'], key)).fetchone()
+            expected = {'job': job_id, 'worker': worker, 'host': host, 'boot': boot,
+                        'checkout': os.path.realpath(manifest['workspace']), 'compatibility': compatibility,
+                        'snapshot': prep['snapshot']}
+            if old:
+                record = json.loads(old['value_json'])
+                return record if valid_reservation(record, job=job_id) and all(record.get(k) == v for k, v in expected.items()) else None
+            record = {**expected, 'token': 'persistent-' + uuid.uuid4().hex, 'generation': None}
+            if placement is not None:
+                record['placement'] = placement
+            conn.execute('INSERT INTO queue_meta(queue_name,key,value_json,updated_at) VALUES (?,?,?,?)',
+                         (job['queue_name'], key, json.dumps(record), now_ts()))
+            return record
+
+    def get_persistent_reservation(self, *, job_id: str) -> dict[str, Any] | None:
+        from ..queue.persistent_lake import reservation_key, valid_reservation
+        with self._tx(write=False) as conn:
+            row = conn.execute('SELECT j.id,q.value_json FROM jobs j LEFT JOIN queue_meta q '
+                               'ON q.queue_name=j.queue_name AND q.key=? WHERE j.id=?',
+                               (reservation_key(job_id), job_id)).fetchone()
+            if not row or not row['value_json']:
+                return None
+            value = json.loads(row['value_json'])
+            return value if valid_reservation(value, job=job_id) else None
+
+    def acknowledge_persistent_reservation(self, *, job_id: str) -> dict[str, Any] | None:
+        """Accept only the current worker session's exact reservation receipt."""
+        from ..queue.persistent_lake import lake_manifest_eligible, qualification_result_key, reservation_key, valid_reservation
+        from ..queue.worker import WORKER_STALE_S, worker_state_key
+        with self._tx(write=True) as conn:
+            job = conn.execute('SELECT queue_name,state,cancel_requested,host,manifest FROM jobs WHERE id=?', (job_id,)).fetchone()
+            if not job or job['state'] not in ('queued', 'running') or job['cancel_requested']:
+                return None
+            qcfg = self.config.queue_config(job['queue_name'])
+            if (not job['host'] and (not qcfg.persistent_trees_enabled or not lake_manifest_eligible(
+                    json.loads(job['manifest']), approved_targets=frozenset(qcfg.persistent_lake_targets)))):
+                return None
+            key = reservation_key(job_id)
+            row = conn.execute('SELECT value_json FROM queue_meta WHERE queue_name=? AND key=?',
+                               (job['queue_name'], key)).fetchone()
+            if not row:
+                return None
+            record = json.loads(row['value_json'])
+            if not valid_reservation(record, job=job_id):
+                return None
+            if job['host'] and job['host'] != record['worker']:
+                return None
+            prep = conn.execute('SELECT state,snapshot FROM persistent_preparations WHERE job_id=?', (job_id,)).fetchone()
+            if not prep or prep['state'] != 'done' or prep['snapshot'] != record.get('snapshot'):
+                return None
+            qual = conn.execute('SELECT value_json FROM queue_meta WHERE queue_name=? AND key=?',
+                                (job['queue_name'], qualification_result_key(job_id))).fetchone()
+            qualified = json.loads(qual['value_json']) if qual else None
+            if (not isinstance(qualified, dict) or qualified.get('job') != job_id
+                    or qualified.get('snapshot') != record['snapshot']
+                    or qualified.get('compatibility') != record['compatibility']):
+                return None
+            state = conn.execute('SELECT value_json,updated_at FROM queue_meta WHERE queue_name=? AND key=?',
+                                 (job['queue_name'], worker_state_key(record['worker']))).fetchone()
+            if not state or now_ts() - float(state['updated_at']) > WORKER_STALE_S:
+                return None
+            worker = json.loads(state['value_json'])
+            if not isinstance(worker, dict) or (worker.get('host'), worker.get('boot')) != (record.get('host'), record.get('boot')):
+                return None
+            if not job['host'] and worker.get('persistent_trees') is not True:
+                return None
+            receipts = worker.get('persistent_reservations')
+            if not isinstance(receipts, dict):
+                return None
+            receipt = receipts.get(record.get('token'))
+            if not isinstance(receipt, dict) or receipt.get('state') != 'leased':
+                return None
+            for field in ('job', 'checkout', 'compatibility', 'host', 'boot'):
+                if receipt.get(field) != record.get(field):
+                    return None
+            generation = receipt.get('generation')
+            if (receipt.get('lease_token') != record.get('token') or not isinstance(generation, str)
+                    or not re.fullmatch(r'[0-9a-f]{32}', generation)
+                    or (record.get('generation') is not None and record['generation'] != generation)):
+                return None
+            record['generation'] = generation
+            conn.execute('UPDATE queue_meta SET value_json=?,updated_at=? WHERE queue_name=? AND key=?',
+                         (json.dumps(record), now_ts(), job['queue_name'], key))
+            return record
+
+    def get_persistent_preparation(self, *, job_id: str) -> dict[str, Any] | None:
+        with self._tx(write=False) as conn:
+            row = conn.execute('SELECT * FROM persistent_preparations WHERE job_id=?', (job_id,)).fetchone()
+            return None if row is None else dict(row)
+
+    def list_active_persistent_preparations(self, *, queue_name: str) -> list[dict[str, Any]]:
+        """Preparations belonging to active jobs, including already-frozen sources."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute('SELECT p.* FROM persistent_preparations p JOIN jobs j ON j.id=p.job_id '
+                                'WHERE j.queue_name=? AND j.state IN (?,?)', (queue_name, 'queued', 'running')).fetchall()
+            return [dict(row) for row in rows]
+
+    def claim_persistent_preparation(self, *, job_id: str, token: str) -> bool:
+        """Claim one queued preparation; token reuse is rejected permanently."""
+        if not isinstance(token, str) or not token:
+            raise UsageError('attempt token must be a nonempty string')
+        with self._tx(write=True) as conn:
+            if conn.execute('SELECT 1 FROM persistent_attempt_tokens WHERE token=?', (token,)).fetchone():
+                raise Conflict('attempt token was already used')
+            cur = conn.execute('UPDATE persistent_preparations SET state=?,token=?,attempts=attempts+1 '
+                               'WHERE job_id=? AND state=? AND EXISTS '
+                               '(SELECT 1 FROM jobs WHERE id=? AND state=? AND host IS NULL AND cancel_requested=0)',
+                               ('running', token, job_id, 'pending', job_id, 'queued'))
+            if cur.rowcount != 1:
+                return False
+            conn.execute('INSERT INTO persistent_attempt_tokens(token,job_id) VALUES (?,?)', (token, job_id))
+            return True
+
+    def finish_persistent_preparation(self, *, job_id: str, token: str, result: dict[str, Any] | None) -> bool:
+        """Publish a successful frozen source, or record a failed preparation for fallback."""
+        from ..queue.persistent_lake import qualification_request_key, qualification_result_key
+        if not isinstance(token, str) or not token or (result is not None and not isinstance(result, dict)):
+            raise UsageError('invalid persistent preparation receipt')
+        if result is not None:
+            if (result.get('job') != job_id or not isinstance(result.get('snapshot'), str) or not result['snapshot']
+                    or not isinstance(result.get('path'), str) or not os.path.isabs(result['path'])
+                    or type(result.get('duration_s')) not in (int, float)
+                    or not math.isfinite(result['duration_s']) or result['duration_s'] < 0
+                    or any(type(result.get(k)) is not int or result[k] < 0
+                           for k in ('source_bytes_copied', 'snapshot_bytes'))):
+                raise UsageError('invalid frozen source receipt')
+            compatibility = result.get('lake_compatibility')
+            if compatibility is not None and (not isinstance(compatibility, str)
+                                               or not re.fullmatch(r'lake:[0-9a-f]{64}', compatibility)):
+                raise UsageError('invalid Lake source identity')
+        with self._tx(write=True) as conn:
+            row = conn.execute('SELECT p.state,p.token,j.state AS job_state,j.cancel_requested,j.host,j.queue_name '
+                               'FROM persistent_preparations p JOIN jobs j ON j.id=p.job_id WHERE p.job_id=?',
+                               (job_id,)).fetchone()
+            if (not row or row['state'] != 'running' or row['token'] != token or row['job_state'] != 'queued'
+                    or row['cancel_requested'] or row['host']):
+                return False
+            if result is None:
+                conn.execute('UPDATE persistent_preparations SET state=?,token=NULL WHERE job_id=?', ('failed', job_id))
+            else:
+                conn.execute('UPDATE persistent_preparations SET state=?,token=NULL,snapshot=?,path=?,source_tree=?,'
+                             'duration_s=?,source_bytes_copied=?,snapshot_bytes=? WHERE job_id=?',
+                             ('done', result['snapshot'], result['path'], result.get('source_tree'),
+                              result['duration_s'], result['source_bytes_copied'], result['snapshot_bytes'], job_id))
+                request = conn.execute('SELECT value_json FROM queue_meta WHERE queue_name=? AND key=?',
+                                       (row['queue_name'], qualification_request_key(job_id))).fetchone()
+                if request and json.loads(request['value_json']) == {'job': job_id, 'requested': True}:
+                    payload = {'job': job_id, 'snapshot': result['snapshot'],
+                               'compatibility': result.get('lake_compatibility')}
+                    conn.execute('INSERT OR REPLACE INTO queue_meta(queue_name,key,value_json,updated_at) VALUES (?,?,?,?)',
+                                 (row['queue_name'], qualification_result_key(job_id), json.dumps(payload), now_ts()))
+            return True
+
+    def cancel_persistent_preparation(self, *, job_id: str) -> bool:
+        """Fence an unused preparation; never discard a bound job's snapshot."""
+        with self._tx(write=True) as conn:
+            cur = conn.execute('UPDATE persistent_preparations SET state=?,token=NULL '
+                               'WHERE job_id=? AND (state IN (?,?) OR (state=? AND EXISTS '
+                               '(SELECT 1 FROM jobs WHERE id=? AND host IS NULL AND state=?)))',
+                               ('cancelled', job_id, 'pending', 'running', 'done', job_id, 'queued'))
+            return cur.rowcount == 1
 
     def update_job_state(
         self,

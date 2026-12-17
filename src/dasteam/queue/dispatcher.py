@@ -25,7 +25,7 @@ from .manifest import no_build_job, normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, NeighbourTracker, log_files, record_from_series, run_events
 from .calibration import Calibrator
 from . import capabilities as caps
-from . import collection_window, workload_model
+from . import collection_window, mirror, workload_model
 from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estimate, weights_path
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
@@ -61,6 +61,7 @@ from .scheduler import (
     LOCAL_HOST,
     extract_error_lines,
     job_terminal_state,
+    job_requires,
     memory_short,
     reclaim_admission_backpressure,
     pick_memory_victim,
@@ -74,7 +75,8 @@ from .scheduler import (
     shard_specs,
     waiting_core_s,
 )
-from .worker import WORKER_STALE_S, worker_cmd_key
+from .worker import WORKER_STALE_S, rewrite_run_spec, worker_cmd_key
+from .persistent_preparation import reconcile_jobs as reconcile_persistent_jobs
 
 LOCAL_WORKER_NAME = LOCAL_HOST
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
@@ -217,6 +219,9 @@ class Dispatcher:
         self._workload_neighbours: NeighbourTracker | None = None
         self._workload_failures: set[str] = set()
         self.events = QueueEventLog(config.logs_dir, queue_name, self.log_archive, observer=self._observe_live_event)
+        # Events may be repeated after a dispatcher restart; consumers can
+        # deduplicate these immutable preparations by job and snapshot.
+        self._persistent_logged_preps: set[tuple[str, str]] = set()
         self.series_log = QueueSeriesLog(config.logs_dir, queue_name, self.log_archive)
         self.run_store: RunStoreWriter | None = None
         self._run_store_failed = False
@@ -786,25 +791,16 @@ class Dispatcher:
         # full-host thread pools (explicit shard `env` overrides always win).
         for var in DEFAULT_THREAD_ENV_VARS:
             shard_env.setdefault(var, jobs_s)
-        shard_env.update({
-            "QUEUE_ID": job["id"],
-            "QUEUE_SHARD": cand.shard_id,
-            "QUEUE_ATTEMPT": str(attempt_n),
-            "QUEUE_JOBS": jobs_s,
-            "QUEUE_TOKEN": token,
-            # Legacy env aliases for scripts expecting VQ_*
-            "VQ_ID": job["id"],
-            "VQ_SHARD": cand.shard_id,
-            "VQ_JOBS": jobs_s,
-        })
-        if out_dir is not None:
-            shard_env["QUEUE_OUT"] = str(out_dir)
-            shard_env["VQ_OUT"] = str(out_dir)
+        logical_job_id = job['id']
+        from .shard_environment import dispatcher_queue_environment
+        shard_env.update(dispatcher_queue_environment(job=logical_job_id, shard=cand.shard_id,
+                                                       attempt=attempt_n, token=token, jobs=jobs_s,
+                                                       out=str(out_dir) if out_dir is not None else None))
         return shard_env
 
     def _spawn_shard(self, job: dict[str, Any], cand: CandidateShard, bound_gib: float, now: float,
                      shadow: dict[str, Any] | None, default: dict[str, Any], history: History, *,
-                     bind_host: str | None = None) -> None:
+                     bind_host: str | None = None) -> bool:
         """Start a shard on the local host. `bind_host`: the host the job is bound to by this start,
         its first (`jobs.host`)."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
@@ -839,6 +835,28 @@ class Dispatcher:
             "log_path": str(log_p),
             "unit": unit,
         }
+        prep = job.get('_persistent_preparation')
+        run_tree = 'home'
+        if prep and prep.get('state') == 'done':
+            workspace = str(job['manifest'].get('workspace') or '')
+            tree_job = job['id']
+            dest = mirror.job_trees_dir(self.config.home / 'persistent-trees', tree_job) / 'primary'
+            try:
+                token_payload = rewrite_run_spec(token_payload, workspace, str(dest))
+            except mirror.MirrorError as exc:
+                backend_for_unit(unit, self.containment).cleanup_unit(unit)
+                self.events.event('frozen_tree_refused', now, job=job['id'], shard=cand.shard_id, reason=str(exc))
+                self.store.update_job_state(job_id=job['id'], shards=[{'shard_id': cand.shard_id,
+                                            'state': 'failed', 'exit_code': TREE_UNUSABLE_EXIT, 'ended_at': now}])
+                return False
+            has_local_build = any(s.get('state') == 'done' and s.get('tree') == 'host'
+                                  and not str(s.get('attempt_host') or '').startswith(REMOTE_HOST_PREFIX)
+                                  for s in job['shards'])
+            token_payload['tree'] = {'root': str(self.config.home / 'persistent-mirror'), 'workspace': prep['path'],
+                                     'path': str(dest), 'job': tree_job, 'sync': not has_local_build,
+                                     'snapshot': prep['snapshot'], 'frozen_snapshot': prep['snapshot'],
+                                     'source_tree': prep.get('source_tree')}
+            run_tree = 'host'
         atomic_write_text(token_p, json.dumps(token_payload))
 
         spawn_env = dict(os.environ)
@@ -878,7 +896,7 @@ class Dispatcher:
             **default, cap_gib=round(cap_gib, 2),
             waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=self.containment.name,
-            tokens=self._tokens(cand.spec), tree="home",
+            tokens=self._tokens(cand.spec), tree=run_tree,
             **self._start_fields(cand, bound_gib, attempt_n, shadow, history),
         )
         self._credit.start((job["id"], cand.shard_id), now)
@@ -910,9 +928,10 @@ class Dispatcher:
                 "blocked_why": None,
                 "attempt_token": token,
                 "attempt_host": socket.gethostname(),
-                "tree": "home",
+                "tree": run_tree,
             }],
         )
+        return True
 
     def _dispatch_remote_shard(
         self,
@@ -927,7 +946,7 @@ class Dispatcher:
         history: History,
         *,
         bind_host: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         """Assign a shard to a remote `queue worker` and return its declarative `run` spec.
         `bind_host`: the host the job is bound to by this start, its first (`jobs.host`)."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
@@ -982,6 +1001,38 @@ class Dispatcher:
             run_spec["tree_sync"] = not any(
                 r["state"] == "done" and r.get("tree") == "host" and r.get("attempt_host") == here for r in job["shards"])
             run_spec["snapshot"] = snapshot
+            prep = job.get('_persistent_preparation')
+            if prep and prep.get('state') == 'done':
+                snapshot = prep['snapshot']
+                run_spec['frozen_source'] = prep['path']
+                run_spec['frozen_snapshot'] = prep['snapshot']
+                run_spec['frozen_source_tree'] = prep.get('source_tree')
+                run_spec['frozen_tree_id'] = f"{job['id']}:{worker_name}:primary"
+                run_spec['snapshot'] = prep['snapshot']
+
+        reservation = job.get('_persistent_reservation')
+        if reservation:
+            if (cand.tree != 'host' or worker_name != reservation['worker']
+                    or (worker_state.get('host'), worker_state.get('boot')) != (reservation['host'], reservation['boot'])
+                    or not reservation.get('generation') or snapshot != reservation['snapshot']
+                    or not run_spec.get('frozen_source')):
+                return None
+            run_spec['persistent_tree'] = {
+                'generation': reservation['generation'], 'checkout': reservation['checkout'],
+                'compatibility': reservation['compatibility'], 'lease_token': reservation['token'],
+                'host': reservation['host'], 'boot': reservation['boot'],
+            }
+
+        if reservation and bind_host and job.get('_persistent_unbound'):
+            from .persistent_lake import valid_placement
+            placement = reservation.get('placement')
+            if valid_placement(placement, worker=worker_name):
+                self.events.event('job_placed', now, job=job['id'], who=job['who'],
+                                  host=self._host_label(worker_name), wait_s=placement['wait_s'],
+                                  run_s=placement['run_s'],
+                                  finish_s={self._host_label(h): v for h, v in placement['finish_s'].items()},
+                                  placement_decided_at=placement['decided_at'],
+                                  reservation_wait_s=round(max(0.0, now - placement['decided_at']), 1))
 
         self._check_collection_at_start(default)
         self.events.event(
@@ -1495,10 +1546,30 @@ class Dispatcher:
             hold_allow = set(hold_meta.get("allow") or [])
 
         jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
+        persistent_sources, persistent_blocked = reconcile_persistent_jobs(self.store, jobs, self.config, self.qcfg, history)
+        current_preps = {(job_id, str(prep['snapshot'])) for job_id, prep in persistent_sources.items()}
+        self._persistent_logged_preps.intersection_update(current_preps)
+        for job_id, prep in persistent_sources.items():
+            key = (job_id, str(prep['snapshot']))
+            if key not in self._persistent_logged_preps:
+                self.events.event('tree_preparation', now, worker=self.config.queue_local_name,
+                                  job=job_id, shard='@persistent-prepare', attempt=prep['attempts'],
+                                  action='source_frozen', ok=True, snapshot=prep['snapshot'],
+                                  source_tree=mirror.source_tree_id(prep.get('source_tree')),
+                                  duration_s=prep['duration_s'], snapshot_bytes=prep['snapshot_bytes'],
+                                  source_bytes_copied=prep['source_bytes_copied'])
+                self._persistent_logged_preps.add(key)
+        for job in jobs:
+            if job['id'] in persistent_sources:
+                job['_persistent_preparation'] = persistent_sources[job['id']]
+            reservation = self.store.get_persistent_reservation(job_id=job['id'])
+            if reservation:
+                job['_persistent_reservation'] = reservation
         worker_states, online_workers, prev_cmds = self._load_workers(now)
         next_runs: dict[str, dict[str, dict[str, Any]]] = {}
         next_kills: dict[str, set[str]] = {}
         next_acks: dict[str, set[str]] = {}
+        next_persistent_reservations: dict[str, dict[str, dict[str, Any]]] = {}
         active_remote_tokens: dict[str, set[str]] = {}
         for wname, pcmd in prev_cmds.items():
             wstate = worker_states.get(wname)
@@ -1538,7 +1609,6 @@ class Dispatcher:
 
         # Per worker with host trees: the jobs whose trees it keeps (`tree_jobs` of its command).
         tree_jobs: dict[str, set[str]] = {w: set() for w, st in online_workers.items() if st.get("host_trees")}
-
         # 1. Reconcile running shards, receipts, cancellations, and runaway caps (local & remote workers)
         running_seen = 0
         for job in jobs:
@@ -1551,8 +1621,12 @@ class Dispatcher:
             # A job placed on a worker that is gone runs on here (`_move_home`)
             if (job.get("host") not in (None, LOCAL_HOST) and job["host"] not in online_workers
                     and not cancel_all and job["state"] in ("queued", "running")):
-                shard_updates.extend(self._move_home(job, "worker offline", now))
-                moved_home = True
+                if job.get('_persistent_reservation'):
+                    self.store.request_cancel(job['id'])
+                    job['cancel_requested'] = cancel_all = True
+                else:
+                    shard_updates.extend(self._move_home(job, "worker offline", now))
+                    moved_home = True
 
             for sh in job["shards"]:
                 sid = sh["shard_id"]
@@ -1671,6 +1745,20 @@ class Dispatcher:
 
                         if (rc == TREE_UNUSABLE_EXIT and sh.get("tree") == "host"
                                 and not (cancel_all or sid in cancel_shards)):
+                            if job.get('_persistent_reservation'):
+                                # A lost generation must not be recreated or moved
+                                # without fencing; fail the child and retire it.
+                                self.events.event('tree_unusable', now, worker=wname, job=job['id'], shard=sid,
+                                                  attempt=att_n, reason=(prep or {}).get('reason', 'tree unusable'),
+                                                  **self._workload_fields(spec))
+                                sh['state'] = 'failed'
+                                sh['exit_code'] = TREE_UNUSABLE_EXIT
+                                sh['ended_at'] = now
+                                shard_updates.append({'shard_id': sid, 'state': 'failed',
+                                                      'exit_code': TREE_UNUSABLE_EXIT, 'ended_at': now})
+                                self._live_units.pop(key, None)
+                                self._lost_since.pop(key, None)
+                                continue
                             # Its host tree could not be used: the job moves home, and the shard
                             # runs again there. Never a failure of the shard or the job.
                             self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
@@ -1696,7 +1784,8 @@ class Dispatcher:
                             and peak_gib < cap_gib * 0.9
                             and not (cancel_all or sid in cancel_shards)
                         )
-                        if is_queue_oom and bool(spec.get("idempotent")) and self._preemptions.get(key, 0) < self.qcfg.max_preemptions:
+                        if (is_queue_oom and bool(spec.get("idempotent"))
+                                and self._preemptions.get(key, 0) < self.qcfg.max_preemptions):
                             self._preemptions[key] = self._preemptions.get(key, 0) + 1
                             worker_preempted.add(wname)
                             preempted_keys.add(key)
@@ -2023,7 +2112,8 @@ class Dispatcher:
                         and peak_gib < cap_gib * 0.9
                         and not (cancel_all or sid in cancel_shards)
                     )
-                    if is_queue_oom and bool(spec.get("idempotent")) and self._preemptions.get(key, 0) < self.qcfg.max_preemptions:
+                    if (is_queue_oom and bool(spec.get("idempotent"))
+                            and self._preemptions.get(key, 0) < self.qcfg.max_preemptions):
                         self._preemptions[key] = self._preemptions.get(key, 0) + 1
                         local_preempted = True
                         preempted_keys.add(key)
@@ -2174,7 +2264,7 @@ class Dispatcher:
                             expected_s=est.expected_s,
                             timeout_s=spec.get("timeout_s"),
                             idempotent=bool(spec.get("idempotent")),
-                            **_mapped_fields(est, job["id"], private_copy=False, resident=0.0),
+                            **_mapped_fields(est, job["id"], private_copy=sh.get('tree') == 'host', resident=0.0),
                         )
                     )
                     continue
@@ -2295,7 +2385,7 @@ class Dispatcher:
                         timeout_s=spec.get("timeout_s"),
                         idempotent=bool(spec.get("idempotent")),
                         **_mapped_fields(
-                            est, job["id"], private_copy=False, resident=_live_mapped_resident(st.pids),
+                            est, job["id"], private_copy=sh.get('tree') == 'host', resident=_live_mapped_resident(st.pids),
                         ),
                     )
                 )
@@ -2735,10 +2825,54 @@ class Dispatcher:
             )
 
         active_jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
-        plan_jobs = active_jobs
+        def usable_persistent_worker(state: dict[str, Any]) -> bool:
+            host, boot = state.get('host'), state.get('boot')
+            return bool(state.get('persistent_trees') is True and state.get('host_trees') and state.get('tree_file_limit')
+                        and isinstance(host, str) and host and host.strip() == host
+                        and isinstance(boot, str) and boot and boot.strip() == boot
+                        and boot.casefold() not in ('unknown', 'none', 'null'))
+
+        persistent_workers = frozenset(name for name, state in online_workers.items() if usable_persistent_worker(state))
+        for job in active_jobs:
+            if job['id'] in persistent_sources:
+                job['_persistent_preparation'] = persistent_sources[job['id']]
+            reservation = self.store.get_persistent_reservation(job_id=job['id'])
+            if not reservation:
+                if self.qcfg.persistent_trees_enabled and not job.get('host') and persistent_workers:
+                    from .persistent_lake import lake_manifest_eligible, qualified_source_identity
+                    prep = job.get('_persistent_preparation')
+                    required = job_requires(job['manifest']['shards'])
+                    eligible_workers = frozenset(w for w in persistent_workers if required <= worker_caps[w])
+                    if (eligible_workers and prep and lake_manifest_eligible(
+                            job['manifest'], approved_targets=frozenset(self.qcfg.persistent_lake_targets))
+                            and qualified_source_identity(self.store, queue=self.queue_name, job=job['id'], preparation=prep)):
+                        job['_persistent_workers'] = eligible_workers
+                continue
+            job['_persistent_reservation'] = reservation
+            worker = reservation['worker']
+            if self.qcfg.persistent_trees_enabled and not job.get('cancel_requested'):
+                request = {key: reservation[key] for key in ('job', 'checkout', 'compatibility', 'host', 'boot')}
+                next_persistent_reservations.setdefault(worker, {})[reservation['token']] = request
+                ack = self.store.acknowledge_persistent_reservation(job_id=job['id'])
+                if ack:
+                    reservation = job['_persistent_reservation'] = ack
+            if not job.get('host'):
+                # Keep the durable choice across dispatcher restarts, but do not bind
+                # the job in the store until the first shard actually starts.
+                job['_persistent_unbound'] = True
+                job['host'] = worker
+            if job.get('_persistent_unbound'):
+                from .persistent_lake import lake_manifest_eligible
+                if (not self.qcfg.persistent_trees_enabled or not lake_manifest_eligible(
+                        job['manifest'], approved_targets=frozenset(self.qcfg.persistent_lake_targets))):
+                    persistent_blocked.add(job['id'])
+            if reservation.get('generation') is None:
+                persistent_blocked.add(job['id'])
+        plan_jobs = [j for j in active_jobs if j['id'] not in persistent_blocked]
         if self._pending_remote_kills:
+            eligible_plan_jobs = plan_jobs
             plan_jobs = []
-            for j in active_jobs:
+            for j in eligible_plan_jobs:
                 if any((j["id"], s["shard_id"]) in self._pending_remote_kills for s in j["shards"]):
                     j_copy = dict(j)
                     j_copy["shards"] = [
@@ -2793,6 +2927,11 @@ class Dispatcher:
             workers=worker_views,
             estimate=estimate,
         )
+        for job in active_jobs:
+            if job['id'] in persistent_blocked:
+                for shard in job['shards']:
+                    if shard['state'] == 'ready':
+                        plan_res.blocked_reasons[(job['id'], shard['shard_id'])] = 'persistent_snapshot'
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
             self.store.create_alert(
@@ -2814,6 +2953,7 @@ class Dispatcher:
 
         jobs_by_id = {j["id"]: j for j in active_jobs}
         started_n = 0
+        started_actual: list[CandidateShard] = []
         workload_comparisons = {}
         if self._workload_reservation_shadow is not None and not skip_starts and plan_res.starts:
             try:
@@ -2828,6 +2968,29 @@ class Dispatcher:
         if not skip_starts:
             for cand in plan_res.starts:
                 j = jobs_by_id[cand.job_id]
+                reservation = j.get('_persistent_reservation')
+                if reservation and (cand.worker != reservation['worker'] or cand.tree != 'host'):
+                    continue
+                if (not reservation and self.qcfg.persistent_trees_enabled and cand.tree == 'host'
+                        and cand.worker not in (None, LOCAL_WORKER_NAME) and not j.get('host')):
+                    from .persistent_lake import lake_manifest_eligible, qualified_source_identity
+                    prep = j.get('_persistent_preparation')
+                    worker_state = online_workers.get(str(cand.worker)) or {}
+                    if (prep and lake_manifest_eligible(
+                            j['manifest'], approved_targets=frozenset(self.qcfg.persistent_lake_targets))
+                            and qualified_source_identity(self.store, queue=self.queue_name, job=j['id'], preparation=prep)
+                            and str(cand.worker) in persistent_workers):
+                        claimed = self.store.claim_persistent_reservation(
+                            job_id=j['id'], worker=str(cand.worker), host=str(worker_state.get('host') or ''),
+                            boot=str(worker_state.get('boot') or ''),
+                            placement={**plan_res.placements[cand.job_id], 'decided_at': now}
+                            if cand.job_id in plan_res.placements else None)
+                        if claimed:
+                            j['_persistent_reservation'] = claimed
+                            request = {key: claimed[key] for key in ('job', 'checkout', 'compatibility', 'host', 'boot')}
+                            next_persistent_reservations.setdefault(str(cand.worker), {})[claimed['token']] = request
+                        plan_res.blocked_reasons[(j['id'], cand.shard_id)] = 'persistent_reservation'
+                        continue
                 # The first start of a job binds it to its host, in the start's transaction.
                 bind = plan_res.placements.get(cand.job_id) if not j.get("host") else None
                 if bind is not None:
@@ -2856,14 +3019,18 @@ class Dispatcher:
                         history, cand, machine, key, now, tagged, legacy_estimate, workload_estimate)
                     if payload is not None:
                         default["workload_model"] = payload
-                bind_host = None if bind is None else bind["host"]
+                bind_host = reservation['worker'] if j.get('_persistent_unbound') else (None if bind is None else bind["host"])
                 comparison = workload_comparisons.get(key)
                 if local:
-                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, history, bind_host=bind_host)
+                    if not self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, history, bind_host=bind_host):
+                        continue
                 else:
                     spec_run = self._dispatch_remote_shard(
                         j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default,
                         history, bind_host=bind_host)
+                    if spec_run is None:
+                        continue
+                    j.pop('_persistent_unbound', None)
                     next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                     if cand.tree == "host" and machine in tree_jobs:
                         tree_jobs[machine].add(j["id"])
@@ -2880,17 +3047,19 @@ class Dispatcher:
                 self._hold_workload_shadow(key, attempt_n, machine, default.get("workload_model"))
                 accounts.aged_dispatches += 1
                 started_n += 1
+                started_actual.append(cand)
         busy = self._admission(
-            active_jobs, history, set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
+            active_jobs, history, {(c.job_id, c.shard_id) for c in started_actual}, now)
 
         limit_acks = self._worker_limits_restored(worker_states, now)
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)
-        all_cmd_workers = set(worker_states.keys()) | set(prev_cmds.keys()) | set(next_runs.keys()) | set(next_kills.keys()) | set(next_acks.keys())
+        all_cmd_workers = set(worker_states.keys()) | set(prev_cmds.keys()) | set(next_runs.keys()) | set(next_kills.keys()) | set(next_acks.keys()) | set(next_persistent_reservations.keys())
         for wname in sorted(all_cmd_workers):
             new_run = next_runs.get(wname, {})
             new_kill = sorted(next_kills.get(wname, set()))
             new_ack = sorted(next_acks.get(wname, set()))
             new_limit_ack = limit_acks.get(wname, [])
+            new_persistent = next_persistent_reservations.get(wname, {})
             # A worker with host trees removes the trees of jobs not listed (and not running there).
             new_trees = sorted(tree_jobs[wname]) if wname in tree_jobs else None
             pcmd = prev_cmds.get(wname) or {}
@@ -2901,6 +3070,7 @@ class Dispatcher:
                 or sorted(pcmd.get("ack_limits") or []) != new_limit_ack
                 or pcmd.get("tree_jobs") != new_trees
                 or (pcmd.get("capabilities") or {}) != self._probes
+                or (pcmd.get('persistent_reserve') or {}) != new_persistent
             ):
                 new_cmd: dict[str, Any] = {
                     "t": now,
@@ -2911,6 +3081,7 @@ class Dispatcher:
                     "ack_limits": new_limit_ack,
                     # The probes of the capabilities, which the worker runs (`capabilities.py`).
                     "capabilities": dict(self._probes),
+                    "persistent_reserve": new_persistent,
                 }
                 if new_trees is not None:
                     new_cmd["tree_jobs"] = new_trees
@@ -2919,7 +3090,7 @@ class Dispatcher:
         # Each host for the dashboard: its measured CPU (`cpu_meas`, the sum of its shards' in
         # `job_cpu_by_host`) beside the scheduler's counted cores (`cpu_used`), and whether an
         # exclusive shard holds it or it drains for a waiting one.
-        started = [] if skip_starts else plan_res.starts
+        started = started_actual
 
         def host_cpu_meas(host: str) -> float:
             return round(sum((by_host.get(host, 0.0) for by_host in job_cpu_by_host.values()), 0.0), 2)
@@ -3034,7 +3205,7 @@ class Dispatcher:
 
         # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
         # can be attributed afterwards; a shard that starts ends its wait with the `start` event.
-        started_keys = set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}
+        started_keys = {(c.job_id, c.shard_id) for c in started_actual}
         for j in active_jobs:
             for sh in j["shards"]:
                 key = (j["id"], sh["shard_id"])

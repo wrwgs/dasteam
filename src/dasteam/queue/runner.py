@@ -13,7 +13,6 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..adapters.base import without_agent_identity
 from ..platform.containment import (
     ContainmentBackend,
     apply_process_nice,
@@ -24,15 +23,7 @@ from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall,
 from ..util import atomic_write_text, now_ts
 from . import mirror
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
-
-# The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
-# `shard_env`, the submitter here). They describe that shard alone: a shard never inherits them
-# from the process that runs the queue, which may itself run in a shard (a dispatcher under test
-# in a queued suite) and would otherwise hand its own job, token or worker name down.
-SHARD_ENV = (
-    "QUEUE_ID", "QUEUE_SHARD", "QUEUE_ATTEMPT", "QUEUE_JOBS", "QUEUE_TOKEN", "QUEUE_OUT", "QUEUE_WORKER",
-    "QUEUE_WHO", "VQ_ID", "VQ_SHARD", "VQ_JOBS", "VQ_OUT",
-)
+from .shard_environment import SHARD_ENV, effective_shard_environment
 
 
 class RunSeries:
@@ -125,6 +116,42 @@ def _substitute_jobs(cmd: list[str] | str, cores: int) -> list[str]:
     return [c.replace("{jobs}", str(cores)) for c in cmd]
 
 
+def _persistent_environment_matches(spec: dict[str, Any], inherited: dict[str, str]) -> bool:
+    """Check the gated environment and bind it before touching a generation."""
+    from ..util import UsageError
+    from .environment_identity import queue_origin_environment_identity
+    from .persistent_pool import PersistentTreePool
+    from ..platform.metrics import boot_id
+    import sqlite3
+    tree = spec.get('tree') or {}
+    lease = tree.get('persistent_lease') or {}
+    proof = tree.get('environment_proof') or {}
+    try:
+        if (not isinstance(proof, dict) or set(proof) != {'origin', 'identity', 'pool_limit'}
+                or type(proof['pool_limit']) is not int or proof['pool_limit'] < 1
+                or not isinstance(lease, dict) or lease.get('boot') != boot_id()
+                or lease.get('attempt_token') != spec.get('token')):
+            return False
+        generation = lease['generation']
+        path = Path(tree['path'])
+        if path.name != generation or not path.is_absolute():
+            return False
+        root = path.parent
+        if not root.is_dir() or root.is_symlink() or not (root / 'pool.sqlite3').is_file():
+            return False
+        pool = PersistentTreePool(root, max_trees=proof['pool_limit'])
+        key = pool.environment_key(boot=boot_id())
+        effective = effective_shard_environment(inherited, who=spec.get('who'), explicit=spec.get('env') or {},
+                                                source_tree=mirror.source_tree_id(tree.get('source_tree')))
+        identity = queue_origin_environment_identity(effective, key=key, injected=proof['origin'])
+        if identity != proof['identity']:
+            return False
+        return pool.bind_environment(generation=generation, owner=lease['owner'], job=lease['job'],
+                                     token=lease['token'], boot=lease['boot'], identity=identity)
+    except (KeyError, OSError, TypeError, ValueError, UsageError, mirror.MirrorError, sqlite3.Error):
+        return False
+
+
 def run_gate(argv: list[str]) -> int:
     """Wait for 1-byte release signal on fd 3 (or stdin), apply nice/cgroup/THP, then exec target command."""
     if len(argv) < 2:
@@ -146,6 +173,13 @@ def run_gate(argv: list[str]) -> int:
     unit = spec.get("unit") or {}
     backend = _backend_from_unit(unit)
     backend.attach_current_process(unit)
+    attachment_identity = None
+    if (spec.get('tree') or {}).get('persistent'):
+        from .persistent_pool import cgroup_process_attachment
+        attachment_identity = cgroup_process_attachment(unit, os.getpid())
+        if attachment_identity is None:
+            print('dasteam tree: persistent shard containment could not be verified', flush=True)
+            return TREE_UNUSABLE_EXIT
     # The shard and everything it starts run without transparent huge pages: Lean's allocator
     # asks for huge pages on its arenas, and the kernel's synchronous compaction for them (which
     # mostly fails) cost the shard kernel time. The flag survives the exec below and is inherited
@@ -160,14 +194,41 @@ def run_gate(argv: list[str]) -> int:
     if tree:
         prep_start = time.monotonic()
         prep_path = Path(str(spec["receipt_path"]) + ".tree-prep")
+        if tree.get('persistent'):
+            from .persistent_lake import lake_environment_allowed
+            if not lake_environment_allowed(os.environ, spec.get('env') or {}):
+                reason = 'Lake toolchain override is not qualified for reuse'
+                print(f'dasteam tree: {reason}', flush=True)
+                atomic_write_text(prep_path, json.dumps({'duration_s': round(time.monotonic() - prep_start, 3),
+                                  'file_count': None, 'reason': reason, 'ok': False}))
+                return TREE_UNUSABLE_EXIT
+            if not _persistent_environment_matches(spec, dict(os.environ)):
+                reason = 'persistent environment could not be verified'
+                print(f'dasteam tree: {reason}', flush=True)
+                atomic_write_text(prep_path, json.dumps({'duration_s': round(time.monotonic() - prep_start, 3),
+                                  'file_count': None, 'reason': reason, 'ok': False}))
+                return TREE_UNUSABLE_EXIT
         # A shard of a job placed on this worker runs in its per-job copy of the workspace. Until
         # a shard of the job has finished in it, a shard syncs it or reuses it; after that it must
         # be the tree its job's shards ran in,
         # with the snapshot they saw.
         if tree.get("sync"):
             try:
-                rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
-                                         max_files=int(spec.get("tree_max_files", 60000)))
+                if tree.get('persistent'):
+                    from .persistent_lake import lake_source_identity
+                    if lake_source_identity(tree['workspace']) != tree.get('compatibility'):
+                        raise mirror.MirrorError('Lake source toolchain identity does not match the lease')
+                    rec = mirror.refresh_persistent_source(
+                        tree['root'], tree['workspace'], tree['path'], job=str(tree.get('job') or ''),
+                        snapshot=str(tree.get('frozen_snapshot') or ''), compatibility=str(tree.get('compatibility') or ''),
+                        max_files=int(spec.get('tree_max_files', 60000)))
+                elif tree.get("frozen_snapshot"):
+                    rec = mirror.materialize_frozen_source(
+                        tree["root"], tree["workspace"], tree["path"], job=str(tree.get("job") or ""),
+                        snapshot=str(tree["frozen_snapshot"]), max_files=int(spec.get("tree_max_files", 60000)))
+                else:
+                    rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
+                                             max_files=int(spec.get("tree_max_files", 60000)))
             except Exception as e:
                 print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
                 atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
@@ -177,19 +238,34 @@ def run_gate(argv: list[str]) -> int:
         else:
             rec = mirror.tree_record(tree["path"]) or {}
             want = tree.get("snapshot")
-            if not os.path.isdir(tree["path"]) or not rec or (want and rec.get("snapshot") != want):
+            persistent_bad = bool(tree.get('persistent') and (
+                rec.get('job') != tree.get('job') or not want
+                or tree.get('frozen_snapshot') != want
+                or not isinstance(tree.get('compatibility'), str)
+                or not tree['compatibility'].startswith('lake:')
+                or rec.get('compatibility') != tree.get('compatibility')
+                or os.path.lexists(Path(tree['path']).parent / f".{Path(tree['path']).name}.dirty")))
+            if not os.path.isdir(tree["path"]) or not rec or (want and rec.get("snapshot") != want) or persistent_bad:
                 print(f"dasteam tree: {tree['path']} is not the tree its job's shards ran in "
                       f"(snapshot {rec.get('snapshot')}, expected {want})", flush=True)
                 atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
                                   "file_count": None, "reason": "expected host tree unavailable", "ok": False}))
                 return TREE_UNUSABLE_EXIT
             how = "used"
-        source_tree = mirror.source_tree_id(rec.get("source_tree"))
+        source_tree = mirror.source_tree_id(tree.get("source_tree") if tree.get("frozen_snapshot")
+                                            else rec.get("source_tree"))
         print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
         tree_prep_record = {"duration_s": round(time.monotonic() - prep_start, 3),
                             "file_count": rec.get("file_count"), "action": how, "ok": True,
+                            "source_tree": source_tree,
                             "snapshot_bytes": rec.get("snapshot_bytes"),
                             "source_bytes_copied": rec.get("source_bytes_copied") if how == "synced" else 0}
+        if tree.get('persistent'):
+            from .persistent_pool import persistent_attachment_evidence
+            attachment = persistent_attachment_evidence(unit, spec.get('token'), tree.get('persistent_lease'),
+                                                         attachment_identity)
+            if attachment is not None:
+                tree_prep_record['persistent_attachment'] = attachment
 
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
@@ -197,14 +273,8 @@ def run_gate(argv: list[str]) -> int:
     # The job is not the agent session that started the dispatcher: what it submits is credited to
     # the job's submitter (a token from before the spec carried one has none to set). The shard's
     # own queue variables come from its spec only (`SHARD_ENV`).
-    env = {k: v for k, v in without_agent_identity(os.environ).items() if k not in SHARD_ENV}
-    if spec.get("who"):
-        env["QUEUE_WHO"] = str(spec["who"])
-    for k, v in (spec.get("env") or {}).items():
-        env[str(k)] = str(v)
-    env.pop(mirror.SOURCE_TREE_ENV, None)
-    if source_tree is not None:
-        env[mirror.SOURCE_TREE_ENV] = source_tree
+    env = effective_shard_environment(os.environ, who=spec.get('who'),
+                                      explicit=spec.get('env') or {}, source_tree=source_tree)
     if tree_prep_record is not None:
         tree_prep_record["command_start_mono"] = time.monotonic()
         atomic_write_text(prep_path, json.dumps(tree_prep_record))
@@ -385,7 +455,10 @@ def run_attempt(token_path: str | Path) -> int:
         # Reap any detached survivors and inspect OOM events before cleaning up the cgroup
         backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=float(spec.get("reap_grace_s", 10.0)))
         unit_oom, oom_killed = backend.unit_oom_events(unit)
-        backend.cleanup_unit(unit)
+        # Persistent attempts need the worker to inspect the held cgroup after
+        # the runner exits. The worker owns cleanup, even if the attempt fails.
+        if not (spec.get('tree') or {}).get('persistent'):
+            backend.cleanup_unit(unit)
 
         sampled_s = last_sample - start_mono
         work_done = None

@@ -108,6 +108,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -694,6 +695,221 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
         atomic_write_text(dest_p.parent / f"{dest_p.name}.json", json.dumps(rec))
         return {**rec, "reused": False}
     finally:
+        os.close(fd)
+
+
+def freeze_job_source(root: str | Path, workspace: str | Path, dest: str | Path, *, job: str,
+                      max_files: int | None = None) -> dict[str, Any]:
+    """Pin one read-only content-addressed source copy before any job build.
+
+    The caller runs this in a queued preparation attempt and keeps `dest`
+    until the job ends. It is never a build tree. Reject symlinks escaping the
+    frozen root: their targets could change without changing its snapshot.
+    """
+    frozen = Path(os.path.abspath(dest))
+    frozen.parent.mkdir(parents=True, exist_ok=True)
+    if frozen.is_symlink():
+        raise MirrorError('frozen source destination cannot be a symlink')
+    lock = os.open(frozen.parent / f'.{frozen.name}.freeze.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        rec = ensure_tree(root, workspace, frozen, job=job, max_files=max_files)
+        try:
+            frozen_root = os.path.realpath(frozen)
+            for directory, dirs, files in os.walk(frozen, followlinks=False):
+                for name in (*dirs, *files):
+                    entry = Path(directory) / name
+                    if entry.is_symlink():
+                        resolved = os.path.realpath(entry)
+                        if os.path.commonpath((frozen_root, resolved)) != frozen_root:
+                            raise MirrorError(f'source snapshot has an escaping symlink: {entry}')
+            for directory, _, _ in os.walk(frozen, topdown=False, followlinks=False):
+                os.chmod(directory, 0o555)
+        except BaseException:
+            if not rec.get('reused'):
+                _remove_tree(frozen)
+                (frozen.parent / f'{frozen.name}.json').unlink(missing_ok=True)
+            raise
+        return {**rec, 'path': str(frozen)}
+    finally:
+        os.close(lock)
+
+
+def materialize_frozen_source(root: str | Path, frozen: str | Path, dest: str | Path, *, job: str,
+                              snapshot: str, max_files: int | None = None) -> dict[str, Any]:
+    """Create a writable host tree and verify it is from the frozen snapshot.
+
+    On mismatch a newly created tree is removed; an existing one is preserved
+    for diagnosis and is never accepted as this generation.
+    """
+    if not isinstance(snapshot, str) or not snapshot:
+        raise MirrorError('expected snapshot identity is missing')
+    rec = ensure_tree(root, frozen, dest, job=job, max_files=max_files)
+    if rec.get('snapshot') != snapshot:
+        if not rec.get('reused'):
+            remove_tree(dest)
+        raise MirrorError('host tree does not match the frozen source snapshot')
+    return rec
+
+
+def refresh_persistent_source(root: str | Path, frozen: str | Path, dest: str | Path, *,
+                              snapshot: str, job: str, compatibility: str,
+                              max_files: int | None = None) -> dict[str, Any]:
+    """Refresh a *leased* tree from one frozen snapshot, preserving unchanged files.
+
+    The caller must hold a durable, exclusive generation lease for the entire
+    operation and every process using the tree. A dirty marker survives an
+    interrupted process; such a generation must be discarded, never reused.
+    A host reboot requires separate generation revalidation. Compatibility is
+    fixed for the generation, and each job is fixed to its first snapshot.
+    This primitive does not acquire or recover that lease and is not wired to
+    the dispatcher.
+    """
+    if not all(isinstance(value, str) and value for value in (snapshot, job, compatibility)):
+        raise MirrorError('expected snapshot, job or compatibility identity is missing')
+    src = Path(os.path.realpath(frozen))
+    dest_p = Path(os.path.abspath(dest))
+    store = Path(os.path.realpath(root))
+    resolved_dest = Path(os.path.realpath(dest_p))
+    for other in (src, store):
+        if os.path.commonpath((str(other), str(resolved_dest))) in (str(other), str(resolved_dest)):
+            raise MirrorError('persistent tree overlaps its source or mirror store')
+    dest_p.parent.mkdir(parents=True, exist_ok=True)
+    dirty = dest_p.parent / f'.{dest_p.name}.dirty'
+    lock_path = dest_p.parent / f'{dest_p.name}.lock'
+    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(lock_path, flags, 0o600)
+    # One staging directory per leased generation bounds crash leftovers.
+    stage = dest_p.parent / f'.{dest_p.name}.source'
+    stage_owned = False
+    changed = 0
+    sync_ns = 0
+
+    def remove(path: Path) -> None:
+        if path.is_dir() and not path.is_symlink():
+            # Removing an obsolete directory with excluded descendants could
+            # silently destroy cached outputs. Quarantine for a clean tree.
+            for _, dirs, files in os.walk(path, followlinks=False):
+                if TREE_EXCLUDE.intersection(dirs) or TREE_EXCLUDE.intersection(files):
+                    raise MirrorError('source shape conflicts with retained build outputs')
+            _remove_tree(path)
+        else:
+            path.unlink()
+
+    def same_file(a: Path, b: Path) -> bool:
+        sa, sb = a.stat(), b.stat()
+        if sa.st_size != sb.st_size or bool(sa.st_mode & 0o111) != bool(sb.st_mode & 0o111):
+            return False
+        with a.open('rb') as left, b.open('rb') as right:
+            while True:
+                x, y = left.read(CHUNK), right.read(CHUNK)
+                if x != y:
+                    return False
+                if not x:
+                    return True
+
+    def update(source: Path, target: Path) -> None:
+        nonlocal changed
+        incoming = {p.name: p for p in source.iterdir()}
+        current = {p.name: p for p in target.iterdir()}
+        for name, path in current.items():
+            if name in TREE_EXCLUDE and path.is_symlink():
+                raise MirrorError('retained build output is a symlink')
+            if name not in incoming and name not in TREE_EXCLUDE:
+                remove(path)
+                changed += 1
+        for name, origin in incoming.items():
+            if name in TREE_EXCLUDE:
+                raise MirrorError('snapshot includes an excluded path')
+            out = target / name
+            existing = os.path.lexists(out)
+            if origin.is_symlink():
+                link = os.readlink(origin)
+                stage_root = os.path.realpath(stage)
+                if os.path.isabs(link) or os.path.commonpath((stage_root, os.path.realpath(origin))) != stage_root:
+                    raise MirrorError('snapshot has an escaping or absolute symlink')
+                if existing and out.is_symlink() and os.readlink(out) == link:
+                    continue
+                if existing:
+                    remove(out)
+                os.symlink(link, out)
+                changed += 1
+            elif origin.is_dir():
+                if existing and (out.is_symlink() or not out.is_dir()):
+                    remove(out)
+                    existing = False
+                if not existing:
+                    out.mkdir()
+                    changed += 1
+                update(origin, out)
+            elif origin.is_file():
+                if existing and not out.is_symlink() and out.is_file() and same_file(origin, out):
+                    continue
+                if existing and (out.is_symlink() or not out.is_file()):
+                    remove(out)
+                temp_fd, temp_name = tempfile.mkstemp(prefix='.refresh-', dir=target)
+                os.close(temp_fd)
+                temp = Path(temp_name)
+                try:
+                    shutil.copyfile(origin, temp)
+                    os.chmod(temp, origin.stat().st_mode & 0o777)
+                    os.utime(temp, ns=(sync_ns, sync_ns))
+                    os.replace(temp, out)
+                finally:
+                    if os.path.lexists(temp):
+                        temp.unlink()
+                changed += 1
+            else:
+                raise MirrorError('snapshot contains an unsupported file type')
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        if os.path.lexists(dirty):
+            raise MirrorError('persistent tree is dirty and requires a clean generation')
+        if os.path.lexists(dest_p) and (dest_p.is_symlink() or not dest_p.is_dir()):
+            raise MirrorError('persistent tree destination is not a directory')
+        orphan_prefix = f'.tmp-{stage.name}-'
+        for orphan in dest_p.parent.iterdir():
+            if not orphan.name.startswith(orphan_prefix):
+                continue
+            if orphan.is_symlink() or not orphan.is_dir():
+                raise MirrorError('persistent source temporary path is not a directory')
+            _remove_tree(orphan)
+        if os.path.lexists(stage):
+            if stage.is_symlink() or not stage.is_dir():
+                raise MirrorError('persistent source staging path is not a directory')
+            # No dirty marker means the prior process stopped before touching
+            # the generation. The exclusive tree lock fences its staging path.
+            _remove_tree(stage)
+        prior = tree_record(dest_p)
+        if prior:
+            if prior.get('compatibility') != compatibility:
+                raise MirrorError('persistent tree compatibility changed')
+            if prior.get('job') == job:
+                if prior.get('snapshot') != snapshot or not dest_p.is_dir():
+                    raise MirrorError('persistent job snapshot changed or disappeared')
+                # Other shards of this job may already be building in the tree.
+                # Never resync or delete their outputs after its first preparation.
+                return {**prior, 'reused': True, 'source_bytes_copied': 0}
+        metrics: dict[str, int] = {}
+        stage_owned = True
+        actual, files = MirrorStore(root).sync_tree(src, stage, max_files=max_files, metrics=metrics)
+        if actual != snapshot:
+            raise MirrorError('persistent tree source does not match the frozen snapshot')
+        sync_ns = time.time_ns()
+        atomic_write_text(dirty, json.dumps({'snapshot': snapshot, 'started_at': sync_ns}))
+        if not dest_p.exists():
+            dest_p.mkdir()
+        update(stage, dest_p)
+        rec = {'source': str(src), 'snapshot': snapshot, 'job': job, 'compatibility': compatibility,
+               'synced_at': sync_ns / 1e9,
+               'file_count': files, 'changed_paths': changed, **metrics}
+        atomic_write_text(dest_p.parent / f'{dest_p.name}.json', json.dumps(rec))
+        dirty.unlink()
+        return {**rec, 'reused': False}
+    finally:
+        if stage_owned and os.path.lexists(stage):
+            _remove_tree(stage)
         os.close(fd)
 
 
