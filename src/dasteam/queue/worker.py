@@ -34,7 +34,7 @@ from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
 from . import cache_prune, mirror
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
-from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, reclaim_thrashing
+from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, reclaim_admission_backpressure, reclaim_thrashing
 
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
@@ -208,6 +208,7 @@ class QueueWorker:
         self._prev_throttled: tuple[float, float] | None = None
         self._prev_reclaim: tuple[float, dict[str, int]] | None = None
         self._cg_thrash_streak = 0
+        self._reclaim_admission_streak = 0
         self._last_thrash_evict_t: float = 0.0
         self._protected_prev: tuple[float, float] | None = None
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
@@ -869,9 +870,14 @@ class QueueWorker:
             self._last_psi_evict_t = now
 
         backpressure: str | None = None
+        if refault_mib_s >= 10.0 or scan_mib_s >= 50.0:
+            self._reclaim_admission_streak += 1
+        else:
+            self._reclaim_admission_streak = 0
         if metrics.swap_out_mib_s >= 4.0:
             backpressure = "swap_out"
-        elif refault_mib_s >= 10.0 or scan_mib_s >= 50.0:
+        elif reclaim_admission_backpressure(self._reclaim_admission_streak, headroom, queue_mem_room,
+                                            mem_psi, self.qcfg):
             backpressure = "reclaim"
         elif throttled_cores >= 0.5:
             backpressure = "cpu_throttled"
@@ -905,6 +911,7 @@ class QueueWorker:
             "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
             "refault_mib_s": round(refault_mib_s, 2),
             "scan_mib_s": round(scan_mib_s, 2),
+            "mem_psi": None if mem_psi is None else {k: v for k, v in mem_psi.items() if k in ("some10", "full10")},
             "backpressure": backpressure,
             "pressure_reason": pressure_reason,
             "pressure_detail": pressure_detail,

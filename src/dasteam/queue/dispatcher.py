@@ -62,6 +62,7 @@ from .scheduler import (
     extract_error_lines,
     job_terminal_state,
     memory_short,
+    reclaim_admission_backpressure,
     pick_memory_victim,
     plan,
     mem_model_summary,
@@ -290,6 +291,7 @@ class Dispatcher:
         self._prev_throttled: tuple[float, float] | None = None  # (time, throttled_s)
         self._prev_reclaim: tuple[float, dict[str, int]] | None = None  # (time, reclaim_stats)
         self._cg_thrash_streak = 0
+        self._reclaim_admission_streak = 0
         self._last_thrash_evict_t: float = 0.0
         self._thrash_streak = 0
         self._stop = False
@@ -2654,9 +2656,14 @@ class Dispatcher:
             queue_priv = sum(r.mem_gib for r in local_running)
 
         backpressure: str | None = None
+        if refault_mib_s >= 10.0 or scan_mib_s >= 50.0:
+            self._reclaim_admission_streak += 1
+        else:
+            self._reclaim_admission_streak = 0
         if metrics.swap_out_mib_s >= 4.0:
             backpressure = "swap_out"
-        elif refault_mib_s >= 10.0 or scan_mib_s >= 50.0:
+        elif reclaim_admission_backpressure(self._reclaim_admission_streak, headroom, queue_mem_room,
+                                            mem_psi, self.qcfg):
             backpressure = "reclaim"
         elif throttled_cores >= 0.5:
             backpressure = "cpu_throttled"
@@ -2942,6 +2949,9 @@ class Dispatcher:
                 "accepts": wstate.get("accepts") or ["task"],
                 "containment": wstate.get("containment"),
                 "backpressure": wstate.get("backpressure"),
+                "refault_mib_s": wstate.get("refault_mib_s"),
+                "scan_mib_s": wstate.get("scan_mib_s"),
+                "mem_psi": wstate.get("mem_psi"),
                 "mem_model": mem_model_summary(w_running, self.qcfg),
                 "exclusive": holds_exclusive(w_running, w_starts),
                 "draining": wname in plan_res.draining,
