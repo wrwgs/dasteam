@@ -443,8 +443,10 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup="addmember"] #addcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
     max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
   #addcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
-  body[data-popup="file"] #filecard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
-    height: auto; transform: none; border-radius: 16px 16px 0 0; border-bottom: 0; }
+  body[data-side="file"] { padding-right: 0; }
+  body[data-side="file"] #filecard { left: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto; border-left: 0;
+    border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); }
+  #fileresize { display: none; }
   #filecard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
   #modelcard h3 { font-size: 12.5px; }
   .mwin button { font-size: 14.5px; padding: 6px 14px; }
@@ -660,12 +662,15 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
-/* A file a terminal names (a path in its output or a file:// link): read-only, at its line. */
-#filecard { display: none; position: fixed; z-index: 4; top: 64px; left: 50%; transform: translateX(-50%);
-  width: min(1100px, calc(100vw - 32px)); height: calc(100vh - 96px); flex-direction: column; background: var(--panel);
-  border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 32px rgb(0 0 0 / .22); outline: none; }
-body[data-popup="file"] #filecard { display: flex; }
-body[data-popup="file"] #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .18); }
+/* A file a terminal names (a path in its output or a file:// link): read-only, at its line, in a
+   panel docked at the right. The page narrows beside it, so a terminal stays usable; its left edge
+   drags to resize it (`--side-w`, kept per browser). */
+#filecard { display: none; position: fixed; z-index: 4; top: 0; right: 0; bottom: 0; width: var(--side-w, min(46vw, 900px));
+  flex-direction: column; background: var(--panel); border-left: 1px solid var(--line); box-shadow: -6px 0 24px rgb(0 0 0 / .12); outline: none; }
+body[data-side="file"] #filecard { display: flex; }
+body[data-side="file"] { padding-right: var(--side-w, min(46vw, 900px)); }
+#fileresize { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; touch-action: none; }
+#fileresize:hover, #fileresize.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 #filecard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 #filecard .mchead h2 { margin: 0; font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
 #filecard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
@@ -784,7 +789,7 @@ body[data-popup="file"] #backdrop.on { display: block; position: fixed; inset: 0
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
 <section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="terminals"></div></section>
 <div id="addcard" role="dialog" aria-label="add member"><div class="mchead"><h2>Add member</h2><span class="faint" id="addhost"></span><button type="button" class="x" id="addclose" title="close (Esc)">×</button></div><div id="addbody"></div></div>
-<div id="filecard" role="dialog" aria-label="file" tabindex="-1"><div class="mchead"><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
+<div id="filecard" role="complementary" aria-label="file" tabindex="-1"><div id="fileresize" title="drag to resize"></div><div class="mchead"><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
 <div class="toprow col" id="area-top" hidden></div>
 <main>
   <div class="col" id="area-left">
@@ -1180,10 +1185,8 @@ function renderFilters(s) {
   setText("filterbadge", ui.topic ? ui.topic : (ui.query ? "1" : ""));
   document.getElementById("filterclear").hidden = !active;
 }
-let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | "file" | null
+let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
 function setPopup(kind) {
-  // Closing a file popup hands the keys back to the terminal it was opened from.
-  if (activePopup === "file" && kind !== "file" && fileView.card && fileView.card.xt) setTimeout(() => fileView.card.xt && fileView.card.xt.focus());
   activePopup = kind;
   document.body.dataset.popup = kind || "";
   document.getElementById("backdrop").classList.toggle("on", Boolean(kind));
@@ -1200,7 +1203,7 @@ for (const b of document.querySelectorAll("[data-open-popup]")) {
 // The header's model chip opens the Model card (a popup, `data-open-popup`); its × closes it.
 document.getElementById("modelclose").addEventListener("click", () => setPopup(null));
 document.getElementById("addclose").addEventListener("click", () => setPopup(null));
-document.getElementById("fileclose").addEventListener("click", () => setPopup(null));
+document.getElementById("fileclose").addEventListener("click", () => setFileOpen(false));
 for (const b of document.querySelectorAll(".sheet-close")) {
   b.addEventListener("click", () => setPopup(null));
 }
@@ -2150,7 +2153,8 @@ document.getElementById("maildraft").addEventListener("keydown", e => { if (e.ke
 document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if (jobMenu.id !== null) closeJobMenu();
+    if (fileView.open && document.getElementById("filecard").contains(document.activeElement)) setFileOpen(false);
+    else if (jobMenu.id !== null) closeJobMenu();
     else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
@@ -2382,11 +2386,28 @@ function termFileLinks(c) {
     },
   };
 }
-// The file popup: the bridge reads the file on the team's host (`/term/<topic>/<NAME>/file`); a
+// The file panel: the bridge reads the file on the team's host (`/term/<topic>/<NAME>/file`); a
 // relative path is taken from the member's working directory. Read-only; at most the first MiB.
-// A Markdown file shows rendered (with a Source view): its links open in the popup (Back returns),
+// A Markdown file shows rendered (with a Source view): its links open in the panel (Back returns),
 // its images come from the same host (`/raw`), and a line number lands on the block holding it.
-const fileView = { card: null, seq: 0, path: "", text: "", res: null, at: null, mode: "source", history: [] };
+const fileView = { open: false, card: null, seq: 0, path: "", text: "", res: null, at: null, mode: "source", history: [] };
+// The panel does not take the keys: the terminal it was opened from keeps them, so the CLI can be
+// used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
+function setFileOpen(on) {
+  fileView.open = on;
+  document.body.dataset.side = on ? "file" : "";
+  if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
+}
+try { const w = Number(localStorage.getItem("dasteam-side-w")); if (w) document.documentElement.style.setProperty("--side-w", w + "px"); } catch (e) {}
+document.getElementById("fileresize").addEventListener("pointerdown", e => {
+  const bar = e.currentTarget; bar.setPointerCapture(e.pointerId); bar.classList.add("on"); e.preventDefault();
+  let w = null;
+  const move = ev => { w = Math.round(Math.min(Math.max(innerWidth - ev.clientX, 320), innerWidth - 360));
+                       document.documentElement.style.setProperty("--side-w", w + "px"); };
+  const up = () => { bar.classList.remove("on"); bar.removeEventListener("pointermove", move); bar.removeEventListener("pointerup", up);
+                     if (w) try { localStorage.setItem("dasteam-side-w", String(w)); } catch (err) {} };
+  bar.addEventListener("pointermove", move); bar.addEventListener("pointerup", up);
+});
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);
 const fileDir = p => p.replace(/\/[^/]*$/, "") || "/";
 function fileResolve(rel) {
@@ -2405,8 +2426,7 @@ async function openFile(c, path, at, opts = {}) {
   else if (!opts.back) fileView.history = [];
   fileView.card = c;
   setText("filepath", path); setText("fileinfo", "loading…"); replace("filebody");
-  setPopup("file");
-  document.getElementById("filecard").focus();  // Esc and keys go to the popup, not to the CLI
+  setFileOpen(true);
   try {
     const r = await fetch(fileUrl(c, "file", { path }), { headers: { "X-Dasteam-Token": snap.token } });
     const res = await r.json().catch(() => ({}));
@@ -2587,7 +2607,7 @@ async function termToggle(c) {
   if (!c.open) return;
   // Links: a web URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, which
   // tmux passes through) opens in a new tab; a file:// hyperlink or a file path in the output opens
-  // the file in a popup (termFileLinks).
+  // the file in the side panel (termFileLinks).
   const openLink = (_ev, uri) => {
     if (/^https?:/i.test(uri)) window.open(uri, "_blank", "noopener");
     else if (/^file:/i.test(uri)) openFile(c, decodeURIComponent(new URL(uri).pathname), null);
