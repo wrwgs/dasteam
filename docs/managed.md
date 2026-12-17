@@ -112,9 +112,12 @@ The live state, meaning sessions present, panes alive or dead with exit status, 
 
 ## The terminal bridge
 
-A small service on the managed host, `dasteam managed serve`, started by `dasteam_ctrl up` when `[managed] enabled = true`, with its own lock file like every service:
+The terminal bridge runs as a `dasteam_ctrl` service. The host's normal `dasteam_ctrl up` at
+startup starts it whenever the configured store registers a managed team on this host.
+Use `dasteam_ctrl up managed` to start just the bridge or set `enabled = false` under
+`[managed]` to leave it out. Each host's bridge has its own service lock.
 
-- **Listens** on `[managed] listen` (default `127.0.0.1:8766`; on a tailnet, the host's tailnet address) and records the address as `bridge_url`.
+- **Listens** on `[managed] listen` (default `127.0.0.1:8767`; on a tailnet, the host's tailnet address) and records the address as `bridge_url`.
 - **Controls.** `POST /control/<NAME>` with `start`, `stop` or `restart` (each with an optional `fresh`), and `POST /add` with the fields of `dasteam managed add`, run the same code as the `dasteam managed` commands of those names. The bridge only respawns panes in the existing server; it never starts the server (see [The tmux server](#the-tmux-server)).
 - **Attaches.** A connection to `/attach/<NAME>` runs `tmux -L dasteam attach -t <NAME>` in a new pseudo-terminal. It relays bytes both ways and applies resize messages to the pseudo-terminal (`TIOCSWINSZ`). Closing the connection ends only that tmux client.
 - **Publishes** the host's state (above).
@@ -148,7 +151,7 @@ The page is assumed protected: it is served only on localhost or the owner's tai
 | `dasteam_ctrl restart` (web, bridge, any service) | Viewers detach | Reopen; sessions are untouched |
 | A member's CLI crashes or exits | Pane shows exit status; card shows "exited (status)" | **Start** on the card, or `dasteam managed start NAME`; both resume it |
 | tmux server killed | All sessions and CLIs end | `dasteam managed restore` |
-| Host or container restart | Same | `dasteam managed restore` (or from the host's start script) |
+| Host or container restart | All sessions and CLIs end. The host's usual `dasteam_ctrl up` starts the bridge. | `dasteam managed restore` (or from the host's start script) |
 | Bridge down | Cards show the host offline after 30 s; tmux attach by hand still works | `dasteam_ctrl up` |
 
 The monitor gains one alert: `managed_session_exited`, sent to the team's managers when a member's pane has exited while the member is not retired.

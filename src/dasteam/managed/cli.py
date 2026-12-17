@@ -63,7 +63,7 @@ def add_parser(sub: Any) -> None:
     pd = ms.add_parser("destroy", help="unbind this host's team and stop its tmux server")
     pd.add_argument("--force", action="store_true", help="also while sessions run")
     psv = ms.add_parser("serve", help="the terminal bridge of this host's team (run by dasteam_ctrl)")
-    psv.add_argument("--listen", metavar="[HOST:]PORT", help="default: [managed] listen, else 127.0.0.1:8766")
+    psv.add_argument("--listen", metavar="[HOST:]PORT", help=f"default: [managed] listen, else {DEFAULT_LISTEN}")
     prun = ms.add_parser("run", help="(in a member's session) start its CLI")
     prun.add_argument("name")
     prun.add_argument("--team", required=True)

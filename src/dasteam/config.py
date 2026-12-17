@@ -273,8 +273,8 @@ class DasteamConfig:
     monitor: dict[str, Any] = field(default_factory=dict)
     # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam_ctrl` runs (`dasteam top --http`).
     web: dict[str, Any] = field(default_factory=dict)
-    # `[managed]`: `enabled = true` runs the terminal bridge of this host's managed team under
-    # `dasteam_ctrl` (`dasteam managed serve`), on `listen = "HOST:PORT"` (docs/managed.md).
+    # `[managed]` configures this host's managed-team bridge under `dasteam_ctrl`:
+    # `enabled = false` opts out and `listen = "HOST:PORT"` overrides the default (docs/managed.md).
     managed: dict[str, Any] = field(default_factory=dict)
     # `[queue] local_name`: what the dashboard calls the dispatcher's own host, beside its remote
     # workers (default: this machine's short host name).

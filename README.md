@@ -131,7 +131,7 @@ dasteam managed restart Hermes           # resumes its conversation; --fresh sta
 dasteam managed restore                  # after a host or container restart
 ```
 
-With `[managed] enabled = true` in `config.toml`, `dasteam_ctrl up` also runs the host's terminal bridge, and the dashboard shows a **Terminals** section for the team: a card per member with Start, Stop and Restart, a terminal when you open it, and an **Add member** card. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
+`dasteam_ctrl up` also starts the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard shows a **Terminals** section for the team: a card per member with Start, Stop and Restart, a terminal when you open it, and an **Add member** card. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
 
 ## Operating tips
 

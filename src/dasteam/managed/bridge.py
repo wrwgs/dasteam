@@ -31,7 +31,7 @@ from . import websocket
 from .team import MOVE_WAIT_S, STATE_INTERVAL_S, Managed
 from .tmux import TmuxError
 
-DEFAULT_LISTEN = "127.0.0.1:8766"
+DEFAULT_LISTEN = "127.0.0.1:8767"
 BODY_MAX = 65536
 # Make the pseudo-terminal the controlling terminal of the tmux client (so it gets SIGWINCH on a
 # resize), then become the client.
