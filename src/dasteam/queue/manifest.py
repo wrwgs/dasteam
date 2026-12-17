@@ -125,22 +125,6 @@ def detect_build_root(cwd: Path) -> Path:
     return cur
 
 
-def _checkout_root(path: Path) -> Path | None:
-    from .checkout import checkout_root
-    found = checkout_root(path)
-    return Path(found) if found else None
-
-
-def _check_build_workspace(workspace: Path, checkouts: list[str]) -> None:
-    """Require a checkout-scoped workspace or explicit checkout roots."""
-    if checkouts or _checkout_root(workspace) is not None:
-        return
-    raise UsageError(
-        f"build workspace {workspace} is not inside a checkout; set workspace inside one "
-        "checkout or declare 'checkouts' as the checkout roots under the workspace"
-    )
-
-
 def _norm_path(raw: str, base: Path) -> str:
     p = Path(raw).expanduser()
     if not p.is_absolute():
@@ -672,24 +656,6 @@ def validate_manifest(
         raise UsageError("manifest 'defaults' must be a mapping")
 
     packages = [_norm_path(str(p), workspace) for p in (raw.get("packages") or [])]
-    raw_checkouts = raw.get("checkouts", [])
-    if not isinstance(raw_checkouts, list) or not all(isinstance(p, str) and p for p in raw_checkouts):
-        raise UsageError("manifest 'checkouts' must be a list of checkout roots")
-    checkouts = [os.path.realpath(_norm_path(p, workspace)) for p in raw_checkouts]
-    if len(set(checkouts)) != len(checkouts):
-        raise UsageError("manifest 'checkouts' contains duplicate roots")
-    if check_paths:
-        ws_real = workspace.resolve()
-        for path in checkouts:
-            root = Path(path)
-            if not root.is_relative_to(ws_real) or root == ws_real:
-                raise UsageError(f"checkout {path} must be strictly under workspace {workspace}")
-            if not root.is_dir() or _checkout_root(root) != root:
-                raise UsageError(f"checkout {path} is not a checkout root")
-        for i, path in enumerate(checkouts):
-            if any(Path(path).is_relative_to(other) or Path(other).is_relative_to(path)
-                   for other in checkouts[i + 1:]):
-                raise UsageError("manifest 'checkouts' must not overlap")
 
     raw_shards = raw.get("shards")
     if not isinstance(raw_shards, list) or not raw_shards:
@@ -956,9 +922,6 @@ def validate_manifest(
 
     # Static input existence / ancestor write check
     if check_paths:
-        build_cwds = [Path(shard["cwd"]) for shard in shards_by_id.values() if shard["kind"] == "build"]
-        if build_cwds:
-            _check_build_workspace(workspace, checkouts)
         for sid in topo:
             anc_writes = [w for a in ancestors[sid] for w in shards_by_id[a]["writes"]]
             for inp in shards_by_id[sid]["inputs"]:
@@ -971,7 +934,6 @@ def validate_manifest(
         "version": 1,
         "label": str(raw.get("label") or ""),
         "workspace": str(workspace),
-        "checkouts": checkouts,
         "packages": packages,
         "shards": [shards_by_id[sid] for sid in topo],
     }

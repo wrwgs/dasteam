@@ -34,7 +34,7 @@ The store assigns the job id (`MMDD-HHMMSS-xxxx`, UTC) in the transaction that i
 
 Shard fields beyond the basics: `timeout_s` (exit 124), `mem_gib` (lowers the memory estimate, never raises a measured one), `mem_cap_gib` (bounded by `max_shard_mem_cap_gib`), `idempotent` (may be re-queued after preemption), `always` (cleanup shards), `long` (with a reason, above `long_step_s`), `profile` (groups runs whose command lines differ per submission), named `pools`, `requires` and `inputs`.
 
-Every shard command has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a command there whatever it declares. Only the queue's configuration raises it. Remote host-tree preparation precedes the command and has its own `tree_prepare_timeout_s` limit; it does not consume the command timeout. The `tree_preparation` event records its duration, regular-file count when known, and result. A preparation that exceeds its limit is reported as `tree_unusable` with the reason and the job falls back to its home tree.
+Every shard command has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a command there whatever it declares. Only the queue's configuration raises it. Remote host-tree preparation precedes the command and has its own `tree_prepare_timeout_s` limit; it does not consume the command timeout. The `tree_preparation` event records its duration, regular-file count when known, and result. A preparation that exceeds either `tree_prepare_timeout_s` or `tree_max_files` (27,000 regular files by default) is reported as `tree_unusable` with the reason and the job falls back to its home tree. The file limit is checked during the walk before copying any file; older workers that cannot enforce it do not receive host-tree builds.
 
 ## Build outcome
 
@@ -162,7 +162,6 @@ A job is bound to a host when its first shard starts, and every shard of the job
 - A host under backpressure (CPU throttling, memory reclaim, swapping) has room no earlier than its first predicted end, and never while nothing runs there.
 - A job with an exclusive shard, or with a build that writes outside the workspace (a Cargo target elsewhere, an artifact cache), is placed on the dispatcher's host.
 - A remote worker takes a job with builds only into its host trees, where the whole job runs in a per-job copy of the workspace ([machines.md](machines.md#host-trees)); a job that names no build runs in the shared workspace on a worker that accepts its shards' kind.
-- A job with builds must use a workspace inside one Git checkout, or declare `"checkouts": ["path/to/checkout", ...]` at the manifest top level. Declared paths must be distinct, non-overlapping checkout roots strictly under the workspace. On a remote worker, the host tree copies only those declared roots, preserving their workspace-relative paths; other workspace files are absent. A workspace inside one checkout needs no declaration and is copied as before. Source copies without a Git marker are not checkout roots and cannot satisfy this rule; prepare a Git checkout or adjust the producer before submitting. Task-only jobs are unaffected. Workers predating scoped host trees cannot take a job with a `checkouts` declaration.
 - When a job's worker goes offline, or a shard cannot use its tree (exit 69), the job moves home: its builds run again there, its other unfinished shards wait for them, its done tasks stay done.
 
 `queue status`, `queue list` and the dashboard show a job's host (`@host`).
@@ -247,6 +246,7 @@ Each tick also publishes a summary to the store (`last_tick`): per host the runn
 | `max_shard_mem_cap_gib`, `shard_cap_margin` | 24, 1.25 | Per-shard memory cap |
 | `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |
 | `tree_prepare_timeout_s` | 600 | Separate remote host-tree preparation ceiling in seconds |
+| `tree_max_files` | 27000 | Maximum regular files in a remote host-tree snapshot |
 | `max_starts_per_tick` | auto | Start pacing |
 | `job_cap` | none | Running jobs at once |
 | `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |

@@ -106,7 +106,8 @@ class FakeWorker:
             "receipts": dict(self.receipts),
         }
         if self.trees:
-            state.update(host_trees=f"/trees/{self.name}", trees={job: "snap-1" for job in Harness.JOBS})
+            state.update(host_trees=f"/trees/{self.name}", tree_file_limit=True,
+                         trees={job: "snap-1" for job in Harness.JOBS})
         self.store.set_queue_meta(QUEUE, worker_state_key(self.name), state)
 
 
@@ -121,7 +122,6 @@ class Harness:
         self.root = root
         self.ws = root / "ws"
         self.ws.mkdir(exist_ok=True)
-        (self.ws / ".git").mkdir(exist_ok=True)
         self.cfg = load_config(home=root / "home", allow_unsafe_fs=True)
         self.cfg.queues[QUEUE] = qcfg
         if weights:

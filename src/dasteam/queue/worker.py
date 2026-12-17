@@ -340,8 +340,7 @@ class QueueWorker:
                 return
             cwd = str(spec.get("cwd") or tree_path)
             tree = {"root": self.mirror_root, "workspace": workspace, "path": tree_path, "job": job_id,
-                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"),
-                    "checkouts": spec.get("checkouts") or []}
+                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot")}
         if tree is None and not Path(cwd).is_dir():
             self._receipts[token] = {
                 "token": token,
@@ -398,6 +397,7 @@ class QueueWorker:
             "nice": int(spec.get("nice", 12)),
             "timeout_s": spec.get("timeout_s"),
             "tree_prepare_timeout_s": spec.get("tree_prepare_timeout_s", 600.0),
+            "tree_max_files": spec.get("tree_max_files", 27000),
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
             "cap_gib": cap_gib,
             "shared_io": shared_io,
@@ -917,7 +917,7 @@ class QueueWorker:
             state["nfs"] = nfs
         if self.host_trees is not None:
             state["host_trees"] = str(self.host_trees)
-            state["scoped_trees"] = True
+            state["tree_file_limit"] = True
             state["trees"] = self._tree_snapshots()
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}

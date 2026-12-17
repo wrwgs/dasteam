@@ -167,7 +167,7 @@ def run_gate(argv: list[str]) -> int:
         if tree.get("sync"):
             try:
                 rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
-                                         checkouts=tree.get("checkouts") or None)
+                                         max_files=int(spec.get("tree_max_files", 27000)))
             except Exception as e:
                 print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
                 atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),

@@ -510,7 +510,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             remote_dir = root / "shared-remote"
             work_dir = root / "repo"
             work_dir.mkdir(parents=True)
-            (work_dir / ".git").mkdir()
             (work_dir / "fixture.txt").touch()
 
             cfg1 = load_config(home=home1)
@@ -774,7 +773,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             home2 = root / "home2"
             work_dir = root / "repo"
             work_dir.mkdir(parents=True)
-            (work_dir / ".git").mkdir()
 
             # No remote_dir -> fallback log_tail path
             cfg1 = load_config(home=home1)

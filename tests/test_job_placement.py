@@ -106,7 +106,7 @@ class FakeTreeWorker:
             "accepts": list(self.accepts), "containment": "fake", "cpu_budget": self.cpu_budget,
             "mem_avail_gib": 20.0, "avail_room_gib": 20.0, "backpressure": None, "max_starts_per_tick": 4,
             "units": {tok: {"alive": True, "mem_gib": 0.1, "cpu_s": 0.5, "ema_cores": 1.0} for tok in self.units},
-            "receipts": dict(self.receipts), "host_trees": f"/trees/{self.name}", "trees": {},
+            "receipts": dict(self.receipts), "host_trees": f"/trees/{self.name}", "tree_file_limit": True, "trees": {},
         })
 
 

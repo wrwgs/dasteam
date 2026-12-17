@@ -58,10 +58,19 @@ class TestQueueManifestAndGraph(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self.tmp.name) / "repo"
         self.ws.mkdir()
-        (self.ws / ".git").mkdir()
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_build_workspace_does_not_require_a_checkout_or_declarations(self) -> None:
+        (self.ws / "first" / ".git").mkdir(parents=True)
+        (self.ws / "second" / ".git").mkdir(parents=True)
+        raw = {"workspace": str(self.ws), "shards": [
+            {"id": "build", "kind": "build", "cwd": "first", "cmd": ["true"], "after": []}
+        ]}
+        manifest, _ = validate_manifest(raw, base_dir=self.ws, check_paths=True)
+        self.assertEqual(manifest["workspace"], str(self.ws))
+        self.assertNotIn("checkouts", manifest)
 
     def test_manifest_inheritance_dag_and_overlap_checks(self) -> None:
         raw = {

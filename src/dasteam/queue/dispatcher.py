@@ -761,6 +761,7 @@ class Dispatcher:
             "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
+            "tree_max_files": self.qcfg.tree_max_files,
             "reap_grace_s": self.qcfg.reap_grace_s,
             "who": job["who"],
             "env": shard_env,
@@ -886,6 +887,7 @@ class Dispatcher:
             "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
+            "tree_max_files": self.qcfg.tree_max_files,
             "reap_grace_s": self.qcfg.reap_grace_s,
             "cap_gib": cap_gib,
             "who": job["who"],
@@ -900,7 +902,6 @@ class Dispatcher:
             # The worker runs it in its copy of the workspace (`workspace` mapped to its host tree).
             run_spec["tree"] = "host"
             run_spec["workspace"] = str(job["manifest"].get("workspace") or "")
-            run_spec["checkouts"] = job["manifest"].get("checkouts") or []
             snapshot = (worker_state.get("trees") or {}).get(job["id"])
             # One snapshot per job and host: the tree is synced (or reused, `mirror.ensure_tree`)
             # until a shard of the job has finished in it; after that a shard uses that tree and
@@ -2594,8 +2595,7 @@ class Dispatcher:
                     accepts=frozenset(wstate.get("accepts") or ["task"]),
                     allow_exclusive=False,
                     is_local=False,
-                    host_trees=bool(wstate.get("host_trees")),
-                    scoped_trees=bool(wstate.get("scoped_trees")),
+                    host_trees=bool(wstate.get("host_trees") and wstate.get("tree_file_limit")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),
                     cpu_used=sum(r.counted_cores for r in w_running),
                     avail_room_gib=float(wstate.get("avail_room_gib") or 0.0),
