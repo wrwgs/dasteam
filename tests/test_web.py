@@ -143,7 +143,8 @@ const store = new Map();
 const localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)) };
 const card = {}, isTouch = false, memo = {};
 let ui, snap = null;
-const fresh = () => { ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set() }; };
+const fresh = () => { ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set(),
+                              openAsleep: new Set() }; };
 const term = { team: null, cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line

@@ -748,6 +748,8 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
 .member .thead:hover { background: var(--hover); }
 .thead .tmain { display: contents; }
 .tmember .age { margin-left: 0; }
+/* A member whose CLI does not run: dimmed, its controls (Start) as they are. */
+.tmember.asleep .tmain, .tmember.asleep .tsess, .tmember.asleep .num, .tmember.asleep > .status { opacity: .5; }
 .tmember .tnote { padding: 0 0 4px; }
 .tmember .tnote:empty { display: none; }
 .tmember .tbody { position: relative; z-index: 1; background: var(--panel); padding: 4px 0 8px;
@@ -842,7 +844,7 @@ const HIST = 180;
 let LIST_MAX = 20;  // messages shown, after filtering: [web] list_max
 const more = n => n > 0 ? el("div", { class: "more faint", text: `+${n} more` }) : null;
 const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
-  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set() };
+  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -859,6 +861,8 @@ try { ownTheme = localStorage.getItem("dasteam-theme"); if (ownTheme) document.d
 try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
 // The roster members whose sub-agents this browser opened (by agent_key); the others are folded.
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
+// The managed teams whose asleep members this browser shows (by topic); the others' are folded.
+try { ui.openAsleep = new Set(JSON.parse(localStorage.getItem("dasteam-roster-asleep") || "[]")); } catch (e) {}
 
 // Settings from [web] in config.toml, sent with every snapshot.
 let applied = "";
@@ -1823,12 +1827,15 @@ function managedEntry(c, r, fold, kids) {
 }
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
 // member's item at the top level, by key.
-const rosterView = { tree: null, teams: new Map(), items: new Map() };
+const rosterView = { tree: null, teams: new Map(), items: new Map(), asleep: new Set() };
 // The roster as a tree: team, its members (by role, then name), their sub-agents. When the shown
 // team is managed (`term.team`), each of its members' entries is its terminal's row, and a member
-// that is not on the roster (stopped, or never joined) has one too, after the others. The tree is
-// keyed: a re-render keeps each team's node and each member's top-level item, and moves only those
-// whose place changed, so an open terminal keeps its node, its connection and the keyboard focus.
+// that is not on the roster (stopped, or never joined) has one too, after the others. A managed
+// member whose CLI does not run (`memberAsleep`) is dimmed and folded with the team's others at the
+// end of the team, under a toggle that this browser opens (ui.openAsleep). The tree is keyed: a
+// re-render keeps each team's node and each member's top-level item, and moves only those whose
+// place changed, so an open terminal keeps its node, its connection and the keyboard focus: a row
+// with its terminal open stays on the side of the fold it was on, and stays shown when folded.
 function renderRoster(s) {
   const team = term.team;
   const rs = s.roster.filter(r => rosterInTopic(r) && matches(r.agent, r.status, r.role, ...(r.topics || [])));
@@ -1842,7 +1849,7 @@ function renderRoster(s) {
   setText("rcount", String(rs.length));
   const box = document.getElementById("roster");
   if (!rs.length) {
-    rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear();
+    rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear(); rosterView.asleep.clear();
     return box.replaceChildren(el("div", { class: "empty", text: "nobody here" }));
   }
   const teams = new Map(), nodes = new Map();
@@ -1885,16 +1892,42 @@ function renderRoster(s) {
   const kept = (map, key, make) => { if (!map.has(key)) map.set(key, make()); const x = map.get(key); x.used = true; return x; };
   for (const map of [rosterView.teams, rosterView.items]) for (const x of map.values()) x.used = false;
   const tree = rosterView.tree ||= el("div", { class: "tree" });
+  const li = n => {
+    const it = kept(rosterView.items, n.r.agent_key, () => ({ node: el("li", {}) }));
+    setChildren(it.node, item(n));
+    return it.node;
+  };
+  // Which side of the fold a managed member's row is on: asleep or not, unless its terminal is
+  // open, which keeps the side it had.
+  const asleepNow = new Set();
+  const asleep = n => {
+    const c = team && !n.r.parent ? term.cards.get(n.r.agent_key) : null;
+    const was = rosterView.asleep.has(n.r.agent_key);
+    const now = c ? (c.open ? was : c.asleep) : false;
+    if (now) asleepNow.add(n.r.agent_key);
+    return now;
+  };
   setChildren(tree, [...teams].map(([t, list]) => {
     const tn = kept(rosterView.teams, t, () => ({ node: el("div", { class: "teamnode" }, el("div", { class: "team", text: t || "(no team)" }),
                                                         el("ul", { class: "kids" })) }));
-    setChildren(tn.node.lastElementChild, list.map(n => {
-      const it = kept(rosterView.items, n.r.agent_key, () => ({ node: el("li", {}) }));
-      setChildren(it.node, item(n));
-      return it.node;
-    }));
+    const sleepers = list.filter(asleep), awake = list.filter(n => !asleepNow.has(n.r.agent_key));
+    let fold = [];
+    if (sleepers.length) {
+      const key = "asleep:" + t, open = ui.openAsleep.has(t), words = `${sleepers.length} asleep`;
+      const b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
+        title: open ? "fold the members whose CLI does not run" : "show the members whose CLI does not run",
+        onclick: ev => { ev.stopPropagation(); toggleAsleep(t); } }, (open ? "▾ " : "▸ ") + words);
+      b._fold = key;
+      toggles.set(key, b);
+      const it = kept(rosterView.items, "\u0000" + key, () => ({ node: el("li", {}) }));
+      setChildren(it.node, [el("div", { class: "member asleepfold" }, el("div", { class: "line" }, b))]);
+      const shown = open ? sleepers : sleepers.filter(n => term.cards.get(n.r.agent_key).open);
+      fold = [it.node, ...shown.map(li)];
+    }
+    setChildren(tn.node.lastElementChild, [...awake.map(li), ...fold]);
     return tn.node;
   }));
+  rosterView.asleep = asleepNow;
   for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
   setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
@@ -1906,6 +1939,15 @@ function toggleKids(key) {
   const here = new Set((snap ? snap.roster : []).map(r => r.agent_key));
   for (const k of ui.openKids) if (!here.has(k)) ui.openKids.delete(k);
   try { localStorage.setItem("dasteam-roster-open", JSON.stringify([...ui.openKids])); } catch (e) {}
+  render();
+}
+// Open or fold a managed team's asleep members and keep the choice in this browser, for the
+// managed teams there are now.
+function toggleAsleep(topic) {
+  if (ui.openAsleep.has(topic)) ui.openAsleep.delete(topic); else ui.openAsleep.add(topic);
+  const here = new Set((snap ? snap.managed || [] : []).map(t => t.topic));
+  for (const t of ui.openAsleep) if (!here.has(t)) ui.openAsleep.delete(t);
+  try { localStorage.setItem("dasteam-roster-asleep", JSON.stringify([...ui.openAsleep])); } catch (e) {}
   render();
 }
 
@@ -2467,6 +2509,9 @@ function termUrl(topic, name, cols, rows) {
   u.search = new URLSearchParams({ token: snap.token, cols, rows }).toString();
   return u.toString();
 }
+// A managed member is asleep when its CLI does not run: its session exited or is missing (stopped,
+// never started). Unknown while its host is offline.
+function memberAsleep(m) { return !!m.state_known && !(m.session && m.session.running); }
 function sessionText(m) {
   if (!m.state_known) return ["host offline", "none"];
   const x = m.session;
@@ -3190,6 +3235,8 @@ function termSync(s) {
     if (!term.cards.has(key)) term.cards.set(key, termCard(team.topic, m.name));
     const c = term.cards.get(key), [st, cls] = sessionText(m), f = c.fields;
     f.sess.textContent = st; f.sess.className = "tsess " + cls;
+    c.asleep = memberAsleep(m);
+    c.box.className = "member tmember" + (c.asleep ? " asleep" : "");
     f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
   }
   for (const [k, c] of term.cards) if (!seen.has(k)) { termClose(c); term.cards.delete(k); }
@@ -3209,8 +3256,9 @@ function render() {
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("prs", s.prs, () => renderPRs(s));
   termSync(s);  // before the roster, whose managed members' entries are their terminal rows
-  const managed = term.team && term.team.members.map(m => [m.name, m.role, m.cli, m.model]);
-  section("roster", [s.roster, [...ui.openKids], managed], () => renderRoster(s));
+  // A row's side of the asleep fold depends on whether its terminal is open (renderRoster).
+  const managed = term.team && term.team.members.map(m => [m.name, m.role, m.cli, m.model, memberAsleep(m), !!term.cards.get(m.name.toLowerCase())?.open]);
+  section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
