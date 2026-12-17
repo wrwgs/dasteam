@@ -291,8 +291,17 @@ class History:
 
     @staticmethod
     def _censored(r: dict[str, Any]) -> bool:
-        """Whether a run was ended by a memory path (its peak a lower bound)."""
-        return bool(r.get("censored"))
+        """A failed or preempted run reports a lower bound, not a completed peak."""
+        return bool(r.get("censored")) or r.get("exit_code") not in (None, 0)
+
+    def censored_floor_gib(self, spec: dict[str, Any]) -> float:
+        """Highest retained lower bound for this identity, including short failures.
+
+        A preemption without a private/mapped split measures combined memory;
+        keep that value as a combined charge rather than guessing the split.
+        """
+        rows = self._by_exact.get(self.memory_key(spec), [])
+        return max((float(r.get("anon_gib") or 0.0) for r in rows if self._censored(r)), default=0.0)
 
     def _global_spread(self) -> tuple[tuple[Any, ...], Fit | None]:
         return self.spread.global_fit(self.rows, self._valid_memory_sample)
@@ -339,8 +348,10 @@ class History:
 
     def shard_reservation_gib(self, spec: dict[str, Any], typical_gib: float) -> float | None:
         """`mem_reservation_gib` for the shard `spec` (its cap override)."""
-        return self.mem_reservation_gib(self.memory_key(spec), spec["key_family"], typical_gib,
-                                        spec.get("mem_cap_gib"), cap_key=spec["key_exact"])
+        estimate = self.mem_reservation_gib(self.memory_key(spec), spec["key_family"], typical_gib,
+                                            spec.get("mem_cap_gib"), cap_key=spec["key_exact"])
+        floor = self.censored_floor_gib(spec)
+        return max(estimate or 0.0, floor) if floor else estimate
 
     def shard_bound_gib(self, spec: dict[str, Any]) -> tuple[float, str]:
         """Memory to reserve for a shard: the lower of what it declares (`mem_gib`) and what
@@ -459,7 +470,8 @@ class History:
         typical, upper, source = self.mem_profile_gib(self.memory_key(spec), spec["key_family"], cap_key=spec["key_exact"])
         if spec.get("mem_cap_gib") is not None:
             upper = max(typical, min(upper, self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec["mem_cap_gib"])))
-        return declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
+        typical, upper, source = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
+        return typical, max(upper, self.censored_floor_gib(spec)), source
 
     @staticmethod
     def _adjusted_mapped(r: dict[str, Any]) -> float | None:
@@ -661,7 +673,7 @@ class History:
 
         Off unless `private_memory_admission` is set. The profile itself is
         `private_admission_profile`, which a start records even then."""
-        if not self.cfg.private_memory_admission:
+        if not self.cfg.private_memory_admission or self.censored_floor_gib(spec):
             return None
         return self.private_admission_profile(spec)
 
@@ -710,7 +722,7 @@ class History:
         not change this. `bound_gib` is the private spread capped by `actual_bound_gib`: a
         private peak cannot exceed the overall peak, and the reservation this start used
         is an upper bound on that peak. The typical is the private median, not that cap."""
-        profile = self.private_admission_profile(spec)
+        profile = None if self.censored_floor_gib(spec) else self.private_admission_profile(spec)
         _git, checkout = charge_key(spec.get("cwd"), spec.get("workspace"), self._checkout_cache)
         typical = bound = source = mapped = None
         if profile is not None:
@@ -1250,6 +1262,7 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
         reserved = history.shard_reservation_gib(spec, typical)
         bound = max(0.5, typical, float(pred[7]) if reserved is None else reserved)
         typical, bound, _ = declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
+        bound = max(bound, history.censored_floor_gib(spec))
         mean = float(pred[0])
         src = "model"
     combined_typical, combined_bound, combined_mean = typical, bound, mean
