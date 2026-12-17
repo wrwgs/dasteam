@@ -74,14 +74,25 @@ input.search { border: 1px solid var(--line); background: var(--panel); color: v
 button.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
   padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 
-/* The queue across the top, then two columns. */
-.toprow { padding: 12px 16px 0; }
-main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 14px; padding: 14px 16px 24px; }  /* 60 / 40 */
-main.single { grid-template-columns: minmax(0, 1fr); }
-.col[hidden] { display: none; }
-section.none { display: none; }
-@media (max-width: 980px) { main { grid-template-columns: minmax(0, 1fr); } }
+/* The columns (docs/layout.md): `applyLayout` sets their count, their sections and their widths
+   (`flex`); a grip at a column's right edge resizes it, a section's header moves the section. */
+main { display: flex; gap: 14px; padding: 14px 16px 24px; }
+.lcol { position: relative; min-width: 0; }
 .col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+section.none { display: none; }
+.colgrip { position: absolute; z-index: 1; top: 0; bottom: 0; right: -11px; width: 8px; border-radius: 4px; cursor: col-resize; touch-action: none; }
+.colgrip:hover, .colgrip.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+.colgrip[hidden] { display: none; }
+main section > h2 { cursor: grab; }
+main section.dragsrc { opacity: .45; }
+body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
+#layoutline { position: fixed; z-index: 5; height: 4px; border-radius: 2px; background: var(--accent); pointer-events: none; }
+#layoutline[hidden] { display: none; }
+#layoutline.no { background: var(--red); }
+#layoutline span { position: absolute; left: 0; top: 7px; padding: 1px 6px; border-radius: 4px; font-size: 11px; white-space: nowrap;
+  background: var(--panel); border: 1px solid var(--line); color: var(--text); }
+#layoutline span:empty { display: none; }
+#layoutline.no span { color: var(--red); border-color: var(--red); }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
 section > h2 { margin: 0; padding: 8px 12px; font-size: 12px; font-weight: 650; text-transform: uppercase;
   letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
@@ -443,7 +454,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup="addmember"] #addcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
     max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
   #addcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
-  body[data-side="file"] { padding-right: 0; }
   body[data-side="file"] #filecard { left: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto; border-left: 0;
     border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); }
   #fileresize { display: none; }
@@ -507,8 +517,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   /* Mobile main screen: show only the Team roster; every other section opens as a bottom sheet on tap. */
   .layout { display: flex; flex-direction: column; gap: 12px;
     padding: 10px max(10px, env(safe-area-inset-right, 0px)) calc(28px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px)); }
-  .layout > #area-top, .layout > main, #area-left, #area-right { display: contents; }
-  #area-top[hidden], #area-left[hidden], #area-right[hidden] { display: none; }
+  .layout > main, main > .lcol, .lcol > .col { display: contents; }
+  .colgrip, #layoutreset, #layoutline { display: none; }
+  main section > h2 { cursor: auto; }
 
   section { border-radius: 12px; }
   section > h2 { font-size: 13.5px; padding: 12px 14px; gap: 4px 10px; align-items: center; }
@@ -641,6 +652,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   [data-card] { cursor: pointer; }
   /* A long-press on a job opens the job menu, not the text callout or a selection. */
   table.jobs tr[data-job] { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+  /* A long-press on a section's header starts moving the section. */
+  main section > h2 { -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
 }
 @media (max-width: 760px) {
   #jobmenu { font-size: 15px; min-width: 240px; border-radius: 12px; }
@@ -649,7 +662,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #jobmenu .jmacts button { padding: 10px 16px; }
 }
 /* Terminals of a managed team (docs/managed.md): a card per member; an open card holds a terminal. */
-#sec-terminals { margin-bottom: 12px; }
 .taddbtn { margin-left: auto; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   font: inherit; font-size: 12px; font-weight: 500; padding: 2px 8px; cursor: pointer; }
 .taddbtn:hover, .taddbtn.on { border-color: var(--accent); }
@@ -663,12 +675,13 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 /* A file a terminal names (a path in its output or a file:// link): read-only, at its line, in a
-   panel docked at the right. The page narrows beside it, so a terminal stays usable; its left edge
-   drags to resize it (`--side-w`, kept per browser). */
-#filecard { display: none; position: fixed; z-index: 4; top: 0; right: 0; bottom: 0; width: var(--side-w, min(46vw, 900px));
+   panel at the right. When the page has room (docs/layout.md) it is the last column and the page
+   narrows beside it (`body.filecol`), so a terminal stays usable; else it covers the right edge.
+   Its left edge drags to resize it (`--side-w`, kept per browser). */
+#filecard { display: none; position: fixed; z-index: 4; top: 0; right: 0; bottom: 0; width: var(--side-w, clamp(480px, 46vw, 900px));
   flex-direction: column; background: var(--panel); border-left: 1px solid var(--line); box-shadow: -6px 0 24px rgb(0 0 0 / .12); outline: none; }
 body[data-side="file"] #filecard { display: flex; }
-body[data-side="file"] { padding-right: var(--side-w, min(46vw, 900px)); }
+body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
 #fileresize { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; touch-action: none; }
 #fileresize:hover, #fileresize.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 #filecard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
@@ -790,29 +803,28 @@ body[data-side="file"] { padding-right: var(--side-w, min(46vw, 900px)); }
   <span id="chips" style="display:contents"></span>
   <input class="search" id="search" type="search" placeholder="filter…">
   <span class="spacer"></span><span class="muted" id="clock"></span>
-  <button class="theme" id="theme" title="light / dark / system">theme</button></div>
+  <button class="theme" id="theme" title="light / dark / system">theme</button>
+  <button class="theme" id="layoutreset" hidden title="the automatic arrangement for this number of columns">reset layout</button></div>
 <div class="err" id="err"></div>
-<!-- Areas; `[web] layout` in config.toml places the sections in them (hidden: left out). -->
+<!-- The sections in columns (docs/layout.md): `applyLayout` builds them; a section not shown waits in #area-hidden. -->
 <div class="layout">
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
-<section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="terminals"></div></section>
 <div id="addcard" role="dialog" aria-label="add member"><div class="mchead"><h2>Add member</h2><span class="faint" id="addhost"></span><button type="button" class="x" id="addclose" title="close (Esc)">×</button></div><div id="addbody"></div></div>
 <div id="filecard" role="complementary" aria-label="file" tabindex="-1"><div id="fileresize" title="drag to resize"></div><div class="mchead"><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
-<div class="toprow col" id="area-top" hidden></div>
 <main>
-  <div class="col" id="area-left">
+  <div class="lcol"><div class="colgrip" hidden title="drag to resize; double-click: the automatic widths"></div><div class="col">
+    <section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="terminals"></div></section>
     <section id="sec-team"><h2>Team <span class="count" id="rcount"></span></h2><div id="roster"></div></section>
     <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="prs"></div></section>
     <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="tasks"></div></section>
-  </div>
-  <div class="col" id="area-right">
     <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></section>
     <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="alerts"></div></section>
     <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="messages"></div></section>
-  </div>
+  </div></div>
 </main>
 </div>
 <div id="area-hidden" hidden></div>
+<div id="layoutline" hidden><span></span></div>
 <aside id="modelcard" aria-label="the model's status">
   <div class="mchead"><h2>Model</h2><button type="button" class="x" id="modelclose" title="close (Esc)">×</button></div>
   <div id="modelbody"></div>
@@ -849,6 +861,10 @@ try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open
 // Settings from [web] in config.toml, sent with every snapshot.
 let applied = "";
 let layoutHas = new Set(["queue", "prs", "alerts", "tasks", "team", "messages"]);
+// `[web] layout`: its lists in order (top, left, right) are the configured order of the sections,
+// and, when both columns have sections, the arrangement for two columns (`top` first in the first).
+let layoutConf = { order: ["team", "prs", "tasks", "queue", "alerts", "messages"],
+  two: { cols: [["team", "prs", "tasks"], ["queue", "alerts", "messages"]], fr: null } };
 function applySettings(cfg) {
   if (!cfg) return;
   const key = JSON.stringify(cfg);
@@ -858,18 +874,10 @@ function applySettings(cfg) {
   LIST_MAX = cfg.list_max || 20;
   if (!ownTheme) { if (cfg.theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = cfg.theme; }
   if (first && !ownTopic && cfg.team) ui.topic = cfg.team;
-  const placed = new Set();
-  for (const area of ["top", "left", "right"]) {
-    const box = document.getElementById("area-" + area);
-    const names = (cfg.layout || {})[area] || [];
-    box.replaceChildren(...names.map(n => { placed.add(n); return document.getElementById("sec-" + n); }));
-    box.hidden = !names.length;
-  }
-  layoutHas = placed;
-  const hidden = document.getElementById("area-hidden");
-  for (const n of ["queue", "prs", "alerts", "tasks", "team", "messages"]) if (!placed.has(n)) hidden.append(document.getElementById("sec-" + n));
-  const left = document.getElementById("area-left"), right = document.getElementById("area-right");
-  document.querySelector("main").classList.toggle("single", left.hidden || right.hidden);
+  const lists = cfg.layout || {}, head = [...(lists.top || []), ...(lists.left || [])], right = lists.right || [];
+  layoutConf = { order: [...head, ...right], two: head.length && right.length ? { cols: [head, right], fr: null } : null };
+  const placed = new Set(layoutConf.order);
+  layoutHas = placed;  // the columns follow in render (`layoutUpdate`)
   document.getElementById("queuebtn").hidden = !placed.has("queue");
   document.getElementById("prsbtn").hidden = !placed.has("prs");
   document.getElementById("tasksbtn").hidden = !placed.has("tasks");
@@ -878,6 +886,91 @@ function applySettings(cfg) {
   if (activePopup && activePopup !== "filter" && !placed.has(activePopup)) setPopup(null);
   setText("err", (cfg.errors || []).join(" · "));
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
+}
+
+// The layout (docs/layout.md): the page's width alone decides the columns. A section has a minimum
+// width and a weight, a fixed estimate of its usual height ([min px, weight]); `main` has the
+// columns' gap and its own padding (both sides).
+const LAYOUT_SECTIONS = { terminals: [660, 3], queue: [520, 3], team: [340, 2], messages: [340, 2], prs: [340, 1], tasks: [340, 1], alerts: [340, 1] };
+const LAYOUT_FILE_MIN = 480, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
+// The width columns of these sections need: each column its widest section's minimum (an empty one none), and the gaps.
+function layoutNeed(cols) {
+  return cols.reduce((w, c) => w + Math.max(0, ...c.map(s => s.min)), 0) + (cols.length - 1) * LAYOUT_GAP + LAYOUT_PAD;
+}
+const layoutWeight = c => c.reduce((w, s) => w + s.weight, 0);
+// Columns fit a width when none is empty and their minimums fit.
+function layoutFits(width, cols) { return cols.every(c => c.length) && layoutNeed(cols) <= width; }
+// A section into the column with the least weight that stays wide enough for it (the leftmost of
+// equals); when none does, into the lightest, and the columns will not fit.
+function layoutPlace(width, cols, s) {
+  let pick = -1;
+  cols.forEach((c, i) => {
+    const wide = layoutNeed(cols.map((d, j) => j === i ? [...d, s] : d)) <= width;
+    if (wide && (pick < 0 || layoutWeight(c) < layoutWeight(cols[pick]))) pick = i;
+  });
+  if (pick < 0) pick = cols.reduce((p, c, i) => layoutWeight(c) < layoutWeight(cols[p]) ? i : p, 0);
+  cols[pick].push(s);
+}
+// The arrangement for `n` columns ({ cols: sections by column, fr: fractions or null }): the saved
+// one, else the automatic one. Saved: the sections not shown are left out, and those it lacks are
+// added as in the automatic one; one that leaves a column empty is not used. Automatic: Terminals
+// first in the first column, then the others in the configured order (`sections`), by `layoutPlace`.
+function layoutArrange(n, width, sections, saved) {
+  const by = new Map(sections.map(s => [s.name, s])), seen = new Set();
+  const used = Boolean(saved && Array.isArray(saved.cols) && saved.cols.length === n);
+  let cols, fr = null;
+  if (used) {
+    cols = saved.cols.map(names => (Array.isArray(names) ? names : [])
+      .filter(name => by.has(name) && !seen.has(name) && seen.add(name)).map(name => by.get(name)));
+    fr = saved.fr || null;
+  } else cols = Array.from({ length: n }, () => []);
+  for (const s of sections) {
+    if (seen.has(s.name)) continue;
+    if (s.name === "terminals") cols[0].unshift(s); else layoutPlace(width, cols, s);
+  }
+  if (used && !cols.every(c => c.length)) return layoutArrange(n, width, sections, null);
+  return { cols, fr };
+}
+// The columns' widths in px. Automatic: each its minimum, and the rest of the width by weight.
+// With fractions: by them, but a column below its minimum is held at it and the others share the rest.
+function layoutWidths(width, cols, fr) {
+  const n = cols.length, avail = width - LAYOUT_PAD - (n - 1) * LAYOUT_GAP;
+  const min = cols.map(c => Math.max(0, ...c.map(s => s.min))), weight = cols.map(layoutWeight);
+  const sum = xs => xs.reduce((a, b) => a + b, 0);
+  if (!(Array.isArray(fr) && fr.length === n && fr.every(f => f > 0))) {
+    const rest = Math.max(0, avail - sum(min)), total = sum(weight);
+    return min.map((m, i) => m + rest * (total ? weight[i] / total : 1 / n));
+  }
+  const held = new Set();
+  for (;;) {
+    const free = avail - sum(min.filter((m, i) => held.has(i))), share = sum(fr.filter((f, i) => !held.has(i)));
+    const w = fr.map((f, i) => held.has(i) ? min[i] : free * f / share);
+    const low = w.map((x, i) => !held.has(i) && x < min[i] ? i : -1).filter(i => i >= 0);
+    if (!low.length) return w;
+    for (const i of low) held.add(i);
+    if (held.size === n) return min;
+  }
+}
+// The plan for a page `width` wide: `n`, each column's sections, minimum, weight and width, and
+// where the file panel goes. `sections` are those shown in the configured order (the file panel,
+// while open, as `file` with its width); `saved` the arrangements by column count. `n` is the
+// largest count whose arrangement fits; the file panel is the last column when the page, less its
+// width, still fits one, else it covers the right edge.
+function layoutPlan(width, sections, saved) {
+  const file = sections.find(s => s.name === "file"), shown = sections.filter(s => s.name !== "file");
+  const best = w => {
+    for (let n = Math.max(1, shown.length); n >= 1; n--) {
+      const a = layoutArrange(n, w, shown, saved[n]);
+      if (layoutFits(w, a.cols)) return { n, w, a };
+    }
+    return null;
+  };
+  const docked = file ? best(width - file.min) : null;
+  const found = docked || best(width) || { n: 1, w: width, a: layoutArrange(1, width, shown, saved[1]) };
+  const widths = layoutWidths(found.w, found.a.cols, found.a.fr);
+  return { n: found.n, width: found.w, fr: found.a.fr, file: file ? (docked ? "column" : "overlay") : null,
+           cols: found.a.cols.map((c, i) => ({ names: c.map(s => s.name), min: Math.max(0, ...c.map(s => s.min)),
+                                               weight: layoutWeight(c), width: widths[i] })) };
 }
 // [web] pr_links: one choice for all, or per repository (`name` or `owner/name`).
 function prHref(url) {
@@ -2414,18 +2507,214 @@ function fileGo(c, opts) {  // where the panel goes next: a step (`push`), Back,
 function setFileOpen(on) {
   fileView.open = on;
   document.body.dataset.side = on ? "file" : "";
+  layoutUpdate();  // a column, when the page has room
   if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
 }
 try { const w = Number(localStorage.getItem("dasteam-side-w")); if (w) document.documentElement.style.setProperty("--side-w", w + "px"); } catch (e) {}
 document.getElementById("fileresize").addEventListener("pointerdown", e => {
   const bar = e.currentTarget; bar.setPointerCapture(e.pointerId); bar.classList.add("on"); e.preventDefault();
   let w = null;
-  const move = ev => { w = Math.round(Math.min(Math.max(innerWidth - ev.clientX, 320), innerWidth - 360));
-                       document.documentElement.style.setProperty("--side-w", w + "px"); };
+  const move = ev => { w = Math.round(Math.min(Math.max(innerWidth - ev.clientX, LAYOUT_FILE_MIN), innerWidth - 360));
+                       document.documentElement.style.setProperty("--side-w", w + "px"); layoutSoon(); };
   const up = () => { bar.classList.remove("on"); bar.removeEventListener("pointermove", move); bar.removeEventListener("pointerup", up);
                      if (w) try { localStorage.setItem("dasteam-side-w", String(w)); } catch (err) {} };
   bar.addEventListener("pointermove", move); bar.addEventListener("pointerup", up);
 });
+// The file panel's width: its own (`--side-w`), else the stylesheet's default.
+function fileSideWidth() {
+  return parseFloat(document.documentElement.style.getPropertyValue("--side-w")) || Math.max(LAYOUT_FILE_MIN, Math.min(0.46 * innerWidth, 900));
+}
+
+// The columns on the page (docs/layout.md). `layoutUpdate` computes the plan for the page's width
+// and the sections shown, and `applyLayout` moves only the sections whose column or position
+// changed: a section keeps its node, so an open terminal keeps its connection and scrollback. The
+// arrangements the user made are kept by column count (`dasteam-layout`). A phone (the narrow
+// layout) has one column, whose sections its stylesheet shows in the flow or as popups.
+const layoutState = { saved: {}, plan: null, key: "", frame: 0, resizing: false, drag: null };
+try { layoutState.saved = JSON.parse(localStorage.getItem("dasteam-layout") || "{}") || {}; } catch (e) {}
+function layoutSave(n, arrangement) {
+  if (arrangement) layoutState.saved[n] = arrangement; else delete layoutState.saved[n];
+  try {
+    if (Object.keys(layoutState.saved).length) localStorage.setItem("dasteam-layout", JSON.stringify(layoutState.saved));
+    else localStorage.removeItem("dasteam-layout");
+  } catch (e) {}
+  layoutState.plan = null;  // nothing applied is kept: Reset layout gives the automatic arrangement
+  layoutUpdate();
+}
+function layoutSections() {
+  const names = [...(document.getElementById("sec-terminals").hidden ? [] : ["terminals"]),
+                 ...layoutConf.order.filter(n => layoutHas.has(n) && LAYOUT_SECTIONS[n])];
+  const out = names.map(name => ({ name, min: LAYOUT_SECTIONS[name][0], weight: LAYOUT_SECTIONS[name][1] }));
+  if (fileView.open) out.push({ name: "file", min: Math.max(LAYOUT_FILE_MIN, fileSideWidth()), weight: 0 });
+  return out;
+}
+// The arrangements by column count: the user's, else for two columns `[web] layout`'s. While the
+// same sections are shown, the automatic arrangement applied stays as long as its count does and
+// it fits: a change of width alone moves sections only when the count changes or they no longer fit.
+function layoutArrangements(sections) {
+  const saved = { ...(layoutConf.two ? { 2: layoutConf.two } : {}), ...layoutState.saved }, cur = layoutState.plan;
+  const names = cols => JSON.stringify(cols.flat().sort());
+  if (cur && !cur.phone && !saved[cur.n] && names(cur.cols.map(c => c.names)) === names(sections.filter(s => s.name !== "file").map(s => s.name)))
+    saved[cur.n] = { cols: cur.cols.map(c => c.names), fr: null };
+  return saved;
+}
+function layoutUpdate() {
+  const sections = layoutSections();
+  const plan = narrowLayout()
+    ? { n: 1, width: innerWidth, fr: null, file: null, phone: true,
+        cols: [{ names: sections.filter(s => s.name !== "file").map(s => s.name), min: 0, weight: 1, width: 1 }] }
+    : layoutPlan(innerWidth, sections, layoutArrangements(sections));
+  applyLayout(plan);
+}
+function layoutSoon() {
+  if (!layoutState.frame) layoutState.frame = requestAnimationFrame(() => { layoutState.frame = 0; layoutUpdate(); });
+}
+// Children of `box` into the order of `nodes` (all in it): the longest run already in order stays,
+// and only the others move.
+function layoutOrder(box, nodes) {
+  const cur = [...box.children], pos = nodes.map(n => cur.indexOf(n));
+  const len = pos.map(() => 1), prev = pos.map(() => -1);
+  for (let j = 0; j < pos.length; j++)
+    for (let i = 0; i < j; i++) if (pos[i] < pos[j] && len[i] + 1 > len[j]) { len[j] = len[i] + 1; prev[j] = i; }
+  const keep = new Set();
+  for (let j = len.indexOf(Math.max(0, ...len)); j >= 0; j = prev[j]) keep.add(j);
+  for (let j = nodes.length - 1; j >= 0; j--) if (!keep.has(j)) box.insertBefore(nodes[j], nodes[j + 1] || null);
+}
+function layoutColumn() {
+  return el("div", { class: "lcol" }, el("div", { class: "colgrip", title: "drag to resize; double-click: the automatic widths" }),
+            el("div", { class: "col" }));
+}
+function applyLayout(plan) {
+  const main = document.querySelector("main"), wraps = [...main.children];
+  const key = JSON.stringify([plan.cols.map(c => c.names), plan.file, Boolean(plan.phone)]);
+  if (key !== layoutState.key) {
+    layoutState.key = key;
+    while (wraps.length < plan.n) { const w = layoutColumn(); main.append(w); wraps.push(w); }
+    const boxes = wraps.map(w => w.lastElementChild), sec = name => document.getElementById("sec-" + name);
+    const shown = new Set(plan.cols.flatMap(c => c.names)), hidden = document.getElementById("area-hidden");
+    // Each section into its column (only those whose column changed), those not shown out of the columns.
+    plan.cols.forEach((c, i) => { for (const name of c.names) if (sec(name).parentNode !== boxes[i]) boxes[i].append(sec(name)); });
+    for (const box of boxes) for (const s of [...box.children]) if (!shown.has(s.id.slice(4))) hidden.append(s);
+    for (const w of wraps.splice(plan.n)) w.remove();
+    plan.cols.forEach((c, i) => layoutOrder(boxes[i], c.names.map(sec)));
+    wraps.forEach((w, i) => { w.firstElementChild.hidden = i === plan.n - 1; });
+    document.body.classList.toggle("filecol", plan.file === "column");
+  }
+  document.getElementById("layoutreset").hidden = Boolean(plan.phone) || !layoutState.saved[plan.n];
+  layoutState.plan = plan;
+  if (layoutState.resizing) return;  // the grip sets the widths until it is let go
+  wraps.forEach((w, i) => {
+    const flex = `${Math.round(plan.cols[i].width * 10) / 10} 1 0px`;
+    if (w._flex !== flex) { w._flex = flex; w.style.flex = flex; }
+  });
+}
+// Resizing: a column's grip moves the boundary to the next column, within both minimums; a
+// double-click gives the two columns their automatic widths. Both save the fractions.
+function layoutWidthsNow(wraps) { return wraps.map(w => w.getBoundingClientRect().width); }
+function layoutSaveWidths(plan, w) {
+  const total = w.reduce((a, b) => a + b, 0);
+  if (total > 0) layoutSave(plan.n, { cols: plan.cols.map(c => c.names), fr: w.map(x => x / total) });
+}
+function layoutGrip(ev) {
+  const grip = ev.target.closest(".colgrip"), plan = layoutState.plan;
+  const wraps = [...document.querySelector("main").children], i = wraps.indexOf(grip.parentNode);
+  if (!plan || i < 0 || i + 1 >= plan.n) return null;
+  return { grip, plan, wraps, i };
+}
+function layoutResizeStart(ev) {
+  const g = layoutGrip(ev);
+  if (!g) return;
+  const { grip, plan, wraps, i } = g, w0 = layoutWidthsNow(wraps), x0 = ev.clientX, pair = w0[i] + w0[i + 1];
+  grip.setPointerCapture(ev.pointerId); grip.classList.add("on"); ev.preventDefault();
+  layoutState.resizing = true;
+  let w = null;
+  const move = e => {
+    const a = Math.min(Math.max(w0[i] + e.clientX - x0, plan.cols[i].min), pair - plan.cols[i + 1].min);
+    w = w0.slice(); w[i] = a; w[i + 1] = pair - a;
+    wraps.forEach((x, j) => { x._flex = `${w[j]} 1 0px`; x.style.flex = x._flex; });
+  };
+  const up = () => {
+    grip.classList.remove("on"); layoutState.resizing = false;
+    for (const [k, f] of [["pointermove", move], ["pointerup", up], ["pointercancel", up]]) grip.removeEventListener(k, f);
+    if (w) layoutSaveWidths(plan, w); else layoutUpdate();
+  };
+  grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up); grip.addEventListener("pointercancel", up);
+}
+function layoutResizeAuto(ev) {
+  const g = layoutGrip(ev);
+  if (!g) return;
+  const { plan, wraps, i } = g, w = layoutWidthsNow(wraps), a = plan.cols[i], b = plan.cols[i + 1];
+  const pair = w[i] + w[i + 1], rest = Math.max(0, pair - a.min - b.min), weights = a.weight + b.weight;
+  w[i] = a.min + rest * (weights ? a.weight / weights : 0.5); w[i + 1] = pair - w[i];
+  layoutSaveWidths(plan, w);
+}
+// Moving a section: its header drags it (on a touch screen after a long press) to another column
+// or between two sections; a line shows where it lands, or why it cannot. A drop that leaves a
+// column empty, or the columns wider than the page, is refused.
+function layoutTarget(d, x, y) {
+  const plan = layoutState.plan, wraps = [...document.querySelector("main").children].slice(0, plan.n);
+  let i = wraps.findIndex(w => x <= w.getBoundingClientRect().right + LAYOUT_GAP / 2);
+  if (i < 0) i = wraps.length - 1;
+  const box = wraps[i].lastElementChild, others = [...box.children].filter(s => s !== d.sec);
+  const before = others.find(s => { const r = s.getBoundingClientRect(); return y < r.top + r.height / 2; }) || null;
+  const name = d.sec.id.slice(4), cols = plan.cols.map(c => c.names.filter(x => x !== name));
+  const at = before ? cols[i].indexOf(before.id.slice(4)) : cols[i].length;
+  cols[i].splice(at, 0, name);
+  const by = new Map(layoutSections().map(s => [s.name, s]));
+  const why = !cols.every(c => c.length) ? "a column would be empty"
+    : !layoutFits(plan.width, cols.map(c => c.map(x => by.get(x)).filter(Boolean)))
+      ? `no room: ${d.title} needs ${LAYOUT_SECTIONS[name][0]} px` : "";
+  const br = box.getBoundingClientRect(), r = before ? before.getBoundingClientRect() : null;
+  const last = others.length ? others[others.length - 1].getBoundingClientRect() : null;
+  const top = r ? r.top - LAYOUT_GAP / 2 : last ? last.bottom + LAYOUT_GAP / 2 : br.top;
+  return { cols, why, same: JSON.stringify(cols) === JSON.stringify(plan.cols.map(c => c.names)), left: br.left, width: br.width, top };
+}
+function layoutDragShow(d, x, y) {
+  const t = d.target = layoutTarget(d, x, y), line = document.getElementById("layoutline");
+  line.hidden = false; line.classList.toggle("no", Boolean(t.why));
+  Object.assign(line.style, { left: t.left + "px", width: t.width + "px", top: (t.top - 2) + "px" });
+  line.firstElementChild.textContent = t.why;
+}
+function layoutDragStart(ev) {
+  const h = ev.target.closest("section > h2"), plan = layoutState.plan;
+  if (!h || !plan || plan.phone || ev.button !== 0 || ev.target.closest("button, a, input, select, textarea")) return;
+  const touch = ev.pointerType === "touch", x0 = ev.clientX, y0 = ev.clientY;
+  const d = { sec: h.parentNode, title: h.firstChild ? h.firstChild.textContent.trim() : "", id: ev.pointerId, active: false, target: null };
+  if (!touch) ev.preventDefault();  // no text selection, and the terminal keeps the keys
+  const begin = (x, y) => { d.active = true; d.sec.classList.add("dragsrc"); document.body.classList.add("layoutdrag"); layoutDragShow(d, x, y); };
+  const timer = touch ? setTimeout(() => { if (layoutState.drag === d) begin(x0, y0); }, LONG_PRESS_MS) : null;
+  const move = e => {
+    if (e.pointerId !== d.id) return;
+    if (!d.active) {
+      if (Math.hypot(e.clientX - x0, e.clientY - y0) <= PRESS_SLOP_PX) return;
+      if (touch) return end(null);  // a scroll, not a press
+      begin(e.clientX, e.clientY);
+    } else layoutDragShow(d, e.clientX, e.clientY);
+  };
+  const end = e => {
+    if (e && e.pointerId !== d.id) return;
+    clearTimeout(timer);
+    for (const [k, f] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) window.removeEventListener(k, f);
+    layoutState.drag = null;
+    d.sec.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag");
+    document.getElementById("layoutline").hidden = true;
+    const t = d.target;
+    if (d.active && e && e.type === "pointerup" && t && !t.why && !t.same)
+      layoutSave(layoutState.plan.n, { cols: t.cols, fr: layoutState.plan.fr });
+  };
+  layoutState.drag = d;
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
+}
+document.querySelector("main").addEventListener("pointerdown", ev => {
+  if (ev.target.closest(".colgrip")) layoutResizeStart(ev); else layoutDragStart(ev);
+});
+document.querySelector("main").addEventListener("dblclick", ev => { if (ev.target.closest(".colgrip")) layoutResizeAuto(ev); });
+// While a section is dragged on a touch screen, the finger moves it and does not scroll the page.
+document.addEventListener("touchmove", ev => { if (layoutState.drag && layoutState.drag.active) ev.preventDefault(); }, { passive: false });
+document.getElementById("layoutreset").addEventListener("click", () => { if (layoutState.plan) layoutSave(layoutState.plan.n, null); });
+// The width only: a change of the page's width recomputes the plan, at most once a frame.
+if (window.ResizeObserver) new ResizeObserver(layoutSoon).observe(document.documentElement);
+else window.addEventListener("resize", layoutSoon);
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);
 const fileDir = p => p.replace(/\/[^/]*$/, "") || "/";
 function fileResolve(rel) {
@@ -2849,6 +3138,7 @@ function render() {
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
   renderTerminals(s);
+  layoutUpdate();  // after the settings and Terminals: a section shown or hidden changes the columns
   section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
   section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;

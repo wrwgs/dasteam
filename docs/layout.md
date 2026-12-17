@@ -1,6 +1,6 @@
 # Dashboard layout
 
-Status: design (owner request, 12-17). The page today has a fixed layout: the Terminals section across the top, then two columns at 60/40 filled from `[web] layout`, one column below 980 px, and popups on a phone. This design replaces the fixed columns with a layout computed from the page's width. The user can resize its columns and move its sections, and the page remembers both per column count. The same page then works on a wide monitor, a laptop and a phone.
+Status: implemented (owner request, 12-17; dasteam #152). The page had a fixed layout: the Terminals section across the top, then two columns at 60/40 filled from `[web] layout`, one column below 980 px, and popups on a phone. This design replaces the fixed columns with a layout computed from the page's width. The user can resize its columns and move its sections, and the page remembers both per column count. The same page then works on a wide monitor, a laptop and a phone.
 
 ## Model
 
@@ -12,43 +12,43 @@ Status: design (owner request, 12-17). The page today has a fixed layout: the Te
 
 `n` is the largest count for which the page's arrangement for `n` fits the page's width at its columns' minimum widths, gaps included. The arrangement is the saved one, else the automatic one below. Sections that are hidden, such as Terminals when the selected team is not managed, take no column. A page at most 760 px wide keeps today's phone mode: one column, with sections as popups behind the header's buttons.
 
-The layout is recomputed when the page's width changes, and applied only when the result differs: a different `n`, or columns that no longer fit. A change in a section's height never moves anything. A section keeps its DOM node when it moves, so an open terminal keeps its connection, its scrollback and its focus.
+The layout is recomputed when the page's width changes, and applied only when the result differs: a different `n`, or columns that no longer fit. While the same sections are shown, the automatic arrangement applied stays as long as its `n` does and it fits, so a change of width alone moves sections only then. A change in a section's height never moves anything; the width is the window's, so a scrollbar that appears does not count. A section keeps its DOM node when it moves, so an open terminal keeps its connection, its scrollback and its focus.
 
 ## The automatic arrangement
 
 For each `n`, in this order:
 
 1. Terminals, when shown, takes the first column.
-2. Each other section goes, in the configured order (`[web] layout`, below), to the column with the least total weight that is wide enough for it. Ties go to the leftmost column.
+2. Each other section goes, in the configured order (`[web] layout`, below), to the column with the least total weight that is wide enough for it: with the section in it, the columns still fit the page's width at their minimums. Ties go to the leftmost column. When no column is wide enough, the section goes to the lightest one, and the arrangement does not fit.
 3. The fractions give each column its minimum width, and the rest of the page's width is shared in proportion to the columns' weights.
 
 On a wide page, this puts the Queue to the right of the Terminals. On a page with room for two columns, it gives the layout of today.
 
 ## The file panel
 
-When the page has room for one column more than its sections need, at the panel's minimum width, the open file panel is the last column: it takes space from the other columns instead of covering them. Otherwise it overlays the right edge, as it does now. Its resize handle sets its fraction in either case.
+When the page, less the panel's width (at least 480 px), still has room for the sections in one column, the open file panel is the last column: the page narrows beside it, and the sections are laid out in the rest of the width. Otherwise it covers the right edge. Its resize handle sets its width (kept per browser) in either case, and the layout follows it.
 
 ## User changes
 
 - **Resizing.** A handle between two columns moves the boundary between them, within both columns' minimum widths. A double-click on the handle returns those two columns to the automatic fractions.
-- **Moving a section.** A section's header is a drag handle. Dropping it in another column, or between two sections, moves it there; a line shows where it will land. A drop that would leave a column narrower than the section's minimum width is refused, and the line says so. On a touch screen, a long press on the header starts the drag.
-- **Remembered.** Each change saves the arrangement for the current `n` in the browser (`localStorage`, `dasteam-layout`, keyed by `n`). The page uses a saved arrangement whenever it has `n` columns again, so a large monitor, a laptop and a phone each keep their own. A section the saved arrangement lacks (a new section, or Terminals for a newly managed team) is added as in the automatic arrangement. **Reset layout**, in the header's menu, removes the saved arrangement for the current `n`.
+- **Moving a section.** A section's header is a drag handle. Dropping it in another column, or between two sections, moves it there; a line shows where it will land. A drop that would leave a column narrower than the section's minimum width, or a column empty, is refused, and the line says so. On a touch screen, a long press on the header starts the drag.
+- **Remembered.** Each change saves the arrangement for the current `n` in the browser (`localStorage`, `dasteam-layout`, keyed by `n`). The page uses a saved arrangement whenever it has `n` columns again, so a large monitor, a laptop and a phone each keep their own. A section the saved arrangement lacks (a new section, or Terminals for a newly managed team) is added as in the automatic arrangement, and a section it holds that is not shown is left out; a saved arrangement that then leaves a column empty is not used. **Reset layout**, in the filter row beside the theme button and shown while the current `n` has a saved arrangement, removes it.
 
 ## Settings
 
-`[web] layout` keeps its meaning and becomes the default of the arrangement for two columns:
+`[web] layout` keeps its meaning and becomes the default of the arrangement for two columns (when both columns have sections):
 
 - `left` and `right` are the two columns' sections;
 - `top` sections go first in the first column;
 - a section listed in neither is hidden, as now.
 
-The order of the lists is also the configured order of step 2, for every `n`. The setting stays optional: without it, the order is Team, Queue, PRs, Tasks, Alerts, Messages.
+The lists in order (`top`, `left`, `right`) are also the configured order of step 2, for every `n`. The setting stays optional: its default is `left = ["team", "prs", "tasks"]`, `right = ["queue", "alerts", "messages"]`, so the order is Team, PRs, Tasks, Queue, Alerts, Messages.
 
 ## Implementation
 
-- **`layoutPlan(width, sections, saved)`**, a pure function in the page, returns `n` and each column's sections and width. It takes the page's width, the shown sections with their minimum widths and weights, and the saved arrangements. A Node test drives it, as the other page tests do: the column count across widths, the automatic arrangement, saved arrangements and their repair, and the file panel's column.
-- **`applyLayout(plan)`** builds the column elements of `main` and moves sections into them. It moves only the sections whose column or position changed.
-- **Resize and drag** use pointer events, as the file panel's resize handle does, and save through one function.
+- **`layoutPlan(width, sections, saved)`**, a pure function in the page, returns `n`, each column's sections and width, and where the file panel goes. It takes the page's width, the shown sections with their minimum widths and weights (the open file panel with its width), and the arrangements by `n` (the saved ones, `[web] layout`'s for two columns, and the one applied, as above). A Node test drives it, as the other page tests do: the column count across widths, the automatic arrangement, saved arrangements and their repair, and the file panel's column.
+- **`applyLayout(plan)`** builds the column elements of `main` and moves sections into them. It moves only the sections whose column or position changed (within a column, the longest run already in order stays). A column's width is its `flex` grow, so the columns keep their proportions while the browser's width differs from the plan's by a scrollbar. A Node test drives it with a small DOM.
+- **Resize and drag** use pointer events, as the file panel's resize handle does, and save through one function (`layoutSave`). A long press on touch takes the job menu's `LONG_PRESS_MS` and `PRESS_SLOP_PX`; while a section is dragged, the finger does not scroll the page.
 - **Recomputation** runs from a `ResizeObserver` on the page, at most once per animation frame, and also when a section is shown or hidden.
 
 ## Cost
