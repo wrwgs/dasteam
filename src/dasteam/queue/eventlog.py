@@ -67,7 +67,10 @@ For shards with workload metadata, attempt events and series lines carry `key_wo
 and `workload` (the submitted schema version, ordered items and features). Attempt events
 also carry the legacy `key_exact`, `key_family`, and the submission's `inputs_size` when
 available. Pair records by job, shard and attempt. The series log retains the features for
-offline replay.
+offline replay. Tagged build starts are marked with `kind: "build"`. Their completion
+events and series lines may carry producer-verified `build_mode` and `built_modules`,
+alongside `work_done` and `memory_v1` when available. Read these outcome fields only from
+terminal records and join them to the corresponding start by job, shard and attempt.
 
 The event log is rotated at ROTATE_BYTES, the series log at SERIES_ROTATE_BYTES (one previous
 file, `.1`, is kept of each). With an archive (`LogArchive`, the queue's `log_archive_gib`), a

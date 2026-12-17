@@ -415,7 +415,7 @@ def _workload_name(value: object) -> bool:
             and value == value.strip() and len(value.encode("utf-8")) <= 256)
 
 
-def _validate_workload(raw: Any, profile: str | None, sid: str) -> dict[str, Any]:
+def _validate_workload(raw: Any, profile: str | None, sid: str, *, kind: str) -> dict[str, Any]:
     prefix = f"shard {sid}: 'workload'"
     if not _workload_name(profile):
         raise UsageError(f"{prefix} requires a printable profile of at most 256 UTF-8 bytes")
@@ -442,6 +442,14 @@ def _validate_workload(raw: Any, profile: str | None, sid: str) -> dict[str, Any
         ):
             raise UsageError(f"{prefix}.quantities values must be finite nonnegative numbers")
         workload[field] = dict(features)
+    if kind == "build":
+        categories = workload.get("categories", {})
+        for name, allowed in (
+            ("build_tree", ("fresh", "reused", "unknown")),
+            ("artifact_cache", ("enabled", "disabled", "unknown")),
+        ):
+            if name in categories and categories[name] not in allowed:
+                raise UsageError(f"{prefix}.categories.{name} must be one of {', '.join(allowed)}")
     return workload
 
 
@@ -807,7 +815,7 @@ def validate_manifest(
             profile = profile.strip()
         workload_fields: dict[str, Any] = {}
         if "workload" in merged:
-            workload = _validate_workload(merged["workload"], profile, sid)
+            workload = _validate_workload(merged["workload"], profile, sid, kind=kind)
             assert profile is not None  # required by workload validation
             workload_fields = {"workload": workload, "key_workload": _workload_key(profile, workload["items"])}
 

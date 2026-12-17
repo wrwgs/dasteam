@@ -45,6 +45,15 @@ outcome before each attempt. Missing, malformed, or unknown-version files and un
 memory-killed runs count as work; invalid files are noted in the shard log. This report never
 changes the exit code or dependencies.
 
+A tagged build can add `build_mode` and `built_modules` to the same version-1 report.
+Report `full` only with evidence the build started without reusable target artifacts. Report
+`incremental` only when the build reused prior artifacts and did work. Both require
+`work_done: true`. Use `unknown` or omit the mode when the evidence is unavailable.
+Compilation time and cache hits alone do not establish the mode. Record `built_modules`
+only when the producer has a count. It must be a nonnegative integer, and it must be
+zero if `work_done` is false. A successful link or cache restore can do work and compile
+zero modules. An inconsistent report is treated as unknown.
+
 With `exclude_noop_build_memory = true`, successful reported no-ops do not enter memory history
 or spread. Runs recorded before the outcome field existed count as work, so filtering takes
 full effect only after they leave the seven-day history window. They still contribute to CPU
@@ -161,6 +170,22 @@ alongside its history profile.
   digest. The queue records both history keys, the workload digest and its original
   features with the attempt. Pair the event and series records by `job`, `shard` and
   `attempt`. The queue retains its existing admission and training behavior.
+
+For a build, use producer-verified logical items such as `["lake", "VerexIR", "VerexSL"]`
+and include meaningful build flags. Keep checkout paths, output directories, attempt IDs and
+source revisions out of these items. Opaque wrappers can leave the workload untagged. Build
+`categories` may include `build_tree` (`fresh`, `reused` or `unknown`) and `artifact_cache`
+(`enabled`, `disabled` or `unknown`). Declare these only from conditions known at submit
+time, and omit them if the conditions may change before the attempt starts. The queue's
+`tree` placement (`home` or `host`) does not establish whether build artifacts can be reused.
+
+To analyze collected builds, select tagged build start events with a `workload_model`
+payload. That payload remains subject to the existing profile allowlist and collection
+permit. Join the terminal event and any series line by `job`, `shard` and `attempt`.
+The terminal records carry optional outcome details and `memory_v1` when measured.
+Failed and preempted attempts carry no build outcome and can contribute censored
+measurements. An unmatched start or missing peak remains unknown. The outcome fields
+are recorded only after execution and are excluded from predictor inputs.
 
 ## Submit-time checks
 
