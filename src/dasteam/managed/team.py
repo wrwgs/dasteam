@@ -44,9 +44,10 @@ STATE_INTERVAL_S = 2.0
 STATE_FRESH_S = 30.0
 
 
-def host_label(team: Mapping[str, Any]) -> str:
-    """What a managed team's host is called."""
-    return str(team.get("host_name") or team["host"])
+def managed_host(env: Mapping[str, str]) -> str:
+    """This host, as managed teams key and name it: `$DASTEAM_HOST_NAME` when set (a container's
+    name), else `socket.gethostname()`."""
+    return (env.get(HOST_NAME_ENV) or "").strip() or socket.gethostname()
 
 
 def state_name(host: str) -> str:
@@ -104,8 +105,8 @@ def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, st
         sock = _tmux_socket(env.get("TMUX"))
         if member is not None and mine and sock is not None and Path(sock).name == team["socket"]:
             continue
-        where = f"`dasteam managed attach {member['name']}` on {host_label(team)}" if member else \
-            f"`dasteam managed add {agent} --cli ... --role ... --cwd ...` on {host_label(team)}"
+        where = f"`dasteam managed attach {member['name']}` on {team['host']}" if member else \
+            f"`dasteam managed add {agent} --cli ... --role ... --cwd ...` on {team['host']}"
         return (f"{team['topic']} is a managed team: its member {agent} joins from its own session ({where}), "
                 f"not from here")
     return None
@@ -113,8 +114,7 @@ def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, st
 
 class Managed:
     """The managed team of this host, and the commands on it. A host is the machine (or
-    container) the team's tmux server runs on: keyed by `socket.gethostname()`, called
-    `$DASTEAM_HOST_NAME` when set, else that."""
+    container) the team's tmux server runs on, keyed and named by `managed_host`."""
 
     def __init__(self, store: Any, config: DasteamConfig, *, tmux: Tmux | None = None, host: str | None = None,
                  dasteam: list[str] | None = None, env: Mapping[str, str] | None = None,
@@ -123,9 +123,8 @@ class Managed:
         self.grace_s = grace_s
         self.poll_s = poll_s
         self.config = config
-        self.host = host or socket.gethostname()
         self.env = dict(env if env is not None else os.environ)
-        self.host_name = (self.env.get(HOST_NAME_ENV) or "").strip() or self.host
+        self.host = host or managed_host(self.env)
         self.tmux = tmux or Tmux(env=without_agent_identity(self.env))
         self.dasteam = dasteam or dasteam_argv()
 
@@ -134,13 +133,12 @@ class Managed:
     def team(self) -> dict[str, Any]:
         team = self.store.managed_team(host=self.host)
         if team is None:
-            raise UsageError(f"{self.host_name} has no managed team (`dasteam managed create --team T`)")
+            raise UsageError(f"{self.host} has no managed team (`dasteam managed create --team T`)")
         return team
 
     def create(self, topic: str, prompt_template: str | None = None, *, resume_template: str | None = None) -> dict[str, Any]:
         """Bind `topic` to this host and start its tmux server."""
-        team = self.store.create_managed_team(host=self.host, host_name=self.host_name, topic=topic,
-                                              socket=self.tmux.socket,
+        team = self.store.create_managed_team(host=self.host, topic=topic, socket=self.tmux.socket,
                                               bridge_token=secrets.token_urlsafe(24),
                                               prompt_template=prompt_template, resume_template=resume_template)
         try:
@@ -152,7 +150,7 @@ class Managed:
 
     def rehost(self, old: str) -> dict[str, Any]:
         """Move the team keyed by host `old` (as an older dasteam keyed it: `[queue] local_name`)
-        to this host's key and name. Run on the host whose tmux server is the team's, with its
+        to this host's key. Run on the host whose tmux server is the team's, with its
         bridge stopped; refused when that server does not run here."""
         team = self.store.managed_team(host=old)
         if team is None:
@@ -160,7 +158,7 @@ class Managed:
         if team["socket"] != self.tmux.socket or not self.tmux.running():
             raise UsageError(f"the tmux server of {team['topic']} (-L {team['socket']}) does not run here: "
                              f"run this on the host where it runs")
-        return self.store.rehost_managed_team(old=old, host=self.host, host_name=self.host_name)
+        return self.store.rehost_managed_team(old=old, host=self.host)
 
     def set_template(self, text: str, *, resume: bool = False) -> dict[str, Any]:
         self.team()
@@ -195,7 +193,7 @@ class Managed:
 
     @staticmethod
     def render_prompt(template: str, team: dict[str, Any], member: dict[str, Any]) -> str:
-        values = {"name": member["name"], "role": member["role"], "team": team["topic"], "host": host_label(team),
+        values = {"name": member["name"], "role": member["role"], "team": team["topic"], "host": team["host"],
                   "cwd": member["cwd"]}
         return fill_prompt(template, values)
 
@@ -226,7 +224,7 @@ class Managed:
         if not path.is_absolute():
             raise UsageError(f"--cwd {cwd}: give an absolute directory")
         if not path.is_dir():
-            raise UsageError(f"--cwd {cwd}: no such directory on {self.host_name}")
+            raise UsageError(f"--cwd {cwd}: no such directory on {self.host}")
         team = self.team()
         self._need_server(start_server)
         if (taken := self.tmux.session_name(name)) is not None:
@@ -439,8 +437,7 @@ class Managed:
             members = []
             for m in self.store.list_managed_members(topic=team["topic"]):
                 members.append({**m, "session": sessions.get(m["name"].lower()), "state_known": state is not None})
-            out.append({"topic": team["topic"], "host": team["host"], "host_name": host_label(team),
-                        "bridge_url": team.get("bridge_url"),
+            out.append({"topic": team["topic"], "host": team["host"], "bridge_url": team.get("bridge_url"),
                         "online": state is not None, "server": (state or {}).get("server"), "members": members})
         return out
 

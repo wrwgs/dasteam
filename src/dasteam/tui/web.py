@@ -28,7 +28,7 @@ from typing import Any
 
 from ..config import DasteamConfig, load_config
 from ..managed import websocket
-from ..managed.team import MOVE_WAIT_S, Managed, host_label
+from ..managed.team import MOVE_WAIT_S, Managed
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
@@ -414,7 +414,7 @@ class Dashboard:
         if team is None:
             raise NotFound(f"{topic} is not a managed team")
         if not team.get("bridge_url"):
-            raise Conflict(f"the bridge of {topic} on {host_label(team)} has not started (`dasteam_ctrl up managed` there)")
+            raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam_ctrl up managed` there)")
         return str(team["bridge_url"]), str(team["bridge_token"])
 
     def bridge_post(self, topic: str, path: str, body: dict[str, Any], timeout: float) -> tuple[int, Any]:

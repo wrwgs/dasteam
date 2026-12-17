@@ -2338,12 +2338,12 @@ function addCard(team) {
   a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } },
     row("name", input("name", { required: "", pattern: "[A-Za-z0-9][A-Za-z0-9_-]*" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
-    row("working directory", input("cwd", { required: "", placeholder: `absolute, on ${team.host_name || team.host}` })),
+    row("working directory", input("cwd", { required: "", placeholder: `absolute, on ${team.host}` })),
     row("model", input("model", { placeholder: "the CLI's default" })),
     row("first prompt", f.prompt), row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
     el("div", { class: "tactions" }, a.button, a.note));
   a.box = el("div", { class: "tcard" }, el("div", { class: "thead", onclick: () => { a.form.hidden = !a.form.hidden; } },
-    el("b", { text: "Add member" }), el("span", { class: "faint", text: `runs \`dasteam managed add\` on ${team.host_name || team.host}` })), a.form);
+    el("b", { text: "Add member" }), el("span", { class: "faint", text: `runs \`dasteam managed add\` on ${team.host}` })), a.form);
   a.form.hidden = true;
   return a;
 }
@@ -2371,7 +2371,7 @@ function renderTerminals(s) {
   sec.hidden = !team || !s.token;
   if (sec.hidden) return;
   setText("termcount", String(team.members.length));
-  setText("termhost", `on ${team.host_name || team.host}${team.online ? "" : " (offline)"}`);
+  setText("termhost", `on ${team.host}${team.online ? "" : " (offline)"}`);
   const seen = new Set();
   for (const m of team.members) {
     const key = m.name.toLowerCase();

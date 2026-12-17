@@ -30,6 +30,7 @@ from .adapters.base import without_agent_identity
 from .config import DasteamConfig, load_config
 from .daemon.recovery import lock_path as recovery_lock
 from .managed.bridge import lock_name as bridge_lock_name
+from .managed.team import managed_host
 from .platform import singleton
 from .queue.predictor import train_lock_path
 from .store.client import open_store
@@ -73,7 +74,7 @@ class Ctrl:
         if daemon == "web":
             return self.config.home / lock_name()  # one per container: the page is local to it
         if daemon == "managed":
-            return self.config.home / bridge_lock_name(self.host)  # one per host (the team's key)
+            return self.config.home / bridge_lock_name(managed_host(os.environ))  # one per host (the team's)
         return self.config.home / f"{daemon}.lock"
 
     def listen(self) -> str | None:
@@ -88,7 +89,7 @@ class Ctrl:
             return False
         store = open_store(self.config)
         try:
-            return store.managed_team(host=self.host) is not None
+            return store.managed_team(host=managed_host(os.environ)) is not None
         finally:
             if isinstance(store, LocalStore):
                 store.close()
@@ -141,7 +142,7 @@ class Ctrl:
             if self.config.managed.get("enabled", True) is False:
                 print("managed: disabled by `enabled = false` under [managed] in config.toml", file=sys.stderr)
             else:
-                print(f"managed: no managed team on {self.host}", file=sys.stderr)
+                print(f"managed: no managed team on {managed_host(os.environ)}", file=sys.stderr)
             return 1
         if daemon == "trainer" and not self.trains_here():
             print(f"{self.name(daemon)}: {self.host} is not in train_hosts under [queues.{self.queue}] in config.toml",

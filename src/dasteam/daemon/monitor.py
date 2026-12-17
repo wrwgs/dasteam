@@ -13,7 +13,6 @@ from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
-from ..managed.team import host_label
 from ..managed.team import state_name as managed_state_name
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..queue import cache_prune
@@ -833,9 +832,9 @@ class TeamMonitor:
                 keys.add(key)
                 fired.append(self._emit_alert(
                     kind="managed_session_exited", dedup_key=key, teams=[team["topic"]], agent=m["name"].lower(),
-                    detail=(f"{m['name']}'s CLI ({m['cli']}) in managed team {team['topic']} on {host_label(team)} exited "
+                    detail=(f"{m['name']}'s CLI ({m['cli']}) in managed team {team['topic']} on {team['host']} exited "
                             f"(status {pane.get('exit_status')}) while {m['name']} has not retired: Start on its card, "
-                            f"or `dasteam managed start {m['name']}` on {host_label(team)}, resumes it"),
+                            f"or `dasteam managed start {m['name']}` on {team['host']}, resumes it"),
                 ))
         return keys, unknown
 

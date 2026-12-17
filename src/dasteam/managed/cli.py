@@ -15,7 +15,7 @@ from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
 from ..platform import singleton
 from .bridge import DEFAULT_LISTEN, serve_bridge
 from .bridge import lock_name as bridge_lock_name
-from .team import DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed, host_label
+from .team import DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed
 from .tmux import TmuxError
 
 
@@ -122,7 +122,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             resume_template = Path(args.resume_template).read_text(encoding="utf-8") if args.resume_template else None
             team = mg.create(args.team, template, resume_template=resume_template)
             out: Any = team
-            text = (f"{team['topic']} is managed on {host_label(team)}: tmux -L {team['socket']} "
+            text = (f"{team['topic']} is managed on {team['host']}: tmux -L {team['socket']} "
                     f"({'started' if team['server_started'] else 'already running'})")
         elif cmd == "template":
             if args.template_cmd == "show":
@@ -159,7 +159,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
         elif cmd == "rehost":
             team = mg.rehost(args.old)
             out = team
-            text = (f"{team['topic']} is managed on {host_label(team)} (key {team['host']}, was {args.old}): "
+            text = (f"{team['topic']} is managed on {team['host']} (was {args.old}): "
                     f"start its bridge with `dasteam_ctrl up managed`")
         elif cmd == "destroy":
             res = mg.destroy(force=args.force)
@@ -172,7 +172,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
                 return 0
             for t in teams:
                 state = "online" if t["online"] else "offline"
-                print(f"{t['topic']} on {t['host_name']} ({state})")
+                print(f"{t['topic']} on {t['host']} ({state})")
                 for m in t["members"]:
                     s = m.get("session")
                     act = f", active {fmt_age(now_ts() - s['activity'])} ago" if s and s.get("activity") else ""

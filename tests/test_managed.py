@@ -151,9 +151,8 @@ class TestStore(unittest.TestCase):
             self.store.rehost_managed_team(old="allegro", host="h2")
         with self.assertRaisesRegex(NotFound, "nowhere has no managed team"):
             self.store.rehost_managed_team(old="nowhere", host="h3")
-        team = self.store.rehost_managed_team(old="allegro", host="c0ffee", host_name="dev2")
-        self.assertEqual((team["topic"], team["host"], team["host_name"], team["bridge_url"]),
-                         ("alpha", "c0ffee", "dev2", None))
+        team = self.store.rehost_managed_team(old="allegro", host="dev2")
+        self.assertEqual((team["topic"], team["host"], team["bridge_url"]), ("alpha", "dev2", None))
         self.assertIsNone(self.store.managed_team(host="allegro"))
         self.assertEqual([m["name"] for m in self.store.list_managed_members(topic="alpha")], ["Hermes"])
 
@@ -202,21 +201,23 @@ class TestManagedTmux(unittest.TestCase):
     def add(self, name: str, cli: str = "claude", **kw: Any) -> dict[str, Any]:
         return self.mg.add(name, cli=cli, role=kw.pop("role", "developer"), cwd=str(self.h.work), **kw)
 
-    def test_host_is_this_machine_called_by_its_name(self) -> None:
+    def test_host_is_its_name_else_the_machine(self) -> None:
         mg = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env={**self.h.env, "DASTEAM_HOST_NAME": "dev2"})
-        self.assertEqual((mg.host, mg.host_name), (socket.gethostname(), "dev2"))
-        plain = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env=self.h.env)
-        self.assertEqual(plain.host_name, socket.gethostname())
-        self.h.config.queue_local_name = "allegro"  # shared by every container: not the key
-        team = mg.create("alpha")
-        self.assertEqual((team["host"], team["host_name"]), (socket.gethostname(), "dev2"))
-        self.assertEqual((mg.list()[0]["host"], mg.list()[0]["host_name"]), (socket.gethostname(), "dev2"))
-        self.assertIsNone(self.h.store.managed_team(host="allegro"))
+        self.assertEqual(mg.host, "dev2")
+        self.assertEqual(Managed(self.h.store, self.h.config, tmux=self.h.tmux, env=self.h.env).host,
+                         socket.gethostname())
+        self.h.config.queue_local_name = "allegro"  # shared by every container: not the host
+        self.assertEqual(mg.create("alpha")["host"], "dev2")
+        self.assertEqual(mg.list()[0]["host"], "dev2")
+        # a second container configured with the same name is the same host: refused
+        self.h.store.create_topic("beta")
+        twin = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env={**self.h.env, "DASTEAM_HOST_NAME": "dev2"})
+        with self.assertRaisesRegex(Conflict, "dev2 already has a managed team: alpha"):
+            twin.create("beta")
 
     def test_rehost_runs_where_the_server_runs(self) -> None:
         self.mg.create("alpha")  # keyed h1, as an older dasteam keyed it by [queue] local_name
-        here = Managed(self.h.store, self.h.config, tmux=self.h.tmux, host="c0ffee",
-                       env={**self.h.env, "DASTEAM_HOST_NAME": "dev2"})
+        here = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env={**self.h.env, "DASTEAM_HOST_NAME": "dev2"})
         with self.assertRaisesRegex(UsageError, "nowhere has no managed team"):
             here.rehost("nowhere")
         self.h.tmux.kill_server()
@@ -228,8 +229,8 @@ class TestManagedTmux(unittest.TestCase):
             with mock.patch("dasteam.managed.cli.Managed", return_value=here):
                 self.assertEqual(run_managed(mock.Mock(managed_cmd="rehost", old="h1", json=False),
                                              self.h.store, self.h.config), 0)
-        self.assertIn("alpha is managed on dev2 (key c0ffee, was h1)", out.getvalue())
-        self.assertEqual(self.h.store.managed_team(topic="alpha")["host"], "c0ffee")
+        self.assertIn("alpha is managed on dev2 (was h1)", out.getvalue())
+        self.assertEqual(self.h.store.managed_team(topic="alpha")["host"], "dev2")
 
     def test_create_add_list_attach_remove_destroy(self) -> None:
         team = self.mg.create("alpha", "You are {name} ({role}) of {team} on {host} in {cwd}.")
@@ -535,9 +536,6 @@ class TestBridge(unittest.TestCase):
 
     def test_url_token_state_and_controls(self) -> None:
         self.assertEqual(self.h.store.managed_team(host="h1")["bridge_url"], self.url)
-        self.h.store.update_managed_team(host="h1", host_name="stale")
-        self.bridge.refresh()  # the bridge records what its host is called
-        self.assertEqual(self.h.store.managed_team(host="h1")["host_name"], "h1")
         self.assertEqual(http_json(self.url, "GET", "/state")[0], 403)
         self.assertEqual(http_json(self.url, "GET", "/state", token="wrong")[0], 403)
         code, state = http_json(self.url, "GET", "/state", token=self.token)
@@ -604,6 +602,7 @@ class TestBridge(unittest.TestCase):
 
 class TestCtrlEntry(unittest.TestCase):
     def test_bridge_runs_by_default_only_on_the_managed_team_host(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"DASTEAM_HOST_NAME": "dev2"}))
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
             cfg = load_config(home=home, allow_unsafe_fs=True)
@@ -624,10 +623,10 @@ class TestCtrlEntry(unittest.TestCase):
             cfg.queue_local_name = "allegro"  # shared by every container: a team keyed by it is not here
             store.create_managed_team(host="allegro", topic="alpha", socket="dasteam", bridge_token="token")
             self.assertFalse(c.bridges_here())
-            store.rehost_managed_team(old="allegro", host=socket.gethostname())
+            store.rehost_managed_team(old="allegro", host="dev2")
             self.assertTrue(c.bridges_here())
             self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
-            self.assertEqual(c.lock_path("managed").name, f"managed-{socket.gethostname()}.lock")
+            self.assertEqual(c.lock_path("managed").name, "managed-dev2.lock")
             with (mock.patch("dasteam.ctrl.load_config", return_value=cfg),
                   mock.patch.object(ctrl.Ctrl, "up", return_value=0) as up):
                 self.assertEqual(ctrl.run_cli(["up"]), 0)
