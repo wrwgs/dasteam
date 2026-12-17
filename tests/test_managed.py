@@ -33,6 +33,8 @@ from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
 from dasteam.managed.cli import run_managed
 from dasteam.managed.tmux import Tmux
+from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.platform import process
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from http.server import ThreadingHTTPServer
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
@@ -447,8 +449,9 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(self.next_argv(),
                          ["resume", "--model", "m", "--no-alt-screen", "THREAD", "Welcome back, Hermes of alpha."])
 
-    def running_member(self, *, host: str | None = None, cli: str = "claude") -> int:
-        """Hermes, running outside any session: a CLI process, its session and its listener."""
+    def running_member(self, *, host: str | None = None, cli: str = "claude", by_turn: bool = True) -> int:
+        """Hermes, running outside any session: a CLI process and its session, which records the
+        process at a turn end (`by_turn`) or not yet."""
         # Not a child of this process (a CLI started elsewhere), so nothing here has to reap it.
         out = subprocess.run(["sh", "-c", "(trap 'exit 0' HUP; while :; do sleep 0.1; done) >/dev/null 2>&1 & echo $!"],
                              capture_output=True, text=True, check=True).stdout
@@ -456,7 +459,8 @@ class TestLifecycle(unittest.TestCase):
         self.addCleanup(lambda: pid_alive(pid) and os.kill(pid, signal.SIGKILL))
         self.h.store.join_session(session_id="RUN-1", agent="Hermes", topics=["alpha"], cli=cli,
                                   host=host or socket.gethostname())
-        self.h.store.touch_turn(session_id="RUN-1", cli_pid=pid)
+        if by_turn:
+            self.h.store.touch_turn(session_id="RUN-1", cli_pid=pid)
         return pid
 
     def test_moving_a_running_member_resumes_it_in_its_session(self) -> None:
@@ -495,6 +499,83 @@ class TestLifecycle(unittest.TestCase):
             self.add()
         self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
 
+    def test_moving_by_the_cli_process_its_listener_recorded(self) -> None:
+        # A CLI that never ended a turn since the Stop hook records its process: only its listener did.
+        proc = self.running_member(by_turn=False)
+        with self.assertRaisesRegex(UsageError, "Hermes's CLI process is not known yet"):
+            self.add()
+        claim = self.h.store.claim_listener(listener_id="L1", agent="Hermes", topics=["alpha"], session_id="RUN-1",
+                                            pid=os.getpid(), cli_pid=proc)
+        self.assertEqual(claim["status"], "claimed")
+        self.h.store.end_turn(session_id="RUN-1")
+        m = self.add(wait_s=5.0)
+        self.assertTrue(m["moved"])
+        self.assertFalse(pid_alive(proc))
+        self.assertEqual(self.next_argv(), ["--resume", "RUN-1", RESUME_PROMPT])
+
+    def test_moving_a_member_stopped_on_a_usage_limit(self) -> None:
+        proc = self.running_member(by_turn=False)
+        transcript = self.h.out / "RUN-1.jsonl"
+        reply = {"type": "assistant", "timestamp": "2026-12-17T20:00:00Z",
+                 "message": {"model": "claude-opus-5-5", "content": [{"type": "text", "text": "done"}]}}
+        transcript.write_text(json.dumps(reply) + "\n")
+        self.h.store.touch_turn(session_id="RUN-1", transcript=str(transcript))
+        self.h.store.end_turn(session_id="RUN-1")
+        time.sleep(0.01)
+        # Armed after the last turn end: the turn that armed it runs on, or the CLI cannot end it.
+        self.h.store.claim_listener(listener_id="L3", agent="Hermes", topics=["alpha"], session_id="RUN-1",
+                                    pid=os.getpid(), cli_pid=proc)
+        with self.assertRaisesRegex(UsageError, "did not come between turns"):
+            self.add(wait_s=0.3)
+        self.assertTrue(pid_alive(proc))
+        # Its newest exchange is a usage limit it stopped on: its last turn ended there.
+        error = {"type": "assistant", "timestamp": "2026-12-17T20:05:00Z", "isApiErrorMessage": True,
+                 "error": "rate_limit", "message": {"model": "<synthetic>", "content": [
+                     {"type": "text", "text": "You've hit your limit · resets 3pm (America/Los_Angeles)"}]}}
+        with transcript.open("a") as f:
+            f.write(json.dumps(error) + "\n")
+        m = self.add(wait_s=5.0)
+        self.assertTrue(m["moved"])
+        self.assertFalse(pid_alive(proc))
+        self.assertEqual(self.next_argv(), ["--resume", "RUN-1", RESUME_PROMPT])
+
+
+class TestCliProcess(unittest.TestCase):
+    """The CLI process a hook or a tool command records: past shells, Python and the CLI's helpers."""
+
+    TREE = {40: (30, "python3"), 30: (20, "bash"), 20: (12, "node"), 12: (10, "sh"), 10: (1, "grok")}
+
+    def test_past_the_helpers_to_the_cli(self) -> None:
+        with mock.patch("dasteam.platform.process.parent_and_name", side_effect=self.TREE.get), \
+                mock.patch("os.getppid", return_value=30):
+            self.assertEqual(process.cli_process(), 20)  # Grok's agent host, not Grok
+            self.assertEqual(adapter("grok").own_process(), 10)
+            self.assertEqual(adapter("claude").own_process(), 20)
+
+    def test_join_and_wait_record_the_cli_they_run_in(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = LocalStore(load_config(home=home, allow_unsafe_fs=True))
+            self.addCleanup(store.close)
+            store.create_topic("alpha")
+
+            def msg(*argv: str, pid: int, session: str = "S-1") -> int:
+                env = {"CLAUDE_CODE_SESSION_ID": session, "DASTEAM_HOME": str(home)}
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()), \
+                        mock.patch.dict("os.environ", env), \
+                        mock.patch("dasteam.adapters.launch.cli_process", return_value=pid):
+                    return msg_cli(["--home", str(home), *argv])
+
+            self.assertEqual(msg("join", "--as", "Hermes", "--topic", "alpha", pid=4242), 0)
+            self.assertEqual(store.get_session(session_id="S-1")["cli_pid"], 4242)
+            self.assertEqual(msg("wait", "--as", "Hermes", "--timeout", "0.1", "--status", "waiting", "--free", "0",
+                                 pid=4343), 2)
+            self.assertEqual(store.get_session(session_id="S-1")["cli_pid"], 4343)
+            # A wait for a session this process's CLI does not own records nothing on it.
+            self.assertEqual(msg("wait", "--as", "Hermes", "--timeout", "0.1", "--status", "waiting", "--free", "0",
+                                 pid=99, session="OTHER"), 2)
+            self.assertEqual(store.get_session(session_id="S-1")["cli_pid"], 4343)
+
 
 class TestStopHookAndMonitor(unittest.TestCase):
     def setUp(self) -> None:
@@ -513,7 +594,7 @@ class TestStopHookAndMonitor(unittest.TestCase):
         self.assertIsNotNone(evaluate_stop_hook("claude", {"session_id": "h"}, self.cfg))
         self.assertIsNone(self.store.get_session(session_id="h")["turn_end_at"])
         self.store.register_listener(listener_id="l", agent="Hermes", topics=["alpha"], session_id="h", pid=os.getpid())
-        with mock.patch("dasteam.adapters.stop_hook.cli_process", return_value=4242):
+        with mock.patch("dasteam.adapters.launch.cli_process", return_value=4242):
             self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h"}, self.cfg))
         sess = self.store.get_session(session_id="h")
         self.assertIsNotNone(sess["turn_end_at"])

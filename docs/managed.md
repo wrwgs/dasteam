@@ -102,9 +102,11 @@ A resumed CLI keeps its conversation and gets the team's resume prompt as its fi
 A team becomes managed while its members already run somewhere: a VS Code tab, an SSH window. `add NAME` on such a member moves it, and keeps its conversation:
 
 1. `add` registers the member and creates its session, but does not start the CLI yet.
-2. It waits until the member is between turns, with its listener armed, so no turn is cut off. It gives up after `--wait` (default 10 min) and says what the member is doing.
-3. It ends the running CLI. The Stop hook gains one field, the CLI's process id. `add` sends that process the CLI's exit signal, and `SIGTERM` after a grace period.
+2. It waits until the member runs no turn, so no turn is cut off, and gives up after `--wait` (default 10 min), saying what the member is doing. A member runs no turn when its listener was armed before the last turn end its Stop hook let happen, or when its CLI stopped on a failure it does not recover from by itself, such as a usage limit: its newest exchange is that failure, read from its transcript as the monitor reads it (Claude Code and Codex). A listener armed after the last turn end belongs to the turn that armed it, or to a CLI that cannot end that turn; nothing recorded tells the two apart, so `add` waits.
+3. It ends the running CLI, by the process the session records: the Stop hook records it at a turn end, and `msg join` and `msg wait` when they run in the CLI, so a member that cannot end a turn is known by its listener. The process is the first ancestor of the hook or the command that is not a shell, Python or one of the processes the CLI runs its hooks and tool commands in (Grok Build: its agent host, `node`). `add` sends that process the CLI's exit signal, and `SIGTERM` after a grace period.
 4. It starts the CLI in the session with the member's recorded resume id. The member continues where it was, now inside its session.
+
+A member that left (`msg leave`, which ends its session for a restart) or retired has no running session: `add` starts it fresh in the session with the first prompt.
 
 This works when the running CLI is on the team's host, where its process and its conversation files are. A member running on another host is refused with what to do: end it there, then `add` starts it fresh in the session with the first prompt. A conversation does not move between hosts, since the CLIs keep their transcripts locally.
 

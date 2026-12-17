@@ -36,9 +36,11 @@ def parent_and_name(pid: int) -> tuple[int, str] | None:
         return None
 
 
-def cli_process(start: int | None = None, *, depth: int = 6) -> int | None:
-    """The agent CLI process that runs this hook: the first ancestor from `start` (default this
-    process's parent) that is not a shell or Python (the hook's launcher)."""
+def cli_process(start: int | None = None, *, helpers: frozenset[str] = frozenset(), depth: int = 6) -> int | None:
+    """The agent CLI process that runs this process, a hook or a tool command such as `msg wait`:
+    the first ancestor from `start` (default this process's parent) that is not a shell, Python
+    (the hook's launcher) or one of the CLI's `helpers`, the processes it runs its hooks and tool
+    commands in (see `CliAdapter.helpers`)."""
     pid = start if start is not None else os.getppid()
     for _ in range(depth):
         if pid <= 1:
@@ -48,7 +50,7 @@ def cli_process(start: int | None = None, *, depth: int = 6) -> int | None:
             return None
         ppid, name = info
         base = name.lower()
-        if base not in SHELLS and not base.startswith("python"):
+        if base not in SHELLS and base not in helpers and not base.startswith("python"):
             return pid
         pid = ppid
     return None

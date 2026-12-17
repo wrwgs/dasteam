@@ -998,10 +998,12 @@ class LocalStore:
         model: str | None = None,
         effort: str | None = None,
         level: int | None = None,
+        cli_pid: int | None = None,
     ) -> dict[str, Any]:
         """Register a session. A dotted name `<member>.<name>` is a sub-agent of `<member>`.
         `model` and `effort`: what it runs on and at, when known; `level`: the level it declares,
-        which counts where the level table has none for its model (`session_level`).
+        which counts where the level table has none for its model (`session_level`); `cli_pid`:
+        its CLI's process, when the join runs in it (as `touch_turn` records it).
 
         A sub-agent needs its parent to be an active top-level member, joins as a plain
         member, and inherits the parent's topics when none are given. With `proxy` its
@@ -1104,8 +1106,8 @@ class LocalStore:
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
                     thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model, joined_at,
-                    parent_session, effort, level, slot_level
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+                    parent_session, effort, level, slot_level, cli_pid
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     joined_at = excluded.joined_at,
                     agent = excluded.agent,
@@ -1128,6 +1130,7 @@ class LocalStore:
                     effort = COALESCE(excluded.effort, sessions.effort),
                     level = COALESCE(excluded.level, sessions.level),
                     slot_level = excluded.slot_level,
+                    cli_pid = COALESCE(excluded.cli_pid, sessions.cli_pid),
                     wait_deliveries = 0,
                     parent_session = excluded.parent_session
                 """,
@@ -1153,6 +1156,7 @@ class LocalStore:
                     effort,
                     level,
                     slot_level,
+                    cli_pid,
                 ),
             )
             if status:
@@ -2160,11 +2164,12 @@ class LocalStore:
         session_id: str | None = None,
         host: str | None = None,
         pid: int | None = None,
+        cli_pid: int | None = None,
     ) -> dict[str, Any]:
         with self._tx(write=True) as conn:
             return self._register_listener(
                 conn, listener_id=listener_id, agent=agent, topics=topics, mode=mode,
-                session_id=session_id, host=host, pid=pid,
+                session_id=session_id, host=host, pid=pid, cli_pid=cli_pid,
             )
 
     def _register_listener(
@@ -2178,8 +2183,11 @@ class LocalStore:
         session_id: str | None,
         host: str | None,
         pid: int | None,
+        cli_pid: int | None = None,
     ) -> dict[str, Any]:
-        """`register_listener` inside the caller's write transaction."""
+        """`register_listener` inside the caller's write transaction. `cli_pid`: the process of the
+        CLI the listener runs in, recorded on its session as `touch_turn` records it at a turn end,
+        so a member that does not end a turn can still be moved (`dasteam managed add`)."""
         agent_key, _ = validate_agent(agent)
         canon_topics = [validate_topic(t)[0] for t in topics]
         host_val = host or socket.gethostname()
@@ -2228,7 +2236,8 @@ class LocalStore:
         )
         # Refresh session heartbeat (NOT last_turn_at — waiting does not warm prompt cache!)
         if sid_fk:
-            conn.execute("UPDATE sessions SET heartbeat_at = ? WHERE session_id = ?", (ts, sid_fk))
+            conn.execute("UPDATE sessions SET heartbeat_at = ?, cli_pid = COALESCE(?, cli_pid) WHERE session_id = ?",
+                         (ts, cli_pid, sid_fk))
         # Auto-resolve open listener_dead / stop_hook_giveup alerts now that this agent is listening again
         conn.execute(
             """
@@ -2261,6 +2270,7 @@ class LocalStore:
         host: str | None = None,
         pid: int | None = None,
         require_session: bool = False,
+        cli_pid: int | None = None,
     ) -> dict[str, Any]:
         """Become the listener of `agent` (like `register_listener`) unless a live listener already
         covers this one, in one write transaction so that two claims cannot both succeed.
@@ -2270,7 +2280,7 @@ class LocalStore:
         again refreshes that and claims once it is gone), or `full` (a live listener covers it and
         another waiter is already queued: only one may wait). A claim that succeeds leaves the
         queue. `require_session` (a queued wait of a joined member): `gone` when that session is
-        no longer active."""
+        no longer active. `cli_pid`: as for `register_listener`."""
         agent_key, _ = validate_agent(agent)
         host_val = host or socket.gethostname()
         pid_val = pid if pid is not None else os.getpid()
@@ -2292,7 +2302,7 @@ class LocalStore:
             if covering is None:
                 res = self._register_listener(
                     conn, listener_id=listener_id, agent=agent, topics=topics, mode=mode,
-                    session_id=session_id, host=host_val, pid=pid_val,
+                    session_id=session_id, host=host_val, pid=pid_val, cli_pid=cli_pid,
                 )
                 conn.execute("DELETE FROM listener_waiters WHERE waiter_id = ?", (listener_id,))
                 return {"status": "claimed", "narrower": narrower, "listener_id": res["listener_id"]}

@@ -21,6 +21,7 @@ from typing import Any
 
 from ..adapters.base import AGENT_IDENTITY_ENV, SUPPORTED_CLIS, without_agent_identity
 from ..adapters.launch import MANAGED_CLIS, adapter
+from ..adapters.transcript import session_outage
 from ..platform.process import parent_and_name
 from ..config import DasteamConfig
 from ..util import UsageError, now_ts, validate_agent
@@ -279,19 +280,25 @@ class Managed:
             raise UsageError(f"{name} runs on {running.get('cli')}, not {cli}: add it with --cli {running.get('cli')}, "
                              f"or end it first")
         if not running.get("cli_pid"):
-            raise UsageError(f"{name}'s CLI process is not known yet (its Stop hook records it at its next turn end); "
-                             f"try again after its next turn")
+            raise UsageError(f"{name}'s CLI process is not known yet (its Stop hook records it at a turn end, "
+                             f"`msg wait` and `msg join` when they run in it); try again once it armed its listener")
 
     def between_turns(self, agent: str) -> tuple[bool, dict[str, Any] | None]:
-        """Whether `agent` is between turns with its listener armed: a live listener started
-        before the last turn end its Stop hook let happen (a listener armed since then belongs to
-        a turn in progress). Also its session as read now."""
+        """Whether `agent` runs no turn: a live listener started before the last turn end its Stop
+        hook let happen (a listener armed since then belongs to a turn in progress, the one that
+        armed it, or a CLI that cannot end it: nothing recorded tells the two apart), or its CLI
+        stopped on a failure it does not recover from by itself, a usage limit (`session_outage`,
+        read from its transcript now): its last turn ended there, without its Stop hook. Also its
+        session as read now."""
         sess = self.store.get_session(agent=agent)
-        if sess is None or sess.get("turn_end_at") is None:
+        if sess is None:
             return False, sess
-        listeners = self.store.active_listeners(agent=agent)
-        ended = float(sess["turn_end_at"])
-        return any(float(l.get("started_at") or 0.0) <= ended for l in listeners), sess
+        if sess.get("turn_end_at") is not None:
+            ended = float(sess["turn_end_at"])
+            if any(float(l.get("started_at") or 0.0) <= ended for l in self.store.active_listeners(agent=agent)):
+                return True, sess
+        transcript = sess.get("transcript_path")
+        return bool(transcript and session_outage(str(sess.get("cli") or ""), str(transcript))), sess
 
     def _move(self, team: dict[str, Any], member: dict[str, Any], running: dict[str, Any], *, wait_s: float,
               say: Any) -> None:
@@ -309,7 +316,8 @@ class Managed:
             if sess is None:
                 raise UsageError(f"{name} ended while it was being moved; `dasteam managed add` it again")
             if time.monotonic() >= deadline:
-                raise UsageError(f"{name} did not come between turns with its listener armed in {wait_s:.0f}s; "
+                raise UsageError(f"{name} did not come between turns in {wait_s:.0f}s (a turn end with its listener "
+                                 f"armed, or a stop on a failure such as a usage limit); "
                                  f"its status: {sess.get('status') or '(none)'}")
             time.sleep(self.poll_s)
         pid = int(sess.get("cli_pid") or running["cli_pid"])
