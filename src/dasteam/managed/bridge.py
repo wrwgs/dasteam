@@ -4,7 +4,7 @@ It attaches WebSocket connections to member sessions (`/attach/<NAME>`: a tmux c
 pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
 the files a member's terminal names, read-only (`/file/<NAME>?path=...`: text; `/raw/<NAME>`: the
-images a Markdown file shows), and publishes the host's state every STATE_INTERVAL_S. It never starts the tmux server: it holds only
+images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), and publishes the host's state every STATE_INTERVAL_S. It never starts the tmux server: it holds only
 tmux clients, so restarting it detaches viewers and nothing else. Every request carries the
 team's bridge token (`Authorization: Bearer ...`).
 """
@@ -43,6 +43,8 @@ FILE_MAX = 1 << 20
 RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
              ".webp": "image/webp", ".svg": "image/svg+xml"}
 RAW_MAX = 10 << 20
+# The entries of a directory the explorer shows; the rest are cut off.
+LIST_MAX = 5000
 # What an image may do when opened by itself: nothing (an SVG runs no script, loads nothing).
 RAW_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 # Make the pseudo-terminal the controlling terminal of the tmux client (so it gets SIGWINCH on a
@@ -156,16 +158,42 @@ class Bridge:
         finally:
             lock.release()
 
-    def read(self, name: str, path: str, limit: int) -> tuple[Path, int, bytes]:
-        """A file a member's terminal names, read-only: `path` absolute, `~`-relative, or relative
-        to the member's working directory; its path, size, and first `limit` + 1 bytes. It reads
-        nothing the member's own shell could not, so no further root confines it."""
-        if not path or "\0" in path:
-            raise UsageError("a file path is required")
-        p = Path(os.path.expanduser(path))
+    def resolve(self, name: str, path: str) -> Path:
+        """`path` absolute, `~`-relative, or relative to member `name`'s working directory (empty:
+        that directory). The bridge reads nothing the member's own shell could not, so no further
+        root confines it."""
+        if "\0" in path:
+            raise UsageError("invalid path")
         cwd = Path(self.mg.member(name)["cwd"])
-        if not p.is_absolute():
-            p = cwd / p
+        p = Path(os.path.expanduser(path)) if path else cwd
+        return p if p.is_absolute() else cwd / p
+
+    def listing(self, name: str, path: str) -> dict[str, Any]:
+        """A directory's entries, directories first, each with its size if a file."""
+        d = self.resolve(name, path)
+        try:
+            found = list(os.scandir(d))
+        except NotADirectoryError as e:
+            raise UsageError(f"{d} is not a directory") from e
+        except OSError as e:
+            raise NotFound(f"{d}: {e.strerror}") from e
+        entries = []
+        for e in found:
+            try:
+                is_dir = e.is_dir()
+                size = None if is_dir else e.stat().st_size
+            except OSError:  # a broken link, or one removed meanwhile
+                is_dir, size = False, None
+            entries.append({"name": e.name, "dir": is_dir, "size": size})
+        entries.sort(key=lambda x: (not x["dir"], x["name"].casefold()))
+        return {"path": str(d), "entries": entries[:LIST_MAX], "truncated": len(entries) > LIST_MAX}
+
+    def read(self, name: str, path: str, limit: int) -> tuple[Path, int, bytes]:
+        """A file a member's terminal names, read-only (`resolve`): its path, size, and first
+        `limit` + 1 bytes."""
+        if not path:
+            raise UsageError("a file path is required")
+        p = self.resolve(name, path)
         try:
             st = p.stat()
             if not stat.S_ISREG(st.st_mode):
@@ -283,11 +311,13 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
             if path == "/state":
                 self._json(bridge.mg.local_state())
                 return
-            if m := re.fullmatch(r"/(file|raw)/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
+            if m := re.fullmatch(r"/(file|raw|list)/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
                 want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
                 try:
                     if m.group(1) == "file":
                         self._json(bridge.file(m.group(2), want))
+                    elif m.group(1) == "list":
+                        self._json(bridge.listing(m.group(2), want))
                     else:
                         ctype, data = bridge.raw(m.group(2), want)
                         self.send_response(200)

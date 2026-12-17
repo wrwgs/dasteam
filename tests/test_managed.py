@@ -593,6 +593,16 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("Nobody is not a member", res["error"])
 
+        # The file explorer: a directory, from the member's working directory; directories first.
+        (self.h.work / "src" / "lib").mkdir()
+        code, res = http_json(self.url, "GET", "/list/Hermes?path=src", token=self.token)
+        self.assertEqual((code, res["path"]), (200, str(self.h.work / "src")), res)
+        self.assertEqual([(e["name"], e["dir"], e["size"]) for e in res["entries"]], [("lib", True, None), ("a.py", False, 8)])
+        code, res = http_json(self.url, "GET", "/list/Hermes", token=self.token)
+        self.assertEqual((code, res["path"]), (200, str(self.h.work)))
+        self.assertEqual(http_json(self.url, "GET", "/list/Hermes?path=src/a.py", token=self.token)[0], 400)
+        self.assertEqual(http_json(self.url, "GET", "/list/Hermes?path=nope", token=self.token)[0], 404)
+
         # The images a Markdown file shows: by extension, served so that one opened alone does nothing.
         (self.h.work / "src" / "d.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
         host, port = self.url.removeprefix("http://").rsplit(":", 1)
@@ -787,6 +797,13 @@ class TestDashboardRelay(unittest.TestCase):
         self.assertEqual((code, res.get("text")), (200, "# hi\n"), res)
         self.assertEqual(get_file("alpha", "missing.md", self.dash.token)[0], 404)
         self.assertEqual(get_file("beta", "notes.md", self.dash.token)[0], 404)
+        c = http.client.HTTPConnection(host, int(port), timeout=30)
+        c.request("GET", "/term/alpha/Hermes/list", headers={"X-Dasteam-Token": self.dash.token})
+        r = c.getresponse()
+        listed = json.loads(r.read())
+        c.close()
+        self.assertEqual(r.status, 200, listed)
+        self.assertIn("notes.md", [e["name"] for e in listed["entries"]])
         # An image goes by `?token=` (an <img> sends no header).
         (self.h.work / "pic.png").write_bytes(b"\x89PNG\r\n")
         for token, want in ((self.dash.token, 200), ("stale", 403)):

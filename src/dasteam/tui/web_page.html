@@ -677,8 +677,16 @@ body[data-side="file"] { padding-right: var(--side-w, min(46vw, 900px)); }
 #filecard .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
   font-size: 12px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
 #filecard .fbtn:hover { border-color: var(--accent); }
-#filecard #filemode { margin-left: auto; }
-#filecard #filemode:not([hidden]) + .x { margin-left: 0; }
+#filecard #fileinfo { margin-right: auto; }
+#filecard .x { margin-left: 0; }
+#filepath a { color: var(--accent); text-decoration: none; } #filepath a:hover { text-decoration: underline; }
+/* The file explorer. */
+.flist { display: flex; flex-direction: column; padding: 4px 0; }
+.fent { display: grid; grid-template-columns: 1.4em minmax(0, 1fr) auto; gap: 6px; align-items: baseline; border: 0; background: none;
+  color: var(--text); font: inherit; font-family: var(--mono); font-size: 12.5px; text-align: left; padding: 3px 14px; cursor: pointer; }
+.fent:hover { background: var(--hover); }
+.fent .fico { color: var(--muted); } .fent.dir .fname { font-weight: 600; } .fent.hid .fname { color: var(--muted); }
+.fent .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .fent .fsize { color: var(--faint); }
 #filebody { flex: 1; overflow: auto; }
 /* A rendered Markdown file (GitHub's look, in the page's colours). */
 .mdview { padding: 8px 28px 28px; max-width: 980px; font-size: 14px; line-height: 1.6; overflow-wrap: break-word; }
@@ -789,7 +797,7 @@ body[data-side="file"] { padding-right: var(--side-w, min(46vw, 900px)); }
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
 <section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="terminals"></div></section>
 <div id="addcard" role="dialog" aria-label="add member"><div class="mchead"><h2>Add member</h2><span class="faint" id="addhost"></span><button type="button" class="x" id="addclose" title="close (Esc)">×</button></div><div id="addbody"></div></div>
-<div id="filecard" role="complementary" aria-label="file" tabindex="-1"><div id="fileresize" title="drag to resize"></div><div class="mchead"><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
+<div id="filecard" role="complementary" aria-label="file" tabindex="-1"><div id="fileresize" title="drag to resize"></div><div class="mchead"><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
 <div class="toprow col" id="area-top" hidden></div>
 <main>
   <div class="col" id="area-left">
@@ -2390,7 +2398,16 @@ function termFileLinks(c) {
 // relative path is taken from the member's working directory. Read-only; at most the first MiB.
 // A Markdown file shows rendered (with a Source view): its links open in the panel (Back returns),
 // its images come from the same host (`/raw`), and a line number lands on the block holding it.
-const fileView = { open: false, card: null, seq: 0, path: "", text: "", res: null, at: null, mode: "source", history: [] };
+// It shows a file or, as the file explorer, a directory (`kind`); Back walks both.
+const fileView = { open: false, card: null, seq: 0, kind: "file", path: "", text: "", res: null, at: null, mode: "source", history: [] };
+const fileHere = () => fileView.kind === "dir" ? { kind: "dir", path: fileView.path } : { kind: "file", path: fileView.path, at: fileView.at, mode: fileView.mode };
+function fileGo(c, opts) {  // where the panel goes next: a step (`push`), Back, or a fresh start
+  if (opts.push && fileView.path) fileView.history.push(fileHere());
+  else if (!opts.back) fileView.history = [];
+  fileView.card = c;
+  setFileOpen(true);
+  return ++fileView.seq;
+}
 // The panel does not take the keys: the terminal it was opened from keeps them, so the CLI can be
 // used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
 function setFileOpen(on) {
@@ -2421,18 +2438,14 @@ function fileResolve(rel) {
 }
 const fileUrl = (c, kind, params) => `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}?` + new URLSearchParams(params);
 async function openFile(c, path, at, opts = {}) {
-  const seq = ++fileView.seq;
-  if (opts.push && fileView.path) fileView.history.push({ path: fileView.path, at: fileView.at, mode: fileView.mode });
-  else if (!opts.back) fileView.history = [];
-  fileView.card = c;
+  const seq = fileGo(c, opts);
   setText("filepath", path); setText("fileinfo", "loading…"); replace("filebody");
-  setFileOpen(true);
   try {
     const r = await fetch(fileUrl(c, "file", { path }), { headers: { "X-Dasteam-Token": snap.token } });
     const res = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(res.error || r.statusText);
     if (seq !== fileView.seq) return;
-    Object.assign(fileView, { path: res.path, text: res.text, res, at, mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source") });
+    Object.assign(fileView, { kind: "file", path: res.path, text: res.text, res, at, mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source") });
     await renderFile(opts.anchor);
   } catch (e) {
     if (seq !== fileView.seq) return;
@@ -2440,8 +2453,56 @@ async function openFile(c, path, at, opts = {}) {
     replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) }));
   }
 }
+// The file explorer: a directory on the team's host (`/term/<topic>/<NAME>/list`), from the
+// member's working directory; a directory opens in place, a file in the panel.
+async function openDir(c, path, opts = {}) {
+  const seq = fileGo(c, opts);
+  setText("filepath", path || "…"); setText("fileinfo", "loading…"); replace("filebody");
+  try {
+    const r = await fetch(fileUrl(c, "list", { path }), { headers: { "X-Dasteam-Token": snap.token } });
+    const res = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(res.error || r.statusText);
+    if (seq !== fileView.seq) return;
+    Object.assign(fileView, { kind: "dir", path: res.path, res });
+    renderDir();
+  } catch (e) {
+    if (seq !== fileView.seq) return;
+    setText("fileinfo", "");
+    replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) }));
+  }
+}
+const fileJoin = (dir, name) => (dir === "/" ? "" : dir) + "/" + name;
+function fileSize(n) {
+  if (n == null) return "";
+  return n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
+}
+function renderDir() {
+  const v = fileView, c = v.card, parts = v.path.split("/").filter(Boolean);
+  // The path as a breadcrumb: each part opens that directory.
+  const crumbs = [el("a", { href: "#", text: "/", onclick: ev => { ev.preventDefault(); openDir(c, "/", { push: true }); } })];
+  parts.forEach((part, i) => {
+    const to = "/" + parts.slice(0, i + 1).join("/");
+    crumbs.push(el("a", { href: "#", text: part, onclick: ev => { ev.preventDefault(); openDir(c, to, { push: true }); } }), i < parts.length - 1 ? "/" : "");
+  });
+  replace("filepath", crumbs);
+  setText("fileinfo", `${v.res.entries.length} entries` + (v.res.truncated ? " (more not shown)" : ""));
+  document.getElementById("fileback").hidden = !v.history.length;
+  document.getElementById("filemode").hidden = true;
+  document.getElementById("filefiles").hidden = true;
+  const up = parts.length ? el("button", { type: "button", class: "fent dir", onclick: () => openDir(c, "/" + parts.slice(0, -1).join("/"), { push: true }) },
+                               el("span", { class: "fico", text: "↰" }), el("span", { class: "fname", text: ".." }), el("span")) : null;
+  replace("filebody", el("div", { class: "flist" }, up, v.res.entries.map(e => {
+    const to = fileJoin(v.path, e.name);
+    return el("button", { type: "button", class: "fent" + (e.dir ? " dir" : "") + (e.name.startsWith(".") ? " hid" : ""),
+                          onclick: () => e.dir ? openDir(c, to, { push: true }) : openFile(c, to, null, { push: true }) },
+              el("span", { class: "fico", text: e.dir ? "▸" : "" }), el("span", { class: "fname", text: e.name }),
+              el("span", { class: "fsize", text: e.dir ? "" : fileSize(e.size) }));
+  })));
+  document.getElementById("filebody").scrollTop = 0;
+}
 async function renderFile(anchor) {
   const v = fileView, seq = v.seq, md = isMarkdown(v.path);
+  document.getElementById("filefiles").hidden = false;
   const lines = v.text.split("\n");
   if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
   setText("filepath", v.path);
@@ -2470,8 +2531,10 @@ document.getElementById("filemode").addEventListener("click", () => {
 });
 document.getElementById("fileback").addEventListener("click", () => {
   const prev = fileView.history.pop();
-  if (prev) openFile(fileView.card, prev.path, prev.at, { back: true, mode: prev.mode });
+  if (prev && prev.kind === "dir") openDir(fileView.card, prev.path, { back: true });
+  else if (prev) openFile(fileView.card, prev.path, prev.at, { back: true, mode: prev.mode });
 });
+document.getElementById("filefiles").addEventListener("click", () => openDir(fileView.card, fileDir(fileView.path), { push: true }));
 // markdown-it, DOMPurify and highlight.js load with the first Markdown file shown.
 let mdLib = null;
 function loadMarkdown() {
@@ -2588,7 +2651,9 @@ function termCard(topic, name) {
   for (const a of ["start", "stop", "restart"])
     c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), onclick: ev => { stop(ev); termControl(c, a); } });
   c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
-  const btns = el("span", { class: "tbtns", onclick: stop }, c.buttons.start, c.buttons.stop, c.buttons.restart,
+  c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory",
+                                    onclick: ev => { stop(ev); openDir(c, "", {}); } });
+  const btns = el("span", { class: "tbtns", onclick: stop }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart,
                   el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh"));
   c.head = el("div", { class: "thead", role: "button", "aria-expanded": "false", onclick: () => termToggle(c) },
               c.fields.name, c.fields.cli, c.fields.msg, c.fields.sess, c.fields.act, btns);

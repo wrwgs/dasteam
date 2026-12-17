@@ -623,7 +623,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 return
             path, _, query = self.path.partition("?")
             try:
-                if m := re.fullmatch(TERM_RE.pattern + "/(file|raw)", path):
+                if m := re.fullmatch(TERM_RE.pattern + "/(file|raw|list)", path):
                     # A file a terminal names, or an image a Markdown file shows (the page's token, as
                     # for a write: it is the member's disk; an <img> sends it as `?token=`).
                     params = urllib.parse.parse_qs(query)
@@ -634,7 +634,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     q = urllib.parse.urlencode({"path": (params.get("path") or [""])[0]})
                     where = f"/{m.group(3)}/{m.group(2)}?{q}"
                     try:
-                        if m.group(3) == "file":
+                        if m.group(3) in ("file", "list"):
                             code, res = dash.bridge_call(m.group(1).lower(), where, None, timeout=30.0)
                             self._json(res, code)
                             return
