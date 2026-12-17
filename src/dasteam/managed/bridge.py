@@ -2,8 +2,8 @@
 
 It attaches WebSocket connections to member sessions (`/attach/<NAME>`: a tmux client in a new
 pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
-and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), and
-publishes the host's state every STATE_INTERVAL_S. It never starts the tmux server: it holds only
+and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
+the files a member's terminal names, read-only (`/file/<NAME>?path=...`), and publishes the host's state every STATE_INTERVAL_S. It never starts the tmux server: it holds only
 tmux clients, so restarting it detaches viewers and nothing else. Every request carries the
 team's bridge token (`Authorization: Bearer ...`).
 """
@@ -16,13 +16,16 @@ import os
 import re
 import secrets
 import signal
+import stat
 import struct
 import subprocess
 import sys
 import termios
 import threading
 import pty
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig
@@ -33,6 +36,8 @@ from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
 BODY_MAX = 65536
+# The bytes of a file the board shows; the rest is cut off.
+FILE_MAX = 1 << 20
 # Make the pseudo-terminal the controlling terminal of the tmux client (so it gets SIGWINCH on a
 # resize), then become the client.
 _CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"
@@ -144,6 +149,30 @@ class Bridge:
         finally:
             lock.release()
 
+    def file(self, name: str, path: str) -> dict[str, Any]:
+        """A text file a member's terminal names, read-only: `path` absolute, `~`-relative, or
+        relative to the member's working directory. It reads nothing the member's own shell could
+        not, so no further root confines it."""
+        if not path or "\0" in path:
+            raise UsageError("a file path is required")
+        p = Path(os.path.expanduser(path))
+        if not p.is_absolute():
+            p = Path(self.mg.member(name)["cwd"]) / p
+        else:
+            self.mg.member(name)
+        try:
+            st = p.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise UsageError(f"{p} is not a file")
+            with p.open("rb") as f:
+                data = f.read(FILE_MAX + 1)
+        except OSError as e:
+            raise NotFound(f"{p}: {e.strerror}") from e
+        if b"\0" in data[:8192]:
+            raise UsageError(f"{p} is not a text file")
+        return {"path": str(p), "size": st.st_size, "truncated": len(data) > FILE_MAX,
+                "text": data[:FILE_MAX].decode("utf-8", "replace")}
+
     def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int) -> None:
         """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
         master, slave = pty.openpty()
@@ -233,6 +262,14 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
             path, _, query = self.path.partition("?")
             if path == "/state":
                 self._json(bridge.mg.local_state())
+                return
+            if m := re.fullmatch(r"/file/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
+                try:
+                    self._json(bridge.file(m.group(1), (urllib.parse.parse_qs(query).get("path") or [""])[0]))
+                except NotFound as e:
+                    self._json({"error": str(e)}, 404)
+                except (UsageError, StoreBusy) as e:
+                    self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
                 return
             m = re.fullmatch(r"/attach/([A-Za-z0-9][A-Za-z0-9_-]*)", path)
             if not m or not websocket.is_upgrade(self.headers):

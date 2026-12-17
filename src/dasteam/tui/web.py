@@ -20,6 +20,7 @@ import struct
 import sys
 import threading
 import time
+import urllib.parse
 import zlib
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -418,13 +419,14 @@ class Dashboard:
             raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam_ctrl up managed` there)")
         return str(team["bridge_url"]), str(team["bridge_token"])
 
-    def bridge_post(self, topic: str, path: str, body: dict[str, Any], timeout: float) -> tuple[int, Any]:
-        """Relay a control or an add to the team's bridge: its status and answer."""
+    def bridge_call(self, topic: str, path: str, body: dict[str, Any] | None, timeout: float) -> tuple[int, Any]:
+        """Relay a control or an add (a POST of `body`), or a file read (a GET), to the team's
+        bridge: its status and answer."""
         url, token = self.bridge(topic)
         host, _, port = url.removeprefix("http://").rpartition(":")
         conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=timeout)
         try:
-            conn.request("POST", path, body=json.dumps(body).encode(),
+            conn.request("GET" if body is None else "POST", path, body=None if body is None else json.dumps(body).encode(),
                          headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
             resp = conn.getresponse()
             raw = resp.read()
@@ -432,7 +434,8 @@ class Dashboard:
             raise Conflict(f"the bridge of {topic} does not answer: {e}") from e
         finally:
             conn.close()
-        self.wake.set()  # show the new session state soon
+        if body is not None:
+            self.wake.set()  # show the new session state soon
         try:
             return resp.status, json.loads(raw or b"null")
         except ValueError:
@@ -613,7 +616,18 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 return
             path, _, query = self.path.partition("?")
             try:
-                if (m := TERM_RE.fullmatch(path)) and websocket.is_upgrade(self.headers):
+                if m := re.fullmatch(TERM_RE.pattern + "/file", path):
+                    # A file a terminal names (the page's token, as for a write: it is the member's disk).
+                    if not secrets.compare_digest(self.headers.get("X-Dasteam-Token") or "", dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    q = urllib.parse.urlencode({"path": (urllib.parse.parse_qs(query).get("path") or [""])[0]})
+                    try:
+                        code, res = dash.bridge_call(m.group(1).lower(), f"/file/{m.group(2)}?{q}", None, timeout=30.0)
+                    except (NotFound, Conflict) as e:
+                        code, res = (404 if isinstance(e, NotFound) else 409), {"error": str(e)}
+                    self._json(res, code)
+                elif (m := TERM_RE.fullmatch(path)) and websocket.is_upgrade(self.headers):
                     self.close_connection = True
                     self._terminal(m.group(1).lower(), m.group(2), query)
                 elif path.startswith("/static/") and path[len("/static/"):] in STATIC:
@@ -678,13 +692,13 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     action, fresh = req.get("action"), req.get("fresh", False)
                     if action not in ("start", "stop", "restart") or not isinstance(fresh, bool):
                         raise UsageError("action is start, stop or restart, and fresh true or false")
-                    code, res = dash.bridge_post(control.group(1).lower(), f"/control/{control.group(2)}",
+                    code, res = dash.bridge_call(control.group(1).lower(), f"/control/{control.group(2)}",
                                                  {"action": action, "fresh": fresh}, timeout=60.0)
                     self._json(res, code)
                     return
                 if add:
                     fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args") if k in req}
-                    code, res = dash.bridge_post(add.group(1).lower(), "/add", fields, timeout=MOVE_WAIT_S + 60.0)
+                    code, res = dash.bridge_call(add.group(1).lower(), "/add", fields, timeout=MOVE_WAIT_S + 60.0)
                     self._json(res, code)
                     return
                 if path == "/api/alerts/resolve":

@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -574,6 +575,24 @@ class TestBridge(unittest.TestCase):
         self.assertIn("does not run", res["error"])
         self.assertFalse(self.h.tmux.running())
 
+    def test_file_reads_a_named_text_file_read_only(self) -> None:
+        (self.h.work / "src").mkdir()
+        (self.h.work / "src" / "a.py").write_text("one\ntwo\n")
+        (self.h.work / "blob").write_bytes(b"\0\1\2")
+        q = lambda p: "/file/Hermes?" + urllib.parse.urlencode({"path": p})
+        self.assertEqual(http_json(self.url, "GET", q("src/a.py"))[0], 403)
+        code, res = http_json(self.url, "GET", q("src/a.py"), token=self.token)  # from the member's directory
+        self.assertEqual((code, res["path"], res["text"], res["truncated"]),
+                         (200, str(self.h.work / "src" / "a.py"), "one\ntwo\n", False), res)
+        code, res = http_json(self.url, "GET", q(str(self.h.work / "src" / "a.py")), token=self.token)
+        self.assertEqual((code, res["size"]), (200, 8))
+        self.assertEqual(http_json(self.url, "GET", q("nope.py"), token=self.token)[0], 404)
+        for bad in ("src", "blob", ""):  # a directory, a binary file, no path
+            self.assertEqual(http_json(self.url, "GET", q(bad), token=self.token)[0], 400, bad)
+        code, res = http_json(self.url, "GET", "/file/Nobody?path=%2Fetc%2Fhostname", token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("Nobody is not a member", res["error"])
+
     def test_attach_relays_bytes_and_resizes_and_detaches_only(self) -> None:
         with self.assertRaises(websocket.WebSocketError) as cm:
             websocket.connect(self.url, "/attach/Hermes")
@@ -735,6 +754,26 @@ class TestDashboardRelay(unittest.TestCase):
         self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hello Ares")
         code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
         self.assertEqual(code, 404)
+
+        # A file a terminal names, read by the bridge (the page's token, as for a control).
+        (self.h.work / "notes.md").write_text("# hi\n")
+
+        def get_file(topic: str, path: str, token: str | None) -> tuple[int, Any]:
+            c = http.client.HTTPConnection(host, int(port), timeout=30)
+            try:
+                c.request("GET", f"/term/{topic}/Hermes/file?" + urllib.parse.urlencode({"path": path}),
+                          headers={"X-Dasteam-Token": token} if token else {})
+                r = c.getresponse()
+                return r.status, json.loads(r.read())
+            finally:
+                c.close()
+
+        self.assertEqual(get_file("alpha", "notes.md", None)[0], 403)
+        self.assertEqual(get_file("alpha", "notes.md", "stale")[0], 403)
+        code, res = get_file("alpha", "notes.md", self.dash.token)
+        self.assertEqual((code, res.get("text")), (200, "# hi\n"), res)
+        self.assertEqual(get_file("alpha", "missing.md", self.dash.token)[0], 404)
+        self.assertEqual(get_file("beta", "notes.md", self.dash.token)[0], 404)
 
 
 class TestOlderDaemon(unittest.TestCase):

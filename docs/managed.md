@@ -1,6 +1,6 @@
 # Managed teams: one tmux session per member
 
-Status: implemented (`src/dasteam/managed/`, the Terminals section of the dashboard). Links in the terminal (URLs, file paths, an editor) are a later stage and out of scope here.
+Status: implemented (`src/dasteam/managed/`, the Terminals section of the dashboard). Links in the terminal open URLs in a new tab and files in a read-only popup; editing a file is a later stage.
 
 ## Contents
 
@@ -73,7 +73,7 @@ The topic must exist (`msg topic create`), as today: `create` never creates a to
   - `history-limit 50000`;
   - `status off`: no status line, since a card names its member and a terminal attaches to one session;
   - colours whatever shell started the server: `NO_COLOR` and `FORCE_COLOR` unset and `COLORTERM=truecolor` in the global environment the panes inherit (an agent's tool shell sets `NO_COLOR` and a dumb `TERM`), and 24-bit colour to the clients (`xterm-256color:RGB`);
-  - links (`hyperlinks`) and clipboard (`set-clipboard on`). A card opens a link in a new tab: a URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, passed through by tmux).
+  - links (`hyperlinks`) and clipboard (`set-clipboard on`). A card opens a web link in a new tab: a URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, passed through by tmux). Files open in a popup ([Cards on the web page](#cards-on-the-web-page)).
 
 ## A member's session
 
@@ -122,6 +122,7 @@ Use `dasteam_ctrl up managed` to start just the bridge or set `enabled = false` 
 
 - **Listens** on `[managed] listen` (default `127.0.0.1:8767`; on a tailnet, the host's tailnet address) and records the address as `bridge_url`.
 - **Controls.** `POST /control/<NAME>` with `start`, `stop` or `restart` (each with an optional `fresh`), and `POST /add` with the fields of `dasteam managed add`, run the same code as the `dasteam managed` commands of those names. The bridge only respawns panes in the existing server; it never starts the server (see [The tmux server](#the-tmux-server)).
+- **Files.** `GET /file/<NAME>?path=...` returns a text file a member's terminal names, read-only: an absolute path, one from `~`, or one relative to the member's working directory. It returns at most the first MiB, refuses directories and binary files, and reads nothing the member's own shell could not, so no further root confines it.
 - **Attaches.** A connection to `/attach/<NAME>` runs `tmux -L dasteam attach -t <NAME>` in a new pseudo-terminal. It relays bytes both ways and applies resize messages to the pseudo-terminal (`TIOCSWINSZ`). Closing the connection ends only that tmux client.
 - **Publishes** the host's state (above).
 - **Restarts freely.** It holds only tmux clients, so restarting it detaches viewers and nothing else.
@@ -135,6 +136,7 @@ The protocol is WebSocket: binary frames carry terminal bytes, and text frames c
 - **Open card.** Opening a card attaches; collapsing or closing it detaches. The member keeps running, and other viewers (another card, a terminal) stay attached.
 - **Path.** The page connects to the dashboard server at `/term/<topic>/<NAME>`, and the dashboard server relays to the host's bridge (`bridge_url`). The page talks to one origin only, whichever host runs the team.
 - **Terminal.** xterm.js with its fit and web-links add-ons, shipped inside the dasteam package under `tui/static/` and served by the dashboard. It loads only when the first card opens, so the page stays light for those who never open one. The page still uses no external (CDN) assets.
+- **Files.** A file path in the output (absolute, from `~`, `./` or `../`, or relative with a directory part or a file extension, optionally with `:line[:col]`) and a `file://` hyperlink the CLI writes are links. Clicking one opens the file in a popup, read-only, at that line: the page asks the dashboard server (`/term/<topic>/<NAME>/file`, with the page's token), which asks the bridge. A relative path is taken from the member's working directory. The popup takes the keys, so Esc closes it instead of reaching the CLI; closing it gives the keys back to the terminal.
 - **Keys.** Keys go only to the focused card. The browser keeps a few shortcuts (Ctrl/Cmd-W, Ctrl-T); the card says so once.
 - **Adding a member.** The section's **+ Add member** button opens a popup, since adding is seldom done: name, CLI, role, working directory, model, an optional first prompt (prefilled from the team's template, editable), and extra CLI arguments. Submitting it runs `dasteam managed add` on the team's host through the bridge, with the same checks and outcomes as the command, including moving a member that already runs on that host. Its new card appears once the bridge publishes the session. The popup closes on success; errors (name taken, invalid name, directory missing on the host, member running on another host) show in it. Removing a member stays on the command line, since it ends the member for good.
 - **Lifecycle buttons.** Every card has **Start**, **Stop** and **Restart**. Start and Restart resume the conversation by default; a **fresh** checkbox starts a new one with the first prompt. Stop and Restart ask for confirmation in the card, and only one of them runs at a time per member. The page sends them to the dashboard server (`/term/<topic>/<NAME>/control`, with the page's token and origin checks), and the dashboard server relays them to the bridge.
@@ -143,7 +145,7 @@ The protocol is WebSocket: binary frames carry terminal bytes, and text frames c
 
 The page is assumed protected: it is served only on localhost or the owner's tailnet. A terminal is still a shell, so two cheap checks remain:
 
-- **WebSocket origin.** Browsers do not apply CORS to WebSockets. The dashboard therefore accepts `/term/` (terminals and the lifecycle buttons) only with the page's token and an `Origin` it accepts, the same checks its writes use today. This stops another web page in the same browser from opening a terminal or restarting a member.
+- **WebSocket origin.** Browsers do not apply CORS to WebSockets. The dashboard therefore accepts `/term/` (terminals, the lifecycle buttons and file reads) only with the page's token and an `Origin` it accepts, the same checks its writes use today. This stops another web page in the same browser from opening a terminal or restarting a member.
 - **Bridge token.** The bridge accepts connections only with a token that `create` stores (`managed_teams`), and the dashboard sends it. The bridge listens on localhost or the tailnet address, never on all interfaces, and nothing exposes it publicly (no Tailscale Funnel).
 
 ## Failures
@@ -207,7 +209,7 @@ Details the design left open, as built:
 - **Retired.** `remove` refuses while the member has an active session in `msg` in the team's topic (`get_session`); a member that never joined counts as retired.
 - **State.** The bridge publishes through `report_service` (`service_status`, fresh for 30 s). `managed list` reads tmux itself on the team's host and the published state elsewhere; the dashboard always reads the published state. The monitor resolves `managed_session_exited` when the pane runs again or the member retires; while the host is offline, an open alert stays.
 - **Bridge.** It refuses to listen on all interfaces; it records `bridge_url` when it starts and rereads its team every publication, so a team created after it started is served. The tmux client runs in a new pseudo-terminal that is its controlling terminal (so a resize reaches it as `SIGWINCH`); closing the connection sends it `SIGHUP`, which detaches it. A WebSocket carries the initial size as `?cols=&rows=`.
-- **Dashboard.** The page sends its token as `?token=` on the WebSocket (browsers cannot set headers there) and as `X-Dasteam-Token` on the controls; an `Origin` is required on the WebSocket. The Terminals section is placed above the other areas and is not part of `[web] layout`; a member's msg state is its roster state, or `not joined`.
+- **Dashboard.** The page sends its token as `?token=` on the WebSocket (browsers cannot set headers there) and as `X-Dasteam-Token` on the controls and file reads; an `Origin` is required on the WebSocket. The Terminals section is placed above the other areas and is not part of `[web] layout`; a member's msg state is its roster state, or `not joined`.
 
 ## Deploying
 

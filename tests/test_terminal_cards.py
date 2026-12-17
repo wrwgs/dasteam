@@ -93,6 +93,27 @@ scheme = "dark"; media[0][2]();
 assert.equal(open.xt.options.theme.background, "#171b23");
 """, str(PAGE)], check=True)
 
+    def test_file_paths_in_the_output_are_links(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const opened = [];
+const openFile = (c, path, at) => opened.push([path, at]);
+eval(pick(/^const TERM_PATH_RE = .*$/m) + pick(/^const termIsPath = .*$/m) + pick(/^function termFileLinks\(c\) \{.*?^\}/ms));
+function links(text) {
+  const c = { xt: { buffer: { active: { getLine: () => ({ translateToString: () => text }) } } } };
+  let got; termFileLinks(c).provideLinks(3, l => { got = l || []; });
+  return got.map(l => { opened.length = 0; l.activate(); return [l.text, l.range.start.x, l.range.end.x, l.range.start.y, ...opened[0]]; });
+}
+assert.deepEqual(links("Update(src/dasteam/tui/web.py)"), [["src/dasteam/tui/web.py", 8, 29, 3, "src/dasteam/tui/web.py", null]]);
+assert.deepEqual(links("see /home/wrw/a.lean:12:3."), [["/home/wrw/a.lean:12:3", 5, 25, 3, "/home/wrw/a.lean", 12]]);
+assert.deepEqual(links("read ~/x/y.md, ../up/z and README.md"),
+                 [["~/x/y.md", 6, 13, 3, "~/x/y.md", null], ["../up/z", 16, 22, 3, "../up/z", null], ["README.md", 28, 36, 3, "README.md", null]]);
+// Not paths: URLs (the web-links add-on's), times, host:port, numbers, abbreviations.
+assert.deepEqual(links("https://github.com/wrwgs/dasteam/pull/147 at 12:17:14 on localhost:8767, v1.2, e.g. this"), []);
+""", str(PAGE)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()
