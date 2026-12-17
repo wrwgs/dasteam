@@ -9,7 +9,7 @@ import urllib.parse
 from typing import Any, Iterator
 
 from ..config import DasteamConfig
-from ..util import Conflict, NotFound, StoreBusy, UsageError
+from ..util import Conflict, NotFound, StoreBusy, UnknownMethod, UsageError
 from .db import LocalStore
 
 
@@ -64,6 +64,10 @@ class RemoteStore:
             resp = conn.getresponse()
             raw = resp.read().decode("utf-8", errors="replace")
             data = json.loads(raw) if raw else {}
+            # Daemons answer an unknown method with 400 "method not allowed: <method>" (since
+            # 2026-12-14 also with error_type "usage"; before, without, which read as a RuntimeError).
+            if resp.status == 400 and str(data.get("error", "")).startswith("method not allowed:"):
+                raise UnknownMethod(data["error"])
             if resp.status == 400 and data.get("error_type") == "usage":
                 raise UsageError(data.get("error", "invalid usage"))
             if resp.status == 404 and data.get("error_type") == "not_found":

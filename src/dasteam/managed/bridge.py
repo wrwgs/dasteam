@@ -1,0 +1,315 @@
+"""`dasteam managed serve`: the terminal bridge of a managed team's host.
+
+It attaches WebSocket connections to member sessions (`/attach/<NAME>`: a tmux client in a new
+pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
+and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), and
+publishes the host's state every STATE_INTERVAL_S. It never starts the tmux server: it holds only
+tmux clients, so restarting it detaches viewers and nothing else. Every request carries the
+team's bridge token (`Authorization: Bearer ...`).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import secrets
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import pty
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from ..config import DasteamConfig
+from ..util import Conflict, NotFound, StoreBusy, UsageError
+from . import websocket
+from .team import MOVE_WAIT_S, STATE_INTERVAL_S, Managed
+from .tmux import TmuxError
+
+DEFAULT_LISTEN = "127.0.0.1:8766"
+BODY_MAX = 65536
+# Make the pseudo-terminal the controlling terminal of the tmux client (so it gets SIGWINCH on a
+# resize), then become the client.
+_CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"
+WILDCARD_HOSTS = ("", "0.0.0.0", "::")
+
+
+def lock_name(host: str) -> str:
+    """One bridge per host: it serves that host's tmux server."""
+    return f"managed-{host}.lock"
+
+
+def parse_listen(spec: str) -> tuple[str, int]:
+    m = re.fullmatch(r"(?:\[([^\]]+)\]|([^:]*)):(\d+)|(\d+)", spec.strip())
+    if not m:
+        raise UsageError(f"[managed] listen takes PORT or HOST:PORT, not {spec!r}")
+    host = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else "127.0.0.1")
+    if host in WILDCARD_HOSTS:
+        raise UsageError("the bridge listens on localhost or one address (the host's tailnet address), "
+                         "never on all interfaces")
+    return host, int(m.group(3) or m.group(4))
+
+
+def set_size(fd: int, cols: int, rows: int) -> None:
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, rows), max(1, cols), 0, 0))
+
+
+class Bridge:
+    def __init__(self, store: Any, config: DasteamConfig, *, managed: Managed | None = None,
+                 interval_s: float = STATE_INTERVAL_S) -> None:
+        self.store = store
+        self.config = config
+        self.mg = managed or Managed(store, config)
+        self.interval_s = interval_s
+        self.team: dict[str, Any] | None = None
+        self.url: str | None = None
+        self.stop = threading.Event()
+        self._controls: dict[str, threading.Lock] = {}
+        self._controls_lock = threading.Lock()
+        self.refresh()
+
+    def refresh(self) -> None:
+        """Read the host's team again (it may be created, re-created or destroyed meanwhile) and
+        record where this bridge listens in it."""
+        team = self.store.managed_team(host=self.mg.host)
+        if team is not None and self.url and team.get("bridge_url") != self.url:
+            team = self.store.update_managed_team(host=self.mg.host, bridge_url=self.url)
+        self.team = team
+
+    def publish(self) -> None:
+        self.refresh()
+        if self.team is not None:
+            self.mg.publish_state()
+
+    def run_publisher(self) -> None:
+        while not self.stop.is_set():
+            try:
+                self.publish()
+            except StoreBusy:
+                pass
+            except Exception as e:  # never let one bad tick end the bridge
+                print(f"dasteam managed serve: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+            self.stop.wait(self.interval_s)
+
+    def authorized(self, header: str | None) -> bool:
+        team = self.team
+        if team is None:
+            return False
+        given = (header or "").removeprefix("Bearer ").strip()
+        return bool(given) and secrets.compare_digest(given, str(team["bridge_token"]))
+
+    def control_lock(self, name: str) -> threading.Lock:
+        with self._controls_lock:
+            return self._controls.setdefault(name.lower(), threading.Lock())
+
+    def control(self, name: str, action: str, fresh: bool) -> dict[str, Any]:
+        """Start, stop or restart a member, one control at a time per member."""
+        if action not in ("start", "stop", "restart"):
+            raise UsageError(f"unknown control {action!r} (start, stop or restart)")
+        lock = self.control_lock(name)
+        if not lock.acquire(blocking=False):
+            raise Conflict(f"a control of {name} is running")
+        try:
+            if action == "stop":
+                return self.mg.stop(name)
+            return getattr(self.mg, action)(name, fresh=fresh, start_server=False)
+        finally:
+            lock.release()
+
+    def add(self, req: dict[str, Any]) -> dict[str, Any]:
+        args = req.get("args") or []
+        if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
+            raise UsageError("args is a list of strings")
+        fields = {k: req.get(k) for k in ("name", "cli", "role", "cwd", "model", "prompt")}
+        if not all(isinstance(fields[k], str) and fields[k] for k in ("name", "cli", "role", "cwd")):
+            raise UsageError("name, cli, role and cwd are required")
+        if any(fields[k] is not None and not isinstance(fields[k], str) for k in ("model", "prompt")):
+            raise UsageError("model and prompt are strings")
+        wait = req.get("wait_s", MOVE_WAIT_S)
+        if not isinstance(wait, (int, float)) or not 0 <= wait <= MOVE_WAIT_S * 6:
+            raise UsageError("wait_s is a number of seconds")
+        name = str(fields["name"])
+        lock = self.control_lock(name)
+        if not lock.acquire(blocking=False):
+            raise Conflict(f"a control of {name} is running")
+        try:
+            return self.mg.add(name, cli=str(fields["cli"]), role=str(fields["role"]), cwd=str(fields["cwd"]),
+                               model=fields["model"] or None, prompt=fields["prompt"] or None, args=args,
+                               start_server=False, wait_s=float(wait))
+        finally:
+            lock.release()
+
+    def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int) -> None:
+        """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
+        master, slave = pty.openpty()
+        set_size(master, cols, rows)
+        env = {k: v for k, v in self.mg.tmux.env.items() if k != "TMUX"}
+        env["TERM"] = "xterm-256color"
+        try:
+            proc = subprocess.Popen([sys.executable, "-c", _CTTY, *self.mg.tmux.attach_argv(session)],
+                                    stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
+                                    close_fds=True)
+        finally:
+            os.close(slave)
+
+        def out() -> None:
+            try:
+                while True:
+                    data = os.read(master, 65536)
+                    if not data:
+                        break
+                    ws.send_binary(data)
+            except OSError:
+                pass
+            finally:
+                ws.close()
+
+        reader = threading.Thread(target=out, name=f"attach-{session}", daemon=True)
+        reader.start()
+        try:
+            while (msg := ws.recv()) is not None:
+                opcode, payload = msg
+                if opcode == websocket.OP_BINARY:
+                    view = memoryview(payload)
+                    while view:
+                        view = view[os.write(master, view):]
+                    continue
+                try:
+                    ctl = json.loads(payload)
+                    cols, rows = ctl["resize"]
+                    set_size(master, int(cols), int(rows))
+                except (ValueError, KeyError, TypeError, OSError):
+                    continue  # an unknown control message changes nothing
+        except OSError:
+            pass
+        finally:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGHUP)  # this client detaches; the session runs on
+            try:
+                proc.wait(5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            reader.join(5)
+            os.close(master)
+
+
+def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "dasteam-bridge"
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def _json(self, obj: Any, code: int = 200) -> None:
+            body = json.dumps(obj, default=str).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authorized(self) -> bool:
+            if bridge.team is None:
+                self.close_connection = True
+                self._json({"error": f"{bridge.mg.host} has no managed team"}, 503)
+                return False
+            if not bridge.authorized(self.headers.get("Authorization")):
+                self.close_connection = True
+                self._json({"error": "bridge token required"}, 403)
+                return False
+            return True
+
+        def do_GET(self) -> None:  # noqa: N802 (http.server API)
+            if not self._authorized():
+                return
+            path, _, query = self.path.partition("?")
+            if path == "/state":
+                self._json(bridge.mg.local_state())
+                return
+            m = re.fullmatch(r"/attach/([A-Za-z0-9][A-Za-z0-9_-]*)", path)
+            if not m or not websocket.is_upgrade(self.headers):
+                self._json({"error": "not found"}, 404)
+                return
+            session = bridge.mg.tmux.session_name(m.group(1))
+            if session is None:
+                self._json({"error": f"no session {m.group(1)}"}, 404)
+                return
+            params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+            try:
+                cols, rows = int(params.get("cols", 80)), int(params.get("rows", 24))
+            except ValueError:
+                cols, rows = 80, 24
+            try:
+                ws = websocket.server_accept(self)
+            except websocket.WebSocketError as e:
+                self._json({"error": str(e)}, e.status or 400)
+                return
+            bridge.attach(ws, session, cols, rows)
+
+        def do_POST(self) -> None:  # noqa: N802 (http.server API)
+            self.close_connection = True
+            if not self._authorized():
+                return
+            path = self.path.split("?", 1)[0]
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if not 0 < size <= BODY_MAX:
+                    raise UsageError("empty or too long request")
+                req = json.loads(self.rfile.read(size))
+                if not isinstance(req, dict):
+                    raise UsageError("expected a JSON object")
+                if m := re.fullmatch(r"/control/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
+                    self._json(bridge.control(m.group(1), str(req.get("action") or ""), bool(req.get("fresh"))))
+                elif path == "/add":
+                    self._json(bridge.add(req))
+                else:
+                    self._json({"error": "not found"}, 404)
+            except NotFound as e:
+                self._json({"error": str(e)}, 404)
+            except Conflict as e:
+                self._json({"error": str(e)}, 409)
+            except (UsageError, ValueError) as e:
+                self._json({"error": str(e)}, 400)
+            except (TmuxError, StoreBusy) as e:
+                self._json({"error": str(e)}, 503)
+
+    return Handler
+
+
+def make_server(bridge: Bridge, listen: str) -> ThreadingHTTPServer:
+    host, port = parse_listen(listen)
+    server = ThreadingHTTPServer((host, port), make_handler(bridge))
+    server.daemon_threads = True
+    name = f"[{host}]" if ":" in host else host
+    bridge.url = f"http://{name}:{server.server_address[1]}"
+    bridge.refresh()
+    return server
+
+
+def serve_bridge(store: Any, config: DasteamConfig, listen: str) -> int:
+    bridge = Bridge(store, config)
+    server = make_server(bridge, listen)
+    publisher = threading.Thread(target=bridge.run_publisher, name="managed-state", daemon=True)
+    publisher.start()
+    team = bridge.team["topic"] if bridge.team else "none yet"
+    print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        bridge.stop.set()
+        server.server_close()
+        publisher.join(5)
+    return 0
+
+
+__all__ = ["Bridge", "DEFAULT_LISTEN", "lock_name", "make_server", "serve_bridge"]

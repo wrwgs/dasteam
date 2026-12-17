@@ -33,13 +33,14 @@ msg topic create perf-sprint --desc "Solver performance sprint"   # a team is a 
 dasteam_ctrl up        # monitor, queue dispatcher, listener recovery, web dashboard; prints the dashboard's link
 ```
 
-Open the printed link (`http://localhost:8765/`; in a VS Code terminal opening it also forwards the port out of a container), or run `dasteam top` for the same view in a terminal. `dasteam_ctrl down|restart|status [monitor|dispatcher|web|recovery|trainer]` manages the services:
+Open the printed link (`http://localhost:8765/`; in a VS Code terminal opening it also forwards the port out of a container), or run `dasteam top` for the same view in a terminal. `dasteam_ctrl down|restart|status [monitor|dispatcher|web|recovery|trainer|managed]` manages the services:
 
 - **monitor**: one for all teams; raises alerts (dead listeners, overdue tasks, stalled jobs, low memory or disk) to the managers and polls watched pull requests. See [docs/monitor.md](docs/monitor.md).
 - **dispatcher** (`queue serve`): one per queue in `config.toml` (`[queues.<name>]`, else `default`), shared by every team.
 - **recovery**: restores lost Codex listeners on this host ([docs/team.md](docs/team.md#listeners-and-recovery)).
 - **web**: the dashboard, one per container ([docs/dashboard.md](docs/dashboard.md)).
 - **trainer**: a queue's model trainer, only on the hosts its `train_hosts` names ([docs/prediction.md](docs/prediction.md)).
+- **managed**: the terminal bridge of a managed team's host, where `[managed] enabled = true` ([docs/managed.md](docs/managed.md)).
 
 Each service holds a lock file in `$DASTEAM_HOME` naming its host and pid, so a second one, in any container sharing that directory, refuses to start; `down` works where the service runs. On Linux with writable cgroup v2, run `bin/dasteam-cgroup-setup` after each boot so the kernel enforces each job's memory cap ([docs/queue.md](docs/queue.md#containment)).
 
@@ -117,6 +118,21 @@ claude "You are Loki and the manager on the team on topic frontend."
 
 Use distinct agent names across teams. Teams talk through their managers (`msg send --team frontend --kind question "..."`); nobody joins another team's topic. To you this means one rule: ask your own team's manager to pass things on. Pass `--team <topic>` to `queue run` and `queue submit` so the queue shares capacity fairly between teams. There is one dispatcher and one `config.toml`: let one manager restart it or change a limit, and tell the others. Details: [docs/team.md](docs/team.md#teams-and-the-team-channel).
 
+## Managed teams
+
+A managed team gives every member a terminal dasteam knows: a tmux session on the team's host, named after the member, which keeps running when you close the window you watched it in.
+
+```bash
+msg topic create perf-sprint
+dasteam managed create --team perf-sprint --prompt-template first-prompt.md   # this host, its tmux server
+dasteam managed add Hermes --cli claude --role manager --cwd ~/work/repo --model opus
+dasteam managed attach Hermes            # or: tmux -L dasteam attach -t Hermes
+dasteam managed restart Hermes           # resumes its conversation; --fresh starts a new one
+dasteam managed restore                  # after a host or container restart
+```
+
+With `[managed] enabled = true` in `config.toml`, `dasteam_ctrl up` also runs the host's terminal bridge, and the dashboard shows a **Terminals** section for the team: a card per member with Start, Stop and Restart, a terminal when you open it, and an **Add member** card. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
+
 ## Operating tips
 
 - **Check `dasteam top` before interrupting an agent.** Asking for status wakes a large context. Look for a quiet queue while work is open (a review bottleneck or a hold), high message churn (tighten addressing), a `[down: ...]` member (its CLI stopped on a usage limit, expired login or API failure: continue it in its terminal, or have the manager hand its work on with `msg takeover`), or a `silent` member (no listener, no activity for 25 minutes, no job: check its terminal).
@@ -137,6 +153,7 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | [docs/prediction.md](docs/prediction.md) | Learned history, memory reservation (typical peak, spread, floor, order-statistic bound), the predictor, the model and its trainer |
 | [docs/machines.md](docs/machines.md) | Remote workers, host trees, local mirrors, Lake cache pruning, deployment topologies, shared installs |
 | [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, `[web]` settings, Tailscale access, mail and owner questions |
+| [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the Terminals cards |
 | [docs/github.md](docs/github.md) | Pull request and workflow run watches, the GitHub quota |
 | [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, the `[monitor]` settings |
 | [docs/store.md](docs/store.md) | The SQLite store, its tables, the daemon bridge, artifacts and the top-level settings |

@@ -1,0 +1,691 @@
+"""Managed teams (docs/managed.md): the store's registrations, the first prompt, the CLI command
+lines, join enforcement, and the commands against a real tmux on a private socket."""
+
+from __future__ import annotations
+
+import http.client
+import io
+import json
+import threading
+import os
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from dasteam import ctrl
+from dasteam.adapters.launch import adapter
+from dasteam.adapters.stop_hook import evaluate_stop_hook
+from dasteam.daemon.monitor import TeamMonitor
+from dasteam.cli import run_cli
+from dasteam.config import load_config
+from dasteam.managed.team import DEFAULT_PROMPT, MANAGED_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name
+from dasteam.managed import websocket
+from dasteam.managed.bridge import Bridge, make_server
+from dasteam.managed.tmux import Tmux
+from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
+from http.server import ThreadingHTTPServer
+from dasteam.store.db import LocalStore
+from dasteam.store.client import RemoteStore
+from dasteam.util import Conflict, NotFound, UnknownMethod, UsageError
+from http.server import BaseHTTPRequestHandler
+
+ROOT = Path(__file__).resolve().parents[1]
+HAS_TMUX = shutil.which("tmux") is not None
+
+# A stand-in agent CLI: records its arguments and environment, then idles until it is told to exit.
+FAKE_CLI = """#!/bin/sh
+out="$FAKE_OUT/$(basename "$0")-${DASTEAM_MANAGED##*/}"
+{ printf '%s\\n' "$@"; } > "$out.argv.tmp" && mv "$out.argv.tmp" "$out.argv"
+env > "$out.env"
+echo "ready-$(basename "$0")"  # one word: tmux may redraw spaces as cursor moves
+trap 'echo bye; exit 0' HUP
+while :; do sleep 1; done
+"""
+
+
+class Home:
+    """A temporary dasteam home with a private tmux socket directory and fake CLIs."""
+
+    def __init__(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        self.home = base / "home"
+        self.home.mkdir()
+        self.tmuxdir = base / "t"
+        self.tmuxdir.mkdir()
+        self.bin = base / "bin"
+        self.bin.mkdir()
+        self.out = base / "out"
+        self.out.mkdir()
+        self.work = base / "work"
+        self.work.mkdir()
+        for cli in ("claude", "codex"):
+            p = self.bin / cli
+            p.write_text(FAKE_CLI)
+            p.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("DASTEAM_", "TMUX", "CLAUDE", "CODEX"))}
+        env.update(TMUX_TMPDIR=str(self.tmuxdir), HOME=str(base), XDG_CONFIG_HOME=str(base / "config"),
+                   PATH=f"{self.bin}:{env.get('PATH', '/usr/bin:/bin')}", FAKE_OUT=str(self.out),
+                   DASTEAM_ALLOW_UNSAFE_FS="1", PYTHONPATH=str(ROOT / "src"))
+        self.env = env
+        self.config = load_config(home=self.home, allow_unsafe_fs=True)
+        self.store = LocalStore(self.config)
+        self.tmux = Tmux(env=env)
+
+    def managed(self, host: str = "h1", env: dict[str, str] | None = None) -> Managed:
+        return Managed(self.store, self.config, tmux=self.tmux, host=host, env=env or self.env, grace_s=5.0,
+                       poll_s=0.05)
+
+    def wait_file(self, path: Path, timeout: float = 15.0) -> str:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if path.exists():
+                return path.read_text()
+            time.sleep(0.05)
+        raise AssertionError(f"{path.name} did not appear; panes: {self.tmux.panes()}")
+
+    def close(self) -> None:
+        self.tmux.kill_server()
+        self.store.close()
+        self.tmp.cleanup()
+
+
+class TestStore(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = LocalStore(load_config(home=Path(self.tmp.name), allow_unsafe_fs=True))
+        for t in ("alpha", "beta"):
+            self.store.create_topic(t)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self.tmp.cleanup()
+
+    def test_one_team_per_host_and_one_host_per_topic(self) -> None:
+        self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
+        with self.assertRaisesRegex(Conflict, "h1 already has a managed team: alpha"):
+            self.store.create_managed_team(host="h1", topic="beta", socket="dasteam", bridge_token="t")
+        with self.assertRaisesRegex(Conflict, "alpha is already managed on h1"):
+            self.store.create_managed_team(host="h2", topic="Alpha", socket="dasteam", bridge_token="t")
+        with self.assertRaisesRegex(NotFound, "no topic 'gamma'"):
+            self.store.create_managed_team(host="h2", topic="gamma", socket="dasteam", bridge_token="t")
+        self.assertEqual(self.store.managed_team(topic="ALPHA")["host"], "h1")
+        self.assertIsNone(self.store.managed_team(host="h2"))
+
+    def test_members_unique_without_case_and_root_only(self) -> None:
+        self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
+        m = self.store.add_managed_member(topic="alpha", name="Hermes", cli="claude", role="developer", cwd="/w",
+                                          args=["--x", "1"])
+        self.assertEqual((m["name"], m["args"]), ("Hermes", ["--x", "1"]))
+        with self.assertRaisesRegex(Conflict, "Hermes is already a member"):
+            self.store.add_managed_member(topic="alpha", name="hermes", cli="codex", role="developer", cwd="/w")
+        with self.assertRaisesRegex(UsageError, "sub-agent"):
+            self.store.add_managed_member(topic="alpha", name="Hermes.impl", cli="claude", role="developer", cwd="/w")
+        with self.assertRaisesRegex(NotFound, "beta is not a managed team"):
+            self.store.add_managed_member(topic="beta", name="Ares", cli="claude", role="developer", cwd="/w")
+        self.assertEqual(self.store.managed_member(topic="alpha", name="HERMES")["name"], "Hermes")
+        self.store.add_managed_member(topic="alpha", name="Ares", cli="codex", role="manager", cwd="/w")
+        self.assertEqual([x["name"] for x in self.store.list_managed_members(topic="alpha")], ["Hermes", "Ares"])
+        res = self.store.delete_managed_team(host="h1")
+        self.assertEqual(res["members_removed"], 2)
+        self.assertEqual(self.store.list_managed_members(topic="alpha"), [])
+
+
+class TestCliArgs(unittest.TestCase):
+    def test_add_takes_the_cli_arguments_after_the_first_double_dash(self) -> None:
+        from dasteam.managed.cli import split_cli_args
+        add = ["managed", "add", "H", "--cli", "claude"]
+        self.assertEqual(split_cli_args([*add, "--", "--x", "-y", "--", "z"]), (add, ["--x", "-y", "--", "z"]))
+        self.assertEqual(split_cli_args(["--home", "managed", "--json", *add, "--"]), (["--home", "managed", "--json", *add], []))
+        self.assertEqual(split_cli_args(add), (add, None))
+        other = ["mirror", "--env", "PATH", "--", "managed", "add"]
+        self.assertEqual(split_cli_args(other), (other, None))
+        self.assertEqual(split_cli_args(["--url", "u", "managed", "list", "--"]), (["--url", "u", "managed", "list", "--"], None))
+
+
+class TestPromptAndLaunch(unittest.TestCase):
+    def test_template_fills_only_its_placeholders(self) -> None:
+        values = {"name": "Hermes", "role": "developer", "team": "alpha", "host": "h1", "cwd": "/w"}
+        self.assertEqual(fill_prompt("{name}@{host} in {team} {cwd} as {role}; {other} {\"a\": 1}", values),
+                         "Hermes@h1 in alpha /w as developer; {other} {\"a\": 1}")
+        self.assertIn("msg join --as Hermes --topic alpha --role developer", fill_prompt(DEFAULT_PROMPT, values))
+
+    def test_launch_argv(self) -> None:
+        claude, codex = adapter("claude"), adapter("codex")
+        self.assertEqual(claude.launch_argv("hi", None, model="opus", args=["--x"]), ["claude", "--model", "opus", "--x", "hi"])
+        self.assertEqual(claude.launch_argv("hi", "S1", model="opus"), ["claude", "--resume", "S1", "--model", "opus"])
+        self.assertEqual(codex.launch_argv("hi", None), ["codex", "hi"])
+        self.assertEqual(codex.launch_argv("hi", "T1", model="m"), ["codex", "resume", "--model", "m", "T1"])
+        self.assertEqual(codex.resume_id({"session_id": "S", "thread_id": "T"}), "T")
+        self.assertEqual(claude.resume_id({"session_id": "S", "thread_id": None}), "S")
+        self.assertIsNone(claude.resume_id({"session_id": "local-123"}))
+        for cli in ("agy", "grok"):  # not verified: no adapter
+            with self.assertRaisesRegex(ValueError, "no managed-team adapter"):
+                adapter(cli)
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestManagedTmux(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        self.h.store.create_topic("alpha")
+        self.mg = self.h.managed()
+
+    def add(self, name: str, cli: str = "claude", **kw: Any) -> dict[str, Any]:
+        return self.mg.add(name, cli=cli, role=kw.pop("role", "developer"), cwd=str(self.h.work), **kw)
+
+    def test_create_add_list_attach_remove_destroy(self) -> None:
+        team = self.mg.create("alpha", "You are {name} ({role}) of {team} on {host} in {cwd}.")
+        self.assertTrue(team["server_started"])
+        self.assertTrue(self.h.tmux.running())
+        self.assertEqual(self.h.tmux.run("show", "-wgv", "remain-on-exit").stdout.strip(), "on")
+        with self.assertRaisesRegex(Conflict, "already has a managed team"):
+            self.mg.create("alpha")
+        self.add("Hermes", model="opus", args=["--flag"])
+        self.add("Ares", cli="codex", prompt="Only for Ares")
+        argv = self.h.wait_file(self.h.out / "claude-Hermes.argv").splitlines()
+        self.assertEqual(argv, ["--model", "opus", "--flag", f"You are Hermes (developer) of alpha on h1 in {self.h.work}."])
+        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), ["Only for Ares"])
+        env = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "claude-Hermes.env").splitlines() if "=" in line)
+        self.assertEqual(env[MANAGED_ENV], "alpha/Hermes")
+        self.assertEqual(env["DASTEAM_HOME"], str(self.h.home))
+        self.assertTrue(env["TMUX"].startswith(str(self.h.tmux.socket_path())))
+        # The member's CLI may join its team from its session, and from nowhere else.
+        self.assertIsNone(join_refusal(self.h.store, "hermes", ["alpha"], env))
+        self.assertRegex(join_refusal(self.h.store, "Hermes", ["alpha"], {}) or "",
+                         "alpha is a managed team: its member Hermes joins from its own session")
+        self.assertIsNotNone(join_refusal(self.h.store, "Ares", ["alpha"], env))  # Hermes's session
+        self.assertIsNone(join_refusal(self.h.store, "Hermes", ["other"], {}))
+        with self.assertRaisesRegex(UsageError, "already a member|already has a session"):
+            self.add("hermes")
+        with self.assertRaisesRegex(UsageError, "no such directory"):
+            self.mg.add("Zeus", cli="claude", role="developer", cwd=str(self.h.work / "missing"))
+        with self.assertRaisesRegex(UsageError, "sub-agent"):
+            self.add("Hermes.impl")
+        for cli in ("agy", "grok"):
+            with self.assertRaisesRegex(UsageError, f"{cli} is not yet supported by managed teams "
+                                                    r"\(its launch and resume lines are not verified\)"):
+                self.add("Iris", cli=cli)
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Iris"))
+
+        teams = self.mg.list()
+        self.assertEqual([(m["name"], m["session"]["running"]) for m in teams[0]["members"]],
+                         [("Hermes", True), ("Ares", True)])
+        argv, env = self.mg.attach_argv("HERMES")
+        self.assertEqual(argv[-2:], ["-t", "=Hermes"])
+        self.assertNotIn("TMUX", env)
+
+        # A member who has not retired stays, unless forced.
+        self.h.store.join_session(session_id="S-ares", agent="Ares", topics=["alpha"], cli="codex", host="h1")
+        with self.assertRaisesRegex(UsageError, "Ares has not retired"):
+            self.mg.remove("ares")
+        self.mg.remove("ares", force=True)
+        self.assertNotIn("Ares", self.h.tmux.panes())
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Ares"))
+
+        with self.assertRaisesRegex(UsageError, "1 session\\(s\\) still run: Hermes"):
+            self.mg.destroy()
+        res = self.mg.destroy(force=True)
+        self.assertEqual(res["ended"], ["Hermes"])
+        self.assertFalse(self.h.tmux.running())
+        self.assertIsNone(self.h.store.managed_team(host="h1"))
+
+    def test_cli_commands(self) -> None:
+        def run(*argv: str) -> tuple[int, str]:
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, self.h.env, clear=True), redirect_stdout(out), redirect_stderr(out), \
+                    mock.patch("dasteam.managed.cli.Managed", lambda store, config: Managed(
+                        store, config, tmux=self.h.tmux, host="h1", env=self.h.env)):
+                rc = run_cli(["--home", str(self.h.home), *argv])
+            return rc, out.getvalue()
+
+        rc, out = run("managed", "create", "--team", "alpha")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("alpha is managed on h1", out)
+        rc, out = run("managed", "add", "Hermes", "--cli", "claude", "--role", "developer", "--cwd", str(self.h.work),
+                      "--", "--dangerous", "-x")
+        self.assertEqual(rc, 0, out)
+        argv = self.h.wait_file(self.h.out / "claude-Hermes.argv").splitlines()
+        self.assertEqual(argv[:2], ["--dangerous", "-x"])
+        self.assertIn("Join alpha as Hermes", argv[2])
+        rc, out = run("--json", "managed", "list")
+        self.assertEqual(json.loads(out)[0]["members"][0]["name"], "Hermes")
+        rc, out = run("managed", "list")
+        self.assertIn("Hermes (claude, developer): running", out)
+        rc, out = run("managed", "destroy")
+        self.assertEqual(rc, 64)
+        self.assertIn("still run: Hermes", out)
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestLifecycle(unittest.TestCase):
+    """start, stop, restart and restore, resuming by default; moving a running member."""
+
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        self.h.store.create_topic("alpha")
+        self.mg = self.h.managed()
+        self.mg.create("alpha")
+        self.argv = self.h.out / "claude-Hermes.argv"
+
+    def add(self, **kw: Any) -> dict[str, Any]:
+        return self.mg.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work), **kw)
+
+    def next_argv(self) -> list[str]:
+        return self.h.wait_file(self.argv).splitlines()
+
+    def pane(self) -> Any:
+        return self.h.tmux.panes()["Hermes"]
+
+    def test_stop_start_restart_restore_resume(self) -> None:
+        self.add()
+        self.assertIn("Join alpha as Hermes", self.next_argv()[0])
+        # Its CLI joins and the Stop hook records its conversation.
+        self.h.store.join_session(session_id="CONV-1", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname())
+        self.argv.unlink()
+        self.assertEqual(self.mg.stop("hermes"), {"name": "Hermes", "stopped": True})
+        self.assertTrue(self.pane().dead)
+        self.assertEqual(self.pane().status, 0)  # the fake exits 0 on its exit signal
+        self.assertEqual(self.mg.stop("Hermes")["why"], "not running")
+        self.mg.start("Hermes")
+        self.assertEqual(self.next_argv(), ["--resume", "CONV-1"])
+        with self.assertRaisesRegex(UsageError, "Hermes is running"):
+            self.mg.start("Hermes")
+        self.argv.unlink()
+        self.mg.restart("Hermes", fresh=True)
+        self.assertIn("Join alpha as Hermes", self.next_argv()[0])
+        # A conversation of another host does not resume here.
+        self.h.store.join_session(session_id="CONV-2", agent="Hermes", topics=["alpha"], cli="claude", host="elsewhere")
+        self.h.store.touch_turn(session_id="CONV-2")
+        self.argv.unlink()
+        self.mg.restart("Hermes")
+        self.assertIn("Join alpha as Hermes", self.next_argv()[0])
+        # The server ends (a host restart): restore recreates it and resumes each member.
+        self.h.store.join_session(session_id="CONV-3", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname())
+        self.h.tmux.kill_server()
+        self.argv.unlink()
+        res = self.mg.restore()
+        self.assertTrue(res["server_started"])
+        self.assertEqual(res["members"], [{"name": "Hermes", "action": "created"}])
+        self.assertEqual(self.next_argv(), ["--resume", "CONV-3"])
+        self.assertEqual(self.mg.restore()["members"], [{"name": "Hermes", "action": "running"}])
+
+    def running_member(self, *, host: str | None = None, cli: str = "claude") -> int:
+        """Hermes, running outside any session: a CLI process, its session and its listener."""
+        # Not a child of this process (a CLI started elsewhere), so nothing here has to reap it.
+        out = subprocess.run(["sh", "-c", "(trap 'exit 0' HUP; while :; do sleep 0.1; done) >/dev/null 2>&1 & echo $!"],
+                             capture_output=True, text=True, check=True).stdout
+        pid = int(out.strip())
+        self.addCleanup(lambda: pid_alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.h.store.join_session(session_id="RUN-1", agent="Hermes", topics=["alpha"], cli=cli,
+                                  host=host or socket.gethostname())
+        self.h.store.touch_turn(session_id="RUN-1", cli_pid=pid)
+        return pid
+
+    def test_moving_a_running_member_resumes_it_in_its_session(self) -> None:
+        proc = self.running_member()
+        self.h.store.register_listener(listener_id="L1", agent="Hermes", topics=["alpha"], session_id="RUN-1",
+                                       pid=os.getpid())
+        self.h.store.end_turn(session_id="RUN-1")  # between turns, its listener armed before
+        said: list[str] = []
+        m = self.add(wait_s=5.0, say=said.append)
+        self.assertTrue(m["moved"])
+        self.assertFalse(pid_alive(proc))  # ended by its exit signal
+        self.assertEqual(self.next_argv(), ["--resume", "RUN-1"])
+        self.assertIn("ending its running CLI", " ".join(said))
+
+    def test_moving_waits_for_the_turn_to_end_and_gives_up(self) -> None:
+        proc = self.running_member()
+        self.h.store.end_turn(session_id="RUN-1")
+        # A listener armed after the last turn end belongs to a turn in progress.
+        time.sleep(0.01)
+        self.h.store.register_listener(listener_id="L2", agent="Hermes", topics=["alpha"], session_id="RUN-1",
+                                       pid=os.getpid())
+        with self.assertRaisesRegex(UsageError, r"did not come between turns .* its status: \(none\)"):
+            self.add(wait_s=0.3)
+        self.assertTrue(pid_alive(proc))
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.h.tmux.panes())
+
+    def test_moving_is_refused_from_another_host_or_cli(self) -> None:
+        self.running_member(host="elsewhere")
+        with self.assertRaisesRegex(UsageError, "Hermes runs on elsewhere: a conversation does not move between hosts"):
+            self.add()
+        self.h.store.join_session(session_id="RUN-2", agent="Hermes", topics=["alpha"], cli="codex",
+                                  host=socket.gethostname())
+        self.h.store.touch_turn(session_id="RUN-2", cli_pid=1)
+        with self.assertRaisesRegex(UsageError, "Hermes runs on codex, not claude"):
+            self.add()
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+
+
+class TestStopHookAndMonitor(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = load_config(home=Path(self.tmp.name), allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.addCleanup(self.store.close)
+        self.store.create_topic("alpha")
+        self.store.join_session(session_id="p", agent="Priam", topics=["alpha"], role="manager", status="managing")
+        self.store.join_session(session_id="h", agent="Hermes", topics=["alpha"], cli="claude", status="coding")
+        self.store.declare_free(agent="Hermes", free=0, session_id="h")
+
+    def test_stop_hook_records_the_turn_end_it_lets_happen(self) -> None:
+        # No listener: the hook continues the turn, which has not ended.
+        self.assertIsNotNone(evaluate_stop_hook("claude", {"session_id": "h"}, self.cfg))
+        self.assertIsNone(self.store.get_session(session_id="h")["turn_end_at"])
+        self.store.register_listener(listener_id="l", agent="Hermes", topics=["alpha"], session_id="h", pid=os.getpid())
+        with mock.patch("dasteam.adapters.stop_hook.cli_process", return_value=4242):
+            self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h"}, self.cfg))
+        sess = self.store.get_session(session_id="h")
+        self.assertIsNotNone(sess["turn_end_at"])
+        self.assertEqual(sess["cli_pid"], 4242)
+
+    def test_monitor_alerts_managers_on_an_exited_session(self) -> None:
+        self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
+        self.store.add_managed_member(topic="alpha", name="Hermes", cli="claude", role="developer", cwd="/w")
+        self.store.add_managed_member(topic="alpha", name="Ares", cli="claude", role="developer", cwd="/w")
+
+        def publish(running: bool) -> None:
+            pane = {"running": running, "exit_status": None if running else 1}
+            self.store.report_service(name=state_name("h1"), fresh_s=30,
+                                      data={"host": "h1", "server": True, "sessions": {"Hermes": pane, "Ares": pane}})
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_"))}
+        with mock.patch.dict(os.environ, env, clear=True):
+            mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
+                              task_stuck_s=0, stall_s=0, subagent_idle_s=0, github=None)
+            publish(False)
+            mon.check_once()
+            alerts = [a for a in self.store.list_alerts() if a["kind"] == "managed_session_exited"]
+            # Ares never joined (or retired): its ended CLI is expected.
+            self.assertEqual([a["agent"] for a in alerts], ["hermes"])
+            self.assertIn("exited (status 1)", alerts[0]["detail"])
+            mail = self.store.check_inbox(agent="Priam", topics=["alpha"], mode="manager")
+            self.assertTrue(any("managed_session_exited" in (m.get("subject") or "") for m in mail["messages"]))
+            publish(True)
+            mon.check_once()
+            self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "managed_session_exited"], [])
+
+
+def http_json(url: str, method: str, path: str, body: Any = None, token: str | None = None) -> tuple[int, Any]:
+    host, port = url.removeprefix("http://").rsplit(":", 1)
+    conn = http.client.HTTPConnection(host, int(port), timeout=30)
+    try:
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        conn.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read() or b"null")
+    finally:
+        conn.close()
+
+
+def read_until(ws: websocket.WebSocket, needle: bytes, timeout: float = 15.0) -> bytes:
+    """Terminal output from `ws` until it shows `needle`."""
+    seen = b""
+    deadline = time.monotonic() + timeout
+    while needle not in seen:
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{needle!r} not shown; got {seen[-400:]!r}")
+        m = ws.recv()
+        if m is None:
+            raise AssertionError(f"closed before {needle!r}; got {seen[-400:]!r}")
+        seen += m[1]
+    return seen
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestBridge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        self.h.store.create_topic("alpha")
+        self.mg = self.h.managed()
+        self.team = self.mg.create("alpha")
+        self.mg.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work))
+        self.h.wait_file(self.h.out / "claude-Hermes.argv")
+        self.bridge = Bridge(self.h.store, self.h.config, managed=self.mg, interval_s=0.2)
+        self.server = make_server(self.bridge, "127.0.0.1:0")
+        t = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t.start()
+
+        def stop() -> None:
+            self.server.shutdown()
+            self.server.server_close()
+            t.join(5)
+        self.addCleanup(stop)
+        self.url = self.bridge.url or ""
+        self.token = self.team["bridge_token"]
+
+    def test_url_token_state_and_controls(self) -> None:
+        self.assertEqual(self.h.store.managed_team(host="h1")["bridge_url"], self.url)
+        self.assertEqual(http_json(self.url, "GET", "/state")[0], 403)
+        self.assertEqual(http_json(self.url, "GET", "/state", token="wrong")[0], 403)
+        code, state = http_json(self.url, "GET", "/state", token=self.token)
+        self.assertEqual((code, state["sessions"]["Hermes"]["running"]), (200, True))
+        self.bridge.publish()
+        published = self.h.store.current_services(prefix="managed:h1:state")
+        self.assertTrue(published[0]["sessions"]["Hermes"]["running"])
+        self.assertEqual(self.mg.list()[0]["members"][0]["session"]["running"], True)
+
+        code, res = http_json(self.url, "POST", "/control/hermes", {"action": "stop"}, token=self.token)
+        self.assertEqual((code, res["stopped"]), (200, True))
+        self.assertTrue(self.h.tmux.panes()["Hermes"].dead)
+        (self.h.out / "claude-Hermes.argv").unlink()
+        code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "start", "fresh": True}, token=self.token)
+        self.assertEqual(code, 200, res)
+        self.assertIn("Join alpha as Hermes", self.h.wait_file(self.h.out / "claude-Hermes.argv"))
+        code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "start"}, token=self.token)
+        self.assertEqual((code, res["error"]), (400, "Hermes is running (pid %d)" % self.h.tmux.panes()["Hermes"].pid))
+        code, res = http_json(self.url, "POST", "/control/Nobody", {"action": "start"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("Nobody is not a member", res["error"])
+
+        code, res = http_json(self.url, "POST", "/add", {"name": "Ares", "cli": "codex", "role": "developer",
+                                                         "cwd": str(self.h.work), "prompt": "Hi Ares"}, token=self.token)
+        self.assertEqual((code, res["name"]), (200, "Ares"), res)
+        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hi Ares")
+        code, res = http_json(self.url, "POST", "/add", {"name": "ares", "cli": "codex", "role": "developer",
+                                                         "cwd": "/nonexistent"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("no such directory", res["error"])
+
+        # The bridge never starts the server.
+        self.h.tmux.kill_server()
+        code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "start"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("does not run", res["error"])
+        self.assertFalse(self.h.tmux.running())
+
+    def test_attach_relays_bytes_and_resizes_and_detaches_only(self) -> None:
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, "/attach/Hermes")
+        self.assertEqual(cm.exception.status, 403)
+        ws = websocket.connect(self.url, "/attach/hermes?cols=100&rows=30",
+                               headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            read_until(ws, b"ready-claude")
+            self.assertEqual(self.h.tmux.panes()["Hermes"].attached, 1)
+            ws.send_text(json.dumps({"resize": [120, 40]}))
+            deadline = time.monotonic() + 10
+            # The client takes the terminal's size; the window is a line shorter (tmux's status line).
+            while self.h.tmux.run("list-clients", "-F", "#{client_width}x#{client_height}").stdout.strip() != "120x40":
+                self.assertLess(time.monotonic(), deadline, "the window was not resized")
+                time.sleep(0.05)
+            ws.send_binary(b"x")  # keys reach the pane (the fake ignores them)
+        finally:
+            ws.close()
+            ws.release()
+        deadline = time.monotonic() + 10
+        while self.h.tmux.panes()["Hermes"].attached:
+            self.assertLess(time.monotonic(), deadline, "the client did not detach")
+            time.sleep(0.05)
+        self.assertFalse(self.h.tmux.panes()["Hermes"].dead)  # the member runs on
+
+
+class TestCtrlEntry(unittest.TestCase):
+    def test_bridge_runs_only_where_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            c = ctrl.Ctrl(cfg, "default")
+            self.assertFalse(c.bridges_here())
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(c.up("managed"), 1)
+            self.assertIn("[managed]", err.getvalue())
+            (home / "config.toml").write_text('[managed]\nenabled = true\nlisten = "127.0.0.1:0"\n')
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            c = ctrl.Ctrl(cfg, "default")
+            self.assertTrue(c.bridges_here())
+            self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
+            self.assertEqual(c.lock_path("managed").name, f"managed-{cfg.queue_local_name}.lock")
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestDashboardRelay(unittest.TestCase):
+    """The page talks to its dashboard only, which relays terminals and controls to the bridge."""
+
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        self.h.store.create_topic("alpha")
+        self.mg = self.h.managed()
+        self.mg.create("alpha", "Hello {name}")
+        self.mg.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work))
+        self.h.wait_file(self.h.out / "claude-Hermes.argv")
+        self.bridge = Bridge(self.h.store, self.h.config, managed=self.mg)
+        self.servers = [make_server(self.bridge, "127.0.0.1:0")]
+        self.dash = Dashboard(self.h.store, self.h.config)
+        self.servers.append(ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.dash, frozenset(LOCAL_HOSTS))))
+        for srv in self.servers:
+            srv.daemon_threads = True
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            self.addCleanup(lambda srv=srv, t=t: (srv.shutdown(), srv.server_close(), t.join(5)))
+        self.url = f"http://127.0.0.1:{self.servers[1].server_address[1]}"
+        self.origin = {"Origin": self.url}
+
+    def test_static_snapshot_terminal_and_controls(self) -> None:
+        host, port = self.url.removeprefix("http://").split(":")
+        conn = http.client.HTTPConnection(host, int(port), timeout=10)
+        conn.request("GET", "/static/xterm.js")
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, resp.getheader("Content-Type")), (200, "text/javascript; charset=utf-8"))
+        self.assertGreater(len(resp.read()), 100000)
+        conn.close()
+
+        self.bridge.publish()
+        teams = self.dash.managed_teams()
+        self.assertEqual((teams[0]["topic"], teams[0]["prompt_template"]), ("alpha", "Hello {name}"))
+        self.assertTrue(teams[0]["members"][0]["session"]["running"])
+
+        path = f"/term/alpha/Hermes?token={self.dash.token}&cols=90&rows=20"
+        with self.assertRaises(websocket.WebSocketError) as cm:  # no Origin: refused
+            websocket.connect(self.url, path)
+        self.assertEqual(cm.exception.status, 403)
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, path, headers={"Origin": "http://evil.example"})
+        self.assertEqual(cm.exception.status, 403)
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, "/term/alpha/Hermes?token=stale", headers=self.origin)
+        self.assertEqual(cm.exception.status, 403)
+        ws = websocket.connect(self.url, path, headers=self.origin)
+        try:
+            read_until(ws, b"ready-claude")
+        finally:
+            ws.close()
+            ws.release()
+
+        def post(path: str, body: Any, token: str | None) -> tuple[int, Any]:
+            c = http.client.HTTPConnection(host, int(port), timeout=30)
+            try:
+                hdrs = {"Content-Type": "application/json", **self.origin}
+                if token:
+                    hdrs["X-Dasteam-Token"] = token
+                c.request("POST", path, body=json.dumps(body).encode(), headers=hdrs)
+                r = c.getresponse()
+                return r.status, json.loads(r.read())
+            finally:
+                c.close()
+
+        self.assertEqual(post("/term/alpha/Hermes/control", {"action": "stop"}, None)[0], 403)
+        code, res = post("/term/alpha/Hermes/control", {"action": "stop"}, self.dash.token)
+        self.assertEqual((code, res.get("stopped")), (200, True), res)
+        self.assertTrue(self.h.tmux.panes()["Hermes"].dead)
+        code, res = post("/term/alpha/Hermes/control", {"action": "explode"}, self.dash.token)
+        self.assertEqual(code, 400)
+        code, res = post("/term/alpha/add", {"name": "Ares", "cli": "codex", "role": "developer", "cwd": str(self.h.work)},
+                         self.dash.token)
+        self.assertEqual((code, res.get("name")), (200, "Ares"), res)
+        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hello Ares")
+        code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
+        self.assertEqual(code, 404)
+
+
+class TestOlderDaemon(unittest.TestCase):
+    """A store daemon older than its clients (not yet restarted after an update)."""
+
+    def test_remote_store_names_an_unknown_method_of_old_and_new_daemons(self) -> None:
+        answers = [{"error": "method not allowed: managed_team"},  # daemons before 2026-12-14
+                   {"error": "method not allowed: managed_team (this daemon has no such method)", "error_type": "usage"}]
+
+        class Old(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.dumps(answers.pop(0)).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Old)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                url = f"http://127.0.0.1:{srv.server_address[1]}"
+                rs = RemoteStore(load_config(home=Path(d), allow_unsafe_fs=True), url)
+                for _ in range(2):
+                    with self.assertRaisesRegex(UnknownMethod, "method not allowed: managed_team"):
+                        rs.managed_team(topic="alpha")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(5)
+
+    def test_dashboard_snapshot_without_managed_teams(self) -> None:
+        class Stub:
+            def __getattr__(self, name: str) -> Any:
+                if "managed" in name:
+                    def missing(**kw: Any) -> Any:
+                        raise UnknownMethod(f"method not allowed: {name}")
+                    return missing
+                raise AttributeError(name)
+
+        with tempfile.TemporaryDirectory() as d:
+            dash = Dashboard(Stub(), load_config(home=Path(d), allow_unsafe_fs=True))  # type: ignore[arg-type]
+            self.assertEqual(dash.managed_teams(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

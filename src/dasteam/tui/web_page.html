@@ -640,6 +640,30 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #jobmenu button { padding: 10px 14px; }
   #jobmenu .jmacts button { padding: 10px 16px; }
 }
+/* Terminals of a managed team (docs/managed.md): a card per member; an open card holds a terminal. */
+#sec-terminals { margin-bottom: 12px; }
+.tcards { display: flex; flex-direction: column; }
+.tcard { border-top: 1px solid var(--line); }
+.tcard:first-child { border-top: 0; }
+.thead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 7px 12px; cursor: pointer; }
+.thead:hover { background: var(--hover); }
+.thead .tname { min-width: 6em; }
+.thead .tsess.running { color: var(--green); } .thead .tsess.exited { color: var(--red); } .thead .tsess.none { color: var(--faint); }
+.tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
+.tbtns button, .taddform button { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
+  padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
+.tbtns button.armed { border-color: var(--red); color: var(--red); }
+.tbtns button:disabled { opacity: .5; cursor: default; }
+.tbtns label { font-size: 12px; color: var(--muted); }
+.tnote { padding: 0 12px 6px; font-size: 12px; color: var(--muted); }
+.tnote.bad { color: var(--red); }
+.tbody { padding: 0 12px 10px; }
+.tterm { height: 420px; background: #000; border-radius: 6px; padding: 4px; box-sizing: border-box; }
+.taddform { display: grid; grid-template-columns: max-content 1fr; gap: 6px 10px; padding: 8px 12px 10px; align-items: center; }
+.taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
+  background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 6px; min-width: 0; }
+.taddform textarea { min-height: 4.5em; resize: vertical; }
+.taddform .tactions { grid-column: 2; display: flex; gap: 8px; align-items: center; }
 </style>
 </head>
 <body>
@@ -683,6 +707,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 <!-- Areas; `[web] layout` in config.toml places the sections in them (hidden: left out). -->
 <div class="layout">
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
+<section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span></h2><div id="terminals"></div></section>
 <div class="toprow col" id="area-top" hidden></div>
 <main>
   <div class="col" id="area-left">
@@ -2175,6 +2200,177 @@ document.getElementById("qbtn").addEventListener("click", () => setQuestionsOpen
 document.getElementById("qmodalclose").addEventListener("click", () => setQuestionsOpen(false));
 document.getElementById("qmodal").addEventListener("click", e => { if (e.target.id === "qmodal") setQuestionsOpen(false); });
 
+
+// Terminals of a managed team (docs/managed.md): a card per root member, in roster order, and an Add
+// member card. A collapsed card holds no connection; opening it attaches a terminal through this
+// server (`term/<team>/<NAME>`), which relays to the bridge on the team's host; collapsing detaches.
+// Cards persist across snapshots (an open terminal must survive a refresh); only their texts change.
+const term = { topic: null, cards: new Map(), add: null, xterm: null };
+function loadScript(src) {
+  return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
+}
+function loadXterm() {
+  if (!term.xterm) {
+    const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "static/xterm.css"; document.head.append(css);
+    term.xterm = loadScript("static/xterm.js").then(() => loadScript("static/addon-fit.js"));
+  }
+  return term.xterm;
+}
+function termUrl(topic, name, cols, rows) {
+  const u = new URL(`term/${encodeURIComponent(topic)}/${encodeURIComponent(name)}`, location.href);
+  u.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+  u.search = new URLSearchParams({ token: snap.token, cols, rows }).toString();
+  return u.toString();
+}
+function sessionText(m) {
+  if (!m.state_known) return ["host offline", "none"];
+  const x = m.session;
+  if (!x) return ["no session", "none"];
+  return x.running ? ["running", "running"] : [`exited (${x.exit_status})`, "exited"];
+}
+function memberState(s, name) {
+  const r = (s.roster || []).find(r => !r.parent && r.agent_key === name.toLowerCase());
+  return r ? r.state : "not joined";
+}
+function termNote(c, text, bad) { c.note.textContent = text || ""; c.note.className = "tnote" + (bad ? " bad" : ""); }
+async function termPost(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
+                                body: JSON.stringify(body) });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(res.error || r.statusText);
+  return res;
+}
+async function termControl(c, action) {
+  if (c.busy) return;
+  const b = c.buttons[action];
+  if (action !== "start" && !b.classList.contains("armed")) {  // Stop and Restart ask once more in the card
+    b.classList.add("armed"); b.textContent = `confirm ${action}`;
+    setTimeout(() => { b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1); }, 5000);
+    return;
+  }
+  b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1);
+  c.busy = true; for (const x of Object.values(c.buttons)) x.disabled = true;
+  termNote(c, `${action}…`);
+  try {
+    const res = await termPost(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/control`,
+                               { action, fresh: action !== "stop" && c.fresh.checked });
+    termNote(c, action === "stop" ? (res.stopped ? "stopped" : res.why || "") : `started (${c.fresh.checked ? "fresh" : "resuming"})`);
+  } catch (e) { termNote(c, String(e.message || e), true); }
+  c.busy = false; for (const x of Object.values(c.buttons)) x.disabled = false;
+}
+function termCard(topic, name) {
+  const c = { topic, name, open: false, ws: null, xt: null, fit: null, busy: false };
+  const stop = ev => ev.stopPropagation();
+  c.fields = { name: el("b", { class: "tname", text: name }), cli: el("span", { class: "cli" }), msg: el("span", { class: "muted" }),
+               sess: el("span", { class: "tsess" }), act: el("span", { class: "num faint" }) };
+  c.buttons = {};
+  for (const a of ["start", "stop", "restart"])
+    c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), onclick: ev => { stop(ev); termControl(c, a); } });
+  c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
+  const btns = el("span", { class: "tbtns", onclick: stop }, c.buttons.start, c.buttons.stop, c.buttons.restart,
+                  el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh"));
+  c.head = el("div", { class: "thead", role: "button", "aria-expanded": "false", onclick: () => termToggle(c) },
+              c.fields.name, c.fields.cli, c.fields.msg, c.fields.sess, c.fields.act, btns);
+  c.note = el("div", { class: "tnote" });
+  c.host = el("div", { class: "tterm" });
+  c.body = el("div", { class: "tbody", hidden: "" }, c.host);
+  c.box = el("div", { class: "tcard" }, c.head, c.note, c.body);
+  return c;
+}
+async function termToggle(c) {
+  if (c.open) return termClose(c);
+  c.open = true; c.body.hidden = false; c.head.setAttribute("aria-expanded", "true");
+  let noted = false; try { noted = !!localStorage.getItem("dasteam-term-keys"); localStorage.setItem("dasteam-term-keys", "1"); } catch (e) {}
+  termNote(c, noted ? "" : "Keys go to this terminal while it has the focus; the browser keeps a few (Ctrl/Cmd-W, Ctrl-T).");
+  try { await loadXterm(); } catch (e) { termNote(c, String(e.message || e), true); return; }
+  if (!c.open) return;
+  c.xt = new Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, fontFamily: getComputedStyle(document.body).getPropertyValue("--mono") });
+  c.fit = new FitAddon.FitAddon(); c.xt.loadAddon(c.fit); c.xt.open(c.host); c.fit.fit();
+  const ws = new WebSocket(termUrl(c.topic, c.name, c.xt.cols, c.xt.rows));
+  ws.binaryType = "arraybuffer"; c.ws = ws;
+  const enc = new TextEncoder();
+  ws.onmessage = e => { if (c.xt) c.xt.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data)); };
+  ws.onclose = () => { if (c.ws === ws) { c.ws = null; if (c.open) termNote(c, "detached: collapse and open the card to attach again"); } };
+  c.xt.onData(d => { if (ws.readyState === 1) ws.send(enc.encode(d)); });
+  c.xt.onBinary(d => { if (ws.readyState === 1) ws.send(Uint8Array.from(d, ch => ch.charCodeAt(0))); });
+  c.xt.onResize(({ cols, rows }) => { if (ws.readyState === 1) ws.send(JSON.stringify({ resize: [cols, rows] })); });
+  c.resize = new ResizeObserver(() => { if (c.fit) c.fit.fit(); }); c.resize.observe(c.host);
+  c.xt.focus();
+}
+function termClose(c) {
+  c.open = false; c.body.hidden = true; c.head.setAttribute("aria-expanded", "false");
+  if (c.ws) { const ws = c.ws; c.ws = null; ws.close(); }
+  if (c.resize) { c.resize.disconnect(); c.resize = null; }
+  if (c.xt) { c.xt.dispose(); c.xt = c.fit = null; }
+  c.host.replaceChildren();
+}
+function addCard(team) {
+  const f = {};
+  const input = (name, attrs) => (f[name] = el("input", { name, ...attrs }));
+  f.cli = el("select", { name: "cli" }, ["claude", "codex"].map(x => el("option", { value: x, text: x })));
+  f.prompt = el("textarea", { name: "prompt" });
+  f.prompt.value = team.prompt_template || "";
+  const a = { team, f, template: team.prompt_template || "" };
+  a.note = el("span", { class: "muted" });
+  a.button = el("button", { type: "submit", text: "Add member" });
+  const row = (label, field) => [el("label", { text: label }), field];
+  a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } },
+    row("name", input("name", { required: "", pattern: "[A-Za-z0-9][A-Za-z0-9_-]*" })), row("CLI", f.cli),
+    row("role", input("role", { value: "developer", required: "" })),
+    row("working directory", input("cwd", { required: "", placeholder: `absolute, on ${team.host}` })),
+    row("model", input("model", { placeholder: "the CLI's default" })),
+    row("first prompt", f.prompt), row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
+    el("div", { class: "tactions" }, a.button, a.note));
+  a.box = el("div", { class: "tcard" }, el("div", { class: "thead", onclick: () => { a.form.hidden = !a.form.hidden; } },
+    el("b", { text: "Add member" }), el("span", { class: "faint", text: `runs \`dasteam managed add\` on ${team.host}` })), a.form);
+  a.form.hidden = true;
+  return a;
+}
+async function submitAdd(a) {
+  const f = a.f, prompt = f.prompt.value.trim();
+  const body = { name: f.name.value.trim(), cli: f.cli.value, role: f.role.value.trim(), cwd: f.cwd.value.trim(),
+                 model: f.model.value.trim() || null, args: f.args.value.split(/\s+/).filter(Boolean),
+                 // the template unchanged: the team's own, filled in on the host
+                 prompt: prompt && prompt !== a.template.trim() ? prompt : null };
+  a.button.disabled = true; a.note.className = "muted"; a.note.textContent = "adding… (moving a running member waits for its turn to end)";
+  try {
+    const res = await termPost(`term/${encodeURIComponent(a.team.topic)}/add`, body);
+    a.note.textContent = `${res.moved ? "moved" : "added"} ${res.name}`;
+    f.name.value = ""; f.model.value = ""; f.args.value = "";
+  } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
+  a.button.disabled = false;
+}
+function renderTerminals(s) {
+  const sec = document.getElementById("sec-terminals");
+  const team = ui.topic && (s.managed || []).find(t => t.topic === ui.topic);
+  if (!team || !s.token || term.topic !== (team && team.topic)) {
+    for (const c of term.cards.values()) termClose(c);
+    term.cards.clear(); term.add = null; term.topic = team ? team.topic : null;
+  }
+  sec.hidden = !team || !s.token;
+  if (sec.hidden) return;
+  setText("termcount", String(team.members.length));
+  setText("termhost", `on ${team.host}${team.online ? "" : " (offline)"}`);
+  const seen = new Set();
+  for (const m of team.members) {
+    const key = m.name.toLowerCase();
+    seen.add(key);
+    if (!term.cards.has(key)) term.cards.set(key, termCard(team.topic, m.name));
+    const c = term.cards.get(key), [st, cls] = sessionText(m), f = c.fields;
+    f.cli.textContent = m.cli + (m.model ? "/" + shortModel(m.model) : "");
+    f.msg.textContent = memberState(s, m.name);
+    f.sess.textContent = st; f.sess.className = "tsess " + cls;
+    f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
+    f.act.title = "last activity";
+  }
+  for (const [k, c] of term.cards) if (!seen.has(k)) { termClose(c); term.cards.delete(k); }
+  if (!term.add) term.add = addCard(team);
+  const list = document.getElementById("terminals");
+  const want = [...team.members.map(m => term.cards.get(m.name.toLowerCase()).box), term.add.box];
+  if (want.length !== list.children.length || want.some((b, i) => list.children[i] !== b))
+    list.replaceChildren(el("div", { class: "tcards" }, want));
+  else if (!list.firstChild) list.append(el("div", { class: "tcards" }, want));
+}
 function render() {
   if (!snap) return;
   const s = snap;
@@ -2187,6 +2383,7 @@ function render() {
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
+  renderTerminals(s);
   section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
   section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;

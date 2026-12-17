@@ -11,6 +11,7 @@ read, so another site cannot send mail or clear alerts (CSRF).
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import secrets
@@ -26,11 +27,13 @@ from importlib import resources
 from typing import Any
 
 from ..config import DasteamConfig, load_config
+from ..managed import websocket
+from ..managed.team import MOVE_WAIT_S, Managed
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import Conflict, NotFound, StoreBusy, UsageError, fmt_ts, owner_name, validate_agent
+from ..util import Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, owner_name, validate_agent
 from .snapshot import MachineSeries, collect, parse_pr_links
 
 PING_S = 15.0
@@ -41,6 +44,10 @@ ACTIVE_JOB_STATES = ("queued", "running")  # a job the job menu changes; the oth
 # decision, which needs no architect's approval.
 OWNER_HIGH_REASON = "the owner's decision on the dashboard"
 JOB_ID_MAX = 200  # characters of a job ID the job menu sends
+# The terminal assets the page loads when its first card opens (xterm.js and its fit add-on).
+STATIC = {"xterm.js": "text/javascript; charset=utf-8", "xterm.css": "text/css; charset=utf-8",
+          "addon-fit.js": "text/javascript; charset=utf-8"}
+TERM_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/([A-Za-z0-9][A-Za-z0-9_-]*)")
 SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
 DEFAULT_UI: dict[str, Any] = {
@@ -221,6 +228,7 @@ class Dashboard:
             snap["page"] = page_version()  # an open page reloads itself when this changes
             snap["token"] = self.token
             snap["can_clear_alerts"] = True
+            snap["managed"] = self.managed_teams()
             sections = {k: json.dumps(v, default=str, separators=(",", ":")).encode() for k, v in snap.items()}
             payload = _join(sections)
             self.error = None
@@ -385,6 +393,50 @@ class Dashboard:
         self.wake.set()
         return {**result, "label": job["label"]}
 
+    def managed_teams(self) -> list[dict[str, Any]]:
+        """The managed teams for the Terminals section: per member its session as its host
+        published it (none: the host is offline), and the team's first-prompt template."""
+        mg = Managed(self.store, self.config)
+        try:
+            teams = mg.list(local=False)
+        except UnknownMethod:  # a store daemon from before managed teams has none
+            return []
+        by_topic = {t["topic"]: t for t in self.store.list_managed_teams()}
+        for t in teams:
+            t["prompt_template"] = (by_topic.get(t["topic"]) or {}).get("prompt_template")
+            for m in t["members"]:
+                m.pop("prompt", None)
+        return teams
+
+    def bridge(self, topic: str) -> tuple[str, str]:
+        """Where the bridge of managed team `topic` listens, and its token."""
+        team = self.store.managed_team(topic=topic)
+        if team is None:
+            raise NotFound(f"{topic} is not a managed team")
+        if not team.get("bridge_url"):
+            raise Conflict(f"the bridge of {topic} on {team['host']} has not started (`dasteam_ctrl up managed` there)")
+        return str(team["bridge_url"]), str(team["bridge_token"])
+
+    def bridge_post(self, topic: str, path: str, body: dict[str, Any], timeout: float) -> tuple[int, Any]:
+        """Relay a control or an add to the team's bridge: its status and answer."""
+        url, token = self.bridge(topic)
+        host, _, port = url.removeprefix("http://").rpartition(":")
+        conn = http.client.HTTPConnection(host.strip("[]"), int(port), timeout=timeout)
+        try:
+            conn.request("POST", path, body=json.dumps(body).encode(),
+                         headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+            resp = conn.getresponse()
+            raw = resp.read()
+        except OSError as e:
+            raise Conflict(f"the bridge of {topic} does not answer: {e}") from e
+        finally:
+            conn.close()
+        self.wake.set()  # show the new session state soon
+        try:
+            return resp.status, json.loads(raw or b"null")
+        except ValueError:
+            return 502, {"error": f"bridge answered {resp.status}"}
+
     def thread(self, msg_id: int) -> list[dict[str, Any]]:
         return [{k: v for k, v in m.items()} for m in self.store.get_thread(msg_id)]
 
@@ -396,6 +448,10 @@ def _join(sections: dict[str, bytes]) -> bytes:
 
 def page() -> bytes:
     return resources.files(__package__).joinpath("web_page.html").read_bytes()
+
+
+def static(name: str) -> bytes:
+    return resources.files(__package__).joinpath("static", name).read_bytes()
 
 
 def page_version() -> str:
@@ -504,13 +560,65 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
         def _json(self, obj: Any, code: int = 200) -> None:
             self._send(code, json.dumps(obj, default=str).encode(), "application/json")
 
+        def _origin_ok(self, *, required: bool) -> bool:
+            """The page sends its own Origin; a request from another site carries that site's.
+            Browsers send one with every WebSocket, which no CORS rule guards: required there."""
+            origin = self.headers.get("Origin")
+            if origin is None:
+                return not required
+            return self._name_ok(re.sub(r"^[a-z]+://", "", origin).split("/", 1)[0])
+
+        def _terminal(self, topic: str, name: str, query: str) -> None:
+            """Relay a card's terminal to the bridge of the team's host (`/attach/<NAME>`)."""
+            params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+            if not self._origin_ok(required=True):
+                self._json({"error": "forbidden origin"}, 403)
+                return
+            if not secrets.compare_digest(params.get("token", ""), dash.token):
+                self._json({"error": "stale page: reload it"}, 403)
+                return
+            try:
+                cols, rows = int(params.get("cols", 80)), int(params.get("rows", 24))
+            except ValueError:
+                cols, rows = 80, 24
+            try:
+                url, token = dash.bridge(topic)
+                upstream = websocket.connect(url, f"/attach/{name}?cols={cols}&rows={rows}",
+                                             headers={"Authorization": f"Bearer {token}"})
+            except (NotFound, Conflict) as e:
+                self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
+                return
+            except websocket.WebSocketError as e:
+                self._json({"error": str(e)}, e.status or 502)
+                return
+            except OSError as e:
+                self._json({"error": f"the bridge of {topic} does not answer: {e}"}, 502)
+                return
+            try:
+                browser = websocket.server_accept(self)
+            except websocket.WebSocketError as e:
+                upstream.close()
+                upstream.release()
+                self._json({"error": str(e)}, e.status or 400)
+                return
+            try:
+                websocket.relay(browser, upstream)
+            finally:
+                upstream.release()
+
         def do_GET(self) -> None:  # noqa: N802 (http.server API)
             if not self._host_ok():
                 self._send(403, b"forbidden host\n", "text/plain")
                 return
-            path = self.path.split("?", 1)[0]
+            path, _, query = self.path.partition("?")
             try:
-                if path in ("/", "/index.html"):
+                if (m := TERM_RE.fullmatch(path)) and websocket.is_upgrade(self.headers):
+                    self.close_connection = True
+                    self._terminal(m.group(1).lower(), m.group(2), query)
+                elif path.startswith("/static/") and path[len("/static/"):] in STATIC:
+                    name = path[len("/static/"):]
+                    self._send(200, static(name), STATIC[name])
+                elif path in ("/", "/index.html"):
                     self._send(200, page(), "text/html; charset=utf-8")
                 elif path == "/manifest.webmanifest":
                     self._send(200, _MANIFEST, "application/manifest+json; charset=utf-8")
@@ -552,8 +660,10 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 self._json({"error": "stale page: reload it"}, 403)
                 return
             path = self.path.split("?", 1)[0]
+            control = re.fullmatch(TERM_RE.pattern + "/control", path)
+            add = re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/add", path)
             if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
-                            "/api/jobs/cancel"):
+                            "/api/jobs/cancel") and not control and not add:
                 self._json({"error": "not found"}, 404)
                 return
             try:
@@ -563,6 +673,19 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 req = json.loads(self.rfile.read(size))
                 if not isinstance(req, dict):
                     raise UsageError("expected a JSON object")
+                if control:
+                    action, fresh = req.get("action"), req.get("fresh", False)
+                    if action not in ("start", "stop", "restart") or not isinstance(fresh, bool):
+                        raise UsageError("action is start, stop or restart, and fresh true or false")
+                    code, res = dash.bridge_post(control.group(1).lower(), f"/control/{control.group(2)}",
+                                                 {"action": action, "fresh": fresh}, timeout=60.0)
+                    self._json(res, code)
+                    return
+                if add:
+                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args") if k in req}
+                    code, res = dash.bridge_post(add.group(1).lower(), "/add", fields, timeout=MOVE_WAIT_S + 60.0)
+                    self._json(res, code)
+                    return
                 if path == "/api/alerts/resolve":
                     alert_id = req.get("id")
                     if type(alert_id) is not int or not 0 < alert_id < 2**63:

@@ -1,0 +1,54 @@
+"""A process's parent and name, on Linux (`/proc`) and macOS (`ps`)."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+# Interpreters a hook command line passes through on its way from the CLI to dasteam.
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish", "env"})
+
+
+def parent_and_name(pid: int) -> tuple[int, str] | None:
+    """`(parent pid, command name)` of process `pid`; None when it is gone or unreadable."""
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        try:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        # `pid (comm) state ppid ...`; comm may hold spaces and parentheses.
+        head, _, rest = stat.rpartition(")")
+        fields = rest.split()
+        if not head or len(fields) < 2:
+            return None
+        return int(fields[1]), head.split("(", 1)[1] if "(" in head else ""
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=", "-o", "comm=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    ppid, _, comm = out.partition(" ")
+    try:
+        return int(ppid), os.path.basename(comm.strip())
+    except ValueError:
+        return None
+
+
+def cli_process(start: int | None = None, *, depth: int = 6) -> int | None:
+    """The agent CLI process that runs this hook: the first ancestor from `start` (default this
+    process's parent) that is not a shell or Python (the hook's launcher)."""
+    pid = start if start is not None else os.getppid()
+    for _ in range(depth):
+        if pid <= 1:
+            return None
+        info = parent_and_name(pid)
+        if info is None:
+            return None
+        ppid, name = info
+        base = name.lower()
+        if base not in SHELLS and not base.startswith("python"):
+            return pid
+        pid = ppid
+    return None

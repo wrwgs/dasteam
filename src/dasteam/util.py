@@ -90,6 +90,11 @@ class Conflict(UsageError):
     (the dashboard answers 409, the daemon too)."""
 
 
+class UnknownMethod(UsageError):
+    """A store daemon (`dasteam daemon`) older than its client has no such method: before a daemon
+    restart after an update, a client's new calls reach code that does not have them."""
+
+
 class ServiceUnavailable(Exception):
     """A service the command relies on is missing or cannot work (exits with EX_UNAVAILABLE=69)."""
 

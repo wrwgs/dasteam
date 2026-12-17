@@ -42,7 +42,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 38
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -322,7 +322,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     down_until      REAL,
     down_at         REAL,
     -- A sub-agent's: the session of its parent that started it.
-    parent_session  TEXT
+    parent_session  TEXT,
+    -- The process of its CLI and when the Stop hook last let a turn of it end (recorded at each
+    -- turn end): `dasteam managed add` moves a running member between turns by them.
+    cli_pid         INTEGER,
+    turn_end_at     REAL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
 
@@ -478,6 +482,38 @@ CREATE TABLE IF NOT EXISTS service_status (
     data_json   TEXT NOT NULL,
     updated_at  REAL NOT NULL,
     fresh_until REAL NOT NULL
+);
+
+-- Managed teams (`dasteam managed`, docs/managed.md): a topic bound to one host, whose tmux server
+-- (socket `socket`) holds one session per root member. At most one per host, and a topic on at
+-- most one host. `prompt_template`: the first prompt of a new member, before its placeholders are
+-- filled in; `bridge_token`: what the host's terminal bridge requires of a connection, and
+-- `bridge_url` where it listens (set by the bridge when it starts). Written only by the
+-- `dasteam managed` commands and the bridge; the live state of the sessions is not stored here.
+CREATE TABLE IF NOT EXISTS managed_teams (
+    host            TEXT PRIMARY KEY,
+    topic           TEXT NOT NULL UNIQUE REFERENCES topics(name),
+    socket          TEXT NOT NULL,
+    prompt_template TEXT,
+    bridge_token    TEXT NOT NULL,
+    bridge_url      TEXT,
+    created_at      REAL NOT NULL
+);
+
+-- The members of a managed team, each a session in its server named after it (case kept, matched
+-- without case). `args`: the CLI's extra arguments (JSON list); `prompt`: this member's own first
+-- prompt, replacing the team's template; `cwd`: where its CLI runs, on the team's host.
+CREATE TABLE IF NOT EXISTS managed_members (
+    topic       TEXT NOT NULL REFERENCES topics(name),
+    name        TEXT NOT NULL COLLATE NOCASE,
+    cli         TEXT NOT NULL,
+    role        TEXT NOT NULL,
+    cwd         TEXT NOT NULL,
+    model       TEXT,
+    args        TEXT NOT NULL DEFAULT '[]',
+    prompt      TEXT,
+    created_at  REAL NOT NULL,
+    PRIMARY KEY (topic, name)
 );
 """
 
@@ -717,7 +753,10 @@ class LocalStore:
         version 33 adds the `owner_questions` table and its index on state (created by the schema
         script); version 34 adds nullable `shard_history.key_workload` for tagged attempts;
         version 35 adds nullable `shard_history.work_done` for reported outcomes; version 36
-        adds private and mapped v1 peak fields without changing older measurements.
+        adds private and mapped v1 peak fields without changing older measurements; version 37
+        adds the `managed_teams` and `managed_members` tables (created by the schema script);
+        version 38 adds `sessions.cli_pid` and `sessions.turn_end_at` (the CLI's process and the
+        last turn end the Stop hook let happen; unknown for older rows).
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -768,6 +807,9 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN down_at REAL")
             if "parent_session" not in scols:  # version 19
                 conn.execute("ALTER TABLE sessions ADD COLUMN parent_session TEXT")
+            if "cli_pid" not in scols:  # version 38
+                conn.execute("ALTER TABLE sessions ADD COLUMN cli_pid INTEGER")
+                conn.execute("ALTER TABLE sessions ADD COLUMN turn_end_at REAL")
             if "slot_limit" not in scols:  # version 24
                 conn.execute("ALTER TABLE sessions ADD COLUMN slot_limit INTEGER")
             if "effort" not in scols:  # version 25
@@ -1790,18 +1832,19 @@ class LocalStore:
 
     def touch_turn(
         self, *, session_id: str | None = None, agent: str | None = None, model: str | None = None,
-        transcript: str | None = None, effort: str | None = None,
+        transcript: str | None = None, effort: str | None = None, cli_pid: int | None = None,
     ) -> None:
         """A turn ended: activity now; `model` is the one the session ran it on and `effort` its
-        reasoning effort, `transcript` the path of its CLI's transcript, when known."""
+        reasoning effort, `transcript` the path of its CLI's transcript, `cli_pid` its CLI's
+        process, when known."""
         ts = now_ts()
         with self._tx(write=True) as conn:
             if session_id:
                 conn.execute(
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model), "
                     "effort = COALESCE(?, effort), transcript_path = COALESCE(?, transcript_path), "
-                    "wait_deliveries = 0 WHERE session_id = ?",
-                    (ts, ts, model, clean_effort(effort), transcript, session_id),
+                    "cli_pid = COALESCE(?, cli_pid), wait_deliveries = 0 WHERE session_id = ?",
+                    (ts, ts, model, clean_effort(effort), transcript, cli_pid, session_id),
                 )
             elif agent:
                 agent_key, _ = validate_agent(agent)
@@ -1809,6 +1852,27 @@ class LocalStore:
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
                     (ts, ts, agent_key),
                 )
+
+    def end_turn(self, *, session_id: str) -> None:
+        """The Stop hook let a turn of the session end (it did not continue it): the member is
+        between turns until its next one starts."""
+        with self._tx(write=True) as conn:
+            conn.execute("UPDATE sessions SET turn_end_at = ? WHERE session_id = ?", (now_ts(), session_id))
+
+    def cli_session(self, *, agent: str, cli: str) -> dict[str, Any] | None:
+        """The newest top-level session of `agent` on CLI `cli`, in any state: the conversation a
+        managed member's CLI resumes (`dasteam managed start`), with its process and host."""
+        agent_key, _ = validate_agent(agent)
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE agent = ? AND cli = ? AND parent_agent IS NULL "
+                "ORDER BY last_turn_at DESC LIMIT 1", (agent_key, cli),
+            ).fetchone()
+            if row is None:
+                return None
+            d = dict(row)
+            d["topics"] = json.loads(d["topics_json"] or "[]")
+            return d
 
     def route_recipients(self, *, topic: str, agents: list[str], managers: bool = False) -> dict[str, Any]:
         """Who receives mail for `agents` in team `topic` now (`managers`: also the team's managers).
@@ -4911,6 +4975,136 @@ class LocalStore:
                 {"key": r["key"], "value": json.loads(r["value_json"]), "updated_at": float(r["updated_at"])}
                 for r in rows
             ]
+
+    # ------------------------------------------------------------------
+    # Managed teams (docs/managed.md): written only by `dasteam managed` and its bridge
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _managed_team_dict(row: Any) -> dict[str, Any] | None:
+        return dict(row) if row is not None else None
+
+    @staticmethod
+    def _managed_member_dict(row: Any) -> dict[str, Any]:
+        d = dict(row)
+        d["args"] = json.loads(d.get("args") or "[]")
+        return d
+
+    def create_managed_team(
+        self, *, host: str, topic: str, socket: str, bridge_token: str, prompt_template: str | None = None,
+    ) -> dict[str, Any]:
+        """Bind `topic` to `host` as its managed team. Refused when the host has a managed team or
+        the topic is managed on another host (each named), or the topic does not exist."""
+        host = (host or "").strip()
+        if not host:
+            raise UsageError("a managed team needs a host")
+        slug, _ = validate_topic(topic)
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            if conn.execute("SELECT 1 FROM topics WHERE name = ?", (slug,)).fetchone() is None:
+                raise NotFound(f"no topic {slug!r}; create it first (`msg topic create {slug}`)")
+            here = conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone()
+            if here is not None:
+                raise Conflict(f"{host} already has a managed team: {here['topic']} (one per host)")
+            there = conn.execute("SELECT * FROM managed_teams WHERE topic = ?", (slug,)).fetchone()
+            if there is not None:
+                raise Conflict(f"{slug} is already managed on {there['host']}")
+            conn.execute(
+                "INSERT INTO managed_teams(host, topic, socket, prompt_template, bridge_token, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (host, slug, socket, prompt_template, bridge_token, ts),
+            )
+            return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
+
+    def managed_team(self, *, host: str | None = None, topic: str | None = None) -> dict[str, Any] | None:
+        """The managed team on `host`, or of `topic`; None when there is none."""
+        if (host is None) == (topic is None):
+            raise UsageError("name a host or a topic")
+        with self._tx(write=False) as conn:
+            if host is not None:
+                row = conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM managed_teams WHERE topic = ?", (validate_topic(topic or "")[0],)).fetchone()
+            return self._managed_team_dict(row)
+
+    def list_managed_teams(self) -> list[dict[str, Any]]:
+        with self._tx(write=False) as conn:
+            return [dict(r) for r in conn.execute("SELECT * FROM managed_teams ORDER BY host").fetchall()]
+
+    def update_managed_team(
+        self, *, host: str, prompt_template: str | None = None, bridge_url: str | None = None,
+    ) -> dict[str, Any]:
+        """Replace the team's first-prompt template and/or record where its bridge listens."""
+        with self._tx(write=True) as conn:
+            if conn.execute("SELECT 1 FROM managed_teams WHERE host = ?", (host,)).fetchone() is None:
+                raise NotFound(f"{host} has no managed team")
+            if prompt_template is not None:
+                conn.execute("UPDATE managed_teams SET prompt_template = ? WHERE host = ?", (prompt_template, host))
+            if bridge_url is not None:
+                conn.execute("UPDATE managed_teams SET bridge_url = ? WHERE host = ?", (bridge_url or None, host))
+            return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
+
+    def delete_managed_team(self, *, host: str) -> dict[str, Any]:
+        """Unbind the host's managed team and unregister its members; the topic stays."""
+        with self._tx(write=True) as conn:
+            row = conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone()
+            if row is None:
+                raise NotFound(f"{host} has no managed team")
+            n = conn.execute("DELETE FROM managed_members WHERE topic = ?", (row["topic"],)).rowcount
+            conn.execute("DELETE FROM managed_teams WHERE host = ?", (host,))
+            return {**dict(row), "members_removed": n}
+
+    def add_managed_member(
+        self, *, topic: str, name: str, cli: str, role: str, cwd: str, model: str | None = None,
+        args: list[str] | None = None, prompt: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a root member of a managed team. Its name is a session name, so it is a root
+        member's (no `.`), unique in the team without case."""
+        slug, _ = validate_topic(topic)
+        _, disp = validate_agent(name)
+        if "." in disp:
+            raise UsageError(f"{disp} is a sub-agent: sub-agents live in their parent's session and get none")
+        if role not in VALID_ROLES:
+            raise UsageError(f"invalid role {role!r} (expected {'|'.join(VALID_ROLES)})")
+        if not isinstance(args, (list, type(None))) or not all(isinstance(a, str) for a in args or []):
+            raise UsageError("args is a list of strings")
+        ts = now_ts()
+        with self._tx(write=True) as conn:
+            if conn.execute("SELECT 1 FROM managed_teams WHERE topic = ?", (slug,)).fetchone() is None:
+                raise NotFound(f"{slug} is not a managed team")
+            old = conn.execute("SELECT name FROM managed_members WHERE topic = ? AND name = ?", (slug, disp)).fetchone()
+            if old is not None:
+                raise Conflict(f"{old['name']} is already a member of managed team {slug}")
+            conn.execute(
+                "INSERT INTO managed_members(topic, name, cli, role, cwd, model, args, prompt, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (slug, disp, cli, role, cwd, model, json.dumps(list(args or [])), prompt, ts),
+            )
+            return self._managed_member_dict(conn.execute(
+                "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, disp)).fetchone())
+
+    def managed_member(self, *, topic: str, name: str) -> dict[str, Any] | None:
+        """The member `name` (any case) of managed team `topic`; None when it has none."""
+        with self._tx(write=False) as conn:
+            row = conn.execute("SELECT * FROM managed_members WHERE topic = ? AND name = ?",
+                               (validate_topic(topic)[0], (name or "").strip())).fetchone()
+            return self._managed_member_dict(row) if row is not None else None
+
+    def list_managed_members(self, *, topic: str) -> list[dict[str, Any]]:
+        """The members of managed team `topic`, in the order they were added (the roster order)."""
+        with self._tx(write=False) as conn:
+            rows = conn.execute("SELECT * FROM managed_members WHERE topic = ? ORDER BY created_at, name",
+                                (validate_topic(topic)[0],)).fetchall()
+            return [self._managed_member_dict(r) for r in rows]
+
+    def remove_managed_member(self, *, topic: str, name: str) -> dict[str, Any]:
+        with self._tx(write=True) as conn:
+            slug = validate_topic(topic)[0]
+            row = conn.execute("SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, name)).fetchone()
+            if row is None:
+                raise NotFound(f"{name} is not a member of managed team {slug}")
+            conn.execute("DELETE FROM managed_members WHERE topic = ? AND name = ?", (slug, name))
+            return self._managed_member_dict(row)
 
     # ------------------------------------------------------------------
     # Read-only SQL escape hatch
