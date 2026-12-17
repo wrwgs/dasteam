@@ -139,6 +139,18 @@ class TestStore(unittest.TestCase):
         self.assertEqual(self.store.list_managed_members(topic="alpha"), [])
 
 
+class TestCliArgs(unittest.TestCase):
+    def test_add_takes_the_cli_arguments_after_the_first_double_dash(self) -> None:
+        from dasteam.managed.cli import split_cli_args
+        add = ["managed", "add", "H", "--cli", "claude"]
+        self.assertEqual(split_cli_args([*add, "--", "--x", "-y", "--", "z"]), (add, ["--x", "-y", "--", "z"]))
+        self.assertEqual(split_cli_args(["--home", "managed", "--json", *add, "--"]), (["--home", "managed", "--json", *add], []))
+        self.assertEqual(split_cli_args(add), (add, None))
+        other = ["mirror", "--env", "PATH", "--", "managed", "add"]
+        self.assertEqual(split_cli_args(other), (other, None))
+        self.assertEqual(split_cli_args(["--url", "u", "managed", "list", "--"]), (["--url", "u", "managed", "list", "--"], None))
+
+
 class TestPromptAndLaunch(unittest.TestCase):
     def test_template_fills_only_its_placeholders(self) -> None:
         values = {"name": "Hermes", "role": "developer", "team": "alpha", "host": "h1", "cwd": "/w"}

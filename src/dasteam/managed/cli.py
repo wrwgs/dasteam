@@ -31,7 +31,9 @@ def add_parser(sub: Any) -> None:
     pt_sub.add_parser("show")
     pts = pt_sub.add_parser("set")
     pts.add_argument("file")
-    pa = ms.add_parser("add", help="register a member and start its CLI in its session")
+    pa = ms.add_parser("add", help="register a member and start its CLI in its session",
+                       usage="%(prog)s NAME --cli CLI --role ROLE --cwd DIR [options] [-- ARGS...]",
+                       epilog="ARGS: extra arguments of the CLI, after -- (taken apart before parsing, see split_cli_args)")
     pa.add_argument("name")
     pa.add_argument("--cli", required=True, choices=SUPPORTED_CLIS)
     pa.add_argument("--role", required=True)
@@ -40,7 +42,6 @@ def add_parser(sub: Any) -> None:
     pa.add_argument("--prompt", help="this member's first prompt instead of the team's template")
     pa.add_argument("--wait", type=float, default=MOVE_WAIT_S / 60.0, metavar="MINUTES",
                     help="moving a running member: how long to wait for it to be between turns (default: %(default)g)")
-    pa.add_argument("cli_args", nargs="*", metavar="-- ARGS", help="extra arguments of the CLI, after --")
     for cmd, what in (("start", "start a member's CLI in its session (resuming its conversation)"),
                       ("stop", "ask a member's CLI to exit; its session stays"),
                       ("restart", "stop, then start a member's CLI (resuming its conversation)")):
@@ -64,6 +65,25 @@ def add_parser(sub: Any) -> None:
     prun.add_argument("name")
     prun.add_argument("--team", required=True)
     prun.add_argument("--fresh", action="store_true")
+
+
+# `dasteam`'s options before its command that take a value.
+_VALUE_OPTIONS = ("--home", "--url")
+
+
+def split_cli_args(argv: list[str]) -> tuple[list[str], list[str] | None]:
+    """`dasteam ... managed add ... -- ARGS`: the command line before the first `--`, and ARGS, the
+    CLI's own arguments, which argparse never sees (how it treats `--` before a trailing positional
+    differs between Python versions). For any other command: the command line as it is, and None."""
+    if "--" not in argv:
+        return argv, None
+    head, tail = argv[:argv.index("--")], argv[argv.index("--") + 1:]
+    i = 0
+    while i < len(head) and head[i].startswith("-"):  # `dasteam`'s own options precede its command
+        i += 2 if head[i] in _VALUE_OPTIONS else 1
+    if head[i:i + 2] == ["managed", "add"]:
+        return head, tail
+    return argv, None
 
 
 def _session_text(s: dict[str, Any] | None, known: bool) -> str:

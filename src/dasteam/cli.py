@@ -25,6 +25,7 @@ from .daemon.server import serve_daemon
 from .daemon.watch import run_codex_watcher
 from .managed.cli import add_parser as add_managed_parser
 from .managed.cli import run_managed
+from .managed.cli import split_cli_args as split_managed_cli_args
 from .platform.metrics import HostSampler, recommend_concurrency
 from .queue import cache_prune, mirror
 from .store.client import open_store
@@ -199,7 +200,10 @@ def build_parser() -> StrictMetaParser:
 
 def run_cli(argv: list[str] | None = None) -> int:
     parser = build_parser()
+    argv, cli_args = split_managed_cli_args(list(sys.argv[1:] if argv is None else argv))
     args = parser.parse_args(argv)
+    if args.cmd == "managed" and args.managed_cmd == "add":
+        args.cli_args = cli_args or []
     if args.cmd == "hook":
         # Grok can import Claude's hook files. Let Grok's own dasteam hook handle its turns.
         if args.cli != "grok" and os.environ.get("GROK_HOOK_EVENT"):
