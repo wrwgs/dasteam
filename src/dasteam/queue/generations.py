@@ -14,9 +14,12 @@ worker only: per generation its id, key, state (`ready` | `leased`), job, last u
   worker takes the most recently used ready generation of the job's key, else creates one within
   the limit, evicting the least recently used ready one; with none free the job gets an ordinary
   per-job tree. Later shards of the job use the tree its first shard got.
-- Key: the real path of the checkout, the identity of its `lean-toolchain` declarations and a
-  hash of the effective shard environment without the queue's own per-shard variables
-  (`SHARD_ENV`) and the source-tree variable.
+- Key: the real path of the checkout, the `lean-toolchain` of each build shard's working
+  directory (a job with a build whose directory has none does not qualify), and a hash of the
+  effective shard environment without what the queue injects: its per-shard variables
+  (`SHARD_ENV`), the source-tree variable, and the thread counts the dispatcher sets by default
+  (a value the shard's own `env` declares stays in). The dispatcher sends the build directories
+  and the injected names in the run spec's `persistent_tree`.
 - Source: the job's first shard refreshes the generation in place from the workspace
   (`mirror.ensure_tree(generation=True)`): changed files only, build outputs kept. An interrupted
   refresh is redone by the next lease; a failed one marks the tree, which is evicted at release.
@@ -47,31 +50,32 @@ DIR = ".generations"
 TOOLCHAIN = "lean-toolchain"
 
 
-def lake_source_identity(workspace: str | Path) -> str:
-    """A hash of every `lean-toolchain` declaration of the checkout (its path and content),
-    without the names a host tree excludes; it is the same for a checkout without one."""
-    root = os.path.realpath(workspace)
+def toolchain_identity(workspace: str | Path, packages: list[str]) -> str | None:
+    """A hash of the `lean-toolchain` of each package a build of the job runs in (its working
+    directory, the Lake package root: Lake takes the toolchain of the package it builds), one file
+    each; None when there is none or one of them has none (the job does not qualify)."""
     found: list[tuple[str, str]] = []
-    for dp, dns, fns in os.walk(root):
-        dns[:] = sorted(d for d in dns if d not in mirror.TREE_EXCLUDE)
-        if TOOLCHAIN in fns:
-            p = os.path.join(dp, TOOLCHAIN)
-            with open(p, "rb") as f:
-                found.append((os.path.relpath(p, root), f.read(4096).decode("utf-8", "replace").strip()))
-    return hashlib.sha256(json.dumps(sorted(found)).encode()).hexdigest()
+    for cwd in sorted(set(packages)):
+        try:
+            text = Path(cwd, TOOLCHAIN).read_bytes()[:4096].decode("utf-8", "replace").strip()
+        except FileNotFoundError:
+            return None
+        found.append((os.path.relpath(cwd, workspace), text))
+    return hashlib.sha256(json.dumps(found).encode("utf-8", "surrogateescape")).hexdigest() if found else None
 
 
-def environment_identity(env: dict[str, str]) -> str:
+def environment_identity(env: dict[str, str], queue_env: list[str] | tuple[str, ...] = ()) -> str:
     """A hash of the effective shard environment without the queue's per-shard variables
-    (`SHARD_ENV`) and the source-tree variable."""
-    drop = {*SHARD_ENV, mirror.SOURCE_TREE_ENV}
+    (`SHARD_ENV`), the source-tree variable, and `queue_env`: the variables the dispatcher set by
+    default for this shard (its thread counts), not those the shard's own `env` declares."""
+    drop = {*SHARD_ENV, mirror.SOURCE_TREE_ENV, *queue_env}
     items = sorted((str(k), str(v)) for k, v in env.items() if k not in drop)
     return hashlib.sha256(json.dumps(items).encode("utf-8", "surrogateescape")).hexdigest()
 
 
-def generation_key(workspace: str | Path, env: dict[str, str]) -> str:
+def generation_key(workspace: str | Path, toolchain: str, env: dict[str, str], queue_env: list[str]) -> str:
     """The key a generation is reused under (module docstring, Key)."""
-    parts = [os.path.realpath(workspace), lake_source_identity(workspace), environment_identity(env)]
+    parts = [os.path.realpath(workspace), toolchain, environment_identity(env, queue_env)]
     return hashlib.sha256(json.dumps(parts).encode("utf-8", "surrogateescape")).hexdigest()[:32]
 
 

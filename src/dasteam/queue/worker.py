@@ -468,11 +468,12 @@ class QueueWorker:
     def _job_tree(self, spec: dict[str, Any], job_id: str, workspace: str) -> tuple[str, bool]:
         """The host tree a shard of job `job_id` runs in, and whether it is a generation
         (`generations`, Lease): the job's leased generation, else its ordinary tree once it has
-        one, else for a `persistent_tree` job a generation leased now; with none free the job gets
-        an ordinary tree for good."""
+        one, else for a `persistent_tree` job a generation leased now; with none free, or a build
+        directory without a `lean-toolchain`, the job gets an ordinary tree for good."""
         assert self.host_trees is not None
         ordinary = mirror.job_tree_path(self.host_trees, job_id, workspace)
-        if self.pool is None or not spec.get("persistent_tree"):
+        want = spec.get("persistent_tree")
+        if self.pool is None or not isinstance(want, dict):
             return str(ordinary), False
         held = self.pool.leased_path(job_id)
         if held is not None:
@@ -484,7 +485,11 @@ class QueueWorker:
             # The environment the runner gives the command, before the workspace is mapped
             env = {**without_agent_identity(self._runner_env([str(k) for k in spec.get("unset_env") or []])),
                    **self.shard_env(spec, Path(os.devnull), in_tree=True)}
-            path = self.pool.lease(job_id, generations.generation_key(workspace, env), ordinary.name, time.time())
+            toolchain = generations.toolchain_identity(workspace, [str(p) for p in want.get("packages") or []])
+            if toolchain is not None:
+                key = generations.generation_key(workspace, toolchain, env,
+                                                 [str(v) for v in want.get("queue_env") or []])
+                path = self.pool.lease(job_id, key, ordinary.name, time.time())
         except OSError as e:
             print(f"queue worker {self.name}: no generation for job {job_id}: {e}", file=sys.stderr, flush=True)
         if path is None:

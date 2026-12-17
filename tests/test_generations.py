@@ -85,19 +85,29 @@ class TestRefresh(ht.TempDirCase):
 class TestKey(ht.TempDirCase):
     def test_key_parts(self) -> None:
         ws = self.tmp / "ws"
-        (ws / "pkg" / ".lake").mkdir(parents=True)
-        (ws / "pkg" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
-        lean = generations.lake_source_identity(ws)
-        (ws / "pkg" / ".lake" / "lean-toolchain").write_text("other")  # build outputs do not count
-        self.assertEqual(generations.lake_source_identity(ws), lean)
-        (ws / "pkg" / "lean-toolchain").write_text("leanprover/lean4:v4.37.0\n")
-        self.assertNotEqual(generations.lake_source_identity(ws), lean)
-        env = {"PATH": "/bin", "QUEUE_ID": "j1", "QUEUE_TOKEN": "t1", mirror.SOURCE_TREE_ENV: "f" * 40}
-        same = {**env, "QUEUE_ID": "j2", "QUEUE_TOKEN": "t2", mirror.SOURCE_TREE_ENV: "e" * 40}
-        self.assertEqual(generations.environment_identity(env), generations.environment_identity(same))
+        (ws / "a").mkdir(parents=True)
+        (ws / "b").mkdir()
+        (ws / "a" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+        pkgs = [str(ws / "a"), str(ws / "b")]
+        self.assertIsNone(generations.toolchain_identity(ws, pkgs))  # b has none: no generation
+        self.assertIsNone(generations.toolchain_identity(ws, []))
+        (ws / "b" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
+        lean = generations.toolchain_identity(ws, pkgs)
+        self.assertNotEqual(generations.toolchain_identity(ws, pkgs[:1]), lean)
+        (ws / "b" / "lean-toolchain").write_text("leanprover/lean4:v4.37.0\n")
+        self.assertNotEqual(generations.toolchain_identity(ws, pkgs), lean)
+        env = {"PATH": "/bin", "QUEUE_ID": "j1", "QUEUE_TOKEN": "t1", mirror.SOURCE_TREE_ENV: "f" * 40,
+               "OMP_NUM_THREADS": "4"}
+        same = {**env, "QUEUE_ID": "j2", "QUEUE_TOKEN": "t2", mirror.SOURCE_TREE_ENV: "e" * 40,
+                "OMP_NUM_THREADS": "8"}
+        # the dispatcher's default thread count is out; one the shard declares is in
+        self.assertEqual(generations.environment_identity(env, ["OMP_NUM_THREADS"]),
+                         generations.environment_identity(same, ["OMP_NUM_THREADS"]))
+        self.assertNotEqual(generations.environment_identity(env), generations.environment_identity(same))
         self.assertNotEqual(generations.environment_identity(env),
                             generations.environment_identity({**env, "PATH": "/usr/bin"}))
-        self.assertNotEqual(generations.generation_key(ws, env), generations.generation_key(self.tmp, env))
+        self.assertNotEqual(generations.generation_key(ws, lean, env, []),
+                            generations.generation_key(self.tmp, lean, env, []))
 
 
 class TestPool(ht.TempDirCase):
@@ -163,9 +173,12 @@ class TestWorkerJobTree(ht.TempDirCase):
                         host_trees=trees, mirror_root=str(self.tmp / "mirror"))
         ws = str(self.tmp / "ws")
         (self.tmp / "ws").mkdir()
-        spec = {"persistent_tree": True, "env": {"A": "1"}}
+        spec = {"persistent_tree": {"packages": [ws], "queue_env": []}, "env": {"A": "1"}}
         try:
             self.assertEqual(w._job_tree({}, "j0", ws), (str(mirror.job_tree_path(trees, "j0", ws)), False))
+            # a build directory without a lean-toolchain: an ordinary tree
+            self.assertEqual(w._job_tree(spec, "jx", ws), (str(mirror.job_tree_path(trees, "jx", ws)), False))
+            (self.tmp / "ws" / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
             path, gen = w._job_tree(spec, "j1", ws)
             self.assertTrue(gen)
             self.assertEqual(w._job_tree(spec, "j1", ws), (path, True))  # a later shard
@@ -203,6 +216,7 @@ class TestEndToEndGenerations(ht.TempDirCase):
         self.ws = self.tmp / "ws"
         self.ws.mkdir()
         (self.ws / "src.txt").write_text("v1")
+        (self.ws / "lean-toolchain").write_text("leanprover/lean4:v4.36.0\n")
         self.cfg = load_config(home=self.tmp / "home1")
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
                                                  cpu_limit_cores=1.0)
