@@ -37,7 +37,7 @@ from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from http.server import ThreadingHTTPServer
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.store.client import RemoteStore
-from dasteam.util import Conflict, NotFound, UnknownMethod, UsageError
+from dasteam.util import EX_USAGE, Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
 
 RESUME_PROMPT = "Your session was restarted: re-arm your listener with msg wait and continue."
@@ -768,6 +768,57 @@ class TestCtrlEntry(unittest.TestCase):
                 args.listen = "127.0.0.1:9001"
                 self.assertEqual(run_managed(args, store, cfg), 0)
                 serve.assert_called_with(store, cfg, "127.0.0.1:9001")
+
+    def _serve_listen(self, managed: dict[str, Any]) -> tuple[int, str | None, str]:
+        """`dasteam managed serve` on host dev2 with `managed` as `[managed]`: its exit status,
+        the address it serves on (None: it did not start) and what it printed on stderr."""
+        with tempfile.TemporaryDirectory() as d:
+            cfg = load_config(home=Path(d), allow_unsafe_fs=True)
+            cfg.managed.update(managed)
+            store = LocalStore(cfg)
+            err = io.StringIO()
+            try:
+                with (mock.patch.dict(os.environ, {"DASTEAM_HOST_NAME": "dev2"}),
+                      mock.patch("dasteam.managed.cli.serve_bridge", return_value=0) as serve, redirect_stderr(err)):
+                    status = run_managed(mock.Mock(managed_cmd="serve", listen=None), store, cfg)
+            finally:
+                store.close()
+            return status, (serve.call_args.args[2] if serve.called else None), err.getvalue()
+
+    def test_bridge_listen_host_entry_wins(self) -> None:
+        self.assertEqual(self._serve_listen({"listen": "100.64.0.1:9000",
+                                             "hosts": {"dev2": {"listen": "192.168.215.4:8767"}}}),
+                         (0, "192.168.215.4:8767", ""))
+
+    def test_bridge_listen_falls_back_without_host_entry(self) -> None:
+        self.assertEqual(self._serve_listen({"listen": "100.64.0.1:9000", "hosts": {"dev2": {"listen": "9100"}}}),
+                         (0, "9100", ""))
+        self.assertEqual(self._serve_listen({"listen": "100.64.0.1:9000", "hosts": {"dev2": {}}}),
+                         (0, "100.64.0.1:9000", ""))
+        self.assertEqual(self._serve_listen({"hosts": {"dev2": {}}}), (0, "127.0.0.1:8767", ""))
+
+    def test_bridge_listen_ignores_other_hosts(self) -> None:
+        self.assertEqual(self._serve_listen({"listen": "100.64.0.1:9000",
+                                             "hosts": {"dev2": {"listen": "192.168.215.4:8767"},
+                                                       "dev1": {"listen": "192.168.215.5:8767"}}}),
+                         (0, "192.168.215.4:8767", ""))
+        # Another host's entry, even one this host could not use, is not read.
+        self.assertEqual(self._serve_listen({"listen": "100.64.0.1:9000", "hosts": {"dev1": {"listen": "nonsense"}}}),
+                         (0, "100.64.0.1:9000", ""))
+
+    def test_bridge_listen_bad_host_entry_is_config_error(self) -> None:
+        status, listen, err = self._serve_listen({"listen": "100.64.0.1:9000", "hosts": {"dev2": {"listen": "nonsense"}}})
+        self.assertEqual((status, listen), (EX_USAGE, None))
+        self.assertIn("[managed.hosts.dev2] listen takes PORT or HOST:PORT, not 'nonsense'", err)
+        status, listen, err = self._serve_listen({"hosts": {"dev2": "192.168.215.4:8767"}})
+        self.assertEqual((status, listen), (EX_USAGE, None))
+        self.assertIn("[managed.hosts.dev2] must be a table", err)
+
+    def test_bridge_listen_host_entry_never_on_all_interfaces(self) -> None:
+        for spec in ("0.0.0.0:8767", ":8767", "[::]:8767"):
+            status, listen, err = self._serve_listen({"listen": "100.64.0.1:9000", "hosts": {"dev2": {"listen": spec}}})
+            self.assertEqual((status, listen), (EX_USAGE, None), spec)
+            self.assertIn("[managed.hosts.dev2] listen: the bridge listens on localhost or one address", err)
 
 
 @unittest.skipUnless(HAS_TMUX, "needs tmux")
