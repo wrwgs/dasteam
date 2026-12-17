@@ -41,6 +41,7 @@ EVENT_ALERT_TTL_MIN: dict[str, float] = {
     "local_server_stopped": 5.0,
     "codex_wake_failed": 5.0,
     "mem_kill": 30.0,
+    "queue_memory": 30.0,
     "service_restarted": 30.0,
 }
 
@@ -76,6 +77,11 @@ class TeamMonitor:
         self.config = config
         self.manager = manager
         self.topic = topic
+        memory_topic = config.monitor.get("queue_memory_topic")
+        memory_to = config.monitor.get("queue_memory_to")
+        if bool(memory_topic) != bool(memory_to) or (memory_to is not None and
+                (not isinstance(memory_to, list) or not all(isinstance(x, str) and x for x in memory_to))):
+            raise UsageError("[monitor] queue_memory_topic and queue_memory_to must name a topic and recipients")
         self.mem_alert_gib = float(mem_alert_gib)
         try:
             self.disk_alert_gib = float(config.monitor.get("disk_alert_gib", 150))
@@ -329,6 +335,26 @@ class TeamMonitor:
     def check_once(self) -> list[dict[str, Any]]:
         fired: list[dict[str, Any]] = []
         ts = now_ts()
+
+        # Queue events are durably recorded by the dispatcher, so incidents that occur
+        # between monitor passes or while the monitor restarts are not lost.
+        for event in self.store.list_alerts(open_only=True, limit=10000):
+            if event.get("kind") != "queue_memory_event":
+                continue
+            alert = self.store.create_alert(kind="queue_memory", detail=event["detail"],
+                                            dedup_key=f"queue_memory:{event['id']}")
+            if not alert.get("deduplicated"):
+                topic = self.config.monitor.get("queue_memory_topic")
+                recipients = self.config.monitor.get("queue_memory_to")
+                if topic and isinstance(recipients, list) and recipients:
+                    sent = self._send_alert(str(topic), recipients, "queue_memory", event["detail"],
+                                            mail_kind="block")
+                    if not sent:
+                        self._notify("queue_memory", event["detail"], [])
+                else:
+                    self._notify("queue_memory", event["detail"], [])
+            self.store.resolve_alert(event["id"])
+            fired.append(alert)
 
         # 1. Overdue unacked tasks (+ auto-resolve cleared ack_overdue alerts). A finished team's
         # leftover tasks alert nobody: the team is gone (its tasks stay in the store).

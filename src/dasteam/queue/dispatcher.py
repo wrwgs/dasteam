@@ -201,7 +201,7 @@ class Dispatcher:
         self._neighbours = NeighbourTracker(config.queue_local_name)
         self._workload_neighbours: NeighbourTracker | None = None
         self._workload_failures: set[str] = set()
-        self.events = QueueEventLog(config.logs_dir, queue_name, self.log_archive, observer=self._observe_run_event)
+        self.events = QueueEventLog(config.logs_dir, queue_name, self.log_archive, observer=self._observe_live_event)
         self.series_log = QueueSeriesLog(config.logs_dir, queue_name, self.log_archive)
         self.run_store: RunStoreWriter | None = None
         self._run_store_failed = False
@@ -468,6 +468,27 @@ class Dispatcher:
     def _observe_run_event(self, rec: dict[str, Any]) -> None:
         self._neighbours.observe(rec)
         self._observe_workload_event(rec)
+
+    def _observe_live_event(self, rec: dict[str, Any]) -> None:
+        """Record memory incidents for the monitor, without replaying them on restart."""
+        self._observe_run_event(rec)
+        ev, reason = rec.get("ev"), rec.get("reason")
+        pressure = {"cgroup_oom", "host_floor", "cgroup_floor", "cgroup_thrash", "cgroup_psi"}
+        if not ((ev in {"preempt", "kill"} and reason in pressure)
+                or (ev == "end" and rec.get("queue_oom"))):
+            return
+        try:
+            job, shard = rec.get("job"), rec.get("shard")
+            host = rec.get("worker") or "local"
+            reservation = rec.get("bound_gib")
+            peak = rec.get("peak_gib")
+            observed = rec.get("mem_gib")
+            detail = (f"queue {self.queue_name}: {reason or 'queue_oom'} {job}/{shard} on {host}; "
+                      f"reservation={reservation} GiB, peak={peak} GiB, current={observed} GiB")
+            key = f"queue_memory_event:{self.queue_name}:{job}:{shard}:{rec.get('t')}:{ev}"
+            self.store.create_alert(kind="queue_memory_event", dedup_key=key, detail=detail)
+        except Exception as exc:
+            print(f"queue {self.queue_name}: could not record memory incident: {exc}", file=sys.stderr, flush=True)
 
     def _observe_workload_event(self, rec: dict[str, Any]) -> None:
         if self._workload_neighbours is not None:
@@ -1710,6 +1731,7 @@ class Dispatcher:
                             mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
                             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
+                            queue_oom=is_queue_oom,
                             backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
                             **self._workload_fields(spec),
                             **({"tree": "host", "snapshot": rec.get("snapshot")} if sh.get("tree") == "host" else {}),
@@ -2034,6 +2056,7 @@ class Dispatcher:
                         mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
                         mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
+                        queue_oom=is_queue_oom,
                         backend=unit.get("backend", "posix"), **_nfs_fields(rec),
                         **self._workload_fields(spec),
                     )
