@@ -44,7 +44,7 @@ from typing import Any, Callable
 
 from ..config import QueueConfig
 from .capabilities import needs_reason
-from .checkout import charge_key, checkout_root
+from .checkout import charge_key
 from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
 from .mem_spread import Fit, MemSpread
 
@@ -704,13 +704,14 @@ class History:
 
         Recorded on every start while `private_memory_admission` is off, so a replay can see
         the decision admission did not apply. `status` is `reserved` when the level qualifies
-        and `cwd` is inside a checkout; otherwise `unavailable`. A missing profile leaves the
-        private numbers None; a missing checkout leaves `checkout` None. The flag does not
-        change this. `bound_gib` is the private spread capped by `actual_bound_gib`: a
+        and there is a charge key (`checkout.charge_key`: the git checkout, else the job
+        workspace); otherwise `unavailable`. `checkout` records that key. A missing profile
+        leaves the private numbers None; no charge key leaves `checkout` None. The flag does
+        not change this. `bound_gib` is the private spread capped by `actual_bound_gib`: a
         private peak cannot exceed the overall peak, and the reservation this start used
         is an upper bound on that peak. The typical is the private median, not that cap."""
         profile = self.private_admission_profile(spec)
-        checkout = checkout_root(spec.get("cwd"), self._checkout_cache)
+        _git, checkout = charge_key(spec.get("cwd"), spec.get("workspace"), self._checkout_cache)
         typical = bound = source = mapped = None
         if profile is not None:
             typical, bound, source, mapped = profile
@@ -1146,9 +1147,9 @@ class PlanEstimate:
     raw: tuple[float, ...] | None = None
     roll_neighbours: tuple[tuple[str, ...], ...] | None = None  # workload model input, retained with the memo
     # Mapped charge when the level qualifies: the expected mapped size and the charge key
-    # (the git checkout, or the job workspace when `cwd` is outside one). Both None: no
-    # tree charge. `src` `private` is the capped private reservation, and only a git
-    # checkout uses it; a workspace charge keeps the combined reservation.
+    # (the git checkout, or the job workspace when `cwd` is outside one). Both None: the
+    # combined reservation, no tree charge. `src` `private` is that capped reservation,
+    # used for either kind of charge key.
     mapped_gib: float | None = None
     checkout: str | None = None
 
@@ -1185,17 +1186,14 @@ def _apply_private_plan(
     """`(typical, bound, mean, src, mapped, charge key)` after private admission.
 
     The combined numbers stand when the flag is off, the level does not qualify, or
-    there is no charge key. A git checkout replaces the memory numbers with the private
-    reservation, capped by this combined `bound`. A qualifying level whose cwd is
-    outside a checkout keeps the combined reservation and still charges `mapped` on
-    the job workspace."""
+    there is no charge key. A qualifying level with a charge key (the git checkout,
+    else the job workspace) takes the private reservation, capped by this combined
+    `bound`, and the tree charge on that key. The kind of key does not change the rule."""
     private = private_plan_memory(history, spec, bound)
     if private is None:
         return typical, bound, mean, src, None, None
-    p_typical, p_bound, p_mean, mapped, charge, replace = private
-    if replace:
-        return p_typical, p_bound, p_mean, "private", mapped, charge
-    return typical, bound, mean, src, mapped, charge
+    p_typical, p_bound, p_mean, mapped, charge = private
+    return p_typical, p_bound, p_mean, "private", mapped, charge
 
 
 def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: History) -> PlanEstimate:
@@ -1205,11 +1203,11 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
     the calibrated high peak P[7] while `history` has no spread), floored as History floors them
     (typical >= 0.25, reservation >= max(0.5, typical)), then the declaration (`declared_mem_gib`,
     a measured estimate); the mean memory P[0], the cores P[2] and the expected seconds P[4].
-    Private admission, when `cwd` is inside a checkout, replaces those memory numbers and caps
-    that reservation by this combined bound: the model was fitted to combined peaks, and a
-    private peak cannot exceed the overall peak. A qualifying level outside a checkout keeps
-    the combined reservation and charges its mapped files on the job workspace. Cores and
-    expected seconds stay the model's."""
+    Private admission, when the level qualifies and there is a charge key, replaces those
+    memory numbers and caps that reservation by this combined bound: the model was fitted
+    to combined peaks, and a private peak cannot exceed the overall peak. The charge key is
+    the git checkout, or the job workspace when `cwd` is outside one. Cores and expected
+    seconds stay the model's."""
     if history.cfg.memory_predictor == "history":
         typical, bound, _ = history.shard_mem_profile_gib(spec)
         mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
@@ -1230,17 +1228,17 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
 
 def private_plan_memory(
     history: History, spec: dict[str, Any], combined_bound_gib: float,
-) -> tuple[float, float, float | None, float, str, bool] | None:
+) -> tuple[float, float, float | None, float, str] | None:
     """Private admission for one start, or None when it does not apply.
 
-    Returns `(typical, bound, mean, mapped, charge_key, replace_memory)` when the flag
-    is on, the level qualifies, and there is a charge key. `bound` is the private
-    spread after the shard's declaration, then the minimum of that and
-    `combined_bound_gib` (the combined reservation of this same start). `replace_memory`
-    is true only when `cwd` is inside a git checkout; otherwise the caller keeps the
-    combined reservation and still charges `mapped` on `charge_key` (the workspace).
-    None keeps the combined reservation and adds no tree charge: the flag is off, the
-    level does not qualify, or there is neither a checkout nor a workspace."""
+    Returns `(typical, bound, mean, mapped, charge_key)` when the flag is on, the
+    level qualifies, and there is a charge key. The key is the git checkout of `cwd`,
+    or the job workspace when `cwd` is outside one (`checkout.charge_key`). `bound` is
+    the private spread after the shard's declaration, then the minimum of that and
+    `combined_bound_gib` (the combined reservation of this same start). The caller
+    reserves that bound and charges `mapped` once on `charge_key`. None keeps the
+    combined reservation and adds no tree charge: the flag is off, the level does
+    not qualify, or there is neither a checkout nor a workspace."""
     profile = history.shard_private_profile(spec)
     if profile is None:
         return None
@@ -1251,15 +1249,14 @@ def private_plan_memory(
     typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
     bound = min(bound, float(combined_bound_gib))
     mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
-    return typical, bound, mean, mapped, charge, _git is not None
+    return typical, bound, mean, mapped, charge
 
 
 def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimate:
     """The default predictor's plan estimate: the History lookups the scheduler has always planned
     with (`shard_mem_profile_gib`, `mem_mean_gib`, `shard_estimate`). With private admission on
-    and a cwd inside a checkout, the memory fields are that level's private reservation capped
-    by this combined bound. Outside a checkout the combined reservation stands, and a qualifying
-    level charges its mapped files on the job workspace."""
+    and a charge key, the memory fields are that level's private reservation capped by this
+    combined bound, and the mapped files are charged once on the key."""
     exp_s, cores = history.shard_estimate(spec)
     typical, bound, _ = history.shard_mem_profile_gib(spec)
     mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])

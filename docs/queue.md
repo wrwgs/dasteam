@@ -81,10 +81,11 @@ the same median, 0.25 GiB floor and rounding), not with the stored combined `typ
 with no such prior typical is not scored. The order statistic applies only once the
 command's own window defines one. A level with no private spread fit, a global private
 distribution on its own, or a level with no adjusted mapped figure keeps today's combined
-reservation and adds no tree charge. A `cwd` that is not inside a checkout also keeps
-today's combined reservation. Its charge unit is then the job's workspace
-(`checkout.charge_key`): one key for every such shard of the job, with the job prefix
-when the shard runs in a per-job host tree. No workspace means no tree charge. The checkout is the working tree the shard's `cwd` belongs to
+reservation and adds no tree charge. The charge key is the git checkout of `cwd`, or the
+job's workspace when `cwd` is outside one (`checkout.charge_key`). A qualifying shard
+with a charge key takes the private reservation and one tree charge on that key, either
+kind of key. No charge key keeps the combined reservation and adds no tree charge. A
+per-job host tree prefixes the job id onto the key. The checkout is the working tree the shard's `cwd` belongs to
 (`checkout.checkout_root`), not the job's workspace. A `.git` directory or a
 linked-worktree gitfile ends the walk. A verified submodule gitfile does not, so
 the submodule belongs to its owner. A gitfile that cannot be verified stays its
@@ -93,22 +94,20 @@ own root.
 `sampled_only` private peaks enter the spread only once the history holds an adjusted
 mapped figure, and a level still needs its own adjusted figure to qualify.
 When the predictor is the model, cores and expected seconds stay the model's; its memory
-numbers, which were fitted to combined peaks, are replaced only for a qualifying shard
-whose `cwd` is inside a checkout, and that reservation is capped by the model's combined
-bound. Any other shard keeps the model's memory. A qualifying level outside a checkout
-still charges its mapped files on the job workspace.
+numbers, which were fitted to combined peaks, are replaced for a qualifying shard that
+has a charge key, and that reservation is capped by the model's combined bound. A shard
+with no charge key keeps the model's memory and adds no tree charge.
 
 Every start records `private_shadow` on its `start` event whether or not admission uses it:
 `typical_gib`, `bound_gib`, `source`, `checkout` and `mapped_gib` of the private profile,
 beside `actual_bound_gib` and `actual_src` of the reservation the start used. `bound_gib`
 is that private spread capped by `actual_bound_gib`. The private typical is not capped.
-`status` is `reserved` when the level qualifies and the `cwd` is inside a checkout, and
-`unavailable` otherwise. A missing profile leaves the private numbers null. A missing
-checkout leaves `checkout` null and does not clear a profile that exists. A failure of
-the shadow is `error` and does not stop the start. Admission stays on the combined
-reservation while the flag is off. With the flag on, a qualifying checkout reserves the
-capped private bound; a missing checkout keeps the combined reservation and charges the
-workspace.
+`status` is `reserved` when the level qualifies and there is a charge key, and
+`unavailable` otherwise. `checkout` records that key. A missing profile leaves the
+private numbers null. No charge key leaves `checkout` null. A failure of the shadow is
+`error` and does not stop the start. Admission stays on the combined reservation while
+the flag is off. With the flag on, a qualifying shard with a charge key reserves the
+capped private bound and is charged once on that key.
 
 The charge for a key is its largest expected mapped size minus the largest size resident
 in one of its shards, and at least zero. The key is the git checkout, or the job workspace
