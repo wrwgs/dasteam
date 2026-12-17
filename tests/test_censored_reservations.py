@@ -50,18 +50,23 @@ class CensoredReservationTests(unittest.TestCase):
         self.assertGreaterEqual(estimate.bound_gib, 7)
         self.assertIsNotNone(estimate.mapped_gib)
 
-    def test_failed_split_without_exact_success_keeps_combined_baseline(self):
+    def test_failed_split_without_exact_success_takes_family_level_floored(self):
+        """A command whose only run failed with a split takes its family's level (the levels
+        are ordered, exact > family > global), floored at the failed run's private peak."""
         cfg = QueueConfig(name='q', private_memory_admission=True)
         siblings = [_row('k|sibling', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
                     for _ in range(5)]
-        failed = _row('k|child', 'k|f', anon=4, private=1, mapped=3, source='rss_adjusted')
+        failed = _row('k|child', 'k|f', anon=4, private=3, mapped=3, source='rss_adjusted')
         failed.update(exit_code=1, censored=0)
         history = History(_stamp(_prior() + siblings + [failed]), cfg=cfg)
         spec = {**_spec('/tmp'), 'workspace': '/tmp'}
-        self.assertFalse(history.has_completed_memory_sample(spec))
+        self.assertEqual(history.censored_private_floor_gib(spec), (3, False))
+        profile = history.shard_private_profile(spec)
+        self.assertIsNotNone(profile)
+        self.assertEqual((profile[0], profile[2], profile[3]), (1.0, 'family(5)', 3.0))
         estimate = default_plan_estimate(history, spec)
-        self.assertNotEqual(estimate.src, 'private')
-        self.assertGreaterEqual(estimate.bound_gib, 4)
+        self.assertEqual(estimate.src, 'private')
+        self.assertGreaterEqual(estimate.bound_gib, 3)
 
     def test_unseen_command_reserves_the_global_private_level(self):
         """A command with no runs of its own and no private level in its family takes the
@@ -69,7 +74,6 @@ class CensoredReservationTests(unittest.TestCase):
         cfg = QueueConfig(name='q', private_memory_admission=True)
         history = History(_stamp(_prior()), cfg=cfg)
         spec = {**_spec('/tmp', key='new|child'), 'key_family': 'new|f', 'workspace': '/tmp'}
-        self.assertFalse(history.has_completed_memory_sample(spec))
         profile = history.shard_private_profile(spec)
         self.assertIsNotNone(profile)
         typical, bound, source, mapped = profile
@@ -88,7 +92,6 @@ class CensoredReservationTests(unittest.TestCase):
         killed.update(exit_code=-9, censored=1)
         history = History(_stamp(_prior() + [killed]), cfg=cfg)
         spec = {**_spec('/tmp', key='new|child'), 'key_family': 'new|f', 'workspace': '/tmp'}
-        self.assertFalse(history.has_completed_memory_sample(spec))
         self.assertEqual(history.censored_private_floor_gib(spec), (7, False))
         profile = history.shard_private_profile(spec)
         self.assertIsNotNone(profile)

@@ -46,7 +46,7 @@ from ..config import QueueConfig
 from .capabilities import needs_reason
 from .checkout import charge_key
 from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
-from .mem_spread import W_ALL, Fit, MemSpread, _rid
+from .mem_spread import W_ALL, Fit, MemSpread, run_id
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -302,10 +302,6 @@ class History:
         """
         rows = self._by_exact.get(self.memory_key(spec), [])
         return max((float(r.get("anon_gib") or 0.0) for r in rows if self._censored(r)), default=0.0)
-
-    def has_completed_memory_sample(self, spec: dict[str, Any]) -> bool:
-        """Only a completed exact identity can qualify private admission."""
-        return any(self._typical_row(row) for row in self._by_exact.get(self.memory_key(spec), []))
 
     def censored_private_floor_gib(self, spec: dict[str, Any]) -> tuple[float, bool]:
         """Private lower bound and whether any censored observation lacks a split."""
@@ -705,7 +701,7 @@ class History:
         peaks: list[float] = []
         mapped: float | None = None
         for r in reversed(self.rows):
-            if upto is not None and _rid(r) > upto:
+            if upto is not None and run_id(r) > upto:
                 continue
             if not self._private_scored(r):
                 continue
@@ -733,29 +729,19 @@ class History:
 
     def _qualified_private_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
         """The profile admission may reserve, whether or not the flag is on: None when a
-        censored run of this command has no private/mapped split, or when the command has no
-        completed run and its profile is not the global level's (a family level alone does not
-        qualify a new command; the global level is the one for a command with neither)."""
+        censored run of this command has no private/mapped split (that run floors the combined
+        reservation instead); else `private_admission_profile`, whose bound is at least the
+        largest censored private peak."""
         if self.censored_private_floor_gib(spec)[1]:
             return None
-        found = self._private_profile(spec)
-        if found is None:
-            return None
-        profile, is_global = found
-        if not is_global and not self.has_completed_memory_sample(spec):
-            return None
-        return profile
+        return self.private_admission_profile(spec)
 
     def private_admission_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
-        """`(typical, upper, source, mapped)` for `spec`, whether or not admission uses it."""
-        found = self._private_profile(spec)
-        return None if found is None else found[0]
+        """`(typical, upper, source, mapped)` for `spec`, whether or not admission uses it.
 
-    def _private_profile(self, spec: dict[str, Any]) -> tuple[tuple[float, float, str, float], bool] | None:
-        """`private_admission_profile` and whether its level is the global one.
-
-        The private typical and the mapped expectation come from the same level: the command's
-        own runs when those include an adjusted mapped figure, else its family's when the family
+        The levels are ordered, exact > family > global, and the first that qualifies is the
+        command's, whether or not it has a completed run of its own. The private typical and
+        the mapped expectation come from the same level: the command's own runs when those include an adjusted mapped figure, else its family's when the family
         has one and at least three private peaks, else the global level's
         (`_global_private_level`). The upper bound is that typical under the
         private spread (`_private_spread`): the same exceedance target as the combined
@@ -765,32 +751,25 @@ class History:
         family rule would have planned from earlier peaks, not against the stored combined
         `typ_gib`. No private spread fit, and the profile is None."""
         key = self.memory_key(spec)
-        is_global = False
         exact = self._level_private(self._by_exact.get(key, []))
-        if exact is not None:
-            peaks, mapped = exact
-            source = f"exact({len(peaks)})"
-        else:
-            family = self._level_private(self._by_family.get(spec["key_family"], []))
-            if family is not None and len(family[0]) >= 3:
-                peaks, mapped = family
-                source = f"family({len(peaks)})"
-            else:
-                level = self._global_private_level()
-                if level is None:
-                    return None
-                typical, n, mapped = level
-                source = f"global({n})"
-                is_global = True
-        if not is_global:
+        family = None if exact is not None else self._level_private(self._by_family.get(spec["key_family"], []))
+        if exact is not None or (family is not None and len(family[0]) >= 3):
+            peaks, mapped = exact if exact is not None else family  # type: ignore[misc]
             typical = max(0.25, round(float(statistics.median(sorted(peaks))), 3))
+            source = f"{'exact' if exact is not None else 'family'}({len(peaks)})"
+        else:
+            level = self._global_private_level()
+            if level is None:
+                return None
+            typical, n, mapped = level
+            source = f"global({n})"
         fit = self._private_spread(key, spec["key_family"])
         if fit is None:
             return None
         cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
         reserved = max(typical, min(self.private_spread.reservation_gib(typical, fit), cap))
         private_floor, _ = self.censored_private_floor_gib(spec)
-        return (typical, max(typical, round(reserved, 3), private_floor), source, mapped), is_global
+        return typical, max(typical, round(reserved, 3), private_floor), source, mapped
 
     def private_shadow(self, spec: dict[str, Any], actual_bound_gib: float,
                        actual_src: str | None) -> dict[str, Any]:

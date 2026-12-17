@@ -92,10 +92,10 @@ the same median, 0.25 GiB floor and rounding), not with the stored combined `typ
 with no such prior typical is not scored; the global level plans no scored typical, so a
 command on it is bounded by the global private fit of the runs scored at their own or their
 family's level. The order statistic applies only once the
-command's own window defines one. A command with no completed run of its own qualifies
-only through the global level, never through its family's (a new command whose family
-qualifies keeps the combined reservation); on its rerun after a kill with a
-split, its bound is at least the private size the kill recorded. A level with no private
+command's own window defines one. The levels are ordered, exact > family > global: a
+command takes the first that qualifies, whether or not it has a completed run of its own,
+and a censored run with a split floors its bound at the private size that run recorded (a
+censored run without a split keeps the combined reservation, floored at its size). A level with no private
 spread fit, or no level with an adjusted mapped figure, keeps today's combined reservation
 and adds no tree charge. The charge key is the git checkout of `cwd`, or the
 job's workspace when `cwd` is outside one (`checkout.charge_key`). A qualifying shard
