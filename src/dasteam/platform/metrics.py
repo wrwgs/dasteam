@@ -771,8 +771,34 @@ def proc_mapped_file_gib(pid: int) -> float | None:
     return None
 
 
+def _status_has_no_address_space(pid: int) -> bool:
+    """True when `/proc/<pid>/status` is readable and carries no memory fields.
+
+    The kernel omits those fields when the task has no mm: it has dropped its address
+    space on the way out, or it is a kernel thread. Either maps no files. A failed or
+    empty read does not prove that, so it is not this case.
+    """
+    try:
+        lines = Path(f"/proc/{pid}/status").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    saw_task = False
+    for line in lines:
+        if line.startswith(("Vm", "Rss")):
+            return False
+        if line.startswith(("Name:", "State:")):
+            saw_task = True
+    return saw_task
+
+
 def proc_gone_or_zombie(pid: int) -> bool:
-    """True only when a process no longer exists or Linux reports it is a zombie."""
+    """True when a pid needs no mapped sample.
+
+    That is a process which no longer exists, a zombie, or a live task whose status is
+    readable and has no memory fields. The last has no address space, so it maps no
+    files and is skipped like a zombie. A failed read is not this case: the process
+    may still map files.
+    """
     if sys.platform == "linux":
         try:
             stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
@@ -783,6 +809,8 @@ def proc_gone_or_zombie(pid: int) -> bool:
                     return True
         except OSError:
             pass
+        if _status_has_no_address_space(pid):
+            return True
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -793,10 +821,11 @@ def proc_gone_or_zombie(pid: int) -> bool:
 
 
 def mapped_file_sample(pids: list[int]) -> tuple[float | None, bool]:
-    """Largest mapped sample and completeness: exited/zombie PIDs need no sample.
+    """Largest mapped sample and completeness.
 
-    An inaccessible or unsupported live process makes the sample incomplete; an empty
-    or entirely exited set is complete but supplies no measurement.
+    A pid that is gone, a zombie, or has no address space needs no sample. An
+    inaccessible live process makes the sample incomplete. An empty or entirely
+    skipped set is complete but supplies no measurement.
     """
     largest: float | None = None
     for pid in pids:
