@@ -313,3 +313,13 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | `train_replay` | 4 | Older runs replayed per online step (0: none) |
 | `train_half_life_h` | 0 | Fading of old runs in hours (0: none) |
 | `train_exclude` | `{}` | `{ <machine> = "all" }` or `{ <machine> = "before <ISO time with offset>" }` |
+### Offline private workload experiment
+
+`dasteam.train.private_workload` is an **offline experiment**, not an admission predictor or a deployable weights format. It trains the existing shard network from scratch with the start's recorded command tokens, workload identity and item tokens, recorded default inputs, input size and machine. Neighbour input is deliberately empty: missing start-time snapshots are not reconstructed. Legacy predictor outputs such as `est.raw` and `shadow.raw` are not inputs. Only records with measured `memory_v1.private_peak_gib` contribute memory targets; the private slot series and the measured private peak are used, not the combined peak. Censored cancellations, timeouts and OOMs are excluded.
+
+The pair input is a JSONL of joined `start`, `end`, and `series` event objects. `scripts/freeze-private-workload.py` can freeze one from retained queue logs; use an isolated output directory. The trainer accepts an epoch-second cutoff and trains only on runs that both started and completed before it; it evaluates runs starting at or after it. A run crossing the cutoff is excluded. It compares its 98th-quantile private prediction with the stage-two bound frozen on the same start, applying the recorded combined-bound cap to the model. It writes no model weights. With `--adjusted-train-only` it excludes conservative training targets but keeps the same holdout, for sensitivity analysis. Conservative peaks can include mapped RSS when mapping is unavailable. `--exclude-noop-builds` removes only explicitly reported successful no-op builds from training; unknown outcomes remain. The per-host sums are sums over evaluated shards, **not** simultaneous host commitments. A recorded default input may itself have used history available at that start; the experiment is not a frozen-history causal trial.
+
+```sh
+PYTHONPATH=src python3 scripts/freeze-private-workload.py --logs /path/to/frozen/logs --since EPOCH --output /tmp/private-pairs.jsonl
+PYTHONPATH=src python3 -m dasteam.train.private_workload --pairs /tmp/private-pairs.jsonl --cutoff EPOCH --output /tmp/private-model-result
+```
