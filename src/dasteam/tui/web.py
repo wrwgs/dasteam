@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from typing import Any
 
+from ..adapters.launch import ADAPTERS, MANAGED_CLIS, PROXIES
 from ..config import DasteamConfig, load_config
 from ..managed import websocket
 from ..managed.bridge import RAW_CSP
@@ -400,7 +401,8 @@ class Dashboard:
 
     def managed_teams(self) -> list[dict[str, Any]]:
         """The managed teams for the Terminals section: per member its session as its host
-        published it (none: the host is offline), and the team's first-prompt template."""
+        published it (none: the host is offline), the team's first-prompt template, and for the
+        Add member popup the CLIs a member runs, those that take a gateway, and the gateways."""
         mg = Managed(self.store, self.config)
         try:
             teams = mg.list(local=False)
@@ -409,6 +411,9 @@ class Dashboard:
         by_topic = {t["topic"]: t for t in self.store.list_managed_teams()}
         for t in teams:
             t["prompt_template"] = (by_topic.get(t["topic"]) or {}).get("prompt_template")
+            t["clis"] = list(MANAGED_CLIS)
+            t["proxy_clis"] = [c for c in MANAGED_CLIS if ADAPTERS[c].proxy]
+            t["proxies"] = list(PROXIES)
             for m in t["members"]:
                 m.pop("prompt", None)
         return teams
@@ -721,7 +726,8 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     self._json(res, code)
                     return
                 if add:
-                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args") if k in req}
+                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args", "proxy")
+                              if k in req}
                     code, res = dash.bridge_call(add.group(1).lower(), "/add", fields, timeout=MOVE_WAIT_S + 60.0)
                     self._json(res, code)
                     return

@@ -11,6 +11,7 @@ import os
 import shutil
 import signal
 import socket
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -34,7 +35,7 @@ from dasteam.managed.cli import run_managed
 from dasteam.managed.tmux import Tmux
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from http.server import ThreadingHTTPServer
-from dasteam.store.db import LocalStore
+from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.store.client import RemoteStore
 from dasteam.util import Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
@@ -49,6 +50,7 @@ FAKE_CLI = """#!/bin/sh
 out="$FAKE_OUT/$(basename "$0")-${DASTEAM_MANAGED##*/}"
 { printf '%s\\n' "$@"; } > "$out.argv.tmp" && mv "$out.argv.tmp" "$out.argv"
 env > "$out.env"
+echo $$ > "$out.pid"
 echo "ready-$(basename "$0")"  # one word: tmux may redraw spaces as cursor moves
 trap 'echo bye; exit 0' HUP
 while :; do sleep 1; done
@@ -71,7 +73,7 @@ class Home:
         self.out.mkdir()
         self.work = base / "work"
         self.work.mkdir()
-        for cli in ("claude", "codex"):
+        for cli in ("claude", "codex", "agy", "grok"):
             p = self.bin / cli
             p.write_text(FAKE_CLI)
             p.chmod(0o755)
@@ -112,6 +114,23 @@ class TestStore(unittest.TestCase):
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+
+    def test_a_member_keeps_its_gateway_and_older_stores_gain_the_column(self) -> None:
+        self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
+        self.store.add_managed_member(topic="alpha", name="Iris", cli="agy", role="developer", cwd="/w", proxy="staging")
+        self.store.add_managed_member(topic="alpha", name="Grace", cli="grok", role="developer", cwd="/w")
+        self.assertEqual([(m["name"], m["proxy"]) for m in self.store.list_managed_members(topic="alpha")],
+                         [("Iris", "staging"), ("Grace", None)])
+        cfg = self.store.config
+        self.store.close()
+        conn = sqlite3.connect(cfg.db_path)  # a store of version 40, before the column
+        conn.execute("ALTER TABLE managed_members DROP COLUMN proxy")
+        conn.execute("PRAGMA user_version = 40")
+        conn.commit()
+        conn.close()
+        self.store = LocalStore(cfg)  # migrates
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        self.assertEqual(self.store.managed_member(topic="alpha", name="Iris")["proxy"], None)
 
     def test_one_team_per_host_and_one_host_per_topic(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
@@ -186,9 +205,24 @@ class TestPromptAndLaunch(unittest.TestCase):
         self.assertEqual(codex.resume_id({"session_id": "S", "thread_id": "T"}), "T")
         self.assertEqual(claude.resume_id({"session_id": "S", "thread_id": None}), "S")
         self.assertIsNone(claude.resume_id({"session_id": "local-123"}))
-        for cli in ("agy", "grok"):  # not verified: no adapter
-            with self.assertRaisesRegex(ValueError, "no managed-team adapter"):
-                adapter(cli)
+        agy, grok = adapter("agy"), adapter("grok")
+        self.assertEqual(agy.launch_argv("hi", None, model="m"), ["agy", "--model", "m", "--prompt-interactive", "hi"])
+        self.assertEqual(agy.launch_argv("hi", "C1", model="m", args=["--x"]),
+                         ["agy", "--conversation", "C1", "--model", "m", "--x", "--prompt-interactive", "hi"])
+        self.assertEqual(grok.launch_argv("hi", None, model="m"), ["grok", "--model", "m", "hi"])
+        self.assertEqual(grok.launch_argv("hi", "G1", model="m"), ["grok", "--resume", "G1", "--model", "m", "hi"])
+        self.assertEqual(agy.resume_id({"session_id": "C1", "thread_id": None}), "C1")
+        # The gateway is the launcher's first argument, before a resume prefix.
+        self.assertEqual(claude.launch_argv("hi", "S1", proxy="prod"), ["claude", "--proxy=prod", "--resume", "S1", "hi"])
+        self.assertEqual(codex.launch_argv("hi", "T1", proxy="staging"),
+                         ["codex", "--proxy=staging", "resume", "T1", "hi"])
+        self.assertEqual(agy.launch_argv("hi", None, proxy="prod"), ["agy", "--proxy=prod", "--prompt-interactive", "hi"])
+        with self.assertRaisesRegex(ValueError, "grok is not launched through the LLM gateway launcher"):
+            grok.launch_argv("hi", None, proxy="prod")
+        with self.assertRaisesRegex(ValueError, "unknown gateway 'dev'"):
+            claude.launch_argv("hi", None, proxy="dev")
+        with self.assertRaisesRegex(ValueError, "no managed-team adapter"):
+            adapter("script")
 
 
 @unittest.skipUnless(HAS_TMUX, "needs tmux")
@@ -261,11 +295,18 @@ class TestManagedTmux(unittest.TestCase):
             self.mg.add("Zeus", cli="claude", role="developer", cwd=str(self.h.work / "missing"))
         with self.assertRaisesRegex(UsageError, "sub-agent"):
             self.add("Hermes.impl")
-        for cli in ("agy", "grok"):
-            with self.assertRaisesRegex(UsageError, f"{cli} is not yet supported by managed teams "
-                                                    r"\(its launch and resume lines are not verified\)"):
-                self.add("Iris", cli=cli)
+        with self.assertRaisesRegex(UsageError, "--proxy: grok is not launched through the LLM gateway launcher"):
+            self.add("Iris", cli="grok", proxy="prod")
+        with self.assertRaisesRegex(UsageError, "--proxy: unknown gateway 'dev'"):
+            self.add("Iris", cli="agy", proxy="dev")
         self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Iris"))
+        self.assertEqual(self.add("Iris", cli="agy", proxy="staging", prompt="P")["proxy"], "staging")
+        self.assertEqual(self.h.wait_file(self.h.out / "agy-Iris.argv").splitlines(),
+                         ["--proxy=staging", "--prompt-interactive", "P"])
+        self.add("Grace", cli="grok", model="g", prompt="P")
+        self.assertEqual(self.h.wait_file(self.h.out / "grok-Grace.argv").splitlines(), ["--model", "g", "P"])
+        self.mg.remove("Iris")
+        self.mg.remove("Grace")
 
         teams = self.mg.list()
         self.assertEqual([(m["name"], m["session"]["running"]) for m in teams[0]["members"]],
@@ -371,6 +412,27 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(res["members"], [{"name": "Hermes", "action": "created"}])
         self.assertEqual(self.next_argv(), ["--resume", "CONV-3", RESUME_PROMPT])
         self.assertEqual(self.mg.restore()["members"], [{"name": "Hermes", "action": "running"}])
+
+    def test_stop_ends_the_cli_a_launcher_runs_as_its_child(self) -> None:
+        # As dev-config's `agent-dispatch` runs agy: a child, then its own step after the CLI exits.
+        launcher = self.h.bin / "agy"
+        launcher.write_text('#!/bin/sh\n"$(dirname "$0")/agy-cli" "$@"\nrc=$?\n'
+                            'touch "$FAKE_OUT/launcher-${DASTEAM_MANAGED##*/}.after"\nexit $rc\n')
+        (self.h.bin / "agy-cli").write_text(FAKE_CLI)
+        (self.h.bin / "agy-cli").chmod(0o755)
+        self.mg.add("Iris", cli="agy", role="developer", cwd=str(self.h.work), prompt="P")
+        self.assertEqual(self.h.wait_file(self.h.out / "agy-cli-Iris.argv").splitlines(), ["--prompt-interactive", "P"])
+        child = int(self.h.wait_file(self.h.out / "agy-cli-Iris.pid"))
+        # Its Stop hook records the CLI, not the launcher (the pane's process).
+        self.h.store.join_session(session_id="C-1", agent="Iris", topics=["alpha"], cli="agy", host=socket.gethostname())
+        self.h.store.touch_turn(session_id="C-1", cli_pid=child)
+        self.assertNotEqual(self.h.tmux.panes()["Iris"].pid, child)
+        self.assertEqual(self.mg.stop("Iris"), {"name": "Iris", "stopped": True})
+        self.assertFalse(pid_alive(child))
+        pane = self.h.tmux.panes()["Iris"]
+        self.assertTrue(pane.dead)
+        self.assertEqual(pane.status, 0)  # the launcher was not hung up: it ran its step and exited
+        self.assertTrue((self.h.out / "launcher-Iris.after").exists())
 
     def test_codex_resume_uses_team_template_and_retains_thread(self) -> None:
         self.mg.set_template("Welcome back, {name} of {team}.", resume=True)
@@ -563,6 +625,16 @@ class TestBridge(unittest.TestCase):
                                                          "cwd": str(self.h.work), "prompt": "Hi Ares"}, token=self.token)
         self.assertEqual((code, res["name"]), (200, "Ares"), res)
         self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hi Ares")
+        code, res = http_json(self.url, "POST", "/add", {"name": "Iris", "cli": "agy", "role": "developer",
+                                                         "cwd": str(self.h.work), "prompt": "Hi", "proxy": "prod"},
+                              token=self.token)
+        self.assertEqual((code, res["proxy"]), (200, "prod"), res)
+        self.assertEqual(self.h.wait_file(self.h.out / "agy-Iris.argv").splitlines(),
+                         ["--proxy=prod", "--prompt-interactive", "Hi"])
+        code, res = http_json(self.url, "POST", "/add", {"name": "Grace", "cli": "grok", "role": "developer",
+                                                         "cwd": str(self.h.work), "proxy": "prod"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("grok is not launched through the LLM gateway launcher", res["error"])
         code, res = http_json(self.url, "POST", "/add", {"name": "ares", "cli": "codex", "role": "developer",
                                                          "cwd": "/nonexistent"}, token=self.token)
         self.assertEqual(code, 400)
@@ -734,6 +806,8 @@ class TestDashboardRelay(unittest.TestCase):
         self.bridge.publish()
         teams = self.dash.managed_teams()
         self.assertEqual((teams[0]["topic"], teams[0]["prompt_template"]), ("alpha", "Hello {name}"))
+        self.assertEqual((teams[0]["clis"], teams[0]["proxy_clis"], teams[0]["proxies"]),
+                         (["claude", "codex", "agy", "grok"], ["claude", "codex", "agy"], ["prod", "staging"]))
         self.assertTrue(teams[0]["members"][0]["session"]["running"])
 
         path = f"/term/alpha/Hermes?token={self.dash.token}&cols=90&rows=20"

@@ -21,6 +21,7 @@ from typing import Any
 
 from ..adapters.base import AGENT_IDENTITY_ENV, SUPPORTED_CLIS, without_agent_identity
 from ..adapters.launch import MANAGED_CLIS, adapter
+from ..platform.process import parent_and_name
 from ..config import DasteamConfig
 from ..util import UsageError, now_ts, validate_agent
 from .tmux import SOCKET, Tmux
@@ -62,6 +63,18 @@ def pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def descends_from(pid: int, ancestor: int, *, depth: int = 8) -> bool:
+    """Whether process `pid` is `ancestor` or one of its descendants (within `depth` levels)."""
+    for _ in range(depth):
+        if pid == ancestor:
+            return True
+        info = parent_and_name(pid) if pid > 1 else None
+        if info is None:
+            return False
+        pid = info[0]
+    return False
 
 
 def fill_prompt(template: str, values: Mapping[str, str]) -> str:
@@ -210,8 +223,8 @@ class Managed:
         self.tmux.start_server()
 
     def add(self, name: str, *, cli: str, role: str, cwd: str, model: str | None = None,
-            prompt: str | None = None, args: list[str] | None = None, start_server: bool = True,
-            wait_s: float = MOVE_WAIT_S, say: Any = lambda text: None) -> dict[str, Any]:
+            prompt: str | None = None, args: list[str] | None = None, proxy: str | None = None,
+            start_server: bool = True, wait_s: float = MOVE_WAIT_S, say: Any = lambda text: None) -> dict[str, Any]:
         """Register a member and create its session, which starts its CLI with its first prompt.
         A member running outside a session on this host is moved into it with its conversation
         (see `_move`); `say` reports each step of a move."""
@@ -220,6 +233,10 @@ class Managed:
             raise UsageError(f"unknown CLI {cli!r} (expected {'|'.join(SUPPORTED_CLIS)})")
         if cli not in MANAGED_CLIS:
             raise UsageError(f"{cli} is not yet supported by managed teams (its launch and resume lines are not verified)")
+        try:
+            adapter(cli).proxy_argv(proxy)
+        except ValueError as e:
+            raise UsageError(f"--proxy: {e}") from None
         path = Path(cwd).expanduser()
         if not path.is_absolute():
             raise UsageError(f"--cwd {cwd}: give an absolute directory")
@@ -235,7 +252,8 @@ class Managed:
         if running is not None:
             self._check_movable(running, cli)
         member = self.store.add_managed_member(topic=team["topic"], name=name, cli=cli, role=role, cwd=str(path),
-                                               model=model or None, args=list(args or []), prompt=prompt or None)
+                                               model=model or None, args=list(args or []), prompt=prompt or None,
+                                               proxy=proxy or None)
         try:
             if running is None:
                 self.tmux.new_session(member["name"], member["cwd"],
@@ -343,14 +361,24 @@ class Managed:
         pane = self.tmux.panes().get(session) if session else None
         if pane is None or pane.dead or not pane.pid:
             return {"name": m["name"], "stopped": False, "why": "not running"}
+        pid = self.cli_pid(m, pane.pid)
 
         def ended() -> bool:
             now = self.tmux.panes().get(session)
-            return now is None or now.dead
+            return (now is None or now.dead) and not pid_alive(pid)
 
-        if not self._end_process(pane.pid, adapter(m["cli"]).exit_signal, ended):
-            raise UsageError(f"{m['name']}'s CLI (pid {pane.pid}) did not exit after SIGTERM")
+        if not self._end_process(pid, adapter(m["cli"]).exit_signal, ended):
+            raise UsageError(f"{m['name']}'s CLI (pid {pid}) did not exit after SIGTERM")
         return {"name": m["name"], "stopped": True}
+
+    def cli_pid(self, m: dict[str, Any], pane_pid: int) -> int:
+        """The process of member `m`'s CLI in its pane, whose pane process is `pane_pid`: the one
+        its Stop hook recorded when it runs in the pane, else the pane's process. A launcher that
+        runs the CLI as its child (`agent-dispatch` runs agy so) is the pane's process, and its
+        exit signal would end the launcher before the CLI."""
+        last = self.store.cli_session(agent=m["name"], cli=m["cli"])
+        pid = int((last or {}).get("cli_pid") or 0)
+        return pid if pid > 1 and descends_from(pid, pane_pid) else pane_pid
 
     def restart(self, name: str, *, fresh: bool = False, start_server: bool = True) -> dict[str, Any]:
         self.stop(name)
@@ -461,7 +489,7 @@ class Managed:
             prompt = self.render_prompt(team.get("resume_template") or DEFAULT_RESUME_TEMPLATE, team, m)
         else:
             prompt = self.first_prompt(team, m)
-        argv = ad.launch_argv(prompt, resume, model=m.get("model"), args=m.get("args") or [])
+        argv = ad.launch_argv(prompt, resume, model=m.get("model"), args=m.get("args") or [], proxy=m.get("proxy"))
         env = {k: v for k, v in self.env.items() if k not in AGENT_IDENTITY_ENV}
         env[MANAGED_ENV] = f"{team['topic']}/{m['name']}"
         env["DASTEAM_HOME"] = str(self.config.home)

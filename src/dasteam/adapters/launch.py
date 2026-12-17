@@ -13,6 +13,10 @@ from typing import Any
 
 from .base import SUPPORTED_CLIS
 
+# The LLM gateways the launcher of `claude`, `codex` and `agy` (dev-config's `agent-dispatch`)
+# takes as `--proxy=<gateway>`, its first argument only.
+PROXIES = ("prod", "staging")
+
 
 @dataclass(frozen=True)
 class CliAdapter:
@@ -29,18 +33,34 @@ class CliAdapter:
     resume_fields: tuple[str, ...] = ("session_id",)
     # A CLI exits cleanly when its terminal hangs up; `SIGTERM` follows after a grace period.
     exit_signal: int = signal.SIGHUP
+    # Whether its command is a launcher that takes the LLM gateway (`--proxy=prod|staging`) as its
+    # first argument and strips it before the CLI's own (`agent-dispatch`, see `PROXIES`).
+    proxy: bool = True
 
     def launch_argv(
         self, prompt: str | None, resume_id: str | None, *, model: str | None = None, args: list[str] | tuple[str, ...] = (),
+        proxy: str | None = None,
     ) -> list[str]:
-        """The CLI's command line, with the first prompt for the resumed or fresh conversation."""
+        """The CLI's command line, with the first prompt for the resumed or fresh conversation, and
+        `proxy` (a gateway of `PROXIES`) as the launcher's first argument."""
+        head = [self.executable, *self.proxy_argv(proxy)]
         opts = [*([self.model_flag, model] if model else []), *args]
         first_input = [*self.prompt_flag, prompt] if prompt else []
         if resume_id:
             if self.resume_id_last:
-                return [self.executable, *self.resume_prefix, *opts, resume_id, *first_input]
-            return [self.executable, *self.resume_prefix, resume_id, *opts, *first_input]
-        return [self.executable, *opts, *first_input]
+                return [*head, *self.resume_prefix, *opts, resume_id, *first_input]
+            return [*head, *self.resume_prefix, resume_id, *opts, *first_input]
+        return [*head, *opts, *first_input]
+
+    def proxy_argv(self, proxy: str | None) -> list[str]:
+        """The launcher's gateway argument; refused for a gateway the launcher does not take."""
+        if proxy is None:
+            return []
+        if not self.proxy:
+            raise ValueError(f"{self.cli} is not launched through the LLM gateway launcher: it takes no --proxy")
+        if proxy not in PROXIES:
+            raise ValueError(f"unknown gateway {proxy!r} (expected {'|'.join(PROXIES)})")
+        return [f"--proxy={proxy}"]
 
     def resume_id(self, session: dict[str, Any] | None) -> str | None:
         """The id this CLI resumes the conversation of session row `session` by."""
@@ -57,9 +77,11 @@ ADAPTERS: dict[str, CliAdapter] = {
     "claude": CliAdapter("claude", "claude", "--model", ("--resume",)),
     "codex": CliAdapter("codex", "codex", "--model", ("resume",), resume_id_last=True,
                         resume_fields=("thread_id", "session_id")),
+    # agy takes the first prompt of an interactive session as `--prompt-interactive`.
+    "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",)),
+    "grok": CliAdapter("grok", "grok", "--model", ("--resume",), proxy=False),
 }
-# The CLIs a managed team runs: those whose launch and resume lines have been verified. The others
-# (agy, grok) get an adapter here once they are.
+# The CLIs a managed team runs: those whose launch and resume lines have been verified.
 MANAGED_CLIS = tuple(ADAPTERS)
 assert set(MANAGED_CLIS) <= set(SUPPORTED_CLIS)
 

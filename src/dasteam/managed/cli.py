@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from ..adapters.base import SUPPORTED_CLIS
+from ..adapters.launch import PROXIES
 from ..config import DasteamConfig
 from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
 from ..platform import singleton
@@ -43,6 +44,9 @@ def add_parser(sub: Any) -> None:
     pa.add_argument("--cwd", required=True, help="where its CLI runs (absolute, on this host)")
     pa.add_argument("--model")
     pa.add_argument("--prompt", help="this member's first prompt instead of the team's template")
+    pa.add_argument("--proxy", nargs="?", const="prod", choices=PROXIES,
+                    help="run its CLI through the LLM gateway (default: prod), as its launcher's first argument "
+                         "`--proxy=GATEWAY` (claude, codex, agy)")
     pa.add_argument("--wait", type=float, default=MOVE_WAIT_S / 60.0, metavar="MINUTES",
                     help="moving a running member: how long to wait for it to be between turns (default: %(default)g)")
     for cmd, what in (("start", "start a member's CLI in its session (resuming its conversation)"),
@@ -135,7 +139,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             out, text = team, f"template of {team['topic']} replaced"
         elif cmd == "add":
             m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
-                       args=args.cli_args, wait_s=max(0.0, args.wait) * 60.0,
+                       args=args.cli_args, proxy=args.proxy, wait_s=max(0.0, args.wait) * 60.0,
                        say=lambda line: print(line, file=sys.stderr, flush=True))
             how = "moved" if m["moved"] else "added"
             out, text = m, f"{how} {m['name']} ({m['cli']}) in {m['cwd']}: `dasteam managed attach {m['name']}`"
@@ -176,7 +180,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
                 for m in t["members"]:
                     s = m.get("session")
                     act = f", active {fmt_age(now_ts() - s['activity'])} ago" if s and s.get("activity") else ""
-                    model = f" {m['model']}" if m.get("model") else ""
+                    model = (f" {m['model']}" if m.get("model") else "") + (f" via {m['proxy']}" if m.get("proxy") else "")
                     print(f"  {m['name']} ({m['cli']}{model}, {m['role']}): "
                           f"{_session_text(s, m['state_known'])}{act}")
             return 0
