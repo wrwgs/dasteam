@@ -172,6 +172,21 @@ class TestTreeSync(TempDirCase):
         objects = self.root / "objects"
         self.assertFalse(objects.exists() and any(objects.rglob("*.*")))
 
+    def test_tree_copy_telemetry_distinguishes_reuse_and_cached_snapshot(self) -> None:
+        expected = len(b"alpha") + len(b"beta") + len(b"#!/bin/sh\necho hi\n")
+        cold = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
+        self.assertEqual(cold["snapshot_bytes"], expected)
+        self.assertEqual(cold["source_bytes_copied"], expected)
+        self.assertFalse(cold["reused"])
+        reused = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
+        self.assertEqual(reused["snapshot_bytes"], expected)
+        self.assertEqual(reused["source_bytes_copied"], 0)
+        self.assertTrue(reused["reused"])
+        warm = mirror.ensure_tree(self.root, self.ws, self.tmp / "trees" / "j2" / "ws", job="j2")
+        self.assertEqual(warm["snapshot_bytes"], expected)
+        self.assertEqual(warm["source_bytes_copied"], 0)
+        self.assertFalse(warm["reused"])
+
     def test_file_limit_inclusive_excludes_git_builds_and_links(self) -> None:
         rec = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1", max_files=3)
         self.assertEqual(rec["file_count"], 3)

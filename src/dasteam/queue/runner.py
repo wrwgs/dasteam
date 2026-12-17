@@ -187,7 +187,9 @@ def run_gate(argv: list[str]) -> int:
         source_tree = mirror.source_tree_id(rec.get("source_tree"))
         print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
         tree_prep_record = {"duration_s": round(time.monotonic() - prep_start, 3),
-                            "file_count": rec.get("file_count"), "action": how, "ok": True}
+                            "file_count": rec.get("file_count"), "action": how, "ok": True,
+                            "snapshot_bytes": rec.get("snapshot_bytes"),
+                            "source_bytes_copied": rec.get("source_bytes_copied") if how == "synced" else 0}
 
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
