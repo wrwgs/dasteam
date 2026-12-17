@@ -134,9 +134,12 @@ class QueueWorker:
         cache_cap_gib: float = cache_prune.DEFAULT_CAP_GIB,
         tree_env: dict[str, str] | None = None,
         host_cgroups: bool = False,
+        persistent_trees: int | None = None,
     ) -> None:
         """`host_cgroups` (`queue worker --host-cgroups`): this worker owns its host's queue
-        cgroups, as `[local] host_cgroups` in its home's config says (either suffices)."""
+        cgroups, as `[local] host_cgroups` in its home's config says (either suffices).
+        `persistent_trees` (`--persistent-trees`): the generations it keeps (`generations`),
+        else its queue config's `persistent_tree_limit`."""
         self.store = store
         self.config = config
         self.name = validate_worker_name(name or socket.gethostname())
@@ -167,8 +170,10 @@ class QueueWorker:
                 raise UsageError(f"--host-trees needs a mirror store (--mirror-root or ${mirror.ROOT_ENV})")
             self.host_trees.mkdir(parents=True, exist_ok=True)
         # Persistent generations of host trees (`generations`), at most `persistent_tree_limit`.
-        self.pool = (generations.GenerationPool(self.host_trees, self.qcfg.persistent_tree_limit)
-                     if self.host_trees is not None else None)
+        if persistent_trees is not None and (self.host_trees is None or persistent_trees < 0):
+            raise UsageError("--persistent-trees takes a count of 0 or more, with --host-trees")
+        limit = self.qcfg.persistent_tree_limit if persistent_trees is None else persistent_trees
+        self.pool = generations.GenerationPool(self.host_trees, limit) if self.host_trees is not None else None
         self._measure_thread: threading.Thread | None = None
         # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
