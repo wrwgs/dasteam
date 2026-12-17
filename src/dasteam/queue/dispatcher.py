@@ -21,7 +21,7 @@ from .checks import result_hints
 from .delivered import LOCAL as DELIVERED_LOCAL
 from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog, QueueShadowLog
-from .manifest import normalize_cmd_tokens
+from .manifest import no_build_job, normalize_cmd_tokens
 from .rundata import CLOSE_EVS, START_EV, NeighbourTracker, log_files, record_from_series, run_events
 from .calibration import Calibrator
 from . import capabilities as caps
@@ -33,7 +33,15 @@ from .workload_shadow import WorkloadReservationShadow
 from .queue_cpu import QueueCpuMeter
 from ..platform import singleton
 from ..platform.local_guard import LocalServerGuard
-from ..platform.metrics import HostSampler, NfsSampler, boot_id, linux_mem_breakdown, named_tree_private_gib, process_table
+from ..platform.metrics import (
+    HostSampler,
+    NfsSampler,
+    boot_id,
+    linux_mem_breakdown,
+    mapped_file_sample,
+    named_tree_private_gib,
+    process_table,
+)
 from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from .graph import QueueGraph
@@ -57,6 +65,8 @@ from .scheduler import (
     pick_memory_victim,
     plan,
     mem_model_summary,
+    own_host_tree,
+    running_charge,
     reclaim_thrashing,
     shard_mem_cap_gib,
     shard_specs,
@@ -68,6 +78,27 @@ LOCAL_WORKER_NAME = LOCAL_HOST
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
 REMOTE_HOST_PREFIX = "worker:"
+
+
+def _mapped_fields(
+    est: PlanEstimate, job_id: str, *, private_copy: bool, resident: float,
+) -> dict[str, Any]:
+    """The running view's checkout key, expected mapped size and resident mapped size.
+
+    A missing sample is resident 0, which over-charges the tree rather than dropping it."""
+    checkout, mapped, res = running_charge(est, job_id, private_copy=private_copy, resident=resident)
+    return {"checkout": checkout, "mapped_gib": mapped, "mapped_resident_gib": res}
+
+
+def _live_mapped_resident(pids: list[int]) -> float:
+    """Largest file-backed resident size of the live pids.
+
+    A vanished or zombie pid is skipped, as the worker's sample skips it. An unreadable
+    live pid, or no measurement, counts as resident 0, which over-charges the tree."""
+    mapped, complete = mapped_file_sample(pids)
+    if not complete or mapped is None:
+        return 0.0
+    return float(mapped)
 
 DEFAULT_THREAD_ENV_VARS = (
     "RAYON_NUM_THREADS",
@@ -735,7 +766,8 @@ class Dispatcher:
         return shard_env
 
     def _spawn_shard(self, job: dict[str, Any], cand: CandidateShard, bound_gib: float, now: float,
-                     shadow: dict[str, Any] | None, default: dict[str, Any], *, bind_host: str | None = None) -> None:
+                     shadow: dict[str, Any] | None, default: dict[str, Any], history: History, *,
+                     bind_host: str | None = None) -> None:
         """Start a shard on the local host. `bind_host`: the host the job is bound to by this start,
         its first (`jobs.host`)."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
@@ -809,7 +841,8 @@ class Dispatcher:
             **default, cap_gib=round(cap_gib, 2),
             waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=self.containment.name,
-            tokens=self._tokens(cand.spec), tree="home", **self._start_fields(cand, bound_gib, attempt_n, shadow),
+            tokens=self._tokens(cand.spec), tree="home",
+            **self._start_fields(cand, bound_gib, attempt_n, shadow, history),
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_cpu_used.pop((job["id"], cand.shard_id), None)
@@ -854,6 +887,7 @@ class Dispatcher:
         now: float,
         shadow: dict[str, Any] | None,
         default: dict[str, Any],
+        history: History,
         *,
         bind_host: str | None = None,
     ) -> dict[str, Any]:
@@ -920,7 +954,7 @@ class Dispatcher:
             waited_s=round(max(0.0, now - cand.ready_at), 1),
             unprofiled=bool(cand.spec.get("unprofiled")), backend=str(worker_state.get("containment") or "remote"), worker=worker_name,
             tokens=self._tokens(cand.spec), tree=cand.tree, snapshot=snapshot,
-            **self._start_fields(cand, bound_gib, attempt_n, shadow),
+            **self._start_fields(cand, bound_gib, attempt_n, shadow, history),
         )
         self._credit.start((job["id"], cand.shard_id), now)
         self._live_units[(job["id"], cand.shard_id)] = {
@@ -1128,15 +1162,28 @@ class Dispatcher:
         return payload
 
     def _start_fields(self, cand: CandidateShard, bound_gib: float, attempt: int,
-                      shadow: dict[str, Any] | None) -> dict[str, Any]:
+                      shadow: dict[str, Any] | None, history: History) -> dict[str, Any]:
         """Freeze the estimate `cand` starts with (`_start_est`) and give the `start` event's fields
-        that record it: `est`, and `shadow` when the shadow predicted for this start."""
+        that record it: `est`, `private_shadow` (the private reservation, flag or not), and `shadow`
+        when the model shadow predicted for this start."""
         est = cand.start_estimate(bound_gib)
         self._start_est[(cand.job_id, cand.shard_id)] = (attempt, est)
-        out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec)}
+        out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec),
+                               "private_shadow": self._private_shadow_event(history, cand, bound_gib)}
         if shadow is not None:
             out["shadow"] = shadow
         return out
+
+    def _private_shadow_event(self, history: History, cand: CandidateShard, bound_gib: float) -> dict[str, Any]:
+        """The private profile beside the reservation this start used. A failure is recorded
+        and does not stop the start."""
+        src = cand.est.src if cand.est is not None else None
+        try:
+            return history.private_shadow(cand.spec, bound_gib, src)
+        except Exception as exc:
+            return {"status": "error", "error_type": type(exc).__name__,
+                    "typical_gib": None, "bound_gib": None, "source": None, "checkout": None,
+                    "mapped_gib": None, "actual_bound_gib": bound_gib, "actual_src": src}
 
     def _running_est(self, key: tuple[str, str], attempt: int, spec: dict[str, Any], history: History) -> PlanEstimate:
         """The estimate a running shard's attempt started with: frozen at its start, read back after
@@ -1503,6 +1550,11 @@ class Dispatcher:
                     wname = sh_host[len(REMOTE_HOST_PREFIX) :]
                     tok = str(sh.get("attempt_token") or "")
                     wstate = worker_states.get(wname)
+                    remote_private = own_host_tree(
+                        is_local=False,
+                        in_tree=not no_build_job(job["manifest"]["shards"]),
+                        host_trees=bool(wstate.get("host_trees")) if isinstance(wstate, dict) else False,
+                    )
                     w_online = wname in online_workers
                     w_receipts = (wstate.get("receipts") or {}) if isinstance(wstate, dict) else {}
                     w_units = (wstate.get("units") or {}) if isinstance(wstate, dict) else {}
@@ -1770,6 +1822,10 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                **_mapped_fields(
+                                    est, job["id"], private_copy=remote_private,
+                                    resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
+                                ),
                             )
                         )
                         prev_peak = float(sh.get("peak_gib") or 0.0)
@@ -1807,6 +1863,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
                             )
                         )
                         continue
@@ -1868,6 +1925,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
                             )
                         )
                     continue
@@ -2069,6 +2127,7 @@ class Dispatcher:
                             expected_s=est.expected_s,
                             timeout_s=spec.get("timeout_s"),
                             idempotent=bool(spec.get("idempotent")),
+                            **_mapped_fields(est, job["id"], private_copy=False, resident=0.0),
                         )
                     )
                     continue
@@ -2187,6 +2246,9 @@ class Dispatcher:
                         expected_s=est.expected_s,
                         timeout_s=spec.get("timeout_s"),
                         idempotent=bool(spec.get("idempotent")),
+                        **_mapped_fields(
+                            est, job["id"], private_copy=False, resident=_live_mapped_resident(st.pids),
+                        ),
                     )
                 )
                 prev_peak = float(sh.get("peak_gib") or 0.0)
@@ -2731,11 +2793,11 @@ class Dispatcher:
                 bind_host = None if bind is None else bind["host"]
                 comparison = workload_comparisons.get(key)
                 if local:
-                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, bind_host=bind_host)
+                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, history, bind_host=bind_host)
                 else:
                     spec_run = self._dispatch_remote_shard(
                         j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default,
-                        bind_host=bind_host)
+                        history, bind_host=bind_host)
                     next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                     if cand.tree == "host" and machine in tree_jobs:
                         tree_jobs[machine].add(j["id"])

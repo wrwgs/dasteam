@@ -37,12 +37,14 @@ import copy
 import math
 import re
 import statistics
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
 from ..config import QueueConfig
 from .capabilities import needs_reason
+from .checkout import checkout_root
 from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
 from .mem_spread import Fit, MemSpread
 
@@ -95,6 +97,64 @@ def declared_mem_gib(typical: float, upper: float, source: str, declared: Any) -
     return (min(typical, decl) if measured else decl), decl, "declared"
 
 
+def own_host_tree(*, is_local: bool, in_tree: bool, host_trees: bool) -> bool:
+    """Whether the shard runs in its own per-job copy of the workspace.
+
+    A remote worker that keeps host trees does, for a job that has a build. The dispatcher
+    host, a worker without host trees, and a job with no build do not. A running shard and a
+    waiting shard of one job use this same predicate, so they share one charge key."""
+    return (not is_local) and in_tree and host_trees
+
+
+def mapped_tree_charge(parts: Any) -> float:
+    """Mapped files still to load, in GiB, added linearly beside `committed_mem_gib`.
+
+    Each part is `(checkout, expected_gib, resident_gib)`. A part with no checkout or no expected
+    size contributes nothing. Per checkout the charge is the largest expected size among its
+    shards minus the largest size resident in one of them, and at least zero. It is not scaled
+    by the pending factor and it does not enter the quadrature of the private tails. The maximum
+    is an assumption: shards of one checkout that map disjoint libraries (two packages) can need
+    more than it. Two checkouts that share files are both charged."""
+    acc: dict[str, list[float]] = {}
+    for checkout, expected, resident in parts:
+        if not checkout or expected is None:
+            continue
+        slot = acc.get(checkout)
+        exp, res = float(expected), float(resident or 0.0)
+        if slot is None:
+            acc[checkout] = [exp, res]
+        else:
+            if exp > slot[0]:
+                slot[0] = exp
+            if res > slot[1]:
+                slot[1] = res
+    return sum(max(0.0, exp - res) for exp, res in acc.values())
+
+
+def candidate_mapped(
+    cand: "CandidateShard", *, worker: str | None, is_local: bool, host_trees: bool,
+) -> tuple[str | None, float | None, float]:
+    """The candidate's part of `mapped_tree_charge` on `worker`. A job that runs in a per-job
+    host tree maps its own copy, so its checkout does not share a charge with another job."""
+    est = cand.est_on(worker)
+    if est.mapped_gib is None or not est.checkout:
+        return (None, None, 0.0)
+    private_copy = own_host_tree(is_local=is_local, in_tree=cand.in_tree, host_trees=host_trees)
+    key = f"{cand.job_id}:{est.checkout}" if private_copy else est.checkout
+    return (key, float(est.mapped_gib), 0.0)
+
+
+def running_charge(
+    est: "PlanEstimate", job_id: str, *, private_copy: bool, resident: float,
+) -> tuple[str | None, float | None, float]:
+    """A running shard's `(checkout, expected mapped, resident mapped)` from the estimate recorded
+    at its start. No expected mapped: it stays on the combined reservation and adds no charge."""
+    if est.mapped_gib is None or not est.checkout:
+        return (None, None, 0.0)
+    key = f"{job_id}:{est.checkout}" if private_copy else est.checkout
+    return (key, float(est.mapped_gib), max(0.0, float(resident)))
+
+
 class History:
     """Learns memory bounds, mean cores, and median wall durations from measured runs.
 
@@ -107,6 +167,13 @@ class History:
         self.rows = list(rows or [])
         self.cfg = cfg if cfg is not None else QueueConfig()
         self.spread = MemSpread(self.cfg.mem_exceed_target)
+        self._identity_views: dict[tuple[str, ...], History] = {}
+        self._reset_private_windows()
+        self.private_spread = MemSpread(
+            self.cfg.mem_exceed_target, peak="private_peak_v1_gib",
+            typical=self._planned_private_typical)
+        self._checkout_cache: dict[str, str | None] = {}
+        self._has_adjusted: bool | None = None
         self._peaks: dict[str, tuple[tuple[Any, ...], float]] = {}  # key_exact -> (version, `mem_peak_gib`)
         self._by_exact: dict[str, list[dict[str, Any]]] = {}
         self._by_family: dict[str, list[dict[str, Any]]] = {}
@@ -120,12 +187,26 @@ class History:
         return (row["key_exact"], workload) if workload else (row["key_exact"],)
 
     def workload_view(self) -> History:
-        """Share the current rows and fits while selecting workload memory keys for comparisons."""
+        """Share the current rows and fits while selecting workload memory keys for comparisons.
+
+        One view per identity selection, kept across ticks. Its private windows follow the
+        shared rows; they are not the production history's, because the identity changes
+        which key a row is filed under."""
         if self.cfg.workload_identity:
             return self
+        key = tuple(self.cfg.workload_identity_profiles)
+        view = self._identity_views.get(key)
+        if view is not None:
+            return view
         view = copy.copy(self)
         view.cfg = copy.copy(self.cfg)
         view.cfg.workload_identity = True
+        view._identity_views = {}
+        view._reset_private_windows()
+        view.private_spread = MemSpread(
+            view.cfg.mem_exceed_target, peak="private_peak_v1_gib",
+            typical=view._planned_private_typical)
+        self._identity_views[key] = view
         return view
 
     def memory_key(self, spec: dict[str, Any]) -> str:
@@ -157,10 +238,11 @@ class History:
         drop = 0
         while drop < len(self.rows) and self.rows[drop]["recorded_at"] < cutoff:
             drop += 1
+        dropped_rows = self.rows[:drop] if drop else []
         if drop:
             gone_exact: dict[str, int] = {}
             gone_family: dict[str, int] = {}
-            for r in self.rows[:drop]:
+            for r in dropped_rows:
                 for key in self._exact_keys(r):
                     gone_exact[key] = gone_exact.get(key, 0) + 1
                 gone_family[r["key_family"]] = gone_family.get(r["key_family"], 0) + 1
@@ -172,16 +254,25 @@ class History:
                     else:
                         del by[key][:n]
             gone_keys = [k for k in gone_exact if k not in self._by_exact]
-            self.spread.forget(gone_keys, [k for k in gone_family if k not in self._by_family])
+            dropped_families = [k for k in gone_family if k not in self._by_family]
+            self.spread.forget(gone_keys, dropped_families)
+            self.private_spread.forget(gone_keys, dropped_families)
+            self._forget_adjusted_flag()
             for k in gone_keys:
                 self._peaks.pop(k, None)
+        appended: list[dict[str, Any]] = []
         for r in new_rows:
             if r["recorded_at"] < cutoff:
                 continue
             self.rows.append(r)
+            appended.append(r)
             for key in self._exact_keys(r):
                 self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
+        if new_rows:
+            self._forget_adjusted_flag()
+        if dropped_rows or appended:
+            self._advance_private(dropped_rows, appended)
         return True
 
     def inputs_version(self, key_exact: str, key_family: str) -> tuple[Any, ...]:
@@ -194,6 +285,8 @@ class History:
         for rows in (self._by_exact.get(key_exact), self._by_family.get(key_family)):
             out.extend((len(rows), rows[0].get("recorded_at"), rows[-1].get("recorded_at")) if rows else (0, None, None))
         out.append(self._global_spread()[0])
+        if self.cfg.private_memory_admission:
+            out.append(self.private_spread.global_fit(self.rows, self._private_scored)[0])
         return tuple(out)
 
     @staticmethod
@@ -367,6 +460,268 @@ class History:
         if spec.get("mem_cap_gib") is not None:
             upper = max(typical, min(upper, self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec["mem_cap_gib"])))
         return declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
+
+    @staticmethod
+    def _adjusted_mapped(r: dict[str, Any]) -> float | None:
+        """An `rss_adjusted` row's mapped peak, or None. `rss_conservative` stores `ru_maxrss`
+        in the private field and a null mapped peak, so it is not a split measurement."""
+        if r.get("private_source_v1") != "rss_adjusted":
+            return None
+        mapped = r.get("mapped_peak_v1_gib")
+        return None if mapped is None else float(mapped)
+
+    @staticmethod
+    def _private_peak(r: dict[str, Any]) -> float | None:
+        """A row's private peak when the source is adjusted or sampled-only. A sampled-only peak
+        is usable only at a level that also has an adjusted mapped figure (the caller checks)."""
+        if r.get("private_source_v1") not in ("rss_adjusted", "sampled_only"):
+            return None
+        peak = r.get("private_peak_v1_gib")
+        return None if peak is None else float(peak)
+
+    def _forget_adjusted_flag(self) -> None:
+        """Drop the cached adjusted-figure flag on this history and on each workload view.
+
+        The flag is a bool. A view is a shallow copy, so it keeps whatever value it had
+        when the parent advances unless this clears it too. The view's private fits stay:
+        a fit is rebuilt when the version of the runs it was made from changes, and a fit
+        whose runs did not change is left. `_peaks` and `_checkout_cache` are the parent's
+        dicts; the copy does not own them."""
+        self._has_adjusted = None
+        for view in self._identity_views.values():
+            view._has_adjusted = None
+
+    def _history_has_adjusted(self) -> bool:
+        """Whether this history holds an `rss_adjusted` mapped figure.
+
+        A `sampled_only` private peak is scored only then. Cleared when rows are appended or
+        dropped (`advance`)."""
+        if self._has_adjusted is None:
+            self._has_adjusted = any(self._adjusted_mapped(r) is not None for r in self.rows)
+        return self._has_adjusted
+
+    def _private_scored(self, r: dict[str, Any]) -> bool:
+        """A row the private spread scores: a valid sample with a private peak.
+
+        `sampled_only` counts only once the history holds an adjusted mapped figure.
+        `rss_conservative` and a row with no private peak do not."""
+        if not self._valid_memory_sample(r) or self._private_peak(r) is None:
+            return False
+        if r.get("private_source_v1") == "sampled_only" and not self._history_has_adjusted():
+            return False
+        return True
+
+    def _reset_private_windows(self) -> None:
+        """Empty the private-typical windows. The next lookup rebuilds them from `rows`."""
+        self._private_exact_peaks: dict[str, deque[float]] = {}
+        self._private_exact_mapped: dict[str, bool] = {}
+        self._private_fam_peaks: dict[str, deque[float]] = {}
+        self._private_fam_mapped: dict[str, bool] = {}
+        self._private_typ: dict[int, float | None] = {}
+        self._private_anchor: int | None = None
+        self._private_folded = 0
+        self._private_dirty = False
+
+    def _fold_private_rows(self, rows: list[dict[str, Any]]) -> None:
+        """Fold `rows` into the private windows, in order, each scored from the rows before it.
+
+        The same rule as `shard_private_profile`: the memory key's own last 20 non-censored
+        private peaks when that key already has an adjusted mapped figure, else the family's
+        when it has one and at least three such peaks, else none (the row is not scored).
+        The median is floored at 0.25 GiB and rounded to 3 decimals, as the planned typical is.
+        A row filed under both an exact key and a workload key updates both. `typ_gib` is
+        left alone: it is the combined reservation's planned typical."""
+        exact_peaks = self._private_exact_peaks
+        exact_mapped = self._private_exact_mapped
+        fam_peaks = self._private_fam_peaks
+        fam_mapped = self._private_fam_mapped
+        out = self._private_typ
+        for r in rows:
+            key = self.memory_key(r)
+            fam = r["key_family"]
+            ep = exact_peaks.get(key)
+            if exact_mapped.get(key) and ep:
+                typical: float | None = max(0.25, round(float(statistics.median(ep)), 3))
+            else:
+                fp = fam_peaks.get(fam)
+                if fam_mapped.get(fam) and fp is not None and len(fp) >= 3:
+                    typical = max(0.25, round(float(statistics.median(fp)), 3))
+                else:
+                    typical = None
+            out[id(r)] = typical
+            peak, mapped = self._private_contribution(r)
+            if peak is None and not mapped:
+                continue
+            for k in self._exact_keys(r):
+                if peak is not None:
+                    exact_peaks.setdefault(k, deque(maxlen=20)).append(peak)
+                if mapped:
+                    exact_mapped[k] = True
+            if peak is not None:
+                fam_peaks.setdefault(fam, deque(maxlen=20)).append(peak)
+            if mapped:
+                fam_mapped[fam] = True
+
+    def _rebuild_private_typicals(self) -> None:
+        """Rebuild the private windows from every current row."""
+        self._private_exact_peaks = {}
+        self._private_exact_mapped = {}
+        self._private_fam_peaks = {}
+        self._private_fam_mapped = {}
+        self._private_typ = {}
+        self._fold_private_rows(self.rows)
+        self._private_anchor = id(self.rows[0]) if self.rows else None
+        self._private_folded = len(self.rows)
+        self._private_dirty = False
+        self.private_spread.clear()
+
+    def _private_contribution(self, r: dict[str, Any]) -> tuple[float | None, bool]:
+        """The peak and adjusted-mapped bit this row adds to a private window.
+
+        A row that is not a valid sample, a censored peak, and a source other than
+        adjusted or sampled-only add nothing. Dropping such a row leaves every later
+        typical as a history of the rows still held would plan it."""
+        if not self._valid_memory_sample(r):
+            return None, False
+        peak = None if self._censored(r) else self._private_peak(r)
+        return peak, self._adjusted_mapped(r) is not None
+
+    def _advance_private(self, dropped: list[dict[str, Any]], appended: list[dict[str, Any]]) -> None:
+        """Fold `appended` and release `dropped` on this history and on each kept identity view.
+
+        A dropped row that added a private peak or an adjusted mapped figure was in the
+        prior of later rows, so the next lookup rebuilds. Any other drop leaves the windows."""
+        self._advance_private_self(dropped, appended)
+        for view in self._identity_views.values():
+            view._advance_private_self(dropped, appended)
+
+    def _advance_private_self(self, dropped: list[dict[str, Any]], appended: list[dict[str, Any]]) -> None:
+        if self._private_anchor is None:
+            return
+        expected = len(self.rows) - len(appended) + len(dropped)
+        contributed = any(self._private_contribution(r) != (None, False) for r in dropped)
+        if contributed or self._private_folded != expected:
+            # A contributing row was in the prior of later rows. Their typicals are not
+            # the ones a history of the rows still held would plan, so the windows are rebuilt.
+            self._private_dirty = True
+            return
+        for r in dropped:
+            self._private_typ.pop(id(r), None)
+        if appended:
+            self._fold_private_rows(appended)
+        self._private_folded = len(self.rows)
+        self._private_anchor = id(self.rows[0]) if self.rows else None
+
+    def _sync_private_typicals(self) -> None:
+        """Rebuild when a drop invalidated the windows. An append was folded in `advance`."""
+        rows = self.rows
+        if (self._private_dirty or self._private_anchor is None
+                or self._private_folded != len(rows)
+                or (rows and self._private_anchor != id(rows[0]))):
+            self._rebuild_private_typicals()
+
+    def _planned_private_typical(self, row: dict[str, Any]) -> float | None:
+        """The private typical reconstructed for `row` (`MemSpread`'s score baseline).
+
+        New rows are folded when they are appended. A drop of a row that added a private
+        peak or an adjusted mapped figure rebuilds on the next lookup; a drop of any other
+        row leaves the windows. A row with no prior typical returns None and is not scored."""
+        self._sync_private_typicals()
+        return self._private_typ.get(id(row))
+
+    def _private_spread(self, key_exact: str, key_family: str) -> Fit | None:
+        """The private-peak spread, the same chain as `mem_spread`: the command shrunk to its
+        family, the family to the global private fit. None while that global fit has too few
+        scored runs. The global fit is the shrinkage prior only; it does not qualify a shard."""
+        global_fit = self.private_spread.global_fit(self.rows, self._private_scored)
+        if global_fit[1] is None:
+            return None
+        family = self.private_spread.family_fit(
+            key_family, self._by_family.get(key_family), global_fit, self._private_scored)
+        if family[1] is None:
+            return None
+        return self.private_spread.command_fit(
+            key_exact, self._by_exact.get(key_exact), family, self._private_scored)
+
+    def _level_private(self, rows: list[dict[str, Any]]) -> tuple[list[float], float] | None:
+        """The last 20 non-censored private peaks of one level and that level's largest adjusted
+        mapped size, or None when the level has no adjusted mapped figure or no such peak."""
+        valid = [r for r in rows if self._valid_memory_sample(r)]
+        mapped = [m for r in valid if (m := self._adjusted_mapped(r)) is not None]
+        if not mapped:
+            return None
+        peaks = [p for r in valid if not self._censored(r) and (p := self._private_peak(r)) is not None]
+        if not peaks:
+            return None
+        return peaks[-20:], max(mapped)
+
+    def shard_private_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
+        """`(typical, upper, source, mapped)` when private admission can reserve this shard,
+        else None (keep today's combined reservation and add no tree charge).
+
+        Off unless `private_memory_admission` is set. The profile itself is
+        `private_admission_profile`, which a start records even then."""
+        if not self.cfg.private_memory_admission:
+            return None
+        return self.private_admission_profile(spec)
+
+    def private_admission_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
+        """`(typical, upper, source, mapped)` for `spec`, whether or not admission uses it.
+
+        The private typical and the mapped expectation come from the same level: the command's
+        own runs when those include an adjusted mapped figure, else its family's when the family
+        has one and at least three private peaks. The upper bound is that typical under the
+        private spread (`_private_spread`): the same exceedance target as the combined
+        reservation, with the order statistic only once the command's own window defines one.
+        Each past run is scored against the private typical that rule would have planned from
+        earlier peaks, not against the stored combined `typ_gib`.
+        No private spread fit, and the profile is None. A global private
+        distribution does not by itself qualify a shard."""
+        key = self.memory_key(spec)
+        exact = self._level_private(self._by_exact.get(key, []))
+        if exact is not None:
+            peaks, mapped = exact
+            source = f"exact({len(peaks)})"
+        else:
+            family = self._level_private(self._by_family.get(spec["key_family"], []))
+            if family is None:
+                return None
+            peaks, mapped = family
+            if len(peaks) < 3:
+                return None
+            source = f"family({len(peaks)})"
+        typical = max(0.25, round(float(statistics.median(sorted(peaks))), 3))
+        fit = self._private_spread(key, spec["key_family"])
+        if fit is None:
+            return None
+        cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
+        reserved = max(typical, min(self.private_spread.reservation_gib(typical, fit), cap))
+        return typical, max(typical, round(reserved, 3)), source, mapped
+
+    def private_shadow(self, spec: dict[str, Any], actual_bound_gib: float,
+                       actual_src: str | None) -> dict[str, Any]:
+        """The private reservation a start would have used, beside the one it did use.
+
+        Recorded on every start while `private_memory_admission` is off, so a replay can see
+        the decision admission did not apply. `status` is `reserved` when the level qualifies
+        and `cwd` is inside a checkout; otherwise `unavailable`. A missing profile leaves the
+        private numbers None; a missing checkout leaves `checkout` None. The flag does not
+        change this."""
+        profile = self.private_admission_profile(spec)
+        checkout = checkout_root(spec.get("cwd"), self._checkout_cache)
+        typical = bound = source = mapped = None
+        if profile is not None:
+            typical, bound, source, mapped = profile
+        return {
+            "status": "reserved" if profile is not None and checkout is not None else "unavailable",
+            "typical_gib": typical,
+            "bound_gib": bound,
+            "source": source,
+            "checkout": checkout,
+            "mapped_gib": mapped,
+            "actual_bound_gib": actual_bound_gib,
+            "actual_src": actual_src,
+        }
 
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
         """Median wall time of the last successful runs of this command, else of its family
@@ -683,6 +1038,7 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
     committed, _, _ = committed_mem_gib(
         [r.mem_item for r in running], pending_factor=cfg.mem_pending_factor
     )
+    committed += mapped_tree_charge((r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in running)
     known = [r for r in running if r.mean_gib is not None]
     return {
         "shards": len(running),
@@ -775,22 +1131,33 @@ class PlanEstimate:
     src: str = "default"
     raw: tuple[float, ...] | None = None
     roll_neighbours: tuple[tuple[str, ...], ...] | None = None  # workload model input, retained with the memo
+    # Set together when private admission reserved this shard: the expected mapped size and the
+    # checkout it is charged to. Both None: the combined reservation, no tree charge.
+    mapped_gib: float | None = None
+    checkout: str | None = None
 
     def to_event(self) -> dict[str, Any]:
         """As the `start` event's `est` records it."""
-        return {"src": self.src, "typical": self.typical_gib, "bound": self.bound_gib, "mean": self.mean_gib,
-                "cores": self.cores, "expected_s": self.expected_s,
-                "raw": None if self.raw is None else list(self.raw)}
+        ev: dict[str, Any] = {"src": self.src, "typical": self.typical_gib, "bound": self.bound_gib,
+                              "mean": self.mean_gib, "cores": self.cores, "expected_s": self.expected_s,
+                              "raw": None if self.raw is None else list(self.raw)}
+        if self.mapped_gib is not None:
+            ev["mapped"] = self.mapped_gib
+        if self.checkout is not None:
+            ev["checkout"] = self.checkout
+        return ev
 
     @classmethod
     def from_event(cls, est: Any) -> PlanEstimate | None:
         """The estimate a `start` event's `est` recorded, None for one that does not parse."""
         try:
-            mean, raw = est.get("mean"), est.get("raw")
+            mean, raw, mapped = est.get("mean"), est.get("raw"), est.get("mapped")
             return cls(typical_gib=float(est["typical"]), bound_gib=float(est["bound"]),
                        mean_gib=None if mean is None else float(mean), cores=float(est["cores"]),
                        expected_s=float(est["expected_s"]), src=str(est.get("src") or "default"),
-                       raw=None if raw is None else tuple(float(v) for v in raw))
+                       raw=None if raw is None else tuple(float(v) for v in raw),
+                       mapped_gib=None if mapped is None else float(mapped),
+                       checkout=None if est.get("checkout") is None else str(est.get("checkout")))
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
 
@@ -801,7 +1168,15 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
     peak P[6] and as the reservation the command's spread on it (`History.shard_reservation_gib`;
     the calibrated high peak P[7] while `history` has no spread), floored as History floors them
     (typical >= 0.25, reservation >= max(0.5, typical)), then the declaration (`declared_mem_gib`,
-    a measured estimate); the mean memory P[0], the cores P[2] and the expected seconds P[4]."""
+    a measured estimate); the mean memory P[0], the cores P[2] and the expected seconds P[4].
+    Private admission, when it qualifies, replaces those memory numbers: the model was fitted to
+    combined peaks. Cores and expected seconds stay the model's."""
+    private = private_plan_memory(history, spec)
+    if private is not None:
+        typical, bound, mean, mapped, checkout = private
+        return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=float(pred[2]),
+                            expected_s=float(pred[4]), src="private", raw=tuple(float(v) for v in raw),
+                            mapped_gib=mapped, checkout=checkout)
     if history.cfg.memory_predictor == "history":
         typical, bound, _ = history.shard_mem_profile_gib(spec)
         mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
@@ -816,11 +1191,36 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
                         expected_s=float(pred[4]), src="model", raw=tuple(float(v) for v in raw))
 
 
+def private_plan_memory(
+    history: History, spec: dict[str, Any],
+) -> tuple[float, float, float | None, float, str] | None:
+    """The private reservation when the flag is on, the shard's level has an adjusted mapped
+    figure and its cwd is inside a checkout: `(typical, bound, mean, mapped, checkout)`.
+    None keeps today's combined reservation (the model's, when that is what admission uses) and
+    adds no tree charge. A checkout that cannot be found is None even when the level qualifies."""
+    profile = history.shard_private_profile(spec)
+    if profile is None:
+        return None
+    typical, upper, source, mapped = profile
+    checkout = checkout_root(spec.get("cwd"), history._checkout_cache)
+    if checkout is None:
+        return None
+    typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
+    mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
+    return typical, bound, mean, mapped, checkout
+
+
 def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimate:
     """The default predictor's plan estimate: the History lookups the scheduler has always planned
-    with (`shard_mem_profile_gib`, `mem_mean_gib`, `shard_estimate`)."""
-    typical, bound, _ = history.shard_mem_profile_gib(spec)
+    with (`shard_mem_profile_gib`, `mem_mean_gib`, `shard_estimate`). With private admission on
+    and a qualifying level, the memory fields are that level's private bound and mapped size."""
     exp_s, cores = history.shard_estimate(spec)
+    private = private_plan_memory(history, spec)
+    if private is not None:
+        typical, bound, mean, mapped, checkout = private
+        return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=cores,
+                            expected_s=exp_s, src="private", mapped_gib=mapped, checkout=checkout)
+    typical, bound, _ = history.shard_mem_profile_gib(spec)
     return PlanEstimate(typical_gib=typical, bound_gib=bound,
                         mean_gib=history.mem_mean_gib(history.memory_key(spec), spec["key_family"]),
                         cores=cores, expected_s=exp_s)
@@ -845,6 +1245,12 @@ class RunningShardView:
     idempotent: bool = False
     worker: str | None = None
     mean_gib: float | None = None  # measured time-averaged memory of this command, if known
+    # Private admission: the checkout the mapped charge uses (already resolved for a host-tree
+    # copy), the expected mapped size frozen at start, and the largest mapped size resident now.
+    # `mapped_gib` None: this shard's bound is the combined peak and it adds no charge.
+    checkout: str | None = None
+    mapped_gib: float | None = None
+    mapped_resident_gib: float = 0.0
 
     @property
     def eff_typical_gib(self) -> float:
@@ -924,11 +1330,17 @@ class CandidateShard:
         self.need_cores, self.expected_s = e.cores, e.expected_s
 
     def start_estimate(self, bound_gib: float) -> PlanEstimate:
-        """The estimate it starts with: its fields, reserving `bound_gib`, from the source of `est`."""
+        """The estimate it starts with: its fields, reserving `bound_gib`, from the source of `est`.
+
+        The mapped size and checkout come from `est` as well, so a started shard keeps the tree
+        charge frozen at admission."""
+        est = self.est
         return PlanEstimate(typical_gib=self.typical_gib, bound_gib=bound_gib, mean_gib=self.mean_gib,
                             cores=self.need_cores, expected_s=self.expected_s,
-                            src=self.est.src if self.est is not None else "default",
-                            raw=self.est.raw if self.est is not None else None)
+                            src=est.src if est is not None else "default",
+                            raw=est.raw if est is not None else None,
+                            mapped_gib=None if est is None else est.mapped_gib,
+                            checkout=None if est is None else est.checkout)
 
 
 @dataclass
@@ -995,6 +1407,17 @@ def _pool_conflict(
     return None
 
 
+def _committed_with_charge(
+    items: list[tuple[float, ...]],
+    parts: Any,
+    pending_factor: float,
+) -> float:
+    """Committed private memory plus the mapped-file charge. The charge is linear and is not
+    scaled by `pending_factor`."""
+    committed, _, _ = committed_mem_gib(items, pending_factor=pending_factor)
+    return committed + mapped_tree_charge(parts)
+
+
 def _check_admission(
     cand: CandidateShard,
     *,
@@ -1008,8 +1431,12 @@ def _check_admission(
     worker_running_count: int | None = None,
     worker_exclusive: int = 0,
     worker: str | None = None,
+    mapped_parts: list[tuple[str | None, float | None, float]] | None = None,
+    cand_part: tuple[str | None, float | None, float] | None = None,
 ) -> str | None:
-    """Why `cand` may not start on `worker` (its estimate there), None when it may."""
+    """Why `cand` may not start on `worker` (its estimate there), None when it may.
+    The mapped charge of `mapped_parts` plus `cand_part` is added to the committed memory,
+    linearly, and is not scaled by the pending factor."""
     w_count = total_running_count if worker_running_count is None else worker_running_count
     pool_why = _pool_conflict(
         cand.spec.get("pools") or {},
@@ -1024,15 +1451,15 @@ def _check_admission(
         for ws in active_writes:
             if write_sets_overlap(cand.spec["writes"], ws):
                 return "writes"
-    new_committed, _, _ = committed_mem_gib(
-        [*active_mem_items, cand.item_on(worker)],
-        pending_factor=cfg.mem_pending_factor,
+    parts = [*(mapped_parts or []), cand_part if cand_part is not None else (None, None, 0.0)]
+    new_committed = _committed_with_charge(
+        [*active_mem_items, cand.item_on(worker)], parts, cfg.mem_pending_factor,
     )
     if new_committed > avail_room_gib:
         if w_count > 0:
             return "mem"
-        cur_committed, _, _ = committed_mem_gib(
-            active_mem_items, pending_factor=cfg.mem_pending_factor
+        cur_committed = _committed_with_charge(
+            active_mem_items, mapped_parts or [], cfg.mem_pending_factor,
         )
         if (avail_room_gib - cur_committed) < 1.0:
             return "mem"
@@ -1053,6 +1480,9 @@ def _fits_beside(
     worker_exclusive: int,
     cfg: QueueConfig,
     worker: str | None = None,
+    mapped_parts: list[tuple[str | None, float | None, float]] | None = None,
+    cand_part: tuple[str | None, float | None, float] | None = None,
+    held_part: tuple[str | None, float | None, float] | None = None,
 ) -> bool:
     """Whether `held` would still find its CPU, memory and pools on this worker (`worker`, by which
     both are estimated) with `cand` running there (`worker_running_count` / `worker_exclusive`: the
@@ -1060,13 +1490,15 @@ def _fits_beside(
     pools_after = dict(running_pools)
     for name, need in (cand.spec.get("pools") or {}).items():
         pools_after[name] = pools_after.get(name, 0) + need
-    both_committed, _, _ = committed_mem_gib(
+    both_committed = _committed_with_charge(
         [
             *active_mem_items,
             cand.item_on(worker),
             held.item_on(worker),
         ],
-        pending_factor=cfg.mem_pending_factor,
+        [*(mapped_parts or []), cand_part if cand_part is not None else (None, None, 0.0),
+         held_part if held_part is not None else (None, None, 0.0)],
+        cfg.mem_pending_factor,
     )
     return (
         cand.est_on(worker).cores + held.est_on(worker).cores <= cpu_avail
@@ -1091,6 +1523,7 @@ def _shadow_time(
     avail_room_gib: float,
     cfg: QueueConfig,
     worker: str | None = None,
+    held_part: tuple[str | None, float | None, float] | None = None,
 ) -> float:
     """EASY shadow time: how long until enough running shards have ended for `held` to start on
     `worker` (its estimate there), using unclamped CPU/memory deficits and the same statistical
@@ -1099,12 +1532,13 @@ def _shadow_time(
         return 30.0
     pending = sorted(running, key=lambda r: r.remaining_s(now))
     held_writes = held.spec.get("writes") or []
+    held_mapped = held_part if held_part is not None else (None, None, 0.0)
     cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
     for i, r in enumerate(pending):
         rem_items = [p.mem_item for p in pending[i:]]
-        need_committed, _, _ = committed_mem_gib(
-            [*rem_items, held.item_on(worker)],
-            pending_factor=cfg.mem_pending_factor,
+        parts = [(p.checkout, p.mapped_gib, p.mapped_resident_gib) for p in pending[i:]]
+        need_committed = _committed_with_charge(
+            [*rem_items, held.item_on(worker)], [*parts, held_mapped], cfg.mem_pending_factor,
         )
         if (
             held.est_on(worker).cores <= cpu
@@ -1162,6 +1596,7 @@ class _WorkerState:
     running_count: int
     backpressure: str | None
     max_starts: int
+    mapped_parts: list[tuple[str | None, float | None, float]] = field(default_factory=list)
     exclusive_running: int = 0  # exclusive pool units running here, incl. starts this tick
     draining: bool = False  # may run the waiting lead exclusive shard: drains for it
     starts: int = 0
@@ -1214,25 +1649,36 @@ class _HostTimeline:
     cpu_avail_raw: float
     room_gib: float
     pending_factor: float
-    # (end s from now, cores, memory held now in GiB, memory terms, writes), by end
-    items: list[tuple[float, float, float, tuple[float, float, float], list[str]]] = field(default_factory=list)
+    # (end s from now, cores, memory held now in GiB, memory terms, writes, mapped part), by end
+    items: list[tuple[float, float, float, tuple[float, float, float], list[str], tuple[str | None, float | None, float]]] = field(default_factory=list)
     sums: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     held_gib: float = 0.0  # the memory its work holds now, which its ends give back
 
-    def admits_when_empty(self, mem_item: tuple[float, ...]) -> bool:
-        """Whether a shard of `mem_item` is admitted here once all its work has ended: its memory
-        fits the room then, or the room is at least the 1 GiB on which admission admits any need
-        on an empty host (`_check_admission`)."""
+    def admits_when_empty(
+        self, mem_item: tuple[float, ...],
+        mapped: tuple[str | None, float | None, float] | None = None,
+    ) -> bool:
+        """Whether a shard of `mem_item` is admitted here once all its work has ended: its memory,
+        including its own mapped charge, fits the room then, or the room is at least the 1 GiB on
+        which admission admits any need on an empty host (`_check_admission`)."""
         room = self.room_gib + self.held_gib
-        return room >= 1.0 or _mem_total(*_mem_terms(mem_item, max(0.0, self.pending_factor))) <= room
+        if room >= 1.0:
+            return True
+        need = _mem_total(*_mem_terms(mem_item, max(0.0, self.pending_factor)))
+        need += mapped_tree_charge([mapped if mapped is not None else (None, None, 0.0)])
+        return need <= room
 
-    def add(self, end_s: float, cores: float, mem_gib: float, mem_item: tuple[float, ...], writes: list[str]) -> None:
+    def add(
+        self, end_s: float, cores: float, mem_gib: float, mem_item: tuple[float, ...], writes: list[str],
+        mapped: tuple[str | None, float | None, float] | None = None,
+    ) -> None:
         """Work that holds `cores` and `mem_item` from now until `end_s`."""
         terms = _mem_terms(mem_item, max(0.0, self.pending_factor))
+        part = mapped if mapped is not None else (None, None, 0.0)
         i = len(self.items)
         while i > 0 and self.items[i - 1][0] > end_s:
             i -= 1
-        self.items.insert(i, (end_s, cores, mem_gib, terms, writes))
+        self.items.insert(i, (end_s, cores, mem_gib, terms, writes, part))
         self.cpu_avail_raw -= cores
         self.held_gib += mem_gib
         for k in range(3):
@@ -1242,7 +1688,10 @@ class _HostTimeline:
         """When all its work has ended."""
         return self.items[-1][0] if self.items else 0.0
 
-    def wait_s(self, cores: float, mem_item: tuple[float, ...], writes: list[str]) -> float:
+    def wait_s(
+        self, cores: float, mem_item: tuple[float, ...], writes: list[str],
+        mapped: tuple[str | None, float | None, float] | None = None,
+    ) -> float:
         """When a shard of `cores`, `mem_item` and `writes` finds room here: the first end after
         which its cores and its memory (`committed_mem_gib`, as admission counts it) fit beside
         the work still running and no write set of that work overlaps its own, at the latest when
@@ -1251,20 +1700,23 @@ class _HostTimeline:
         when empty, which no end of work here changes."""
         lin_c, typ_c, tsq_c = _mem_terms(mem_item, max(0.0, self.pending_factor))
         lin, typ, tsq = self.sums[0] + lin_c, self.sums[1] + typ_c, self.sums[2] + tsq_c
+        extra = mapped if mapped is not None else (None, None, 0.0)
         last_write = -1
         if writes:
             for i, it in enumerate(self.items):
                 if it[4] and write_sets_overlap(it[4], writes):
                     last_write = i
         cpu, room, t = self.cpu_avail_raw, self.room_gib, 0.0
-        for i, (end_s, it_cores, it_mem, (it_lin, it_typ, it_tsq), _) in enumerate(self.items):
-            if i > last_write and cores <= cpu and _mem_total(lin, typ, tsq) <= room:
+        for i, (end_s, it_cores, it_mem, (it_lin, it_typ, it_tsq), _, _) in enumerate(self.items):
+            charge = mapped_tree_charge([* (it[5] for it in self.items[i:]), extra])
+            if i > last_write and cores <= cpu and _mem_total(lin, typ, tsq) + charge <= room:
                 return t
             t = end_s
             cpu += it_cores
             room += it_mem
             lin, typ, tsq = lin - it_lin, typ - it_typ, tsq - it_tsq
-        if (cores <= cpu and _mem_total(lin, typ, tsq) <= room) or self.admits_when_empty(mem_item):
+        charge = mapped_tree_charge([extra])
+        if (cores <= cpu and _mem_total(lin, typ, tsq) + charge <= room) or self.admits_when_empty(mem_item, extra):
             return t
         return math.inf
 
@@ -1314,9 +1766,11 @@ def _worker_headroom_score(ws: _WorkerState, cand: CandidateShard, cfg: QueueCon
     """Higher score = better host to place `cand` (balances proportional CPU & RAM slack)."""
     cpu_after = max(0.0, ws.cpu_avail - cand.est_on(ws.name).cores)
     cpu_ratio = cpu_after / max(1.0, ws.cpu_budget)
-    new_comm, _, _ = committed_mem_gib(
+    part = candidate_mapped(cand, worker=ws.name, is_local=ws.is_local, host_trees=ws.host_trees)
+    new_comm = _committed_with_charge(
         [*ws.active_mem_items, cand.item_on(ws.name)],
-        pending_factor=cfg.mem_pending_factor,
+        [*ws.mapped_parts, part],
+        cfg.mem_pending_factor,
     )
     mem_after = max(0.0, ws.avail_room_gib - new_comm)
     mem_ratio = mem_after / max(1.0, ws.avail_room_gib)
@@ -1375,6 +1829,7 @@ def plan(
                 cpu_avail=max(0.0, cpu_avail_raw),
                 avail_room_gib=avail_room,
                 active_mem_items=[r.mem_item for r in running],
+                mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in running],
                 running=list(running),
                 running_count=len(running),
                 backpressure=None,
@@ -1399,6 +1854,7 @@ def plan(
                     cpu_avail=max(0.0, c_avail_raw),
                     avail_room_gib=float(w.avail_room_gib),
                     active_mem_items=[r.mem_item for r in w.running],
+                    mapped_parts=[(r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in w.running],
                     running=list(w.running),
                     running_count=len(w.running),
                     backpressure=w.backpressure,
@@ -1414,6 +1870,7 @@ def plan(
         committed, typ_pend, tail_pend = committed_mem_gib(
             primary.active_mem_items, pending_factor=cfg.mem_pending_factor
         )
+        committed += mapped_tree_charge(primary.mapped_parts)
         mem_room_raw = primary.avail_room_gib - committed
         p_cpu_budget = primary.cpu_budget
         p_cpu_used = primary.cpu_budget - primary.cpu_avail_raw
@@ -1580,7 +2037,8 @@ def plan(
                 cpu_avail_raw=w.cpu_avail_raw + sum(r.counted_cores for r in w.running), room_gib=w.avail_room_gib,
                 pending_factor=cfg.mem_pending_factor)
             for r in w.running:
-                got.add(r.remaining_s(now), r.counted_cores, r.mem_gib, r.mem_item, r.writes)
+                got.add(r.remaining_s(now), r.counted_cores, r.mem_gib, r.mem_item, r.writes,
+                        (r.checkout, r.mapped_gib, r.mapped_resident_gib))
             # The work of the jobs bound here that has not started (it can run nowhere else), as a
             # job bound in this pass: its width from now until its predicted finish here.
             for job in jobs:
@@ -1600,7 +2058,13 @@ def plan(
         cores (the two lower bounds of a schedule's length); never ending (infinity) on a host that
         does not admit one of its shards even when empty."""
         path_s, core_s = _critical_path(shards, w.name)
-        if not all(_timeline(w).admits_when_empty(o.item_on(w.name)) for o in shards):
+        if not all(
+            _timeline(w).admits_when_empty(
+                o.item_on(w.name),
+                candidate_mapped(o, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
+            )
+            for o in shards
+        ):
             return math.inf, core_s
         return max(path_s, core_s / w.cpu_budget), core_s
 
@@ -1643,7 +2107,10 @@ def plan(
             wait = tl.empty_s() + drain_lead.est_on(w.name).expected_s
         else:
             e = c.est_on(w.name)
-            wait = tl.wait_s(e.cores, c.item_on(w.name), c.spec.get("writes") or [])
+            wait = tl.wait_s(
+                e.cores, c.item_on(w.name), c.spec.get("writes") or [],
+                candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
+            )
         if w.backpressure is not None:
             wait = max(wait, min((r.remaining_s(now) for r in w.running), default=math.inf))
         return wait
@@ -1672,7 +2139,10 @@ def plan(
         # the host's budget) from now until its predicted finish there.
         e = c.est_on(best.name)
         width = min(best.cpu_budget, max(e.cores, core_s / run_s if 0 < run_s < math.inf else 0.0))
-        _timeline(best).add(wait_s + run_s, width, 0.0, c.item_on(best.name), c.spec.get("writes") or [])
+        _timeline(best).add(
+            wait_s + run_s, width, 0.0, c.item_on(best.name), c.spec.get("writes") or [],
+            candidate_mapped(c, worker=best.name, is_local=best.is_local, host_trees=best.host_trees),
+        )
         for o in mine:
             o.job_host = best.host
     if unbindable:
@@ -1746,6 +2216,11 @@ def plan(
                     worker_exclusive=w.exclusive_running,
                     cfg=cfg,
                     worker=w.name,
+                    mapped_parts=w.mapped_parts,
+                    cand_part=candidate_mapped(
+                        cand, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
+                    held_part=candidate_mapped(
+                        held_cand, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
                 )
             ):
                 reasons.append("aged-hold")
@@ -1762,6 +2237,9 @@ def plan(
                 worker_exclusive=w.exclusive_running,
                 cfg=cfg,
                 worker=w.name,
+                mapped_parts=w.mapped_parts,
+                cand_part=candidate_mapped(
+                    cand, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
             )
             if why is None:
                 admitting.append(w)
@@ -1784,6 +2262,8 @@ def plan(
         res.starts.append(c)
         w.cpu_avail = max(0.0, w.cpu_avail - c.need_cores)
         w.active_mem_items.append(c.mem_item)
+        w.mapped_parts.append(candidate_mapped(
+            c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees))
         w.running_count += 1
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
@@ -1820,6 +2300,8 @@ def plan(
                     avail_room_gib=w.avail_room_gib,
                     cfg=cfg,
                     worker=w.name,
+                    held_part=candidate_mapped(
+                        holder, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
                 ),
             )
             for w in elig

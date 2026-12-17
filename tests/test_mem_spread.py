@@ -499,8 +499,8 @@ class TestLookupCost(unittest.TestCase):
         read = [0]
         real = mem_spread.scored
 
-        def counting(rs, limit, valid, upto=None):
-            got = real(rs, limit, valid, upto)
+        def counting(rs, limit, valid, upto=None, **k):
+            got = real(rs, limit, valid, upto, **k)
             read[0] += len(got[0]) + len(got[1])
             return got
         real_recent = History._recent

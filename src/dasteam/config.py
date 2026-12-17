@@ -133,6 +133,10 @@ class QueueConfig:
     # Keep CPU and duration on the selected predictor while choosing memory independently.
     memory_predictor: str = "model"  # model, or history-only
     exclude_noop_build_memory: bool = False
+    # Reserve a qualifying shard by the spread of its private peaks, and charge mapped files
+    # once per checkout on the host. Off: admission stays on the combined peak (`anon_gib`)
+    # and ignores `memory_v1`. No private spread fit keeps the combined reservation.
+    private_memory_admission: bool = False
     # Weights written longer ago than this are stale: the default applies until the trainer
     # writes new ones.
     predictor_max_age_s: float = 86400.0
@@ -423,6 +427,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         if not isinstance(raw["exclude_noop_build_memory"], bool):
             raise ValueError(f"queues.{name}.exclude_noop_build_memory must be a boolean")
         qc.exclude_noop_build_memory = raw["exclude_noop_build_memory"]
+    if "private_memory_admission" in raw:
+        qc.private_memory_admission = _bool(name, "private_memory_admission", raw["private_memory_admission"])
     if "memory_predictor" in raw:
         qc.memory_predictor = str(raw["memory_predictor"]).strip()
         if qc.memory_predictor not in ("model", "history"):
