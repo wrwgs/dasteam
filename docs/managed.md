@@ -69,8 +69,9 @@ The topic must exist (`msg topic create`), as today: `create` never creates a to
 - **Started outside dasteam's services.** Only the `dasteam managed` commands start the server, from the caller's shell. On Linux with a systemd user manager they start it in its own scope (`systemd-run --user --scope tmux -L dasteam ...`), so it is in no service's cgroup; otherwise tmux's own daemonizing (a new session, parented to init) is enough. The bridge and the dashboard never start the server: they only attach clients to it. A `dasteam_ctrl restart` therefore detaches viewers at most and never ends a session.
 - **Configuration.** The server reads a configuration file shipped with dasteam, which first sources the user's `~/.tmux.conf` and then sets what dasteam relies on:
   - `remain-on-exit on`: a CLI that exits leaves its pane, showing its exit status, so a card shows what happened and `start` can respawn it in place;
-  - `window-size latest` and `aggressive-resize on`: a browser and a terminal attached at the same time do not shrink each other;
+  - `window-size latest` and `aggressive-resize on`: with a browser and a terminal attached at the same time, the window takes the size of the one used last; the other shows the area outside it filled with dots until it is used again;
   - `history-limit 50000`;
+  - `status off`: no status line, since a card names its member and a terminal attaches to one session;
   - the terminal features that a later stage needs for links (`hyperlinks`) and clipboard (`set-clipboard on`).
 
 ## A member's session
