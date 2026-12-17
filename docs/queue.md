@@ -80,17 +80,24 @@ With `private_memory_admission = true` (default false), a qualifying shard reser
 of its private peaks and the queue charges mapped files once per checkout. The private typical
 and the mapped expectation come from the same level only: the command's own runs when those
 include an `rss_adjusted` mapped figure, otherwise its family when the family has one and at
-least three non-censored private peaks. The bound is that typical under the same spread rule
-as the combined reservation: the command shrunk to its family, the family to the global
+least three non-censored private peaks, otherwise the global level: the median of the last
+2,000 non-censored private peaks of all commands and the largest adjusted mapped figure among
+the runs read, made again with the global private fit (every 200 runs recorded). The bound
+is that typical under the same spread rule as the combined reservation: the command shrunk to its family, the family to the global
 private fit, at the same exceedance target. A private peak cannot exceed the overall peak,
 so the private reservation is the minimum of that spread and the combined reservation of
 the same start. A run's score compares its private peak with the
 private typical that level would have planned from earlier private peaks (the last twenty,
 the same median, 0.25 GiB floor and rounding), not with the stored combined `typ_gib`. A run
-with no such prior typical is not scored. The order statistic applies only once the
-command's own window defines one. A level with no private spread fit, a global private
-distribution on its own, or a level with no adjusted mapped figure keeps today's combined
-reservation and adds no tree charge. The charge key is the git checkout of `cwd`, or the
+with no such prior typical is not scored; the global level plans no scored typical, so a
+command on it is bounded by the global private fit of the runs scored at their own or their
+family's level. The order statistic applies only once the
+command's own window defines one. The levels are ordered, exact > family > global: a
+command takes the first that qualifies, whether or not it has a completed run of its own,
+and a censored run floors its bound: one with a split at the private size that run recorded,
+one without a split at the total size it reached (an upper bound on its private size). A level with no private
+spread fit, or no level with an adjusted mapped figure, keeps today's combined reservation
+and adds no tree charge. The charge key is the git checkout of `cwd`, or the
 job's workspace when `cwd` is outside one (`checkout.charge_key`). A qualifying shard
 with a charge key takes the private reservation and one tree charge on that key, either
 kind of key. No charge key keeps the combined reservation and adds no tree charge. A
@@ -269,7 +276,7 @@ Admission keeps the predicted memory of running shards within the room ([predict
 - **Per-shard cap.** A shard is killed at its cap (its measured peak plus a margin, at most `max_shard_mem_cap_gib`, 24 GiB); it fails with exit 3.
 - **Backpressure.** New starts pause on active host swap-out, cgroup refault or direct-reclaim spikes, or CPU throttling.
 - **Pressure eviction.** When host headroom falls below `mem_kill_gib`, the queue cgroup's room runs short, reclaim thrashes for two ticks, or memory pressure (PSI) keeps growing while memory is short, the dispatcher evicts a shard: severe overshooters first, then the lowest priority, preferring the newest `idempotent` shards. An idempotent victim is re-queued (up to `max_preemptions`, 3); any other fails with a `mem_kill` alert.
-- A run ended by a memory path counts as a lower bound in its command's memory spread, so a kill widens that command's next reservation ([prediction.md](prediction.md#memory-reservation)).
+- A run ended by a memory path (a cap kill, a kernel OOM kill, a cgroup OOM preemption, a pressure eviction: host or cgroup floor, thrash, PSI) is censored: it counts as a lower bound in its command's memory spread, so a kill widens that command's next reservation ([prediction.md](prediction.md#memory-reservation)), and its size floors that command's next reservations. A run that failed otherwise (its exit code, a timeout, a tool error) is an ordinary run for memory: its peak counts as a success's does.
 
 ## Containment
 

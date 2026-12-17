@@ -324,7 +324,7 @@ def reservation_gib(typ_gib: float, f: Fit, alpha: float, nu: float | None = NU)
 Row = Mapping[str, Any]
 
 
-def _rid(r: Row) -> Any:
+def run_id(r: Row) -> Any:
     """A run's place in the store's order: its id (its time recorded for a row without one)."""
     rid = r.get("id")
     return r.get("recorded_at") if rid is None else rid
@@ -351,7 +351,7 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
     for r in reversed(rows):
         typ = r.get("typ_gib") if typical is None else typical(r)
         size = r.get(peak)
-        if typ is None or size is None or not valid(r) or (upto is not None and _rid(r) > upto):
+        if typ is None or size is None or not valid(r) or (upto is not None and run_id(r) > upto):
             continue
         size = float(size)
         s = score(size, float(typ))
@@ -361,7 +361,7 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
         else:
             unc.append(s)
             unc_sizes.append(size)
-        first = _rid(r)
+        first = run_id(r)
         if len(unc) + len(cen) >= limit:
             break
     return unc, cen, first, unc_sizes, cen_sizes
@@ -370,7 +370,7 @@ def scored(rows: Sequence[Row], limit: int, valid: Callable[[Row], bool],
 def _version(rows: Sequence[Row] | None) -> tuple[Any, ...]:
     if not rows:
         return (0, None, None)
-    return (len(rows), _rid(rows[0]), _rid(rows[-1]))
+    return (len(rows), run_id(rows[0]), run_id(rows[-1]))
 
 
 class MemSpread:
@@ -412,10 +412,10 @@ class MemSpread:
         run used, the number used); the check that it holds is O(1)."""
         if not rows:
             return ((None, None, 0), None)
-        last = _rid(rows[-1])
+        last = run_id(rows[-1])
         upto = (last // GLOBAL_EVERY) * GLOBAL_EVERY if isinstance(last, int) else last
         got = self._global
-        if got is not None and got[0][0] == upto and (got[0][1] is None or _rid(rows[0]) <= got[0][1]):
+        if got is not None and got[0][0] == upto and (got[0][1] is None or run_id(rows[0]) <= got[0][1]):
             return got
         unc, cen, first, _, _ = scored(rows, W_ALL, valid, upto, peak=self.peak, typical=self.typical)
         n = len(unc) + len(cen)
