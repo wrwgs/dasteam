@@ -21,20 +21,45 @@ class TestBuildOutcomes(unittest.TestCase):
     def test_outcome_reader_requires_exact_version_and_boolean(self):
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'outcome.json'
-            self.assertEqual(_read_work_outcome(p),(None,None))
+            self.assertEqual(_read_work_outcome(p),({},None))
             for value in ({'version':1,'work_done':False},{'version':1,'work_done':True}):
-                p.write_text(json.dumps(value));self.assertEqual(_read_work_outcome(p),(value['work_done'],None))
+                p.write_text(json.dumps(value));self.assertEqual(_read_work_outcome(p),({'work_done': value['work_done']},None))
             for value in ({'version':True,'work_done':False},{'version':2,'work_done':False},
                           {'version':1,'work_done':0},{'version':1}):
-                p.write_text(json.dumps(value));self.assertIsNone(_read_work_outcome(p)[0]);self.assertIsNotNone(_read_work_outcome(p)[1])
+                p.write_text(json.dumps(value));self.assertEqual(_read_work_outcome(p)[0], {});self.assertIsNotNone(_read_work_outcome(p)[1])
             p.write_text('{broken');self.assertIsNotNone(_read_work_outcome(p)[1])
             p.write_text('x'*65537);self.assertIsNotNone(_read_work_outcome(p)[1])
+
+    def test_build_details_are_optional_and_validate_consistency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "outcome.json"
+            for fields in (
+                {"work_done": True, "build_mode": "full", "built_modules": 13},
+                {"work_done": True, "build_mode": "incremental", "built_modules": 0},
+                {"work_done": True, "built_modules": 2},
+                {"work_done": False, "build_mode": "unknown", "built_modules": 0},
+            ):
+                with self.subTest(fields=fields):
+                    path.write_text(json.dumps({"version": 1, **fields}))
+                    self.assertEqual(_read_work_outcome(path), (fields, None))
+            for fields in (
+                {"work_done": False, "build_mode": "incremental"},
+                {"work_done": True, "build_mode": "guess"},
+                {"work_done": False, "built_modules": 1},
+                {"work_done": True, "built_modules": True},
+                {"work_done": True, "built_modules": -1},
+            ):
+                with self.subTest(fields=fields):
+                    path.write_text(json.dumps({"version": 1, **fields}))
+                    outcome, error = _read_work_outcome(path)
+                    self.assertEqual(outcome, {})
+                    self.assertIn("invalid outcome.json", error)
 
     def test_runner_clears_old_file_and_failed_run_cannot_report_noop(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);out=root/'out';out.mkdir()
             for n,cmd in enumerate(([sys.executable,'-c','pass'],
-                    [sys.executable,'-c','import os,json,sys; open(os.path.join(os.environ["QUEUE_OUT"],"outcome.json"),"w").write(json.dumps({"version":1,"work_done":False})); sys.exit(1)'],
+                    [sys.executable,'-c','import os,json,sys; open(os.path.join(os.environ["QUEUE_OUT"],"outcome.json"),"w").write(json.dumps({"version":1,"work_done":True,"build_mode":"full","built_modules":3})); sys.exit(1)'],
                     [sys.executable,'-c','import os,json; open(os.path.join(os.environ["QUEUE_OUT"],"outcome.json"),"w").write(json.dumps({"version":1,"work_done":False}))'],
                     [sys.executable,'-c','import os; open(os.path.join(os.environ["QUEUE_OUT"],"outcome.json"),"w").write("{bad")'])):
                 (out/'outcome.json').write_text('{"version":1,"work_done":false}')
@@ -44,6 +69,8 @@ class TestBuildOutcomes(unittest.TestCase):
                 receipt=json.loads((root/f'receipt{n}').read_text())
                 self.assertEqual(receipt['work_done'],False if n==2 else None)
                 self.assertEqual(receipt['exit_code'],1 if n==1 else 0)
+                self.assertNotIn('build_mode', receipt)
+                self.assertNotIn('built_modules', receipt)
                 if n==3:self.assertIn('invalid outcome.json',(root/f'log{n}').read_text())
 
     def test_store_and_history_exclude_only_successful_reported_noops(self):

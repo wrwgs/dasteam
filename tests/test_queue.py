@@ -896,8 +896,11 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["testq"] = qcfg
             shard = {"id": "build", "kind": "build", "outputs": ["built"], "cmd": [sys.executable, "-c",
-                     "import os,pathlib; (pathlib.Path(os.environ['QUEUE_OUT'])/'outcome.json').write_text('{\"version\":1,\"work_done\":false}')"],
-                     "cores": 1}
+                     "import os,pathlib,time; time.sleep(0.3); (pathlib.Path(os.environ['QUEUE_OUT'])/'outcome.json').write_text('{\"version\":1,\"work_done\":true,\"build_mode\":\"full\",\"built_modules\":3}')"],
+                     "cores": 1, "profile": "lake/build", "workload": {
+                         "version": 1, "items": ["lake", "Root"],
+                         "categories": {"build_tree": "fresh", "artifact_cache": "disabled"},
+                     }}
             manifest, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
             store = LocalStore(cfg)
             store.submit_job(job_id="build-telemetry", queue_name="testq", who="Alice", team="default",
@@ -915,7 +918,20 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             self.assertEqual(store.get_job("build-telemetry")["state"], "done")
             events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
             [end] = [event for event in events if event["ev"] == "end"]
-            self.assertIs(end["work_done"], False)
+            [start] = [event for event in events if event["ev"] == "start"]
+            self.assertEqual(start["kind"], "build")
+            for key in ("job", "shard", "attempt", "key_workload"):
+                self.assertEqual(start[key], end[key])
+            self.assertEqual(start["workload"]["categories"], shard["workload"]["categories"])
+            self.assertIs(end["work_done"], True)
+            self.assertIs(end["censored"], False)
+            self.assertIn("source", end["memory_v1"])
+            series = [json.loads(line) for line in disp.series_log.path.read_text().splitlines()]
+            [run] = series
+            for key, expected in (("build_mode", "full"), ("built_modules", 3)):
+                self.assertNotIn(key, start)
+                self.assertEqual(end[key], expected)
+                self.assertEqual(run[key], expected)
             [closure] = [event for event in events if event["ev"] == "build_closure"]
             self.assertEqual(closure["build_shards"], 1)
             self.assertTrue(closure["single_host"])

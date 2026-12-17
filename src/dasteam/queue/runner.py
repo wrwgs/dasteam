@@ -212,21 +212,33 @@ def run_gate(argv: list[str]) -> int:
     return 127  # unreachable
 
 
-def _read_work_outcome(path: Path) -> tuple[bool | None, str | None]:
+def _read_work_outcome(path: Path) -> tuple[dict[str, Any], str | None]:
     """Read the versioned recipe outcome; absent or invalid is unknown (treated as work)."""
     try:
         if path.stat().st_size > 65536:
-            return None, "outcome.json exceeds 64 KiB"
+            return {}, "outcome.json exceeds 64 KiB"
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
-        return None, None
+        return {}, None
     except (OSError, UnicodeError, ValueError) as exc:
-        return None, f"invalid outcome.json: {exc}"
+        return {}, f"invalid outcome.json: {exc}"
     if not isinstance(data, dict) or type(data.get("version")) is not int or data["version"] != 1:
-        return None, "invalid outcome.json: unknown or missing version"
+        return {}, "invalid outcome.json: unknown or missing version"
     if type(data.get("work_done")) is not bool:
-        return None, "invalid outcome.json: work_done must be a boolean"
-    return data["work_done"], None
+        return {}, "invalid outcome.json: work_done must be a boolean"
+    work_done = data["work_done"]
+    outcome = {"work_done": work_done}
+    if "build_mode" in data:
+        mode = data["build_mode"]
+        if mode not in ("full", "incremental", "unknown") or (mode != "unknown" and not work_done):
+            return {}, "invalid outcome.json: build_mode must be full, incremental or unknown, and known mode requires work_done"
+        outcome["build_mode"] = mode
+    if "built_modules" in data:
+        count = data["built_modules"]
+        if type(count) is not int or count < 0 or (count and not work_done):
+            return {}, "invalid outcome.json: built_modules must be a nonnegative integer, zero for no work"
+        outcome["built_modules"] = count
+    return outcome, None
 
 
 def run_attempt(token_path: str | Path) -> int:
@@ -388,11 +400,11 @@ def run_attempt(token_path: str | Path) -> int:
         backend.cleanup_unit(unit)
 
         sampled_s = last_sample - start_mono
-        work_done = None
+        outcome: dict[str, Any] = {}
         if outcome_path is not None:
-            work_done, outcome_error = _read_work_outcome(outcome_path)
+            outcome, outcome_error = _read_work_outcome(outcome_path)
         if exit_code != 0 or timed_out or unit_oom or oom_killed:
-            work_done = None
+            outcome.clear()
         if outcome_error:
             try:
                 with log_path.open("a", encoding="utf-8") as log:
@@ -401,7 +413,8 @@ def run_attempt(token_path: str | Path) -> int:
                 pass
         receipt = {
             "token": spec["token"],
-            "work_done": work_done,
+            "work_done": None,
+            **outcome,
             "exit_code": exit_code,
             "timed_out": timed_out,
             "unit_oom": unit_oom,

@@ -729,6 +729,25 @@ class Dispatcher:
             fields["inputs_size"] = spec["inputs_size"]
         return fields
 
+    @staticmethod
+    def _build_completion_fields(
+        spec: dict[str, Any], rec: dict[str, Any], *, success: bool,
+    ) -> dict[str, Any]:
+        if spec.get("kind") != "build":
+            return {}
+        fields = {}
+        if success and type(rec.get("work_done")) is bool:
+            fields["work_done"] = rec["work_done"]
+        if spec.get("key_workload"):
+            fields["censored"] = not success
+            if isinstance(rec.get("memory_v1"), dict):
+                fields["memory_v1"] = rec["memory_v1"]
+            if success:
+                for key in ("build_mode", "built_modules"):
+                    if key in rec:
+                        fields[key] = rec[key]
+        return fields
+
     def _log_series(
         self,
         now: float,
@@ -754,7 +773,9 @@ class Dispatcher:
         if spec.get("inputs_size"):
             fields["inputs_size"] = spec["inputs_size"]
         fields.update(self._workload_fields(spec))
-        if type(rec.get("work_done")) is bool and rc == 0:
+        if spec.get("kind") == "build":
+            fields.update(self._build_completion_fields(spec, rec, success=state == "done" and rc == 0))
+        elif type(rec.get("work_done")) is bool and rc == 0:
             fields["work_done"] = rec["work_done"]
         if isinstance(rec.get("memory_v1"), dict):
             fields["memory_v1"] = rec["memory_v1"]
@@ -1207,6 +1228,8 @@ class Dispatcher:
         self._start_est[(cand.job_id, cand.shard_id)] = (attempt, est)
         out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec),
                                "private_shadow": self._private_shadow_event(history, cand, bound_gib)}
+        if cand.spec.get("key_workload") and cand.spec.get("kind") == "build":
+            out["kind"] = "build"
         if shadow is not None:
             out["shadow"] = shadow
         return out
@@ -1712,6 +1735,7 @@ class Dispatcher:
                                 "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
                                 attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
                                 bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
+                                **self._build_completion_fields(spec, rec, success=False),
                                 **self._workload_fields(spec),
                             )
                             sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
@@ -1749,8 +1773,8 @@ class Dispatcher:
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             queue_oom=is_queue_oom,
                             backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
-                            **({"work_done": rec["work_done"]} if spec.get("kind") == "build" and rc == 0
-                               and type(rec.get("work_done")) is bool else {}),
+                            **self._build_completion_fields(
+                                spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
                             **self._workload_fields(spec),
                             **({"tree": "host", "snapshot": rec.get("snapshot")} if sh.get("tree") == "host" else {}),
                         )
@@ -2040,6 +2064,7 @@ class Dispatcher:
                             "preempt", now, reason="cgroup_oom", requeued=True, job=job["id"], shard=sid,
                             attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
+                            **self._build_completion_fields(spec, rec, success=False),
                             **self._workload_fields(spec),
                         )
                         sh["state"] = "ready"
@@ -2079,8 +2104,8 @@ class Dispatcher:
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         queue_oom=is_queue_oom,
                         backend=unit.get("backend", "posix"), **_nfs_fields(rec),
-                        **({"work_done": rec["work_done"]} if spec.get("kind") == "build" and rc == 0
-                           and type(rec.get("work_done")) is bool else {}),
+                        **self._build_completion_fields(
+                                spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
                         **self._workload_fields(spec),
                     )
                     self._end_model_shadows((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
@@ -2459,7 +2484,10 @@ class Dispatcher:
                 workload_fields = {}
                 if "key_workload" in vspec:
                     attempt = next(row["attempts"] for row in vjob["shards"] if row["shard_id"] == vkey[1])
-                    workload_fields = self._workload_fields(vspec, attempt=int(attempt))
+                    workload_fields = {
+                        **self._workload_fields(vspec, attempt=int(attempt)),
+                        **self._build_completion_fields(vspec, {}, success=False),
+                    }
                 if can_requeue:
                     self._preemptions[vkey] = self._preemptions.get(vkey, 0) + 1
                     preempted_keys.add(vkey)
@@ -2591,7 +2619,10 @@ class Dispatcher:
             workload_fields = {}
             if "key_workload" in vspec:
                 attempt = next(row["attempts"] for row in vjob["shards"] if row["shard_id"] == vkey[1])
-                workload_fields = self._workload_fields(vspec, attempt=int(attempt))
+                workload_fields = {
+                    **self._workload_fields(vspec, attempt=int(attempt)),
+                    **self._build_completion_fields(vspec, {}, success=False),
+                }
             if can_requeue:
                 self._preemptions[vkey] = self._preemptions.get(vkey, 0) + 1
                 preempted_keys.add(vkey)

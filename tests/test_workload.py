@@ -66,6 +66,19 @@ class TestWorkload(unittest.TestCase):
         self.assertNotIn("quantities", minimal["workload"])
         self.assertNotIn("categories", minimal["workload"])
 
+    def test_build_identity_keeps_preconditions_out_of_the_key(self):
+        shard = dict(self.shard, kind="build", outputs=["target"], profile="lake/build")
+        workload = {"version": 1, "items": ["lake", "VerexIR"]}
+        fresh = self.normalize(dict(shard, workload=dict(
+            workload, categories={"build_tree": "fresh", "artifact_cache": "disabled"})))
+        reused = self.normalize(dict(shard, workload=dict(
+            workload, categories={"build_tree": "reused", "artifact_cache": "enabled"})))
+        self.assertEqual(fresh["key_workload"], reused["key_workload"])
+        self.assertNotEqual(identity(fresh)["tokens"], identity(reused)["tokens"])
+        for name, value in (("build_tree", "full"), ("artifact_cache", "/tmp/cache")):
+            with self.subTest(name=name), self.assertRaisesRegex(UsageError, name):
+                self.normalize(dict(shard, workload=dict(workload, categories={name: value})))
+
     def test_rejects_invalid_metadata(self):
         malformed = [
             None, [], {}, {"version": 1}, dict(self.workload, extra=True),
