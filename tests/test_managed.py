@@ -30,6 +30,8 @@ from dasteam.managed.team import DEFAULT_PROMPT, MANAGED_ENV, Managed, fill_prom
 from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
 from dasteam.managed.tmux import Tmux
+from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
+from http.server import ThreadingHTTPServer
 from dasteam.store.db import LocalStore
 from dasteam.util import Conflict, NotFound, UsageError
 
@@ -41,7 +43,7 @@ FAKE_CLI = """#!/bin/sh
 out="$FAKE_OUT/$(basename "$0")-${DASTEAM_MANAGED##*/}"
 { printf '%s\\n' "$@"; } > "$out.argv.tmp" && mv "$out.argv.tmp" "$out.argv"
 env > "$out.env"
-echo "fake $(basename "$0") ready"
+echo "ready-$(basename "$0")"  # one word: tmux may redraw spaces as cursor moves
 trap 'echo bye; exit 0' HUP
 while :; do sleep 1; done
 """
@@ -496,7 +498,7 @@ class TestBridge(unittest.TestCase):
         ws = websocket.connect(self.url, "/attach/hermes?cols=100&rows=30",
                                headers={"Authorization": f"Bearer {self.token}"})
         try:
-            read_until(ws, b"fake claude ready")
+            read_until(ws, b"ready-claude")
             self.assertEqual(self.h.tmux.panes()["Hermes"].attached, 1)
             ws.send_text(json.dumps({"resize": [120, 40]}))
             deadline = time.monotonic() + 10
@@ -532,6 +534,87 @@ class TestCtrlEntry(unittest.TestCase):
             self.assertTrue(c.bridges_here())
             self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
             self.assertEqual(c.lock_path("managed").name, f"managed-{cfg.queue_local_name}.lock")
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestDashboardRelay(unittest.TestCase):
+    """The page talks to its dashboard only, which relays terminals and controls to the bridge."""
+
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        self.h.store.create_topic("alpha")
+        self.mg = self.h.managed()
+        self.mg.create("alpha", "Hello {name}")
+        self.mg.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work))
+        self.h.wait_file(self.h.out / "claude-Hermes.argv")
+        self.bridge = Bridge(self.h.store, self.h.config, managed=self.mg)
+        self.servers = [make_server(self.bridge, "127.0.0.1:0")]
+        self.dash = Dashboard(self.h.store, self.h.config)
+        self.servers.append(ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.dash, frozenset(LOCAL_HOSTS))))
+        for srv in self.servers:
+            srv.daemon_threads = True
+            t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+            t.start()
+            self.addCleanup(lambda srv=srv, t=t: (srv.shutdown(), srv.server_close(), t.join(5)))
+        self.url = f"http://127.0.0.1:{self.servers[1].server_address[1]}"
+        self.origin = {"Origin": self.url}
+
+    def test_static_snapshot_terminal_and_controls(self) -> None:
+        host, port = self.url.removeprefix("http://").split(":")
+        conn = http.client.HTTPConnection(host, int(port), timeout=10)
+        conn.request("GET", "/static/xterm.js")
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, resp.getheader("Content-Type")), (200, "text/javascript; charset=utf-8"))
+        self.assertGreater(len(resp.read()), 100000)
+        conn.close()
+
+        self.bridge.publish()
+        teams = self.dash.managed_teams()
+        self.assertEqual((teams[0]["topic"], teams[0]["prompt_template"]), ("alpha", "Hello {name}"))
+        self.assertTrue(teams[0]["members"][0]["session"]["running"])
+
+        path = f"/term/alpha/Hermes?token={self.dash.token}&cols=90&rows=20"
+        with self.assertRaises(websocket.WebSocketError) as cm:  # no Origin: refused
+            websocket.connect(self.url, path)
+        self.assertEqual(cm.exception.status, 403)
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, path, headers={"Origin": "http://evil.example"})
+        self.assertEqual(cm.exception.status, 403)
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, "/term/alpha/Hermes?token=stale", headers=self.origin)
+        self.assertEqual(cm.exception.status, 403)
+        ws = websocket.connect(self.url, path, headers=self.origin)
+        try:
+            read_until(ws, b"ready-claude")
+        finally:
+            ws.close()
+            ws.release()
+
+        def post(path: str, body: Any, token: str | None) -> tuple[int, Any]:
+            c = http.client.HTTPConnection(host, int(port), timeout=30)
+            try:
+                hdrs = {"Content-Type": "application/json", **self.origin}
+                if token:
+                    hdrs["X-Dasteam-Token"] = token
+                c.request("POST", path, body=json.dumps(body).encode(), headers=hdrs)
+                r = c.getresponse()
+                return r.status, json.loads(r.read())
+            finally:
+                c.close()
+
+        self.assertEqual(post("/term/alpha/Hermes/control", {"action": "stop"}, None)[0], 403)
+        code, res = post("/term/alpha/Hermes/control", {"action": "stop"}, self.dash.token)
+        self.assertEqual((code, res.get("stopped")), (200, True), res)
+        self.assertTrue(self.h.tmux.panes()["Hermes"].dead)
+        code, res = post("/term/alpha/Hermes/control", {"action": "explode"}, self.dash.token)
+        self.assertEqual(code, 400)
+        code, res = post("/term/alpha/add", {"name": "Ares", "cli": "codex", "role": "developer", "cwd": str(self.h.work)},
+                         self.dash.token)
+        self.assertEqual((code, res.get("name")), (200, "Ares"), res)
+        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hello Ares")
+        code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
+        self.assertEqual(code, 404)
 
 
 if __name__ == "__main__":

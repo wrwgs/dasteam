@@ -383,9 +383,10 @@ class Managed:
         return {"host": self.host, "t": now_ts(), "server": running,
                 "sessions": {name: p.as_dict() for name, p in (self.tmux.panes() if running else {}).items()}}
 
-    def host_state(self, team: dict[str, Any]) -> dict[str, Any] | None:
-        """The live state of `team`'s host: read here on the host itself; None when unknown."""
-        if team["host"] == self.host:
+    def host_state(self, team: dict[str, Any], *, local: bool = True) -> dict[str, Any] | None:
+        """The live state of `team`'s host: read here on the host itself (with `local`), else
+        as its bridge last published it; None when unknown (the host is offline)."""
+        if local and team["host"] == self.host:
             return self.local_state()
         reports = self.store.current_services(prefix=state_name(team["host"]))
         return next((r for r in reports if r.get("name") == state_name(team["host"])), None)
@@ -396,13 +397,13 @@ class Managed:
         self.store.report_service(name=state_name(self.host), data=state, fresh_s=STATE_FRESH_S)
         return state
 
-    def list(self, topic: str | None = None) -> list[dict[str, Any]]:
+    def list(self, topic: str | None = None, *, local: bool = True) -> list[dict[str, Any]]:
         """The managed teams (or `topic`'s), with per member its session's state."""
         out = []
         for team in self.store.list_managed_teams():
             if topic is not None and team["topic"] != topic.lower():
                 continue
-            state = self.host_state(team)
+            state = self.host_state(team, local=local)
             sessions = {k.lower(): v for k, v in ((state or {}).get("sessions") or {}).items()}
             members = []
             for m in self.store.list_managed_members(topic=team["topic"]):
