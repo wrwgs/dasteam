@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ..adapters.base import AGENT_IDENTITY_ENV, SUPPORTED_CLIS, without_agent_identity
-from ..adapters.launch import adapter
+from ..adapters.launch import MANAGED_CLIS, adapter
 from ..config import DasteamConfig
 from ..util import UsageError, now_ts, validate_agent
 from .tmux import SOCKET, Tmux
@@ -191,6 +191,8 @@ class Managed:
         name = root_name(name)
         if cli not in SUPPORTED_CLIS:
             raise UsageError(f"unknown CLI {cli!r} (expected {'|'.join(SUPPORTED_CLIS)})")
+        if cli not in MANAGED_CLIS:
+            raise UsageError(f"{cli} is not yet supported by managed teams (its launch and resume lines are not verified)")
         path = Path(cwd).expanduser()
         if not path.is_absolute():
             raise UsageError(f"--cwd {cwd}: give an absolute directory")

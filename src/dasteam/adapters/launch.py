@@ -21,7 +21,7 @@ class CliAdapter:
     model_flag: str
     # The resume command line before the id: `claude --resume <id>`, `codex resume <id>`.
     resume_prefix: tuple[str, ...]
-    # Between the options and the first prompt (agy takes it as an option's value).
+    # Between the options and the first prompt (for a CLI that takes it as an option's value).
     prompt_flag: tuple[str, ...] = ()
     # Whether the resume id comes last (after the options), as a subcommand's argument.
     resume_id_last: bool = False
@@ -57,14 +57,15 @@ ADAPTERS: dict[str, CliAdapter] = {
     "claude": CliAdapter("claude", "claude", "--model", ("--resume",)),
     "codex": CliAdapter("codex", "codex", "--model", ("resume",), resume_id_last=True,
                         resume_fields=("thread_id", "session_id")),
-    "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",)),
-    "grok": CliAdapter("grok", "grok", "--model", ("--resume",)),
 }
-assert set(ADAPTERS) == set(SUPPORTED_CLIS)
+# The CLIs a managed team runs: those whose launch and resume lines have been verified. The others
+# (agy, grok) get an adapter here once they are.
+MANAGED_CLIS = tuple(ADAPTERS)
+assert set(MANAGED_CLIS) <= set(SUPPORTED_CLIS)
 
 
 def adapter(cli: str) -> CliAdapter:
     try:
         return ADAPTERS[cli]
     except KeyError:
-        raise ValueError(f"unknown CLI {cli!r} (expected {'|'.join(SUPPORTED_CLIS)})") from None
+        raise ValueError(f"no managed-team adapter for CLI {cli!r} (expected {'|'.join(MANAGED_CLIS)})") from None

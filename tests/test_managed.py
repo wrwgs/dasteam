@@ -33,7 +33,9 @@ from dasteam.managed.tmux import Tmux
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from http.server import ThreadingHTTPServer
 from dasteam.store.db import LocalStore
-from dasteam.util import Conflict, NotFound, UsageError
+from dasteam.store.client import RemoteStore
+from dasteam.util import Conflict, NotFound, UnknownMethod, UsageError
+from http.server import BaseHTTPRequestHandler
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TMUX = shutil.which("tmux") is not None
@@ -153,7 +155,9 @@ class TestPromptAndLaunch(unittest.TestCase):
         self.assertEqual(codex.resume_id({"session_id": "S", "thread_id": "T"}), "T")
         self.assertEqual(claude.resume_id({"session_id": "S", "thread_id": None}), "S")
         self.assertIsNone(claude.resume_id({"session_id": "local-123"}))
-        self.assertEqual(adapter("agy").launch_argv("hi", None), ["agy", "--prompt-interactive", "hi"])
+        for cli in ("agy", "grok"):  # not verified: no adapter
+            with self.assertRaisesRegex(ValueError, "no managed-team adapter"):
+                adapter(cli)
 
 
 @unittest.skipUnless(HAS_TMUX, "needs tmux")
@@ -195,6 +199,11 @@ class TestManagedTmux(unittest.TestCase):
             self.mg.add("Zeus", cli="claude", role="developer", cwd=str(self.h.work / "missing"))
         with self.assertRaisesRegex(UsageError, "sub-agent"):
             self.add("Hermes.impl")
+        for cli in ("agy", "grok"):
+            with self.assertRaisesRegex(UsageError, f"{cli} is not yet supported by managed teams "
+                                                    r"\(its launch and resume lines are not verified\)"):
+                self.add("Iris", cli=cli)
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Iris"))
 
         teams = self.mg.list()
         self.assertEqual([(m["name"], m["session"]["running"]) for m in teams[0]["members"]],
@@ -615,6 +624,55 @@ class TestDashboardRelay(unittest.TestCase):
         self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hello Ares")
         code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
         self.assertEqual(code, 404)
+
+
+class TestOlderDaemon(unittest.TestCase):
+    """A store daemon older than its clients (not yet restarted after an update)."""
+
+    def test_remote_store_names_an_unknown_method_of_old_and_new_daemons(self) -> None:
+        answers = [{"error": "method not allowed: managed_team"},  # daemons before 2026-12-14
+                   {"error": "method not allowed: managed_team (this daemon has no such method)", "error_type": "usage"}]
+
+        class Old(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                pass
+
+            def do_POST(self) -> None:  # noqa: N802
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.dumps(answers.pop(0)).encode()
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Old)
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t.start()
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                url = f"http://127.0.0.1:{srv.server_address[1]}"
+                rs = RemoteStore(load_config(home=Path(d), allow_unsafe_fs=True), url)
+                for _ in range(2):
+                    with self.assertRaisesRegex(UnknownMethod, "method not allowed: managed_team"):
+                        rs.managed_team(topic="alpha")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(5)
+
+    def test_dashboard_snapshot_without_managed_teams(self) -> None:
+        class Stub:
+            def __getattr__(self, name: str) -> Any:
+                if "managed" in name:
+                    def missing(**kw: Any) -> Any:
+                        raise UnknownMethod(f"method not allowed: {name}")
+                    return missing
+                raise AttributeError(name)
+
+        with tempfile.TemporaryDirectory() as d:
+            dash = Dashboard(Stub(), load_config(home=Path(d), allow_unsafe_fs=True))  # type: ignore[arg-type]
+            self.assertEqual(dash.managed_teams(), [])
 
 
 if __name__ == "__main__":

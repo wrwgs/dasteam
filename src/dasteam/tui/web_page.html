@@ -2307,7 +2307,7 @@ function termClose(c) {
 function addCard(team) {
   const f = {};
   const input = (name, attrs) => (f[name] = el("input", { name, ...attrs }));
-  f.cli = el("select", { name: "cli" }, ["claude", "codex", "agy", "grok"].map(x => el("option", { value: x, text: x })));
+  f.cli = el("select", { name: "cli" }, ["claude", "codex"].map(x => el("option", { value: x, text: x })));
   f.prompt = el("textarea", { name: "prompt" });
   f.prompt.value = team.prompt_template || "";
   const a = { team, f, template: team.prompt_template || "" };

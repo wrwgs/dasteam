@@ -33,7 +33,7 @@ from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import Conflict, NotFound, StoreBusy, UsageError, fmt_ts, owner_name, validate_agent
+from ..util import Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, owner_name, validate_agent
 from .snapshot import MachineSeries, collect, parse_pr_links
 
 PING_S = 15.0
@@ -399,7 +399,7 @@ class Dashboard:
         mg = Managed(self.store, self.config)
         try:
             teams = mg.list(local=False)
-        except UsageError:  # a store daemon from before managed teams has none
+        except UnknownMethod:  # a store daemon from before managed teams has none
             return []
         by_topic = {t["topic"]: t for t in self.store.list_managed_teams()}
         for t in teams:
