@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.config import QueueConfig
+from dasteam.queue.checkout import charge_key
 from dasteam.queue.dispatcher import _live_mapped_resident
 from dasteam.queue.mem_spread import MemSpread
 from dasteam.queue.scheduler import (
@@ -184,6 +185,29 @@ class MappedCharge(unittest.TestCase):
                 self.assertEqual(calls["n"], seen)
             self.assertEqual(first, second)
             self.assertEqual(first, os.path.realpath(tmp))
+
+    def test_charge_key_is_the_workspace_outside_a_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".git").mkdir()
+            workspace = root / "job"
+            workspace.mkdir()
+            outside = "/no/such/checkout"
+            git, key = charge_key(str(root / "missing-cwd-parent"), str(workspace))
+            self.assertIsNone(git)
+            self.assertEqual(key, os.path.realpath(workspace))
+            git, key = charge_key(str(root), str(workspace))
+            self.assertEqual((git, key), (os.path.realpath(tmp), os.path.realpath(tmp)))
+            self.assertIsNone(charge_key(outside, None)[1])
+            self.assertIsNone(charge_key(outside, str(workspace / "absent"))[1])
+        with tempfile.TemporaryDirectory() as bare:
+            cwd = Path(bare) / "cwd"
+            job = Path(bare) / "job"
+            cwd.mkdir()
+            job.mkdir()
+            git, key = charge_key(str(cwd), str(job))
+            self.assertIsNone(git)
+            self.assertEqual(key, os.path.realpath(job))
 
     def test_running_and_waiting_host_tree_shards_share_a_key(self) -> None:
         est = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
@@ -435,6 +459,79 @@ class PrivateProfile(unittest.TestCase):
         self.assertAlmostEqual(old_bound, typical)
         self.assertGreater(upper, old_bound)
 
+    def test_private_bound_cannot_exceed_the_combined_bound(self) -> None:
+        rows = _stamp(_prior() + [
+            _row("k|child", "k|f", anon=0.4, private=20.0, mapped=1.0, source="rss_adjusted")
+            for _ in range(10)
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".git").mkdir()
+            spec = _spec(tmp)
+            on = History(rows, QueueConfig(private_memory_admission=True))
+            off = History(rows)
+            profile = on.shard_private_profile(spec)
+            self.assertIsNotNone(profile)
+            assert profile is not None
+            combined = off.shard_mem_profile_gib(spec)[1]
+            self.assertGreater(profile[1], combined)
+            est = default_plan_estimate(on, spec)
+            self.assertEqual(est.src, "private")
+            self.assertEqual(est.bound_gib, combined)
+            self.assertEqual(est.typical_gib, profile[0])
+            self.assertEqual(est.mapped_gib, 1.0)
+            cand = CandidateShard(
+                "j", "s", "t", "default", "medium", spec, 0.0, est.bound_gib, 1.0, 30.0,
+                typical_gib=est.typical_gib, est=est,
+            )
+            self.assertEqual(cand.mem_item[1], est.bound_gib)
+            self.assertAlmostEqual(committed_mem_gib([cand.mem_item], pending_factor=1.0)[0], est.bound_gib)
+            shadow = off.private_shadow(spec, combined, "history")
+            self.assertEqual(shadow["status"], "reserved")
+            self.assertEqual(shadow["bound_gib"], combined)
+            self.assertEqual(shadow["typical_gib"], profile[0])
+            pred = [0.4, 0.4, 1.0, 1.0, 30.0, 30.0, 0.4, 0.5]
+            model_off = model_plan_estimate(pred, pred, spec, off)
+            model_on = model_plan_estimate(pred, pred, spec, on)
+            self.assertEqual(model_on.src, "private")
+            self.assertEqual(model_on.bound_gib, model_off.bound_gib)
+            self.assertLess(model_on.bound_gib, profile[1])
+            self.assertEqual((model_on.cores, model_on.expected_s), (1.0, 30.0))
+
+    def test_missing_checkout_charges_the_workspace_and_keeps_combined(self) -> None:
+        rows = _stamp(_prior() + self._adjusted())
+        on = History(rows, QueueConfig(private_memory_admission=True))
+        with tempfile.TemporaryDirectory() as ws:
+            spec = {**_spec("/no/such/checkout"), "workspace": ws}
+            est = default_plan_estimate(on, spec)
+            combined = on.shard_mem_profile_gib(spec)[1]
+            self.assertNotEqual(est.src, "private")
+            self.assertEqual(est.bound_gib, combined)
+            self.assertEqual(est.mapped_gib, 3.0)
+            self.assertEqual(est.checkout, os.path.realpath(ws))
+            shadow = History(rows).private_shadow(spec, combined, "default")
+            self.assertEqual(shadow["status"], "unavailable")
+            self.assertIsNone(shadow["checkout"])
+            self.assertIsNotNone(shadow["typical_gib"])
+            cand = CandidateShard(
+                "job", "s", "t", "default", "medium", spec, 0.0, est.bound_gib, 1.0, 30.0,
+                in_tree=True, est=est,
+            )
+            prefixed, mapped, _resident = candidate_mapped(
+                cand, worker="moderato", is_local=False, host_trees=True)
+            self.assertEqual(prefixed, f"job:{os.path.realpath(ws)}")
+            self.assertEqual(mapped, 3.0)
+            home, _, _ = candidate_mapped(cand, worker=None, is_local=True, host_trees=False)
+            self.assertEqual(home, os.path.realpath(ws))
+            git = Path(ws) / "repo"
+            git.mkdir()
+            (git / ".git").mkdir()
+            other = Path(ws) / "other"
+            other.mkdir()
+            inside = {**_spec(str(git)), "workspace": str(other)}
+            charged = default_plan_estimate(on, inside)
+            self.assertEqual(charged.src, "private")
+            self.assertEqual(charged.checkout, os.path.realpath(git))
+
     def test_shadow_records_the_private_profile_while_the_flag_is_off(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / ".git").mkdir()
@@ -632,6 +729,29 @@ class PrivateAdmission(unittest.TestCase):
         items = [(0.0, typical, bound, None), (0.0, typical, bound, None)]
         parts = [] if mapped is None else [( "tree", mapped, 0.0), ("tree", mapped, 0.0)]
         return _committed_with_charge(items, parts, 1.0)
+
+    def test_plan_charges_a_missing_checkout_on_the_job_workspace(self) -> None:
+        with tempfile.TemporaryDirectory() as ws:
+            rows = _stamp(_prior() + [
+                _row("k|child", "k|f", anon=4.0, private=1.0, mapped=3.0, source="rss_adjusted")
+                for _ in range(10)
+            ])
+            hist = History(rows, QueueConfig(private_memory_admission=True, mem_reserve_gib=0.0))
+            job = _job("a", "/no/such/checkout")
+            job["manifest"]["workspace"] = ws
+            result = plan(
+                jobs=[job], running=[], cores_effective=8.0, outside_busy_cores=0.0,
+                mem_headroom_gib=100.0, accounts=Accounts(), history=hist, cfg=hist.cfg,
+                now=1_700_000_000.0,
+            )
+            self.assertEqual([s.job_id for s in result.starts], ["a"])
+            est = result.starts[0].est
+            self.assertIsNotNone(est)
+            assert est is not None
+            self.assertEqual(est.checkout, os.path.realpath(ws))
+            self.assertNotEqual(est.src, "private")
+            self.assertEqual(est.mapped_gib, 3.0)
+            self.assertEqual(est.bound_gib, hist.shard_mem_profile_gib(result.starts[0].spec)[1])
 
     def test_one_checkout_starts_both_shards_only_when_the_flag_is_on(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

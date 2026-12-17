@@ -44,7 +44,7 @@ from typing import Any, Callable
 
 from ..config import QueueConfig
 from .capabilities import needs_reason
-from .checkout import checkout_root
+from .checkout import charge_key, checkout_root
 from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
 from .mem_spread import Fit, MemSpread
 
@@ -706,12 +706,15 @@ class History:
         the decision admission did not apply. `status` is `reserved` when the level qualifies
         and `cwd` is inside a checkout; otherwise `unavailable`. A missing profile leaves the
         private numbers None; a missing checkout leaves `checkout` None. The flag does not
-        change this."""
+        change this. `bound_gib` is the private spread capped by `actual_bound_gib`: a
+        private peak cannot exceed the overall peak, and the reservation this start used
+        is an upper bound on that peak. The typical is the private median, not that cap."""
         profile = self.private_admission_profile(spec)
         checkout = checkout_root(spec.get("cwd"), self._checkout_cache)
         typical = bound = source = mapped = None
         if profile is not None:
             typical, bound, source, mapped = profile
+            bound = min(float(bound), float(actual_bound_gib))
         return {
             "status": "reserved" if profile is not None and checkout is not None else "unavailable",
             "typical_gib": typical,
@@ -906,6 +909,17 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Each of the job's shards by id, as its manifest gives it. Instance rows of jobs submitted
     before placement per job (`instance_of`) have no spec: nothing runs them."""
     return {s["id"]: s for s in job["manifest"]["shards"]}
+
+
+def planning_spec(spec: dict[str, Any], workspace: str) -> dict[str, Any]:
+    """The spec an estimate sees: the manifest shard, plus the job's workspace.
+
+    The workspace is the mapped charge key when `cwd` is outside a checkout
+    (`checkout.charge_key`). A shard that already names one is unchanged, and
+    the manifest shard is not mutated."""
+    if not workspace or spec.get("workspace"):
+        return spec
+    return {**spec, "workspace": workspace}
 
 
 def home_reason(job: dict[str, Any]) -> str | None:
@@ -1131,8 +1145,10 @@ class PlanEstimate:
     src: str = "default"
     raw: tuple[float, ...] | None = None
     roll_neighbours: tuple[tuple[str, ...], ...] | None = None  # workload model input, retained with the memo
-    # Set together when private admission reserved this shard: the expected mapped size and the
-    # checkout it is charged to. Both None: the combined reservation, no tree charge.
+    # Mapped charge when the level qualifies: the expected mapped size and the charge key
+    # (the git checkout, or the job workspace when `cwd` is outside one). Both None: no
+    # tree charge. `src` `private` is the capped private reservation, and only a git
+    # checkout uses it; a workspace charge keeps the combined reservation.
     mapped_gib: float | None = None
     checkout: str | None = None
 
@@ -1162,6 +1178,26 @@ class PlanEstimate:
             return None
 
 
+def _apply_private_plan(
+    history: History, spec: dict[str, Any], typical: float, bound: float,
+    mean: float | None, src: str,
+) -> tuple[float, float, float | None, str, float | None, str | None]:
+    """`(typical, bound, mean, src, mapped, charge key)` after private admission.
+
+    The combined numbers stand when the flag is off, the level does not qualify, or
+    there is no charge key. A git checkout replaces the memory numbers with the private
+    reservation, capped by this combined `bound`. A qualifying level whose cwd is
+    outside a checkout keeps the combined reservation and still charges `mapped` on
+    the job workspace."""
+    private = private_plan_memory(history, spec, bound)
+    if private is None:
+        return typical, bound, mean, src, None, None
+    p_typical, p_bound, p_mean, mapped, charge, replace = private
+    if replace:
+        return p_typical, p_bound, p_mean, "private", mapped, charge
+    return typical, bound, mean, src, mapped, charge
+
+
 def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: History) -> PlanEstimate:
     """The plan estimate from the model's calibrated roll `pred` (a P: memory, memory high, CPU, CPU
     high, remaining s, remaining high s, peak, peak high) made of its raw roll `raw`: the typical
@@ -1169,61 +1205,68 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
     the calibrated high peak P[7] while `history` has no spread), floored as History floors them
     (typical >= 0.25, reservation >= max(0.5, typical)), then the declaration (`declared_mem_gib`,
     a measured estimate); the mean memory P[0], the cores P[2] and the expected seconds P[4].
-    Private admission, when it qualifies, replaces those memory numbers: the model was fitted to
-    combined peaks. Cores and expected seconds stay the model's."""
-    private = private_plan_memory(history, spec)
-    if private is not None:
-        typical, bound, mean, mapped, checkout = private
-        return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=float(pred[2]),
-                            expected_s=float(pred[4]), src="private", raw=tuple(float(v) for v in raw),
-                            mapped_gib=mapped, checkout=checkout)
+    Private admission, when `cwd` is inside a checkout, replaces those memory numbers and caps
+    that reservation by this combined bound: the model was fitted to combined peaks, and a
+    private peak cannot exceed the overall peak. A qualifying level outside a checkout keeps
+    the combined reservation and charges its mapped files on the job workspace. Cores and
+    expected seconds stay the model's."""
     if history.cfg.memory_predictor == "history":
         typical, bound, _ = history.shard_mem_profile_gib(spec)
         mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
-        return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=float(pred[2]),
-                            expected_s=float(pred[4]), src="model (history memory)",
-                            raw=tuple(float(v) for v in raw))
-    typical = max(0.25, float(pred[6]))
-    reserved = history.shard_reservation_gib(spec, typical)
-    bound = max(0.5, typical, float(pred[7]) if reserved is None else reserved)
-    typical, bound, _ = declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
-    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=float(pred[0]), cores=float(pred[2]),
-                        expected_s=float(pred[4]), src="model", raw=tuple(float(v) for v in raw))
+        src = "model (history memory)"
+    else:
+        typical = max(0.25, float(pred[6]))
+        reserved = history.shard_reservation_gib(spec, typical)
+        bound = max(0.5, typical, float(pred[7]) if reserved is None else reserved)
+        typical, bound, _ = declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
+        mean = float(pred[0])
+        src = "model"
+    typical, bound, mean, src, mapped, charge = _apply_private_plan(
+        history, spec, typical, bound, mean, src)
+    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=float(pred[2]),
+                        expected_s=float(pred[4]), src=src, raw=tuple(float(v) for v in raw),
+                        mapped_gib=mapped, checkout=charge)
 
 
 def private_plan_memory(
-    history: History, spec: dict[str, Any],
-) -> tuple[float, float, float | None, float, str] | None:
-    """The private reservation when the flag is on, the shard's level has an adjusted mapped
-    figure and its cwd is inside a checkout: `(typical, bound, mean, mapped, checkout)`.
-    None keeps today's combined reservation (the model's, when that is what admission uses) and
-    adds no tree charge. A checkout that cannot be found is None even when the level qualifies."""
+    history: History, spec: dict[str, Any], combined_bound_gib: float,
+) -> tuple[float, float, float | None, float, str, bool] | None:
+    """Private admission for one start, or None when it does not apply.
+
+    Returns `(typical, bound, mean, mapped, charge_key, replace_memory)` when the flag
+    is on, the level qualifies, and there is a charge key. `bound` is the private
+    spread after the shard's declaration, then the minimum of that and
+    `combined_bound_gib` (the combined reservation of this same start). `replace_memory`
+    is true only when `cwd` is inside a git checkout; otherwise the caller keeps the
+    combined reservation and still charges `mapped` on `charge_key` (the workspace).
+    None keeps the combined reservation and adds no tree charge: the flag is off, the
+    level does not qualify, or there is neither a checkout nor a workspace."""
     profile = history.shard_private_profile(spec)
     if profile is None:
         return None
     typical, upper, source, mapped = profile
-    checkout = checkout_root(spec.get("cwd"), history._checkout_cache)
-    if checkout is None:
+    _git, charge = charge_key(spec.get("cwd"), spec.get("workspace"), history._checkout_cache)
+    if charge is None:
         return None
     typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
+    bound = min(bound, float(combined_bound_gib))
     mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
-    return typical, bound, mean, mapped, checkout
+    return typical, bound, mean, mapped, charge, _git is not None
 
 
 def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimate:
     """The default predictor's plan estimate: the History lookups the scheduler has always planned
     with (`shard_mem_profile_gib`, `mem_mean_gib`, `shard_estimate`). With private admission on
-    and a qualifying level, the memory fields are that level's private bound and mapped size."""
+    and a cwd inside a checkout, the memory fields are that level's private reservation capped
+    by this combined bound. Outside a checkout the combined reservation stands, and a qualifying
+    level charges its mapped files on the job workspace."""
     exp_s, cores = history.shard_estimate(spec)
-    private = private_plan_memory(history, spec)
-    if private is not None:
-        typical, bound, mean, mapped, checkout = private
-        return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=cores,
-                            expected_s=exp_s, src="private", mapped_gib=mapped, checkout=checkout)
     typical, bound, _ = history.shard_mem_profile_gib(spec)
-    return PlanEstimate(typical_gib=typical, bound_gib=bound,
-                        mean_gib=history.mem_mean_gib(history.memory_key(spec), spec["key_family"]),
-                        cores=cores, expected_s=exp_s)
+    mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
+    typical, bound, mean, src, mapped, charge = _apply_private_plan(
+        history, spec, typical, bound, mean, "default")
+    return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=cores,
+                        expected_s=exp_s, src=src, mapped_gib=mapped, checkout=charge)
 
 
 @dataclass
@@ -1245,9 +1288,9 @@ class RunningShardView:
     idempotent: bool = False
     worker: str | None = None
     mean_gib: float | None = None  # measured time-averaged memory of this command, if known
-    # Private admission: the checkout the mapped charge uses (already resolved for a host-tree
-    # copy), the expected mapped size frozen at start, and the largest mapped size resident now.
-    # `mapped_gib` None: this shard's bound is the combined peak and it adds no charge.
+    # Private admission: the charge key (git checkout, or the job workspace when cwd is
+    # outside one; already prefixed for a host-tree copy), the expected mapped size frozen
+    # at start, and the largest mapped size resident now. `mapped_gib` None: no tree charge.
     checkout: str | None = None
     mapped_gib: float | None = None
     mapped_resident_gib: float = 0.0
@@ -1304,8 +1347,12 @@ class CandidateShard:
 
     @property
     def mem_item(self) -> tuple[float, ...]:
-        """This shard, not yet started, for `committed_mem_gib`."""
-        return (0.0, self.typical_gib, self.bound_gib, self.mean_gib)
+        """This shard, not yet started, for `committed_mem_gib`.
+
+        The typical commitment sees is `min(typical, bound)`, as a running shard's
+        `eff_typical_gib`. The private reservation can cap the bound below the private
+        median; commitment must not lift it back with `max(bound, typical)`."""
+        return (0.0, min(self.typical_gib, self.bound_gib), self.bound_gib, self.mean_gib)
 
     def est_on(self, worker: str | None) -> PlanEstimate:
         """Its estimate on `worker`."""
@@ -1320,7 +1367,7 @@ class CandidateShard:
     def item_on(self, worker: str | None) -> tuple[float, ...]:
         """This shard, not yet started on `worker`, for `committed_mem_gib`."""
         e = self.est_on(worker)
-        return (0.0, e.typical_gib, e.bound_gib, e.mean_gib)
+        return (0.0, min(e.typical_gib, e.bound_gib), e.bound_gib, e.mean_gib)
 
     def place(self, worker: str | None) -> None:
         """Hold its estimate on `worker` in its fields: it starts there."""
@@ -1908,7 +1955,7 @@ def plan(
             sid = sh["shard_id"]
             if sid in cancel_shards or sid not in spec_by_id or sh["state"] != "ready":
                 continue
-            spec = spec_by_id[sid]
+            spec = planning_spec(spec_by_id[sid], str(job["manifest"].get("workspace") or ""))
             ready_at = float(sh.get("ready_at") or job["created_at"])
             if job.get("approval") == "pending" and (
                     job.get("busy_admission") == "admitted" or (spec.get("pools") or {}).get("exclusive", 0) > 0):
@@ -2076,6 +2123,7 @@ def plan(
             return got
         job = jobs_by_id[job_id]
         specs = shard_specs(job)
+        workspace = str(job["manifest"].get("workspace") or "")
         cancel_shards = set(job.get("cancel_shards") or [])
         ready = {o.shard_id: o for o in by_job.get(job_id, [])}
         got = not_started[job_id] = []
@@ -2085,10 +2133,11 @@ def plan(
                 continue
             o = ready.get(sid)
             if o is None:
+                spec = planning_spec(specs[sid], workspace)
                 o = CandidateShard(
                     job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
-                    prio=effective_prio(job), spec=specs[sid], ready_at=0.0, bound_gib=0.0, need_cores=0.0,
-                    expected_s=0.0, est=default_plan_estimate(history, specs[sid]) if estimate is None else None)
+                    prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
+                    expected_s=0.0, est=default_plan_estimate(history, spec) if estimate is None else None)
                 if estimate is not None:
                     o.estimator = functools.partial(estimate, o)
             got.append(o)

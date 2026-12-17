@@ -68,6 +68,7 @@ from .scheduler import (
     own_host_tree,
     running_charge,
     reclaim_thrashing,
+    planning_spec,
     shard_mem_cap_gib,
     shard_specs,
     waiting_core_s,
@@ -1542,7 +1543,7 @@ class Dispatcher:
                 sid = sh["shard_id"]
                 if sid not in spec_by_id:  # an instance row of a job from before #2555: nothing runs it
                     continue
-                spec = spec_by_id[sid]
+                spec = planning_spec(spec_by_id[sid], str(job["manifest"].get("workspace") or ""))
                 key = (job["id"], sid)
 
                 if sh["state"] in ("pending", "ready") and (cancel_all or sid in cancel_shards):
