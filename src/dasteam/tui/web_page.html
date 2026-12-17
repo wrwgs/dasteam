@@ -3072,7 +3072,9 @@ function termCard(topic, name) {
   const btns = el("span", { class: "tbtns", onclick: stop }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart,
                   el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh"));
   c.head = el("div", { class: "line thead", role: "button", "aria-expanded": "false", title: "open or close the terminal",
-                       onclick: () => termToggle(c) }, c.main, c.fields.sess, c.fields.act, btns);
+                       // A tap on the name shows the member's card (touch), not the terminal.
+                       onclick: ev => { if (!(isTouch && ev.target.closest("[data-card]"))) termToggle(c); } },
+              c.main, c.fields.sess, c.fields.act, btns);
   c.note = el("div", { class: "tnote" });
   c.host = el("div", { class: "tterm" });
   c.body = el("div", { class: "tbody", hidden: "" }, c.host);
