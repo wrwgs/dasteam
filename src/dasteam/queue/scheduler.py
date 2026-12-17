@@ -1050,10 +1050,11 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
     against the memory actually in use: `used_gib` now, `peak_sum_gib` if all were at their
     typical peak at once, `mean_sum_gib` over the `mean_known` shards with a measured mean, and
     the reservation for growth (`committed_gib`)."""
-    committed, _, _ = committed_mem_gib(
-        [r.mem_item for r in running], pending_factor=cfg.mem_pending_factor
+    committed = _committed_with_charge(
+        [r.mem_item for r in running],
+        ((r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in running),
+        cfg.mem_pending_factor,
     )
-    committed += mapped_tree_charge((r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in running)
     known = [r for r in running if r.mean_gib is not None]
     return {
         "shards": len(running),
@@ -1152,6 +1153,13 @@ class PlanEstimate:
     # used for either kind of charge key.
     mapped_gib: float | None = None
     checkout: str | None = None
+    # The combined reservation this private one replaced. None: `bound_gib` is that
+    # reservation (the flag is off, the level does not qualify, or there is no charge
+    # key). Set, the host commits the smaller of this quadrature and the private one
+    # plus the tree charge (`host_commitment`).
+    combined_typical_gib: float | None = None
+    combined_bound_gib: float | None = None
+    combined_mean_gib: float | None = None
 
     def to_event(self) -> dict[str, Any]:
         """As the `start` event's `est` records it."""
@@ -1162,6 +1170,10 @@ class PlanEstimate:
             ev["mapped"] = self.mapped_gib
         if self.checkout is not None:
             ev["checkout"] = self.checkout
+        if self.combined_bound_gib is not None:
+            ev["combined_typical"] = self.combined_typical_gib
+            ev["combined_bound"] = self.combined_bound_gib
+            ev["combined_mean"] = self.combined_mean_gib
         return ev
 
     @classmethod
@@ -1169,12 +1181,17 @@ class PlanEstimate:
         """The estimate a `start` event's `est` recorded, None for one that does not parse."""
         try:
             mean, raw, mapped = est.get("mean"), est.get("raw"), est.get("mapped")
+            combined_bound, combined_mean = est.get("combined_bound"), est.get("combined_mean")
+            combined_typical = est.get("combined_typical")
             return cls(typical_gib=float(est["typical"]), bound_gib=float(est["bound"]),
                        mean_gib=None if mean is None else float(mean), cores=float(est["cores"]),
                        expected_s=float(est["expected_s"]), src=str(est.get("src") or "default"),
                        raw=None if raw is None else tuple(float(v) for v in raw),
                        mapped_gib=None if mapped is None else float(mapped),
-                       checkout=None if est.get("checkout") is None else str(est.get("checkout")))
+                       checkout=None if est.get("checkout") is None else str(est.get("checkout")),
+                       combined_typical_gib=None if combined_typical is None else float(combined_typical),
+                       combined_bound_gib=None if combined_bound is None else float(combined_bound),
+                       combined_mean_gib=None if combined_mean is None else float(combined_mean))
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
 
@@ -1219,11 +1236,16 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
         typical, bound, _ = declared_mem_gib(typical, bound, "model", spec.get("mem_gib"))
         mean = float(pred[0])
         src = "model"
+    combined_typical, combined_bound, combined_mean = typical, bound, mean
     typical, bound, mean, src, mapped, charge = _apply_private_plan(
         history, spec, typical, bound, mean, src)
+    split = src == "private"
     return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=float(pred[2]),
                         expected_s=float(pred[4]), src=src, raw=tuple(float(v) for v in raw),
-                        mapped_gib=mapped, checkout=charge)
+                        mapped_gib=mapped, checkout=charge,
+                        combined_typical_gib=combined_typical if split else None,
+                        combined_bound_gib=combined_bound if split else None,
+                        combined_mean_gib=combined_mean if split else None)
 
 
 def private_plan_memory(
@@ -1260,10 +1282,32 @@ def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimat
     exp_s, cores = history.shard_estimate(spec)
     typical, bound, _ = history.shard_mem_profile_gib(spec)
     mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
+    combined_typical, combined_bound, combined_mean = typical, bound, mean
     typical, bound, mean, src, mapped, charge = _apply_private_plan(
         history, spec, typical, bound, mean, "default")
+    split = src == "private"
     return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=cores,
-                        expected_s=exp_s, src=src, mapped_gib=mapped, checkout=charge)
+                        expected_s=exp_s, src=src, mapped_gib=mapped, checkout=charge,
+                        combined_typical_gib=combined_typical if split else None,
+                        combined_bound_gib=combined_bound if split else None,
+                        combined_mean_gib=combined_mean if split else None)
+
+
+def _mem_commitment_item(
+    mem: float, typical: float, bound: float, mean: float | None,
+    combined_typical: float | None, combined_bound: float | None, combined_mean: float | None,
+) -> tuple[float, ...]:
+    """One shard for `host_commitment`.
+
+    The first four fields are the reservation admission holds (the private one when
+    it replaced the combined). The typical is `min(typical, bound)`, so a cap below
+    the median is not lifted by `max(bound, typical)`. When `combined_bound` is set,
+    the next three are today's combined reservation of the same start."""
+    priv_typ = min(typical, bound)
+    if combined_bound is None:
+        return (mem, priv_typ, bound, mean)
+    comb_typ = typical if combined_typical is None else combined_typical
+    return (mem, priv_typ, bound, mean, min(comb_typ, combined_bound), combined_bound, combined_mean)
 
 
 @dataclass
@@ -1291,6 +1335,11 @@ class RunningShardView:
     checkout: str | None = None
     mapped_gib: float | None = None
     mapped_resident_gib: float = 0.0
+    # The combined reservation, when `bound_gib` is the private one. None: `bound_gib`
+    # is the combined reservation.
+    combined_typical_gib: float | None = None
+    combined_bound_gib: float | None = None
+    combined_mean_gib: float | None = None
 
     @property
     def eff_typical_gib(self) -> float:
@@ -1300,8 +1349,11 @@ class RunningShardView:
 
     @property
     def mem_item(self) -> tuple[float, ...]:
-        """This shard for `committed_mem_gib`."""
-        return (self.mem_gib, self.eff_typical_gib, self.bound_gib, self.mean_gib)
+        """This shard for `host_commitment`."""
+        return _mem_commitment_item(
+            self.mem_gib, self.eff_typical_gib, self.bound_gib, self.mean_gib,
+            self.combined_typical_gib, self.combined_bound_gib, self.combined_mean_gib,
+        )
 
     def remaining_s(self, now: float) -> float:
         """The time it is expected to run still (`expected_remaining_s`)."""
@@ -1344,12 +1396,18 @@ class CandidateShard:
 
     @property
     def mem_item(self) -> tuple[float, ...]:
-        """This shard, not yet started, for `committed_mem_gib`.
+        """This shard, not yet started, for `host_commitment`.
 
         The typical commitment sees is `min(typical, bound)`, as a running shard's
         `eff_typical_gib`. The private reservation can cap the bound below the private
         median; commitment must not lift it back with `max(bound, typical)`."""
-        return (0.0, min(self.typical_gib, self.bound_gib), self.bound_gib, self.mean_gib)
+        est = self.est
+        return _mem_commitment_item(
+            0.0, self.typical_gib, self.bound_gib, self.mean_gib,
+            None if est is None else est.combined_typical_gib,
+            None if est is None else est.combined_bound_gib,
+            None if est is None else est.combined_mean_gib,
+        )
 
     def est_on(self, worker: str | None) -> PlanEstimate:
         """Its estimate on `worker`."""
@@ -1362,9 +1420,12 @@ class CandidateShard:
         return got
 
     def item_on(self, worker: str | None) -> tuple[float, ...]:
-        """This shard, not yet started on `worker`, for `committed_mem_gib`."""
+        """This shard, not yet started on `worker`, for `host_commitment`."""
         e = self.est_on(worker)
-        return (0.0, min(e.typical_gib, e.bound_gib), e.bound_gib, e.mean_gib)
+        return _mem_commitment_item(
+            0.0, e.typical_gib, e.bound_gib, e.mean_gib,
+            e.combined_typical_gib, e.combined_bound_gib, e.combined_mean_gib,
+        )
 
     def place(self, worker: str | None) -> None:
         """Hold its estimate on `worker` in its fields: it starts there."""
@@ -1384,7 +1445,10 @@ class CandidateShard:
                             src=est.src if est is not None else "default",
                             raw=est.raw if est is not None else None,
                             mapped_gib=None if est is None else est.mapped_gib,
-                            checkout=None if est is None else est.checkout)
+                            checkout=None if est is None else est.checkout,
+                            combined_typical_gib=None if est is None else est.combined_typical_gib,
+                            combined_bound_gib=None if est is None else est.combined_bound_gib,
+                            combined_mean_gib=None if est is None else est.combined_mean_gib)
 
 
 @dataclass
@@ -1451,15 +1515,65 @@ def _pool_conflict(
     return None
 
 
+def _item_sides(item: tuple[float, ...]) -> tuple[tuple[float, ...], tuple[float, ...], bool]:
+    """`(stage-2 item, today's combined item, split)`.
+
+    A short item is both: it is the combined reservation, or a private one whose
+    combined bound was not recorded. The split is what lets the host take the minimum."""
+    if len(item) >= 7:
+        return (item[0], item[1], item[2], item[3]), (item[0], item[4], item[5], item[6]), True
+    return item, item, False
+
+
+def _smaller_commitment(today: float, stage2: float, *, split: bool) -> float:
+    """The memory the host commits.
+
+    Without a private split, `stage2` is the reservation plus the tree charge.
+    With a split, `today` is the quadrature of the combined reservations (no tree
+    charge: that bound already contains the mapped files) and `stage2` is the
+    quadrature of the private reservations plus one charge per key. Both are upper
+    bounds of the same host memory, so the host takes the smaller and stage 2
+    never commits more than today."""
+    if not split:
+        return stage2
+    return min(today, stage2)
+
+
+def host_commitment(
+    items: list[tuple[float, ...]],
+    parts: Any,
+    pending_factor: float,
+) -> tuple[float, float, float]:
+    """`(committed, typical pending, tail pending)` from `_smaller_commitment`.
+
+    The pending pair is the side the host committed. The tree charge is in
+    `committed` only, as `mapped_tree_charge` adds it, and is not scaled by
+    `pending_factor`."""
+    stage2_items: list[tuple[float, ...]] = []
+    today_items: list[tuple[float, ...]] = []
+    split = False
+    for item in items:
+        stage2, today, item_split = _item_sides(item)
+        stage2_items.append(stage2)
+        today_items.append(today)
+        split = split or item_split
+    stage2, stage2_typ, stage2_tail = committed_mem_gib(stage2_items, pending_factor=pending_factor)
+    stage2 += mapped_tree_charge(parts)
+    if not split:
+        return stage2, stage2_typ, stage2_tail
+    today, today_typ, today_tail = committed_mem_gib(today_items, pending_factor=pending_factor)
+    if stage2 < today:
+        return stage2, stage2_typ, stage2_tail
+    return today, today_typ, today_tail
+
+
 def _committed_with_charge(
     items: list[tuple[float, ...]],
     parts: Any,
     pending_factor: float,
 ) -> float:
-    """Committed private memory plus the mapped-file charge. The charge is linear and is not
-    scaled by `pending_factor`."""
-    committed, _, _ = committed_mem_gib(items, pending_factor=pending_factor)
-    return committed + mapped_tree_charge(parts)
+    """`host_commitment`'s committed memory."""
+    return host_commitment(items, parts, pending_factor)[0]
 
 
 def _check_admission(
@@ -1693,9 +1807,12 @@ class _HostTimeline:
     cpu_avail_raw: float
     room_gib: float
     pending_factor: float
-    # (end s from now, cores, memory held now in GiB, memory terms, writes, mapped part), by end
-    items: list[tuple[float, float, float, tuple[float, float, float], list[str], tuple[str | None, float | None, float]]] = field(default_factory=list)
+    # (end s from now, cores, memory held now in GiB, private terms, writes, mapped part,
+    # combined terms), by end. The two term triples are what `host_commitment` mins.
+    items: list[tuple] = field(default_factory=list)
     sums: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    combined_sums: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    has_split: bool = False  # some item carries a combined reservation beside its private one
     held_gib: float = 0.0  # the memory its work holds now, which its ends give back
 
     def admits_when_empty(
@@ -1703,13 +1820,15 @@ class _HostTimeline:
         mapped: tuple[str | None, float | None, float] | None = None,
     ) -> bool:
         """Whether a shard of `mem_item` is admitted here once all its work has ended: its memory,
-        including its own mapped charge, fits the room then, or the room is at least the 1 GiB on
-        which admission admits any need on an empty host (`_check_admission`)."""
+        the smaller of the two reservations (`host_commitment`), fits the room then, or the room
+        is at least the 1 GiB on which admission admits any need on an empty host
+        (`_check_admission`)."""
         room = self.room_gib + self.held_gib
         if room >= 1.0:
             return True
-        need = _mem_total(*_mem_terms(mem_item, max(0.0, self.pending_factor)))
-        need += mapped_tree_charge([mapped if mapped is not None else (None, None, 0.0)])
+        need = _committed_with_charge(
+            [mem_item], [mapped if mapped is not None else (None, None, 0.0)], self.pending_factor,
+        )
         return need <= room
 
     def add(
@@ -1717,16 +1836,22 @@ class _HostTimeline:
         mapped: tuple[str | None, float | None, float] | None = None,
     ) -> None:
         """Work that holds `cores` and `mem_item` from now until `end_s`."""
-        terms = _mem_terms(mem_item, max(0.0, self.pending_factor))
+        priv, comb, split = _item_sides(mem_item)
+        pf = max(0.0, self.pending_factor)
+        terms = _mem_terms(priv, pf)
+        combined_terms = _mem_terms(comb, pf)
+        if split:
+            self.has_split = True
         part = mapped if mapped is not None else (None, None, 0.0)
         i = len(self.items)
         while i > 0 and self.items[i - 1][0] > end_s:
             i -= 1
-        self.items.insert(i, (end_s, cores, mem_gib, terms, writes, part))
+        self.items.insert(i, (end_s, cores, mem_gib, terms, writes, part, combined_terms))
         self.cpu_avail_raw -= cores
         self.held_gib += mem_gib
         for k in range(3):
             self.sums[k] += terms[k]
+            self.combined_sums[k] += combined_terms[k]
 
     def empty_s(self) -> float:
         """When all its work has ended."""
@@ -1742,8 +1867,15 @@ class _HostTimeline:
         all of it has ended, as admission admits any need on an empty host that has 1 GiB of
         memory room (`_check_admission`); never (infinity) on a host that lacks even that room
         when empty, which no end of work here changes."""
-        lin_c, typ_c, tsq_c = _mem_terms(mem_item, max(0.0, self.pending_factor))
+        priv, comb, cand_split = _item_sides(mem_item)
+        pf = max(0.0, self.pending_factor)
+        lin_c, typ_c, tsq_c = _mem_terms(priv, pf)
+        clin_c, ctyp_c, ctsq_c = _mem_terms(comb, pf)
         lin, typ, tsq = self.sums[0] + lin_c, self.sums[1] + typ_c, self.sums[2] + tsq_c
+        clin = self.combined_sums[0] + clin_c
+        ctyp = self.combined_sums[1] + ctyp_c
+        ctsq = self.combined_sums[2] + ctsq_c
+        use_min = self.has_split or cand_split
         extra = mapped if mapped is not None else (None, None, 0.0)
         last_write = -1
         if writes:
@@ -1751,16 +1883,23 @@ class _HostTimeline:
                 if it[4] and write_sets_overlap(it[4], writes):
                     last_write = i
         cpu, room, t = self.cpu_avail_raw, self.room_gib, 0.0
-        for i, (end_s, it_cores, it_mem, (it_lin, it_typ, it_tsq), _, _) in enumerate(self.items):
+        for i, (end_s, it_cores, it_mem, (it_lin, it_typ, it_tsq), _, _, (c_lin, c_typ, c_tsq)) in enumerate(self.items):
             charge = mapped_tree_charge([* (it[5] for it in self.items[i:]), extra])
-            if i > last_write and cores <= cpu and _mem_total(lin, typ, tsq) + charge <= room:
+            need = _smaller_commitment(
+                _mem_total(clin, ctyp, ctsq), _mem_total(lin, typ, tsq) + charge, split=use_min,
+            )
+            if i > last_write and cores <= cpu and need <= room:
                 return t
             t = end_s
             cpu += it_cores
             room += it_mem
             lin, typ, tsq = lin - it_lin, typ - it_typ, tsq - it_tsq
+            clin, ctyp, ctsq = clin - c_lin, ctyp - c_typ, ctsq - c_tsq
         charge = mapped_tree_charge([extra])
-        if (cores <= cpu and _mem_total(lin, typ, tsq) + charge <= room) or self.admits_when_empty(mem_item, extra):
+        need = _smaller_commitment(
+            _mem_total(clin, ctyp, ctsq), _mem_total(lin, typ, tsq) + charge, split=use_min,
+        )
+        if (cores <= cpu and need <= room) or self.admits_when_empty(mem_item, extra):
             return t
         return math.inf
 
@@ -1911,10 +2050,9 @@ def plan(
         primary = next((w for w in worker_states if w.is_local), worker_states[0] if worker_states else None)
 
     if primary is not None:
-        committed, typ_pend, tail_pend = committed_mem_gib(
-            primary.active_mem_items, pending_factor=cfg.mem_pending_factor
+        committed, typ_pend, tail_pend = host_commitment(
+            primary.active_mem_items, primary.mapped_parts, cfg.mem_pending_factor,
         )
-        committed += mapped_tree_charge(primary.mapped_parts)
         mem_room_raw = primary.avail_room_gib - committed
         p_cpu_budget = primary.cpu_budget
         p_cpu_used = primary.cpu_budget - primary.cpu_avail_raw

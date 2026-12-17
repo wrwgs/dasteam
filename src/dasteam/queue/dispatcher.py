@@ -81,6 +81,19 @@ EST_ALERT_MS = 1000.0
 REMOTE_HOST_PREFIX = "worker:"
 
 
+def _combined_view_fields(est: PlanEstimate) -> dict[str, Any]:
+    """The running view's combined reservation, when admission holds the private one.
+
+    Absent, the view's bound is the combined reservation and the tree charge stands."""
+    if est.combined_bound_gib is None:
+        return {}
+    return {
+        "combined_typical_gib": est.combined_typical_gib,
+        "combined_bound_gib": est.combined_bound_gib,
+        "combined_mean_gib": est.combined_mean_gib,
+    }
+
+
 def _mapped_fields(
     est: PlanEstimate, job_id: str, *, private_copy: bool, resident: float,
 ) -> dict[str, Any]:
@@ -1838,6 +1851,7 @@ class Dispatcher:
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
                                 mean_gib=mean_gib,
+                                **_combined_view_fields(est),
                                 mem_gib=r_mem,
                                 counted_cores=counted_cores,
                                 started_at=started_at,
@@ -1879,6 +1893,7 @@ class Dispatcher:
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
                                 mean_gib=mean_gib,
+                                **_combined_view_fields(est),
                                 mem_gib=0.0,
                                 counted_cores=expected_cores,
                                 started_at=started_at,
@@ -1941,6 +1956,7 @@ class Dispatcher:
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
                                 mean_gib=mean_gib,
+                                **_combined_view_fields(est),
                                 mem_gib=float(sh.get("peak_gib") or 0.0),
                                 counted_cores=expected_cores,
                                 started_at=started_at,
@@ -2145,6 +2161,7 @@ class Dispatcher:
                             bound_gib=bound_gib,
                             typical_gib=typical_gib,
                             mean_gib=mean_gib,
+                            **_combined_view_fields(est),
                             mem_gib=0.0,
                             counted_cores=est.cores,
                             started_at=started_at,
@@ -2264,6 +2281,7 @@ class Dispatcher:
                         bound_gib=bound_gib,
                         typical_gib=typical_gib,
                         mean_gib=mean_gib,
+                        **_combined_view_fields(est),
                         mem_gib=st.mem_gib,
                         counted_cores=counted_cores,
                         started_at=started_at,

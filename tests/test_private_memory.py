@@ -495,6 +495,14 @@ class PrivateProfile(unittest.TestCase):
             self.assertEqual(model_on.bound_gib, model_off.bound_gib)
             self.assertLess(model_on.bound_gib, profile[1])
             self.assertEqual((model_on.cores, model_on.expected_s), (1.0, 30.0))
+            self.assertEqual(est.combined_bound_gib, combined)
+            back = PlanEstimate.from_event(est.to_event())
+            self.assertEqual(back.combined_bound_gib, combined)
+            charged = _committed_with_charge(
+                [cand.mem_item], [(est.checkout, est.mapped_gib, 0.0)], 1.0,
+            )
+            self.assertAlmostEqual(charged, est.bound_gib)
+            self.assertLess(charged, est.bound_gib + float(est.mapped_gib))
 
     def test_a_workspace_reserves_the_same_private_bound_as_a_checkout(self) -> None:
         rows = _stamp(_prior() + self._adjusted())
@@ -820,8 +828,12 @@ class PrivateAdmission(unittest.TestCase):
             running = [RunningShardView(
                 job_id="live", shard_id="s", who="t", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=est.bound_gib, typical_gib=est.typical_gib,
+                mean_gib=est.mean_gib,
                 mem_gib=0.0, counted_cores=1.0, started_at=1_700_000_000.0 - 10, expected_s=30.0,
                 checkout=root, mapped_gib=est.mapped_gib, mapped_resident_gib=0.0,
+                combined_typical_gib=est.combined_typical_gib,
+                combined_bound_gib=est.combined_bound_gib,
+                combined_mean_gib=est.combined_mean_gib,
             )]
             shared = self._two(est.typical_gib, est.bound_gib, est.mapped_gib)
             separate = _committed_with_charge(
@@ -835,6 +847,45 @@ class PrivateAdmission(unittest.TestCase):
             )
             self.assertEqual(
                 self._plan([_job("next", tmp)], hist, room=shared - 0.05, running=running), [],
+            )
+
+    def test_a_capped_bound_does_not_commit_the_charge_on_top(self) -> None:
+        """A private bound already at the combined bound must not take the tree charge on top.
+
+        The charge is shared, so capping each shard cannot remove it. The host commits
+        today's combined quadrature instead."""
+        rows = _stamp(_prior() + [
+            _row("k|child", "k|f", anon=0.4, private=20.0, mapped=1.0, source="rss_adjusted")
+            for _ in range(10)
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".git").mkdir()
+            cfg = QueueConfig(private_memory_admission=True, mem_reserve_gib=0.0)
+            hist = History(rows, cfg)
+            est = default_plan_estimate(hist, _spec(tmp))
+            self.assertEqual(est.src, "private")
+            self.assertEqual(est.bound_gib, est.combined_bound_gib)
+            filler = RunningShardView(
+                job_id="live", shard_id="s", who="t", team="default", prio="medium",
+                writes=[], pools={}, bound_gib=0.25, typical_gib=0.25,
+                mem_gib=0.0, counted_cores=1.0, started_at=1_700_000_000.0 - 10, expected_s=30.0,
+            )
+            cand = CandidateShard(
+                "j", "s", "t", "default", "medium", _spec(tmp), 0.0, est.bound_gib, 1.0, 30.0,
+                typical_gib=est.typical_gib, mean_gib=est.mean_gib, est=est,
+            )
+            parts = [(est.checkout, est.mapped_gib, 0.0)]
+            today = _committed_with_charge([filler.mem_item, cand.mem_item], parts, 1.0)
+            stage2, _, _ = committed_mem_gib(
+                [filler.mem_item, cand.mem_item[:4]], pending_factor=1.0,
+            )
+            stage2 += float(est.mapped_gib)
+            self.assertLess(today, stage2)
+            self.assertEqual(
+                self._plan([_job("j", tmp)], hist, room=today + 0.05, running=[filler]), ["j"],
+            )
+            self.assertEqual(
+                self._plan([_job("j", tmp)], hist, room=today - 0.05, running=[filler]), [],
             )
 
 

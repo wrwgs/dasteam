@@ -107,12 +107,18 @@ is that private spread capped by `actual_bound_gib`. The private typical is not 
 private numbers null. No charge key leaves `checkout` null. A failure of the shadow is
 `error` and does not stop the start. Admission stays on the combined reservation while
 the flag is off. With the flag on, a qualifying shard with a charge key reserves the
-capped private bound and is charged once on that key.
+capped private bound and is charged once on that key. The host commits the smaller of
+two upper bounds of that same memory. Today's is the quadrature of each shard's
+combined reservation, with no tree charge, because that reservation already contains
+the shard's mapped files. Stage 2 is the quadrature of the private reservations plus
+one charge per key. One helper computes both wherever the tree charge enters, so
+stage 2 never commits more than today.
 
 The charge for a key is its largest expected mapped size minus the largest size resident
 in one of its shards, and at least zero. The key is the git checkout, or the job workspace
-when `cwd` is outside one. It is added linearly beside `committed_mem_gib`,
-without `mem_pending_factor`, and it does not enter the quadrature of the private tails. One
+when `cwd` is outside one. That amount is linear and is not scaled by
+`mem_pending_factor`, and it does not enter the quadrature of the private tails. The
+commitment above takes it only on the stage-2 side. One
 maximum per checkout is an assumption: shards of one tree that map disjoint libraries (a
 `verex-move` package and a `verex-rust` package) can need more than that maximum. Two
 checkouts that share files are both charged. A job running in a per-job host tree is charged
