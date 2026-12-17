@@ -40,9 +40,10 @@ from ..util import (
     validate_topic,
 )
 from ..queue.eventlog import QueueEventLog
+from ..queue.scheduler import MEMORY_KILL_EXIT
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 39
+SCHEMA_VERSION = 40
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -759,7 +760,10 @@ class LocalStore:
         adds the `managed_teams` and `managed_members` tables (created by the schema script);
         version 38 adds `sessions.cli_pid` and `sessions.turn_end_at` (the CLI's process and the
         last turn end the Stop hook let happen; unknown for older rows); version 39 adds
-        the nullable `managed_teams.resume_template`.
+        the nullable `managed_teams.resume_template`; version 40 clears `shard_history.censored`
+        on the runs that did not end by a memory path (a memory path records `MEMORY_KILL_EXIT`),
+        which a writer before it marked censored for any non-zero exit; the change counts in
+        `shard_history_rewrites`, so a reader of the runs reads them again.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -771,6 +775,7 @@ class LocalStore:
             return
         conn.execute("BEGIN IMMEDIATE")
         try:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
             cols = {r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()}
             if "origin_topic" not in cols:
                 conn.execute("ALTER TABLE messages ADD COLUMN origin_topic TEXT REFERENCES topics(name)")
@@ -851,6 +856,9 @@ class LocalStore:
                 conn.execute("ALTER TABLE shard_history ADD COLUMN private_peak_v1_gib REAL")
                 conn.execute("ALTER TABLE shard_history ADD COLUMN mapped_peak_v1_gib REAL")
                 conn.execute("ALTER TABLE shard_history ADD COLUMN private_source_v1 TEXT")
+            if version < 40:
+                conn.execute("UPDATE shard_history SET censored = 0 WHERE censored = 1 AND exit_code != ?",
+                             (MEMORY_KILL_EXIT,))
             hookcols = {r[1] for r in conn.execute("PRAGMA table_info(stop_hook_state)").fetchall()}
             if "gave_up_ids" not in hookcols:  # version 23
                 conn.execute("ALTER TABLE stop_hook_state ADD COLUMN gave_up_ids TEXT")
@@ -4795,7 +4803,7 @@ class LocalStore:
                 """,
                 (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts,
                  None if mean_gib is None else float(mean_gib), None if typ_gib is None else float(typ_gib),
-                 1 if censored or exit_code != 0 else 0, key_workload,
+                 1 if censored else 0, key_workload,
                  int(work_done) if type(work_done) is bool and exit_code == 0 and not censored else None,
                  (memory_v1 or {}).get("private_peak_gib"), (memory_v1 or {}).get("mapped_peak_gib"),
                  (memory_v1 or {}).get("source")),

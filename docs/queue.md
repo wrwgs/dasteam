@@ -94,8 +94,8 @@ command on it is bounded by the global private fit of the runs scored at their o
 family's level. The order statistic applies only once the
 command's own window defines one. The levels are ordered, exact > family > global: a
 command takes the first that qualifies, whether or not it has a completed run of its own,
-and a censored run with a split floors its bound at the private size that run recorded (a
-censored run without a split keeps the combined reservation, floored at its size). A level with no private
+and a censored run floors its bound: one with a split at the private size that run recorded,
+one without a split at the total size it reached (an upper bound on its private size). A level with no private
 spread fit, or no level with an adjusted mapped figure, keeps today's combined reservation
 and adds no tree charge. The charge key is the git checkout of `cwd`, or the
 job's workspace when `cwd` is outside one (`checkout.charge_key`). A qualifying shard
@@ -276,7 +276,7 @@ Admission keeps the predicted memory of running shards within the room ([predict
 - **Per-shard cap.** A shard is killed at its cap (its measured peak plus a margin, at most `max_shard_mem_cap_gib`, 24 GiB); it fails with exit 3.
 - **Backpressure.** New starts pause on active host swap-out, cgroup refault or direct-reclaim spikes, or CPU throttling.
 - **Pressure eviction.** When host headroom falls below `mem_kill_gib`, the queue cgroup's room runs short, reclaim thrashes for two ticks, or memory pressure (PSI) keeps growing while memory is short, the dispatcher evicts a shard: severe overshooters first, then the lowest priority, preferring the newest `idempotent` shards. An idempotent victim is re-queued (up to `max_preemptions`, 3); any other fails with a `mem_kill` alert.
-- A run ended by a memory path counts as a lower bound in its command's memory spread, so a kill widens that command's next reservation ([prediction.md](prediction.md#memory-reservation)).
+- A run ended by a memory path (a cap kill, a kernel OOM kill, a cgroup OOM preemption, a pressure eviction: host or cgroup floor, thrash, PSI) is censored: it counts as a lower bound in its command's memory spread, so a kill widens that command's next reservation ([prediction.md](prediction.md#memory-reservation)), and its size floors that command's next reservations. A run that failed otherwise (its exit code, a timeout, a tool error) is an ordinary run for memory: its peak counts as a success's does.
 
 ## Containment
 
