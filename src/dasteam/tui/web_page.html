@@ -2388,7 +2388,8 @@ function termFileLinks(c) {
         if (!termIsPath(path)) continue;
         const len = at ? m[0].length : path.length;
         links.push({ range: { start: { x: m.index + 1, y }, end: { x: m.index + len, y } }, text: m[0].slice(0, len),
-                     decorations: { underline: true, pointerCursor: true }, activate: () => openFile(c, path, at) });
+                     decorations: { underline: true, pointerCursor: true }, activate: () => openFile(c, path, at),
+                     hover: () => { c.overLink = () => openFile(c, path, at); }, leave: () => { c.overLink = null; } });
       }
       done(links.length ? links : undefined);
     },
@@ -2642,6 +2643,19 @@ function HL_MOVE(hljs) {
     ],
   };
 }
+// A click on a link is the page's alone: a CLI that turned on mouse reporting would otherwise get
+// it too (xterm.js reports the press before it activates the link), and act on it first. The link
+// under the pointer (`overLink`, set by each kind of link's hover) opens on the release; the press
+// and the release never reach xterm.js (captured on the card's host), so neither is reported.
+function termLinkClicks(c) {
+  for (const kind of ["mousedown", "mouseup", "click"]) {
+    c.host.addEventListener(kind, ev => {
+      if (!c.overLink || ev.button !== 0) return;
+      ev.stopPropagation(); ev.preventDefault();
+      if (kind === "mouseup") c.overLink(ev);
+    }, true);
+  }
+}
 function termCard(topic, name) {
   const c = { topic, name, open: false, ws: null, xt: null, fit: null, busy: false };
   const stop = ev => ev.stopPropagation();
@@ -2677,12 +2691,15 @@ async function termToggle(c) {
     if (/^https?:/i.test(uri)) window.open(uri, "_blank", "noopener");
     else if (/^file:/i.test(uri)) openFile(c, decodeURIComponent(new URL(uri).pathname), null);
   };
+  const over = uri => () => { c.overLink = ev => openLink(ev, uri); }, off = () => { c.overLink = null; };
+  c.overLink = null;
   c.xt = new Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: termTheme(),
-                        linkHandler: { activate: openLink, allowNonHttpProtocols: true },
+                        linkHandler: { activate: openLink, allowNonHttpProtocols: true, hover: (_ev, uri) => over(uri)(), leave: off },
                         fontFamily: getComputedStyle(document.body).getPropertyValue("--mono") });
   c.fit = new FitAddon.FitAddon(); c.xt.loadAddon(c.fit);
-  c.xt.loadAddon(new WebLinksAddon.WebLinksAddon(openLink));
+  c.xt.loadAddon(new WebLinksAddon.WebLinksAddon(openLink, { hover: (_ev, uri) => over(uri)(), leave: off }));
   c.xt.registerLinkProvider(termFileLinks(c));
+  termLinkClicks(c);
   c.xt.open(c.host); c.fit.fit();
   const ws = new WebSocket(termUrl(c.topic, c.name, c.xt.cols, c.xt.rows));
   ws.binaryType = "arraybuffer"; c.ws = ws;

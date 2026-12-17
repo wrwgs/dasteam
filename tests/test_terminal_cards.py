@@ -110,6 +110,20 @@ assert.deepEqual(links("Update(src/dasteam/tui/web.py)"), [["src/dasteam/tui/web
 assert.deepEqual(links("see /home/wrw/a.lean:12:3."), [["/home/wrw/a.lean:12:3", 5, 25, 3, "/home/wrw/a.lean", 12]]);
 assert.deepEqual(links("read ~/x/y.md, ../up/z and README.md"),
                  [["~/x/y.md", 6, 13, 3, "~/x/y.md", null], ["../up/z", 16, 22, 3, "../up/z", null], ["README.md", 28, 36, 3, "README.md", null]]);
+// A click on a link opens it on the release, and neither press nor release reaches xterm.js (which
+// would report them to a CLI that turned on mouse reporting); away from a link both pass.
+eval(pick(/^function termLinkClicks\(c\) \{.*?^\}/ms));
+const handlers = {}, card = { overLink: null, host: { addEventListener: (k, f, capture) => { assert.equal(capture, true); handlers[k] = f; } } };
+termLinkClicks(card);
+const press = kind => { const ev = { button: 0, stopped: false, prevented: false, stopPropagation() { this.stopped = true; },
+                                     preventDefault() { this.prevented = true; } }; handlers[kind](ev); return ev; };
+let opens = 0;
+card.overLink = () => opens++;
+assert.deepEqual(["mousedown", "mouseup", "click"].map(k => { const e = press(k); return [e.stopped, e.prevented]; }),
+                 [[true, true], [true, true], [true, true]]);
+assert.equal(opens, 1);
+card.overLink = null;
+assert.equal(press("mousedown").stopped, false);
 // Not paths: URLs (the web-links add-on's), times, host:port, numbers, abbreviations.
 assert.deepEqual(links("https://github.com/wrwgs/dasteam/pull/147 at 12:17:14 on localhost:8767, v1.2, e.g. this"), []);
 """, str(PAGE)], check=True)
