@@ -334,6 +334,7 @@ Each tick also publishes a summary to the store (`last_tick`): per host the runn
 | `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |
 | `tree_prepare_timeout_s` | 600 | Separate remote host-tree preparation ceiling in seconds |
 | `tree_max_files` | 60000 | Maximum regular files in a remote host-tree snapshot |
+| `persistent_tree_limit` | 0 | Host-tree generations a worker keeps for `persistent_tree` jobs ([machines.md](machines.md#persistent-generations)) |
 | `max_starts_per_tick` | auto | Start pacing |
 | `job_cap` | none | Running jobs at once |
 | `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |

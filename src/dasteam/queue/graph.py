@@ -161,6 +161,7 @@ class QueueGraph:
         node_targets: list[str] = []
         gen_name: str | None = None
         label = f"{self.project}:{target}"
+        extra: dict[str, Any] = {}
 
         if target in self.recipes:
             rec = self.recipes[target]
@@ -168,6 +169,8 @@ class QueueGraph:
             gen_name = rec.get("generator")
             if rec.get("label"):
                 label = str(rec["label"])
+            if "persistent_tree" in rec:
+                extra["persistent_tree"] = rec["persistent_tree"]
         elif target in self.generators:
             gen_name = target
         elif target in self.nodes:
@@ -247,6 +250,7 @@ class QueueGraph:
             "env": env_map,
             "defaults": default_block,
             "shards": shards,
+            **extra,
         }
 
     def summary(self) -> dict[str, Any]:

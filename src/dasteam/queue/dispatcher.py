@@ -1003,6 +1003,8 @@ class Dispatcher:
             run_spec["tree_sync"] = not any(
                 r["state"] == "done" and r.get("tree") == "host" and r.get("attempt_host") == here for r in job["shards"])
             run_spec["snapshot"] = snapshot
+            if job["manifest"].get("persistent_tree"):  # the worker may run it in a generation
+                run_spec["persistent_tree"] = True
 
         self._check_collection_at_start(default)
         self.events.event(

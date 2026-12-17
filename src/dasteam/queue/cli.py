@@ -1310,6 +1310,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                     "pressure_reason": val.get("pressure_reason"),
                     "capabilities": val.get("capabilities"),
                 })
+                if isinstance(val.get("persistent_pool"), dict):
+                    items[-1]["persistent_pool"] = val["persistent_pool"]
             if args.json:
                 print(json.dumps({"queue": queue_name, "capabilities": probes, "local": local_caps,
                                   "workers": items}, indent=2))
@@ -1326,11 +1328,15 @@ def run_cli(argv: list[str] | None = None) -> int:
                 acc = ",".join(it["accepts"])
                 bp = f" [{it['backpressure']}]" if it.get("backpressure") else ""
                 pr = f" [PRESSURE:{it['pressure_reason']}]" if it.get("pressure_reason") else ""
+                pool = it.get("persistent_pool") or {}
+                gens = (f" generations={pool.get('ready', 0)}/{pool.get('generations', 0)}/{pool.get('limit', 0)} ready"
+                        f" ({float(pool.get('ready_bytes') or 0) / 2**30:.1f}G, {pool.get('ready_size_unknown', 0)}"
+                        f" unmeasured)") if pool else ""
                 print(
                     f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
                     f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}"
+                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{gens}"
                 )
             return 0
 
