@@ -114,6 +114,37 @@ assert.deepEqual(links("read ~/x/y.md, ../up/z and README.md"),
 assert.deepEqual(links("https://github.com/wrwgs/dasteam/pull/147 at 12:17:14 on localhost:8767, v1.2, e.g. this"), []);
 """, str(PAGE)], check=True)
 
+    def test_markdown_marks_lines_anchors_tasks_and_highlights(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs"), path = require("node:path");
+const page = fs.readFileSync(process.argv[1], "utf8"), stat = path.join(path.dirname(process.argv[1]), "static");
+const pick = re => page.match(re)[0];
+global.window = global;
+const markdownit = require(path.join(stat, "markdown-it.js")), hljs = require(path.join(stat, "highlight.js"));
+eval(pick(/^function mdMark\(state\) \{.*?^\}/ms) + pick(/^function HL_LEAN\(hljs\) \{.*?^\}/ms) + pick(/^function HL_MOVE\(hljs\) \{.*?^\}/ms));
+hljs.registerLanguage("lean", HL_LEAN); hljs.registerLanguage("move", HL_MOVE);
+const md = markdownit({ html: true, linkify: true, highlight: (code, lang) => hljs.getLanguage(lang) ? hljs.highlight(code, { language: lang }).value : "" });
+md.core.ruler.push("dasteam", mdMark);
+const html = md.render("# Queue: design\n\ntext\n\n## Queue: design\n\n- [ ] open\n- [x] done\n\n```lean\ntheorem t : True := by trivial -- ok\n```\n\n```move\nfun f(x: u64): u64 { x }\n```\n");
+assert.match(html, /<h1 data-line="1" id="md-queue-design">/);
+assert.match(html, /<h2 data-line="5" id="md-queue-design-1">/);  // GitHub's numbering of repeated anchors
+assert.match(html, /<p data-line="3">text/);
+assert.match(html, /<li data-line="7"><input type="checkbox" disabled> open/);
+assert.match(html, /<li data-line="8"><input type="checkbox" disabled checked> done/);
+assert.match(html, /<code data-line="10" class="language-lean"><span class="hljs-keyword">theorem<\/span>/);
+assert.match(html, /<span class="hljs-comment">-- ok<\/span>/);
+assert.match(html, /<span class="hljs-keyword">fun<\/span> f\(x: <span class="hljs-built_in">u64<\/span>/);
+// A link in a document is taken from the document's directory.
+const fileView = { path: "/w/docs/design/a.md" };
+eval(pick(/^const fileDir = .*$/m) + pick(/^function fileResolve\(rel\) \{.*?^\}/ms));
+assert.equal(fileResolve("b.md"), "/w/docs/design/b.md");
+assert.equal(fileResolve("../queue.md"), "/w/docs/queue.md");
+assert.equal(fileResolve("./img/x.png"), "/w/docs/design/img/x.png");
+assert.equal(fileResolve("/etc/hosts"), "/etc/hosts");
+assert.equal(fileResolve("~/notes.md"), "~/notes.md");
+""", str(PAGE)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

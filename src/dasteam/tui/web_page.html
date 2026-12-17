@@ -669,7 +669,48 @@ body[data-popup="file"] #backdrop.on { display: block; position: fixed; inset: 0
 #filecard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 #filecard .mchead h2 { margin: 0; font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
 #filecard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
+#filecard .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
+  font-size: 12px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
+#filecard .fbtn:hover { border-color: var(--accent); }
+#filecard #filemode { margin-left: auto; }
+#filecard #filemode:not([hidden]) + .x { margin-left: 0; }
 #filebody { flex: 1; overflow: auto; }
+/* A rendered Markdown file (GitHub's look, in the page's colours). */
+.mdview { padding: 8px 28px 28px; max-width: 980px; font-size: 14px; line-height: 1.6; overflow-wrap: break-word; }
+.mdview > :first-child { margin-top: 8px; }
+.mdview h1, .mdview h2, .mdview h3, .mdview h4, .mdview h5, .mdview h6 { margin: 1.3em 0 .5em; line-height: 1.25; font-weight: 650; }
+.mdview h1, .mdview h2 { padding-bottom: .3em; border-bottom: 1px solid var(--line); }
+.mdview h1 { font-size: 1.8em; } .mdview h2 { font-size: 1.4em; } .mdview h3 { font-size: 1.2em; } .mdview h4 { font-size: 1em; }
+.mdview p, .mdview ul, .mdview ol, .mdview table, .mdview pre, .mdview blockquote { margin: 0 0 .9em; }
+.mdview ul, .mdview ol { padding-left: 2em; }
+.mdview li + li { margin-top: .2em; }
+.mdview li > input[type="checkbox"] { margin: 0 .35em 0 -1.3em; vertical-align: middle; }
+.mdview a { color: var(--accent); text-decoration: none; } .mdview a:hover { text-decoration: underline; }
+.mdview code { font-family: var(--mono); font-size: .88em; background: var(--chip); padding: .12em .38em; border-radius: 5px; }
+.mdview pre { background: var(--hover); border: 1px solid var(--line); border-radius: 6px; padding: 10px 14px; overflow: auto; line-height: 1.45; }
+.mdview pre code { background: none; padding: 0; font-size: 12.5px; }
+.mdview table { border-collapse: collapse; display: block; max-width: 100%; overflow: auto; }
+.mdview th, .mdview td { border: 1px solid var(--line); padding: 5px 12px; }
+.mdview th { background: var(--hover); font-weight: 600; }
+.mdview blockquote { padding: 0 1em; color: var(--muted); border-left: 3px solid var(--line); }
+.mdview hr { border: 0; border-top: 2px solid var(--line); margin: 1.4em 0; }
+.mdview img { max-width: 100%; }
+.mdview .hit { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 4px; }
+/* highlight.js token colours: GitHub's light and dark themes (BSD-3-Clause), by the page's theme. */
+.mdview .hljs-doctag, .mdview .hljs-keyword, .mdview .hljs-meta .hljs-keyword, .mdview .hljs-template-tag,
+.mdview .hljs-template-variable, .mdview .hljs-type, .mdview .hljs-variable.language_ { color: light-dark(#d73a49, #ff7b72); }
+.mdview .hljs-title, .mdview .hljs-title.class_, .mdview .hljs-title.function_ { color: light-dark(#6f42c1, #d2a8ff); }
+.mdview .hljs-attr, .mdview .hljs-attribute, .mdview .hljs-literal, .mdview .hljs-meta, .mdview .hljs-number, .mdview .hljs-operator,
+.mdview .hljs-variable, .mdview .hljs-selector-attr, .mdview .hljs-selector-class, .mdview .hljs-selector-id { color: light-dark(#005cc5, #79c0ff); }
+.mdview .hljs-regexp, .mdview .hljs-string, .mdview .hljs-meta .hljs-string { color: light-dark(#032f62, #a5d6ff); }
+.mdview .hljs-built_in, .mdview .hljs-symbol { color: light-dark(#e36209, #ffa657); }
+.mdview .hljs-comment, .mdview .hljs-code, .mdview .hljs-formula { color: light-dark(#6a737d, #8b949e); }
+.mdview .hljs-name, .mdview .hljs-quote, .mdview .hljs-selector-tag, .mdview .hljs-selector-pseudo { color: light-dark(#22863a, #7ee787); }
+.mdview .hljs-section { color: light-dark(#005cc5, #1f6feb); font-weight: bold; }
+.mdview .hljs-bullet { color: light-dark(#735c0f, #f2cc60); }
+.mdview .hljs-emphasis { font-style: italic; } .mdview .hljs-strong { font-weight: bold; }
+.mdview .hljs-addition { color: light-dark(#22863a, #aff5b4); background-color: light-dark(#f0fff4, #033a16); }
+.mdview .hljs-deletion { color: light-dark(#b31d28, #ffdcd7); background-color: light-dark(#ffeef0, #67060c); }
 #filebody .tnote { padding: 10px 14px; }
 .fsrc { margin: 0; padding: 6px 0; font-family: var(--mono); font-size: 12.5px; line-height: 1.45; counter-reset: none; }
 .fsrc .fl { display: block; padding-right: 14px; white-space: pre; }
@@ -743,7 +784,7 @@ body[data-popup="file"] #backdrop.on { display: block; position: fixed; inset: 0
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
 <section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="terminals"></div></section>
 <div id="addcard" role="dialog" aria-label="add member"><div class="mchead"><h2>Add member</h2><span class="faint" id="addhost"></span><button type="button" class="x" id="addclose" title="close (Esc)">×</button></div><div id="addbody"></div></div>
-<div id="filecard" role="dialog" aria-label="file" tabindex="-1"><div class="mchead"><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
+<div id="filecard" role="dialog" aria-label="file" tabindex="-1"><div class="mchead"><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
 <div class="toprow col" id="area-top" hidden></div>
 <main>
   <div class="col" id="area-left">
@@ -2343,32 +2384,180 @@ function termFileLinks(c) {
 }
 // The file popup: the bridge reads the file on the team's host (`/term/<topic>/<NAME>/file`); a
 // relative path is taken from the member's working directory. Read-only; at most the first MiB.
-const fileView = { card: null, seq: 0 };
-async function openFile(c, path, at) {
+// A Markdown file shows rendered (with a Source view): its links open in the popup (Back returns),
+// its images come from the same host (`/raw`), and a line number lands on the block holding it.
+const fileView = { card: null, seq: 0, path: "", text: "", res: null, at: null, mode: "source", history: [] };
+const isMarkdown = p => /\.(md|markdown)$/i.test(p);
+const fileDir = p => p.replace(/\/[^/]*$/, "") || "/";
+function fileResolve(rel) {
+  if (/^~|^\//.test(rel)) return rel;
+  const out = [];
+  for (const part of (fileDir(fileView.path) + "/" + rel).split("/")) {
+    if (part === "" || part === ".") continue;
+    if (part === "..") out.pop(); else out.push(part);
+  }
+  return "/" + out.join("/");
+}
+const fileUrl = (c, kind, params) => `term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/${kind}?` + new URLSearchParams(params);
+async function openFile(c, path, at, opts = {}) {
   const seq = ++fileView.seq;
+  if (opts.push && fileView.path) fileView.history.push({ path: fileView.path, at: fileView.at, mode: fileView.mode });
+  else if (!opts.back) fileView.history = [];
   fileView.card = c;
   setText("filepath", path); setText("fileinfo", "loading…"); replace("filebody");
   setPopup("file");
   document.getElementById("filecard").focus();  // Esc and keys go to the popup, not to the CLI
   try {
-    const r = await fetch(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/file?` + new URLSearchParams({ path }),
-                          { headers: { "X-Dasteam-Token": snap.token } });
+    const r = await fetch(fileUrl(c, "file", { path }), { headers: { "X-Dasteam-Token": snap.token } });
     const res = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(res.error || r.statusText);
     if (seq !== fileView.seq) return;
-    const lines = res.text.split("\n");
-    if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
-    setText("filepath", res.path);
-    setText("fileinfo", `${lines.length} lines` + (res.truncated ? ` (the first MiB of ${(res.size / 1048576).toFixed(1)} MiB)` : "")
-                        + (at ? ` · line ${at}` : ""));
-    const pre = el("pre", { class: "fsrc" }, lines.map((t, i) => el("span", { class: "fl" + (i + 1 === at ? " hit" : ""), "data-n": i + 1, text: t + "\n" })));
-    replace("filebody", pre);
-    if (at) { const hit = pre.children[Math.min(at, lines.length) - 1]; if (hit) hit.scrollIntoView({ block: "center" }); }
+    Object.assign(fileView, { path: res.path, text: res.text, res, at, mode: opts.mode || (isMarkdown(res.path) ? "rendered" : "source") });
+    await renderFile(opts.anchor);
   } catch (e) {
     if (seq !== fileView.seq) return;
     setText("fileinfo", "");
     replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) }));
   }
+}
+async function renderFile(anchor) {
+  const v = fileView, seq = v.seq, md = isMarkdown(v.path);
+  const lines = v.text.split("\n");
+  if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
+  setText("filepath", v.path);
+  setText("fileinfo", `${lines.length} lines` + (v.res.truncated ? ` (the first MiB of ${(v.res.size / 1048576).toFixed(1)} MiB)` : "")
+                      + (v.at ? ` · line ${v.at}` : ""));
+  document.getElementById("fileback").hidden = !v.history.length;
+  const modeBtn = document.getElementById("filemode");
+  modeBtn.hidden = !md; modeBtn.textContent = v.mode === "rendered" ? "Source" : "Rendered";
+  const body = document.getElementById("filebody");
+  if (md && v.mode === "rendered") {
+    let lib;
+    try { lib = await loadMarkdown(); } catch (e) { replace("filebody", el("div", { class: "tnote bad", text: String(e.message || e) })); return; }
+    if (seq !== v.seq) return;
+    const view = mdRender(lib, v.text);
+    replace("filebody", view);
+    if (anchor) mdAnchor(anchor); else if (v.at) mdJump(view, v.at); else body.scrollTop = 0;
+    return;
+  }
+  const pre = el("pre", { class: "fsrc" }, lines.map((t, i) => el("span", { class: "fl" + (i + 1 === v.at ? " hit" : ""), "data-n": i + 1, text: t + "\n" })));
+  replace("filebody", pre);
+  const hit = v.at && pre.children[Math.min(v.at, lines.length) - 1];
+  if (hit) hit.scrollIntoView({ block: "center" }); else body.scrollTop = 0;
+}
+document.getElementById("filemode").addEventListener("click", () => {
+  fileView.mode = fileView.mode === "rendered" ? "source" : "rendered"; renderFile();
+});
+document.getElementById("fileback").addEventListener("click", () => {
+  const prev = fileView.history.pop();
+  if (prev) openFile(fileView.card, prev.path, prev.at, { back: true, mode: prev.mode });
+});
+// markdown-it, DOMPurify and highlight.js load with the first Markdown file shown.
+let mdLib = null;
+function loadMarkdown() {
+  if (!mdLib) {
+    mdLib = Promise.all(["static/markdown-it.js", "static/purify.js", "static/highlight.js"].map(loadScript)).then(() => {
+      hljs.registerLanguage("lean", HL_LEAN); hljs.registerLanguage("move", HL_MOVE);
+      const md = markdownit({ html: true, linkify: true, highlight: (code, lang) => {
+        lang = (lang || "").toLowerCase();
+        if (!hljs.getLanguage(lang)) return "";
+        try { return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch (e) { return ""; }
+      } });
+      md.core.ruler.push("dasteam", mdMark);
+      return md;
+    }, e => { mdLib = null; throw e; });
+  }
+  return mdLib;
+}
+// Each block carries its first source line (`data-line`, for a line jump); headings carry
+// GitHub's anchors (prefixed `md-`, so no id of the page is shadowed); `[ ]` and `[x]` at the
+// start of a list item are task boxes.
+function mdMark(state) {
+  const seen = new Map(), toks = state.tokens;
+  toks.forEach((t, i) => {
+    if (t.map && t.nesting !== -1 && t.type !== "inline") t.attrSet("data-line", String(t.map[0] + 1));
+    if (t.type === "heading_open") {
+      const text = (toks[i + 1].children || []).filter(c => c.type === "text" || c.type === "code_inline").map(c => c.content).join("");
+      const slug = text.toLowerCase().trim().replace(/[^\p{L}\p{N}\s_-]/gu, "").replace(/\s/g, "-");
+      const n = seen.get(slug) || 0; seen.set(slug, n + 1);
+      t.attrSet("id", "md-" + (n ? `${slug}-${n}` : slug));
+    }
+    if (t.type === "inline" && i >= 2 && toks[i - 2].type === "list_item_open" && t.children.length && t.children[0].type === "text") {
+      const m = /^\[([ xX])\]\s+/.exec(t.children[0].content);
+      if (!m) return;
+      t.children[0].content = t.children[0].content.slice(m[0].length);
+      const box = new state.Token("html_inline", "", 0);
+      box.content = `<input type="checkbox" disabled${m[1] === " " ? "" : " checked"}> `;
+      t.children.unshift(box);
+    }
+  });
+}
+function mdRender(md, text) {
+  const view = el("div", { class: "mdview" });
+  view.innerHTML = DOMPurify.sanitize(md.render(text));  // a document may hold HTML: never script
+  for (const img of view.querySelectorAll("img[src]")) {
+    const src = img.getAttribute("src");
+    if (!/^(https?:|data:)/i.test(src)) img.src = fileUrl(fileView.card, "raw", { token: snap.token, path: fileResolve(decodeURIComponent(src)) });
+  }
+  view.addEventListener("click", mdClick);
+  return view;
+}
+function mdClick(ev) {
+  const a = ev.target.closest("a[href]");
+  if (!a) return;
+  ev.preventDefault();
+  const href = a.getAttribute("href");
+  if (href.startsWith("#")) return mdAnchor(href.slice(1));
+  if (/^(https?|mailto):/i.test(href)) return void window.open(href, "_blank", "noopener");
+  if (/^[a-z][a-z0-9+.-]*:/i.test(href)) return;  // another scheme: nothing to open
+  const [p, frag = ""] = href.split("#", 2);
+  const line = /^L(\d+)/.exec(frag);
+  openFile(fileView.card, fileResolve(decodeURIComponent(p.split("?")[0])), line ? Number(line[1]) : null,
+           { push: true, anchor: line ? null : frag });
+}
+function mdAnchor(name) {
+  const target = document.getElementById("md-" + decodeURIComponent(name).toLowerCase());
+  if (target) target.scrollIntoView({ block: "start" });
+}
+function mdJump(view, at) {
+  let best = null;
+  for (const e of view.querySelectorAll("[data-line]")) if (Number(e.dataset.line) <= at) best = e;
+  if (best) { best.classList.add("hit"); best.scrollIntoView({ block: "center" }); }
+}
+// Highlighting of Lean and Move, which highlight.js does not ship.
+function HL_LEAN(hljs) {
+  return {
+    name: "Lean", aliases: ["lean4"],
+    keywords: {
+      keyword: "def theorem lemma abbrev instance structure class inductive where match with fun if then else let have show from by do "
+             + "return for in at import open namespace section end variable universe mutual deriving extends private protected "
+             + "noncomputable partial unsafe macro syntax macro_rules elab notation infix infixl infixr prefix postfix attribute "
+             + "set_option example calc termination_by decreasing_by axiom opaque export local scoped",
+      literal: "true false",
+      built_in: "Type Prop Sort sorry",
+    },
+    contains: [
+      hljs.COMMENT("--", "$"), hljs.COMMENT(/\/-/, /-\//, { contains: ["self"] }), hljs.QUOTE_STRING_MODE, hljs.C_NUMBER_MODE,
+      { className: "meta", begin: /@\[/, end: /\]/ }, { className: "symbol", begin: /`[\w.']+/ },
+    ],
+  };
+}
+function HL_MOVE(hljs) {
+  return {
+    name: "Move",
+    keywords: {
+      keyword: "module script fun public entry native inline struct enum has copy drop store key use friend const let mut if else "
+             + "while loop break continue return abort acquires move match package spec schema invariant ensures requires "
+             + "aborts_if aborts_with modifies emits include apply pragma assert assume forall exists choose old global update",
+      literal: "true false",
+      built_in: "u8 u16 u32 u64 u128 u256 bool address signer vector",
+    },
+    contains: [
+      hljs.C_LINE_COMMENT_MODE, hljs.C_BLOCK_COMMENT_MODE, hljs.QUOTE_STRING_MODE,
+      { className: "string", begin: /[bx]"/, end: /"/ }, { className: "number", begin: /@?0x[0-9a-fA-F_]+|\b\d[\d_]*(u\d+)?\b/ },
+      { className: "meta", begin: /#\[/, end: /\]/ },
+    ],
+  };
 }
 function termCard(topic, name) {
   const c = { topic, name, open: false, ws: null, xt: null, fit: null, busy: false };

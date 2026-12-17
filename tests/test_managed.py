@@ -593,6 +593,19 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("Nobody is not a member", res["error"])
 
+        # The images a Markdown file shows: by extension, served so that one opened alone does nothing.
+        (self.h.work / "src" / "d.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+        host, port = self.url.removeprefix("http://").rsplit(":", 1)
+        conn = http.client.HTTPConnection(host, int(port), timeout=30)
+        conn.request("GET", "/raw/Hermes?path=src/d.svg", headers={"Authorization": f"Bearer {self.token}"})
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, resp.getheader("Content-Type"), resp.read()),
+                         (200, "image/svg+xml", b"<svg xmlns='http://www.w3.org/2000/svg'/>"))
+        self.assertIn("sandbox", resp.getheader("Content-Security-Policy"))
+        conn.close()
+        self.assertEqual(http_json(self.url, "GET", "/raw/Hermes?path=src/a.py", token=self.token)[0], 400)
+        self.assertEqual(http_json(self.url, "GET", "/raw/Hermes?path=src/a.py")[0], 403)
+
     def test_attach_relays_bytes_and_resizes_and_detaches_only(self) -> None:
         with self.assertRaises(websocket.WebSocketError) as cm:
             websocket.connect(self.url, "/attach/Hermes")
@@ -774,6 +787,18 @@ class TestDashboardRelay(unittest.TestCase):
         self.assertEqual((code, res.get("text")), (200, "# hi\n"), res)
         self.assertEqual(get_file("alpha", "missing.md", self.dash.token)[0], 404)
         self.assertEqual(get_file("beta", "notes.md", self.dash.token)[0], 404)
+        # An image goes by `?token=` (an <img> sends no header).
+        (self.h.work / "pic.png").write_bytes(b"\x89PNG\r\n")
+        for token, want in ((self.dash.token, 200), ("stale", 403)):
+            c = http.client.HTTPConnection(host, int(port), timeout=30)
+            c.request("GET", "/term/alpha/Hermes/raw?" + urllib.parse.urlencode({"path": "pic.png", "token": token}))
+            r = c.getresponse()
+            body = r.read()
+            self.assertEqual(r.status, want, body)
+            if want == 200:
+                self.assertEqual((r.getheader("Content-Type"), body), ("image/png", b"\x89PNG\r\n"))
+                self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
+            c.close()
 
 
 class TestOlderDaemon(unittest.TestCase):

@@ -3,7 +3,8 @@
 It attaches WebSocket connections to member sessions (`/attach/<NAME>`: a tmux client in a new
 pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
-the files a member's terminal names, read-only (`/file/<NAME>?path=...`), and publishes the host's state every STATE_INTERVAL_S. It never starts the tmux server: it holds only
+the files a member's terminal names, read-only (`/file/<NAME>?path=...`: text; `/raw/<NAME>`: the
+images a Markdown file shows), and publishes the host's state every STATE_INTERVAL_S. It never starts the tmux server: it holds only
 tmux clients, so restarting it detaches viewers and nothing else. Every request carries the
 team's bridge token (`Authorization: Bearer ...`).
 """
@@ -38,6 +39,12 @@ DEFAULT_LISTEN = "127.0.0.1:8767"
 BODY_MAX = 65536
 # The bytes of a file the board shows; the rest is cut off.
 FILE_MAX = 1 << 20
+# The images a Markdown file shows (`/raw/<NAME>`), by extension, and their largest size.
+RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
+             ".webp": "image/webp", ".svg": "image/svg+xml"}
+RAW_MAX = 10 << 20
+# What an image may do when opened by itself: nothing (an SVG runs no script, loads nothing).
+RAW_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 # Make the pseudo-terminal the controlling terminal of the tmux client (so it gets SIGWINCH on a
 # resize), then become the client.
 _CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"
@@ -149,29 +156,42 @@ class Bridge:
         finally:
             lock.release()
 
-    def file(self, name: str, path: str) -> dict[str, Any]:
-        """A text file a member's terminal names, read-only: `path` absolute, `~`-relative, or
-        relative to the member's working directory. It reads nothing the member's own shell could
-        not, so no further root confines it."""
+    def read(self, name: str, path: str, limit: int) -> tuple[Path, int, bytes]:
+        """A file a member's terminal names, read-only: `path` absolute, `~`-relative, or relative
+        to the member's working directory; its path, size, and first `limit` + 1 bytes. It reads
+        nothing the member's own shell could not, so no further root confines it."""
         if not path or "\0" in path:
             raise UsageError("a file path is required")
         p = Path(os.path.expanduser(path))
+        cwd = Path(self.mg.member(name)["cwd"])
         if not p.is_absolute():
-            p = Path(self.mg.member(name)["cwd"]) / p
-        else:
-            self.mg.member(name)
+            p = cwd / p
         try:
             st = p.stat()
             if not stat.S_ISREG(st.st_mode):
                 raise UsageError(f"{p} is not a file")
             with p.open("rb") as f:
-                data = f.read(FILE_MAX + 1)
+                return p, st.st_size, f.read(limit + 1)
         except OSError as e:
             raise NotFound(f"{p}: {e.strerror}") from e
+
+    def file(self, name: str, path: str) -> dict[str, Any]:
+        """A text file: at most its first FILE_MAX bytes."""
+        p, size, data = self.read(name, path, FILE_MAX)
         if b"\0" in data[:8192]:
             raise UsageError(f"{p} is not a text file")
-        return {"path": str(p), "size": st.st_size, "truncated": len(data) > FILE_MAX,
+        return {"path": str(p), "size": size, "truncated": len(data) > FILE_MAX,
                 "text": data[:FILE_MAX].decode("utf-8", "replace")}
+
+    def raw(self, name: str, path: str) -> tuple[str, bytes]:
+        """An image, by its extension (RAW_TYPES), of at most RAW_MAX bytes: its type and bytes."""
+        ctype = RAW_TYPES.get(Path(path).suffix.lower())
+        if ctype is None:
+            raise UsageError(f"{path} is not an image ({', '.join(sorted(RAW_TYPES))})")
+        p, size, data = self.read(name, path, RAW_MAX)
+        if size > RAW_MAX:
+            raise UsageError(f"{p} is larger than {RAW_MAX >> 20} MiB")
+        return ctype, data
 
     def attach(self, ws: websocket.WebSocket, session: str, cols: int, rows: int) -> None:
         """Relay a tmux client of `session`, in a new pseudo-terminal, over `ws` until either ends."""
@@ -263,9 +283,19 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
             if path == "/state":
                 self._json(bridge.mg.local_state())
                 return
-            if m := re.fullmatch(r"/file/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
+            if m := re.fullmatch(r"/(file|raw)/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
+                want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
                 try:
-                    self._json(bridge.file(m.group(1), (urllib.parse.parse_qs(query).get("path") or [""])[0]))
+                    if m.group(1) == "file":
+                        self._json(bridge.file(m.group(2), want))
+                    else:
+                        ctype, data = bridge.raw(m.group(2), want)
+                        self.send_response(200)
+                        for k, v in (("Content-Type", ctype), ("Content-Length", str(len(data))), ("Cache-Control", "no-store"),
+                                     ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", RAW_CSP)):
+                            self.send_header(k, v)
+                        self.end_headers()
+                        self.wfile.write(data)
                 except NotFound as e:
                     self._json({"error": str(e)}, 404)
                 except (UsageError, StoreBusy) as e:
