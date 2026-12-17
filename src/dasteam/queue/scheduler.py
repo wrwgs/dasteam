@@ -303,6 +303,25 @@ class History:
         rows = self._by_exact.get(self.memory_key(spec), [])
         return max((float(r.get("anon_gib") or 0.0) for r in rows if self._censored(r)), default=0.0)
 
+    def has_completed_memory_sample(self, spec: dict[str, Any]) -> bool:
+        """Only a completed exact identity can qualify private admission."""
+        return any(self._typical_row(row) for row in self._by_exact.get(self.memory_key(spec), []))
+
+    def censored_private_floor_gib(self, spec: dict[str, Any]) -> tuple[float, bool]:
+        """Private lower bound and whether any censored observation lacks a split."""
+        peak = 0.0
+        unsplit = False
+        for row in self._by_exact.get(self.memory_key(spec), []):
+            if not self._censored(row):
+                continue
+            private = self._private_peak(row)
+            mapped = self._adjusted_mapped(row)
+            if private is None or mapped is None:
+                unsplit = True
+            else:
+                peak = max(peak, float(private))
+        return peak, unsplit
+
     def _global_spread(self) -> tuple[tuple[Any, ...], Fit | None]:
         return self.spread.global_fit(self.rows, self._valid_memory_sample)
 
@@ -673,7 +692,8 @@ class History:
 
         Off unless `private_memory_admission` is set. The profile itself is
         `private_admission_profile`, which a start records even then."""
-        if not self.cfg.private_memory_admission or self.censored_floor_gib(spec):
+        if (not self.cfg.private_memory_admission or not self.has_completed_memory_sample(spec)
+                or self.censored_private_floor_gib(spec)[1]):
             return None
         return self.private_admission_profile(spec)
 
@@ -708,7 +728,8 @@ class History:
             return None
         cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
         reserved = max(typical, min(self.private_spread.reservation_gib(typical, fit), cap))
-        return typical, max(typical, round(reserved, 3)), source, mapped
+        private_floor, _ = self.censored_private_floor_gib(spec)
+        return typical, max(typical, round(reserved, 3), private_floor), source, mapped
 
     def private_shadow(self, spec: dict[str, Any], actual_bound_gib: float,
                        actual_src: str | None) -> dict[str, Any]:
@@ -722,7 +743,8 @@ class History:
         not change this. `bound_gib` is the private spread capped by `actual_bound_gib`: a
         private peak cannot exceed the overall peak, and the reservation this start used
         is an upper bound on that peak. The typical is the private median, not that cap."""
-        profile = None if self.censored_floor_gib(spec) else self.private_admission_profile(spec)
+        profile = (self.private_admission_profile(spec) if self.has_completed_memory_sample(spec)
+                   and not self.censored_private_floor_gib(spec)[1] else None)
         _git, checkout = charge_key(spec.get("cwd"), spec.get("workspace"), self._checkout_cache)
         typical = bound = source = mapped = None
         if profile is not None:
@@ -1298,6 +1320,7 @@ def private_plan_memory(
     if charge is None:
         return None
     typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
+    bound = max(bound, history.censored_private_floor_gib(spec)[0])
     bound = min(bound, float(combined_bound_gib))
     mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
     return typical, bound, mean, mapped, charge

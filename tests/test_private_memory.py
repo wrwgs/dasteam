@@ -355,24 +355,14 @@ class PrivateProfile(unittest.TestCase):
             self.assertEqual(est.bound_gib, hist.shard_mem_profile_gib(spec)[1])
             self.assertNotEqual(est.src, "private")
 
-    def test_family_adjusted_figure_is_used_when_the_command_has_none(self) -> None:
-        peaks = [1.0, 2.0, 8.0]
+    def test_family_alone_does_not_qualify_a_new_exact_identity(self) -> None:
         rows = _stamp(_prior() + [
-            {
-                **_row("k|sib", "k|f", anon=9.0, private=peak, mapped=5.0, source="rss_adjusted"),
-                "typ_gib": 2.0,
-            }
-            for peak in peaks
+            _row('k|sib', 'k|f', anon=9.0, private=peak, mapped=5.0, source='rss_adjusted')
+            for peak in (1.0, 2.0, 8.0)
         ])
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / ".git").mkdir()
-            hist = History(rows, QueueConfig(private_memory_admission=True))
-            spec = _spec(tmp)
-            est = default_plan_estimate(hist, spec)
-            self.assertEqual(est.bound_gib, self._spread_upper(hist, spec, peaks))
-            self.assertNotEqual(est.bound_gib, 10.0)
-            self.assertEqual(est.mapped_gib, 5.0)
-            self.assertGreater(hist.shard_mem_profile_gib(spec)[1], est.bound_gib)
+        hist = History(rows, QueueConfig(private_memory_admission=True))
+        self.assertIsNotNone(hist.private_admission_profile(_spec('/tmp')))
+        self.assertIsNone(hist.shard_private_profile(_spec('/tmp')))
 
     def test_two_family_rows_do_not_qualify(self) -> None:
         rows = self._adjusted(2, key="k|sib", anon=9.0, private=2.0, mapped=5.0)
@@ -433,7 +423,7 @@ class PrivateProfile(unittest.TestCase):
     def test_family_spread_covers_the_empirical_private_quantile(self) -> None:
         rows = _varied_family()
         hist = History(rows, QueueConfig(private_memory_admission=True))
-        profile = hist.shard_private_profile(_spec(None))
+        profile = hist.private_admission_profile(_spec(None))
         self.assertIsNotNone(profile)
         assert profile is not None
         typical, upper, source, _mapped = profile
@@ -456,7 +446,7 @@ class PrivateProfile(unittest.TestCase):
         private typical does not."""
         rows = _varied_family()
         hist = History(rows, QueueConfig(private_memory_admission=True))
-        profile = hist.shard_private_profile(_spec(None))
+        profile = hist.private_admission_profile(_spec(None))
         assert profile is not None
         typical, upper, _source, _mapped = profile
         old = MemSpread(hist.cfg.mem_exceed_target, peak="private_peak_v1_gib")
