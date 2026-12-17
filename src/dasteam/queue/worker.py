@@ -481,17 +481,18 @@ class QueueWorker:
         if ordinary.parent.exists():
             return str(ordinary), False
         path = None
-        try:
-            # The environment the runner gives the command, before the workspace is mapped
-            env = {**without_agent_identity(self._runner_env([str(k) for k in spec.get("unset_env") or []])),
-                   **self.shard_env(spec, Path(os.devnull), in_tree=True)}
-            toolchain = generations.toolchain_identity(workspace, [str(p) for p in want.get("packages") or []])
-            if toolchain is not None:
-                key = generations.generation_key(workspace, toolchain, env,
-                                                 [str(v) for v in want.get("queue_env") or []])
-                path = self.pool.lease(job_id, key, ordinary.name, time.time())
-        except OSError as e:
-            print(f"queue worker {self.name}: no generation for job {job_id}: {e}", file=sys.stderr, flush=True)
+        if self.pool.limit > 0:  # a worker without generations reads and hashes nothing
+            try:
+                # The environment the runner gives the command, before the workspace is mapped
+                env = {**without_agent_identity(self._runner_env([str(k) for k in spec.get("unset_env") or []])),
+                       **self.shard_env(spec, Path(os.devnull), in_tree=True)}
+                toolchain = generations.toolchain_identity(workspace, [str(p) for p in want.get("packages") or []])
+                if toolchain is not None:
+                    key = generations.generation_key(workspace, toolchain, env,
+                                                     [str(v) for v in want.get("queue_env") or []])
+                    path = self.pool.lease(job_id, key, ordinary.name, time.time())
+            except OSError as e:
+                print(f"queue worker {self.name}: no generation for job {job_id}: {e}", file=sys.stderr, flush=True)
         if path is None:
             ordinary.parent.mkdir(parents=True, exist_ok=True)  # its later shards find it
             return str(ordinary), False

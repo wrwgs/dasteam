@@ -190,6 +190,12 @@ class TestWorkerJobTree(ht.TempDirCase):
             self.assertEqual(state["persistent_pool"]["ready"], 1)
             self.assertEqual(w._job_tree(spec, "j2", ws), (ordinary, False))  # j2 keeps its ordinary tree
             self.assertEqual(w._job_tree(spec, "j3", ws), (path, True))
+            # a worker with limit 0 neither reads toolchains nor hashes the environment
+            w.pool.limit = 0
+            with mock.patch.object(generations, "toolchain_identity") as tc, \
+                    mock.patch.object(generations, "environment_identity") as eh:
+                self.assertEqual(w._job_tree(spec, "j4", ws), (str(mirror.job_tree_path(trees, "j4", ws)), False))
+            self.assertEqual((tc.call_count, eh.call_count), (0, 0))
         finally:
             if w._measure_thread is not None:
                 w._measure_thread.join(10.0)
