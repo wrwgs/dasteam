@@ -19,6 +19,7 @@ from dasteam.config import QueueConfig, _merge_queue_cfg, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import generations, mirror
 from dasteam.queue.dispatcher import Dispatcher
+from dasteam.queue.cli import build_parser
 from dasteam.queue.generations import GenerationPool
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import QueueWorker, worker_cmd_key
@@ -164,6 +165,24 @@ class TestPool(ht.TempDirCase):
 
 
 class TestWorkerJobTree(ht.TempDirCase):
+    def test_persistent_trees_option_overrides_the_config(self) -> None:
+        cfg = load_config(home=self.tmp / "home")
+        store = LocalStore(cfg)
+        kw = dict(name="mac2", queue_name="default", containment=PosixPgidBackend(), work_home=self.tmp / "wh",
+                  mirror_root=str(self.tmp / "mirror"))
+        try:
+            for option, limit in ((None, 0), (3, 3)):  # a worker home without config.toml: the key is 0
+                w = QueueWorker(store, cfg, host_trees=self.tmp / "trees", persistent_trees=option, **kw)
+                self.assertEqual(w.pool.limit, limit)
+                w._release_lock()
+            for bad in (dict(persistent_trees=2), dict(persistent_trees=-1, host_trees=self.tmp / "trees")):
+                with self.assertRaisesRegex(UsageError, "--persistent-trees takes a count of 0 or more, with --host-trees"):
+                    QueueWorker(store, cfg, **kw, **bad)
+            args = build_parser().parse_args(["worker", "--host-trees", "/t", "--persistent-trees", "4"])
+            self.assertEqual(args.persistent_trees, 4)
+        finally:
+            store.close()
+
     def test_a_job_keeps_the_tree_its_first_shard_got(self) -> None:
         cfg = load_config(home=self.tmp / "home")
         store = LocalStore(cfg)

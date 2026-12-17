@@ -841,6 +841,9 @@ def build_parser() -> StrictQueueParser:
                      help="size cap of each --cache-dir's artifacts in GiB (default: %(default)s)")
     pwk.add_argument("--tree-env", dest="tree_env", action="append", default=[], metavar="NAME=VALUE",
                      help="with --host-trees: an environment variable set only for runs in a host tree (repeatable)")
+    pwk.add_argument("--persistent-trees", dest="persistent_trees", type=int, metavar="N",
+                     help="with --host-trees: host trees kept from one job to the next for persistent_tree jobs "
+                          "(default: the queue config's persistent_tree_limit, else 0)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
 
@@ -1271,6 +1274,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 cache_cap_gib=args.cache_cap,
                 tree_env=_parse_tree_env(args.tree_env),
                 host_cgroups=bool(args.host_cgroups),
+                persistent_trees=args.persistent_trees,
             )
             try:
                 return wk.serve(interval_s=args.interval, once=args.once)
