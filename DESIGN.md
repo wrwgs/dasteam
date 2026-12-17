@@ -70,6 +70,7 @@ Measured on a three-week multi-agent production workload (6-10 concurrent top-le
 - **The monitor** turns conditions into deduplicated alerts and polls GitHub.
 - **The dashboard** gathers one snapshot and renders it as a web page or in a terminal.
 - **The trainer** (optional, PyTorch) learns a model of shard resource use from the run logs, outside the dispatcher.
+- **Managed teams** (optional) give every root member a tmux session on the team's host; a terminal **bridge** there attaches the dashboard's terminal cards to them.
 
 A typical task: the manager adds a task (`msg task add`), which mails the owner; the owner's listener wakes it; it acks without waking anyone, runs `queue run build --wait` or submits and goes back to waiting; the dispatcher mails the result; the owner sends a review request, which wakes the reviewer's listener; the Stop hook makes sure every member ends its turn with a listener armed.
 
@@ -78,7 +79,7 @@ A typical task: the manager adds a task (`msg task add`), which mails the owner;
 ```
 bin/                 launchers (dasteam, dasteam_ctrl, msg, queue) and dasteam-cgroup-setup
 src/dasteam/
-  cli.py             `dasteam`: daemon, watch, recovery, claude-channel, monitor, hook, load, top, sql, alerts, mirror, tree, github-usage, install
+  cli.py             `dasteam`: daemon, watch, recovery, claude-channel, monitor, hook, load, top, managed, sql, alerts, mirror, tree, github-usage, install
   ctrl.py            `dasteam_ctrl`: start and stop the services, one lock file each
   config.py          homes, config.toml, queue settings, unsafe-filesystem guard
   util.py, levels.py, scratch.py, github_usage.py
@@ -92,9 +93,10 @@ src/dasteam/
   train/             the trainer (PyTorch): model.py, init.py, serve.py, holdout.py
   daemon/            server.py (HTTP/UDS bridge), monitor.py, github.py, watch.py, recovery.py
   adapters/          base.py, codex.py, grok.py, claude_channel.py, stop_hook.py, subagent_hook.py,
-                     transcript.py, install.py
-  platform/          metrics.py, containment.py, fstype.py, local_guard.py, singleton.py
-  tui/               snapshot.py, top.py, web.py, web_page.html
+                     transcript.py, install.py, launch.py (managed CLIs' command lines)
+  managed/           team.py (the commands), cli.py, tmux.py, tmux.conf, bridge.py, websocket.py
+  platform/          metrics.py, containment.py, fstype.py, local_guard.py, singleton.py, process.py
+  tui/               snapshot.py, top.py, web.py, web_page.html, static/ (xterm.js)
 skills/              team/ and queue/: SKILL.md and references/
 docs/                one page per part (see the README)
 tests/               unittest suite, one module per feature
@@ -186,6 +188,8 @@ Details: [docs/monitor.md](docs/monitor.md), [docs/github.md](docs/github.md), [
 
 **6.5 One snapshot, two views.** The dashboard gathers one snapshot of store and host and renders it as a live web page (pushed over Server-Sent Events) or in a terminal. The page listens on localhost, answers only requests addressed to an allowed host name (DNS rebinding), and writes only with a token only the page can read (CSRF).
 
+
+**6.6 Managed teams: one tmux session per member.** A managed team is bound to one host and owns a tmux server there (one fixed socket, so one team per host), with a session per root member named after it: the owner attaches by name from a terminal or opens it as a card on the dashboard, and closing either view does not end the member. The server is started by the `dasteam managed` commands only, outside every service, so no service restart ends a session. Restarts resume the member's conversation by default; a member already running elsewhere on the host is moved between turns, not refused. The dashboard relays terminals and controls to the host's bridge, so the page talks to one origin, and checks the page's token and Origin on every terminal. Details: [docs/managed.md](docs/managed.md).
 ---
 
 ## 7. Decisions: platforms and machines

@@ -23,6 +23,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `member_unresponsive` | a member got 3 `msg wait` deliveries without a turn end, reply, ack, check or status change (a session stuck in a loop) | its managers |
 | `member_capacity` | a member declared free slots and no manager assigned work or answered `msg standby` | its managers (a manager's own: its architect) |
 | `member_down` | a member's CLI stopped on a failure it does not recover from (usage limit, login, API) | its managers, with what the member holds |
+| `managed_session_exited` | a managed team member's CLI exited (its pane shows the status) while the member has not retired | its team's managers |
 | `stop_hook_giveup` | the Stop hook held a turn end three times for the same unread mail | the member's managers |
 | `scratch_orphans` | trees of an ended owner are left for 30 min | who answers for them |
 | `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's team's managers |

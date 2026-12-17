@@ -1,6 +1,6 @@
 # Managed teams: one tmux session per member
 
-Status: design, not implemented. Links in the terminal (URLs, file paths, an editor) are a later stage and out of scope here.
+Status: implemented (`src/dasteam/managed/`, the Terminals section of the dashboard). Links in the terminal (URLs, file paths, an editor) are a later stage and out of scope here.
 
 ## Contents
 
@@ -16,7 +16,7 @@ Status: design, not implemented. Links in the terminal (URLs, file paths, an edi
 - [Failures](#failures)
 - [Decisions](#decisions)
 - [Out of scope](#out-of-scope)
-- [Implementation steps](#implementation-steps)
+- [Implementation](#implementation)
 
 ## Purpose
 
@@ -170,12 +170,30 @@ The monitor gains one alert: `managed_session_exited`, sent to the team's manage
 - Managing a team's sessions from another host, other than `list` and the web cards.
 - Authentication beyond the dashboard's existing checks.
 
-## Implementation steps
+## Implementation
 
-1. Store tables, `create`/`add`/`attach`/`list`/`remove`/`destroy`, the first-prompt template, the server configuration, and `dasteam managed run` with `launch_argv` for Claude Code and Codex. Join enforcement. Tests run against a real tmux on a private socket in a temporary directory.
-2. `start`/`stop`/`restart`/`restore` with resume, moving a running member (with the Stop hook's process id), and the `managed_session_exited` alert.
-3. The bridge (`managed serve`, WebSocket subset, controls, state publication) and its `dasteam_ctrl` service entry.
-4. The dashboard relay, the Terminals section with its lifecycle buttons and the Add member card, and xterm.js under `tui/static/`.
-5. Documentation: this page moves from design to reference. A row in DESIGN.md's decisions, and the README.
+| Part | Where |
+|---|---|
+| Store tables and methods (`create_managed_team`, `add_managed_member`, `cli_session`, `end_turn`, ...), schema versions 37 and 38 | `store/db.py` |
+| The commands, moving a running member, the first prompt, join enforcement (`join_refusal`, called by `msg join`) | `managed/team.py`, `managed/cli.py` |
+| The tmux server and its configuration | `managed/tmux.py`, `managed/tmux.conf` |
+| The CLIs' command lines (`launch_argv`, `resume_id`, `exit_signal`) | `adapters/launch.py` |
+| The Stop hook's process id and turn end | `adapters/stop_hook.py`, `platform/process.py` |
+| The bridge and its WebSocket subset | `managed/bridge.py`, `managed/websocket.py`; daemon `managed` in `ctrl.py` |
+| `managed_session_exited` | `daemon/monitor.py` |
+| The relay, the Terminals section, xterm.js 5.5.0 with its fit add-on (MIT, `LICENSE-xterm.txt`) | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
 
-Each step is one PR and is usable on its own. After step 1, the owner can already attach by name from a terminal.
+Details the design left open, as built:
+
+- **Host and socket.** A team's host is `[queue] local_name` (else the short host name); a CLI's session row records `socket.gethostname()`, which `add` compares to decide whether a running member is on this host. The socket is `$TMUX_TMPDIR/tmux-<uid>/dasteam`, so a test with its own `TMUX_TMPDIR` has its own server.
+- **Scope.** `systemd-run --user --scope` is used where the user manager's private socket (`$XDG_RUNTIME_DIR/systemd/private`) exists; elsewhere (a container without systemd, macOS) tmux daemonizes itself.
+- **Exact targets.** tmux matches a target by prefix (`-t Her` finds `Hermes`), so every command names a session as `=NAME` after matching its name without case.
+- **The pane's command.** `dasteam managed run NAME --team T` with the store's `--home` (and `--url`); it names its team, so it does not depend on the host name of whoever runs it. It strips every other agent's identity from the environment, sets `DASTEAM_MANAGED`, `DASTEAM_HOME` and `DASTEAM_URL`, and execs the CLI, so the pane's process is the CLI's.
+- **Resume.** The resume id is that of the newest top-level session of the member on its CLI (`cli_session`): for Codex its thread id, else its session id; a session `msg` made up (`local-...`) or recorded on another host is not resumed. Command lines: `claude --resume ID`, `codex resume ... ID`, `agy --conversation ID`, `grok --resume ID`; fresh: the first prompt as the last argument (agy: `--prompt-interactive`).
+- **The first prompt.** Only the five placeholders are filled (a regular expression, not `str.format`), so a template may contain other braces. The Add member card sends a prompt only when it was edited away from the template.
+- **Exit.** Every CLI's exit signal is `SIGHUP` (its terminal hanging up), then `SIGTERM` after 10 s; a CLI still running 10 s later is reported, not killed.
+- **Between turns.** The Stop hook records the CLI's process (the first ancestor of the hook that is not a shell or Python) at each turn end, and the time of each turn end it lets happen (`turn_end_at`; not when it continues the turn). A member is between turns when it has a live listener that started no later than that time: a listener armed after it belongs to a turn in progress. `add` polls this once a second; when it gives up, it unregisters the member and removes the session it made, so nothing starts the conversation twice.
+- **Retired.** `remove` refuses while the member has an active session in `msg` in the team's topic (`get_session`); a member that never joined counts as retired.
+- **State.** The bridge publishes through `report_service` (`service_status`, fresh for 30 s). `managed list` reads tmux itself on the team's host and the published state elsewhere; the dashboard always reads the published state. The monitor resolves `managed_session_exited` when the pane runs again or the member retires; while the host is offline, an open alert stays.
+- **Bridge.** It refuses to listen on all interfaces; it records `bridge_url` when it starts and rereads its team every publication, so a team created after it started is served. The tmux client runs in a new pseudo-terminal that is its controlling terminal (so a resize reaches it as `SIGWINCH`); closing the connection sends it `SIGHUP`, which detaches it. A WebSocket carries the initial size as `?cols=&rows=`.
+- **Dashboard.** The page sends its token as `?token=` on the WebSocket (browsers cannot set headers there) and as `X-Dasteam-Token` on the controls; an `Origin` is required on the WebSocket. The Terminals section is placed above the other areas and is not part of `[web] layout`; a member's msg state is its roster state, or `not joined`.
