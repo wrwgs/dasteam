@@ -429,6 +429,44 @@ class TestMultiWorkerScheduler(unittest.TestCase):
 
 
 class TestWorkerMemoryPressure(unittest.TestCase):
+    def test_reclaim_admission_requires_sustained_pressure_and_corroboration(self) -> None:
+        class FakeContainment(PosixPgidBackend):
+            room = 20.0
+            psi = {"some10": 1.0, "full10": 0.0}
+
+            def queue_mem_room_gib(self) -> float | None:
+                return self.room
+
+            def queue_mem_pressure(self) -> dict[str, float] | None:
+                return dict(self.psi)
+
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            qcfg = QueueConfig(mem_reserve_gib=3.0, mem_kill_gib=2.0, mem_cgroup_reserve_gib=6.0)
+            fake = FakeContainment()
+            worker = QueueWorker(LocalStore(cfg), cfg, name="mac2", qcfg_override=qcfg,
+                                 containment=fake, work_home=home)
+            worker.sampler = SimpleNamespace(sample=lambda interval_s=0.0: _fake_metrics())  # type: ignore[assignment]
+            rates = [(20.0, 0.0)]
+            worker._reclaim_rates = lambda now: rates[0]  # type: ignore[method-assign]
+            self.assertIsNone(worker.tick()["backpressure"])
+            calm = worker.tick()
+            self.assertIsNone(calm["backpressure"])
+            self.assertEqual(calm["refault_mib_s"], 20.0)
+            self.assertEqual(calm["scan_mib_s"], 0.0)
+            self.assertEqual(calm["mem_psi"]["full10"], 0.0)
+
+            fake.room = 5.0
+            self.assertEqual(worker.tick()["backpressure"], "reclaim")
+            rates[0] = (0.0, 0.0)
+            self.assertIsNone(worker.tick()["backpressure"])
+            fake.room = 20.0
+            fake.psi["full10"] = 12.0
+            rates[0] = (20.0, 0.0)
+            self.assertIsNone(worker.tick()["backpressure"])
+            self.assertEqual(worker.tick()["backpressure"], "reclaim")
+
     def test_cgroup_thrash_needs_refaults_scanning_and_short_memory(self) -> None:
         class FakeReclaimContainment(PosixPgidBackend):
             def __init__(self) -> None:

@@ -1074,6 +1074,22 @@ def memory_short(headroom_gib: float, queue_mem_room_gib: float | None, cfg: Que
     )
 
 
+def reclaim_admission_backpressure(
+    streak: int, headroom_gib: float, queue_mem_room_gib: float | None,
+    mem_psi: dict[str, float] | None, cfg: QueueConfig,
+) -> bool:
+    """Gate sustained reclaim on memory shortage or sustained memory stalls.
+
+    A file refault alone is common when reading cold mapped files and does not
+    establish that admission must stop. Require two successive reclaim samples
+    and either the existing low-memory signal or substantial full memory PSI.
+    """
+    return streak >= 2 and (
+        memory_short(headroom_gib, queue_mem_room_gib, cfg)
+        or (mem_psi is not None and mem_psi.get("full10", 0.0) >= 10.0)
+    )
+
+
 def reclaim_thrashing(
     refault_mib_s: float,
     scan_mib_s: float,
