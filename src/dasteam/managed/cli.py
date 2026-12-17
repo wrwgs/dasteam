@@ -60,6 +60,8 @@ def add_parser(sub: Any) -> None:
     pr.add_argument("--force", action="store_true", help="also while the member has not retired")
     pl = ms.add_parser("list", help="the managed teams and their members' sessions")
     pl.add_argument("--team")
+    prh = ms.add_parser("rehost", help="key the team whose tmux server runs here by this host (after an upgrade)")
+    prh.add_argument("--from", dest="old", required=True, metavar="HOST", help="the host key the team has now")
     pd = ms.add_parser("destroy", help="unbind this host's team and stop its tmux server")
     pd.add_argument("--force", action="store_true", help="also while sessions run")
     psv = ms.add_parser("serve", help="the terminal bridge of this host's team (run by dasteam_ctrl)")
@@ -154,6 +156,11 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
         elif cmd == "remove":
             m = mg.remove(args.name, force=args.force)
             out, text = m, f"removed {m['name']}"
+        elif cmd == "rehost":
+            team = mg.rehost(args.old)
+            out = team
+            text = (f"{team['topic']} is managed on {team['host']} (was {args.old}): "
+                    f"start its bridge with `dasteam_ctrl up managed`")
         elif cmd == "destroy":
             res = mg.destroy(force=args.force)
             out = res

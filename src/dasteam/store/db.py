@@ -486,7 +486,8 @@ CREATE TABLE IF NOT EXISTS service_status (
 
 -- Managed teams (`dasteam managed`, docs/managed.md): a topic bound to one host, whose tmux server
 -- (socket `socket`) holds one session per root member. At most one per host, and a topic on at
--- most one host. `prompt_template`: the first prompt of a new member, before its placeholders are
+-- most one host. `host`: what the host is called, `$DASTEAM_HOST_NAME` there, else its
+-- `socket.gethostname()` (docs/managed.md). `prompt_template`: the first prompt of a new member, before its placeholders are
 -- filled in; `bridge_token`: what the host's terminal bridge requires of a connection, and
 -- `bridge_url` where it listens (set by the bridge when it starts). Written only by the
 -- `dasteam managed` commands and the bridge; the live state of the sessions is not stored here.
@@ -5051,6 +5052,19 @@ class LocalStore:
                 conn.execute("UPDATE managed_teams SET resume_template = ? WHERE host = ?", (resume_template, host))
             if bridge_url is not None:
                 conn.execute("UPDATE managed_teams SET bridge_url = ? WHERE host = ?", (bridge_url or None, host))
+            return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
+
+    def rehost_managed_team(self, *, old: str, host: str) -> dict[str, Any]:
+        """Move the managed team keyed by host `old` to `host` (an operator's step when a host's key
+        changes, `dasteam managed rehost`); its members and tmux server are unchanged. Refused when
+        `host` has a team."""
+        with self._tx(write=True) as conn:
+            if conn.execute("SELECT 1 FROM managed_teams WHERE host = ?", (old,)).fetchone() is None:
+                raise NotFound(f"{old} has no managed team")
+            here = conn.execute("SELECT topic FROM managed_teams WHERE host = ?", (host,)).fetchone()
+            if here is not None:
+                raise Conflict(f"{host} already has a managed team: {here['topic']} (one per host)")
+            conn.execute("UPDATE managed_teams SET host = ?, bridge_url = NULL WHERE host = ?", (host, old))
             return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
 
     def delete_managed_team(self, *, host: str) -> dict[str, Any]:

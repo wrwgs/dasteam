@@ -142,6 +142,21 @@ class TestStore(unittest.TestCase):
         self.assertEqual(self.store.list_managed_members(topic="alpha"), [])
 
 
+    def test_rehost_moves_the_team_and_keeps_its_members(self) -> None:
+        self.store.create_managed_team(host="allegro", topic="alpha", socket="dasteam", bridge_token="t")
+        self.store.update_managed_team(host="allegro", bridge_url="http://127.0.0.1:1")
+        self.store.add_managed_member(topic="alpha", name="Hermes", cli="claude", role="developer", cwd="/w")
+        self.store.create_managed_team(host="h2", topic="beta", socket="dasteam", bridge_token="t")
+        with self.assertRaisesRegex(Conflict, "h2 already has a managed team: beta"):
+            self.store.rehost_managed_team(old="allegro", host="h2")
+        with self.assertRaisesRegex(NotFound, "nowhere has no managed team"):
+            self.store.rehost_managed_team(old="nowhere", host="h3")
+        team = self.store.rehost_managed_team(old="allegro", host="dev2")
+        self.assertEqual((team["topic"], team["host"], team["bridge_url"]), ("alpha", "dev2", None))
+        self.assertIsNone(self.store.managed_team(host="allegro"))
+        self.assertEqual([m["name"] for m in self.store.list_managed_members(topic="alpha")], ["Hermes"])
+
+
 class TestCliArgs(unittest.TestCase):
     def test_add_takes_the_cli_arguments_after_the_first_double_dash(self) -> None:
         from dasteam.managed.cli import split_cli_args
@@ -185,6 +200,37 @@ class TestManagedTmux(unittest.TestCase):
 
     def add(self, name: str, cli: str = "claude", **kw: Any) -> dict[str, Any]:
         return self.mg.add(name, cli=cli, role=kw.pop("role", "developer"), cwd=str(self.h.work), **kw)
+
+    def test_host_is_its_name_else_the_machine(self) -> None:
+        mg = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env={**self.h.env, "DASTEAM_HOST_NAME": "dev2"})
+        self.assertEqual(mg.host, "dev2")
+        self.assertEqual(Managed(self.h.store, self.h.config, tmux=self.h.tmux, env=self.h.env).host,
+                         socket.gethostname())
+        self.h.config.queue_local_name = "allegro"  # shared by every container: not the host
+        self.assertEqual(mg.create("alpha")["host"], "dev2")
+        self.assertEqual(mg.list()[0]["host"], "dev2")
+        # a second container configured with the same name is the same host: refused
+        self.h.store.create_topic("beta")
+        twin = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env={**self.h.env, "DASTEAM_HOST_NAME": "dev2"})
+        with self.assertRaisesRegex(Conflict, "dev2 already has a managed team: alpha"):
+            twin.create("beta")
+
+    def test_rehost_runs_where_the_server_runs(self) -> None:
+        self.mg.create("alpha")  # keyed h1, as an older dasteam keyed it by [queue] local_name
+        here = Managed(self.h.store, self.h.config, tmux=self.h.tmux, env={**self.h.env, "DASTEAM_HOST_NAME": "dev2"})
+        with self.assertRaisesRegex(UsageError, "nowhere has no managed team"):
+            here.rehost("nowhere")
+        self.h.tmux.kill_server()
+        with self.assertRaisesRegex(UsageError, "does not run here"):
+            here.rehost("h1")
+        self.h.tmux.start_server()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            with mock.patch("dasteam.managed.cli.Managed", return_value=here):
+                self.assertEqual(run_managed(mock.Mock(managed_cmd="rehost", old="h1", json=False),
+                                             self.h.store, self.h.config), 0)
+        self.assertIn("alpha is managed on dev2 (was h1)", out.getvalue())
+        self.assertEqual(self.h.store.managed_team(topic="alpha")["host"], "dev2")
 
     def test_create_add_list_attach_remove_destroy(self) -> None:
         team = self.mg.create("alpha", "You are {name} ({role}) of {team} on {host} in {cwd}.")
@@ -556,6 +602,7 @@ class TestBridge(unittest.TestCase):
 
 class TestCtrlEntry(unittest.TestCase):
     def test_bridge_runs_by_default_only_on_the_managed_team_host(self) -> None:
+        self.enterContext(mock.patch.dict(os.environ, {"DASTEAM_HOST_NAME": "dev2"}))
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
             cfg = load_config(home=home, allow_unsafe_fs=True)
@@ -573,10 +620,13 @@ class TestCtrlEntry(unittest.TestCase):
 
             cfg.managed.clear()
             store.create_topic("alpha")
-            store.create_managed_team(host=cfg.queue_local_name, topic="alpha", socket="dasteam", bridge_token="token")
+            cfg.queue_local_name = "allegro"  # shared by every container: a team keyed by it is not here
+            store.create_managed_team(host="allegro", topic="alpha", socket="dasteam", bridge_token="token")
+            self.assertFalse(c.bridges_here())
+            store.rehost_managed_team(old="allegro", host="dev2")
             self.assertTrue(c.bridges_here())
             self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
-            self.assertEqual(c.lock_path("managed").name, f"managed-{cfg.queue_local_name}.lock")
+            self.assertEqual(c.lock_path("managed").name, "managed-dev2.lock")
             with (mock.patch("dasteam.ctrl.load_config", return_value=cfg),
                   mock.patch.object(ctrl.Ctrl, "up", return_value=0) as up):
                 self.assertEqual(ctrl.run_cli(["up"]), 0)
