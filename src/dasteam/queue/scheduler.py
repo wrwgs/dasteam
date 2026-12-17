@@ -257,7 +257,7 @@ class History:
             dropped_families = [k for k in gone_family if k not in self._by_family]
             self.spread.forget(gone_keys, dropped_families)
             self.private_spread.forget(gone_keys, dropped_families)
-            self._has_adjusted = None
+            self._forget_adjusted_flag()
             for k in gone_keys:
                 self._peaks.pop(k, None)
         appended: list[dict[str, Any]] = []
@@ -270,7 +270,7 @@ class History:
                 self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
         if new_rows:
-            self._has_adjusted = None
+            self._forget_adjusted_flag()
         if dropped_rows or appended:
             self._advance_private(dropped_rows, appended)
         return True
@@ -478,6 +478,17 @@ class History:
             return None
         peak = r.get("private_peak_v1_gib")
         return None if peak is None else float(peak)
+
+    def _forget_adjusted_flag(self) -> None:
+        """Drop the cached adjusted-figure flag on this history and on each workload view.
+
+        The flag is a bool. A view is a shallow copy, so it keeps whatever value it had
+        when the parent advances unless this clears it too. `_peaks` and `_checkout_cache`
+        are the parent's dicts; the copy does not own them."""
+        self._has_adjusted = None
+        for view in self._identity_views.values():
+            view._has_adjusted = None
+            view.private_spread.clear()
 
     def _history_has_adjusted(self) -> bool:
         """Whether this history holds an `rss_adjusted` mapped figure.

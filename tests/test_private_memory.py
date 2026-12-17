@@ -550,6 +550,45 @@ class PrivateProfile(unittest.TestCase):
             kept.private_admission_profile(spec),
             History(rows + [extra], QueueConfig(workload_identity=True)).private_admission_profile(spec))
 
+    def test_a_kept_workload_view_matches_a_fresh_one_after_advance(self) -> None:
+        """A view kept across ticks matches one built from the rows after the advance.
+
+        The dropped rows and the appended rows each include a private peak and an
+        adjusted mapped figure. The view was already queried, so its copied
+        adjusted-figure flag is full when the parent advances."""
+        sampled = [
+            _row("k|samp", "k|f", anon=2.0, private=0.3, mapped=None, source="sampled_only")
+            for _ in range(10)
+        ]
+        rows = _stamp(_prior() + self._adjusted(n=15) + sampled)
+        cfg = QueueConfig(private_memory_admission=True)
+        hist = History(list(rows), cfg)
+        view = hist.workload_view()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / ".git").mkdir()
+            specs = [
+                _spec(tmp, key="k|child"),
+                _spec(None, key="k|samp"),
+                _spec(tmp, key="k|sib"),
+            ]
+            for spec in specs:
+                view.shard_private_profile(spec)
+                view.private_shadow(spec, 4.0, "model")
+            self.assertTrue(view._has_adjusted)
+            added = []
+            for i in range(10):
+                row = _row("k|sib", "k|f", anon=4.0, private=8.0, mapped=1.5, source="rss_adjusted")
+                row["recorded_at"] = rows[-1]["recorded_at"] + float(i) + 1.0
+                row["typ_gib"] = 8.0
+                added.append(row)
+            self.assertTrue(hist.advance(added, rows[10]["recorded_at"]))
+            self.assertIsNone(view._has_adjusted)
+            fresh = History(list(hist.rows), hist.cfg).workload_view()
+            for spec in specs:
+                self.assertEqual(view.shard_private_profile(spec), fresh.shard_private_profile(spec))
+                self.assertEqual(view.private_shadow(spec, 4.0, "model"), fresh.private_shadow(spec, 4.0, "model"))
+            self.assertIsNotNone(fresh.shard_private_profile(specs[0]))
+
 
 class PrivateAdmission(unittest.TestCase):
     def _plan(self, jobs: list[dict], hist: History, *, room: float,
