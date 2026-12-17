@@ -80,17 +80,24 @@ With `private_memory_admission = true` (default false), a qualifying shard reser
 of its private peaks and the queue charges mapped files once per checkout. The private typical
 and the mapped expectation come from the same level only: the command's own runs when those
 include an `rss_adjusted` mapped figure, otherwise its family when the family has one and at
-least three non-censored private peaks. The bound is that typical under the same spread rule
-as the combined reservation: the command shrunk to its family, the family to the global
+least three non-censored private peaks, otherwise the global level: the median of the last
+2,000 non-censored private peaks of all commands and the largest adjusted mapped figure among
+the runs read, made again with the global private fit (every 200 runs recorded). The bound
+is that typical under the same spread rule as the combined reservation: the command shrunk to its family, the family to the global
 private fit, at the same exceedance target. A private peak cannot exceed the overall peak,
 so the private reservation is the minimum of that spread and the combined reservation of
 the same start. A run's score compares its private peak with the
 private typical that level would have planned from earlier private peaks (the last twenty,
 the same median, 0.25 GiB floor and rounding), not with the stored combined `typ_gib`. A run
-with no such prior typical is not scored. The order statistic applies only once the
-command's own window defines one. A level with no private spread fit, a global private
-distribution on its own, or a level with no adjusted mapped figure keeps today's combined
-reservation and adds no tree charge. The charge key is the git checkout of `cwd`, or the
+with no such prior typical is not scored; the global level plans no scored typical, so a
+command on it is bounded by the global private fit of the runs scored at their own or their
+family's level. The order statistic applies only once the
+command's own window defines one. A command with no completed run of its own qualifies
+only through the global level, never through its family's (a new command whose family
+qualifies keeps the combined reservation); on its rerun after a kill with a
+split, its bound is at least the private size the kill recorded. A level with no private
+spread fit, or no level with an adjusted mapped figure, keeps today's combined reservation
+and adds no tree charge. The charge key is the git checkout of `cwd`, or the
 job's workspace when `cwd` is outside one (`checkout.charge_key`). A qualifying shard
 with a charge key takes the private reservation and one tree charge on that key, either
 kind of key. No charge key keeps the combined reservation and adds no tree charge. A
