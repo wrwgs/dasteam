@@ -31,6 +31,7 @@ MANAGED_ENV = "DASTEAM_MANAGED"
 PLACEHOLDERS = ("name", "role", "team", "host", "cwd")
 DEFAULT_PROMPT = ("Join {team} as {name} with role {role} (`msg join --as {name} --topic {team} --role {role}`) "
                   "and follow the team skill.")
+DEFAULT_RESUME_TEMPLATE = "Your session was restarted: re-arm your listener with msg wait and continue."
 ROOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 # How long a CLI has to exit after its exit signal, and again after SIGTERM.
 STOP_GRACE_S = 10.0
@@ -127,11 +128,11 @@ class Managed:
             raise UsageError(f"{self.host} has no managed team (`dasteam managed create --team T`)")
         return team
 
-    def create(self, topic: str, prompt_template: str | None = None) -> dict[str, Any]:
+    def create(self, topic: str, prompt_template: str | None = None, *, resume_template: str | None = None) -> dict[str, Any]:
         """Bind `topic` to this host and start its tmux server."""
         team = self.store.create_managed_team(host=self.host, topic=topic, socket=self.tmux.socket,
                                               bridge_token=secrets.token_urlsafe(24),
-                                              prompt_template=prompt_template)
+                                              prompt_template=prompt_template, resume_template=resume_template)
         try:
             started = self.tmux.start_server()
         except Exception:
@@ -139,8 +140,10 @@ class Managed:
             raise
         return {**team, "server_started": started}
 
-    def set_template(self, text: str) -> dict[str, Any]:
+    def set_template(self, text: str, *, resume: bool = False) -> dict[str, Any]:
         self.team()
+        if resume:
+            return self.store.update_managed_team(host=self.host, resume_template=text)
         return self.store.update_managed_team(host=self.host, prompt_template=text)
 
     def destroy(self, *, force: bool = False) -> dict[str, Any]:
@@ -166,9 +169,13 @@ class Managed:
     def first_prompt(self, team: dict[str, Any], member: dict[str, Any]) -> str:
         if member.get("prompt"):
             return str(member["prompt"])
+        return self.render_prompt(team.get("prompt_template") or DEFAULT_PROMPT, team, member)
+
+    @staticmethod
+    def render_prompt(template: str, team: dict[str, Any], member: dict[str, Any]) -> str:
         values = {"name": member["name"], "role": member["role"], "team": team["topic"], "host": team["host"],
                   "cwd": member["cwd"]}
-        return fill_prompt(team.get("prompt_template") or DEFAULT_PROMPT, values)
+        return fill_prompt(template, values)
 
     def run_argv(self, topic: str, name: str, *, fresh: bool) -> list[str]:
         """The command a member's pane runs: `dasteam managed run NAME --team T`, on this store."""
@@ -430,7 +437,10 @@ class Managed:
             last = self.store.cli_session(agent=m["name"], cli=m["cli"])
             # Transcripts are local: only a conversation of this host resumes here.
             resume = ad.resume_id(last) if last and last.get("host") == socket.gethostname() else None
-        prompt = None if resume else self.first_prompt(team, m)
+        if resume:
+            prompt = self.render_prompt(team.get("resume_template") or DEFAULT_RESUME_TEMPLATE, team, m)
+        else:
+            prompt = self.first_prompt(team, m)
         argv = ad.launch_argv(prompt, resume, model=m.get("model"), args=m.get("args") or [])
         env = {k: v for k, v in self.env.items() if k not in AGENT_IDENTITY_ENV}
         env[MANAGED_ENV] = f"{team['topic']}/{m['name']}"

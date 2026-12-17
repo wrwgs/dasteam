@@ -37,6 +37,8 @@ from dasteam.store.client import RemoteStore
 from dasteam.util import Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
 
+RESUME_PROMPT = "Your session was restarted: re-arm your listener with msg wait and continue."
+
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TMUX = shutil.which("tmux") is not None
 
@@ -161,9 +163,9 @@ class TestPromptAndLaunch(unittest.TestCase):
     def test_launch_argv(self) -> None:
         claude, codex = adapter("claude"), adapter("codex")
         self.assertEqual(claude.launch_argv("hi", None, model="opus", args=["--x"]), ["claude", "--model", "opus", "--x", "hi"])
-        self.assertEqual(claude.launch_argv("hi", "S1", model="opus"), ["claude", "--resume", "S1", "--model", "opus"])
+        self.assertEqual(claude.launch_argv("hi", "S1", model="opus"), ["claude", "--resume", "S1", "--model", "opus", "hi"])
         self.assertEqual(codex.launch_argv("hi", None), ["codex", "hi"])
-        self.assertEqual(codex.launch_argv("hi", "T1", model="m"), ["codex", "resume", "--model", "m", "T1"])
+        self.assertEqual(codex.launch_argv("hi", "T1", model="m"), ["codex", "resume", "--model", "m", "T1", "hi"])
         self.assertEqual(codex.resume_id({"session_id": "S", "thread_id": "T"}), "T")
         self.assertEqual(claude.resume_id({"session_id": "S", "thread_id": None}), "S")
         self.assertIsNone(claude.resume_id({"session_id": "local-123"}))
@@ -299,7 +301,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(self.pane().status, 0)  # the fake exits 0 on its exit signal
         self.assertEqual(self.mg.stop("Hermes")["why"], "not running")
         self.mg.start("Hermes")
-        self.assertEqual(self.next_argv(), ["--resume", "CONV-1"])
+        self.assertEqual(self.next_argv(), ["--resume", "CONV-1", RESUME_PROMPT])
         with self.assertRaisesRegex(UsageError, "Hermes is running"):
             self.mg.start("Hermes")
         self.argv.unlink()
@@ -319,8 +321,21 @@ class TestLifecycle(unittest.TestCase):
         res = self.mg.restore()
         self.assertTrue(res["server_started"])
         self.assertEqual(res["members"], [{"name": "Hermes", "action": "created"}])
-        self.assertEqual(self.next_argv(), ["--resume", "CONV-3"])
+        self.assertEqual(self.next_argv(), ["--resume", "CONV-3", RESUME_PROMPT])
         self.assertEqual(self.mg.restore()["members"], [{"name": "Hermes", "action": "running"}])
+
+    def test_codex_resume_uses_team_template_and_retains_thread(self) -> None:
+        self.mg.set_template("Welcome back, {name} of {team}.", resume=True)
+        self.mg.add("Hermes", cli="codex", role="developer", cwd=str(self.h.work),
+                    model="m", args=["--no-alt-screen"], prompt="First input")
+        self.argv = self.h.out / "codex-Hermes.argv"
+        self.assertEqual(self.next_argv(), ["--model", "m", "--no-alt-screen", "First input"])
+        self.h.store.join_session(session_id="SESSION", thread_id="THREAD", agent="Hermes",
+                                  topics=["alpha"], cli="codex", host=socket.gethostname())
+        self.argv.unlink()
+        self.mg.restart("Hermes")
+        self.assertEqual(self.next_argv(),
+                         ["resume", "--model", "m", "--no-alt-screen", "THREAD", "Welcome back, Hermes of alpha."])
 
     def running_member(self, *, host: str | None = None, cli: str = "claude") -> int:
         """Hermes, running outside any session: a CLI process, its session and its listener."""
@@ -343,7 +358,7 @@ class TestLifecycle(unittest.TestCase):
         m = self.add(wait_s=5.0, say=said.append)
         self.assertTrue(m["moved"])
         self.assertFalse(pid_alive(proc))  # ended by its exit signal
-        self.assertEqual(self.next_argv(), ["--resume", "RUN-1"])
+        self.assertEqual(self.next_argv(), ["--resume", "RUN-1", RESUME_PROMPT])
         self.assertIn("ending its running CLI", " ".join(said))
 
     def test_moving_waits_for_the_turn_to_end_and_gives_up(self) -> None:

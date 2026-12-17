@@ -23,7 +23,7 @@ class CliAdapter:
     resume_prefix: tuple[str, ...]
     # Between the options and the first prompt (for a CLI that takes it as an option's value).
     prompt_flag: tuple[str, ...] = ()
-    # Whether the resume id comes last (after the options), as a subcommand's argument.
+    # Whether the resume id follows the options, as a subcommand's argument.
     resume_id_last: bool = False
     # The session row field the CLI's conversation id is in, first choice first.
     resume_fields: tuple[str, ...] = ("session_id",)
@@ -33,14 +33,14 @@ class CliAdapter:
     def launch_argv(
         self, prompt: str | None, resume_id: str | None, *, model: str | None = None, args: list[str] | tuple[str, ...] = (),
     ) -> list[str]:
-        """The CLI's command line: resuming conversation `resume_id` (no first prompt: it continues
-        where it was), else a fresh start with `prompt` as its first prompt."""
+        """The CLI's command line, with the first prompt for the resumed or fresh conversation."""
         opts = [*([self.model_flag, model] if model else []), *args]
+        first_input = [*self.prompt_flag, prompt] if prompt else []
         if resume_id:
             if self.resume_id_last:
-                return [self.executable, *self.resume_prefix, *opts, resume_id]
-            return [self.executable, *self.resume_prefix, resume_id, *opts]
-        return [self.executable, *opts, *((*self.prompt_flag, prompt) if prompt else ())]
+                return [self.executable, *self.resume_prefix, *opts, resume_id, *first_input]
+            return [self.executable, *self.resume_prefix, resume_id, *opts, *first_input]
+        return [self.executable, *opts, *first_input]
 
     def resume_id(self, session: dict[str, Any] | None) -> str | None:
         """The id this CLI resumes the conversation of session row `session` by."""

@@ -42,7 +42,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 38
+SCHEMA_VERSION = 39
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -495,6 +495,7 @@ CREATE TABLE IF NOT EXISTS managed_teams (
     topic           TEXT NOT NULL UNIQUE REFERENCES topics(name),
     socket          TEXT NOT NULL,
     prompt_template TEXT,
+    resume_template TEXT,
     bridge_token    TEXT NOT NULL,
     bridge_url      TEXT,
     created_at      REAL NOT NULL
@@ -756,7 +757,8 @@ class LocalStore:
         adds private and mapped v1 peak fields without changing older measurements; version 37
         adds the `managed_teams` and `managed_members` tables (created by the schema script);
         version 38 adds `sessions.cli_pid` and `sessions.turn_end_at` (the CLI's process and the
-        last turn end the Stop hook let happen; unknown for older rows).
+        last turn end the Stop hook let happen; unknown for older rows); version 39 adds
+        the nullable `managed_teams.resume_template`.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -874,6 +876,9 @@ class LocalStore:
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
                 "WHERE origin_topic IS NOT NULL"
             )
+            managed_cols = {r[1] for r in conn.execute("PRAGMA table_info(managed_teams)")}
+            if "resume_template" not in managed_cols:
+                conn.execute("ALTER TABLE managed_teams ADD COLUMN resume_template TEXT")
             if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -4992,6 +4997,7 @@ class LocalStore:
 
     def create_managed_team(
         self, *, host: str, topic: str, socket: str, bridge_token: str, prompt_template: str | None = None,
+        resume_template: str | None = None,
     ) -> dict[str, Any]:
         """Bind `topic` to `host` as its managed team. Refused when the host has a managed team or
         the topic is managed on another host (each named), or the topic does not exist."""
@@ -5010,9 +5016,9 @@ class LocalStore:
             if there is not None:
                 raise Conflict(f"{slug} is already managed on {there['host']}")
             conn.execute(
-                "INSERT INTO managed_teams(host, topic, socket, prompt_template, bridge_token, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                (host, slug, socket, prompt_template, bridge_token, ts),
+                "INSERT INTO managed_teams(host, topic, socket, prompt_template, resume_template, bridge_token, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (host, slug, socket, prompt_template, resume_template, bridge_token, ts),
             )
             return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
 
@@ -5032,7 +5038,8 @@ class LocalStore:
             return [dict(r) for r in conn.execute("SELECT * FROM managed_teams ORDER BY host").fetchall()]
 
     def update_managed_team(
-        self, *, host: str, prompt_template: str | None = None, bridge_url: str | None = None,
+        self, *, host: str, prompt_template: str | None = None, resume_template: str | None = None,
+        bridge_url: str | None = None,
     ) -> dict[str, Any]:
         """Replace the team's first-prompt template and/or record where its bridge listens."""
         with self._tx(write=True) as conn:
@@ -5040,6 +5047,8 @@ class LocalStore:
                 raise NotFound(f"{host} has no managed team")
             if prompt_template is not None:
                 conn.execute("UPDATE managed_teams SET prompt_template = ? WHERE host = ?", (prompt_template, host))
+            if resume_template is not None:
+                conn.execute("UPDATE managed_teams SET resume_template = ? WHERE host = ?", (resume_template, host))
             if bridge_url is not None:
                 conn.execute("UPDATE managed_teams SET bridge_url = ? WHERE host = ?", (bridge_url or None, host))
             return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())

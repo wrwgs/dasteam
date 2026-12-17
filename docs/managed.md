@@ -48,8 +48,8 @@ All run on the team's host, except `list`, which runs anywhere.
 
 | Command | What it does |
 |---|---|
-| `dasteam managed create --team T [--prompt-template FILE]` | Bind topic `T` to this host, store the team's first-prompt template, start the team's tmux server; refuses when this host has a managed team or `T` is managed elsewhere |
-| `dasteam managed template show\|set FILE` | Show or replace the team's first-prompt template |
+| `dasteam managed create --team T [--prompt-template FILE] [--resume-template FILE]` | Bind topic `T` to this host, store the team's prompt templates, start the team's tmux server; refuses when this host has a managed team or `T` is managed elsewhere |
+| `dasteam managed template show [--resume]\|set FILE [--resume]` | Show or replace the team's prompt template selected by `--resume` (fresh prompt by default) |
 | `dasteam managed add NAME --cli claude\|codex --role R --cwd DIR [--model M] [--prompt TEXT] [-- ARGS...]` | Register a member and create its session, which starts its CLI with the first prompt: the team's template filled in, or `--prompt` for this member. A member already running outside a session is moved ([Moving a running member](#moving-a-running-member)) |
 | `dasteam managed start NAME [--fresh]` | Start the member's CLI in its session if it is not running; resumes the CLI's last conversation unless `--fresh` |
 | `dasteam managed stop NAME` | Ask the CLI to exit (its own exit sequence, then `SIGTERM` after a grace period); the session stays, showing that it ended |
@@ -86,7 +86,9 @@ When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status.
 
 ### The first prompt
 
-Each managed team stores one **first-prompt template** (`create --prompt-template`, `template set`). `add` fills in `{name}`, `{role}`, `{team}`, `{host}` and `{cwd}`, so a team says once what every new member does first: which skills to load, which handover to read, how to join. `--prompt` replaces it for one member. Without a template, the default is: join `{team}` as `{name}` with role `{role}` and follow the team skill. A resumed CLI gets no first prompt: it continues its conversation.
+Each managed team stores one **first-prompt template** (`create --prompt-template`, `template set`). `add` fills in `{name}`, `{role}`, `{team}`, `{host}` and `{cwd}`, so a team says once what every new member does first: which skills to load, which handover to read, how to join. `--prompt` replaces it for one member. Without a template, the default is: join `{team}` as `{name}` with role `{role}` and follow the team skill.
+
+A resumed CLI keeps its conversation and gets the team's resume prompt as its first input. The default is “Your session was restarted: re-arm your listener with msg wait and continue.” Configure it with `create --resume-template FILE` or `template set FILE --resume`. The resume template supports the same placeholders as the first-prompt template.
 
 ### Moving a running member
 
@@ -103,7 +105,7 @@ This works when the running CLI is on the team's host, where its process and its
 
 Two tables, written only by the `dasteam managed` commands:
 
-- `managed_teams(host PRIMARY KEY, topic UNIQUE, socket, prompt_template, bridge_token, bridge_url, created_at)`;
+- `managed_teams(host PRIMARY KEY, topic UNIQUE, socket, prompt_template, resume_template, bridge_token, bridge_url, created_at)`;
 - `managed_members(topic, name, cli, role, cwd, model, args, prompt, created_at, PRIMARY KEY(topic, name))`.
 
 The live state, meaning sessions present, panes alive or dead with exit status, and last activity, is not stored as rows. The bridge publishes it as `managed:<host>:state` every 2 s, as queue workers publish theirs. A host's state older than 30 s means the host is offline. The tables go through `RemoteStore` like the rest, so a managed host other than the store's host works over `DASTEAM_URL`.
@@ -192,7 +194,7 @@ Details the design left open, as built:
 - **Scope.** `systemd-run --user --scope` is used where the user manager's private socket (`$XDG_RUNTIME_DIR/systemd/private`) exists; elsewhere (a container without systemd, macOS) tmux daemonizes itself.
 - **Exact targets.** tmux matches a target by prefix (`-t Her` finds `Hermes`), so every command names a session as `=NAME` after matching its name without case.
 - **The pane's command.** `dasteam managed run NAME --team T` with the store's `--home` (and `--url`); it names its team, so it does not depend on the host name of whoever runs it. It strips every other agent's identity from the environment, sets `DASTEAM_MANAGED`, `DASTEAM_HOME` and `DASTEAM_URL`, and execs the CLI, so the pane's process is the CLI's.
-- **Resume.** The resume id is that of the newest top-level session of the member on its CLI (`cli_session`): for Codex its thread id, else its session id; a session `msg` made up (`local-...`) or recorded on another host is not resumed. Command lines: `claude --resume ID`, `codex resume ... ID`; fresh: the first prompt as the last argument.
+- **Resume.** The resume id is that of the newest top-level session of the member on its CLI (`cli_session`): for Codex its thread id, else its session id; a session `msg` made up (`local-...`) or recorded on another host is not resumed. Resume command lines: `claude --resume ID ... PROMPT` and `codex resume ... ID PROMPT`. Fresh starts pass the first prompt as the last argument.
 - **The first prompt.** Only the five placeholders are filled (a regular expression, not `str.format`), so a template may contain other braces. The Add member card sends a prompt only when it was edited away from the template.
 - **Exit.** Every CLI's exit signal is `SIGHUP` (its terminal hanging up), then `SIGTERM` after 10 s; a CLI still running 10 s later is reported, not killed.
 - **Between turns.** The Stop hook records the CLI's process (the first ancestor of the hook that is not a shell or Python) at each turn end, and the time of each turn end it lets happen (`turn_end_at`; not when it continues the turn). A member is between turns when it has a live listener that started no later than that time: a listener armed after it belongs to a turn in progress. `add` polls this once a second; when it gives up, it unregisters the member and removes the session it made, so nothing starts the conversation twice.

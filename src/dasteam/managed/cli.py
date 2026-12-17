@@ -15,7 +15,7 @@ from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
 from ..platform import singleton
 from .bridge import DEFAULT_LISTEN, serve_bridge
 from .bridge import lock_name as bridge_lock_name
-from .team import MOVE_WAIT_S, Managed
+from .team import DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed
 from .tmux import TmuxError
 
 
@@ -26,11 +26,14 @@ def add_parser(sub: Any) -> None:
     pc = ms.add_parser("create", help="bind a topic to this host and start its tmux server")
     pc.add_argument("--team", required=True, help="the topic (it must exist: `msg topic create`)")
     pc.add_argument("--prompt-template", metavar="FILE", help="the team's first prompt for new members")
-    pt = ms.add_parser("template", help="show or replace the team's first-prompt template")
+    pc.add_argument("--resume-template", metavar="FILE", help="the team's first prompt on resume")
+    pt = ms.add_parser("template", help="show or replace the team's prompt templates")
     pt_sub = pt.add_subparsers(dest="template_cmd", required=True)
-    pt_sub.add_parser("show")
+    show = pt_sub.add_parser("show")
+    show.add_argument("--resume", action="store_true", help="show the resume prompt template")
     pts = pt_sub.add_parser("set")
     pts.add_argument("file")
+    pts.add_argument("--resume", action="store_true", help="replace the resume prompt template")
     pa = ms.add_parser("add", help="register a member and start its CLI in its session",
                        usage="%(prog)s NAME --cli CLI --role ROLE --cwd DIR [options] [-- ARGS...]",
                        epilog="ARGS: extra arguments of the CLI, after -- (taken apart before parsing, see split_cli_args)")
@@ -114,16 +117,19 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
                 singleton.release(lock)
         if cmd == "create":
             template = Path(args.prompt_template).read_text(encoding="utf-8") if args.prompt_template else None
-            team = mg.create(args.team, template)
+            resume_template = Path(args.resume_template).read_text(encoding="utf-8") if args.resume_template else None
+            team = mg.create(args.team, template, resume_template=resume_template)
             out: Any = team
             text = (f"{team['topic']} is managed on {team['host']}: tmux -L {team['socket']} "
                     f"({'started' if team['server_started'] else 'already running'})")
         elif cmd == "template":
             if args.template_cmd == "show":
                 team = mg.team()
-                print(team.get("prompt_template") or "", end="" if (team.get("prompt_template") or "").endswith("\n") else "\n")
+                template = ((team.get("resume_template") or DEFAULT_RESUME_TEMPLATE) if args.resume
+                            else (team.get("prompt_template") or ""))
+                print(template, end="" if template.endswith("\n") else "\n")
                 return 0
-            team = mg.set_template(Path(args.file).read_text(encoding="utf-8"))
+            team = mg.set_template(Path(args.file).read_text(encoding="utf-8"), resume=args.resume)
             out, text = team, f"template of {team['topic']} replaced"
         elif cmd == "add":
             m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
