@@ -1828,7 +1828,7 @@ class _WorkerState:
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
             return False
         if cand.job_host is not None:
-            return self.host == cand.job_host  # all of a job's shards run on its host
+            return self.host == cand.job_host
         return self.may_host(cand)
 
     def may_host(self, cand: CandidateShard) -> bool:

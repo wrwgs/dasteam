@@ -24,6 +24,8 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import cli as queue_cli
 from dasteam.queue import runner
+from dasteam.queue.mirror import SOURCE_TREE_ENV
+from dasteam.queue.shard_environment import effective_shard_environment, runner_process_environment
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
 from dasteam.queue.manifest import validate_manifest
@@ -59,6 +61,25 @@ class TestAgentSessionList(unittest.TestCase):
 
 
 class TestRunnerJobEnv(unittest.TestCase):
+    def test_runner_environment_preserves_unset_and_pythonpath_rules(self) -> None:
+        inherited = {'PATH': '/bin', 'REMOVE': 'old', 'PYTHONPATH': '/a::/b'}
+        result = runner_process_environment(inherited, unset=['REMOVE'], package_source='/pkg')
+        self.assertEqual(result, {'PATH': '/bin', 'PYTHONPATH': '/pkg:/a:/b'})
+        self.assertEqual(inherited['REMOVE'], 'old')
+        existing = runner_process_environment(inherited, unset=[], package_source='/a')
+        self.assertEqual(existing['PYTHONPATH'], '/a::/b')
+        reset = runner_process_environment(inherited, unset=['PYTHONPATH'], package_source='/pkg')
+        self.assertEqual(reset['PYTHONPATH'], '/pkg')
+
+    def test_shared_environment_builder_preserves_provenance_and_override_order(self) -> None:
+        inherited = {**AGENT_ENV, 'PATH': '/bin', 'QUEUE_ID': 'stale', SOURCE_TREE_ENV: 'stale-source'}
+        explicit = {'QUEUE_ID': 'job', 'QUEUE_WHO': 'override', SOURCE_TREE_ENV: 'spoofed'}
+        env = effective_shard_environment(inherited, who='Alice', explicit=explicit, source_tree='verified')
+        self.assertEqual(env, {'PATH': '/bin', 'QUEUE_ID': 'job', 'QUEUE_WHO': 'override',
+                               SOURCE_TREE_ENV: 'verified'})
+        without_source = effective_shard_environment(inherited, who=None, explicit=explicit, source_tree=None)
+        self.assertNotIn(SOURCE_TREE_ENV, without_source)
+
     def run_job(self, root: Path, *, who: str | None, env: dict[str, str] | None = None) -> dict[str, str]:
         out = root / "env.json"
         spec: dict = {
@@ -86,6 +107,16 @@ class TestRunnerJobEnv(unittest.TestCase):
             self.assertNotIn(var, job_env)
         self.assertEqual(job_env["QUEUE_WHO"], "Alice")
 
+    def test_shared_builder_matches_the_actual_shard_environment(self) -> None:
+        inherited = {'PATH': '/usr/bin:/bin', 'PYTHONPATH': str(Path(__file__).resolve().parents[1] / 'src'),
+                     'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8', 'QUEUE_ID': 'outer',
+                     'CODEX_THREAD_ID': 'outer-agent', SOURCE_TREE_ENV: 'outer-source'}
+        explicit = {'QUEUE_ID': 'inner', 'QUEUE_OUT': '/tmp/out', SOURCE_TREE_ENV: 'spoofed'}
+        expected = effective_shard_environment(inherited, who='Alice', explicit=explicit, source_tree=None)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, inherited, clear=True):
+            actual = self.run_job(Path(td), who='Alice', env=explicit)
+        self.assertEqual(actual, expected)
+
     def test_explicit_job_env_is_applied_last(self) -> None:
         explicit = {"CODEX_THREAD_ID": "mine", "QUEUE_WHO": "Bob"}
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, AGENT_ENV):
@@ -112,6 +143,50 @@ class TestRunnerJobEnv(unittest.TestCase):
 
 
 class TestSubmitterReachesTheToken(unittest.TestCase):
+    def test_queue_environment_origin_respects_worker_overrides(self) -> None:
+        from dasteam.queue.shard_environment import dispatcher_queue_environment
+        from dasteam.queue.environment_identity import queue_origin_environment_identity
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cfg = load_config(home=root / 'home', allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            worker = QueueWorker(store, cfg, name='w', containment=PosixPgidBackend(), work_home=root / 'w',
+                                 host_trees=root / 'trees', mirror_root=str(root / 'mirror'),
+                                 tree_env={'VQ_ID': 'host-override', 'QUEUE_CUSTOM': 'custom'})
+            def build(job, out):
+                env = dispatcher_queue_environment(job=job, shard='s', attempt=1, token=job + '-token', jobs='1', out=None)
+                spec = {'job_id': job, 'shard_id': 's', 'attempt': 1, 'token': job + '-token',
+                        'cores': 1, 'who': 'Alice', 'env': env}
+                explicit = worker.shard_env(spec, out, in_tree=True)
+                actual = effective_shard_environment({'PATH': '/bin'}, who=spec['who'], explicit=explicit,
+                                                     source_tree='a' * 40)
+                origin = worker.queue_environment_origin(spec, out, in_tree=True, source_tree='a' * 40)
+                return spec, actual, origin
+            try:
+                spec1, actual1, origin1 = build('one', root / 'one')
+                _, actual2, origin2 = build('two', root / 'two')
+                self.assertNotIn('VQ_ID', origin1)
+                self.assertNotIn('QUEUE_CUSTOM', origin1)
+                self.assertNotIn('QUEUE_WHO', origin1)
+                key = b'k' * 32
+                self.assertEqual(queue_origin_environment_identity(actual1, key=key, injected=origin1),
+                                 queue_origin_environment_identity(actual2, key=key, injected=origin2))
+                worker.tree_env['VQ_ID'] = 'another-host-override'
+                _, actual3, origin3 = build('two', root / 'two')
+                self.assertNotEqual(queue_origin_environment_identity(actual1, key=key, injected=origin1),
+                                    queue_origin_environment_identity(actual3, key=key, injected=origin3))
+                self.assertNotEqual(queue_origin_environment_identity(actual1, key=key, injected=origin1),
+                                    queue_origin_environment_identity({**actual1, 'QUEUE_WHO': 'Bob'}, key=key,
+                                                                      injected=origin1))
+                spec1['env']['QUEUE_ID'] = 'not-dispatcher-value'
+                self.assertIsNone(worker.queue_environment_origin(spec1, root / 'one', in_tree=True, source_tree='a' * 40))
+            finally:
+                worker._release_lock()
+                store.close()
+
+
+
+
     def test_local_dispatcher_job_is_credited_to_its_submitter(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, AGENT_ENV):
             root = Path(td)

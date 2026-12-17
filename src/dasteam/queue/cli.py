@@ -1310,6 +1310,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                     "pressure_reason": val.get("pressure_reason"),
                     "capabilities": val.get("capabilities"),
                 })
+                if isinstance(val.get('persistent_pool'), dict):
+                    items[-1]['persistent_pool'] = val['persistent_pool']
             if args.json:
                 print(json.dumps({"queue": queue_name, "capabilities": probes, "local": local_caps,
                                   "workers": items}, indent=2))
@@ -1326,11 +1328,18 @@ def run_cli(argv: list[str] | None = None) -> int:
                 acc = ",".join(it["accepts"])
                 bp = f" [{it['backpressure']}]" if it.get("backpressure") else ""
                 pr = f" [PRESSURE:{it['pressure_reason']}]" if it.get("pressure_reason") else ""
+                pool = it.get('persistent_pool')
+                persistent = ''
+                fields = ('ready', 'generations', 'ready_logical_bytes', 'ready_size_unknown')
+                if isinstance(pool, dict) and all(type(pool.get(k)) is int and pool[k] >= 0 for k in fields):
+                    persistent = (f" persistent={pool['ready']}/{pool['generations']} ready,"
+                                  f" {pool['ready_logical_bytes'] / (1024 ** 3):.2f}GiB logical"
+                                  f" ({pool['ready_size_unknown']} unmeasured)")
                 print(
                     f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
                     f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}"
+                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{persistent}"
                 )
             return 0
 

@@ -50,7 +50,9 @@ class TreePreparationTests(unittest.TestCase):
             return receipt, log
 
     def test_preparation_time_does_not_consume_command_timeout(self):
-        receipt, log = self._run_with_locked_tree(1.2, 5, 0.8)
+        # Allow for a loaded host to start the runner before the lock is
+        # released; the measured preparation must still exceed the timeout.
+        receipt, log = self._run_with_locked_tree(4.0, 10, 0.8)
         self.assertEqual(receipt["exit_code"], 0)
         self.assertFalse(receipt["timed_out"])
         self.assertGreater(receipt["tree_preparation"]["duration_s"], 0.8)

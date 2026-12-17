@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import socket
@@ -94,6 +95,9 @@ class QueueConfig:
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
     tree_prepare_timeout_s: float = 600.0  # separate limit for remote host-tree preparation
     tree_max_files: int = 60000  # regular-file limit for host-tree preparation
+    persistent_trees_enabled: bool = False
+    persistent_tree_limit: int = 4
+    persistent_lake_targets: list[str] = field(default_factory=list)
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
@@ -409,6 +413,18 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.tree_prepare_timeout_s must be positive")
     if qc.tree_max_files <= 0:
         raise ValueError(f"queues.{name}.tree_max_files must be positive")
+    if 'persistent_trees_enabled' in raw:
+        qc.persistent_trees_enabled = _bool(name, 'persistent_trees_enabled', raw['persistent_trees_enabled'])
+    if 'persistent_tree_limit' in raw:
+        value = raw['persistent_tree_limit']
+        if type(value) is not int or value < 1:
+            raise ValueError(f'queues.{name}.persistent_tree_limit must be a positive integer')
+        qc.persistent_tree_limit = value
+    if 'persistent_lake_targets' in raw:
+        value = raw['persistent_lake_targets']
+        if not isinstance(value, list) or not all(isinstance(v, str) and v for v in value):
+            raise ValueError(f'queues.{name}.persistent_lake_targets must be a list of nonempty strings')
+        qc.persistent_lake_targets = sorted(set(value))
     qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}
     if "max_starts_per_tick" in raw:
         qc.max_starts_per_tick = int(raw["max_starts_per_tick"])
