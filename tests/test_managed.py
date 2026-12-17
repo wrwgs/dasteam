@@ -29,6 +29,7 @@ from dasteam.config import load_config
 from dasteam.managed.team import DEFAULT_PROMPT, MANAGED_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name
 from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
+from dasteam.managed.cli import run_managed
 from dasteam.managed.tmux import Tmux
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from http.server import ThreadingHTTPServer
@@ -554,22 +555,55 @@ class TestBridge(unittest.TestCase):
 
 
 class TestCtrlEntry(unittest.TestCase):
-    def test_bridge_runs_only_where_enabled(self) -> None:
+    def test_bridge_runs_by_default_only_on_the_managed_team_host(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
             cfg = load_config(home=home, allow_unsafe_fs=True)
             c = ctrl.Ctrl(cfg, "default")
+            store = LocalStore(cfg)
+            self.addCleanup(store.close)
+            store.create_topic("other")
+            store.create_managed_team(host="other-host", topic="other", socket="dasteam", bridge_token="token")
             self.assertFalse(c.bridges_here())
+            cfg.managed["enabled"] = True  # existing config still requires a registered local team
             err = io.StringIO()
             with redirect_stderr(err):
                 self.assertEqual(c.up("managed"), 1)
-            self.assertIn("[managed]", err.getvalue())
-            (home / "config.toml").write_text('[managed]\nenabled = true\nlisten = "127.0.0.1:0"\n')
-            cfg = load_config(home=home, allow_unsafe_fs=True)
-            c = ctrl.Ctrl(cfg, "default")
+            self.assertIn("no managed team", err.getvalue())
+
+            cfg.managed.clear()
+            store.create_topic("alpha")
+            store.create_managed_team(host=cfg.queue_local_name, topic="alpha", socket="dasteam", bridge_token="token")
             self.assertTrue(c.bridges_here())
             self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
             self.assertEqual(c.lock_path("managed").name, f"managed-{cfg.queue_local_name}.lock")
+            with (mock.patch("dasteam.ctrl.load_config", return_value=cfg),
+                  mock.patch.object(ctrl.Ctrl, "up", return_value=0) as up):
+                self.assertEqual(ctrl.run_cli(["up"]), 0)
+                self.assertIn(mock.call("managed"), up.call_args_list)
+                cfg.managed["enabled"] = False
+                up.reset_mock()
+                self.assertEqual(ctrl.run_cli(["up"]), 0)
+                self.assertNotIn(mock.call("managed"), up.call_args_list)
+
+    def test_bridge_listen_defaults_to_separate_port_and_keeps_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            self.addCleanup(store.close)
+            with mock.patch("dasteam.managed.cli.serve_bridge", return_value=0) as serve:
+                args = mock.Mock(managed_cmd="serve", listen=None)
+                self.assertEqual(run_managed(args, store, cfg), 0)
+                serve.assert_called_once_with(store, cfg, "127.0.0.1:8767")
+                self.assertNotEqual(ctrl.Ctrl(cfg, "default").listen(), "127.0.0.1:8767")
+
+                cfg.managed["listen"] = "100.64.0.1:9000"
+                self.assertEqual(run_managed(args, store, cfg), 0)
+                serve.assert_called_with(store, cfg, "100.64.0.1:9000")
+                args.listen = "127.0.0.1:9001"
+                self.assertEqual(run_managed(args, store, cfg), 0)
+                serve.assert_called_with(store, cfg, "127.0.0.1:9001")
 
 
 @unittest.skipUnless(HAS_TMUX, "needs tmux")

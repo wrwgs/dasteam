@@ -9,7 +9,8 @@ detached, with this shell's environment less the agent session and identity (sha
 DEFAULT_LISTEN) unless `[web] enabled = false`, one per container (its page is reachable only
 from there). A queue's model trainer (`queue train-serve`, daemon `trainer`, one per queue) runs on
 the hosts its `train_hosts` names, and on no host by default. The terminal bridge of a managed
-team (`dasteam managed serve`, daemon `managed`, one per host) runs where `[managed] enabled = true`.
+team (`dasteam managed serve`, daemon `managed`, one per host) runs on the team's host
+unless `[managed] enabled = false`.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import argparse
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import time
@@ -30,8 +32,10 @@ from .daemon.recovery import lock_path as recovery_lock
 from .managed.bridge import lock_name as bridge_lock_name
 from .platform import singleton
 from .queue.predictor import train_lock_path
+from .store.client import open_store
+from .store.db import LocalStore
 from .tui.web import lock_name, page_url, parse_listen, terminal_link
-from .util import EX_USAGE
+from .util import EX_USAGE, StoreBusy, UsageError
 
 DAEMONS = ("monitor", "dispatcher", "web", "recovery", "trainer", "managed")
 PER_QUEUE = ("dispatcher", "trainer")
@@ -79,8 +83,15 @@ class Ctrl:
         return str(self.config.web.get("listen") or DEFAULT_LISTEN)
 
     def bridges_here(self) -> bool:
-        """Whether this host runs a managed team's terminal bridge (`[managed] enabled = true`)."""
-        return self.config.managed.get("enabled") is True
+        """Whether the configured store has a managed team for this host."""
+        if self.config.managed.get("enabled", True) is False:
+            return False
+        store = open_store(self.config)
+        try:
+            return store.managed_team(host=self.config.queue_local_name) is not None
+        finally:
+            if isinstance(store, LocalStore):
+                store.close()
 
     def command(self, daemon: str) -> list[str]:
         # Every daemon gets the store this ctrl resolved (its home, and its endpoint when
@@ -127,7 +138,10 @@ class Ctrl:
             print("web: disabled by `enabled = false` under [web] in config.toml", file=sys.stderr)
             return 1
         if daemon == "managed" and not self.bridges_here():
-            print("managed: not enabled here (`enabled = true` under [managed] in config.toml)", file=sys.stderr)
+            if self.config.managed.get("enabled", True) is False:
+                print("managed: disabled by `enabled = false` under [managed] in config.toml", file=sys.stderr)
+            else:
+                print(f"managed: no managed team on {self.config.queue_local_name}", file=sys.stderr)
             return 1
         if daemon == "trainer" and not self.trains_here():
             print(f"{self.name(daemon)}: {self.host} is not in train_hosts under [queues.{self.queue}] in config.toml",
@@ -187,7 +201,7 @@ def run_cli(argv: list[str] | None = None) -> int:
     p.add_argument("action", choices=["up", "down", "restart", "status"])
     p.add_argument("daemons", nargs="*", metavar="monitor|dispatcher|web|recovery|trainer|managed",
                    help="default: all daemons (web unless [web] enabled = false; a queue's trainer only on its train_hosts; "
-                        "managed only where [managed] enabled = true)")
+                        "managed on a team's host unless [managed] enabled = false)")
     p.add_argument("--queue", help="one dispatcher's queue (default: every queue in config.toml, else `default`)")
     p.add_argument("--home", help="DASTEAM_HOME override")
     try:
@@ -203,17 +217,28 @@ def run_cli(argv: list[str] | None = None) -> int:
     ctrls = [Ctrl(config, q, named=len(queues) > 1) for q in queues]
     named = bool(args.daemons)
     daemons = list(dict.fromkeys(args.daemons)) or [
-        d for d in DAEMONS if (d != "web" or ctrls[0].listen()) and (d != "managed" or ctrls[0].bridges_here())]
+        d for d in DAEMONS if d != "web" or ctrls[0].listen()]
     rc = 0
     for d in daemons:
         for ctrl in ctrls if d in PER_QUEUE else ctrls[:1]:
             if d == "trainer" and not named and not ctrl.trains_here():
                 continue  # unnamed: only the trainers of this host's train_hosts
-            if args.action == "restart":
-                r = ctrl.down(d)
-                rc = max(rc, r if r else ctrl.up(d))
-            else:
-                rc = max(rc, getattr(ctrl, args.action)(d))
+            try:
+                if d == "managed" and not named:
+                    # A bridge may still hold its lock after its team was removed.
+                    running = args.action in ("down", "status") and singleton.holder(ctrl.lock_path(d)) is not None
+                    if not running and (args.action == "down" or not ctrl.bridges_here()):
+                        continue
+                if args.action == "restart":
+                    r = ctrl.down(d)
+                    rc = max(rc, r if r else ctrl.up(d))
+                else:
+                    rc = max(rc, getattr(ctrl, args.action)(d))
+            except (OSError, RuntimeError, UsageError, StoreBusy, sqlite3.Error) as e:
+                if d != "managed":
+                    raise
+                print(f"managed: {e}", file=sys.stderr)
+                rc = max(rc, 1)
     return rc
 
 
