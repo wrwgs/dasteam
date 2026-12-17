@@ -4789,7 +4789,7 @@ class LocalStore:
                 """,
                 (queue_name, key_exact, key_family, float(anon_gib), float(mean_cores), float(wall_s), int(exit_code), ts,
                  None if mean_gib is None else float(mean_gib), None if typ_gib is None else float(typ_gib),
-                 1 if censored else 0, key_workload,
+                 1 if censored or exit_code != 0 else 0, key_workload,
                  int(work_done) if type(work_done) is bool and exit_code == 0 and not censored else None,
                  (memory_v1 or {}).get("private_peak_gib"), (memory_v1 or {}).get("mapped_peak_gib"),
                  (memory_v1 or {}).get("source")),
