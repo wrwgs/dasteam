@@ -1,5 +1,6 @@
 """The dashboard's Terminals section: a snapshot that changes no card leaves the cards where they
-are, so an open terminal keeps the keyboard focus while the page refreshes."""
+are, so an open terminal keeps the keyboard focus while the page refreshes; a terminal takes the
+page's light or dark colours and follows a change."""
 
 from __future__ import annotations
 
@@ -52,6 +53,40 @@ assert.equal(moves, before);
 renderTerminals(snap([...members, { name: "TrialC", cli: "codex" }]));
 assert.equal(terminals.firstElementChild.children.length, 4);
 assert.equal(terminals.firstElementChild.children[3].tag, "add");
+""", str(PAGE)], check=True)
+
+
+    def test_terminals_follow_the_page_theme(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+let scheme = "light";
+const vars = { light: { "--panel": "#ffffff", "--text": "#1d2330" }, dark: { "--panel": "#171b23", "--text": "#e3e7ef" } };
+const document = { documentElement: {} };
+const getComputedStyle = () => ({ colorScheme: scheme, getPropertyValue: n => " " + vars[scheme][n] });
+const observed = [], media = [];
+function MutationObserver(f) { this.observe = (node, opts) => observed.push([f, opts]); }
+const matchMedia = q => ({ addEventListener: (ev, f) => media.push([q, ev, f]) });
+const term = { cards: new Map() };
+eval(pick(/^const TERM_LIGHT_ANSI = \{.*?^\};/ms) + pick(/^function termTheme\(\) \{.*?^\}/ms)
+     + pick(/^function termRetheme\(\) \{.*?^\}/ms) + pick(/^new MutationObserver\(termRetheme\).*$/m)
+     + pick(/^matchMedia\("\(prefers-color-scheme: dark\)"\).*$/m));
+// Light: the page's panel and text, darker ANSI colours.
+let t = termTheme();
+assert.equal(t.background, "#ffffff"); assert.equal(t.foreground, "#1d2330"); assert.equal(t.brightWhite, "#1d2330");
+// Dark: the page's colours and xterm's own ANSI palette.
+scheme = "dark"; t = termTheme();
+assert.equal(t.background, "#171b23"); assert.equal(t.foreground, "#e3e7ef"); assert.equal(t.brightWhite, undefined);
+// An open terminal follows a change of the page's theme or the system's; a closed card has none.
+const open = { xt: { options: {} } }, closed = { xt: null };
+term.cards.set("a", open); term.cards.set("b", closed);
+assert.deepEqual(observed[0][1], { attributes: true, attributeFilter: ["data-theme"] });
+scheme = "light"; observed[0][0]();
+assert.equal(open.xt.options.theme.background, "#ffffff");
+assert.equal(media[0][1], "change");
+scheme = "dark"; media[0][2]();
+assert.equal(open.xt.options.theme.background, "#171b23");
 """, str(PAGE)], check=True)
 
 

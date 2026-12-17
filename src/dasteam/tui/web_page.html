@@ -658,7 +658,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 .tnote { padding: 0 12px 6px; font-size: 12px; color: var(--muted); }
 .tnote.bad { color: var(--red); }
 .tbody { padding: 0 12px 10px; }
-.tterm { height: 420px; background: #000; border-radius: 6px; padding: 4px; box-sizing: border-box; }
+.tterm { height: 420px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-sizing: border-box; }
 .taddform { display: grid; grid-template-columns: max-content 1fr; gap: 6px 10px; padding: 8px 12px 10px; align-items: center; }
 .taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
   background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 6px; min-width: 0; }
@@ -2258,6 +2258,26 @@ async function termControl(c, action) {
   } catch (e) { termNote(c, String(e.message || e), true); }
   c.busy = false; for (const x of Object.values(c.buttons)) x.disabled = false;
 }
+// A terminal takes the page's colours, light or dark as the page is (its own setting, the
+// dashboard's, or the system's), and follows when that changes. On a light background the ANSI
+// colours are darker, so that what CLIs print in yellow, white or bright colours stays readable.
+const TERM_LIGHT_ANSI = {
+  black: "#1d2330", red: "#c62828", green: "#1b7f3b", yellow: "#8a6100", blue: "#1f57c3", magenta: "#8e3aa8",
+  cyan: "#0b7285", white: "#6b7385", brightBlack: "#5c6577", brightRed: "#d23b3b", brightGreen: "#1f9d55",
+  brightYellow: "#9a6a00", brightBlue: "#3563e9", brightMagenta: "#a24bbf", brightCyan: "#0e8fa3", brightWhite: "#1d2330",
+};
+function termTheme() {
+  const css = getComputedStyle(document.documentElement), v = name => css.getPropertyValue(name).trim();
+  const dark = css.colorScheme === "dark";
+  return { background: v("--panel"), foreground: v("--text"), cursor: v("--text"), cursorAccent: v("--panel"),
+           selectionBackground: dark ? "#3b4252" : "#cfd8ea", ...(dark ? {} : TERM_LIGHT_ANSI) };
+}
+function termRetheme() {
+  const theme = termTheme();
+  for (const c of term.cards.values()) if (c.xt) c.xt.options.theme = theme;
+}
+new MutationObserver(termRetheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", termRetheme);
 function termCard(topic, name) {
   const c = { topic, name, open: false, ws: null, xt: null, fit: null, busy: false };
   const stop = ev => ev.stopPropagation();
@@ -2284,7 +2304,8 @@ async function termToggle(c) {
   termNote(c, noted ? "" : "Keys go to this terminal while it has the focus; the browser keeps a few (Ctrl/Cmd-W, Ctrl-T).");
   try { await loadXterm(); } catch (e) { termNote(c, String(e.message || e), true); return; }
   if (!c.open) return;
-  c.xt = new Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, fontFamily: getComputedStyle(document.body).getPropertyValue("--mono") });
+  c.xt = new Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: termTheme(),
+                        fontFamily: getComputedStyle(document.body).getPropertyValue("--mono") });
   c.fit = new FitAddon.FitAddon(); c.xt.loadAddon(c.fit); c.xt.open(c.host); c.fit.fit();
   const ws = new WebSocket(termUrl(c.topic, c.name, c.xt.cols, c.xt.rows));
   ws.binaryType = "arraybuffer"; c.ws = ws;
