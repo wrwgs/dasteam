@@ -15,7 +15,7 @@ from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
 from ..platform import singleton
 from .bridge import DEFAULT_LISTEN, serve_bridge
 from .bridge import lock_name as bridge_lock_name
-from .team import DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed
+from .team import DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed, host_label
 from .tmux import TmuxError
 
 
@@ -60,6 +60,8 @@ def add_parser(sub: Any) -> None:
     pr.add_argument("--force", action="store_true", help="also while the member has not retired")
     pl = ms.add_parser("list", help="the managed teams and their members' sessions")
     pl.add_argument("--team")
+    prh = ms.add_parser("rehost", help="key the team whose tmux server runs here by this host (after an upgrade)")
+    prh.add_argument("--from", dest="old", required=True, metavar="HOST", help="the host key the team has now")
     pd = ms.add_parser("destroy", help="unbind this host's team and stop its tmux server")
     pd.add_argument("--force", action="store_true", help="also while sessions run")
     psv = ms.add_parser("serve", help="the terminal bridge of this host's team (run by dasteam_ctrl)")
@@ -120,7 +122,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             resume_template = Path(args.resume_template).read_text(encoding="utf-8") if args.resume_template else None
             team = mg.create(args.team, template, resume_template=resume_template)
             out: Any = team
-            text = (f"{team['topic']} is managed on {team['host']}: tmux -L {team['socket']} "
+            text = (f"{team['topic']} is managed on {host_label(team)}: tmux -L {team['socket']} "
                     f"({'started' if team['server_started'] else 'already running'})")
         elif cmd == "template":
             if args.template_cmd == "show":
@@ -154,6 +156,11 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
         elif cmd == "remove":
             m = mg.remove(args.name, force=args.force)
             out, text = m, f"removed {m['name']}"
+        elif cmd == "rehost":
+            team = mg.rehost(args.old)
+            out = team
+            text = (f"{team['topic']} is managed on {host_label(team)} (key {team['host']}, was {args.old}): "
+                    f"start its bridge with `dasteam_ctrl up managed`")
         elif cmd == "destroy":
             res = mg.destroy(force=args.force)
             out = res
@@ -165,7 +172,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
                 return 0
             for t in teams:
                 state = "online" if t["online"] else "offline"
-                print(f"{t['topic']} on {t['host']} ({state})")
+                print(f"{t['topic']} on {t['host_name']} ({state})")
                 for m in t["members"]:
                     s = m.get("session")
                     act = f", active {fmt_age(now_ts() - s['activity'])} ago" if s and s.get("activity") else ""

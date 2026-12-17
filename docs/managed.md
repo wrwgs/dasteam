@@ -32,7 +32,7 @@ A **managed team** gives every member a terminal that dasteam knows: a tmux sess
 ## Concepts and invariants
 
 - **Managed team.** A team (topic) that is bound to one host and owns a tmux server there. A topic is managed or not; making it managed does not change its mail, tasks or roles.
-- **Host.** The machine (or container) where the team's tmux server and CLIs run, named as dasteam names hosts (`[queue] local_name`, else the short host name). Two containers are two hosts: each has its own `/tmp` and process namespace, so its own tmux server.
+- **Host.** The machine (or container) where the team's tmux server and CLIs run, keyed by its `socket.gethostname()` and called `$DASTEAM_HOST_NAME` when set there (a container's name, `dev2`), else its host name. Two containers are two hosts: each has its own `/tmp` and process namespace, so its own tmux server. (`[queue] local_name` names the dispatcher's host for the queue; containers that share a config share it, so it does not tell them apart.)
 - **Member session.** A tmux session in the team's server whose name is the member's display name (`Hermes`). It runs the member's CLI in its one window.
 
 Invariants, each enforced by the tool:
@@ -59,6 +59,7 @@ All run on the team's host, except `list`, which runs anywhere.
 | `dasteam managed remove NAME [--force]` | End the session and unregister the member; refuses while the member is not retired, unless `--force` |
 | `dasteam managed list [--team T]` | The managed teams, their hosts, and per member: session present, CLI running or its exit status, last activity |
 | `dasteam managed destroy [--force]` | Unbind the topic and stop the server; refuses while sessions run, unless `--force` |
+| `dasteam managed rehost --from HOST` | Key the team keyed by `HOST` by this host (see [Deploying](#deploying)); refused unless the team's tmux server runs here |
 
 The topic must exist (`msg topic create`), as today: `create` never creates a topic.
 
@@ -193,7 +194,7 @@ Details the design left open, as built:
 
 - **CLIs.** A managed team runs Claude Code and Codex only, the CLIs whose launch and resume command lines are verified (`adapters/launch.py`, `MANAGED_CLIS`). `add`, and the bridge's `/add`, refuse agy and Grok Build as not yet supported; each gets an adapter once its lines are verified. Everything else in dasteam still supports all four.
 
-- **Host and socket.** A team's host is `[queue] local_name` (else the short host name); a CLI's session row records `socket.gethostname()`, which `add` compares to decide whether a running member is on this host. The socket is `$TMUX_TMPDIR/tmux-<uid>/dasteam`, so a test with its own `TMUX_TMPDIR` has its own server.
+- **Host and socket.** A team's host key is `socket.gethostname()` (`Managed.host`) and its name `$DASTEAM_HOST_NAME` there, else the key (`managed_teams.host_name`, written at `create` and by the bridge when it starts); a CLI's session row records `socket.gethostname()`, which `add` compares to decide whether a running member is on this host. The socket is `$TMUX_TMPDIR/tmux-<uid>/dasteam`, so a test with its own `TMUX_TMPDIR` has its own server.
 - **Scope.** `systemd-run --user --scope` is used where the user manager's private socket (`$XDG_RUNTIME_DIR/systemd/private`) exists; elsewhere (a container without systemd, macOS) tmux daemonizes itself.
 - **Exact targets.** tmux matches a target by prefix (`-t Her` finds `Hermes`), so every command names a session as `=NAME` after matching its name without case.
 - **The pane's command.** `dasteam managed run NAME --team T` with the store's `--home` (and `--url`); it names its team, so it does not depend on the host name of whoever runs it. It strips every other agent's identity from the environment, sets `DASTEAM_MANAGED`, `DASTEAM_HOME` and `DASTEAM_URL`, and execs the CLI, so the pane's process is the CLI's.
@@ -209,3 +210,12 @@ Details the design left open, as built:
 ## Deploying
 
 Restart the store daemon (`dasteam daemon`, where one serves the store over `DASTEAM_URL`) right after the checkout updates. Until it runs the new code, its clients' new calls reach a daemon that does not have them: `msg join` fails for every client that uses it (`RemoteStore`), because its join check reads `managed_team`, and the Stop hook fails open (it lets every turn end, holds none for unread mail or a missing listener, and records no turn), because `touch_turn` takes the new `cli_pid` argument. The dashboard keeps working against such a daemon and shows no Terminals section. Clients that open the store directly (`LocalStore`) migrate it to the new schema themselves.
+
+Teams created before a host was keyed by `socket.gethostname()` are keyed by `[queue] local_name`. Move such a team once, on the host where its tmux server runs, with its bridge stopped before the checkout updates (the bridge's lock is named by the key):
+
+```bash
+dasteam_ctrl down managed                         # before the update, under the old key
+# update the checkout; restart the store daemon (above)
+dasteam managed rehost --from <old key>           # e.g. --from allegro, with $DASTEAM_HOST_NAME set
+dasteam_ctrl up managed
+```

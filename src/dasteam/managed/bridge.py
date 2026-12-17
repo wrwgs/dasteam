@@ -75,10 +75,12 @@ class Bridge:
 
     def refresh(self) -> None:
         """Read the host's team again (it may be created, re-created or destroyed meanwhile) and
-        record where this bridge listens in it."""
+        record in it where this bridge listens and what its host is called."""
         team = self.store.managed_team(host=self.mg.host)
-        if team is not None and self.url and team.get("bridge_url") != self.url:
-            team = self.store.update_managed_team(host=self.mg.host, bridge_url=self.url)
+        if team is not None and ((self.url and team.get("bridge_url") != self.url)
+                                 or team.get("host_name") != self.mg.host_name):
+            team = self.store.update_managed_team(host=self.mg.host, bridge_url=self.url or None,
+                                                  host_name=self.mg.host_name)
         self.team = team
 
     def publish(self) -> None:
@@ -219,7 +221,7 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
         def _authorized(self) -> bool:
             if bridge.team is None:
                 self.close_connection = True
-                self._json({"error": f"{bridge.mg.host} has no managed team"}, 503)
+                self._json({"error": f"{bridge.mg.host_name} has no managed team"}, 503)
                 return False
             if not bridge.authorized(self.headers.get("Authorization")):
                 self.close_connection = True
