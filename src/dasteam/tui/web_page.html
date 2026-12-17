@@ -2161,8 +2161,8 @@ document.getElementById("maildraft").addEventListener("keydown", e => { if (e.ke
 document.getElementById("maildraft").addEventListener("input", e => { try { localStorage.setItem("dasteam-mail-draft", e.target.value); } catch (err) {} });
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
-    if (fileView.open && document.getElementById("filecard").contains(document.activeElement)) setFileOpen(false);
-    else if (jobMenu.id !== null) closeJobMenu();
+    if (jobMenu.id !== null) closeJobMenu();
+    else if (fileView.open && document.getElementById("filecard").contains(document.activeElement)) setFileOpen(false);
     else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
