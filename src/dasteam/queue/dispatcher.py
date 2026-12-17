@@ -1747,6 +1747,8 @@ class Dispatcher:
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             queue_oom=is_queue_oom,
                             backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
+                            **({"work_done": rec["work_done"]} if spec.get("kind") == "build" and rc == 0
+                               and type(rec.get("work_done")) is bool else {}),
                             **self._workload_fields(spec),
                             **({"tree": "host", "snapshot": rec.get("snapshot")} if sh.get("tree") == "host" else {}),
                         )
@@ -2075,6 +2077,8 @@ class Dispatcher:
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         queue_oom=is_queue_oom,
                         backend=unit.get("backend", "posix"), **_nfs_fields(rec),
+                        **({"work_done": rec["work_done"]} if spec.get("kind") == "build" and rc == 0
+                           and type(rec.get("work_done")) is bool else {}),
                         **self._workload_fields(spec),
                     )
                     self._end_model_shadows((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
@@ -2304,6 +2308,19 @@ class Dispatcher:
 
             # Advance DAG & check job terminal state
             shard_updates.extend(advance_dag(job, now))
+            build_ids = {sid for sid, spec in spec_by_id.items() if spec.get("kind") == "build"}
+            newly_done = {u["shard_id"] for u in shard_updates if u.get("state") == "done"} & build_ids
+            build_rows = [sh for sh in job["shards"] if sh["shard_id"] in build_ids]
+            if newly_done and build_rows and all(sh.get("state") == "done" and sh.get("started_at") is not None
+                                                and sh.get("ended_at") is not None for sh in build_rows):
+                hosts = {str(sh.get("attempt_host") or LOCAL_HOST) for sh in build_rows}
+                starts = [float(sh["started_at"]) for sh in build_rows]
+                ends = [float(sh["ended_at"]) for sh in build_rows]
+                self.events.event("build_closure", now, job=job["id"],
+                                  host=self._host_label(job.get("host") or LOCAL_HOST),
+                                  single_host=len(hosts) == 1, build_shards=len(build_rows),
+                                  elapsed_s=round(max(ends) - min(starts), 3),
+                                  shard_wall_s=round(sum(float(sh.get("wall_s") or 0.0) for sh in build_rows), 3))
             term = job_terminal_state(job)
             moved = {"host": LOCAL_HOST} if moved_home else {}
             if term:

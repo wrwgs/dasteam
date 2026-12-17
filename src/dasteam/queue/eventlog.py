@@ -23,6 +23,15 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   oom_killed flag, set against what was expected and reserved; `nfs_meta_ops_s` and
   `nfs_meta_exec_ms`: the NFS metadata ops per second and their mean execute time on the run's
   host over the run (all processes there, not only the run's), absent without such ops.
+- `build_closure`: once all of a job's build shards succeed, their first-start to last-end
+  elapsed seconds, sum of shard wall seconds, count, job host and whether their final attempts
+  all ran on one host. This elapsed time includes scheduling gaps and parallelism; it is not
+  the build DAG's critical path. Join build `end` events by job/shard/attempt to recover their
+  optional `work_done` outcome (false = no work, true = work, absent = unknown).
+- `tree_preparation`: worker tree setup and action (`synced`, `reused`, `used`), file count,
+  source bytes copied into the object store during this preparation, and logical snapshot bytes.
+  Source bytes do not count hard links or rare local hard-link fallback copies. An old marker
+  without a logical byte count yields null, not zero.
 - `preempt`: a running shard evicted by aggregate memory pressure (`host_floor`, `cgroup_floor`,
   `cgroup_psi`, or `cgroup_oom`) and re-queued cleanly (`requeued: true`, idempotent shards).
 - `wait`: a waiting shard's reason changed (`old` -> `new`, `old` null when it starts waiting);

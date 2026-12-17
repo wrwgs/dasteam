@@ -888,6 +888,39 @@ class TestMeanMemoryAdmission(unittest.TestCase):
         # a mean above a declared (lower) bound is held to the bound
         self.assertEqual(committed_mem_gib([(0.0, 1.0, 1.0, 2.0)])[0], 1.0)
 
+    def test_build_closure_logs_elapsed_and_known_outcome(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            cfg.queues["testq"] = qcfg
+            shard = {"id": "build", "kind": "build", "outputs": ["built"], "cmd": [sys.executable, "-c",
+                     "import os,pathlib; (pathlib.Path(os.environ['QUEUE_OUT'])/'outcome.json').write_text('{\"version\":1,\"work_done\":false}')"],
+                     "cores": 1}
+            manifest, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
+            store = LocalStore(cfg)
+            store.submit_job(job_id="build-telemetry", queue_name="testq", who="Alice", team="default",
+                             prio="medium", label="build telemetry", manifest=manifest)
+            disp = Dispatcher(store, cfg, queue_name="testq")
+            disp._acquire_lock()
+            try:
+                for _ in range(60):
+                    disp.tick()
+                    if store.get_job("build-telemetry")["state"] == "done":
+                        break
+                    time.sleep(0.2)
+            finally:
+                disp._release_lock()
+            self.assertEqual(store.get_job("build-telemetry")["state"], "done")
+            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+            [end] = [event for event in events if event["ev"] == "end"]
+            self.assertIs(end["work_done"], False)
+            [closure] = [event for event in events if event["ev"] == "build_closure"]
+            self.assertEqual(closure["build_shards"], 1)
+            self.assertTrue(closure["single_host"])
+            self.assertGreaterEqual(closure["elapsed_s"], 0)
+
     def test_runner_receipt_and_history_carry_the_mean(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td) / "ws"
