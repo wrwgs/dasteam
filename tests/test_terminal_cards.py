@@ -32,8 +32,9 @@ class Node {
   }
   replaceChildren(...kids) { for (const k of this.children) k.parent = null; this.children = []; this.append(...kids); }
 }
-const terminals = new Node("div"), sec = new Node("section");
-const document = { getElementById: id => id === "terminals" ? terminals : sec };
+const terminals = new Node("div"), sec = new Node("section"), addbody = new Node("div");
+const document = { getElementById: id => ({ terminals, addbody })[id] || sec };
+let activePopup = null; const setPopup = k => { activePopup = k; };
 const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.append(...kids.flat().filter(Boolean)); return n; };
 const ui = { topic: "t" }, term = { topic: null, cards: new Map(), add: null };
 const setText = () => {}, shortModel = x => x, age = x => x;
@@ -44,15 +45,18 @@ const renderTerminals = eval("(" + src + ")");
 const members = [{ name: "TrialA", cli: "claude" }, { name: "TrialB", cli: "claude" }];
 const snap = m => ({ token: "k", t: 0, managed: [{ topic: "t", host: "h", online: true, members: m }] });
 renderTerminals(snap(members));
-assert.equal(terminals.firstElementChild.children.length, 3);
+// The member cards in the section; Add member only in its popup.
+assert.equal(terminals.firstElementChild.children.length, 2);
+assert.equal(addbody.children[0].tag, "add");
 // Refreshes that change no card move none.
 const before = moves;
 renderTerminals(snap(members)); renderTerminals(snap(members));
 assert.equal(moves, before);
-// A new member changes the set: the cards are laid out again, the new one before Add member.
+// A new member changes the set: the cards are laid out again; the popup's form stays.
+const form = addbody.children[0];
 renderTerminals(snap([...members, { name: "TrialC", cli: "codex" }]));
-assert.equal(terminals.firstElementChild.children.length, 4);
-assert.equal(terminals.firstElementChild.children[3].tag, "add");
+assert.equal(terminals.firstElementChild.children.length, 3);
+assert.equal(addbody.children[0], form);
 """, str(PAGE)], check=True)
 
 
@@ -87,6 +91,58 @@ assert.equal(open.xt.options.theme.background, "#ffffff");
 assert.equal(media[0][1], "change");
 scheme = "dark"; media[0][2]();
 assert.equal(open.xt.options.theme.background, "#171b23");
+""", str(PAGE)], check=True)
+
+    def test_file_paths_in_the_output_are_links(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const opened = [];
+const openFile = (c, path, at) => opened.push([path, at]);
+eval(pick(/^const TERM_PATH_RE = .*$/m) + pick(/^const termIsPath = .*$/m) + pick(/^function termFileLinks\(c\) \{.*?^\}/ms));
+function links(text) {
+  const c = { xt: { buffer: { active: { getLine: () => ({ translateToString: () => text }) } } } };
+  let got; termFileLinks(c).provideLinks(3, l => { got = l || []; });
+  return got.map(l => { opened.length = 0; l.activate(); return [l.text, l.range.start.x, l.range.end.x, l.range.start.y, ...opened[0]]; });
+}
+assert.deepEqual(links("Update(src/dasteam/tui/web.py)"), [["src/dasteam/tui/web.py", 8, 29, 3, "src/dasteam/tui/web.py", null]]);
+assert.deepEqual(links("see /home/wrw/a.lean:12:3."), [["/home/wrw/a.lean:12:3", 5, 25, 3, "/home/wrw/a.lean", 12]]);
+assert.deepEqual(links("read ~/x/y.md, ../up/z and README.md"),
+                 [["~/x/y.md", 6, 13, 3, "~/x/y.md", null], ["../up/z", 16, 22, 3, "../up/z", null], ["README.md", 28, 36, 3, "README.md", null]]);
+// Not paths: URLs (the web-links add-on's), times, host:port, numbers, abbreviations.
+assert.deepEqual(links("https://github.com/wrwgs/dasteam/pull/147 at 12:17:14 on localhost:8767, v1.2, e.g. this"), []);
+""", str(PAGE)], check=True)
+
+    def test_markdown_marks_lines_anchors_tasks_and_highlights(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs"), path = require("node:path");
+const page = fs.readFileSync(process.argv[1], "utf8"), stat = path.join(path.dirname(process.argv[1]), "static");
+const pick = re => page.match(re)[0];
+global.window = global;
+const markdownit = require(path.join(stat, "markdown-it.js")), hljs = require(path.join(stat, "highlight.js"));
+eval(pick(/^function mdMark\(state\) \{.*?^\}/ms) + pick(/^function HL_LEAN\(hljs\) \{.*?^\}/ms) + pick(/^function HL_MOVE\(hljs\) \{.*?^\}/ms));
+hljs.registerLanguage("lean", HL_LEAN); hljs.registerLanguage("move", HL_MOVE);
+const md = markdownit({ html: true, linkify: true, highlight: (code, lang) => hljs.getLanguage(lang) ? hljs.highlight(code, { language: lang }).value : "" });
+md.core.ruler.push("dasteam", mdMark);
+const html = md.render("# Queue: design\n\ntext\n\n## Queue: design\n\n- [ ] open\n- [x] done\n\n```lean\ntheorem t : True := by trivial -- ok\n```\n\n```move\nfun f(x: u64): u64 { x }\n```\n");
+assert.match(html, /<h1 data-line="1" id="md-queue-design">/);
+assert.match(html, /<h2 data-line="5" id="md-queue-design-1">/);  // GitHub's numbering of repeated anchors
+assert.match(html, /<p data-line="3">text/);
+assert.match(html, /<li data-line="7"><input type="checkbox" disabled> open/);
+assert.match(html, /<li data-line="8"><input type="checkbox" disabled checked> done/);
+assert.match(html, /<code data-line="10" class="language-lean"><span class="hljs-keyword">theorem<\/span>/);
+assert.match(html, /<span class="hljs-comment">-- ok<\/span>/);
+assert.match(html, /<span class="hljs-keyword">fun<\/span> f\(x: <span class="hljs-built_in">u64<\/span>/);
+// A link in a document is taken from the document's directory.
+const fileView = { path: "/w/docs/design/a.md" };
+eval(pick(/^const fileDir = .*$/m) + pick(/^function fileResolve\(rel\) \{.*?^\}/ms));
+assert.equal(fileResolve("b.md"), "/w/docs/design/b.md");
+assert.equal(fileResolve("../queue.md"), "/w/docs/queue.md");
+assert.equal(fileResolve("./img/x.png"), "/w/docs/design/img/x.png");
+assert.equal(fileResolve("/etc/hosts"), "/etc/hosts");
+assert.equal(fileResolve("~/notes.md"), "~/notes.md");
 """, str(PAGE)], check=True)
 
 

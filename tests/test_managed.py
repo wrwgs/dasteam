@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
@@ -574,6 +575,47 @@ class TestBridge(unittest.TestCase):
         self.assertIn("does not run", res["error"])
         self.assertFalse(self.h.tmux.running())
 
+    def test_file_reads_a_named_text_file_read_only(self) -> None:
+        (self.h.work / "src").mkdir()
+        (self.h.work / "src" / "a.py").write_text("one\ntwo\n")
+        (self.h.work / "blob").write_bytes(b"\0\1\2")
+        q = lambda p: "/file/Hermes?" + urllib.parse.urlencode({"path": p})
+        self.assertEqual(http_json(self.url, "GET", q("src/a.py"))[0], 403)
+        code, res = http_json(self.url, "GET", q("src/a.py"), token=self.token)  # from the member's directory
+        self.assertEqual((code, res["path"], res["text"], res["truncated"]),
+                         (200, str(self.h.work / "src" / "a.py"), "one\ntwo\n", False), res)
+        code, res = http_json(self.url, "GET", q(str(self.h.work / "src" / "a.py")), token=self.token)
+        self.assertEqual((code, res["size"]), (200, 8))
+        self.assertEqual(http_json(self.url, "GET", q("nope.py"), token=self.token)[0], 404)
+        for bad in ("src", "blob", ""):  # a directory, a binary file, no path
+            self.assertEqual(http_json(self.url, "GET", q(bad), token=self.token)[0], 400, bad)
+        code, res = http_json(self.url, "GET", "/file/Nobody?path=%2Fetc%2Fhostname", token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("Nobody is not a member", res["error"])
+
+        # The file explorer: a directory, from the member's working directory; directories first.
+        (self.h.work / "src" / "lib").mkdir()
+        code, res = http_json(self.url, "GET", "/list/Hermes?path=src", token=self.token)
+        self.assertEqual((code, res["path"]), (200, str(self.h.work / "src")), res)
+        self.assertEqual([(e["name"], e["dir"], e["size"]) for e in res["entries"]], [("lib", True, None), ("a.py", False, 8)])
+        code, res = http_json(self.url, "GET", "/list/Hermes", token=self.token)
+        self.assertEqual((code, res["path"]), (200, str(self.h.work)))
+        self.assertEqual(http_json(self.url, "GET", "/list/Hermes?path=src/a.py", token=self.token)[0], 400)
+        self.assertEqual(http_json(self.url, "GET", "/list/Hermes?path=nope", token=self.token)[0], 404)
+
+        # The images a Markdown file shows: by extension, served so that one opened alone does nothing.
+        (self.h.work / "src" / "d.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'/>")
+        host, port = self.url.removeprefix("http://").rsplit(":", 1)
+        conn = http.client.HTTPConnection(host, int(port), timeout=30)
+        conn.request("GET", "/raw/Hermes?path=src/d.svg", headers={"Authorization": f"Bearer {self.token}"})
+        resp = conn.getresponse()
+        self.assertEqual((resp.status, resp.getheader("Content-Type"), resp.read()),
+                         (200, "image/svg+xml", b"<svg xmlns='http://www.w3.org/2000/svg'/>"))
+        self.assertIn("sandbox", resp.getheader("Content-Security-Policy"))
+        conn.close()
+        self.assertEqual(http_json(self.url, "GET", "/raw/Hermes?path=src/a.py", token=self.token)[0], 400)
+        self.assertEqual(http_json(self.url, "GET", "/raw/Hermes?path=src/a.py")[0], 403)
+
     def test_attach_relays_bytes_and_resizes_and_detaches_only(self) -> None:
         with self.assertRaises(websocket.WebSocketError) as cm:
             websocket.connect(self.url, "/attach/Hermes")
@@ -735,6 +777,45 @@ class TestDashboardRelay(unittest.TestCase):
         self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hello Ares")
         code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
         self.assertEqual(code, 404)
+
+        # A file a terminal names, read by the bridge (the page's token, as for a control).
+        (self.h.work / "notes.md").write_text("# hi\n")
+
+        def get_file(topic: str, path: str, token: str | None) -> tuple[int, Any]:
+            c = http.client.HTTPConnection(host, int(port), timeout=30)
+            try:
+                c.request("GET", f"/term/{topic}/Hermes/file?" + urllib.parse.urlencode({"path": path}),
+                          headers={"X-Dasteam-Token": token} if token else {})
+                r = c.getresponse()
+                return r.status, json.loads(r.read())
+            finally:
+                c.close()
+
+        self.assertEqual(get_file("alpha", "notes.md", None)[0], 403)
+        self.assertEqual(get_file("alpha", "notes.md", "stale")[0], 403)
+        code, res = get_file("alpha", "notes.md", self.dash.token)
+        self.assertEqual((code, res.get("text")), (200, "# hi\n"), res)
+        self.assertEqual(get_file("alpha", "missing.md", self.dash.token)[0], 404)
+        self.assertEqual(get_file("beta", "notes.md", self.dash.token)[0], 404)
+        c = http.client.HTTPConnection(host, int(port), timeout=30)
+        c.request("GET", "/term/alpha/Hermes/list", headers={"X-Dasteam-Token": self.dash.token})
+        r = c.getresponse()
+        listed = json.loads(r.read())
+        c.close()
+        self.assertEqual(r.status, 200, listed)
+        self.assertIn("notes.md", [e["name"] for e in listed["entries"]])
+        # An image goes by `?token=` (an <img> sends no header).
+        (self.h.work / "pic.png").write_bytes(b"\x89PNG\r\n")
+        for token, want in ((self.dash.token, 200), ("stale", 403)):
+            c = http.client.HTTPConnection(host, int(port), timeout=30)
+            c.request("GET", "/term/alpha/Hermes/raw?" + urllib.parse.urlencode({"path": "pic.png", "token": token}))
+            r = c.getresponse()
+            body = r.read()
+            self.assertEqual(r.status, want, body)
+            if want == 200:
+                self.assertEqual((r.getheader("Content-Type"), body), ("image/png", b"\x89PNG\r\n"))
+                self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
+            c.close()
 
 
 class TestOlderDaemon(unittest.TestCase):
