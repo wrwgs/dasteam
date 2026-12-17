@@ -1,0 +1,59 @@
+"""The dashboard's Terminals section: a snapshot that changes no card leaves the cards where they
+are, so an open terminal keeps the keyboard focus while the page refreshes."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+
+
+@unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+class TestTerminalCardsPage(unittest.TestCase):
+    def test_refresh_keeps_cards_in_place(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const src = page.match(/^function renderTerminals\(s\) \{.*?^\}/ms)[0];
+// A minimal DOM that counts every move of a node that already has a parent.
+let moves = 0;
+class Node {
+  constructor(tag) { this.tag = tag; this.children = []; this.parent = null; this.hidden = false; }
+  get firstElementChild() { return this.children[0] || null; }
+  append(...kids) {
+    for (const k of kids) {
+      if (k.parent) { k.parent.children = k.parent.children.filter(x => x !== k); moves++; }
+      k.parent = this; this.children.push(k);
+    }
+  }
+  replaceChildren(...kids) { for (const k of this.children) k.parent = null; this.children = []; this.append(...kids); }
+}
+const terminals = new Node("div"), sec = new Node("section");
+const document = { getElementById: id => id === "terminals" ? terminals : sec };
+const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.append(...kids.flat().filter(Boolean)); return n; };
+const ui = { topic: "t" }, term = { topic: null, cards: new Map(), add: null };
+const setText = () => {}, shortModel = x => x, age = x => x;
+const sessionText = () => ["running", "running"], memberState = () => "listening";
+const termCard = () => ({ box: new Node("card"), fields: { cli: {}, msg: {}, sess: {}, act: {} } });
+const addCard = () => ({ box: new Node("add") }), termClose = () => {};
+const renderTerminals = eval("(" + src + ")");
+const members = [{ name: "TrialA", cli: "claude" }, { name: "TrialB", cli: "claude" }];
+const snap = m => ({ token: "k", t: 0, managed: [{ topic: "t", host: "h", online: true, members: m }] });
+renderTerminals(snap(members));
+assert.equal(terminals.firstElementChild.children.length, 3);
+// Refreshes that change no card move none.
+const before = moves;
+renderTerminals(snap(members)); renderTerminals(snap(members));
+assert.equal(moves, before);
+// A new member changes the set: the cards are laid out again, the new one before Add member.
+renderTerminals(snap([...members, { name: "TrialC", cli: "codex" }]));
+assert.equal(terminals.firstElementChild.children.length, 4);
+assert.equal(terminals.firstElementChild.children[3].tag, "add");
+""", str(PAGE)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
