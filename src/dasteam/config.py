@@ -273,6 +273,9 @@ class DasteamConfig:
     monitor: dict[str, Any] = field(default_factory=dict)
     # `[web]`: `listen = "HOST:PORT"` for the dashboard page `dasteam_ctrl` runs (`dasteam top --http`).
     web: dict[str, Any] = field(default_factory=dict)
+    # `[managed]`: `enabled = true` runs the terminal bridge of this host's managed team under
+    # `dasteam_ctrl` (`dasteam managed serve`), on `listen = "HOST:PORT"` (docs/managed.md).
+    managed: dict[str, Any] = field(default_factory=dict)
     # `[queue] local_name`: what the dashboard calls the dispatcher's own host, beside its remote
     # workers (default: this machine's short host name).
     queue_local_name: str = field(default_factory=default_local_name)
@@ -558,6 +561,7 @@ def load_config(
         if isinstance(merged.get("brief"), dict) else [],
         monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
         web=dict(merged["web"]) if isinstance(merged.get("web"), dict) else {},
+        managed=dict(merged["managed"]) if isinstance(merged.get("managed"), dict) else {},
         queue_local_name=_queue_local_name(merged.get("queue")),
         levels=LevelTable.from_config(merged.get("levels")),
         capabilities=parse_capabilities(merged.get("capabilities")),

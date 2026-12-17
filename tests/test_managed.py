@@ -3,8 +3,10 @@ lines, join enforcement, and the commands against a real tmux on a private socke
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
+import threading
 import os
 import shutil
 import signal
@@ -18,12 +20,15 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from dasteam import ctrl
 from dasteam.adapters.launch import adapter
 from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.managed.team import DEFAULT_PROMPT, MANAGED_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name
+from dasteam.managed import websocket
+from dasteam.managed.bridge import Bridge, make_server
 from dasteam.managed.tmux import Tmux
 from dasteam.store.db import LocalStore
 from dasteam.util import Conflict, NotFound, UsageError
@@ -391,6 +396,142 @@ class TestStopHookAndMonitor(unittest.TestCase):
             publish(True)
             mon.check_once()
             self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "managed_session_exited"], [])
+
+
+def http_json(url: str, method: str, path: str, body: Any = None, token: str | None = None) -> tuple[int, Any]:
+    host, port = url.removeprefix("http://").rsplit(":", 1)
+    conn = http.client.HTTPConnection(host, int(port), timeout=30)
+    try:
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        conn.request(method, path, body=json.dumps(body).encode() if body is not None else None, headers=headers)
+        resp = conn.getresponse()
+        return resp.status, json.loads(resp.read() or b"null")
+    finally:
+        conn.close()
+
+
+def read_until(ws: websocket.WebSocket, needle: bytes, timeout: float = 15.0) -> bytes:
+    """Terminal output from `ws` until it shows `needle`."""
+    seen = b""
+    deadline = time.monotonic() + timeout
+    while needle not in seen:
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{needle!r} not shown; got {seen[-400:]!r}")
+        m = ws.recv()
+        if m is None:
+            raise AssertionError(f"closed before {needle!r}; got {seen[-400:]!r}")
+        seen += m[1]
+    return seen
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestBridge(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        self.h.store.create_topic("alpha")
+        self.mg = self.h.managed()
+        self.team = self.mg.create("alpha")
+        self.mg.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work))
+        self.h.wait_file(self.h.out / "claude-Hermes.argv")
+        self.bridge = Bridge(self.h.store, self.h.config, managed=self.mg, interval_s=0.2)
+        self.server = make_server(self.bridge, "127.0.0.1:0")
+        t = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        t.start()
+
+        def stop() -> None:
+            self.server.shutdown()
+            self.server.server_close()
+            t.join(5)
+        self.addCleanup(stop)
+        self.url = self.bridge.url or ""
+        self.token = self.team["bridge_token"]
+
+    def test_url_token_state_and_controls(self) -> None:
+        self.assertEqual(self.h.store.managed_team(host="h1")["bridge_url"], self.url)
+        self.assertEqual(http_json(self.url, "GET", "/state")[0], 403)
+        self.assertEqual(http_json(self.url, "GET", "/state", token="wrong")[0], 403)
+        code, state = http_json(self.url, "GET", "/state", token=self.token)
+        self.assertEqual((code, state["sessions"]["Hermes"]["running"]), (200, True))
+        self.bridge.publish()
+        published = self.h.store.current_services(prefix="managed:h1:state")
+        self.assertTrue(published[0]["sessions"]["Hermes"]["running"])
+        self.assertEqual(self.mg.list()[0]["members"][0]["session"]["running"], True)
+
+        code, res = http_json(self.url, "POST", "/control/hermes", {"action": "stop"}, token=self.token)
+        self.assertEqual((code, res["stopped"]), (200, True))
+        self.assertTrue(self.h.tmux.panes()["Hermes"].dead)
+        (self.h.out / "claude-Hermes.argv").unlink()
+        code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "start", "fresh": True}, token=self.token)
+        self.assertEqual(code, 200, res)
+        self.assertIn("Join alpha as Hermes", self.h.wait_file(self.h.out / "claude-Hermes.argv"))
+        code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "start"}, token=self.token)
+        self.assertEqual((code, res["error"]), (400, "Hermes is running (pid %d)" % self.h.tmux.panes()["Hermes"].pid))
+        code, res = http_json(self.url, "POST", "/control/Nobody", {"action": "start"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("Nobody is not a member", res["error"])
+
+        code, res = http_json(self.url, "POST", "/add", {"name": "Ares", "cli": "codex", "role": "developer",
+                                                         "cwd": str(self.h.work), "prompt": "Hi Ares"}, token=self.token)
+        self.assertEqual((code, res["name"]), (200, "Ares"), res)
+        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hi Ares")
+        code, res = http_json(self.url, "POST", "/add", {"name": "ares", "cli": "codex", "role": "developer",
+                                                         "cwd": "/nonexistent"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("no such directory", res["error"])
+
+        # The bridge never starts the server.
+        self.h.tmux.kill_server()
+        code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "start"}, token=self.token)
+        self.assertEqual(code, 400)
+        self.assertIn("does not run", res["error"])
+        self.assertFalse(self.h.tmux.running())
+
+    def test_attach_relays_bytes_and_resizes_and_detaches_only(self) -> None:
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, "/attach/Hermes")
+        self.assertEqual(cm.exception.status, 403)
+        ws = websocket.connect(self.url, "/attach/hermes?cols=100&rows=30",
+                               headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            read_until(ws, b"fake claude ready")
+            self.assertEqual(self.h.tmux.panes()["Hermes"].attached, 1)
+            ws.send_text(json.dumps({"resize": [120, 40]}))
+            deadline = time.monotonic() + 10
+            # The client takes the terminal's size; the window is a line shorter (tmux's status line).
+            while self.h.tmux.run("list-clients", "-F", "#{client_width}x#{client_height}").stdout.strip() != "120x40":
+                self.assertLess(time.monotonic(), deadline, "the window was not resized")
+                time.sleep(0.05)
+            ws.send_binary(b"x")  # keys reach the pane (the fake ignores them)
+        finally:
+            ws.close()
+            ws.release()
+        deadline = time.monotonic() + 10
+        while self.h.tmux.panes()["Hermes"].attached:
+            self.assertLess(time.monotonic(), deadline, "the client did not detach")
+            time.sleep(0.05)
+        self.assertFalse(self.h.tmux.panes()["Hermes"].dead)  # the member runs on
+
+
+class TestCtrlEntry(unittest.TestCase):
+    def test_bridge_runs_only_where_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d)
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            c = ctrl.Ctrl(cfg, "default")
+            self.assertFalse(c.bridges_here())
+            err = io.StringIO()
+            with redirect_stderr(err):
+                self.assertEqual(c.up("managed"), 1)
+            self.assertIn("[managed]", err.getvalue())
+            (home / "config.toml").write_text('[managed]\nenabled = true\nlisten = "127.0.0.1:0"\n')
+            cfg = load_config(home=home, allow_unsafe_fs=True)
+            c = ctrl.Ctrl(cfg, "default")
+            self.assertTrue(c.bridges_here())
+            self.assertEqual(c.command("managed")[-2:], ["managed", "serve"])
+            self.assertEqual(c.lock_path("managed").name, f"managed-{cfg.queue_local_name}.lock")
 
 
 if __name__ == "__main__":
