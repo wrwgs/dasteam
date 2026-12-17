@@ -32,8 +32,9 @@ class Node {
   }
   replaceChildren(...kids) { for (const k of this.children) k.parent = null; this.children = []; this.append(...kids); }
 }
-const terminals = new Node("div"), sec = new Node("section");
-const document = { getElementById: id => id === "terminals" ? terminals : sec };
+const terminals = new Node("div"), sec = new Node("section"), addbody = new Node("div");
+const document = { getElementById: id => ({ terminals, addbody })[id] || sec };
+let activePopup = null; const setPopup = k => { activePopup = k; };
 const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.append(...kids.flat().filter(Boolean)); return n; };
 const ui = { topic: "t" }, term = { topic: null, cards: new Map(), add: null };
 const setText = () => {}, shortModel = x => x, age = x => x;
@@ -44,15 +45,18 @@ const renderTerminals = eval("(" + src + ")");
 const members = [{ name: "TrialA", cli: "claude" }, { name: "TrialB", cli: "claude" }];
 const snap = m => ({ token: "k", t: 0, managed: [{ topic: "t", host: "h", online: true, members: m }] });
 renderTerminals(snap(members));
-assert.equal(terminals.firstElementChild.children.length, 3);
+// The member cards in the section; Add member only in its popup.
+assert.equal(terminals.firstElementChild.children.length, 2);
+assert.equal(addbody.children[0].tag, "add");
 // Refreshes that change no card move none.
 const before = moves;
 renderTerminals(snap(members)); renderTerminals(snap(members));
 assert.equal(moves, before);
-// A new member changes the set: the cards are laid out again, the new one before Add member.
+// A new member changes the set: the cards are laid out again; the popup's form stays.
+const form = addbody.children[0];
 renderTerminals(snap([...members, { name: "TrialC", cli: "codex" }]));
-assert.equal(terminals.firstElementChild.children.length, 4);
-assert.equal(terminals.firstElementChild.children[3].tag, "add");
+assert.equal(terminals.firstElementChild.children.length, 3);
+assert.equal(addbody.children[0], form);
 """, str(PAGE)], check=True)
 
 

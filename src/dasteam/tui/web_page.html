@@ -440,6 +440,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #modelcard .mchead { padding: 12px 14px; }
   #modelcard .mchead h2 { font-size: 15px; }
   #modelcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
+  body[data-popup="addmember"] #addcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
+    max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
+  #addcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
   #modelcard h3 { font-size: 12.5px; }
   .mwin button { font-size: 14.5px; padding: 6px 14px; }
   .mlink, #modelcard .mctl { font-size: 14px; }
@@ -642,6 +645,18 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 }
 /* Terminals of a managed team (docs/managed.md): a card per member; an open card holds a terminal. */
 #sec-terminals { margin-bottom: 12px; }
+.taddbtn { margin-left: auto; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
+  font: inherit; font-size: 12px; font-weight: 500; padding: 2px 8px; cursor: pointer; }
+.taddbtn:hover, .taddbtn.on { border-color: var(--accent); }
+/* Add member: a popup, as it is seldom used (the Model card's frame). */
+#addcard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 80px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  box-shadow: 0 10px 32px rgb(0 0 0 / .22); }
+body[data-popup="addmember"] #addcard { display: block; }
+body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .18); }
+#addcard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+#addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
+#addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 .tcards { display: flex; flex-direction: column; }
 .tcard { border-top: 1px solid var(--line); }
 .tcard:first-child { border-top: 0; }
@@ -707,7 +722,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 <!-- Areas; `[web] layout` in config.toml places the sections in them (hidden: left out). -->
 <div class="layout">
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
-<section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span></h2><div id="terminals"></div></section>
+<section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="terminals"></div></section>
+<div id="addcard" role="dialog" aria-label="add member"><div class="mchead"><h2>Add member</h2><span class="faint" id="addhost"></span><button type="button" class="x" id="addclose" title="close (Esc)">×</button></div><div id="addbody"></div></div>
 <div class="toprow col" id="area-top" hidden></div>
 <main>
   <div class="col" id="area-left">
@@ -1103,7 +1119,7 @@ function renderFilters(s) {
   setText("filterbadge", ui.topic ? ui.topic : (ui.query ? "1" : ""));
   document.getElementById("filterclear").hidden = !active;
 }
-let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | null
+let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
 function setPopup(kind) {
   activePopup = kind;
   document.body.dataset.popup = kind || "";
@@ -1120,6 +1136,7 @@ for (const b of document.querySelectorAll("[data-open-popup]")) {
 }
 // The header's model chip opens the Model card (a popup, `data-open-popup`); its × closes it.
 document.getElementById("modelclose").addEventListener("click", () => setPopup(null));
+document.getElementById("addclose").addEventListener("click", () => setPopup(null));
 for (const b of document.querySelectorAll(".sheet-close")) {
   b.addEventListener("click", () => setPopup(null));
 }
@@ -2349,9 +2366,7 @@ function addCard(team) {
     row("model", input("model", { placeholder: "the CLI's default" })),
     row("first prompt", f.prompt), row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
     el("div", { class: "tactions" }, a.button, a.note));
-  a.box = el("div", { class: "tcard" }, el("div", { class: "thead", onclick: () => { a.form.hidden = !a.form.hidden; } },
-    el("b", { text: "Add member" }), el("span", { class: "faint", text: `runs \`dasteam managed add\` on ${team.host}` })), a.form);
-  a.form.hidden = true;
+  a.box = a.form;
   return a;
 }
 async function submitAdd(a) {
@@ -2363,8 +2378,9 @@ async function submitAdd(a) {
   a.button.disabled = true; a.note.className = "muted"; a.note.textContent = "adding… (moving a running member waits for its turn to end)";
   try {
     const res = await termPost(`term/${encodeURIComponent(a.team.topic)}/add`, body);
-    a.note.textContent = `${res.moved ? "moved" : "added"} ${res.name}`;
+    a.note.textContent = "";
     f.name.value = ""; f.model.value = ""; f.args.value = "";
+    if (activePopup === "addmember") setPopup(null);
   } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
   a.button.disabled = false;
 }
@@ -2374,6 +2390,8 @@ function renderTerminals(s) {
   if (!team || !s.token || term.topic !== (team && team.topic)) {
     for (const c of term.cards.values()) termClose(c);
     term.cards.clear(); term.add = null; term.topic = team ? team.topic : null;
+    document.getElementById("addbody").replaceChildren();
+    if (activePopup === "addmember") setPopup(null);
   }
   sec.hidden = !team || !s.token;
   if (sec.hidden) return;
@@ -2392,13 +2410,18 @@ function renderTerminals(s) {
     f.act.title = "last activity";
   }
   for (const [k, c] of term.cards) if (!seen.has(k)) { termClose(c); term.cards.delete(k); }
-  if (!term.add) term.add = addCard(team);
+  // Add member is a popup (the header's button): its form is built once per team.
+  if (!term.add) {
+    term.add = addCard(team);
+    document.getElementById("addbody").replaceChildren(term.add.box);
+    setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
+  }
   // Cards move only when the set or the order changes: moving a card's node takes the keyboard
   // focus out of its terminal, so the cards are compared with the wrapper's own children.
   const list = document.getElementById("terminals");
   let wrap = list.firstElementChild;
   if (!wrap) { wrap = el("div", { class: "tcards" }); list.append(wrap); }
-  const want = [...team.members.map(m => term.cards.get(m.name.toLowerCase()).box), term.add.box];
+  const want = team.members.map(m => term.cards.get(m.name.toLowerCase()).box);
   if (want.length !== wrap.children.length || want.some((b, i) => wrap.children[i] !== b))
     wrap.replaceChildren(...want);
 }
