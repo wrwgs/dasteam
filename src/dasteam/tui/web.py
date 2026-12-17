@@ -44,9 +44,10 @@ ACTIVE_JOB_STATES = ("queued", "running")  # a job the job menu changes; the oth
 # decision, which needs no architect's approval.
 OWNER_HIGH_REASON = "the owner's decision on the dashboard"
 JOB_ID_MAX = 200  # characters of a job ID the job menu sends
-# The terminal assets the page loads when its first card opens (xterm.js and its fit add-on).
+# The terminal assets the page loads when its first card opens (xterm.js with its fit and web-links add-ons).
 STATIC = {"xterm.js": "text/javascript; charset=utf-8", "xterm.css": "text/css; charset=utf-8",
-          "addon-fit.js": "text/javascript; charset=utf-8"}
+          "addon-fit.js": "text/javascript; charset=utf-8",
+          "addon-web-links.js": "text/javascript; charset=utf-8"}
 TERM_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/([A-Za-z0-9][A-Za-z0-9_-]*)")
 SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")

@@ -72,7 +72,8 @@ The topic must exist (`msg topic create`), as today: `create` never creates a to
   - `window-size latest` and `aggressive-resize on`: with a browser and a terminal attached at the same time, the window takes the size of the one used last; the other shows the area outside it filled with dots until it is used again;
   - `history-limit 50000`;
   - `status off`: no status line, since a card names its member and a terminal attaches to one session;
-  - the terminal features that a later stage needs for links (`hyperlinks`) and clipboard (`set-clipboard on`).
+  - colours whatever shell started the server: `NO_COLOR` and `FORCE_COLOR` unset and `COLORTERM=truecolor` in the global environment the panes inherit (an agent's tool shell sets `NO_COLOR` and a dumb `TERM`), and 24-bit colour to the clients (`xterm-256color:RGB`);
+  - links (`hyperlinks`) and clipboard (`set-clipboard on`). A card opens a link in a new tab: a URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, passed through by tmux).
 
 ## A member's session
 
@@ -133,7 +134,7 @@ The protocol is WebSocket: binary frames carry terminal bytes, and text frames c
 - **Collapsed card.** The member's name, CLI and model, msg state (listening, silent, down), session state (running, exited with status, no session) and last activity. A collapsed card holds no connection.
 - **Open card.** Opening a card attaches; collapsing or closing it detaches. The member keeps running, and other viewers (another card, a terminal) stay attached.
 - **Path.** The page connects to the dashboard server at `/term/<topic>/<NAME>`, and the dashboard server relays to the host's bridge (`bridge_url`). The page talks to one origin only, whichever host runs the team.
-- **Terminal.** xterm.js with its fit add-on, shipped inside the dasteam package under `tui/static/` and served by the dashboard. It loads only when the first card opens, so the page stays light for those who never open one. The page still uses no external (CDN) assets.
+- **Terminal.** xterm.js with its fit and web-links add-ons, shipped inside the dasteam package under `tui/static/` and served by the dashboard. It loads only when the first card opens, so the page stays light for those who never open one. The page still uses no external (CDN) assets.
 - **Keys.** Keys go only to the focused card. The browser keeps a few shortcuts (Ctrl/Cmd-W, Ctrl-T); the card says so once.
 - **Adding a member.** The section ends with an **Add member** card: name, CLI, role, working directory, model, an optional first prompt (prefilled from the team's template, editable), and extra CLI arguments. Submitting it runs `dasteam managed add` on the team's host through the bridge, with the same checks and outcomes as the command, including moving a member that already runs on that host. Its new card appears once the bridge publishes the session. Errors (name taken, invalid name, directory missing on the host, member running on another host) show in the card. Removing a member stays on the command line, since it ends the member for good.
 - **Lifecycle buttons.** Every card has **Start**, **Stop** and **Restart**. Start and Restart resume the conversation by default; a **fresh** checkbox starts a new one with the first prompt. Stop and Restart ask for confirmation in the card, and only one of them runs at a time per member. The page sends them to the dashboard server (`/term/<topic>/<NAME>/control`, with the page's token and origin checks), and the dashboard server relays them to the bridge.
@@ -189,7 +190,7 @@ The monitor gains one alert: `managed_session_exited`, sent to the team's manage
 | The Stop hook's process id and turn end | `adapters/stop_hook.py`, `platform/process.py` |
 | The bridge and its WebSocket subset | `managed/bridge.py`, `managed/websocket.py`; daemon `managed` in `ctrl.py` |
 | `managed_session_exited` | `daemon/monitor.py` |
-| The relay, the Terminals section, xterm.js 5.5.0 with its fit add-on (MIT, `LICENSE-xterm.txt`) | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
+| The relay, the Terminals section, xterm.js 5.5.0 with its fit and web-links (0.11.0) add-ons (MIT, `LICENSE-xterm.txt`) | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
 
 Details the design left open, as built:
 
