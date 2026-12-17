@@ -12,7 +12,7 @@ from typing import Any
 from ..adapters.base import SUPPORTED_CLIS
 from ..config import DasteamConfig
 from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
-from .team import Managed
+from .team import MOVE_WAIT_S, Managed
 from .tmux import TmuxError
 
 
@@ -35,7 +35,17 @@ def add_parser(sub: Any) -> None:
     pa.add_argument("--cwd", required=True, help="where its CLI runs (absolute, on this host)")
     pa.add_argument("--model")
     pa.add_argument("--prompt", help="this member's first prompt instead of the team's template")
+    pa.add_argument("--wait", type=float, default=MOVE_WAIT_S / 60.0, metavar="MINUTES",
+                    help="moving a running member: how long to wait for it to be between turns (default: %(default)g)")
     pa.add_argument("cli_args", nargs="*", metavar="-- ARGS", help="extra arguments of the CLI, after --")
+    for cmd, what in (("start", "start a member's CLI in its session (resuming its conversation)"),
+                      ("stop", "ask a member's CLI to exit; its session stays"),
+                      ("restart", "stop, then start a member's CLI (resuming its conversation)")):
+        px = ms.add_parser(cmd, help=what)
+        px.add_argument("name")
+        if cmd != "stop":
+            px.add_argument("--fresh", action="store_true", help="a new conversation with the first prompt")
+    ms.add_parser("restore", help="after a host restart: recreate the server and every session, resume each CLI")
     pat = ms.add_parser("attach", help="attach this terminal to a member's session")
     pat.add_argument("name")
     pr = ms.add_parser("remove", help="end a member's session and unregister it")
@@ -82,8 +92,21 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             out, text = team, f"template of {team['topic']} replaced"
         elif cmd == "add":
             m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
-                       args=args.cli_args)
-            out, text = m, f"added {m['name']} ({m['cli']}) in {m['cwd']}: `dasteam managed attach {m['name']}`"
+                       args=args.cli_args, wait_s=max(0.0, args.wait) * 60.0,
+                       say=lambda line: print(line, file=sys.stderr, flush=True))
+            how = "moved" if m["moved"] else "added"
+            out, text = m, f"{how} {m['name']} ({m['cli']}) in {m['cwd']}: `dasteam managed attach {m['name']}`"
+        elif cmd in ("start", "restart"):
+            res = getattr(mg, cmd)(args.name, fresh=args.fresh)
+            out, text = res, f"{res['name']}: started ({'fresh' if args.fresh else 'resuming'})"
+        elif cmd == "stop":
+            res = mg.stop(args.name)
+            out, text = res, f"{res['name']}: {'stopped' if res['stopped'] else res.get('why')}"
+        elif cmd == "restore":
+            res = mg.restore()
+            out = res
+            text = "\n".join([f"{res['topic']}: server {'started' if res['server_started'] else 'running'}"]
+                             + [f"  {m['name']}: {m['action']}" for m in res["members"]])
         elif cmd == "attach":
             argv, env = mg.attach_argv(args.name)
             os.execvpe(argv[0], argv, env)

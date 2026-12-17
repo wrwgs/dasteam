@@ -39,6 +39,8 @@ ALLOWED_RPC_METHODS = frozenset({
     "declare_free",
     "set_session_down",
     "touch_turn",
+    "end_turn",
+    "cli_session",
     "subagent_sessions",
     "route_recipients",
     "agent_states",

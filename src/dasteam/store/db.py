@@ -42,7 +42,7 @@ from ..util import (
 from ..queue.eventlog import QueueEventLog
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 37
+SCHEMA_VERSION = 38
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -322,7 +322,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     down_until      REAL,
     down_at         REAL,
     -- A sub-agent's: the session of its parent that started it.
-    parent_session  TEXT
+    parent_session  TEXT,
+    -- The process of its CLI and when the Stop hook last let a turn of it end (recorded at each
+    -- turn end): `dasteam managed add` moves a running member between turns by them.
+    cli_pid         INTEGER,
+    turn_end_at     REAL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_agent ON sessions(agent, state);
 
@@ -750,7 +754,9 @@ class LocalStore:
         script); version 34 adds nullable `shard_history.key_workload` for tagged attempts;
         version 35 adds nullable `shard_history.work_done` for reported outcomes; version 36
         adds private and mapped v1 peak fields without changing older measurements; version 37
-        adds the `managed_teams` and `managed_members` tables (created by the schema script).
+        adds the `managed_teams` and `managed_members` tables (created by the schema script);
+        version 38 adds `sessions.cli_pid` and `sessions.turn_end_at` (the CLI's process and the
+        last turn end the Stop hook let happen; unknown for older rows).
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -801,6 +807,9 @@ class LocalStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN down_at REAL")
             if "parent_session" not in scols:  # version 19
                 conn.execute("ALTER TABLE sessions ADD COLUMN parent_session TEXT")
+            if "cli_pid" not in scols:  # version 38
+                conn.execute("ALTER TABLE sessions ADD COLUMN cli_pid INTEGER")
+                conn.execute("ALTER TABLE sessions ADD COLUMN turn_end_at REAL")
             if "slot_limit" not in scols:  # version 24
                 conn.execute("ALTER TABLE sessions ADD COLUMN slot_limit INTEGER")
             if "effort" not in scols:  # version 25
@@ -1823,18 +1832,19 @@ class LocalStore:
 
     def touch_turn(
         self, *, session_id: str | None = None, agent: str | None = None, model: str | None = None,
-        transcript: str | None = None, effort: str | None = None,
+        transcript: str | None = None, effort: str | None = None, cli_pid: int | None = None,
     ) -> None:
         """A turn ended: activity now; `model` is the one the session ran it on and `effort` its
-        reasoning effort, `transcript` the path of its CLI's transcript, when known."""
+        reasoning effort, `transcript` the path of its CLI's transcript, `cli_pid` its CLI's
+        process, when known."""
         ts = now_ts()
         with self._tx(write=True) as conn:
             if session_id:
                 conn.execute(
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, model = COALESCE(?, model), "
                     "effort = COALESCE(?, effort), transcript_path = COALESCE(?, transcript_path), "
-                    "wait_deliveries = 0 WHERE session_id = ?",
-                    (ts, ts, model, clean_effort(effort), transcript, session_id),
+                    "cli_pid = COALESCE(?, cli_pid), wait_deliveries = 0 WHERE session_id = ?",
+                    (ts, ts, model, clean_effort(effort), transcript, cli_pid, session_id),
                 )
             elif agent:
                 agent_key, _ = validate_agent(agent)
@@ -1842,6 +1852,27 @@ class LocalStore:
                     "UPDATE sessions SET last_turn_at = ?, heartbeat_at = ?, wait_deliveries = 0 WHERE agent = ? AND state = 'active'",
                     (ts, ts, agent_key),
                 )
+
+    def end_turn(self, *, session_id: str) -> None:
+        """The Stop hook let a turn of the session end (it did not continue it): the member is
+        between turns until its next one starts."""
+        with self._tx(write=True) as conn:
+            conn.execute("UPDATE sessions SET turn_end_at = ? WHERE session_id = ?", (now_ts(), session_id))
+
+    def cli_session(self, *, agent: str, cli: str) -> dict[str, Any] | None:
+        """The newest top-level session of `agent` on CLI `cli`, in any state: the conversation a
+        managed member's CLI resumes (`dasteam managed start`), with its process and host."""
+        agent_key, _ = validate_agent(agent)
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                "SELECT * FROM sessions WHERE agent = ? AND cli = ? AND parent_agent IS NULL "
+                "ORDER BY last_turn_at DESC LIMIT 1", (agent_key, cli),
+            ).fetchone()
+            if row is None:
+                return None
+            d = dict(row)
+            d["topics"] = json.loads(d["topics_json"] or "[]")
+            return d
 
     def route_recipients(self, *, topic: str, agents: list[str], managers: bool = False) -> dict[str, Any]:
         """Who receives mail for `agents` in team `topic` now (`managers`: also the team's managers).

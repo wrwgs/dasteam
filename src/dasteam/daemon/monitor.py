@@ -13,6 +13,7 @@ from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
 from ..levels import format_free, normalize_free
+from ..managed.team import state_name as managed_state_name
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..queue import cache_prune
 from ..store.client import RemoteStore
@@ -706,6 +707,8 @@ class TeamMonitor:
                 detail=f"Low disk space on {self.config.home}: {disk.summary()} (alert below {self.disk_alert_gib:g} GiB).",
             ))
 
+        exited_keys, unknown_teams = self._managed_exits(fired)
+
         # Auto-resolve alerts whose underlying condition has cleared
         for open_a in self.store.list_alerts(open_only=True, limit=200):
             akind = open_a.get("kind")
@@ -728,6 +731,9 @@ class TeamMonitor:
             elif akind == "task_stuck" and open_a.get("dedup_key") not in stuck_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "scratch_orphans" and open_a.get("dedup_key") not in orphan_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif (akind == "managed_session_exited" and open_a.get("dedup_key") not in exited_keys
+                  and open_a.get("topic") not in unknown_teams):
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "host_low_disk":
                 if self.disk_alert_gib == 0 or (disk and disk.free >= self.disk_alert_gib * GIB):
@@ -800,6 +806,37 @@ class TeamMonitor:
         # 6. Remind the managers of alerts nobody has resolved or dismissed.
         self._escalate(ts)
         return fired
+
+    def _managed_exits(self, fired: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+        """Managed teams: alert a team's managers when a member's CLI has exited (its pane shows
+        the exit status) while the member has not retired. The host's published state tells; a
+        team whose host is offline is unknown, and its open alerts stay. Returns the keys of the
+        exits now and the unknown teams."""
+        keys: set[str] = set()
+        unknown: set[str] = set()
+        for team in self.store.list_managed_teams():
+            name = managed_state_name(team["host"])
+            state = next((r for r in self.store.current_services(prefix=name) if r.get("name") == name), None)
+            if state is None:
+                unknown.add(team["topic"])
+                continue
+            sessions = {str(k).lower(): v for k, v in (state.get("sessions") or {}).items()}
+            for m in self.store.list_managed_members(topic=team["topic"]):
+                pane = sessions.get(m["name"].lower())
+                if not pane or pane.get("running"):
+                    continue
+                live = self.store.get_session(agent=m["name"])
+                if live is None or team["topic"] not in (live.get("topics") or []):
+                    continue  # retired (or never joined): an ended CLI is expected
+                key = f"managed_session_exited:{team['topic']}:{m['name'].lower()}"
+                keys.add(key)
+                fired.append(self._emit_alert(
+                    kind="managed_session_exited", dedup_key=key, teams=[team["topic"]], agent=m["name"].lower(),
+                    detail=(f"{m['name']}'s CLI ({m['cli']}) in managed team {team['topic']} on {team['host']} exited "
+                            f"(status {pane.get('exit_status')}) while {m['name']} has not retired: Start on its card, "
+                            f"or `dasteam managed start {m['name']}` on {team['host']}, resumes it"),
+                ))
+        return keys, unknown
 
     def _prune_caches(self) -> list[dict[str, Any]]:
         """Start a pruning run of the Lake caches when one is due, and act on the results of one

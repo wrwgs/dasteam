@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .base import MODEL_NAME_RE
+from ..platform.process import cli_process
 from .grok import session_model as grok_session_model
 from .transcript import search_back
 from ..config import DasteamConfig
@@ -257,12 +258,22 @@ def evaluate_stop_hook(
     transcript = payload.get("transcript_path")
     readable = cli in ("claude", "codex") and isinstance(transcript, str) and bool(transcript)
     # Its transcript tells the monitor when the session stops on a failure (`session_outage`).
-    store.touch_turn(session_id=sid, model=model, effort=effort, transcript=transcript if readable else None)
+    store.touch_turn(session_id=sid, model=model, effort=effort, transcript=transcript if readable else None,
+                     cli_pid=cli_process())
     if readable:
         models = subagent_models(store, cli, sess["agent_disp"], sid, transcript)
         if models:
             store.set_session_models(models={k: m for k, (m, _) in models.items()},
                                      efforts={k: e for k, (_, e) in models.items() if e})
+    resp = _gate(store, cli, sess, sid, topics, is_continuation)
+    if resp is None:  # the turn ends here: the member is between turns (`dasteam managed add` moves it then)
+        store.end_turn(session_id=sid)
+    return resp
+
+
+def _gate(store: Any, cli: str, sess: dict[str, Any], sid: str, topics: list[str],
+          is_continuation: bool) -> dict[str, Any] | None:
+    """Whether a root member's turn may end: None, or the block JSON that continues it."""
     # The member's own status, stale while it kept working: named once per stop (not on a
     # continuation) in a notice given for another reason. Alone it forces no turn: that turn
     # would cost a full-context request for a status, which `msg wait --status` sets anyway.

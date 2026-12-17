@@ -7,6 +7,9 @@ import io
 import json
 import os
 import shutil
+import signal
+import socket
+import subprocess
 import tempfile
 import time
 import unittest
@@ -16,9 +19,11 @@ from typing import Any
 from unittest import mock
 
 from dasteam.adapters.launch import adapter
+from dasteam.adapters.stop_hook import evaluate_stop_hook
+from dasteam.daemon.monitor import TeamMonitor
 from dasteam.cli import run_cli
 from dasteam.config import load_config
-from dasteam.managed.team import DEFAULT_PROMPT, MANAGED_ENV, Managed, fill_prompt, join_refusal
+from dasteam.managed.team import DEFAULT_PROMPT, MANAGED_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name
 from dasteam.managed.tmux import Tmux
 from dasteam.store.db import LocalStore
 from dasteam.util import Conflict, NotFound, UsageError
@@ -67,7 +72,8 @@ class Home:
         self.tmux = Tmux(env=env)
 
     def managed(self, host: str = "h1", env: dict[str, str] | None = None) -> Managed:
-        return Managed(self.store, self.config, tmux=self.tmux, host=host, env=env or self.env)
+        return Managed(self.store, self.config, tmux=self.tmux, host=host, env=env or self.env, grace_s=5.0,
+                       poll_s=0.05)
 
     def wait_file(self, path: Path, timeout: float = 15.0) -> str:
         deadline = time.monotonic() + timeout
@@ -230,6 +236,161 @@ class TestManagedTmux(unittest.TestCase):
         rc, out = run("managed", "destroy")
         self.assertEqual(rc, 64)
         self.assertIn("still run: Hermes", out)
+
+
+@unittest.skipUnless(HAS_TMUX, "needs tmux")
+class TestLifecycle(unittest.TestCase):
+    """start, stop, restart and restore, resuming by default; moving a running member."""
+
+    def setUp(self) -> None:
+        self.h = Home()
+        self.addCleanup(self.h.close)
+        self.h.store.create_topic("alpha")
+        self.mg = self.h.managed()
+        self.mg.create("alpha")
+        self.argv = self.h.out / "claude-Hermes.argv"
+
+    def add(self, **kw: Any) -> dict[str, Any]:
+        return self.mg.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work), **kw)
+
+    def next_argv(self) -> list[str]:
+        return self.h.wait_file(self.argv).splitlines()
+
+    def pane(self) -> Any:
+        return self.h.tmux.panes()["Hermes"]
+
+    def test_stop_start_restart_restore_resume(self) -> None:
+        self.add()
+        self.assertIn("Join alpha as Hermes", self.next_argv()[0])
+        # Its CLI joins and the Stop hook records its conversation.
+        self.h.store.join_session(session_id="CONV-1", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname())
+        self.argv.unlink()
+        self.assertEqual(self.mg.stop("hermes"), {"name": "Hermes", "stopped": True})
+        self.assertTrue(self.pane().dead)
+        self.assertEqual(self.pane().status, 0)  # the fake exits 0 on its exit signal
+        self.assertEqual(self.mg.stop("Hermes")["why"], "not running")
+        self.mg.start("Hermes")
+        self.assertEqual(self.next_argv(), ["--resume", "CONV-1"])
+        with self.assertRaisesRegex(UsageError, "Hermes is running"):
+            self.mg.start("Hermes")
+        self.argv.unlink()
+        self.mg.restart("Hermes", fresh=True)
+        self.assertIn("Join alpha as Hermes", self.next_argv()[0])
+        # A conversation of another host does not resume here.
+        self.h.store.join_session(session_id="CONV-2", agent="Hermes", topics=["alpha"], cli="claude", host="elsewhere")
+        self.h.store.touch_turn(session_id="CONV-2")
+        self.argv.unlink()
+        self.mg.restart("Hermes")
+        self.assertIn("Join alpha as Hermes", self.next_argv()[0])
+        # The server ends (a host restart): restore recreates it and resumes each member.
+        self.h.store.join_session(session_id="CONV-3", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname())
+        self.h.tmux.kill_server()
+        self.argv.unlink()
+        res = self.mg.restore()
+        self.assertTrue(res["server_started"])
+        self.assertEqual(res["members"], [{"name": "Hermes", "action": "created"}])
+        self.assertEqual(self.next_argv(), ["--resume", "CONV-3"])
+        self.assertEqual(self.mg.restore()["members"], [{"name": "Hermes", "action": "running"}])
+
+    def running_member(self, *, host: str | None = None, cli: str = "claude") -> int:
+        """Hermes, running outside any session: a CLI process, its session and its listener."""
+        # Not a child of this process (a CLI started elsewhere), so nothing here has to reap it.
+        out = subprocess.run(["sh", "-c", "(trap 'exit 0' HUP; while :; do sleep 0.1; done) >/dev/null 2>&1 & echo $!"],
+                             capture_output=True, text=True, check=True).stdout
+        pid = int(out.strip())
+        self.addCleanup(lambda: pid_alive(pid) and os.kill(pid, signal.SIGKILL))
+        self.h.store.join_session(session_id="RUN-1", agent="Hermes", topics=["alpha"], cli=cli,
+                                  host=host or socket.gethostname())
+        self.h.store.touch_turn(session_id="RUN-1", cli_pid=pid)
+        return pid
+
+    def test_moving_a_running_member_resumes_it_in_its_session(self) -> None:
+        proc = self.running_member()
+        self.h.store.register_listener(listener_id="L1", agent="Hermes", topics=["alpha"], session_id="RUN-1",
+                                       pid=os.getpid())
+        self.h.store.end_turn(session_id="RUN-1")  # between turns, its listener armed before
+        said: list[str] = []
+        m = self.add(wait_s=5.0, say=said.append)
+        self.assertTrue(m["moved"])
+        self.assertFalse(pid_alive(proc))  # ended by its exit signal
+        self.assertEqual(self.next_argv(), ["--resume", "RUN-1"])
+        self.assertIn("ending its running CLI", " ".join(said))
+
+    def test_moving_waits_for_the_turn_to_end_and_gives_up(self) -> None:
+        proc = self.running_member()
+        self.h.store.end_turn(session_id="RUN-1")
+        # A listener armed after the last turn end belongs to a turn in progress.
+        time.sleep(0.01)
+        self.h.store.register_listener(listener_id="L2", agent="Hermes", topics=["alpha"], session_id="RUN-1",
+                                       pid=os.getpid())
+        with self.assertRaisesRegex(UsageError, r"did not come between turns .* its status: \(none\)"):
+            self.add(wait_s=0.3)
+        self.assertTrue(pid_alive(proc))
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.h.tmux.panes())
+
+    def test_moving_is_refused_from_another_host_or_cli(self) -> None:
+        self.running_member(host="elsewhere")
+        with self.assertRaisesRegex(UsageError, "Hermes runs on elsewhere: a conversation does not move between hosts"):
+            self.add()
+        self.h.store.join_session(session_id="RUN-2", agent="Hermes", topics=["alpha"], cli="codex",
+                                  host=socket.gethostname())
+        self.h.store.touch_turn(session_id="RUN-2", cli_pid=1)
+        with self.assertRaisesRegex(UsageError, "Hermes runs on codex, not claude"):
+            self.add()
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+
+
+class TestStopHookAndMonitor(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = load_config(home=Path(self.tmp.name), allow_unsafe_fs=True)
+        self.store = LocalStore(self.cfg)
+        self.addCleanup(self.store.close)
+        self.store.create_topic("alpha")
+        self.store.join_session(session_id="p", agent="Priam", topics=["alpha"], role="manager", status="managing")
+        self.store.join_session(session_id="h", agent="Hermes", topics=["alpha"], cli="claude", status="coding")
+        self.store.declare_free(agent="Hermes", free=0, session_id="h")
+
+    def test_stop_hook_records_the_turn_end_it_lets_happen(self) -> None:
+        # No listener: the hook continues the turn, which has not ended.
+        self.assertIsNotNone(evaluate_stop_hook("claude", {"session_id": "h"}, self.cfg))
+        self.assertIsNone(self.store.get_session(session_id="h")["turn_end_at"])
+        self.store.register_listener(listener_id="l", agent="Hermes", topics=["alpha"], session_id="h", pid=os.getpid())
+        with mock.patch("dasteam.adapters.stop_hook.cli_process", return_value=4242):
+            self.assertIsNone(evaluate_stop_hook("claude", {"session_id": "h"}, self.cfg))
+        sess = self.store.get_session(session_id="h")
+        self.assertIsNotNone(sess["turn_end_at"])
+        self.assertEqual(sess["cli_pid"], 4242)
+
+    def test_monitor_alerts_managers_on_an_exited_session(self) -> None:
+        self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
+        self.store.add_managed_member(topic="alpha", name="Hermes", cli="claude", role="developer", cwd="/w")
+        self.store.add_managed_member(topic="alpha", name="Ares", cli="claude", role="developer", cwd="/w")
+
+        def publish(running: bool) -> None:
+            pane = {"running": running, "exit_status": None if running else 1}
+            self.store.report_service(name=state_name("h1"), fresh_s=30,
+                                      data={"host": "h1", "server": True, "sessions": {"Hermes": pane, "Ares": pane}})
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_"))}
+        with mock.patch.dict(os.environ, env, clear=True):
+            mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9, member_idle_s=0,
+                              task_stuck_s=0, stall_s=0, subagent_idle_s=0, github=None)
+            publish(False)
+            mon.check_once()
+            alerts = [a for a in self.store.list_alerts() if a["kind"] == "managed_session_exited"]
+            # Ares never joined (or retired): its ended CLI is expected.
+            self.assertEqual([a["agent"] for a in alerts], ["hermes"])
+            self.assertIn("exited (status 1)", alerts[0]["detail"])
+            mail = self.store.check_inbox(agent="Priam", topics=["alpha"], mode="manager")
+            self.assertTrue(any("managed_session_exited" in (m.get("subject") or "") for m in mail["messages"]))
+            publish(True)
+            mon.check_once()
+            self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "managed_session_exited"], [])
 
 
 if __name__ == "__main__":
