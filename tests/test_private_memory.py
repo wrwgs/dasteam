@@ -473,6 +473,83 @@ class PrivateProfile(unittest.TestCase):
         self.assertIsNone(shadow["bound_gib"])
         self.assertIsNone(shadow["mapped_gib"])
 
+    def test_appended_rows_fold_without_rebuilding_the_private_windows(self) -> None:
+        rows = _stamp(_prior() + self._adjusted())
+        cfg = QueueConfig(private_memory_admission=True)
+        hist = History(list(rows), cfg)
+        spec = _spec(None)
+        self.assertEqual(hist.shard_private_profile(spec), History(list(rows), cfg).shard_private_profile(spec))
+        windows = hist._private_exact_peaks
+        extra = _row("k|child", "k|f", anon=4.0, private=1.0, mapped=3.0, source="rss_adjusted")
+        extra["recorded_at"] = rows[-1]["recorded_at"] + 1.0
+        extra["typ_gib"] = 1.0
+        self.assertTrue(hist.advance([extra], 0.0))
+        fresh = History(rows + [extra], cfg)
+        self.assertEqual(hist.shard_private_profile(spec), fresh.shard_private_profile(spec))
+        self.assertIs(hist._private_exact_peaks, windows)
+        self.assertEqual(hist._private_folded, len(hist.rows))
+
+    def test_a_dropped_front_rebuilds_the_private_typicals(self) -> None:
+        rows = _stamp(_prior() + self._adjusted())
+        cfg = QueueConfig(private_memory_admission=True)
+        hist = History(list(rows), cfg)
+        spec = _spec(None)
+        hist.shard_private_profile(spec)
+        windows = hist._private_exact_peaks
+        cutoff = rows[10]["recorded_at"]
+        self.assertTrue(hist.advance([], cutoff))
+        fresh = History(rows[10:], cfg)
+        self.assertEqual(hist.shard_private_profile(spec), fresh.shard_private_profile(spec))
+        self.assertEqual(hist._private_spread("k|child", "k|f"), fresh._private_spread("k|child", "k|f"))
+        self.assertIsNot(hist._private_exact_peaks, windows)
+
+    def test_a_drop_without_a_private_sample_keeps_the_windows(self) -> None:
+        plain = [
+            _row(f"old|{i}", "old|f", anon=1.0, private=None, mapped=None, source=None)
+            for i in range(12)
+        ]
+        plain.append(_row("old|c", "old|f", anon=1.0, private=2.0, mapped=None, source="rss_conservative"))
+        rows = _stamp(plain + _prior() + self._adjusted())
+        cfg = QueueConfig(private_memory_admission=True)
+        hist = History(list(rows), cfg)
+        spec = _spec(None)
+        hist.shard_private_profile(spec)
+        view = hist.workload_view()
+        view.private_admission_profile(spec)
+        windows = hist._private_exact_peaks
+        view_windows = view._private_exact_peaks
+        cutoff = rows[len(plain)]["recorded_at"]
+        self.assertTrue(hist.advance([], cutoff))
+        kept = rows[len(plain):]
+        fresh = History(kept, cfg)
+        self.assertEqual(hist.shard_private_profile(spec), fresh.shard_private_profile(spec))
+        self.assertEqual(hist._private_spread("k|child", "k|f"), fresh._private_spread("k|child", "k|f"))
+        self.assertIs(hist._private_exact_peaks, windows)
+        self.assertFalse(hist._private_dirty)
+        self.assertIs(view._private_exact_peaks, view_windows)
+        self.assertEqual(
+            view.private_admission_profile(spec),
+            History(kept, QueueConfig(workload_identity=True)).private_admission_profile(spec))
+
+    def test_workload_view_keeps_its_private_spread(self) -> None:
+        rows = _stamp(_prior() + self._adjusted())
+        hist = History(list(rows), QueueConfig())
+        first = hist.workload_view()
+        second = hist.workload_view()
+        self.assertIs(first, second)
+        self.assertIsNot(first.private_spread, hist.private_spread)
+        spec = _spec(None)
+        self.assertEqual(first.private_admission_profile(spec), hist.private_admission_profile(spec))
+        extra = _row("k|child", "k|f", anon=4.0, private=1.0, mapped=3.0, source="rss_adjusted")
+        extra["recorded_at"] = rows[-1]["recorded_at"] + 1.0
+        extra["typ_gib"] = 1.0
+        self.assertTrue(hist.advance([extra], 0.0))
+        kept = hist.workload_view()
+        self.assertIs(kept, first)
+        self.assertEqual(
+            kept.private_admission_profile(spec),
+            History(rows + [extra], QueueConfig(workload_identity=True)).private_admission_profile(spec))
+
 
 class PrivateAdmission(unittest.TestCase):
     def _plan(self, jobs: list[dict], hist: History, *, room: float,

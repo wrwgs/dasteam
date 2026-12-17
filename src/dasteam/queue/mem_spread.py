@@ -397,6 +397,12 @@ class MemSpread:
         for k in key_family:
             self._fam.pop(k, None)
 
+    def clear(self) -> None:
+        """Drop every cached fit. The next lookup builds it again."""
+        self._cmd.clear()
+        self._fam.clear()
+        self._global = None
+
     def global_fit(self, rows: Sequence[Row], valid: Callable[[Row], bool]) -> tuple[tuple[Any, ...], Fit | None]:
         """(version, fit) of all runs: of the last `W_ALL` scored runs recorded up to the last
         multiple of `GLOBAL_EVERY` among the store's ids, so it is made again once per

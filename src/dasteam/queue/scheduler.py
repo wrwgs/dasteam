@@ -167,7 +167,8 @@ class History:
         self.rows = list(rows or [])
         self.cfg = cfg if cfg is not None else QueueConfig()
         self.spread = MemSpread(self.cfg.mem_exceed_target)
-        self._private_typ: dict[int, float | None] | None = None
+        self._identity_views: dict[tuple[str, ...], History] = {}
+        self._reset_private_windows()
         self.private_spread = MemSpread(
             self.cfg.mem_exceed_target, peak="private_peak_v1_gib",
             typical=self._planned_private_typical)
@@ -186,18 +187,26 @@ class History:
         return (row["key_exact"], workload) if workload else (row["key_exact"],)
 
     def workload_view(self) -> History:
-        """Share the current rows and fits while selecting workload memory keys for comparisons."""
+        """Share the current rows and fits while selecting workload memory keys for comparisons.
+
+        One view per identity selection, kept across ticks. Its private windows follow the
+        shared rows; they are not the production history's, because the identity changes
+        which key a row is filed under."""
         if self.cfg.workload_identity:
             return self
+        key = tuple(self.cfg.workload_identity_profiles)
+        view = self._identity_views.get(key)
+        if view is not None:
+            return view
         view = copy.copy(self)
         view.cfg = copy.copy(self.cfg)
         view.cfg.workload_identity = True
-        # The private spread's scores depend on the identity this cfg selects, so the view
-        # does not share that fit cache. The combined spread does not, and stays shared.
-        view._private_typ = None
+        view._identity_views = {}
+        view._reset_private_windows()
         view.private_spread = MemSpread(
             view.cfg.mem_exceed_target, peak="private_peak_v1_gib",
             typical=view._planned_private_typical)
+        self._identity_views[key] = view
         return view
 
     def memory_key(self, spec: dict[str, Any]) -> str:
@@ -229,10 +238,11 @@ class History:
         drop = 0
         while drop < len(self.rows) and self.rows[drop]["recorded_at"] < cutoff:
             drop += 1
+        dropped_rows = self.rows[:drop] if drop else []
         if drop:
             gone_exact: dict[str, int] = {}
             gone_family: dict[str, int] = {}
-            for r in self.rows[:drop]:
+            for r in dropped_rows:
                 for key in self._exact_keys(r):
                     gone_exact[key] = gone_exact.get(key, 0) + 1
                 gone_family[r["key_family"]] = gone_family.get(r["key_family"], 0) + 1
@@ -248,19 +258,21 @@ class History:
             self.spread.forget(gone_keys, dropped_families)
             self.private_spread.forget(gone_keys, dropped_families)
             self._has_adjusted = None
-            self._private_typ = None
             for k in gone_keys:
                 self._peaks.pop(k, None)
+        appended: list[dict[str, Any]] = []
         for r in new_rows:
             if r["recorded_at"] < cutoff:
                 continue
             self.rows.append(r)
+            appended.append(r)
             for key in self._exact_keys(r):
                 self._by_exact.setdefault(key, []).append(r)
             self._by_family.setdefault(r["key_family"], []).append(r)
         if new_rows:
             self._has_adjusted = None
-            self._private_typ = None
+        if dropped_rows or appended:
+            self._advance_private(dropped_rows, appended)
         return True
 
     def inputs_version(self, key_exact: str, key_family: str) -> tuple[Any, ...]:
@@ -487,22 +499,32 @@ class History:
             return False
         return True
 
-    def _reconstruct_private_typicals(self) -> dict[int, float | None]:
-        """The private typical admission would have planned for each row, from earlier rows only.
+    def _reset_private_windows(self) -> None:
+        """Empty the private-typical windows. The next lookup rebuilds them from `rows`."""
+        self._private_exact_peaks: dict[str, deque[float]] = {}
+        self._private_exact_mapped: dict[str, bool] = {}
+        self._private_fam_peaks: dict[str, deque[float]] = {}
+        self._private_fam_mapped: dict[str, bool] = {}
+        self._private_typ: dict[int, float | None] = {}
+        self._private_anchor: int | None = None
+        self._private_folded = 0
+        self._private_dirty = False
+
+    def _fold_private_rows(self, rows: list[dict[str, Any]]) -> None:
+        """Fold `rows` into the private windows, in order, each scored from the rows before it.
 
         The same rule as `shard_private_profile`: the memory key's own last 20 non-censored
         private peaks when that key already has an adjusted mapped figure, else the family's
         when it has one and at least three such peaks, else none (the row is not scored).
         The median is floored at 0.25 GiB and rounded to 3 decimals, as the planned typical is.
-        The windows are the rows `_by_exact` and `_by_family` hold, so a row filed under both
-        an exact key and a workload key updates both. `typ_gib` is left alone: it is the
-        combined reservation's planned typical."""
-        exact_peaks: dict[str, deque[float]] = {}
-        exact_mapped: dict[str, bool] = {}
-        fam_peaks: dict[str, deque[float]] = {}
-        fam_mapped: dict[str, bool] = {}
-        out: dict[int, float | None] = {}
-        for r in self.rows:
+        A row filed under both an exact key and a workload key updates both. `typ_gib` is
+        left alone: it is the combined reservation's planned typical."""
+        exact_peaks = self._private_exact_peaks
+        exact_mapped = self._private_exact_mapped
+        fam_peaks = self._private_fam_peaks
+        fam_mapped = self._private_fam_mapped
+        out = self._private_typ
+        for r in rows:
             key = self.memory_key(r)
             fam = r["key_family"]
             ep = exact_peaks.get(key)
@@ -515,10 +537,7 @@ class History:
                 else:
                     typical = None
             out[id(r)] = typical
-            if not self._valid_memory_sample(r):
-                continue
-            peak = None if self._censored(r) else self._private_peak(r)
-            mapped = self._adjusted_mapped(r) is not None
+            peak, mapped = self._private_contribution(r)
             if peak is None and not mapped:
                 continue
             for k in self._exact_keys(r):
@@ -530,15 +549,72 @@ class History:
                 fam_peaks.setdefault(fam, deque(maxlen=20)).append(peak)
             if mapped:
                 fam_mapped[fam] = True
-        return out
+
+    def _rebuild_private_typicals(self) -> None:
+        """Rebuild the private windows from every current row."""
+        self._private_exact_peaks = {}
+        self._private_exact_mapped = {}
+        self._private_fam_peaks = {}
+        self._private_fam_mapped = {}
+        self._private_typ = {}
+        self._fold_private_rows(self.rows)
+        self._private_anchor = id(self.rows[0]) if self.rows else None
+        self._private_folded = len(self.rows)
+        self._private_dirty = False
+        self.private_spread.clear()
+
+    def _private_contribution(self, r: dict[str, Any]) -> tuple[float | None, bool]:
+        """The peak and adjusted-mapped bit this row adds to a private window.
+
+        A row that is not a valid sample, a censored peak, and a source other than
+        adjusted or sampled-only add nothing. Dropping such a row leaves every later
+        typical as a history of the rows still held would plan it."""
+        if not self._valid_memory_sample(r):
+            return None, False
+        peak = None if self._censored(r) else self._private_peak(r)
+        return peak, self._adjusted_mapped(r) is not None
+
+    def _advance_private(self, dropped: list[dict[str, Any]], appended: list[dict[str, Any]]) -> None:
+        """Fold `appended` and release `dropped` on this history and on each kept identity view.
+
+        A dropped row that added a private peak or an adjusted mapped figure was in the
+        prior of later rows, so the next lookup rebuilds. Any other drop leaves the windows."""
+        self._advance_private_self(dropped, appended)
+        for view in self._identity_views.values():
+            view._advance_private_self(dropped, appended)
+
+    def _advance_private_self(self, dropped: list[dict[str, Any]], appended: list[dict[str, Any]]) -> None:
+        if self._private_anchor is None:
+            return
+        expected = len(self.rows) - len(appended) + len(dropped)
+        contributed = any(self._private_contribution(r) != (None, False) for r in dropped)
+        if contributed or self._private_folded != expected:
+            # A contributing row was in the prior of later rows. Their typicals are not
+            # the ones a history of the rows still held would plan, so the windows are rebuilt.
+            self._private_dirty = True
+            return
+        for r in dropped:
+            self._private_typ.pop(id(r), None)
+        if appended:
+            self._fold_private_rows(appended)
+        self._private_folded = len(self.rows)
+        self._private_anchor = id(self.rows[0]) if self.rows else None
+
+    def _sync_private_typicals(self) -> None:
+        """Rebuild when a drop invalidated the windows. An append was folded in `advance`."""
+        rows = self.rows
+        if (self._private_dirty or self._private_anchor is None
+                or self._private_folded != len(rows)
+                or (rows and self._private_anchor != id(rows[0]))):
+            self._rebuild_private_typicals()
 
     def _planned_private_typical(self, row: dict[str, Any]) -> float | None:
         """The private typical reconstructed for `row` (`MemSpread`'s score baseline).
 
-        Built once per history change (`advance` clears it). A row with no prior typical
-        returns None and is not scored."""
-        if self._private_typ is None:
-            self._private_typ = self._reconstruct_private_typicals()
+        New rows are folded when they are appended. A drop of a row that added a private
+        peak or an adjusted mapped figure rebuilds on the next lookup; a drop of any other
+        row leaves the windows. A row with no prior typical returns None and is not scored."""
+        self._sync_private_typicals()
         return self._private_typ.get(id(row))
 
     def _private_spread(self, key_exact: str, key_family: str) -> Fit | None:
