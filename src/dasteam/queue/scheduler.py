@@ -483,12 +483,13 @@ class History:
         """Drop the cached adjusted-figure flag on this history and on each workload view.
 
         The flag is a bool. A view is a shallow copy, so it keeps whatever value it had
-        when the parent advances unless this clears it too. `_peaks` and `_checkout_cache`
-        are the parent's dicts; the copy does not own them."""
+        when the parent advances unless this clears it too. The view's private fits stay:
+        a fit is rebuilt when the version of the runs it was made from changes, and a fit
+        whose runs did not change is left. `_peaks` and `_checkout_cache` are the parent's
+        dicts; the copy does not own them."""
         self._has_adjusted = None
         for view in self._identity_views.values():
             view._has_adjusted = None
-            view.private_spread.clear()
 
     def _history_has_adjusted(self) -> bool:
         """Whether this history holds an `rss_adjusted` mapped figure.

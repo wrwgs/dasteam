@@ -550,6 +550,28 @@ class PrivateProfile(unittest.TestCase):
             kept.private_admission_profile(spec),
             History(rows + [extra], QueueConfig(workload_identity=True)).private_admission_profile(spec))
 
+    def test_a_kept_view_does_not_drop_a_fit_whose_version_stands(self) -> None:
+        """An advance inside one global-fit bucket leaves that cached fit in place.
+
+        The adjusted-figure flag is cleared on the view. The fit is not: its version
+        still names the same runs, and dropping it would refit on the next lookup."""
+        rows = _stamp(_prior() + self._adjusted(n=15))
+        for i, row in enumerate(rows):
+            row["id"] = i + 1
+        hist = History(list(rows), QueueConfig())
+        view = hist.workload_view()
+        view.private_admission_profile(_spec(None))
+        kept = view.private_spread._global
+        self.assertIsNotNone(kept)
+        extra = _row("k|sib", "k|f", anon=4.0, private=8.0, mapped=1.5, source="rss_adjusted")
+        extra["id"] = rows[-1]["id"] + 1
+        extra["recorded_at"] = rows[-1]["recorded_at"] + 1.0
+        extra["typ_gib"] = 8.0
+        self.assertEqual(extra["id"] // 200, rows[-1]["id"] // 200)
+        self.assertTrue(hist.advance([extra], 0.0))
+        self.assertIsNone(view._has_adjusted)
+        self.assertIs(view.private_spread._global, kept)
+
     def test_a_kept_workload_view_matches_a_fresh_one_after_advance(self) -> None:
         """A view kept across ticks matches one built from the rows after the advance.
 
