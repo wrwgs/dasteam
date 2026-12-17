@@ -396,6 +396,8 @@ class QueueWorker:
             "cores": int(spec.get("cores", 1)),
             "nice": int(spec.get("nice", 12)),
             "timeout_s": spec.get("timeout_s"),
+            "tree_prepare_timeout_s": spec.get("tree_prepare_timeout_s", 600.0),
+            "tree_max_files": spec.get("tree_max_files", 60000),
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
             "cap_gib": cap_gib,
             "shared_io": shared_io,
@@ -603,6 +605,7 @@ class QueueWorker:
                     Path(entry["claim_path"]),
                     Path(entry["receipt_path"]),
                     Path(entry["wreceipt_path"]),
+                    Path(str(entry["receipt_path"]) + ".tree-prep"),
                 ])
                 self._cpu_prev.pop(tok, None)
                 self._cpu_ema.pop(tok, None)
@@ -659,6 +662,7 @@ class QueueWorker:
                     claim_p,
                     receipt_p,
                     Path(entry["wreceipt_path"]),
+                    Path(str(receipt_p) + ".tree-prep"),
                 ]
                 self._done_tokens.add(tok)
                 self._units.pop(tok, None)
@@ -913,6 +917,7 @@ class QueueWorker:
             state["nfs"] = nfs
         if self.host_trees is not None:
             state["host_trees"] = str(self.host_trees)
+            state["tree_file_limit"] = True
             state["trees"] = self._tree_snapshots()
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}

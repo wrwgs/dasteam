@@ -274,14 +274,17 @@ class MirrorStore:
             return {}  # its objects may be gone with it
         return _index_files(idx)
 
-    def _snapshot(self, src: str, sdir: Path, exclude: frozenset[str] = frozenset()) -> tuple[Path, dict[str, Any]]:
+    def _snapshot(self, src: str, sdir: Path, exclude: frozenset[str] = frozenset(),
+                  *, max_files: int | None = None) -> tuple[Path, dict[str, Any]]:
         """Validate `src` (without the names in `exclude`) against its last snapshot, store new
         contents, publish its tree; returns the tree and its listing."""
         old = self._load_index(sdir, src)
         dirs: list[str] = []
         files: list[str] = []
         links: dict[str, str] = {}
-        self._walk(src, "", dirs, files, links, exclude)
+        self._walk(src, "", dirs, files, links, exclude, max_files=max_files)
+        dirs.sort()
+        files.sort()
         with ThreadPoolExecutor(max_workers=OPEN_THREADS) as pool:
             got = list(pool.map(lambda rel: self._ingest(src, rel, old.get(rel)), files))
         entries = {rel: e for rel, e in zip(files, got) if e is not None}
@@ -300,11 +303,11 @@ class MirrorStore:
         return tree, listing
 
     def _walk(self, src: str, rel: str, dirs: list[str], files: list[str], links: dict[str, str],
-              exclude: frozenset[str] = frozenset()) -> None:
+              exclude: frozenset[str] = frozenset(), *, max_files: int | None = None) -> None:
         """List `src/rel` recursively (each directory opened, so its listing is revalidated),
         leaving out every entry whose name is in `exclude`."""
         with os.scandir(os.path.join(src, rel) if rel else src) as it:
-            for ent in sorted(it, key=lambda e: e.name):
+            for ent in it:
                 if ent.name in exclude:
                     continue
                 r = f"{rel}/{ent.name}" if rel else ent.name
@@ -317,9 +320,11 @@ class MirrorStore:
                     links[r] = target
                 elif ent.is_dir(follow_symlinks=False):
                     dirs.append(r)
-                    self._walk(src, r, dirs, files, links, exclude)
+                    self._walk(src, r, dirs, files, links, exclude, max_files=max_files)
                 elif ent.is_file(follow_symlinks=False):
                     files.append(r)
+                    if max_files is not None and len(files) > max_files:
+                        raise MirrorError(f"host tree exceeds file limit {max_files}: found {len(files)} regular files")
 
     def _ingest(self, src: str, rel: str, prev: list[Any] | None) -> list[Any] | None:
         """[dev, ino, size, mtime_ns, object] of a source file, its content stored when its
@@ -446,9 +451,10 @@ class MirrorStore:
 
     # ---- writable trees ----
 
-    def sync_tree(self, workspace: str | Path, dest: str | Path, exclude: frozenset[str] = TREE_EXCLUDE) -> str:
+    def sync_tree(self, workspace: str | Path, dest: str | Path, exclude: frozenset[str] = TREE_EXCLUDE,
+                  *, max_files: int | None = None) -> tuple[str, int]:
         """Materialize a snapshot of `workspace` (without `exclude`) as the writable tree `dest`,
-        which must not exist; returns the snapshot id (module docstring, Writable trees)."""
+        which must not exist; returns the snapshot id and regular-file count."""
         src = os.path.realpath(workspace)
         if not os.path.isdir(src):
             raise MirrorError(f"workspace {workspace} is not a directory")
@@ -460,10 +466,10 @@ class MirrorStore:
             sdir = self.srcs / _hash(json.dumps([src, sorted(exclude)]))
             sdir.mkdir(parents=True, exist_ok=True)
             with self._flock(sdir / "lock", fcntl.LOCK_EX):
-                tree, listing = self._snapshot(src, sdir, exclude)
+                tree, listing = self._snapshot(src, sdir, exclude, max_files=max_files)
             os.utime(tree)
             self._materialize(listing, dest_p)
-        return tree.name
+        return tree.name, len(listing["files"])
 
     def _materialize(self, listing: dict[str, Any], dest: Path) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -639,7 +645,8 @@ def tree_record(dest: str | Path) -> dict[str, Any] | None:
     return rec if isinstance(rec, dict) else None
 
 
-def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, job: str | None = None) -> dict[str, Any]:
+def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, job: str | None = None,
+                max_files: int | None = None) -> dict[str, Any]:
     """The writable tree `dest` of `workspace`: synced from the store under `root` by the first
     caller, reused by later ones (module docstring, Writable trees). Returns its record with
     `reused`: whether it existed."""
@@ -651,12 +658,22 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
         fcntl.flock(fd, fcntl.LOCK_EX)
         rec = tree_record(dest_p)
         if rec is not None and rec.get("source") == src and dest_p.is_dir():
+            if "file_count" not in rec:
+                # Markers written by older workers have no count. Exclude generated trees just
+                # as the source snapshot does, and retain the result for subsequent shards.
+                count = 0
+                for _, dirs, files in os.walk(dest_p, followlinks=False):
+                    dirs[:] = [d for d in dirs if d not in TREE_EXCLUDE]
+                    count += sum(1 for f in files if f not in TREE_EXCLUDE)
+                rec["file_count"] = count
+                atomic_write_text(dest_p.parent / f"{dest_p.name}.json", json.dumps(rec))
             return {**rec, "reused": True}
         if os.path.lexists(dest_p):
             _remove_tree(dest_p)  # an interrupted sync, or the tree of another source
         before, before_reason = _clean_git_tree(src)
-        snap = MirrorStore(root).sync_tree(src, dest_p)
-        rec = {"source": src, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3)}
+        snap, file_count = MirrorStore(root).sync_tree(src, dest_p, max_files=max_files)
+        rec = {"source": src, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3),
+               "file_count": file_count}
         after, after_reason = _clean_git_tree(src)
         if before is not None and before == after:
             rec["source_tree"] = before

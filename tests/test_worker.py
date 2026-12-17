@@ -691,6 +691,11 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertEqual(remote_run["worker"], "mac2")
                     self.assertTrue(remote_run["series"]["mem_gib"])
                     events = [json.loads(line) for line in disp.events.path.read_text().splitlines()]
+                    [tree_prep] = [event for event in events if event.get("shard") == "build1"
+                                   and event["ev"] == "tree_preparation"]
+                    self.assertTrue(tree_prep["ok"])
+                    self.assertEqual(tree_prep["file_count"], 1)
+                    self.assertGreaterEqual(tree_prep["duration_s"], 0)
                     [start, end] = [event for event in events if event.get("shard") == "task1"
                                     and event["ev"] in {"start", "end"}]
                     self.assertEqual([start["ev"], end["ev"]], ["start", "end"])

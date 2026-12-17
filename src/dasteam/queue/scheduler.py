@@ -1174,6 +1174,10 @@ class _WorkerState:
         return LOCAL_HOST if self.is_local else str(self.name)
 
     def eligible(self, cand: CandidateShard) -> bool:
+        # Even a bound job cannot start a host-tree shard on an old worker
+        # that cannot enforce the file limit.
+        if cand.in_tree and not self.is_local and not self.host_trees:
+            return False
         if not cand.requires <= self.capabilities:  # one set inclusion
             return False
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:

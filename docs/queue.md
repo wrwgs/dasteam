@@ -34,7 +34,7 @@ The store assigns the job id (`MMDD-HHMMSS-xxxx`, UTC) in the transaction that i
 
 Shard fields beyond the basics: `timeout_s` (exit 124), `mem_gib` (lowers the memory estimate, never raises a measured one), `mem_cap_gib` (bounded by `max_shard_mem_cap_gib`), `idempotent` (may be re-queued after preemption), `always` (cleanup shards), `long` (with a reason, above `long_step_s`), `profile` (groups runs whose command lines differ per submission), named `pools`, `requires` and `inputs`.
 
-Every shard has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a shard there whatever it declares. Only the queue's configuration raises it.
+Every shard command has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a command there whatever it declares. Only the queue's configuration raises it. Remote host-tree preparation precedes the command and has its own `tree_prepare_timeout_s` limit; it does not consume the command timeout. The `tree_preparation` event records its duration, regular-file count when known, and result. A preparation that exceeds either `tree_prepare_timeout_s` or `tree_max_files` (60,000 regular files by default) is reported as `tree_unusable` with the reason and the job falls back to its home tree. The file limit is checked during the walk before copying any file; older workers that cannot enforce it do not receive host-tree builds.
 
 ## Build outcome
 
@@ -245,6 +245,8 @@ Each tick also publishes a summary to the store (`last_tick`): per host the runn
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |
 | `max_shard_mem_cap_gib`, `shard_cap_margin` | 24, 1.25 | Per-shard memory cap |
 | `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |
+| `tree_prepare_timeout_s` | 600 | Separate remote host-tree preparation ceiling in seconds |
+| `tree_max_files` | 60000 | Maximum regular files in a remote host-tree snapshot |
 | `max_starts_per_tick` | auto | Start pacing |
 | `job_cap` | none | Running jobs at once |
 | `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |

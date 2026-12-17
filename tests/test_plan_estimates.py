@@ -106,7 +106,8 @@ class FakeWorker:
             "receipts": dict(self.receipts),
         }
         if self.trees:
-            state.update(host_trees=f"/trees/{self.name}", trees={job: "snap-1" for job in Harness.JOBS})
+            state.update(host_trees=f"/trees/{self.name}", tree_file_limit=True,
+                         trees={job: "snap-1" for job in Harness.JOBS})
         self.store.set_queue_meta(QUEUE, worker_state_key(self.name), state)
 
 

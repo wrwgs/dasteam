@@ -760,6 +760,8 @@ class Dispatcher:
             "cores": cand.spec["cores"],
             "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
+            "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
+            "tree_max_files": self.qcfg.tree_max_files,
             "reap_grace_s": self.qcfg.reap_grace_s,
             "who": job["who"],
             "env": shard_env,
@@ -884,6 +886,8 @@ class Dispatcher:
             "cores": cand.spec["cores"],
             "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
+            "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
+            "tree_max_files": self.qcfg.tree_max_files,
             "reap_grace_s": self.qcfg.reap_grace_s,
             "cap_gib": cap_gib,
             "who": job["who"],
@@ -1508,6 +1512,12 @@ class Dispatcher:
                     if tok and tok in w_receipts:
                         rec = w_receipts[tok]
                         next_acks.setdefault(wname, set()).add(tok)
+                        prep = rec.get("tree_preparation")
+                        if isinstance(prep, dict):
+                            self.events.event("tree_preparation", now, worker=wname, job=job["id"], shard=sid,
+                                              attempt=att_n, **prep)
+                        else:
+                            prep = {}
                         log_tail = rec.get("log_tail")
                         if log_tail and sh.get("log_path"):
                             lp = Path(str(sh["log_path"]))
@@ -1575,7 +1585,8 @@ class Dispatcher:
                             # Its host tree could not be used: the job moves home, and the shard
                             # runs again there. Never a failure of the shard or the job.
                             self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
-                                              attempt=att_n, **self._workload_fields(spec))
+                                              attempt=att_n, reason=(prep or {}).get("reason", "tree unusable"),
+                                              **self._workload_fields(spec))
                             if job.get("host") != LOCAL_HOST:
                                 shard_updates.extend(self._move_home(job, "tree unusable", now))
                                 moved_home = True
@@ -2584,7 +2595,7 @@ class Dispatcher:
                     accepts=frozenset(wstate.get("accepts") or ["task"]),
                     allow_exclusive=False,
                     is_local=False,
-                    host_trees=bool(wstate.get("host_trees")),
+                    host_trees=bool(wstate.get("host_trees") and wstate.get("tree_file_limit")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),
                     cpu_used=sum(r.counted_cores for r in w_running),
                     avail_room_gib=float(wstate.get("avail_room_gib") or 0.0),

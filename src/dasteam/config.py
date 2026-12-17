@@ -92,6 +92,8 @@ class QueueConfig:
     shard_cap_margin: float = 1.25
     long_step_s: float = 300.0
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
+    tree_prepare_timeout_s: float = 600.0  # separate limit for remote host-tree preparation
+    tree_max_files: int = 60000  # regular-file limit for host-tree preparation
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
@@ -380,6 +382,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "shard_cap_margin",
         "long_step_s",
         "max_shard_s",
+        "tree_prepare_timeout_s",
+        "tree_max_files",
         "ramp_s",
         "delivered_window_s",
         "log_archive_gib",
@@ -394,6 +398,10 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
             setattr(qc, k, type(getattr(qc, k))(raw[k]))
     if not 0.0 < qc.mem_exceed_target < 0.5:
         raise ValueError(f"queues.{name}.mem_exceed_target must be a share in (0, 0.5), not {qc.mem_exceed_target!r}")
+    if qc.tree_prepare_timeout_s <= 0:
+        raise ValueError(f"queues.{name}.tree_prepare_timeout_s must be positive")
+    if qc.tree_max_files <= 0:
+        raise ValueError(f"queues.{name}.tree_max_files must be positive")
     qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}
     if "max_starts_per_tick" in raw:
         qc.max_starts_per_tick = int(raw["max_starts_per_tick"])

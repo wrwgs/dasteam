@@ -155,17 +155,23 @@ def run_gate(argv: list[str]) -> int:
         print(f"dasteam thp: cannot disable transparent huge pages: {thp_err}", flush=True)
 
     tree = spec.get("tree")
+    tree_prep_record = None
     source_tree = None
     if tree:
+        prep_start = time.monotonic()
+        prep_path = Path(str(spec["receipt_path"]) + ".tree-prep")
         # A shard of a job placed on this worker runs in its per-job copy of the workspace. Until
-        # a shard of the job has finished in it, a shard syncs it or reuses it (inside the attempt,
-        # so its time is the shard's); after that it must be the tree its job's shards ran in,
+        # a shard of the job has finished in it, a shard syncs it or reuses it; after that it must
+        # be the tree its job's shards ran in,
         # with the snapshot they saw.
         if tree.get("sync"):
             try:
-                rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"))
+                rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
+                                         max_files=int(spec.get("tree_max_files", 60000)))
             except Exception as e:
                 print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
+                atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                                  "file_count": None, "reason": str(e), "ok": False}))
                 return TREE_UNUSABLE_EXIT
             how = "reused" if rec["reused"] else "synced"
         else:
@@ -174,10 +180,14 @@ def run_gate(argv: list[str]) -> int:
             if not os.path.isdir(tree["path"]) or not rec or (want and rec.get("snapshot") != want):
                 print(f"dasteam tree: {tree['path']} is not the tree its job's shards ran in "
                       f"(snapshot {rec.get('snapshot')}, expected {want})", flush=True)
+                atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                                  "file_count": None, "reason": "expected host tree unavailable", "ok": False}))
                 return TREE_UNUSABLE_EXIT
             how = "used"
         source_tree = mirror.source_tree_id(rec.get("source_tree"))
         print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
+        tree_prep_record = {"duration_s": round(time.monotonic() - prep_start, 3),
+                            "file_count": rec.get("file_count"), "action": how, "ok": True}
 
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
@@ -193,6 +203,9 @@ def run_gate(argv: list[str]) -> int:
     env.pop(mirror.SOURCE_TREE_ENV, None)
     if source_tree is not None:
         env[mirror.SOURCE_TREE_ENV] = source_tree
+    if tree_prep_record is not None:
+        tree_prep_record["command_start_mono"] = time.monotonic()
+        atomic_write_text(prep_path, json.dumps(tree_prep_record))
     os.execvpe(cmd[0], cmd, env)
     return 127  # unreachable
 
@@ -253,6 +266,10 @@ def run_attempt(token_path: str | Path) -> int:
     start_mono = time.monotonic()
     timeout_s = spec.get("timeout_s")
     timed_out = False
+    prep_path = Path(str(receipt_path) + ".tree-prep")
+    tree_preparation = None
+    command_start_mono = None if spec.get("tree") else start_mono
+    prep_limit = float(spec.get("tree_prepare_timeout_s", 600.0))
 
     with log_path.open("wb") as logf:
         child = subprocess.Popen(
@@ -295,6 +312,12 @@ def run_attempt(token_path: str | Path) -> int:
 
     try:
         while True:
+            if spec.get("tree") and tree_preparation is None:
+                try:
+                    tree_preparation = json.loads(prep_path.read_text(encoding="utf-8"))
+                    command_start_mono = tree_preparation.pop("command_start_mono", None)
+                except (OSError, ValueError):
+                    pass
             rc = child.poll()
             if rc is not None:
                 exit_code = int(rc)
@@ -315,7 +338,19 @@ def run_attempt(token_path: str | Path) -> int:
             series.add(sampled - start_mono, st.mem_gib, st.cpu_s, st.pid_cpu_s)
             if st.cpu_s > cpu_s:
                 cpu_s = st.cpu_s
-            if timeout_s is not None and (time.monotonic() - start_mono) >= float(timeout_s):
+            if spec.get("tree") and tree_preparation is None and (time.monotonic() - start_mono) >= prep_limit:
+                tree_preparation = {"duration_s": round(time.monotonic() - start_mono, 3),
+                                    "file_count": None, "ok": False,
+                                    "reason": f"tree preparation exceeded {prep_limit:g}s limit"}
+                backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=5.0)
+                try:
+                    child.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.wait()
+                exit_code = TREE_UNUSABLE_EXIT
+                break
+            if timeout_s is not None and command_start_mono is not None and (time.monotonic() - command_start_mono) >= float(timeout_s):
                 timed_out = True
                 backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=5.0)
                 try:
@@ -381,6 +416,15 @@ def run_attempt(token_path: str | Path) -> int:
             "cpu_s": round(cpu_s, 3),
             "ended_at": now_ts(),
         }
+        if spec.get("tree"):
+            if tree_preparation is None:
+                try:
+                    tree_preparation = json.loads(prep_path.read_text(encoding="utf-8"))
+                    tree_preparation.pop("command_start_mono", None)
+                except (OSError, ValueError):
+                    tree_preparation = {"duration_s": round(wall_s, 3), "file_count": None,
+                                        "ok": False, "reason": "tree preparation ended without a result"}
+            receipt["tree_preparation"] = tree_preparation
         nfs_meta = nfs_meta_overall(nfs.sample())
         if nfs_meta is not None:
             receipt["nfs_meta_ops_s"], receipt["nfs_meta_exec_ms"] = nfs_meta

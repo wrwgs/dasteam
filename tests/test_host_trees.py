@@ -127,8 +127,8 @@ class TestGitTreeIdentity(TempDirCase):
     def test_clean_tree_change_during_sync_omits_identity(self) -> None:
         sync_tree = MirrorStore.sync_tree
 
-        def change_after_copy(store, source, destination):
-            snapshot = sync_tree(store, source, destination)
+        def change_after_copy(store, source, destination, **kwargs):
+            snapshot = sync_tree(store, source, destination, **kwargs)
             self.file.write_text("replacement")
             _commit_workspace(self.ws)
             return snapshot
@@ -162,6 +162,19 @@ class TestTreeSync(TempDirCase):
         (self.ws / ".git").write_text("gitdir: elsewhere\n")  # a worktree's .git is a file
         self.root = self.tmp / "mirror"
         self.dest = self.tmp / "trees" / "j1" / "ws"
+
+    def test_file_limit_stops_before_copying_any_objects(self) -> None:
+        with mock.patch.object(MirrorStore, "_ingest", side_effect=AssertionError("copy started")) as ingest:
+            with self.assertRaisesRegex(mirror.MirrorError, r"file limit 2: found 3 regular files"):
+                mirror.ensure_tree(self.root, self.ws, self.dest, job="j1", max_files=2)
+            ingest.assert_not_called()
+        self.assertFalse(self.dest.exists())
+        objects = self.root / "objects"
+        self.assertFalse(objects.exists() and any(objects.rglob("*.*")))
+
+    def test_file_limit_inclusive_excludes_git_builds_and_links(self) -> None:
+        rec = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1", max_files=3)
+        self.assertEqual(rec["file_count"], 3)
 
     def test_tree_is_hard_linked_read_only_sources_in_writable_directories(self) -> None:
         rec = mirror.ensure_tree(self.root, self.ws, self.dest, job="j1")
@@ -419,6 +432,22 @@ class TestEndToEndJobTree(TempDirCase):
     def events(self) -> list[dict]:
         return [json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()]
 
+    def test_excess_tree_falls_back_home_with_reason(self) -> None:
+        (self.ws / "extra1").write_text("1")
+        (self.ws / "extra2").write_text("2")
+        self.disp.qcfg.tree_max_files = 2
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            self.worker.tick()
+            self.submit()
+            self.tick_until(lambda j: j["host"] == "__local__", "move home")
+        events = self.events()
+        prep = [e for e in events if e.get("ev") == "tree_preparation" and e.get("ok") is False]
+        self.assertEqual(len(prep), 1)
+        self.assertIn("file limit 2: found 3 regular files", prep[0]["reason"])
+        self.assertTrue(any(e.get("ev") == "tree_unusable" for e in events))
+        self.assertFalse(mirror.job_tree_path(self.trees, "j-ht", str(self.ws)).exists())
+
     def test_the_whole_job_runs_in_one_snapshot_of_its_tree(self) -> None:
         self._check_job_tree(_commit_workspace(self.ws))
 
@@ -521,3 +550,21 @@ class TestWorkerTreeRemoval(TempDirCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestTreeLimitWorkerCompatibility(unittest.TestCase):
+    def test_old_worker_cannot_start_even_a_bound_build_job(self) -> None:
+        from dasteam.queue.scheduler import CandidateShard, _WorkerState
+        candidate = CandidateShard(job_id='j', shard_id='b', who='w', team='t', prio='medium',
+                                   spec={'kind': 'build'}, ready_at=0, bound_gib=1, need_cores=1,
+                                   expected_s=1, in_tree=True, job_host='remote')
+        worker = _WorkerState(name='remote', accepts=frozenset(), accepts_any=False,
+                              allow_exclusive=False, is_local=False, cpu_budget=4,
+                              cpu_avail_raw=4, cpu_avail=4, avail_room_gib=4,
+                              active_mem_items=[], running=[], running_count=0,
+                              backpressure=None, max_starts=1, host_trees=False)
+        self.assertFalse(worker.eligible(candidate))
+        worker.host_trees = True
+        self.assertTrue(worker.eligible(candidate))
+        worker.host_trees = False
+        candidate.in_tree = False
+        self.assertTrue(worker.eligible(candidate))
