@@ -139,11 +139,11 @@ class Bridge:
         args = req.get("args") or []
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             raise UsageError("args is a list of strings")
-        fields = {k: req.get(k) for k in ("name", "cli", "role", "cwd", "model", "prompt")}
+        fields = {k: req.get(k) for k in ("name", "cli", "role", "cwd", "model", "prompt", "proxy")}
         if not all(isinstance(fields[k], str) and fields[k] for k in ("name", "cli", "role", "cwd")):
             raise UsageError("name, cli, role and cwd are required")
-        if any(fields[k] is not None and not isinstance(fields[k], str) for k in ("model", "prompt")):
-            raise UsageError("model and prompt are strings")
+        if any(fields[k] is not None and not isinstance(fields[k], str) for k in ("model", "prompt", "proxy")):
+            raise UsageError("model, prompt and proxy are strings")
         wait = req.get("wait_s", MOVE_WAIT_S)
         if not isinstance(wait, (int, float)) or not 0 <= wait <= MOVE_WAIT_S * 6:
             raise UsageError("wait_s is a number of seconds")
@@ -154,7 +154,7 @@ class Bridge:
         try:
             return self.mg.add(name, cli=str(fields["cli"]), role=str(fields["role"]), cwd=str(fields["cwd"]),
                                model=fields["model"] or None, prompt=fields["prompt"] or None, args=args,
-                               start_server=False, wait_s=float(wait))
+                               proxy=fields["proxy"] or None, start_server=False, wait_s=float(wait))
         finally:
             lock.release()
 

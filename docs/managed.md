@@ -50,7 +50,7 @@ All run on the team's host, except `list`, which runs anywhere.
 |---|---|
 | `dasteam managed create --team T [--prompt-template FILE] [--resume-template FILE]` | Bind topic `T` to this host, store the team's prompt templates, start the team's tmux server; refuses when this host has a managed team or `T` is managed elsewhere |
 | `dasteam managed template show [--resume]\|set FILE [--resume]` | Show or replace the team's prompt template selected by `--resume` (fresh prompt by default) |
-| `dasteam managed add NAME --cli claude\|codex --role R --cwd DIR [--model M] [--prompt TEXT] [-- ARGS...]` | Register a member and create its session, which starts its CLI with the first prompt: the team's template filled in, or `--prompt` for this member. A member already running outside a session is moved ([Moving a running member](#moving-a-running-member)) |
+| `dasteam managed add NAME --cli claude\|codex\|agy\|grok --role R --cwd DIR [--model M] [--prompt TEXT] [--proxy[=prod\|staging]] [-- ARGS...]` | Register a member and create its session, which starts its CLI with the first prompt: the team's template filled in, or `--prompt` for this member. `--proxy` runs the CLI through the LLM gateway ([The LLM gateway](#the-llm-gateway)). A member already running outside a session is moved ([Moving a running member](#moving-a-running-member)) |
 | `dasteam managed start NAME [--fresh]` | Start the member's CLI in its session if it is not running; resumes the CLI's last conversation unless `--fresh` |
 | `dasteam managed stop NAME` | Ask the CLI to exit (its own exit sequence, then `SIGTERM` after a grace period); the session stays, showing that it ended |
 | `dasteam managed restart NAME [--fresh]` | `stop`, then `start` |
@@ -81,7 +81,7 @@ The topic must exist (`msg topic create`), as today: `create` never creates a to
 
 1. reads the member's registration (CLI, working directory, model, extra arguments);
 2. sets `DASTEAM_MANAGED=<topic>/<NAME>` and the dasteam environment of the host;
-3. execs the CLI through its adapter. The adapter gains one method, `launch_argv(prompt, resume_id)`: the CLI's command line for a first prompt, or for resuming a conversation (`claude --resume <id>`, `codex resume <id>`; for a CLI without resume, a fresh start with the first prompt).
+3. execs the CLI through its adapter. The adapter gains one method, `launch_argv(prompt, resume_id)`: the CLI's command line for a first prompt, or for resuming a conversation (`claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`, `grok --resume <id>`; for a CLI without resume, a fresh start with the first prompt).
 
 The **resume id** is the CLI session id the Stop hook already records for the member. `start` and `restore` resume by default, so a member keeps its conversation across a crash, a `stop`, or a host restart; `--fresh` starts a new conversation with the first prompt.
 
@@ -92,6 +92,10 @@ When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status.
 Each managed team stores one **first-prompt template** (`create --prompt-template`, `template set`). `add` fills in `{name}`, `{role}`, `{team}`, `{host}` and `{cwd}`, so a team says once what every new member does first: which skills to load, which handover to read, how to join. `--prompt` replaces it for one member. Without a template, the default is: join `{team}` as `{name}` with role `{role}` and follow the team skill.
 
 A resumed CLI keeps its conversation and gets the team's resume prompt as its first input. The default is “Your session was restarted: re-arm your listener with msg wait and continue.” Configure it with `create --resume-template FILE` or `template set FILE --resume`. The resume template supports the same placeholders as the first-prompt template.
+
+### The LLM gateway
+
+`claude`, `codex` and `agy` are started by a launcher (dev-config's `agent-dispatch`) that runs the session through the LLM gateway when its first argument is `--proxy`, `--proxy=prod` or `--proxy=staging`, and strips it. A member's `proxy` (`add --proxy[=prod|staging]`, default `prod`; the **LLM gateway** select of the Add member popup) is stored with it, and its command line puts `--proxy=<gateway>` first, before the resume prefix and the member's extra arguments, so it holds for every start and resume. Grok Build is not started by that launcher: `add` refuses `--proxy` for it.
 
 ### Moving a running member
 
@@ -109,7 +113,7 @@ This works when the running CLI is on the team's host, where its process and its
 Two tables, written only by the `dasteam managed` commands:
 
 - `managed_teams(host PRIMARY KEY, topic UNIQUE, socket, prompt_template, resume_template, bridge_token, bridge_url, created_at)`;
-- `managed_members(topic, name, cli, role, cwd, model, args, prompt, created_at, PRIMARY KEY(topic, name))`.
+- `managed_members(topic, name, cli, role, cwd, model, args, prompt, created_at, proxy, PRIMARY KEY(topic, name))`.
 
 The live state, meaning sessions present, panes alive or dead with exit status, and last activity, is not stored as rows. The bridge publishes it as `managed:<host>:state` every 2 s, as queue workers publish theirs. A host's state older than 30 s means the host is offline. The tables go through `RemoteStore` like the rest, so a managed host other than the store's host works over `DASTEAM_URL`.
 
@@ -145,7 +149,7 @@ The protocol is WebSocket: binary frames carry terminal bytes, and text frames c
 - **File explorer.** A row's **Files** button opens the panel on the member's working directory, and the panel's **Files** button on the directory of the file shown. The path is a breadcrumb; a directory opens in place, a file in the panel, and **Back** walks both (`/term/<topic>/<NAME>/list`).
 - **Markdown.** A `.md` file shows rendered (GitHub's flavour: tables, task lists, fenced code), with a **Source** button for the line view. A line number lands on the block that holds it. Its links open in the panel, relative to the document, with **Back**; `#anchor` links scroll to the heading, and web links open a new tab. Its images come from the team's host (`/term/<topic>/<NAME>/raw`, the page's token as `?token=`, since an image cannot send a header). Fenced code is highlighted (highlight.js's common languages, and Lean and Move grammars of the page's own), and so is the line view of any file whose extension or name (`Makefile`) names such a language, up to 512 KiB. HTML in a document is sanitized (DOMPurify), since the page holds the dashboard's token. markdown-it, DOMPurify and highlight.js load with the first Markdown file shown.
 - **Keys.** Keys go only to the focused terminal. The browser keeps a few shortcuts (Ctrl/Cmd-W, Ctrl-T); the terminal says so once.
-- **Adding a member.** The Team section's **+ Add member** button, shown while the team is managed, opens a popup, since adding is seldom done: name, CLI, role, working directory, model, an optional first prompt (prefilled from the team's template, editable), and extra CLI arguments. Submitting it runs `dasteam managed add` on the team's host through the bridge, with the same checks and outcomes as the command, including moving a member that already runs on that host. Its new row appears once the bridge publishes the session. The popup closes on success; errors (name taken, invalid name, directory missing on the host, member running on another host) show in it. Removing a member stays on the command line, since it ends the member for good.
+- **Adding a member.** The Team section's **+ Add member** button, shown while the team is managed, opens a popup, since adding is seldom done: name, CLI, role, working directory, model, the LLM gateway (none, `prod` or `staging`; only for a CLI its launcher starts), an optional first prompt (prefilled from the team's template, editable), and extra CLI arguments. Submitting it runs `dasteam managed add` on the team's host through the bridge, with the same checks and outcomes as the command, including moving a member that already runs on that host. Its new row appears once the bridge publishes the session. The popup closes on success; errors (name taken, invalid name, directory missing on the host, member running on another host) show in it. Removing a member stays on the command line, since it ends the member for good.
 - **Lifecycle buttons.** Every member's row has **Start**, **Stop** and **Restart**. Start and Restart resume the conversation by default; a **fresh** checkbox starts a new one with the first prompt. Stop and Restart ask for confirmation in the row, and only one of them runs at a time per member. The page sends them to the dashboard server (`/term/<topic>/<NAME>/control`, with the page's token and origin checks), and the dashboard server relays them to the bridge.
 
 ## Security
@@ -193,10 +197,10 @@ The monitor gains one alert: `managed_session_exited`, sent to the team's manage
 
 | Part | Where |
 |---|---|
-| Store tables and methods (`create_managed_team`, `add_managed_member`, `cli_session`, `end_turn`, ...), schema versions 37 and 38 | `store/db.py` |
+| Store tables and methods (`create_managed_team`, `add_managed_member`, `cli_session`, `end_turn`, ...), schema versions 37, 38, 39 and 41 | `store/db.py` |
 | The commands, moving a running member, the first prompt, join enforcement (`join_refusal`, called by `msg join`) | `managed/team.py`, `managed/cli.py` |
 | The tmux server and its configuration | `managed/tmux.py`, `managed/tmux.conf` |
-| The CLIs' command lines (`launch_argv`, `resume_id`, `exit_signal`) | `adapters/launch.py` |
+| The CLIs' command lines (`launch_argv`, `resume_id`, `exit_signal`, the gateway `PROXIES`) | `adapters/launch.py` |
 | The Stop hook's process id and turn end | `adapters/stop_hook.py`, `platform/process.py` |
 | The bridge and its WebSocket subset | `managed/bridge.py`, `managed/websocket.py`; daemon `managed` in `ctrl.py` |
 | `managed_session_exited` | `daemon/monitor.py` |
@@ -204,15 +208,15 @@ The monitor gains one alert: `managed_session_exited`, sent to the team's manage
 
 Details the design left open, as built:
 
-- **CLIs.** A managed team runs Claude Code and Codex only, the CLIs whose launch and resume command lines are verified (`adapters/launch.py`, `MANAGED_CLIS`). `add`, and the bridge's `/add`, refuse agy and Grok Build as not yet supported; each gets an adapter once its lines are verified. Everything else in dasteam still supports all four.
+- **CLIs.** A managed team runs Claude Code, Codex, agy and Grok Build, each through an adapter whose launch and resume command lines were verified by a real launch (`adapters/launch.py`, `MANAGED_CLIS`); a CLI without one is refused by `add` and the bridge's `/add`. A CLI started for the first time in a directory, or agy for the first time through the gateway, asks in its terminal to trust the directory or accept its terms; whoever opens the terminal answers once.
 
 - **Host and socket.** A team's host is `$DASTEAM_HOST_NAME` there, else `socket.gethostname()` (`managed_host`, `Managed.host`); a CLI's session row records `socket.gethostname()`, which `add` compares to decide whether a running member is on this host. The socket is `$TMUX_TMPDIR/tmux-<uid>/dasteam`, so a test with its own `TMUX_TMPDIR` has its own server.
 - **Scope.** `systemd-run --user --scope` is used where the user manager's private socket (`$XDG_RUNTIME_DIR/systemd/private`) exists; elsewhere (a container without systemd, macOS) tmux daemonizes itself.
 - **Exact targets.** tmux matches a target by prefix (`-t Her` finds `Hermes`), so every command names a session as `=NAME` after matching its name without case.
 - **The pane's command.** `dasteam managed run NAME --team T` with the store's `--home` (and `--url`); it names its team, so it does not depend on the host name of whoever runs it. It strips every other agent's identity from the environment, sets `DASTEAM_MANAGED`, `DASTEAM_HOME` and `DASTEAM_URL`, and execs the CLI, so the pane's process is the CLI's.
-- **Resume.** The resume id is that of the newest top-level session of the member on its CLI (`cli_session`): for Codex its thread id, else its session id; a session `msg` made up (`local-...`) or recorded on another host is not resumed. Resume command lines: `claude --resume ID ... PROMPT` and `codex resume ... ID PROMPT`. Fresh starts pass the first prompt as the last argument.
+- **Resume.** The resume id is that of the newest top-level session of the member on its CLI (`cli_session`): for Codex its thread id, else its session id (agy: `ANTIGRAVITY_CONVERSATION_ID`; Grok Build: `GROK_SESSION_ID`); a session `msg` made up (`local-...`) or recorded on another host is not resumed. Resume command lines: `claude --resume ID ... PROMPT`, `codex resume ... ID PROMPT`, `agy --conversation ID ... --prompt-interactive PROMPT` and `grok --resume ID ... PROMPT`. Fresh starts pass the first prompt as the last argument (agy: as `--prompt-interactive PROMPT`, its option for a first prompt that keeps the session). The model flag is `--model` for all four. With a gateway, `--proxy=<gateway>` comes first.
 - **The first prompt.** Only the five placeholders are filled (a regular expression, not `str.format`), so a template may contain other braces. The Add member popup sends a prompt only when it was edited away from the template.
-- **Exit.** Every CLI's exit signal is `SIGHUP` (its terminal hanging up), then `SIGTERM` after 10 s; a CLI still running 10 s later is reported, not killed.
+- **Exit.** Every CLI's exit signal is `SIGHUP` (its terminal hanging up), then `SIGTERM` after 10 s; a CLI still running 10 s later is reported, not killed. Each exits on it in about a second at most, keeping its conversation for resume (Claude Code with status 129, agy and Grok Build with 0). The signal goes to the CLI's process: `stop` sends it to the process the Stop hook recorded when that runs in the member's pane, else to the pane's process. A launcher that runs the CLI as its child, as `agent-dispatch` runs agy, is the pane's process; hung up itself, it would end before the CLI and skip its own step after it (agy's state backup).
 - **Between turns.** The Stop hook records the CLI's process (the first ancestor of the hook that is not a shell or Python) at each turn end, and the time of each turn end it lets happen (`turn_end_at`; not when it continues the turn). A member is between turns when it has a live listener that started no later than that time: a listener armed after it belongs to a turn in progress. `add` polls this once a second; when it gives up, it unregisters the member and removes the session it made, so nothing starts the conversation twice.
 - **Retired.** `remove` refuses while the member has an active session in `msg` in the team's topic (`get_session`); a member that never joined counts as retired.
 - **State.** The bridge publishes through `report_service` (`service_status`, fresh for 30 s). `managed list` reads tmux itself on the team's host and the published state elsewhere; the dashboard always reads the published state. The monitor resolves `managed_session_exited` when the pane runs again or the member retires; while the host is offline, an open alert stays.

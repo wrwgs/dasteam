@@ -3129,7 +3129,12 @@ function termClose(c) {
 function addCard(team) {
   const f = {};
   const input = (name, attrs) => (f[name] = el("input", { name, ...attrs }));
-  f.cli = el("select", { name: "cli" }, ["claude", "codex"].map(x => el("option", { value: x, text: x })));
+  f.cli = el("select", { name: "cli" }, (team.clis || ["claude", "codex"]).map(x => el("option", { value: x, text: x })));
+  // The LLM gateway the CLI's launcher takes as its first argument; only CLIs it launches take one.
+  f.proxy = el("select", { name: "proxy" }, [el("option", { value: "", text: "none" }),
+    ...(team.proxies || []).map(x => el("option", { value: x, text: x }))]);
+  const proxyable = () => { f.proxy.disabled = !(team.proxy_clis || []).includes(f.cli.value); if (f.proxy.disabled) f.proxy.value = ""; };
+  f.cli.addEventListener("change", proxyable); proxyable();
   f.prompt = el("textarea", { name: "prompt" });
   f.prompt.value = team.prompt_template || "";
   const a = { team, f, template: team.prompt_template || "" };
@@ -3140,7 +3145,7 @@ function addCard(team) {
     row("name", input("name", { required: "", pattern: "[A-Za-z0-9][A-Za-z0-9_-]*" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
     row("working directory", input("cwd", { required: "", placeholder: `absolute, on ${team.host}` })),
-    row("model", input("model", { placeholder: "the CLI's default" })),
+    row("model", input("model", { placeholder: "the CLI's default" })), row("LLM gateway", f.proxy),
     row("first prompt", f.prompt), row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
     el("div", { class: "tactions" }, a.button, a.note));
   a.box = a.form;
@@ -3150,6 +3155,7 @@ async function submitAdd(a) {
   const f = a.f, prompt = f.prompt.value.trim();
   const body = { name: f.name.value.trim(), cli: f.cli.value, role: f.role.value.trim(), cwd: f.cwd.value.trim(),
                  model: f.model.value.trim() || null, args: f.args.value.split(/\s+/).filter(Boolean),
+                 proxy: f.proxy.value || null,
                  // the template unchanged: the team's own, filled in on the host
                  prompt: prompt && prompt !== a.template.trim() ? prompt : null };
   a.button.disabled = true; a.note.className = "muted"; a.note.textContent = "adding… (moving a running member waits for its turn to end)";

@@ -43,7 +43,7 @@ from ..queue.eventlog import QueueEventLog
 from ..queue.scheduler import MEMORY_KILL_EXIT
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 40
+SCHEMA_VERSION = 41
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -505,7 +505,8 @@ CREATE TABLE IF NOT EXISTS managed_teams (
 
 -- The members of a managed team, each a session in its server named after it (case kept, matched
 -- without case). `args`: the CLI's extra arguments (JSON list); `prompt`: this member's own first
--- prompt, replacing the team's template; `cwd`: where its CLI runs, on the team's host.
+-- prompt, replacing the team's template; `cwd`: where its CLI runs, on the team's host; `proxy`:
+-- the LLM gateway its CLI's launcher takes (`prod`, `staging`), or none.
 CREATE TABLE IF NOT EXISTS managed_members (
     topic       TEXT NOT NULL REFERENCES topics(name),
     name        TEXT NOT NULL COLLATE NOCASE,
@@ -516,6 +517,7 @@ CREATE TABLE IF NOT EXISTS managed_members (
     args        TEXT NOT NULL DEFAULT '[]',
     prompt      TEXT,
     created_at  REAL NOT NULL,
+    proxy       TEXT,
     PRIMARY KEY (topic, name)
 );
 """
@@ -763,7 +765,8 @@ class LocalStore:
         the nullable `managed_teams.resume_template`; version 40 clears `shard_history.censored`
         on the runs that did not end by a memory path (a memory path records `MEMORY_KILL_EXIT`),
         which a writer before it marked censored for any non-zero exit; the change counts in
-        `shard_history_rewrites`, so a reader of the runs reads them again.
+        `shard_history_rewrites`, so a reader of the runs reads them again; version 41 adds the
+        nullable `managed_members.proxy`.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -888,6 +891,8 @@ class LocalStore:
             managed_cols = {r[1] for r in conn.execute("PRAGMA table_info(managed_teams)")}
             if "resume_template" not in managed_cols:
                 conn.execute("ALTER TABLE managed_teams ADD COLUMN resume_template TEXT")
+            if "proxy" not in {r[1] for r in conn.execute("PRAGMA table_info(managed_members)")}:  # version 41
+                conn.execute("ALTER TABLE managed_members ADD COLUMN proxy TEXT")
             if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -5087,10 +5092,11 @@ class LocalStore:
 
     def add_managed_member(
         self, *, topic: str, name: str, cli: str, role: str, cwd: str, model: str | None = None,
-        args: list[str] | None = None, prompt: str | None = None,
+        args: list[str] | None = None, prompt: str | None = None, proxy: str | None = None,
     ) -> dict[str, Any]:
         """Register a root member of a managed team. Its name is a session name, so it is a root
-        member's (no `.`), unique in the team without case."""
+        member's (no `.`), unique in the team without case. `proxy`: the LLM gateway its CLI's
+        launcher takes (`managed.team` checks it, as its CLI)."""
         slug, _ = validate_topic(topic)
         _, disp = validate_agent(name)
         if "." in disp:
@@ -5107,9 +5113,9 @@ class LocalStore:
             if old is not None:
                 raise Conflict(f"{old['name']} is already a member of managed team {slug}")
             conn.execute(
-                "INSERT INTO managed_members(topic, name, cli, role, cwd, model, args, prompt, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (slug, disp, cli, role, cwd, model, json.dumps(list(args or [])), prompt, ts),
+                "INSERT INTO managed_members(topic, name, cli, role, cwd, model, args, prompt, proxy, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (slug, disp, cli, role, cwd, model, json.dumps(list(args or [])), prompt, proxy, ts),
             )
             return self._managed_member_dict(conn.execute(
                 "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, disp)).fetchone())
