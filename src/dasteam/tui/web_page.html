@@ -675,8 +675,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 /* A file a terminal names (a path in its output or a file:// link): read-only, at its line, in a
-   panel at the right. When the page has room (docs/layout.md) it is the last column and the page
-   narrows beside it (`body.filecol`), so a terminal stays usable; else it covers the right edge.
+   panel at the right. It is the last column (docs/layout.md): the page narrows beside it
+   (`body.filecol`), so a terminal stays usable.
    Its left edge drags to resize it (`--side-w`, kept per browser). */
 #filecard { display: none; position: fixed; z-index: 4; top: 0; right: 0; bottom: 0; width: var(--side-w, clamp(480px, 46vw, 900px));
   flex-direction: column; background: var(--panel); border-left: 1px solid var(--line); box-shadow: -6px 0 24px rgb(0 0 0 / .12); outline: none; }
@@ -954,8 +954,8 @@ function layoutWidths(width, cols, fr) {
 // The plan for a page `width` wide: `n`, each column's sections, minimum, weight and width, and
 // where the file panel goes. `sections` are those shown in the configured order (the file panel,
 // while open, as `file` with its width); `saved` the arrangements by column count. `n` is the
-// largest count whose arrangement fits; the file panel is the last column when the page, less its
-// width, still fits one, else it covers the right edge.
+// largest count whose arrangement fits in the page less the file panel, which is the last column
+// (one column narrower than its minimum when nothing fits: the terminal stays beside the panel).
 function layoutPlan(width, sections, saved) {
   const file = sections.find(s => s.name === "file"), shown = sections.filter(s => s.name !== "file");
   const best = w => {
@@ -965,10 +965,10 @@ function layoutPlan(width, sections, saved) {
     }
     return null;
   };
-  const docked = file ? best(width - file.min) : null;
-  const found = docked || best(width) || { n: 1, w: width, a: layoutArrange(1, width, shown, saved[1]) };
+  const w = file ? width - file.min : width;
+  const found = best(w) || { n: 1, w, a: layoutArrange(1, w, shown, saved[1]) };
   const widths = layoutWidths(found.w, found.a.cols, found.a.fr);
-  return { n: found.n, width: found.w, fr: found.a.fr, file: file ? (docked ? "column" : "overlay") : null,
+  return { n: found.n, width: found.w, fr: found.a.fr, file: file ? "column" : null,
            cols: found.a.cols.map((c, i) => ({ names: c.map(s => s.name), min: Math.max(0, ...c.map(s => s.min)),
                                                weight: layoutWeight(c), width: widths[i] })) };
 }

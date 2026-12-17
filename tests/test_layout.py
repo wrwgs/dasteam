@@ -102,11 +102,13 @@ assert.equal(p.file, "column");
 assert.equal(p.width, 1400);
 assert.deepEqual(cols(p), cols(L.layoutPlan(1400, ALL, TWO)));
 filled(p);
-// No room (Terminals alone needs 692): it covers the right edge, and the page keeps its columns.
+// Less room than one column needs (Terminals alone needs 692): still a column, so the terminal
+// stays visible beside it; the sections take one column, narrower than their minimum.
 p = L.layoutPlan(1250, [...ALL, file], TWO);
-assert.equal(p.file, "overlay");
-assert.equal(p.width, 1250);
-assert.deepEqual(cols(p), cols(L.layoutPlan(1250, ALL, TWO)));
+assert.equal(p.file, "column");
+assert.equal(p.width, 650);
+assert.equal(p.n, 1);
+assert.deepEqual(cols(p), cols(L.layoutPlan(650, ALL, TWO)));
 assert.equal(L.layoutPlan(1250, ALL, TWO).file, null);
 """)
 

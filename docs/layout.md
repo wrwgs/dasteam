@@ -26,7 +26,7 @@ On a wide page, this puts the Queue to the right of the Terminals. On a page wit
 
 ## The file panel
 
-When the page, less the panel's width (at least 480 px), still has room for the sections in one column, the open file panel is the last column: the page narrows beside it, and the sections are laid out in the rest of the width. Otherwise it covers the right edge. Its resize handle sets its width (kept per browser) in either case, and the layout follows it.
+The open file panel (at least 480 px) is the last column: the page narrows beside it, and the sections are laid out in the rest of the width, so a terminal stays visible and usable while a file is shown. When the rest is narrower than one column's minimum, it is one column below its minimum rather than hidden behind the panel. Its resize handle sets its width (kept per browser), and the layout follows it. On a phone it stays a bottom sheet.
 
 ## User changes
 
