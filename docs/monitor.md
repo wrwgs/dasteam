@@ -28,6 +28,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's team's managers |
 | `dispatcher_dead` | a queue has active jobs and its dispatcher's lease is missing or older than 60 s | machine-wide |
 | `mem_kill` | a shard was killed for memory | machine-wide |
+| `queue_memory` | a queue-wide OOM or a memory-pressure eviction or preemption | configured operator and reviewer, else machine-wide |
 | `swap_thrash`, `host_low_mem` | the host swaps actively; headroom stays under `--mem-alert-gib` (6) for two passes | machine-wide |
 | `host_low_disk` | the filesystem of `$DASTEAM_HOME` has less than `disk_alert_gib` free | machine-wide |
 | `queue_hold` | the queue was held (`queue hold`) | machine-wide |
@@ -81,3 +82,15 @@ The monitor reads what the CLIs and the mailbox already record; no agent spends 
 ```
 
 `dasteam monitor` flags (all with defaults): `--manager`, `--topic`, `--interval` (30 s), `--mem-alert-gib` (6), `--listener-grace` (120 s), `--dispatcher-grace` (60 s), `--stall-minutes` (5), `--subagent-idle-minutes` (60), `--member-idle-minutes` (30), `--task-stuck-hours` (4), `--github-interval` (60 s), `--github-quota-floor` (500), `--no-github`, `--once`. `--stall-minutes`, `--subagent-idle-minutes`, `--member-idle-minutes` and `--task-stuck-hours` at 0 turn their check off.
+
+### Queue memory incidents
+
+The dispatcher records queue-wide OOMs and memory-pressure evictions or preemptions for the monitor. A per-shard cap kill is not a queue-wide OOM. The monitor raises `monitor:queue_memory` with the queue, job, shard, worker, reserved bound and available memory measurements; a measurement not present in the event is shown as unknown. Incidents are retained for delivery if the monitor is stopped. Configure the operator and a reviewer explicitly to receive urgent actionable mail (including quiet members):
+
+```toml
+[monitor]
+queue_memory_topic = "operations"
+queue_memory_to = ["QueueOperator", "Reviewer"]
+```
+
+When no recipients are configured, the alert follows the normal machine-wide manager route. The alert is not an automatic configuration rollback.
