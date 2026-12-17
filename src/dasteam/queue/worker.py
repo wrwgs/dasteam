@@ -24,6 +24,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from ..adapters.base import without_agent_identity
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
@@ -31,7 +32,7 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sam
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import cache_prune, mirror
+from . import cache_prune, generations, mirror
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, reclaim_admission_backpressure, reclaim_thrashing
@@ -165,6 +166,10 @@ class QueueWorker:
             if not self.mirror_root:
                 raise UsageError(f"--host-trees needs a mirror store (--mirror-root or ${mirror.ROOT_ENV})")
             self.host_trees.mkdir(parents=True, exist_ok=True)
+        # Persistent generations of host trees (`generations`), at most `persistent_tree_limit`.
+        self.pool = (generations.GenerationPool(self.host_trees, self.qcfg.persistent_tree_limit)
+                     if self.host_trees is not None else None)
+        self._measure_thread: threading.Thread | None = None
         # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
         if not 0 <= cache_cap_gib < float("inf"):
@@ -328,7 +333,7 @@ class QueueWorker:
                 }
                 self._done_tokens.add(token)
                 return
-            tree_path = str(mirror.job_tree_path(self.host_trees, job_id, workspace))
+            tree_path, generation = self._job_tree(spec, job_id, workspace)
             try:
                 spec = rewrite_run_spec(spec, workspace, tree_path)
             except mirror.MirrorError as e:
@@ -341,7 +346,8 @@ class QueueWorker:
                 return
             cwd = str(spec.get("cwd") or tree_path)
             tree = {"root": self.mirror_root, "workspace": workspace, "path": tree_path, "job": job_id,
-                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot")}
+                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"),
+                    "generation": generation}
         if tree is None and not Path(cwd).is_dir():
             self._receipts[token] = {
                 "token": token,
@@ -415,15 +421,7 @@ class QueueWorker:
             token_payload["tree"] = tree
         atomic_write_text(token_p, json.dumps(token_payload))
 
-        spawn_env = dict(os.environ)
-        for k in unset_env:
-            spawn_env.pop(k, None)
-        pkg_src = str(Path(__file__).resolve().parents[2])
-        existing_pp = spawn_env.get("PYTHONPATH", "")
-        pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
-        if pkg_src not in pp_parts:
-            spawn_env["PYTHONPATH"] = os.pathsep.join([pkg_src, *pp_parts]) if pp_parts else pkg_src
-
+        spawn_env = self._runner_env(unset_env)
         proc = subprocess.Popen(
             [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
             stdin=subprocess.DEVNULL,
@@ -454,6 +452,52 @@ class QueueWorker:
             "pgid": None,
             "tree_path": tree["path"] if tree is not None else None,
         }
+
+    @staticmethod
+    def _runner_env(unset_env: list[str]) -> dict[str, str]:
+        """The environment a runner process starts with."""
+        env = dict(os.environ)
+        for k in unset_env:
+            env.pop(k, None)
+        pkg_src = str(Path(__file__).resolve().parents[2])
+        pp_parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+        if pkg_src not in pp_parts:
+            env["PYTHONPATH"] = os.pathsep.join([pkg_src, *pp_parts]) if pp_parts else pkg_src
+        return env
+
+    def _job_tree(self, spec: dict[str, Any], job_id: str, workspace: str) -> tuple[str, bool]:
+        """The host tree a shard of job `job_id` runs in, and whether it is a generation
+        (`generations`, Lease): the job's leased generation, else its ordinary tree once it has
+        one, else for a `persistent_tree` job a generation leased now; with none free, or a build
+        directory without a `lean-toolchain`, the job gets an ordinary tree for good."""
+        assert self.host_trees is not None
+        ordinary = mirror.job_tree_path(self.host_trees, job_id, workspace)
+        want = spec.get("persistent_tree")
+        if self.pool is None or not isinstance(want, dict):
+            return str(ordinary), False
+        held = self.pool.leased_path(job_id)
+        if held is not None:
+            return str(held), True
+        if ordinary.parent.exists():
+            return str(ordinary), False
+        path = None
+        if self.pool.limit > 0:  # a worker without generations reads and hashes nothing
+            try:
+                # The environment the runner gives the command, before the workspace is mapped
+                env = {**without_agent_identity(self._runner_env([str(k) for k in spec.get("unset_env") or []])),
+                       **self.shard_env(spec, Path(os.devnull), in_tree=True)}
+                toolchain = generations.toolchain_identity(workspace, [str(p) for p in want.get("packages") or []])
+                if toolchain is not None:
+                    key = generations.generation_key(workspace, toolchain, env,
+                                                     [str(v) for v in want.get("queue_env") or []])
+                    path = self.pool.lease(job_id, key, ordinary.name, time.time())
+            except OSError as e:
+                print(f"queue worker {self.name}: no generation for job {job_id}: {e}", file=sys.stderr, flush=True)
+        if path is None:
+            ordinary.parent.mkdir(parents=True, exist_ok=True)  # its later shards find it
+            return str(ordinary), False
+        self._empty_trash()  # an evicted generation
+        return str(path), True
 
     def shard_env(self, spec: dict[str, Any], out_dir: Path, *, in_tree: bool) -> dict[str, str]:
         """The environment a run gets on top of the worker's: the run spec's, its output directory
@@ -926,6 +970,9 @@ class QueueWorker:
             state["host_trees"] = str(self.host_trees)
             state["tree_file_limit"] = True
             state["trees"] = self._tree_snapshots()
+            pool = self.pool.summary() if self.pool is not None else {}
+            if pool.get("limit") or pool.get("generations"):
+                state["persistent_pool"] = pool
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}
         elif probes:
@@ -941,6 +988,9 @@ class QueueWorker:
         assert self.host_trees is not None
         keep = {mirror.job_trees_dir(self.host_trees, j).name for j in keep_jobs}
         keep |= {mirror.job_trees_dir(self.host_trees, str(e["job_id"])).name for e in self._units.values()}
+        if self.pool is not None:
+            self.pool.release(set(keep_jobs) | {str(e["job_id"]) for e in self._units.values()}, time.time())
+            self._measure_generations()
         for d in sorted(self.host_trees.iterdir()):
             if d.name in keep or d.name.startswith(".") or not d.is_dir() or d.is_symlink():
                 continue
@@ -977,7 +1027,29 @@ class QueueWorker:
             rec = mirror.tree_record(marker.with_suffix(""))
             if rec and rec.get("job") and rec.get("snapshot"):
                 out[str(rec["job"])] = str(rec["snapshot"])
+        if self.pool is not None:
+            out.update(self.pool.snapshots())
         return out
+
+    def _measure_generations(self) -> None:
+        """Measure the ready generations of unknown size in a background thread."""
+        assert self.pool is not None
+        if self._measure_thread is not None and self._measure_thread.is_alive():
+            return
+        todo = self.pool.unmeasured()
+        if not todo:
+            return
+        pool = self.pool
+
+        def _measure() -> None:
+            for gid, last_used, path in todo:
+                try:
+                    pool.set_size(gid, last_used, generations.tree_size(path))
+                except OSError:
+                    pass  # evicted or leased meanwhile
+
+        self._measure_thread = threading.Thread(target=_measure, name=f"worker-measure-{self.name}", daemon=True)
+        self._measure_thread.start()
 
     def _collect_host_volume(self, now: float) -> None:
         """Every `mirror.GC_EVERY_S`, collect the mirror store in the background (the heartbeat

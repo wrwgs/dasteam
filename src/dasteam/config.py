@@ -94,6 +94,7 @@ class QueueConfig:
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
     tree_prepare_timeout_s: float = 600.0  # separate limit for remote host-tree preparation
     tree_max_files: int = 60000  # regular-file limit for host-tree preparation
+    persistent_tree_limit: int = 0  # persistent host-tree generations a worker keeps (0: none)
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
@@ -391,6 +392,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "max_shard_s",
         "tree_prepare_timeout_s",
         "tree_max_files",
+        "persistent_tree_limit",
         "ramp_s",
         "delivered_window_s",
         "log_archive_gib",
@@ -409,6 +411,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.tree_prepare_timeout_s must be positive")
     if qc.tree_max_files <= 0:
         raise ValueError(f"queues.{name}.tree_max_files must be positive")
+    if qc.persistent_tree_limit < 0:
+        raise ValueError(f"queues.{name}.persistent_tree_limit must not be negative")
     qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}
     if "max_starts_per_tick" in raw:
         qc.max_starts_per_tick = int(raw["max_starts_per_tick"])

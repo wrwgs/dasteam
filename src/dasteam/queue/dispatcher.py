@@ -1003,6 +1003,11 @@ class Dispatcher:
             run_spec["tree_sync"] = not any(
                 r["state"] == "done" and r.get("tree") == "host" and r.get("attempt_host") == here for r in job["shards"])
             run_spec["snapshot"] = snapshot
+            if job["manifest"].get("persistent_tree"):  # the worker may run it in a generation (`generations`)
+                run_spec["persistent_tree"] = {
+                    "packages": sorted({str(s["cwd"]) for s in job["manifest"]["shards"] if s.get("kind") == "build"}),
+                    "queue_env": [v for v in DEFAULT_THREAD_ENV_VARS if v not in (cand.spec.get("env") or {})],
+                }
 
         self._check_collection_at_start(default)
         self.events.event(
