@@ -355,14 +355,18 @@ class PrivateProfile(unittest.TestCase):
             self.assertEqual(est.bound_gib, hist.shard_mem_profile_gib(spec)[1])
             self.assertNotEqual(est.src, "private")
 
-    def test_family_alone_does_not_qualify_a_new_exact_identity(self) -> None:
+    def test_new_command_takes_its_qualifying_family_level(self) -> None:
+        """A command with no runs of its own takes its family's level when the family
+        qualifies, not the global one: the levels are ordered, exact > family > global."""
         rows = _stamp(_prior() + [
             _row('k|sib', 'k|f', anon=9.0, private=peak, mapped=5.0, source='rss_adjusted')
             for peak in (1.0, 2.0, 8.0)
         ])
         hist = History(rows, QueueConfig(private_memory_admission=True))
-        self.assertIsNotNone(hist.private_admission_profile(_spec('/tmp')))
-        self.assertIsNone(hist.shard_private_profile(_spec('/tmp')))
+        profile = hist.shard_private_profile(_spec('/tmp'))
+        self.assertIsNotNone(profile)
+        self.assertEqual((profile[0], profile[2], profile[3]), (2.0, 'family(3)', 5.0))
+        self.assertEqual(profile, hist.private_admission_profile(_spec('/tmp')))
 
     def test_two_family_rows_do_not_qualify(self) -> None:
         rows = self._adjusted(2, key="k|sib", anon=9.0, private=2.0, mapped=5.0)

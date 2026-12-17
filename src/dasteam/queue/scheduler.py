@@ -46,7 +46,7 @@ from ..config import QueueConfig
 from .capabilities import needs_reason
 from .checkout import charge_key
 from .manifest import job_requires, no_build_job, paths_inside, write_sets_overlap
-from .mem_spread import Fit, MemSpread
+from .mem_spread import W_ALL, Fit, MemSpread, run_id
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
 
@@ -303,10 +303,6 @@ class History:
         rows = self._by_exact.get(self.memory_key(spec), [])
         return max((float(r.get("anon_gib") or 0.0) for r in rows if self._censored(r)), default=0.0)
 
-    def has_completed_memory_sample(self, spec: dict[str, Any]) -> bool:
-        """Only a completed exact identity can qualify private admission."""
-        return any(self._typical_row(row) for row in self._by_exact.get(self.memory_key(spec), []))
-
     def censored_private_floor_gib(self, spec: dict[str, Any]) -> tuple[float, bool]:
         """Private lower bound and whether any censored observation lacks a split."""
         peak = 0.0
@@ -552,6 +548,7 @@ class History:
         self._private_anchor: int | None = None
         self._private_folded = 0
         self._private_dirty = False
+        self._global_private: tuple[tuple[Any, ...], tuple[float, int, float] | None] | None = None
 
     def _fold_private_rows(self, rows: list[dict[str, Any]]) -> None:
         """Fold `rows` into the private windows, in order, each scored from the rows before it.
@@ -686,43 +683,86 @@ class History:
             return None
         return peaks[-20:], max(mapped)
 
+    def _global_private_level(self) -> tuple[float, int, float] | None:
+        """The global private level `(typical, n, mapped)`: of the last `W_ALL` non-censored
+        private peaks of all commands (rows the private spread scores, `_private_scored`), `n`
+        of them, the median (floored at 0.25 GiB and rounded to 3 decimals, as a level's typical
+        is), and the largest adjusted mapped size of the rows read; None with fewer than three
+        such peaks or no adjusted mapped figure among them.
+
+        Read up to the run the global private fit was made at (`MemSpread.global_fit`) and
+        kept under that fit's version, so it is made again with the fit, once per
+        `GLOBAL_EVERY` runs recorded: a scan back from that run to its `W_ALL`-th peak."""
+        version = self.private_spread.global_fit(self.rows, self._private_scored)[0]
+        got = self._global_private
+        if got is not None and got[0] == version:
+            return got[1]
+        upto = version[0]
+        peaks: list[float] = []
+        mapped: float | None = None
+        for r in reversed(self.rows):
+            if upto is not None and run_id(r) > upto:
+                continue
+            if not self._private_scored(r):
+                continue
+            m = self._adjusted_mapped(r)
+            if m is not None and (mapped is None or m > mapped):
+                mapped = m
+            if not self._censored(r):
+                peaks.append(float(self._private_peak(r)))  # type: ignore[arg-type]
+                if len(peaks) >= W_ALL:
+                    break
+        level = (None if mapped is None or len(peaks) < 3
+                 else (max(0.25, round(float(statistics.median(peaks)), 3)), len(peaks), mapped))
+        self._global_private = (version, level)
+        return level
+
     def shard_private_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
         """`(typical, upper, source, mapped)` when private admission can reserve this shard,
         else None (keep today's combined reservation and add no tree charge).
 
         Off unless `private_memory_admission` is set. The profile itself is
         `private_admission_profile`, which a start records even then."""
-        if (not self.cfg.private_memory_admission or not self.has_completed_memory_sample(spec)
-                or self.censored_private_floor_gib(spec)[1]):
+        if not self.cfg.private_memory_admission:
+            return None
+        return self._qualified_private_profile(spec)
+
+    def _qualified_private_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
+        """The profile admission may reserve, whether or not the flag is on: None when a
+        censored run of this command has no private/mapped split (that run floors the combined
+        reservation instead); else `private_admission_profile`, whose bound is at least the
+        largest censored private peak."""
+        if self.censored_private_floor_gib(spec)[1]:
             return None
         return self.private_admission_profile(spec)
 
     def private_admission_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
         """`(typical, upper, source, mapped)` for `spec`, whether or not admission uses it.
 
-        The private typical and the mapped expectation come from the same level: the command's
-        own runs when those include an adjusted mapped figure, else its family's when the family
-        has one and at least three private peaks. The upper bound is that typical under the
+        The levels are ordered, exact > family > global, and the first that qualifies is the
+        command's, whether or not it has a completed run of its own. The private typical and
+        the mapped expectation come from the same level: the command's own runs when those include an adjusted mapped figure, else its family's when the family
+        has one and at least three private peaks, else the global level's
+        (`_global_private_level`). The upper bound is that typical under the
         private spread (`_private_spread`): the same exceedance target as the combined
         reservation, with the order statistic only once the command's own window defines one.
-        Each past run is scored against the private typical that rule would have planned from
-        earlier peaks, not against the stored combined `typ_gib`.
-        No private spread fit, and the profile is None. A global private
-        distribution does not by itself qualify a shard."""
+        For a command with no scored run of its own or of its family that spread is the global
+        private fit. Each past run is scored against the private typical that the exact or
+        family rule would have planned from earlier peaks, not against the stored combined
+        `typ_gib`. No private spread fit, and the profile is None."""
         key = self.memory_key(spec)
         exact = self._level_private(self._by_exact.get(key, []))
-        if exact is not None:
-            peaks, mapped = exact
-            source = f"exact({len(peaks)})"
+        family = None if exact is not None else self._level_private(self._by_family.get(spec["key_family"], []))
+        if exact is not None or (family is not None and len(family[0]) >= 3):
+            peaks, mapped = exact if exact is not None else family  # type: ignore[misc]
+            typical = max(0.25, round(float(statistics.median(sorted(peaks))), 3))
+            source = f"{'exact' if exact is not None else 'family'}({len(peaks)})"
         else:
-            family = self._level_private(self._by_family.get(spec["key_family"], []))
-            if family is None:
+            level = self._global_private_level()
+            if level is None:
                 return None
-            peaks, mapped = family
-            if len(peaks) < 3:
-                return None
-            source = f"family({len(peaks)})"
-        typical = max(0.25, round(float(statistics.median(sorted(peaks))), 3))
+            typical, n, mapped = level
+            source = f"global({n})"
         fit = self._private_spread(key, spec["key_family"])
         if fit is None:
             return None
@@ -743,8 +783,7 @@ class History:
         not change this. `bound_gib` is the private spread capped by `actual_bound_gib`: a
         private peak cannot exceed the overall peak, and the reservation this start used
         is an upper bound on that peak. The typical is the private median, not that cap."""
-        profile = (self.private_admission_profile(spec) if self.has_completed_memory_sample(spec)
-                   and not self.censored_private_floor_gib(spec)[1] else None)
+        profile = self._qualified_private_profile(spec)
         _git, checkout = charge_key(spec.get("cwd"), spec.get("workspace"), self._checkout_cache)
         typical = bound = source = mapped = None
         if profile is not None:
