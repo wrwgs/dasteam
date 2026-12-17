@@ -25,6 +25,8 @@ One thread gathers a snapshot of the store and the host every interval (1 s) and
 - **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([github.md](github.md)).
 - **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), and filters by team and text.
 
+How the sections are placed on the page, by its width, is in [layout.md](layout.md).
+
 ### The machine card
 
 A click (or a tap on a phone) on a host's chip in the queue header opens its card; a second click or a click elsewhere closes it. It shows what the snapshot has on that machine, and leaves a row out when its value is unknown:
