@@ -397,7 +397,7 @@ class QueueWorker:
             "nice": int(spec.get("nice", 12)),
             "timeout_s": spec.get("timeout_s"),
             "tree_prepare_timeout_s": spec.get("tree_prepare_timeout_s", 600.0),
-            "tree_max_files": spec.get("tree_max_files", 27000),
+            "tree_max_files": spec.get("tree_max_files", 60000),
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
             "cap_gib": cap_gib,
             "shared_io": shared_io,

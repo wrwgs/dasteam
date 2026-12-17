@@ -93,7 +93,7 @@ class QueueConfig:
     long_step_s: float = 300.0
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
     tree_prepare_timeout_s: float = 600.0  # separate limit for remote host-tree preparation
-    tree_max_files: int = 27000  # regular-file limit for host-tree preparation
+    tree_max_files: int = 60000  # regular-file limit for host-tree preparation
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
