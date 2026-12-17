@@ -149,6 +149,15 @@ assert.match(html, /<li data-line="8"><input type="checkbox" disabled checked> d
 assert.match(html, /<code data-line="10" class="language-lean"><span class="hljs-keyword">theorem<\/span>/);
 assert.match(html, /<span class="hljs-comment">-- ok<\/span>/);
 assert.match(html, /<span class="hljs-keyword">fun<\/span> f\(x: <span class="hljs-built_in">u64<\/span>/);
+// The line view: a file's language by its extension or name; highlighted lines stand alone.
+const { fileLang, hlSplit } = eval("(() => {" + pick(/^const fileLangHint = .*$/m) + pick(/^const fileLang = .*$/m)
+                                  + pick(/^function hlSplit\(html\) \{.*?^\}/ms) + "; return { fileLang, hlSplit }; })()");
+assert.deepEqual(["/a/b.py", "/a/c.YAML", "/a/d.yml", "/a/Makefile", "/a/e.lean", "/a/f.move", "/a/g.unknownext", "/a/README"].map(p => fileLang(hljs, p)),
+                 ["py", "yaml", "yml", "makefile", "lean", "move", null, null]);
+const lines = hlSplit(hljs.highlight("s = (\n  1)\n", { language: "python" }).value);  // a span across lines
+const ml = hlSplit(hljs.highlight("/* a\nb */ x", { language: "javascript" }).value);
+assert.deepEqual(ml, ['<span class="hljs-comment">/* a</span>', '<span class="hljs-comment">b */</span> x']);
+assert.equal(lines.length, 3);
 // A link in a document is taken from the document's directory.
 const fileView = { path: "/w/docs/design/a.md" };
 eval(pick(/^const fileDir = .*$/m) + pick(/^function fileResolve\(rel\) \{.*?^\}/ms));

@@ -709,21 +709,21 @@ body[data-side="file"] { padding-right: var(--side-w, min(46vw, 900px)); }
 .mdview hr { border: 0; border-top: 2px solid var(--line); margin: 1.4em 0; }
 .mdview img { max-width: 100%; }
 .mdview .hit { background: color-mix(in srgb, var(--accent) 14%, transparent); border-radius: 4px; }
-/* highlight.js token colours: GitHub's light and dark themes (BSD-3-Clause), by the page's theme. */
-.mdview .hljs-doctag, .mdview .hljs-keyword, .mdview .hljs-meta .hljs-keyword, .mdview .hljs-template-tag,
-.mdview .hljs-template-variable, .mdview .hljs-type, .mdview .hljs-variable.language_ { color: light-dark(#d73a49, #ff7b72); }
-.mdview .hljs-title, .mdview .hljs-title.class_, .mdview .hljs-title.function_ { color: light-dark(#6f42c1, #d2a8ff); }
-.mdview .hljs-attr, .mdview .hljs-attribute, .mdview .hljs-literal, .mdview .hljs-meta, .mdview .hljs-number, .mdview .hljs-operator,
-.mdview .hljs-variable, .mdview .hljs-selector-attr, .mdview .hljs-selector-class, .mdview .hljs-selector-id { color: light-dark(#005cc5, #79c0ff); }
-.mdview .hljs-regexp, .mdview .hljs-string, .mdview .hljs-meta .hljs-string { color: light-dark(#032f62, #a5d6ff); }
-.mdview .hljs-built_in, .mdview .hljs-symbol { color: light-dark(#e36209, #ffa657); }
-.mdview .hljs-comment, .mdview .hljs-code, .mdview .hljs-formula { color: light-dark(#6a737d, #8b949e); }
-.mdview .hljs-name, .mdview .hljs-quote, .mdview .hljs-selector-tag, .mdview .hljs-selector-pseudo { color: light-dark(#22863a, #7ee787); }
-.mdview .hljs-section { color: light-dark(#005cc5, #1f6feb); font-weight: bold; }
-.mdview .hljs-bullet { color: light-dark(#735c0f, #f2cc60); }
-.mdview .hljs-emphasis { font-style: italic; } .mdview .hljs-strong { font-weight: bold; }
-.mdview .hljs-addition { color: light-dark(#22863a, #aff5b4); background-color: light-dark(#f0fff4, #033a16); }
-.mdview .hljs-deletion { color: light-dark(#b31d28, #ffdcd7); background-color: light-dark(#ffeef0, #67060c); }
+/* highlight.js token colours (Markdown code and the line view): GitHub's light and dark themes (BSD-3-Clause), by the page's theme. */
+:is(.mdview, .fsrc) .hljs-doctag, :is(.mdview, .fsrc) .hljs-keyword, :is(.mdview, .fsrc) .hljs-meta .hljs-keyword, :is(.mdview, .fsrc) .hljs-template-tag,
+:is(.mdview, .fsrc) .hljs-template-variable, :is(.mdview, .fsrc) .hljs-type, :is(.mdview, .fsrc) .hljs-variable.language_ { color: light-dark(#d73a49, #ff7b72); }
+:is(.mdview, .fsrc) .hljs-title, :is(.mdview, .fsrc) .hljs-title.class_, :is(.mdview, .fsrc) .hljs-title.function_ { color: light-dark(#6f42c1, #d2a8ff); }
+:is(.mdview, .fsrc) .hljs-attr, :is(.mdview, .fsrc) .hljs-attribute, :is(.mdview, .fsrc) .hljs-literal, :is(.mdview, .fsrc) .hljs-meta, :is(.mdview, .fsrc) .hljs-number, :is(.mdview, .fsrc) .hljs-operator,
+:is(.mdview, .fsrc) .hljs-variable, :is(.mdview, .fsrc) .hljs-selector-attr, :is(.mdview, .fsrc) .hljs-selector-class, :is(.mdview, .fsrc) .hljs-selector-id { color: light-dark(#005cc5, #79c0ff); }
+:is(.mdview, .fsrc) .hljs-regexp, :is(.mdview, .fsrc) .hljs-string, :is(.mdview, .fsrc) .hljs-meta .hljs-string { color: light-dark(#032f62, #a5d6ff); }
+:is(.mdview, .fsrc) .hljs-built_in, :is(.mdview, .fsrc) .hljs-symbol { color: light-dark(#e36209, #ffa657); }
+:is(.mdview, .fsrc) .hljs-comment, :is(.mdview, .fsrc) .hljs-code, :is(.mdview, .fsrc) .hljs-formula { color: light-dark(#6a737d, #8b949e); }
+:is(.mdview, .fsrc) .hljs-name, :is(.mdview, .fsrc) .hljs-quote, :is(.mdview, .fsrc) .hljs-selector-tag, :is(.mdview, .fsrc) .hljs-selector-pseudo { color: light-dark(#22863a, #7ee787); }
+:is(.mdview, .fsrc) .hljs-section { color: light-dark(#005cc5, #1f6feb); font-weight: bold; }
+:is(.mdview, .fsrc) .hljs-bullet { color: light-dark(#735c0f, #f2cc60); }
+:is(.mdview, .fsrc) .hljs-emphasis { font-style: italic; } :is(.mdview, .fsrc) .hljs-strong { font-weight: bold; }
+:is(.mdview, .fsrc) .hljs-addition { color: light-dark(#22863a, #aff5b4); background-color: light-dark(#f0fff4, #033a16); }
+:is(.mdview, .fsrc) .hljs-deletion { color: light-dark(#b31d28, #ffdcd7); background-color: light-dark(#ffeef0, #67060c); }
 #filebody .tnote { padding: 10px 14px; }
 .fsrc { margin: 0; padding: 6px 0; font-family: var(--mono); font-size: 12.5px; line-height: 1.45; counter-reset: none; }
 .fsrc .fl { display: block; padding-right: 14px; white-space: pre; }
@@ -2522,7 +2522,21 @@ async function renderFile(anchor) {
     if (anchor) mdAnchor(anchor); else if (v.at) mdJump(view, v.at); else body.scrollTop = 0;
     return;
   }
-  const pre = el("pre", { class: "fsrc" }, lines.map((t, i) => el("span", { class: "fl" + (i + 1 === v.at ? " hit" : ""), "data-n": i + 1, text: t + "\n" })));
+  // The line view is highlighted by the file's language (its extension or name), up to HL_MAX.
+  let html = null;
+  if (v.text.length <= HL_MAX && fileLangHint(v.path)) {
+    try {
+      const hl = await loadHighlight();
+      if (seq !== v.seq) return;
+      const lang = fileLang(hl, v.path);
+      if (lang) html = hlSplit(hl.highlight(v.text, { language: lang, ignoreIllegals: true }).value).slice(0, lines.length);
+    } catch (e) { html = null; }  // shown plain
+  }
+  const pre = el("pre", { class: "fsrc" }, lines.map((t, i) => {
+    const line = el("span", { class: "fl" + (i + 1 === v.at ? " hit" : ""), "data-n": i + 1 });
+    if (html) line.innerHTML = html[i] + "\n"; else line.textContent = t + "\n";  // highlight.js escapes the text
+    return line;
+  }));
   replace("filebody", pre);
   const hit = v.at && pre.children[Math.min(v.at, lines.length) - 1];
   if (hit) hit.scrollIntoView({ block: "center" }); else body.scrollTop = 0;
@@ -2536,12 +2550,39 @@ document.getElementById("fileback").addEventListener("click", () => {
   else if (prev) openFile(fileView.card, prev.path, prev.at, { back: true, mode: prev.mode });
 });
 document.getElementById("filefiles").addEventListener("click", () => openDir(fileView.card, fileDir(fileView.path), { push: true }));
-// markdown-it, DOMPurify and highlight.js load with the first Markdown file shown.
+// highlight.js loads with the first file shown in a language it knows, markdown-it and DOMPurify
+// with the first Markdown file.
+const HL_MAX = 512 * 1024;  // characters of a file highlighted; a larger one shows plain
+let hlLib = null;
+function loadHighlight() {
+  if (!hlLib) {
+    hlLib = loadScript("static/highlight.js").then(() => {
+      hljs.registerLanguage("lean", HL_LEAN); hljs.registerLanguage("move", HL_MOVE);
+      return hljs;
+    }, e => { hlLib = null; throw e; });
+  }
+  return hlLib;
+}
+// A file's language: by its name (Makefile) or extension, as highlight.js names or aliases it.
+const fileLangHint = path => { const name = path.split("/").pop(); return /^(GNU)?[Mm]akefile$/.test(name) ? "makefile" : (name.includes(".") ? name.split(".").pop().toLowerCase() : null); };
+const fileLang = (hl, path) => { const k = fileLangHint(path); return k && hl.getLanguage(k) ? k : null; };
+// highlight.js's HTML split into lines: a span open at a line end is closed there and reopened on
+// the next line, so each line stands alone.
+function hlSplit(html) {
+  const out = [], open = [];
+  let cur = "";
+  for (const tok of html.split(/(<span[^>]*>|<\/span>|\n)/)) {
+    if (!tok) continue;
+    if (tok === "\n") { out.push(cur + "</span>".repeat(open.length)); cur = open.join(""); }
+    else { if (tok.startsWith("<span")) open.push(tok); else if (tok === "</span>") open.pop(); cur += tok; }
+  }
+  out.push(cur + "</span>".repeat(open.length));
+  return out;
+}
 let mdLib = null;
 function loadMarkdown() {
   if (!mdLib) {
-    mdLib = Promise.all(["static/markdown-it.js", "static/purify.js", "static/highlight.js"].map(loadScript)).then(() => {
-      hljs.registerLanguage("lean", HL_LEAN); hljs.registerLanguage("move", HL_MOVE);
+    mdLib = Promise.all([loadScript("static/markdown-it.js"), loadScript("static/purify.js"), loadHighlight()]).then(() => {
       const md = markdownit({ html: true, linkify: true, highlight: (code, lang) => {
         lang = (lang || "").toLowerCase();
         if (!hljs.getLanguage(lang)) return "";
