@@ -2365,11 +2365,14 @@ function renderTerminals(s) {
   }
   for (const [k, c] of term.cards) if (!seen.has(k)) { termClose(c); term.cards.delete(k); }
   if (!term.add) term.add = addCard(team);
+  // Cards move only when the set or the order changes: moving a card's node takes the keyboard
+  // focus out of its terminal, so the cards are compared with the wrapper's own children.
   const list = document.getElementById("terminals");
+  let wrap = list.firstElementChild;
+  if (!wrap) { wrap = el("div", { class: "tcards" }); list.append(wrap); }
   const want = [...team.members.map(m => term.cards.get(m.name.toLowerCase()).box), term.add.box];
-  if (want.length !== list.children.length || want.some((b, i) => list.children[i] !== b))
-    list.replaceChildren(el("div", { class: "tcards" }, want));
-  else if (!list.firstChild) list.append(el("div", { class: "tcards" }, want));
+  if (want.length !== wrap.children.length || want.some((b, i) => wrap.children[i] !== b))
+    wrap.replaceChildren(...want);
 }
 function render() {
   if (!snap) return;
