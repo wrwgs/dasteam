@@ -1,0 +1,118 @@
+"""`dasteam managed ...`: the commands of a managed team (docs/managed.md)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from ..adapters.base import SUPPORTED_CLIS
+from ..config import DasteamConfig
+from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
+from .team import Managed
+from .tmux import TmuxError
+
+
+def add_parser(sub: Any) -> None:
+    """The `managed` subcommand of `dasteam`."""
+    pm = sub.add_parser("managed", help="managed teams: one tmux session per member on the team's host")
+    ms = pm.add_subparsers(dest="managed_cmd", required=True)
+    pc = ms.add_parser("create", help="bind a topic to this host and start its tmux server")
+    pc.add_argument("--team", required=True, help="the topic (it must exist: `msg topic create`)")
+    pc.add_argument("--prompt-template", metavar="FILE", help="the team's first prompt for new members")
+    pt = ms.add_parser("template", help="show or replace the team's first-prompt template")
+    pt_sub = pt.add_subparsers(dest="template_cmd", required=True)
+    pt_sub.add_parser("show")
+    pts = pt_sub.add_parser("set")
+    pts.add_argument("file")
+    pa = ms.add_parser("add", help="register a member and start its CLI in its session")
+    pa.add_argument("name")
+    pa.add_argument("--cli", required=True, choices=SUPPORTED_CLIS)
+    pa.add_argument("--role", required=True)
+    pa.add_argument("--cwd", required=True, help="where its CLI runs (absolute, on this host)")
+    pa.add_argument("--model")
+    pa.add_argument("--prompt", help="this member's first prompt instead of the team's template")
+    pa.add_argument("cli_args", nargs="*", metavar="-- ARGS", help="extra arguments of the CLI, after --")
+    pat = ms.add_parser("attach", help="attach this terminal to a member's session")
+    pat.add_argument("name")
+    pr = ms.add_parser("remove", help="end a member's session and unregister it")
+    pr.add_argument("name")
+    pr.add_argument("--force", action="store_true", help="also while the member has not retired")
+    pl = ms.add_parser("list", help="the managed teams and their members' sessions")
+    pl.add_argument("--team")
+    pd = ms.add_parser("destroy", help="unbind this host's team and stop its tmux server")
+    pd.add_argument("--force", action="store_true", help="also while sessions run")
+    prun = ms.add_parser("run", help="(in a member's session) start its CLI")
+    prun.add_argument("name")
+    prun.add_argument("--team", required=True)
+    prun.add_argument("--fresh", action="store_true")
+
+
+def _session_text(s: dict[str, Any] | None, known: bool) -> str:
+    if not known:
+        return "unknown (host offline)"
+    if s is None:
+        return "no session"
+    if s.get("running"):
+        return "running"
+    return f"exited ({s.get('exit_status')})"
+
+
+def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> int:
+    mg = Managed(store, config)
+    cmd = args.managed_cmd
+    try:
+        if cmd == "run":
+            return mg.run(args.team, args.name, fresh=args.fresh)
+        if cmd == "create":
+            template = Path(args.prompt_template).read_text(encoding="utf-8") if args.prompt_template else None
+            team = mg.create(args.team, template)
+            out: Any = team
+            text = (f"{team['topic']} is managed on {team['host']}: tmux -L {team['socket']} "
+                    f"({'started' if team['server_started'] else 'already running'})")
+        elif cmd == "template":
+            if args.template_cmd == "show":
+                team = mg.team()
+                print(team.get("prompt_template") or "", end="" if (team.get("prompt_template") or "").endswith("\n") else "\n")
+                return 0
+            team = mg.set_template(Path(args.file).read_text(encoding="utf-8"))
+            out, text = team, f"template of {team['topic']} replaced"
+        elif cmd == "add":
+            m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
+                       args=args.cli_args)
+            out, text = m, f"added {m['name']} ({m['cli']}) in {m['cwd']}: `dasteam managed attach {m['name']}`"
+        elif cmd == "attach":
+            argv, env = mg.attach_argv(args.name)
+            os.execvpe(argv[0], argv, env)
+        elif cmd == "remove":
+            m = mg.remove(args.name, force=args.force)
+            out, text = m, f"removed {m['name']}"
+        elif cmd == "destroy":
+            res = mg.destroy(force=args.force)
+            out = res
+            text = f"{res['topic']} is no longer managed" + (f"; ended {', '.join(res['ended'])}" if res["ended"] else "")
+        elif cmd == "list":
+            teams = mg.list(args.team)
+            if args.json:
+                print(json.dumps(teams, indent=2, default=str))
+                return 0
+            for t in teams:
+                state = "online" if t["online"] else "offline"
+                print(f"{t['topic']} on {t['host']} ({state})")
+                for m in t["members"]:
+                    s = m.get("session")
+                    act = f", active {fmt_age(now_ts() - s['activity'])} ago" if s and s.get("activity") else ""
+                    model = f" {m['model']}" if m.get("model") else ""
+                    print(f"  {m['name']} ({m['cli']}{model}, {m['role']}): "
+                          f"{_session_text(s, m['state_known'])}{act}")
+            return 0
+        else:
+            raise UsageError(f"unknown managed command {cmd!r}")
+    except (UsageError, NotFound, Conflict, TmuxError, OSError) as e:
+        print(f"dasteam managed: {e}", file=sys.stderr)
+        return EX_USAGE if isinstance(e, UsageError) else 1
+    print(json.dumps(out, indent=2, default=str) if args.json else text)
+    return 0

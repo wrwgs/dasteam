@@ -17,6 +17,7 @@ from ..adapters.grok import session_model as grok_session_model
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..config import DasteamConfig, load_config
 from ..levels import EFFORTS, level_fields
+from ..managed.team import join_refusal
 from ..store.client import open_store
 from ..store.db import LocalStore
 from ..util import (
@@ -808,6 +809,10 @@ def run_cli(argv: list[str] | None = None) -> int:
                     f"{ctx.session_id or f'local-{os.getpid()}'}/{agent.split('.', 1)[1].lower()}"
                 )
             else:
+                # A managed team's root member runs in its session, so its card has a terminal.
+                refusal = join_refusal(store, agent, topics, os.environ)
+                if refusal:
+                    raise UsageError(refusal)
                 sid = args.session or ctx.session_id or f"local-{os.getpid()}"
             model = args.model or None
             if ctx.cli == "grok" and not model:

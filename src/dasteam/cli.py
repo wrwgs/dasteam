@@ -1,4 +1,4 @@
-"""`dasteam` meta-CLI: daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, sql, mirror, install."""
+"""`dasteam` meta-CLI: daemon bridge, zero-token watch, monitor, Stop hook, load helper, top, managed teams, sql, mirror, install."""
 
 from __future__ import annotations
 
@@ -23,6 +23,8 @@ from .daemon.monitor import TeamMonitor
 from .platform import singleton
 from .daemon.server import serve_daemon
 from .daemon.watch import run_codex_watcher
+from .managed.cli import add_parser as add_managed_parser
+from .managed.cli import run_managed
 from .platform.metrics import HostSampler, recommend_concurrency
 from .queue import cache_prune, mirror
 from .store.client import open_store
@@ -180,6 +182,9 @@ def build_parser() -> StrictMetaParser:
     ptg.add_argument("--cache", action="append", default=[], metavar="DIR", help="Lake cache directory (repeatable)")
     ptg.add_argument("--cap", type=float, default=cache_prune.DEFAULT_CAP_GIB, metavar="GIB",
                      help="size cap of each cache's artifacts in GiB (default: %(default)s)")
+
+    # managed teams
+    add_managed_parser(sub)
 
     # install
     pin = sub.add_parser("install", help="install tools, skills & Stop hooks (supports shared --prefix)")
@@ -358,6 +363,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 include_all=args.all,
                 plain=args.plain,
             )
+
+        if args.cmd == "managed":
+            return run_managed(args, store, config)
 
         if args.cmd == "sql":
             rows = store.query_sql(sql=args.query, limit=args.limit)
