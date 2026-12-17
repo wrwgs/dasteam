@@ -38,6 +38,38 @@ class MemoryMeasurements(unittest.TestCase):
              mock.patch('os.kill', side_effect=PermissionError):
             self.assertFalse(metrics.proc_gone_or_zombie(42))
 
+    def test_mapped_sample_skips_a_running_task_with_no_memory_fields(self):
+        """A readable status with no memory fields maps nothing, even while stat says R.
+
+        The unreadable-live case above is unchanged: a failed read of a live pid still
+        makes the sample incomplete.
+        """
+        from dasteam.platform import metrics
+        status = "\n".join((
+            "Name:\ttrue",
+            "State:\tR (running)",
+            "Tgid:\t9",
+            "Pid:\t9",
+            "PPid:\t1",
+            "Uid:\t1001\t1001\t1001\t1001",
+            "Kthread:\t0",
+            "Threads:\t1",
+        )) + "\n"
+        stat = "9 (true) R 1 1 1"
+
+        def read(self, *args, **kwargs):
+            if self.name == "status":
+                return status
+            if self.name == "stat":
+                return stat
+            raise OSError(self.name)
+
+        with mock.patch('sys.platform', 'linux'), mock.patch.object(Path, 'read_text', read), \
+             mock.patch('os.kill', return_value=None):
+            self.assertIsNone(metrics.proc_mapped_file_gib(9))
+            self.assertTrue(metrics.proc_gone_or_zombie(9))
+            self.assertEqual(metrics.mapped_file_sample([9]), (None, True))
+
     @unittest.skipUnless(sys.platform == 'linux', 'requires Linux file-backed RSS accounting')
     def test_file_mapping_survives_short_lived_and_zombie_children(self):
         script = """import mmap, os, sys, time
