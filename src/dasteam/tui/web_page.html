@@ -171,11 +171,11 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .state.listening i { background: var(--green); } .state.alive i { border: 1.5px solid var(--cyan); }
 .state.silent i { border: 1.5px dashed var(--red); } .state.done i, .state.retired i { background: var(--faint); }
 .sub { padding-left: 18px; }
-.tree { padding: 6px 12px 8px; --branch: var(--faint); }
+.tree { padding: 6px 12px 8px; --branch: var(--faint); --kids-pad: 6px; --kid-pad: 16px; }
 .teamnode + .teamnode { margin-top: 6px; }
 .team { font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; padding: 2px 0; }
-.kids { list-style: none; margin: 0; padding: 0 0 0 6px; }
-.kids > li { position: relative; padding-left: 16px; }
+.kids { list-style: none; margin: 0; padding: 0 0 0 var(--kids-pad); }
+.kids > li { position: relative; padding-left: var(--kid-pad); }
 /* Each child: an elbow from the trunk to its first line, and the trunk on to the next sibling. */
 .kids > li::before { content: ""; position: absolute; left: 0; top: 0; width: 11px; height: 12px;
   border-left: 1px solid var(--branch); border-bottom: 1px solid var(--branch); border-bottom-left-radius: 4px; }
@@ -584,11 +584,9 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .hrow:last-child::after { height: 27px; }
 
   /* Team roster: large legible names and status lines. */
-  .tree { padding: 10px 14px 12px; }
+  .tree { padding: 10px 14px 12px; --kids-pad: 4px; --kid-pad: 16px; }
   .teamnode + .teamnode { margin-top: 12px; }
   .team { font-size: 13px; padding: 4px 0 6px; }
-  .kids { padding-left: 4px; }
-  .kids > li { padding-left: 16px; }
   .kids > li::before { height: 18px; }
   .kids > li::after { top: 18px; }
   .member { padding: 7px 0 9px; }
@@ -661,7 +659,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #jobmenu button { padding: 10px 14px; }
   #jobmenu .jmacts button { padding: 10px 16px; }
 }
-/* Terminals of a managed team (docs/managed.md): a card per member; an open card holds a terminal. */
+/* Terminals of a managed team (docs/managed.md): in the Team section, a row per member; an open row holds a terminal. */
 .taddbtn { margin-left: auto; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   font: inherit; font-size: 12px; font-weight: 500; padding: 2px 8px; cursor: pointer; }
 .taddbtn:hover, .taddbtn.on { border-color: var(--accent); }
@@ -743,12 +741,17 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
 .fsrc .fl::before { content: attr(data-n); display: inline-block; width: 5.5ch; margin-right: 12px; padding-right: 6px;
   text-align: right; color: var(--faint); border-right: 1px solid var(--line); user-select: none; }
 .fsrc .fl.hit { background: color-mix(in srgb, var(--accent) 18%, transparent); }
-.tcards { display: flex; flex-direction: column; }
-.tcard { border-top: 1px solid var(--line); }
-.tcard:first-child { border-top: 0; }
-.thead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 7px 12px; cursor: pointer; }
-.thead:hover { background: var(--hover); }
-.thead .tname { min-width: 6em; }
+/* A managed member's roster row: the roster's line with the terminal's controls; a click on it opens
+   the terminal under the row, across the roster's width (out of the member's indentation, over the
+   tree's branch line). */
+.member .thead { flex-wrap: wrap; gap: 4px 8px; cursor: pointer; border-radius: 5px; }
+.member .thead:hover { background: var(--hover); }
+.thead .tmain { display: contents; }
+.tmember .age { margin-left: 0; }
+.tmember .tnote { padding: 0 0 4px; }
+.tmember .tnote:empty { display: none; }
+.tmember .tbody { position: relative; z-index: 1; background: var(--panel); padding: 4px 0 8px;
+  margin-left: calc(-1 * (var(--kids-pad) + var(--kid-pad))); }
 .thead .tsess.running { color: var(--green); } .thead .tsess.exited { color: var(--red); } .thead .tsess.none { color: var(--faint); }
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .tbtns button, .taddform button { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
@@ -813,8 +816,7 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
 <div id="filecard" role="complementary" aria-label="file" tabindex="-1"><div id="fileresize" title="drag to resize"></div><div class="mchead"><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
 <main>
   <div class="lcol"><div class="colgrip" hidden title="drag to resize; double-click: the automatic widths"></div><div class="col">
-    <section id="sec-terminals" hidden aria-label="terminals"><h2>Terminals <span class="count" id="termcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="terminals"></div></section>
-    <section id="sec-team"><h2>Team <span class="count" id="rcount"></span></h2><div id="roster"></div></section>
+    <section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="roster"></div></section>
     <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="prs"></div></section>
     <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="tasks"></div></section>
     <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></section>
@@ -891,7 +893,10 @@ function applySettings(cfg) {
 // The layout (docs/layout.md): the page's width alone decides the columns. A section has a minimum
 // width and a weight, a fixed estimate of its usual height ([min px, weight]); `main` has the
 // columns' gap and its own padding (both sides).
-const LAYOUT_SECTIONS = { terminals: [660, 3], queue: [520, 3], team: [340, 2], messages: [340, 2], prs: [340, 1], tasks: [340, 1], alerts: [340, 1] };
+const LAYOUT_SECTIONS = { queue: [520, 3], team: [340, 2], messages: [340, 2], prs: [340, 1], tasks: [340, 1], alerts: [340, 1] };
+// The Team section of a managed team carries its terminals: as wide as 80 terminal columns and the
+// row's frame, the terminals' weight added to its own, and first in the first column.
+const LAYOUT_TEAM_TERMINALS = [660, 5];
 const LAYOUT_FILE_MIN = 480, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The width columns of these sections need: each column its widest section's minimum (an empty one none), and the gaps.
 function layoutNeed(cols) {
@@ -913,8 +918,9 @@ function layoutPlace(width, cols, s) {
 }
 // The arrangement for `n` columns ({ cols: sections by column, fr: fractions or null }): the saved
 // one, else the automatic one. Saved: the sections not shown are left out, and those it lacks are
-// added as in the automatic one; one that leaves a column empty is not used. Automatic: Terminals
-// first in the first column, then the others in the configured order (`sections`), by `layoutPlace`.
+// added as in the automatic one; one that leaves a column empty is not used. Automatic: a section
+// marked `first` (Team with terminals) first in the first column, then the others in the configured
+// order (`sections`), by `layoutPlace`.
 function layoutArrange(n, width, sections, saved) {
   const by = new Map(sections.map(s => [s.name, s])), seen = new Set();
   const used = Boolean(saved && Array.isArray(saved.cols) && saved.cols.length === n);
@@ -926,7 +932,7 @@ function layoutArrange(n, width, sections, saved) {
   } else cols = Array.from({ length: n }, () => []);
   for (const s of sections) {
     if (seen.has(s.name)) continue;
-    if (s.name === "terminals") cols[0].unshift(s); else layoutPlace(width, cols, s);
+    if (s.first) cols[0].unshift(s); else layoutPlace(width, cols, s);
   }
   if (used && !cols.every(c => c.length)) return layoutArrange(n, width, sections, null);
   return { cols, fr };
@@ -1785,29 +1791,59 @@ function memberCard(r) {
         ["last turn", when(r.last_turn_at)], ["status set", when(r.status_at)]]),
     r.status ? el("div", { class: "ctext", text: r.status }) : null];
 }
-// `fold`: the entry's toggle for its sub-agents, or null when it shows none.
-function memberEntry(r, fold) {
-  return el("div", { class: "member" },
-    el("div", { class: "line" },
-      el("b", { class: "name", text: r.agent, card: ["member:" + r.agent_key, () => memberCard(r)] }),
-      r.role && r.role !== "member" ? el("span", { class: "rolename", text: r.role }) : null,
-      el("span", { class: "state " + r.state, title: r.state }, el("i")),
-      el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model_label ? "\n" + r.model_label : "") },
-        r.cli + (r.model ? "/" + shortModel(r.model) : "") + (r.level != null ? " L" + r.level : "")),
-      fold,
-      el("span", { class: "num faint age", title: "last seen", text: age(r.age_s) })),
-    r.status || r.stale_min != null || r.capacity || r.down_text ? el("div", { class: "status" },
-      r.stale_min != null ? el("span", { class: "stale", title: "status older than the work", text: `≥${r.stale_min}m` }) : null,
-      r.down_text ? el("span", { class: "down", title: "its CLI stopped on this failure", text: r.down_text }) : null,
-      r.capacity ? el("span", { class: "capacity", title: r.standby ? `standing by (${r.standby_by || "manager"}: no work now)` : "free slots by level",
-        text: r.capacity }) : null,
-      r.status || "") : null);
+// A roster entry's line, as its parts: `fold` is the entry's toggle for its sub-agents, or null when
+// it shows none. A managed member that never joined has no msg state, model level or last seen.
+function memberParts(r, fold) {
+  return [el("b", { class: "name", text: r.agent, card: ["member:" + r.agent_key, () => memberCard(r)] }),
+    r.role && r.role !== "member" ? el("span", { class: "rolename", text: r.role }) : null,
+    el("span", { class: "state " + r.state, title: r.state }, el("i"), r.state === "not joined" ? el("span", { class: "faint", text: r.state }) : null),
+    el("span", { class: "cli", title: (r.cache_warm ? "prompt cache warm" : "prompt cache cold") + (r.model_label ? "\n" + r.model_label : "") },
+      r.cli + (r.model ? "/" + shortModel(r.model) : "") + (r.level != null ? " L" + r.level : "")),
+    fold,
+    r.age_s != null ? el("span", { class: "num faint age", title: "last seen", text: age(r.age_s) }) : null];
 }
-// The roster as a tree: team, its members (by role, then name), their sub-agents.
+function memberStatus(r) {
+  return r.status || r.stale_min != null || r.capacity || r.down_text ? el("div", { class: "status" },
+    r.stale_min != null ? el("span", { class: "stale", title: "status older than the work", text: `≥${r.stale_min}m` }) : null,
+    r.down_text ? el("span", { class: "down", title: "its CLI stopped on this failure", text: r.down_text }) : null,
+    r.capacity ? el("span", { class: "capacity", title: r.standby ? `standing by (${r.standby_by || "manager"}: no work now)` : "free slots by level",
+      text: r.capacity }) : null,
+    r.status || "") : null;
+}
+function memberEntry(r, fold) {
+  return el("div", { class: "member" }, el("div", { class: "line" }, memberParts(r, fold)), memberStatus(r));
+}
+// A managed member's entry is its terminal's row (`termCard`), kept across renders: its line and
+// status are those of the roster, and its controls and terminal stay as they are.
+function managedEntry(c, r, fold) {
+  c.main.replaceChildren(...memberParts(r, fold).filter(Boolean));
+  setChildren(c.box, [c.head, memberStatus(r), c.note, c.body]);
+  return c.box;
+}
+// The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
+// member's item at the top level, by key.
+const rosterView = { tree: null, teams: new Map(), items: new Map() };
+// The roster as a tree: team, its members (by role, then name), their sub-agents. When the shown
+// team is managed (`term.team`), each of its members' entries is its terminal's row, and a member
+// that is not on the roster (stopped, or never joined) has one too, after the others. The tree is
+// keyed: a re-render keeps each team's node and each member's top-level item, and moves only those
+// whose place changed, so an open terminal keeps its node, its connection and the keyboard focus.
 function renderRoster(s) {
+  const team = term.team;
   const rs = s.roster.filter(r => rosterInTopic(r) && matches(r.agent, r.status, r.role, ...(r.topics || [])));
+  if (team) {
+    const listed = new Set(rs.filter(r => !r.parent).map(r => r.agent_key));
+    for (const m of team.members)
+      if (!listed.has(m.name.toLowerCase()) && matches(m.name, m.role))
+        rs.push({ agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name), cli: m.cli,
+                  model: m.model, topics: [team.topic] });
+  }
   setText("rcount", String(rs.length));
-  if (!rs.length) return replace("roster", el("div", { class: "empty", text: "nobody here" }));
+  const box = document.getElementById("roster");
+  if (!rs.length) {
+    rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear();
+    return box.replaceChildren(el("div", { class: "empty", text: "nobody here" }));
+  }
   const teams = new Map(), nodes = new Map();
   for (const r of rs) {
     const node = { r, kids: [] };
@@ -1825,21 +1861,39 @@ function renderRoster(s) {
   const size = n => n.size ??= n.kids.reduce((a, k) => a + 1 + size(k), 0);  // once per node
   const toggles = new Map();
   const entry = n => {
-    if (!n.kids.length) return memberEntry(n.r, null);
-    const key = n.r.agent_key, open = ui.openKids.has(key), count = size(n);
-    const words = count === 1 ? "1 sub-agent" : `${count} sub-agents`;
-    const b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
-      title: open ? "fold the sub-agents" : "show the sub-agents", onclick: () => toggleKids(key) }, open ? "▾" : "▸ " + words);
-    b._fold = key;
-    toggles.set(key, b);
-    return memberEntry(n.r, b);
+    const key = n.r.agent_key, c = team && !n.r.parent ? term.cards.get(key) : null;
+    let b = null;
+    if (n.kids.length) {
+      const open = ui.openKids.has(key), count = size(n);
+      const words = count === 1 ? "1 sub-agent" : `${count} sub-agents`;
+      b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
+        title: open ? "fold the sub-agents" : "show the sub-agents", onclick: ev => { ev.stopPropagation(); toggleKids(key); } },
+        open ? "▾" : "▸ " + words);
+      b._fold = key;
+      toggles.set(key, b);
+    }
+    return c ? managedEntry(c, n.r, b) : memberEntry(n.r, b);
   };
-  const branch = list => el("ul", { class: "kids" }, list.map(n =>
-    el("li", {}, entry(n), n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n.kids) : null)));
+  const subtree = n => n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n.kids) : null;
+  const branch = list => el("ul", { class: "kids" }, list.map(n => el("li", {}, entry(n), subtree(n))));
   // A rebuild keeps the keyboard focus on the toggle that had it.
   const a = document.activeElement, focus = a && a.classList && a.classList.contains("fold") ? a._fold : null;
-  replace("roster", el("div", { class: "tree" }, [...teams].map(([t, list]) =>
-    el("div", { class: "teamnode" }, el("div", { class: "team", text: t || "(no team)" }), branch(list)))));
+  // The kept nodes: made the first time, their children set in place; those no longer shown go.
+  const kept = (map, key, make) => { if (!map.has(key)) map.set(key, make()); const x = map.get(key); x.used = true; return x; };
+  for (const map of [rosterView.teams, rosterView.items]) for (const x of map.values()) x.used = false;
+  const tree = rosterView.tree ||= el("div", { class: "tree" });
+  setChildren(tree, [...teams].map(([t, list]) => {
+    const tn = kept(rosterView.teams, t, () => ({ node: el("div", { class: "teamnode" }, el("div", { class: "team", text: t || "(no team)" }),
+                                                        el("ul", { class: "kids" })) }));
+    setChildren(tn.node.lastElementChild, list.map(n => {
+      const it = kept(rosterView.items, n.r.agent_key, () => ({ node: el("li", {}) }));
+      setChildren(it.node, [entry(n), subtree(n)]);
+      return it.node;
+    }));
+    return tn.node;
+  }));
+  for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
+  setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
 }
 // Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
@@ -2387,11 +2441,12 @@ document.getElementById("qmodalclose").addEventListener("click", () => setQuesti
 document.getElementById("qmodal").addEventListener("click", e => { if (e.target.id === "qmodal") setQuestionsOpen(false); });
 
 
-// Terminals of a managed team (docs/managed.md): a card per root member, in roster order, and an Add
-// member card. A collapsed card holds no connection; opening it attaches a terminal through this
-// server (`term/<team>/<NAME>`), which relays to the bridge on the team's host; collapsing detaches.
-// Cards persist across snapshots (an open terminal must survive a refresh); only their texts change.
-const term = { topic: null, cards: new Map(), add: null, xterm: null };
+// Terminals of a managed team (docs/managed.md): in the Team section, a row per root member (a card,
+// `termCard`), and the Add member popup. A closed row holds no connection; opening it attaches a
+// terminal through this server (`term/<team>/<NAME>`), which relays to the bridge on the team's
+// host; closing detaches. Rows persist across snapshots (an open terminal must survive a refresh);
+// only their texts change. `team` is the managed team shown, or null.
+const term = { topic: null, team: null, cards: new Map(), add: null, xterm: null };
 function loadScript(src) {
   return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
 }
@@ -2541,20 +2596,26 @@ function layoutSave(n, arrangement) {
   layoutState.plan = null;  // nothing applied is kept: Reset layout gives the automatic arrangement
   layoutUpdate();
 }
+// The sections shown. Team carries the terminals while the shown team is managed (`term.team`), and
+// is then shown even when `[web] layout` leaves it out, as the terminals always are.
 function layoutSections() {
-  const names = [...(document.getElementById("sec-terminals").hidden ? [] : ["terminals"]),
-                 ...layoutConf.order.filter(n => layoutHas.has(n) && LAYOUT_SECTIONS[n])];
-  const out = names.map(name => ({ name, min: LAYOUT_SECTIONS[name][0], weight: LAYOUT_SECTIONS[name][1] }));
+  const terminals = Boolean(term.team);
+  const names = layoutConf.order.filter(n => layoutHas.has(n) && LAYOUT_SECTIONS[n]);
+  if (terminals && !names.includes("team")) names.unshift("team");
+  const out = names.map(name => name === "team" && terminals
+    ? { name, min: LAYOUT_TEAM_TERMINALS[0], weight: LAYOUT_TEAM_TERMINALS[1], first: true }
+    : { name, min: LAYOUT_SECTIONS[name][0], weight: LAYOUT_SECTIONS[name][1] });
   if (fileView.open) out.push({ name: "file", min: Math.max(LAYOUT_FILE_MIN, fileSideWidth()), weight: 0 });
   return out;
 }
+// The sections a plan was made for, with their minimums and weights (Team's change with its terminals).
+const layoutShown = sections => JSON.stringify(sections.filter(s => s.name !== "file").map(s => [s.name, s.min, s.weight]).sort());
 // The arrangements by column count: the user's, else for two columns `[web] layout`'s. While the
 // same sections are shown, the automatic arrangement applied stays as long as its count does and
 // it fits: a change of width alone moves sections only when the count changes or they no longer fit.
 function layoutArrangements(sections) {
   const saved = { ...(layoutConf.two ? { 2: layoutConf.two } : {}), ...layoutState.saved }, cur = layoutState.plan;
-  const names = cols => JSON.stringify(cols.flat().sort());
-  if (cur && !cur.phone && !saved[cur.n] && names(cur.cols.map(c => c.names)) === names(sections.filter(s => s.name !== "file").map(s => s.name)))
+  if (cur && !cur.phone && !saved[cur.n] && cur.shown === layoutShown(sections))
     saved[cur.n] = { cols: cur.cols.map(c => c.names), fr: null };
   return saved;
 }
@@ -2564,21 +2625,30 @@ function layoutUpdate() {
     ? { n: 1, width: innerWidth, fr: null, file: null, phone: true,
         cols: [{ names: sections.filter(s => s.name !== "file").map(s => s.name), min: 0, weight: 1, width: 1 }] }
     : layoutPlan(innerWidth, sections, layoutArrangements(sections));
+  plan.shown = layoutShown(sections);
   applyLayout(plan);
 }
 function layoutSoon() {
   if (!layoutState.frame) layoutState.frame = requestAnimationFrame(() => { layoutState.frame = 0; layoutUpdate(); });
 }
-// Children of `box` into the order of `nodes` (all in it): the longest run already in order stays,
-// and only the others move.
+// Children of `box` into the order of `nodes` (each in it, or new to it, but no others): the longest
+// run already in order stays, and only the others move or are inserted.
 function layoutOrder(box, nodes) {
   const cur = [...box.children], pos = nodes.map(n => cur.indexOf(n));
-  const len = pos.map(() => 1), prev = pos.map(() => -1);
+  const len = pos.map(p => p < 0 ? 0 : 1), prev = pos.map(() => -1);
   for (let j = 0; j < pos.length; j++)
-    for (let i = 0; i < j; i++) if (pos[i] < pos[j] && len[i] + 1 > len[j]) { len[j] = len[i] + 1; prev[j] = i; }
-  const keep = new Set();
-  for (let j = len.indexOf(Math.max(0, ...len)); j >= 0; j = prev[j]) keep.add(j);
+    for (let i = 0; i < j; i++) if (pos[i] >= 0 && pos[i] < pos[j] && len[i] + 1 > len[j]) { len[j] = len[i] + 1; prev[j] = i; }
+  const keep = new Set(), most = Math.max(0, ...len);
+  for (let j = most ? len.indexOf(most) : -1; j >= 0; j = prev[j]) keep.add(j);
   for (let j = nodes.length - 1; j >= 0; j--) if (!keep.has(j)) box.insertBefore(nodes[j], nodes[j + 1] || null);
+}
+// The children of `box` are `nodes` (nulls left out), in order: those not among them leave, the
+// others stay unless their order changed (layoutOrder), so a node that holds the focus keeps it.
+function setChildren(box, nodes) {
+  nodes = nodes.filter(n => n != null);
+  const want = new Set(nodes);
+  for (const n of [...box.children]) if (!want.has(n)) n.remove();
+  layoutOrder(box, nodes);
 }
 function layoutColumn() {
   return el("div", { class: "lcol" }, el("div", { class: "colgrip", title: "drag to resize; double-click: the automatic widths" }),
@@ -2986,11 +3056,13 @@ function termLinkClicks(c) {
     }, true);
   }
 }
+// A managed member's row in the roster (managedEntry fills `main` with the roster's line and adds
+// its status): the session state, last activity and controls, and the terminal under the row.
 function termCard(topic, name) {
   const c = { topic, name, open: false, ws: null, xt: null, fit: null, busy: false };
   const stop = ev => ev.stopPropagation();
-  c.fields = { name: el("b", { class: "tname", text: name }), cli: el("span", { class: "cli" }), msg: el("span", { class: "muted" }),
-               sess: el("span", { class: "tsess" }), act: el("span", { class: "num faint" }) };
+  c.fields = { sess: el("span", { class: "tsess" }), act: el("span", { class: "num faint", title: "last activity" }) };
+  c.main = el("span", { class: "tmain" });
   c.buttons = {};
   for (const a of ["start", "stop", "restart"])
     c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), onclick: ev => { stop(ev); termControl(c, a); } });
@@ -2999,12 +3071,14 @@ function termCard(topic, name) {
                                     onclick: ev => { stop(ev); openDir(c, "", {}); } });
   const btns = el("span", { class: "tbtns", onclick: stop }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart,
                   el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh"));
-  c.head = el("div", { class: "thead", role: "button", "aria-expanded": "false", onclick: () => termToggle(c) },
-              c.fields.name, c.fields.cli, c.fields.msg, c.fields.sess, c.fields.act, btns);
+  c.head = el("div", { class: "line thead", role: "button", "aria-expanded": "false", title: "open or close the terminal",
+                       // A tap on the name shows the member's card (touch), not the terminal.
+                       onclick: ev => { if (!(isTouch && ev.target.closest("[data-card]"))) termToggle(c); } },
+              c.main, c.fields.sess, c.fields.act, btns);
   c.note = el("div", { class: "tnote" });
   c.host = el("div", { class: "tterm" });
   c.body = el("div", { class: "tbody", hidden: "" }, c.host);
-  c.box = el("div", { class: "tcard" }, c.head, c.note, c.body);
+  c.box = el("div", { class: "member tmember" }, c.head, c.note, c.body);
   return c;
 }
 async function termToggle(c) {
@@ -3035,7 +3109,7 @@ async function termToggle(c) {
   ws.binaryType = "arraybuffer"; c.ws = ws;
   const enc = new TextEncoder();
   ws.onmessage = e => { if (c.xt) c.xt.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data)); };
-  ws.onclose = () => { if (c.ws === ws) { c.ws = null; if (c.open) termNote(c, "detached: collapse and open the card to attach again"); } };
+  ws.onclose = () => { if (c.ws === ws) { c.ws = null; if (c.open) termNote(c, "detached: close and open the terminal to attach again"); } };
   c.xt.onData(d => { if (ws.readyState === 1) ws.send(enc.encode(d)); });
   c.xt.onBinary(d => { if (ws.readyState === 1) ws.send(Uint8Array.from(d, ch => ch.charCodeAt(0))); });
   c.xt.onResize(({ cols, rows }) => { if (ws.readyState === 1) ws.send(JSON.stringify({ resize: [cols, rows] })); });
@@ -3084,46 +3158,38 @@ async function submitAdd(a) {
   } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
   a.button.disabled = false;
 }
-function renderTerminals(s) {
-  const sec = document.getElementById("sec-terminals");
-  const team = ui.topic && (s.managed || []).find(t => t.topic === ui.topic);
-  if (!team || !s.token || term.topic !== (team && team.topic)) {
+// The managed team shown (`term.team`): the selected team when it is managed and the page has the
+// token. This keeps one terminal row per member (by lower-cased name, the roster's key) with its
+// session state and last activity current; renderRoster places the rows. Another team, or none,
+// closes them all.
+function termSync(s) {
+  const team = (ui.topic && s.token && (s.managed || []).find(t => t.topic === ui.topic)) || null;
+  if (term.topic !== (team ? team.topic : null)) {
     for (const c of term.cards.values()) termClose(c);
     term.cards.clear(); term.add = null; term.topic = team ? team.topic : null;
     document.getElementById("addbody").replaceChildren();
     if (activePopup === "addmember") setPopup(null);
   }
-  sec.hidden = !team || !s.token;
-  if (sec.hidden) return;
-  setText("termcount", String(team.members.length));
-  setText("termhost", `on ${team.host}${team.online ? "" : " (offline)"}`);
+  term.team = team;
+  document.getElementById("termaddbtn").hidden = !team;
+  setText("termhost", team ? `on ${team.host}${team.online ? "" : " (offline)"}` : "");
+  if (!team) return;
   const seen = new Set();
   for (const m of team.members) {
     const key = m.name.toLowerCase();
     seen.add(key);
     if (!term.cards.has(key)) term.cards.set(key, termCard(team.topic, m.name));
     const c = term.cards.get(key), [st, cls] = sessionText(m), f = c.fields;
-    f.cli.textContent = m.cli + (m.model ? "/" + shortModel(m.model) : "");
-    f.msg.textContent = memberState(s, m.name);
     f.sess.textContent = st; f.sess.className = "tsess " + cls;
     f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
-    f.act.title = "last activity";
   }
   for (const [k, c] of term.cards) if (!seen.has(k)) { termClose(c); term.cards.delete(k); }
-  // Add member is a popup (the header's button): its form is built once per team.
+  // Add member is a popup (the Team header's button): its form is built once per team.
   if (!term.add) {
     term.add = addCard(team);
     document.getElementById("addbody").replaceChildren(term.add.box);
     setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
   }
-  // Cards move only when the set or the order changes: moving a card's node takes the keyboard
-  // focus out of its terminal, so the cards are compared with the wrapper's own children.
-  const list = document.getElementById("terminals");
-  let wrap = list.firstElementChild;
-  if (!wrap) { wrap = el("div", { class: "tcards" }); list.append(wrap); }
-  const want = team.members.map(m => term.cards.get(m.name.toLowerCase()).box);
-  if (want.length !== wrap.children.length || want.some((b, i) => wrap.children[i] !== b))
-    wrap.replaceChildren(...want);
 }
 function render() {
   if (!snap) return;
@@ -3133,12 +3199,13 @@ function render() {
   section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("prs", s.prs, () => renderPRs(s));
-  section("roster", [s.roster, [...ui.openKids]], () => renderRoster(s));
+  termSync(s);  // before the roster, whose managed members' entries are their terminal rows
+  const managed = term.team && term.team.members.map(m => [m.name, m.role, m.cli, m.model]);
+  section("roster", [s.roster, [...ui.openKids], managed], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
-  renderTerminals(s);
-  layoutUpdate();  // after the settings and Terminals: a section shown or hidden changes the columns
+  layoutUpdate();  // after the settings and the terminals: Team's width and place follow them
   section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
   section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;

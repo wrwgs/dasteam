@@ -1,6 +1,7 @@
-"""The dashboard's Terminals section: a snapshot that changes no card leaves the cards where they
-are, so an open terminal keeps the keyboard focus while the page refreshes; a terminal takes the
-page's light or dark colours and follows a change."""
+"""The terminals of a managed team, in its Team section: each member's roster row carries its
+terminal, and the roster is keyed, so a snapshot leaves an open terminal's node where it is and it
+keeps the keyboard focus while the page refreshes; a terminal takes the page's light or dark colours
+and follows a change."""
 
 from __future__ import annotations
 
@@ -14,51 +15,105 @@ PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
 class TestTerminalCardsPage(unittest.TestCase):
-    def test_refresh_keeps_cards_in_place(self) -> None:
+    def test_roster_rows_carry_the_terminals(self) -> None:
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
-const src = page.match(/^function renderTerminals\(s\) \{.*?^\}/ms)[0];
-// A minimal DOM that counts every move of a node that already has a parent.
-let moves = 0;
+const pick = re => page.match(re)[0];
+const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
+// A minimal DOM that records every move of a node that already has a parent.
+const moved = [];
 class Node {
-  constructor(tag) { this.tag = tag; this.children = []; this.parent = null; this.hidden = false; }
+  constructor(tag) { this.tag = tag; this.children = []; this.parentNode = null; this.hidden = false; this.textContent = ""; }
   get firstElementChild() { return this.children[0] || null; }
-  append(...kids) {
-    for (const k of kids) {
-      if (k.parent) { k.parent.children = k.parent.children.filter(x => x !== k); moves++; }
-      k.parent = this; this.children.push(k);
-    }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  detach() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); moved.push(this); } }
+  append(...kids) { for (const k of kids) { k.detach(); k.parentNode = this; this.children.push(k); } }
+  insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
+  replaceChildren(...kids) {  // a node put back counts as moved, as the browser takes its focus
+    const old = this.children; this.children = [];
+    for (const k of old) { k.parentNode = null; if (kids.includes(k)) moved.push(k); }
+    this.append(...kids);
   }
-  replaceChildren(...kids) { for (const k of this.children) k.parent = null; this.children = []; this.append(...kids); }
+  setAttribute() {}
 }
-const terminals = new Node("div"), sec = new Node("section"), addbody = new Node("div");
-const document = { getElementById: id => ({ terminals, addbody })[id] || sec };
+const ids = { roster: new Node("div"), addbody: new Node("div"), termaddbtn: new Node("button") };
+const document = { getElementById: id => ids[id] || (ids[id] = new Node("x")), activeElement: null };
+const el = (tag, attrs, ...kids) => {
+  const n = new Node(tag); n.className = (attrs || {}).class || ""; n.textContent = (attrs || {}).text || "";
+  n.append(...kids.flat().filter(k => k != null && typeof k === "object")); return n;
+};
 let activePopup = null; const setPopup = k => { activePopup = k; };
-const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.append(...kids.flat().filter(Boolean)); return n; };
-const ui = { topic: "t" }, term = { topic: null, cards: new Map(), add: null };
-const setText = () => {}, shortModel = x => x, age = x => x;
-const sessionText = () => ["running", "running"], memberState = () => "listening";
-const termCard = () => ({ box: new Node("card"), fields: { cli: {}, msg: {}, sess: {}, act: {} } });
-const addCard = () => ({ box: new Node("add") }), termClose = () => {};
-const renderTerminals = eval("(" + src + ")");
-const members = [{ name: "TrialA", cli: "claude" }, { name: "TrialB", cli: "claude" }];
-const snap = m => ({ token: "k", t: 0, managed: [{ topic: "t", host: "h", online: true, members: m }] });
-renderTerminals(snap(members));
-// The member cards in the section; Add member only in its popup.
-assert.equal(terminals.firstElementChild.children.length, 2);
-assert.equal(addbody.children[0].tag, "add");
-// Refreshes that change no card move none.
-const before = moves;
-renderTerminals(snap(members)); renderTerminals(snap(members));
-assert.equal(moves, before);
-// A new member changes the set: the cards are laid out again; the popup's form stays.
-const form = addbody.children[0];
-renderTerminals(snap([...members, { name: "TrialC", cli: "codex" }]));
-assert.equal(terminals.firstElementChild.children.length, 3);
-assert.equal(addbody.children[0], form);
-""", str(PAGE)], check=True)
+const ui = { topic: "t", query: "", openKids: new Set() };
+const texts = {}, setText = (id, t) => { texts[id] = t; };
+const shortModel = x => x, age = x => String(x), matches = () => true, memberCard = () => null, toggleKids = () => {};
+const rosterInTopic = r => (r.topics || []).includes(ui.topic);
+const termControl = () => {}, termToggle = () => {}, openDir = () => {}, termClose = c => { c.closed = true; };
+const addCard = () => ({ box: new Node("add") });
+eval(pick(/^const term = .*$/m) + "\n" + pick(/^const rosterView = .*$/m) + "\n"
+     + ["layoutOrder", "setChildren", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
+        "renderRoster", "termCard", "termSync"].map(fn).join("\n")
+     + "\nglobalThis.T = { term, renderRoster, termSync };");
+const row = (agent, extra) => ({ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening", cli: "claude",
+                                 topics: ["t"], age_s: 5, ...extra });
+const member = name => ({ name, cli: "claude", role: "developer", state_known: true, session: { running: true, activity: 1 } });
+const snap = (roster, members) => ({ token: "k", t: 10, roster, managed: [{ topic: "t", host: "h", online: true, members }] });
+const render = s => { T.termSync(s); T.renderRoster(s); };
+const items = () => ids.roster.firstElementChild.children[0].lastElementChild.children;  // the team's member items
+const names = () => items().map(li => li.children[0].tag === "div" && li.children[0].className.includes("tmember")
+  ? "T:" + li.children[0].children[0].children[0].children[0].textContent : li.children[0].children[0].children[0].textContent);
 
+// The managed team's members are their terminal rows; a plain roster entry stays a plain row; a
+// managed member that is not on the roster (never joined) gets a row too, after the others.
+const roster = [row("Ada"), row("Plain"), row("Ada.sub", { parent: "ada" })];
+let s = snap(roster, [member("Ada"), member("Zed")]);
+render(s);
+assert.deepEqual(names(), ["T:Ada", "Plain", "T:Zed"]);
+assert.equal(texts.rcount, "4");
+assert.equal(ids.termaddbtn.hidden, false);
+assert.equal(ids.addbody.children[0].tag, "add");
+const ada = T.term.cards.get("ada"), zed = T.term.cards.get("zed");
+assert.equal(items()[0].children[0], ada.box);
+assert.equal(items()[2].children[0], zed.box);
+// The never-joined member shows that, with its CLI; the session fields are the card's.
+assert.ok(zed.main.children.some(n => n.className === "state not joined"));
+assert.equal(ada.fields.sess.textContent, "running");
+// The sub-agent stays folded under its parent, with no terminal of its own.
+assert.equal(items()[0].children.length, 1);
+assert.equal(T.term.cards.has("ada.sub"), false);
+
+// Re-renders with an open terminal keep its node where it is: not moved, nor anything above it.
+ada.open = true;
+const chain = n => { const out = []; for (; n; n = n.parentNode) out.push(n); return out; };
+const before = chain(ada.box);
+moved.length = 0;
+render(s); render(snap([...roster.map(r => ({ ...r, age_s: 9 }))], [member("Ada"), member("Zed")]));
+assert.deepEqual(chain(ada.box), before);
+assert.ok(!moved.some(n => before.includes(n)), "an ancestor of the open terminal moved");
+assert.ok(!moved.includes(ada.body), "the open terminal moved");
+assert.equal(ada.closed, undefined);
+
+// A new member's row is inserted where it belongs; the open row stays.
+moved.length = 0;
+render(snap([row("Ada"), row("Bob"), row("Plain"), row("Ada.sub", { parent: "ada" })], [member("Ada"), member("Zed")]));
+assert.deepEqual(names(), ["T:Ada", "Bob", "Plain", "T:Zed"]);
+assert.deepEqual(chain(ada.box), before);
+assert.ok(!moved.some(n => before.includes(n)));
+// The never-joined member joins: its row becomes the roster's, the same terminal row.
+render(snap([row("Ada"), row("Bob"), row("Plain"), row("Zed"), row("Ada.sub", { parent: "ada" })], [member("Ada"), member("Zed")]));
+assert.deepEqual(names(), ["T:Ada", "Bob", "Plain", "T:Zed"]);
+assert.equal(T.term.cards.get("zed"), zed);
+assert.ok(zed.main.children.some(n => n.className === "state listening"));
+// The Add member form stays; another team closes the terminals and leaves plain rows.
+const form = ids.addbody.children[0];
+render(s);
+assert.equal(ids.addbody.children[0], form);
+render({ ...s, managed: [] });
+assert.equal(ada.closed, true);
+assert.equal(ids.termaddbtn.hidden, true);
+assert.deepEqual(names(), ["Ada", "Plain"]);
+""", str(PAGE)], check=True)
 
     def test_terminals_follow_the_page_theme(self) -> None:
         subprocess.run(["node", "-e", r"""
