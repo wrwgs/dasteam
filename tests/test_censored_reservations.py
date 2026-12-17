@@ -1,66 +1,114 @@
-"""Failed/preempted runs are lower bounds, never completed workload samples."""
+"""Only a run ended by a memory path is censored (a lower bound); a run that failed otherwise is
+an ordinary run for memory. A censored run floors the next reservations of its command."""
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
-from dasteam.store.db import LocalStore
+from dasteam.queue.scheduler import MEMORY_KILL_EXIT, History, default_plan_estimate, model_plan_estimate
+from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from test_private_memory import _prior, _row, _spec, _stamp
 
 
+def _killed(key: str, family: str, *, anon: float, private: float | None = None,
+            mapped: float | None = None, source: str | None = None) -> dict:
+    """A run ended by a memory path, as the dispatcher records it."""
+    row = _row(key, family, anon=anon, private=private, mapped=mapped, source=source)
+    row.update(exit_code=MEMORY_KILL_EXIT, censored=1)
+    return row
+
+
 class CensoredReservationTests(unittest.TestCase):
-    def test_failed_only_cannot_qualify_private_and_floor_survives_all_plans(self):
-        cfg = QueueConfig(name='q', private_memory_admission=True)
-        failed = _row('k|child', 'k|f', anon=12, private=None, mapped=None, source=None)
-        failed.update(exit_code=1, wall_s=0.5, censored=0)
-        history = History(_stamp(_prior() + [failed]), cfg=cfg)
-        spec = _spec('/tmp')
-        self.assertIsNone(history._level_private([failed]))
-        self.assertEqual(history.censored_floor_gib(spec), 12)
-        estimate = default_plan_estimate(history, spec)
-        self.assertGreaterEqual(estimate.bound_gib, 12)
-        self.assertNotEqual(estimate.src, 'private')
-        self.assertIsNone(estimate.mapped_gib)
-        raw = [1, 1, 1, 1, 1, 1, 1, 1]
-        estimate = model_plan_estimate(raw, raw, {**spec, 'mem_gib': 0.5}, history)
-        self.assertGreaterEqual(estimate.bound_gib, 12)
-        self.assertEqual(history.private_shadow(spec, 12, 'model')['status'], 'unavailable')
-
-    def test_completed_history_does_not_remove_prior_failure_floor(self):
-        cfg = QueueConfig(name='q', private_memory_admission=True)
-        failed = _row('k|child', 'k|f', anon=18, private=None, mapped=None, source=None)
-        failed.update(exit_code=-9, censored=1)
-        success = _row('k|child', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
-        history = History(_stamp(_prior() + [failed, success]), cfg=cfg)
-        self.assertEqual(history.censored_floor_gib(_spec('/tmp')), 18)
-        self.assertGreaterEqual(default_plan_estimate(history, _spec('/tmp')).bound_gib, 18)
-        self.assertIsNone(history.shard_private_profile(_spec('/tmp')))
-
-    def test_failed_split_floors_private_without_bypassing_it(self):
+    def test_failed_non_memory_run_is_an_ordinary_run_for_memory(self):
+        """A run that failed by its exit code is not censored: no floor, and its private peak
+        is one of its command's peaks like a success's."""
         cfg = QueueConfig(name='q', private_memory_admission=True)
         good = _row('k|child', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
         failed = _row('k|child', 'k|f', anon=9, private=7, mapped=2, source='rss_adjusted')
         failed.update(exit_code=1, censored=0)
         history = History(_stamp(_prior() + [good, failed]), cfg=cfg)
         spec = {**_spec('/tmp'), 'workspace': '/tmp'}
-        self.assertEqual(history.censored_private_floor_gib(spec), (7, False))
+        self.assertEqual(history.censored_floor_gib(spec), 0)
+        self.assertEqual(history.censored_private_floor_gib(spec), 0)
+        profile = history.shard_private_profile(spec)
+        self.assertIsNotNone(profile)
+        self.assertEqual((profile[0], profile[2], profile[3]), (4.0, 'exact(2)', 2.0))
+        estimate = default_plan_estimate(history, {**spec, 'mem_gib': 0.5})
+        self.assertEqual(estimate.src, 'private')
+        self.assertIsNotNone(estimate.mapped_gib)
+
+    def test_short_failure_is_neither_a_floor_nor_a_sample(self):
+        """A run that failed in under 2 s without a memory path adds nothing: no floor, no level."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        failed = _row('k|child', 'k|f', anon=12, private=None, mapped=None, source=None)
+        failed.update(exit_code=1, wall_s=0.5, censored=0)
+        history = History(_stamp(_prior() + [failed]), cfg=cfg)
+        spec = {**_spec('/tmp'), 'workspace': '/tmp'}
+        self.assertIsNone(history._level_private([failed]))
+        self.assertEqual(history.censored_floor_gib(spec), 0)
+        self.assertEqual(history.censored_private_floor_gib(spec), 0)
+        self.assertEqual(history.shard_private_profile(spec)[2], 'global(60)')
+
+    def test_split_less_kill_floors_private_at_its_total_size(self):
+        """A run ended by a memory path without a private/mapped split floors the private bound
+        at the total size it reached, under the cap, and the command takes its level as any
+        command does: exact, family or global."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        good = _row('k|child', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
+        siblings = [_row('k|sibling', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
+                    for _ in range(5)]
+        cases = {'exact(1)': ('k|f', [good]), 'family(5)': ('k|f', siblings), 'global(60)': ('new|f', [])}
+        for level, (family, rows) in cases.items():
+            with self.subTest(level=level):
+                killed = _killed('k|child', family, anon=11)
+                history = History(_stamp(_prior() + rows + [killed]), cfg=cfg)
+                spec = {**_spec('/tmp'), 'key_family': family, 'workspace': '/tmp'}
+                profile = history.shard_private_profile(spec)
+                self.assertIsNotNone(profile)
+                self.assertEqual((profile[1], profile[2]), (11, level))
+                self.assertEqual(history.censored_private_floor_gib(spec), 11)
+                self.assertLess(profile[1], cfg.max_shard_mem_cap_gib)
+                estimate = default_plan_estimate(history, spec)
+                self.assertEqual(estimate.src, 'private')
+                self.assertEqual(estimate.bound_gib, 11)
+                self.assertIsNotNone(estimate.mapped_gib)
+                self.assertEqual(history.private_shadow(spec, 24, 'default')['source'], level)
+
+    def test_completed_history_does_not_remove_prior_kill_floor(self):
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        killed = _killed('k|child', 'k|f', anon=18)
+        success = _row('k|child', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
+        history = History(_stamp(_prior() + [killed, success]), cfg=cfg)
+        spec = {**_spec('/tmp'), 'workspace': '/tmp'}
+        self.assertEqual(history.censored_floor_gib(spec), 18)
+        self.assertGreaterEqual(default_plan_estimate(history, spec).bound_gib, 18)
+        raw = [1, 1, 1, 1, 1, 1, 1, 1]
+        self.assertGreaterEqual(model_plan_estimate(raw, raw, {**spec, 'mem_gib': 0.5}, history).bound_gib, 18)
+        self.assertGreaterEqual(history.shard_private_profile(spec)[1], 18)
+
+    def test_kill_with_split_floors_private_at_its_private_peak(self):
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        good = _row('k|child', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
+        killed = _killed('k|child', 'k|f', anon=9, private=7, mapped=2, source='rss_adjusted')
+        history = History(_stamp(_prior() + [good, killed]), cfg=cfg)
+        spec = {**_spec('/tmp'), 'workspace': '/tmp'}
+        self.assertEqual(history.censored_private_floor_gib(spec), 7)
         estimate = default_plan_estimate(history, {**spec, 'mem_gib': 0.5})
         self.assertEqual(estimate.src, 'private')
         self.assertGreaterEqual(estimate.bound_gib, 7)
         self.assertIsNotNone(estimate.mapped_gib)
 
-    def test_failed_split_without_exact_success_takes_family_level_floored(self):
-        """A command whose only run failed with a split takes its family's level (the levels
-        are ordered, exact > family > global), floored at the failed run's private peak."""
+    def test_kill_with_split_without_exact_success_takes_family_level_floored(self):
+        """A command whose only run was killed with a split takes its family's level (the levels
+        are ordered, exact > family > global), floored at the killed run's private peak."""
         cfg = QueueConfig(name='q', private_memory_admission=True)
         siblings = [_row('k|sibling', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
                     for _ in range(5)]
-        failed = _row('k|child', 'k|f', anon=4, private=3, mapped=3, source='rss_adjusted')
-        failed.update(exit_code=1, censored=0)
-        history = History(_stamp(_prior() + siblings + [failed]), cfg=cfg)
+        killed = _killed('k|child', 'k|f', anon=4, private=3, mapped=3, source='rss_adjusted')
+        history = History(_stamp(_prior() + siblings + [killed]), cfg=cfg)
         spec = {**_spec('/tmp'), 'workspace': '/tmp'}
-        self.assertEqual(history.censored_private_floor_gib(spec), (3, False))
+        self.assertEqual(history.censored_private_floor_gib(spec), 3)
         profile = history.shard_private_profile(spec)
         self.assertIsNotNone(profile)
         self.assertEqual((profile[0], profile[2], profile[3]), (1.0, 'family(5)', 3.0))
@@ -89,10 +137,10 @@ class CensoredReservationTests(unittest.TestCase):
         at the private size the kill recorded."""
         cfg = QueueConfig(name='q', private_memory_admission=True)
         killed = _row('new|child', 'new|f', anon=8, private=7, mapped=1, source='rss_adjusted')
-        killed.update(exit_code=-9, censored=1)
+        killed.update(exit_code=MEMORY_KILL_EXIT, censored=1)
         history = History(_stamp(_prior() + [killed]), cfg=cfg)
         spec = {**_spec('/tmp', key='new|child'), 'key_family': 'new|f', 'workspace': '/tmp'}
-        self.assertEqual(history.censored_private_floor_gib(spec), (7, False))
+        self.assertEqual(history.censored_private_floor_gib(spec), 7)
         profile = history.shard_private_profile(spec)
         self.assertIsNotNone(profile)
         self.assertEqual(profile[2], 'global(60)')
@@ -101,31 +149,48 @@ class CensoredReservationTests(unittest.TestCase):
         self.assertEqual(estimate.src, 'private')
         self.assertGreaterEqual(estimate.bound_gib, 7)
 
-    def test_preemption_without_split_uses_combined_floor(self):
-        cfg = QueueConfig(name='q', private_memory_admission=True)
-        good = _row('k|child', 'k|f', anon=2, private=1, mapped=1, source='rss_adjusted')
-        killed = _row('k|child', 'k|f', anon=11, private=None, mapped=None, source=None)
-        killed.update(exit_code=-9, censored=1)
-        history = History(_stamp(_prior() + [good, killed]), cfg=cfg)
-        estimate = default_plan_estimate(history, _spec('/tmp'))
-        self.assertNotEqual(estimate.src, 'private')
-        self.assertGreaterEqual(estimate.bound_gib, 11)
-        self.assertIsNone(estimate.mapped_gib)
-
-    def test_store_reload_preserves_censored_floor(self):
+    def test_store_records_censored_as_the_dispatcher_classifies_it(self):
+        """The store keeps the dispatcher's classification: a memory-path end is censored and
+        floors the reload; a failure by exit code is not."""
         with tempfile.TemporaryDirectory() as td:
             cfg = load_config(home=Path(td), allow_unsafe_fs=True)
             store = LocalStore(cfg)
             self.addCleanup(store.close)
             store.record_shard_history(queue_name='default', key_exact='k|child', key_family='k|f',
-                                       anon_gib=9.75, mean_cores=1, wall_s=0.1, exit_code=1)
+                                       anon_gib=9.75, mean_cores=1, wall_s=30, exit_code=MEMORY_KILL_EXIT,
+                                       censored=True)
+            store.record_shard_history(queue_name='default', key_exact='k|child', key_family='k|f',
+                                       anon_gib=12.5, mean_cores=1, wall_s=30, exit_code=1)
             rows = store.load_shard_history(queue_name='default')
-            self.assertEqual(rows[-1]['censored'], 1)
+            self.assertEqual([r['censored'] for r in rows], [1, 0])
             store.close()
             reopened = LocalStore(cfg)
             self.addCleanup(reopened.close)
             history = History(reopened.load_shard_history(queue_name='default'), cfg=QueueConfig(name='default'))
             self.assertEqual(history.censored_floor_gib(_spec('/tmp')), 9.75)
+
+    def test_upgrade_to_40_clears_censored_on_runs_not_ended_by_a_memory_path(self):
+        """A writer before version 40 marked every non-zero exit censored; the upgrade keeps
+        the memory-path ends (`MEMORY_KILL_EXIT`) and clears the others."""
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(home=Path(td), allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            for rc in (MEMORY_KILL_EXIT, 1, 0):
+                store.record_shard_history(queue_name='default', key_exact='k|child', key_family='k|f',
+                                           anon_gib=5, mean_cores=1, wall_s=30, exit_code=rc,
+                                           censored=rc == MEMORY_KILL_EXIT)
+            store.close()
+            conn = sqlite3.connect(cfg.db_path)
+            conn.execute("UPDATE shard_history SET censored = 1 WHERE exit_code != 0")
+            conn.execute("PRAGMA user_version = 39")
+            conn.commit()
+            conn.close()
+            store = LocalStore(cfg)  # migrates
+            self.addCleanup(store.close)
+            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+            rows = store.load_shard_history(queue_name='default')
+            self.assertEqual([(r['exit_code'], r['censored']) for r in rows],
+                             [(MEMORY_KILL_EXIT, 1), (1, 0), (0, 0)])
 
 
 if __name__ == '__main__':
