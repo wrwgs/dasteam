@@ -73,13 +73,19 @@ and the mapped expectation come from the same level only: the command's own runs
 include an `rss_adjusted` mapped figure, otherwise its family when the family has one and at
 least three non-censored private peaks. The bound is that typical under the same spread rule
 as the combined reservation: the command shrunk to its family, the family to the global
-private fit, at the same exceedance target. A run's score compares its private peak with the
+private fit, at the same exceedance target. A private peak cannot exceed the overall peak,
+so the private reservation is the minimum of that spread and the combined reservation of
+the same start. A run's score compares its private peak with the
 private typical that level would have planned from earlier private peaks (the last twenty,
 the same median, 0.25 GiB floor and rounding), not with the stored combined `typ_gib`. A run
 with no such prior typical is not scored. The order statistic applies only once the
 command's own window defines one. A level with no private spread fit, a global private
-distribution on its own, a level with no adjusted mapped figure, or a `cwd` that is not
-inside a checkout keeps today's combined reservation and adds no tree charge. The checkout is the working tree the shard's `cwd` belongs to
+distribution on its own, or a level with no adjusted mapped figure keeps today's combined
+reservation and adds no tree charge. The charge key is the git checkout of `cwd`, or the
+job's workspace when `cwd` is outside one (`checkout.charge_key`). A qualifying shard
+with a charge key takes the private reservation and one tree charge on that key, either
+kind of key. No charge key keeps the combined reservation and adds no tree charge. A
+per-job host tree prefixes the job id onto the key. The checkout is the working tree the shard's `cwd` belongs to
 (`checkout.checkout_root`), not the job's workspace. A `.git` directory or a
 linked-worktree gitfile ends the walk. A verified submodule gitfile does not, so
 the submodule belongs to its owner. A gitfile that cannot be verified stays its
@@ -88,20 +94,31 @@ own root.
 `sampled_only` private peaks enter the spread only once the history holds an adjusted
 mapped figure, and a level still needs its own adjusted figure to qualify.
 When the predictor is the model, cores and expected seconds stay the model's; its memory
-numbers, which were fitted to combined peaks, are replaced only for a qualifying shard. A
-shard that does not qualify keeps the model's memory.
+numbers, which were fitted to combined peaks, are replaced for a qualifying shard that
+has a charge key, and that reservation is capped by the model's combined bound. A shard
+with no charge key keeps the model's memory and adds no tree charge.
 
 Every start records `private_shadow` on its `start` event whether or not admission uses it:
 `typical_gib`, `bound_gib`, `source`, `checkout` and `mapped_gib` of the private profile,
-beside `actual_bound_gib` and `actual_src` of the reservation the start used. `status` is
-`reserved` when the level qualifies and the `cwd` is inside a checkout, and `unavailable`
-when either is missing (those fields are then null). A failure of the shadow is `error`
-and does not stop the start. Admission stays on the combined reservation while the flag
-is off.
+beside `actual_bound_gib` and `actual_src` of the reservation the start used. `bound_gib`
+is that private spread capped by `actual_bound_gib`. The private typical is not capped.
+`status` is `reserved` when the level qualifies and there is a charge key, and
+`unavailable` otherwise. `checkout` records that key. A missing profile leaves the
+private numbers null. No charge key leaves `checkout` null. A failure of the shadow is
+`error` and does not stop the start. Admission stays on the combined reservation while
+the flag is off. With the flag on, a qualifying shard with a charge key reserves the
+capped private bound and is charged once on that key. The host commits the smaller of
+two upper bounds of that same memory. Today's is the quadrature of each shard's
+combined reservation, with no tree charge, because that reservation already contains
+the shard's mapped files. Stage 2 is the quadrature of the private reservations plus
+one charge per key. One helper computes both wherever the tree charge enters, so
+stage 2 never commits more than today.
 
-The charge for a checkout is its largest expected mapped size minus the largest size resident
-in one of its shards, and at least zero. It is added linearly beside `committed_mem_gib`,
-without `mem_pending_factor`, and it does not enter the quadrature of the private tails. One
+The charge for a key is its largest expected mapped size minus the largest size resident
+in one of its shards, and at least zero. The key is the git checkout, or the job workspace
+when `cwd` is outside one. That amount is linear and is not scaled by
+`mem_pending_factor`, and it does not enter the quadrature of the private tails. The
+commitment above takes it only on the stage-2 side. One
 maximum per checkout is an assumption: shards of one tree that map disjoint libraries (a
 `verex-move` package and a `verex-rust` package) can need more than that maximum. Two
 checkouts that share files are both charged. A job running in a per-job host tree is charged

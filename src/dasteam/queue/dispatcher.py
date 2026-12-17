@@ -68,6 +68,7 @@ from .scheduler import (
     own_host_tree,
     running_charge,
     reclaim_thrashing,
+    planning_spec,
     shard_mem_cap_gib,
     shard_specs,
     waiting_core_s,
@@ -78,6 +79,19 @@ LOCAL_WORKER_NAME = LOCAL_HOST
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
 REMOTE_HOST_PREFIX = "worker:"
+
+
+def _combined_view_fields(est: PlanEstimate) -> dict[str, Any]:
+    """The running view's combined reservation, when admission holds the private one.
+
+    Absent, the view's bound is the combined reservation and the tree charge stands."""
+    if est.combined_bound_gib is None:
+        return {}
+    return {
+        "combined_typical_gib": est.combined_typical_gib,
+        "combined_bound_gib": est.combined_bound_gib,
+        "combined_mean_gib": est.combined_mean_gib,
+    }
 
 
 def _mapped_fields(
@@ -1542,7 +1556,7 @@ class Dispatcher:
                 sid = sh["shard_id"]
                 if sid not in spec_by_id:  # an instance row of a job from before #2555: nothing runs it
                     continue
-                spec = spec_by_id[sid]
+                spec = planning_spec(spec_by_id[sid], str(job["manifest"].get("workspace") or ""))
                 key = (job["id"], sid)
 
                 if sh["state"] in ("pending", "ready") and (cancel_all or sid in cancel_shards):
@@ -1837,6 +1851,7 @@ class Dispatcher:
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
                                 mean_gib=mean_gib,
+                                **_combined_view_fields(est),
                                 mem_gib=r_mem,
                                 counted_cores=counted_cores,
                                 started_at=started_at,
@@ -1878,6 +1893,7 @@ class Dispatcher:
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
                                 mean_gib=mean_gib,
+                                **_combined_view_fields(est),
                                 mem_gib=0.0,
                                 counted_cores=expected_cores,
                                 started_at=started_at,
@@ -1940,6 +1956,7 @@ class Dispatcher:
                                 bound_gib=bound_gib,
                                 typical_gib=typical_gib,
                                 mean_gib=mean_gib,
+                                **_combined_view_fields(est),
                                 mem_gib=float(sh.get("peak_gib") or 0.0),
                                 counted_cores=expected_cores,
                                 started_at=started_at,
@@ -2144,6 +2161,7 @@ class Dispatcher:
                             bound_gib=bound_gib,
                             typical_gib=typical_gib,
                             mean_gib=mean_gib,
+                            **_combined_view_fields(est),
                             mem_gib=0.0,
                             counted_cores=est.cores,
                             started_at=started_at,
@@ -2263,6 +2281,7 @@ class Dispatcher:
                         bound_gib=bound_gib,
                         typical_gib=typical_gib,
                         mean_gib=mean_gib,
+                        **_combined_view_fields(est),
                         mem_gib=st.mem_gib,
                         counted_cores=counted_cores,
                         started_at=started_at,
