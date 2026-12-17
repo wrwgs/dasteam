@@ -1,6 +1,6 @@
 # Managed teams: one tmux session per member
 
-Status: implemented (`src/dasteam/managed/`, the Terminals section of the dashboard). Links in the terminal open URLs in a new tab and files in a read-only side panel, Markdown rendered; editing a file is a later stage.
+Status: implemented (`src/dasteam/managed/`, the terminals in the dashboard's Team section). Links in the terminal open URLs in a new tab and files in a read-only side panel, Markdown rendered; editing a file is a later stage.
 
 ## Contents
 
@@ -11,7 +11,7 @@ Status: implemented (`src/dasteam/managed/`, the Terminals section of the dashbo
 - [A member's session](#a-members-session)
 - [State in the store](#state-in-the-store)
 - [The terminal bridge](#the-terminal-bridge)
-- [Cards on the web page](#cards-on-the-web-page)
+- [Terminals on the web page](#terminals-on-the-web-page)
 - [Security](#security)
 - [Failures](#failures)
 - [Decisions](#decisions)
@@ -26,7 +26,7 @@ Today a member is whatever CLI session someone started somewhere and joined to a
 A **managed team** gives every member a terminal that dasteam knows: a tmux session on one host, named after the member. The owner then can
 
 - attach to any member by name from a terminal on that host (`dasteam managed attach Hermes`, or plain `tmux -L dasteam attach -t Hermes`);
-- open the same session from the dashboard, as a card per member;
+- open the same session from the dashboard, from the member's row in the Team section;
 - close either view without ending the member: the session and its CLI keep running.
 
 ## Concepts and invariants
@@ -39,7 +39,7 @@ Invariants, each enforced by the tool:
 
 1. **One managed team per host.** The store keys managed teams by host; `dasteam managed create` refuses on a host that has one, naming it.
 2. **One session per root member, named after it.** Member names (`[A-Za-z0-9][A-Za-z0-9_-]*` for root members) are valid tmux session names as they are. Sub-agents (`Parent.child`) have no session: they live inside their parent's CLI, and `.` is tmux's pane separator.
-3. **A root member of a managed team runs in its session.** `msg join --as X --topic T` for a root member of a managed topic is refused outside the session `X` of `T`'s server (checked through `DASTEAM_MANAGED`, set by the session, and `$TMUX`). Sub-agents join as today. This is what lets every member card attach to something.
+3. **A root member of a managed team runs in its session.** `msg join --as X --topic T` for a root member of a managed topic is refused outside the session `X` of `T`'s server (checked through `DASTEAM_MANAGED`, set by the session, and `$TMUX`). Sub-agents join as today. This is what lets every member's terminal attach to something.
 4. **dasteam's own restarts never end a session.** The tmux server is not a child of any dasteam service (see [The tmux server](#the-tmux-server)).
 
 ## Commands
@@ -68,12 +68,12 @@ The topic must exist (`msg topic create`), as today: `create` never creates a to
 - **Socket.** `tmux -L dasteam`: one fixed socket name, since a host has at most one managed team. Attaching by hand needs no lookup.
 - **Started outside dasteam's services.** Only the `dasteam managed` commands start the server, from the caller's shell. On Linux with a systemd user manager they start it in its own scope (`systemd-run --user --scope tmux -L dasteam ...`), so it is in no service's cgroup; otherwise tmux's own daemonizing (a new session, parented to init) is enough. The bridge and the dashboard never start the server: they only attach clients to it. A `dasteam_ctrl restart` therefore detaches viewers at most and never ends a session.
 - **Configuration.** The server reads a configuration file shipped with dasteam, which first sources the user's `~/.tmux.conf` and then sets what dasteam relies on:
-  - `remain-on-exit on`: a CLI that exits leaves its pane, showing its exit status, so a card shows what happened and `start` can respawn it in place;
+  - `remain-on-exit on`: a CLI that exits leaves its pane, showing its exit status, so the member's row shows what happened and `start` can respawn it in place;
   - `window-size latest` and `aggressive-resize on`: with a browser and a terminal attached at the same time, the window takes the size of the one used last; the other shows the area outside it filled with dots until it is used again;
   - `history-limit 50000`;
-  - `status off`: no status line, since a card names its member and a terminal attaches to one session;
+  - `status off`: no status line, since the member's row names it and a terminal attaches to one session;
   - colours whatever shell started the server: `NO_COLOR` and `FORCE_COLOR` unset and `COLORTERM=truecolor` in the global environment the panes inherit (an agent's tool shell sets `NO_COLOR` and a dumb `TERM`), and 24-bit colour to the clients (`xterm-256color:RGB`);
-  - links (`hyperlinks`) and clipboard (`set-clipboard on`). A card opens a web link in a new tab: a URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, passed through by tmux). Files open in a side panel ([Cards on the web page](#cards-on-the-web-page)).
+  - links (`hyperlinks`) and clipboard (`set-clipboard on`). A terminal opens a web link in a new tab: a URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, passed through by tmux). Files open in a side panel ([Terminals on the web page](#terminals-on-the-web-page)).
 
 ## A member's session
 
@@ -131,19 +131,22 @@ Use `dasteam_ctrl up managed` to start just the bridge or set `enabled = false` 
 
 The protocol is WebSocket: binary frames carry terminal bytes, and text frames carry JSON control messages (`{"resize": [cols, rows]}`). The bridge and the dashboard implement the small subset of WebSocket they need with the standard library, as the dashboard implements Server-Sent Events today. No new dependency is added.
 
-## Cards on the web page
+## Terminals on the web page
 
-- **Where.** A **Terminals** section, shown when the selected team is managed: one card per root member, in roster order.
-- **Collapsed card.** The member's name, CLI and model, msg state (listening, silent, down), session state (running, exited with status, no session) and last activity. A collapsed card holds no connection.
-- **Open card.** Opening a card attaches; collapsing or closing it detaches. The member keeps running, and other viewers (another card, a terminal) stay attached.
+- **Where.** The **Team** section, when the selected team is managed and the page has the dashboard's token. Each root member of the team is its roster row, which carries its terminal; there is no separate section.
+- **A member's row.** The roster's line (name, role, msg state, CLI and model, last seen, status), and the terminal's: session state (running, exited with status, no session), last activity, **Files**, and the lifecycle buttons (below). A closed row holds no connection.
+- **Members not on the roster.** A member of the managed team that is not on the roster, because it stopped or never joined, still has a row, after the others, with its CLI and model and `not joined`; its **Start** starts it.
+- **Other entries.** Sub-agents stay folded under their parent, as on any roster, and have no terminal (they have no session). Entries that are not members of the managed team stay plain rows.
+- **Open terminal.** A click on a member's row attaches its terminal under the row, across the roster's width; another click detaches. The member keeps running, and other viewers (another browser, a terminal) stay attached.
+- **Kept across refreshes.** The roster is keyed by member: a snapshot updates the rows' texts in place, inserts a new member's row, and moves only rows whose place changed, so an open terminal keeps its node, its connection and the keyboard focus while the page refreshes.
 - **Path.** The page connects to the dashboard server at `/term/<topic>/<NAME>`, and the dashboard server relays to the host's bridge (`bridge_url`). The page talks to one origin only, whichever host runs the team.
-- **Terminal.** xterm.js with its fit and web-links add-ons, shipped inside the dasteam package under `tui/static/` and served by the dashboard. It loads only when the first card opens, so the page stays light for those who never open one. The page still uses no external (CDN) assets.
+- **Terminal.** xterm.js with its fit and web-links add-ons, shipped inside the dasteam package under `tui/static/` and served by the dashboard. It loads only when the first terminal opens, so the page stays light for those who never open one. The page still uses no external (CDN) assets.
 - **Files.** A file path in the output (absolute, from `~`, `./` or `../`, or relative with a directory part or a file extension, optionally with `:line[:col]`) and a `file://` hyperlink the CLI writes are links. Clicking one opens the file in a panel docked at the right, read-only, at that line: the page asks the dashboard server (`/term/<topic>/<NAME>/file`, with the page's token), which asks the bridge. A relative path is taken from the member's working directory. The page narrows beside the panel and the terminal keeps the keys, so the CLI stays usable while the file is shown. The panel's left edge drags to resize it (the width is kept per browser); Esc closes it while it has the focus, and closing it gives the keys back to the terminal. On a narrow screen it is a bottom sheet.
-- **File explorer.** A card's **Files** button opens the panel on the member's working directory, and the panel's **Files** button on the directory of the file shown. The path is a breadcrumb; a directory opens in place, a file in the panel, and **Back** walks both (`/term/<topic>/<NAME>/list`).
+- **File explorer.** A row's **Files** button opens the panel on the member's working directory, and the panel's **Files** button on the directory of the file shown. The path is a breadcrumb; a directory opens in place, a file in the panel, and **Back** walks both (`/term/<topic>/<NAME>/list`).
 - **Markdown.** A `.md` file shows rendered (GitHub's flavour: tables, task lists, fenced code), with a **Source** button for the line view. A line number lands on the block that holds it. Its links open in the panel, relative to the document, with **Back**; `#anchor` links scroll to the heading, and web links open a new tab. Its images come from the team's host (`/term/<topic>/<NAME>/raw`, the page's token as `?token=`, since an image cannot send a header). Fenced code is highlighted (highlight.js's common languages, and Lean and Move grammars of the page's own), and so is the line view of any file whose extension or name (`Makefile`) names such a language, up to 512 KiB. HTML in a document is sanitized (DOMPurify), since the page holds the dashboard's token. markdown-it, DOMPurify and highlight.js load with the first Markdown file shown.
-- **Keys.** Keys go only to the focused card. The browser keeps a few shortcuts (Ctrl/Cmd-W, Ctrl-T); the card says so once.
-- **Adding a member.** The section's **+ Add member** button opens a popup, since adding is seldom done: name, CLI, role, working directory, model, an optional first prompt (prefilled from the team's template, editable), and extra CLI arguments. Submitting it runs `dasteam managed add` on the team's host through the bridge, with the same checks and outcomes as the command, including moving a member that already runs on that host. Its new card appears once the bridge publishes the session. The popup closes on success; errors (name taken, invalid name, directory missing on the host, member running on another host) show in it. Removing a member stays on the command line, since it ends the member for good.
-- **Lifecycle buttons.** Every card has **Start**, **Stop** and **Restart**. Start and Restart resume the conversation by default; a **fresh** checkbox starts a new one with the first prompt. Stop and Restart ask for confirmation in the card, and only one of them runs at a time per member. The page sends them to the dashboard server (`/term/<topic>/<NAME>/control`, with the page's token and origin checks), and the dashboard server relays them to the bridge.
+- **Keys.** Keys go only to the focused terminal. The browser keeps a few shortcuts (Ctrl/Cmd-W, Ctrl-T); the terminal says so once.
+- **Adding a member.** The Team section's **+ Add member** button, shown while the team is managed, opens a popup, since adding is seldom done: name, CLI, role, working directory, model, an optional first prompt (prefilled from the team's template, editable), and extra CLI arguments. Submitting it runs `dasteam managed add` on the team's host through the bridge, with the same checks and outcomes as the command, including moving a member that already runs on that host. Its new row appears once the bridge publishes the session. The popup closes on success; errors (name taken, invalid name, directory missing on the host, member running on another host) show in it. Removing a member stays on the command line, since it ends the member for good.
+- **Lifecycle buttons.** Every member's row has **Start**, **Stop** and **Restart**. Start and Restart resume the conversation by default; a **fresh** checkbox starts a new one with the first prompt. Stop and Restart ask for confirmation in the row, and only one of them runs at a time per member. The page sends them to the dashboard server (`/term/<topic>/<NAME>/control`, with the page's token and origin checks), and the dashboard server relays them to the bridge.
 
 ## Security
 
@@ -156,12 +159,12 @@ The page is assumed protected: it is served only on localhost or the owner's tai
 
 | Event | Effect | Recovery |
 |---|---|---|
-| Browser closed, network lost | That client detaches | Open the card again |
+| Browser closed, network lost | That client detaches | Open the terminal again |
 | `dasteam_ctrl restart` (web, bridge, any service) | Viewers detach | Reopen; sessions are untouched |
-| A member's CLI crashes or exits | Pane shows exit status; card shows "exited (status)" | **Start** on the card, or `dasteam managed start NAME`; both resume it |
+| A member's CLI crashes or exits | Pane shows exit status; its row shows "exited (status)" | **Start** on the row, or `dasteam managed start NAME`; both resume it |
 | tmux server killed | All sessions and CLIs end | `dasteam managed restore` |
 | Host or container restart | All sessions and CLIs end. The host's usual `dasteam_ctrl up` starts the bridge. | `dasteam managed restore` (or from the host's start script) |
-| Bridge down | Cards show the host offline after 30 s; tmux attach by hand still works | `dasteam_ctrl up` |
+| Bridge down | The rows show the host offline after 30 s; tmux attach by hand still works | `dasteam_ctrl up` |
 
 The monitor gains one alert: `managed_session_exited`, sent to the team's managers when a member's pane has exited while the member is not retired.
 
@@ -169,20 +172,21 @@ The monitor gains one alert: `managed_session_exited`, sent to the team's manage
 
 1. **One fixed socket, one team per host.** "Attach by member name" then needs no team or socket argument, and the store's host key makes the rule checkable. The cost: two managed teams need two hosts or containers.
 2. **Session name = member display name.** It is what the owner types. Matching in `dasteam managed attach` ignores case, as `msg` does; plain `tmux attach -t` is case-sensitive.
-3. **Joins enforced inside the session.** Without invariant 3, a member could run outside its session, and its card would attach to an empty or stale terminal.
+3. **Joins enforced inside the session.** Without invariant 3, a member could run outside its session, and its terminal would attach to an empty or stale terminal.
 4. **The server starts outside dasteam services.** Services are restarted routinely, and a session must outlive every restart (owner requirement).
 5. **The dashboard relays; the browser never talks to hosts.** That means one origin, one TLS endpoint behind `tailscale serve`, and one place for the origin and token checks. The cost is one hop through the dashboard process, which is negligible for terminal traffic.
 6. **Resume by default.** The Stop hook already records each member's CLI session id, so restarting a member keeps its context. A fresh start is the exception and has to be asked for.
-7. **Lifecycle buttons on the cards from the start** (owner, 2026-12-16). Restarting an exited member should not need a terminal.
+7. **Lifecycle buttons on the members' rows from the start** (owner, 2026-12-16). Restarting an exited member should not need a terminal.
 8. **Running members are moved, not refused** (owner, 2026-12-16). Making a team managed must not cost the members their context.
 9. **A first-prompt template per team** (owner, 2026-12-16). Teams differ in what a new member reads first; the template says it once.
 10. **Members can be added from the page** (owner, 2026-12-16). Adding runs the command's own code on the team's host. Removing a member stays on the command line, so it cannot happen by a stray click.
+11. **The terminals are in the Team section** (owner, 2026-12-17). A member's terminal is its roster row, so the page shows each member once, and a managed member that is not on the roster still has a row to start it from.
 
 ## Out of scope
 
-- Clickable links, file paths, and the editor in a card: the next stage.
+- The editor for a file a terminal names: the next stage.
 - Sessions for sub-agents.
-- Managing a team's sessions from another host, other than `list` and the web cards.
+- Managing a team's sessions from another host, other than `list` and the web page.
 - Authentication beyond the dashboard's existing checks.
 
 ## Implementation
@@ -196,7 +200,7 @@ The monitor gains one alert: `managed_session_exited`, sent to the team's manage
 | The Stop hook's process id and turn end | `adapters/stop_hook.py`, `platform/process.py` |
 | The bridge and its WebSocket subset | `managed/bridge.py`, `managed/websocket.py`; daemon `managed` in `ctrl.py` |
 | `managed_session_exited` | `daemon/monitor.py` |
-| The relay, the Terminals section, xterm.js 5.5.0 with its fit and web-links (0.11.0) add-ons (MIT, `LICENSE-xterm.txt`), markdown-it 14.3.4 (MIT), DOMPurify 3.5.1 (Apache-2.0) and highlight.js 11.13.0 (BSD-3-Clause), each with its `LICENSE-*.txt` | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
+| The relay, the terminals in the Team section, xterm.js 5.5.0 with its fit and web-links (0.11.0) add-ons (MIT, `LICENSE-xterm.txt`), markdown-it 14.3.4 (MIT), DOMPurify 3.5.1 (Apache-2.0) and highlight.js 11.13.0 (BSD-3-Clause), each with its `LICENSE-*.txt` | `tui/web.py`, `tui/web_page.html`, `tui/static/` |
 
 Details the design left open, as built:
 
@@ -213,11 +217,11 @@ Details the design left open, as built:
 - **Retired.** `remove` refuses while the member has an active session in `msg` in the team's topic (`get_session`); a member that never joined counts as retired.
 - **State.** The bridge publishes through `report_service` (`service_status`, fresh for 30 s). `managed list` reads tmux itself on the team's host and the published state elsewhere; the dashboard always reads the published state. The monitor resolves `managed_session_exited` when the pane runs again or the member retires; while the host is offline, an open alert stays.
 - **Bridge.** It refuses to listen on all interfaces; it records `bridge_url` when it starts and rereads its team every publication, so a team created after it started is served. The tmux client runs in a new pseudo-terminal that is its controlling terminal (so a resize reaches it as `SIGWINCH`); closing the connection sends it `SIGHUP`, which detaches it. A WebSocket carries the initial size as `?cols=&rows=`.
-- **Dashboard.** The page sends its token as `?token=` on the WebSocket (browsers cannot set headers there) and as `X-Dasteam-Token` on the controls and file reads; an `Origin` is required on the WebSocket. The Terminals section is placed above the other areas and is not part of `[web] layout`; a member's msg state is its roster state, or `not joined`.
+- **Dashboard.** The page sends its token as `?token=` on the WebSocket (browsers cannot set headers there) and as `X-Dasteam-Token` on the controls and file reads; an `Origin` is required on the WebSocket. The Team section carries the terminals while the team is managed, and is then shown even when `[web] layout` leaves it out ([docs/layout.md](layout.md)); a member's msg state is its roster state, or `not joined`.
 
 ## Deploying
 
-Restart the store daemon (`dasteam daemon`, where one serves the store over `DASTEAM_URL`) right after the checkout updates. Until it runs the new code, its clients' new calls reach a daemon that does not have them: `msg join` fails for every client that uses it (`RemoteStore`), because its join check reads `managed_team`, and the Stop hook fails open (it lets every turn end, holds none for unread mail or a missing listener, and records no turn), because `touch_turn` takes the new `cli_pid` argument. The dashboard keeps working against such a daemon and shows no Terminals section. Clients that open the store directly (`LocalStore`) migrate it to the new schema themselves.
+Restart the store daemon (`dasteam daemon`, where one serves the store over `DASTEAM_URL`) right after the checkout updates. Until it runs the new code, its clients' new calls reach a daemon that does not have them: `msg join` fails for every client that uses it (`RemoteStore`), because its join check reads `managed_team`, and the Stop hook fails open (it lets every turn end, holds none for unread mail or a missing listener, and records no turn), because `touch_turn` takes the new `cli_pid` argument. The dashboard keeps working against such a daemon and shows no terminals. Clients that open the store directly (`LocalStore`) migrate it to the new schema themselves.
 
 Teams created before a host was named this way are keyed by `[queue] local_name`. Move such a team once, on the host where its tmux server runs, with its bridge stopped before the checkout updates (the bridge's lock is named by the key):
 

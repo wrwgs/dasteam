@@ -17,12 +17,14 @@ const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
-eval(pick(/^const LAYOUT_SECTIONS = .*$/m) + "\n" + pick(/^const LAYOUT_FILE_MIN = .*$/m) + "\n" + pick(/^const layoutWeight = .*$/m) + "\n"
+eval(pick(/^const LAYOUT_SECTIONS = .*$/m) + "\n" + pick(/^const LAYOUT_TEAM_TERMINALS = .*$/m) + "\n" + pick(/^const LAYOUT_FILE_MIN = .*$/m) + "\n" + pick(/^const layoutWeight = .*$/m) + "\n"
      + ["layoutNeed", "layoutFits", "layoutPlace", "layoutArrange", "layoutWidths", "layoutPlan"].map(fn).join("\n")
-     + "\nglobalThis.L = { layoutPlan, LAYOUT_SECTIONS, LAYOUT_GAP, LAYOUT_PAD };");
+     + "\nglobalThis.L = { layoutPlan, LAYOUT_SECTIONS, LAYOUT_TEAM_TERMINALS, LAYOUT_GAP, LAYOUT_PAD };");
 const sections = (...names) => names.map(name => ({ name, min: L.LAYOUT_SECTIONS[name][0], weight: L.LAYOUT_SECTIONS[name][1] }));
-const ALL = sections("terminals", "team", "prs", "tasks", "queue", "alerts", "messages");
-const OTHERS = ALL.slice(1);
+// Team as layoutSections gives it while the shown team is managed: with the terminals, first.
+const TEAM_TERMINALS = { name: "team", min: L.LAYOUT_TEAM_TERMINALS[0], weight: L.LAYOUT_TEAM_TERMINALS[1], first: true };
+const ALL = [TEAM_TERMINALS, ...sections("prs", "tasks", "queue", "alerts", "messages")];
+const OTHERS = sections("team", "prs", "tasks", "queue", "alerts", "messages");
 const TWO = { 2: { cols: [["team", "prs", "tasks"], ["queue", "alerts", "messages"]], fr: null } };  // [web] layout's default
 const cols = p => p.cols.map(c => c.names);
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
@@ -41,27 +43,28 @@ class TestLayoutPlan(unittest.TestCase):
 
     def test_column_count_by_width(self) -> None:
         self.node(r"""
-// Two columns from [web] layout (Terminals first in the first) once both minimums fit: 660 + 520,
-// the gap and the padding.
+// Two columns from [web] layout (Team with the terminals in the first) once both minimums fit:
+// 660 + 520, the gap and the padding.
 assert.equal(L.layoutPlan(1225, ALL, TWO).n, 1);
 let p = L.layoutPlan(1226, ALL, TWO);
-assert.deepEqual(cols(p), [["terminals", "team", "prs", "tasks"], ["queue", "alerts", "messages"]]);
+assert.deepEqual(cols(p), [["team", "prs", "tasks"], ["queue", "alerts", "messages"]]);
 filled(p);
-// One column below that: the automatic order, Terminals first.
-assert.deepEqual(cols(L.layoutPlan(1000, ALL, TWO)), [["terminals", "team", "prs", "tasks", "queue", "alerts", "messages"]]);
-// Three columns: the Queue to the right of the Terminals.
+// One column below that: the automatic order, Team with the terminals first.
+assert.deepEqual(cols(L.layoutPlan(1000, ALL, TWO)), [["team", "prs", "tasks", "queue", "alerts", "messages"]]);
+// Three columns: the Queue to the right of the terminals.
 p = L.layoutPlan(1580, ALL, TWO);
-assert.deepEqual(cols(p), [["terminals", "messages"], ["team", "queue"], ["prs", "tasks", "alerts"]]);
+assert.deepEqual(cols(p), [["team"], ["prs", "queue"], ["tasks", "alerts", "messages"]]);
 filled(p);
-// The automatic widths: each column its minimum, the rest by weight (5, 5, 3).
+// The automatic widths: each column its minimum, the rest by weight (5, 4, 4).
 p = L.layoutPlan(1753, ALL, TWO);
 assert.equal(p.n, 3);
 const rest = 1753 - 32 - 28 - (660 + 520 + 340);
-near(p.cols[0].width, 660 + rest * 5 / 13); near(p.cols[2].width, 340 + rest * 3 / 13);
+near(p.cols[0].width, 660 + rest * 5 / 13); near(p.cols[2].width, 340 + rest * 4 / 13);
 // Wider still, more columns; at most one per section.
-assert.equal(L.layoutPlan(1754, ALL, TWO).n, 4);
-assert.equal(L.layoutPlan(5000, ALL, TWO).n, 7);
-// Without Terminals two columns fit earlier; no sections: one empty column.
+assert.equal(L.layoutPlan(1933, ALL, TWO).n, 3);
+assert.equal(L.layoutPlan(1934, ALL, TWO).n, 4);
+assert.equal(L.layoutPlan(5000, ALL, TWO).n, 6);
+// Without the terminals two columns fit earlier; no sections: one empty column.
 assert.equal(L.layoutPlan(1000, OTHERS, TWO).n, 2);
 assert.deepEqual(cols(L.layoutPlan(1500, [], {})), [[]]);
 // Without [web] layout's arrangement two columns are automatic too.
@@ -70,18 +73,21 @@ assert.deepEqual(cols(L.layoutPlan(1000, OTHERS, {})), [["team", "queue"], ["prs
 
     def test_saved_arrangements_and_their_repair(self) -> None:
         self.node(r"""
-// A saved arrangement for three columns, with fractions; Terminals, which it lacks, goes first in
-// the first column, and a column below its minimum is held there while the others share the rest.
-const saved = { 3: { cols: [["team"], ["queue", "prs"], ["tasks", "alerts", "messages"]], fr: [0.2, 0.5, 0.3] } };
+// A saved arrangement for three columns, with fractions; Team with the terminals, which it lacks,
+// goes first in the first column, and a column below its minimum is held there while the others
+// share the rest.
+const saved = { 3: { cols: [["prs"], ["queue"], ["tasks", "alerts", "messages"]], fr: [0.2, 0.5, 0.3] } };
 let p = L.layoutPlan(1700, ALL, { ...TWO, ...saved });
-assert.deepEqual(cols(p), [["terminals", "team"], ["queue", "prs"], ["tasks", "alerts", "messages"]]);
+assert.deepEqual(cols(p), [["team", "prs"], ["queue"], ["tasks", "alerts", "messages"]]);
 const avail = 1700 - 32 - 28;
 near(p.cols[0].width, 660); near(p.cols[1].width, (avail - 660) * 0.5 / 0.8); near(p.cols[2].width, (avail - 660) * 0.3 / 0.8);
 filled(p);
-// A count whose saved arrangement does not fit is not taken: four automatic columns need 1754.
-assert.equal(L.layoutPlan(1753, ALL, { 4: { cols: [["terminals", "queue"], ["team"], ["prs"], ["tasks", "alerts", "messages"]] } }).n, 3);
-// Sections not shown (and names it does not know) are left out; those it lacks are added to the
-// lightest column that is wide enough.
+// A count whose saved arrangement does not fit is not taken: these four columns need 1754.
+const four = { 4: { cols: [["team", "queue"], ["prs"], ["tasks"], ["alerts", "messages"]] } };
+assert.equal(L.layoutPlan(1753, ALL, four).n, 3);
+assert.equal(L.layoutPlan(1754, ALL, four).n, 4);
+// Sections not shown (and names it does not know, such as the former Terminals) are left out;
+// those it lacks are added to the lightest column that is wide enough.
 p = L.layoutPlan(1100, OTHERS, { 2: { cols: [["terminals", "team", "prs", "bogus"], ["queue", "messages"]], fr: null } });
 assert.deepEqual(cols(p), [["team", "prs", "tasks", "alerts"], ["queue", "messages"]]);
 // A saved arrangement that leaves a column empty is not used: the automatic one is.
@@ -102,7 +108,7 @@ assert.equal(p.file, "column");
 assert.equal(p.width, 1400);
 assert.deepEqual(cols(p), cols(L.layoutPlan(1400, ALL, TWO)));
 filled(p);
-// Less room than one column needs (Terminals alone needs 692): still a column, so the terminal
+// Less room than one column needs (Team with the terminals alone needs 692): still a column, so the terminal
 // stays visible beside it; the sections take one column, narrower than their minimum.
 p = L.layoutPlan(1250, [...ALL, file], TWO);
 assert.equal(p.file, "column");
@@ -130,7 +136,7 @@ class Node {
 }
 const main = new Node("main"), hidden = new Node("div", "area-hidden"), reset = new Node("button", "layoutreset");
 const secs = {};
-for (const n of ["terminals", "team", "prs", "tasks", "queue", "alerts", "messages"]) secs["sec-" + n] = new Node("section", "sec-" + n);
+for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages"]) secs["sec-" + n] = new Node("section", "sec-" + n);
 const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.className = attrs.class; n.append(...kids); return n; };
 const document = { querySelector: () => main, getElementById: id => secs[id] || { "area-hidden": hidden, layoutreset: reset }[id],
                    body: { classList: { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); } } } };
@@ -142,34 +148,34 @@ const shape = () => main.children.map(w => w.lastElementChild.children.map(s => 
 const first = main; first.append(el("div", { class: "lcol" }, el("div", { class: "colgrip" }), el("div", { class: "col" })));
 first.children[0].lastElementChild.append(...Object.values(secs));
 moved.length = 0;
-apply(plan(["terminals", "messages"], ["team", "queue"], ["prs", "tasks", "alerts"]));
-assert.deepEqual(shape(), [["terminals", "messages"], ["team", "queue"], ["prs", "tasks", "alerts"]]);
-assert.ok(!moved.includes("sec-terminals"), moved.join());
+apply(plan(["team", "messages"], ["prs", "queue"], ["tasks", "alerts"]));
+assert.deepEqual(shape(), [["team", "messages"], ["prs", "queue"], ["tasks", "alerts"]]);
+assert.ok(!moved.includes("sec-team"), moved.join());
 // Only the last column's grip is hidden; each column's width is its flex grow.
 assert.deepEqual(main.children.map(w => w.firstElementChild.hidden), [false, false, true]);
 assert.equal(main.children[1].style.flex, "100 1 0px");
 // The same plan again moves nothing.
 moved.length = 0;
-apply(plan(["terminals", "messages"], ["team", "queue"], ["prs", "tasks", "alerts"]));
+apply(plan(["team", "messages"], ["prs", "queue"], ["tasks", "alerts"]));
 assert.deepEqual(moved, []);
 // One section to another column, or to another place in its own: only it moves.
-apply(plan(["terminals", "messages", "alerts"], ["team", "queue"], ["prs", "tasks"]));
+apply(plan(["team", "messages", "alerts"], ["prs", "queue"], ["tasks"]));
 assert.deepEqual(moved, ["sec-alerts"]);
 moved.length = 0;
-apply(plan(["messages", "alerts", "terminals"], ["team", "queue"], ["prs", "tasks"]));
-assert.deepEqual(moved, ["sec-terminals"]);
+apply(plan(["messages", "alerts", "team"], ["prs", "queue"], ["tasks"]));
+assert.deepEqual(moved, ["sec-team"]);
 // Fewer columns: the sections of the removed one move, the column goes; a section not shown waits
 // in the hidden area; the file panel's column narrows the page.
 moved.length = 0;
-apply({ ...plan(["messages", "alerts", "terminals", "prs"], ["team", "queue"]), file: "column" });
-assert.deepEqual(shape(), [["messages", "alerts", "terminals", "prs"], ["team", "queue"]]);
-assert.deepEqual(hidden.children.map(s => s.id), ["sec-tasks"]);
-assert.deepEqual(moved.sort(), ["sec-prs", "sec-tasks"]);
+apply({ ...plan(["messages", "alerts", "team", "tasks"], ["prs"]), file: "column" });
+assert.deepEqual(shape(), [["messages", "alerts", "team", "tasks"], ["prs"]]);
+assert.deepEqual(hidden.children.map(s => s.id), ["sec-queue"]);
+assert.deepEqual(moved.sort(), ["sec-queue", "sec-tasks"]);
 assert.ok(document.body.classList.on.has("filecol"));
 // The Reset button shows while this count has a saved arrangement.
 assert.equal(reset.hidden, true);
 layoutState.saved[2] = { cols: [], fr: null };
-apply(plan(["messages", "alerts", "terminals", "prs"], ["team", "queue"]));
+apply(plan(["messages", "alerts", "team", "tasks"], ["prs"]));
 assert.equal(reset.hidden, false);
 """, str(PAGE)], check=True)
 

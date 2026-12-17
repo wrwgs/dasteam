@@ -123,10 +123,16 @@ assert.deepEqual(shape(tt(old())), [1, [[2, []], [3, []]]]);
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 // A small DOM: elements with attributes, children, text, listeners and focus.
-class Node_ { constructor(tag) { this.nodeType = 1; this.tag = tag; this.attrs = {}; this.children = []; this.className = ""; this.dataset = {}; this._text = null; this.on = {}; }
+class Node_ { constructor(tag) { this.nodeType = 1; this.tag = tag; this.attrs = {}; this.children = []; this.className = ""; this.dataset = {}; this._text = null; this.on = {}; this.parentNode = null; }
   setAttribute(k, v) { this.attrs[k] = String(v); } addEventListener(k, f) { this.on[k] = f; }
-  append(...ks) { for (const k of ks) this.children.push(typeof k === "string" ? { text: k } : k); }
-  replaceChildren(...ks) { this.children = []; this.append(...ks); }
+  append(...ks) { for (const k of ks) this.insertBefore(typeof k === "string" ? { text: k } : k, null); }
+  insertBefore(k, ref) {
+    if (k.parentNode) k.parentNode.children = k.parentNode.children.filter(x => x !== k);
+    k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k);
+  }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
+  replaceChildren(...ks) { for (const k of this.children) k.parentNode = null; this.children = []; this.append(...ks); }
+  get lastElementChild() { return this.children.filter(c => c.tag).pop() || null; }
   set textContent(t) { this._text = t; this.children = []; } get textContent() { return this._text != null ? this._text : this.children.map(c => c.text != null ? c.text : c.textContent).join(""); }
   get classList() { return { contains: c => this.className.split(" ").includes(c) }; }
   focus() { document.activeElement = this; }
@@ -138,14 +144,18 @@ const localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem
 const card = {}, isTouch = false, memo = {};
 let ui, snap = null;
 const fresh = () => { ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set() }; };
+const term = { team: null, cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
-eval([fn("el"), fn("matches"), fn("age"), line("replace"), line("setText"), fn("section"), fn("memberEntry"), fn("renderRoster"), fn("toggleKids"),
-      page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], "const narrowLayout = () => false;",
+eval([fn("el"), fn("matches"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
+      fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"),
+      page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
+      "const narrowLayout = () => false;",
       "globalThis.renderRoster = renderRoster; globalThis.section = section;"].join("\n"));
 const load = page.match(/^try \{ ui\.openKids = .*$/m)[0];
 const rosterLine = page.match(/^  section\("roster", .*$/m)[0];
-globalThis.render = () => { const s = snap; eval(rosterLine); };
+const managedLine = page.match(/^  const managed = term\.team .*$/m)[0];  // the managed team's members: none here
+globalThis.render = () => { const s = snap; eval(managedLine + rosterLine); };
 const member = (agent, parent = null, status = "") =>
   ({ agent, agent_key: agent.toLowerCase(), parent, topics: ["t1"], role: "member", state: "listening", cli: "claude", age_s: 5, status });
 const roster = (status = "") => [member("Hector", null, "lead"), member("Hector.a", "hector", status), member("Hector.b", "hector", "lead too"),
@@ -154,6 +164,7 @@ const show = s => { snap = { roster: s }; render(); };
 const names = () => byId.roster.all().filter(n => n.className === "name").map(n => n.textContent);
 const toggle = name => { const m = byId.roster.all().find(n => n.className === "member" && n.all().some(x => x.className === "name" && x.textContent === name));
   return m.all().find(n => n.className === "fold"); };
+const click = { stopPropagation() {} };  // a click on a toggle is its own: it does not open a terminal row
 const state = name => { const b = toggle(name); return b && [b.textContent, b.attrs["aria-expanded"], b.attrs["aria-label"]]; };
 
 // Nothing stored: every member with sub-agents is folded and says how many it hides; none: no toggle.
@@ -167,7 +178,7 @@ assert.equal(toggle("Hector").attrs.type, "button");
 // Opening: its sub-agents shown, a nested member with sub-agents folded on its own; the choice stored.
 store.set("dasteam-roster-open", JSON.stringify(["gone"]));  // a member that left: dropped on the next save
 ui.openKids.add("gone");
-toggle("Hector").on.click();
+toggle("Hector").on.click(click);
 assert.deepEqual(names(), ["Hector", "Hector.a", "Hector.b", "Priam", "Zed"]);
 assert.deepEqual(state("Hector"), ["▾", "true", "3 sub-agents"]);
 assert.deepEqual(state("Hector.b"), ["▸ 1 sub-agent", "false", "1 sub-agent"]);
@@ -180,7 +191,7 @@ assert.notEqual(toggle("Hector"), before);
 assert.equal(document.activeElement, toggle("Hector"));
 assert.deepEqual(names(), ["Hector", "Hector.a", "Hector.b", "Priam", "Zed"]);
 // Folding again stores that too.
-toggle("Hector").on.click();
+toggle("Hector").on.click(click);
 assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
 assert.deepEqual(JSON.parse(store.get("dasteam-roster-open")), []);
 // The count is of the sub-agents the filter shows: "lead" leaves Hector, Hector.b and Hector.b.c.

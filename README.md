@@ -131,7 +131,7 @@ dasteam managed restart Hermes           # resumes its conversation; --fresh sta
 dasteam managed restore                  # after a host or container restart
 ```
 
-`dasteam_ctrl up` also starts the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard shows a **Terminals** section for the team: a card per member with Start, Stop and Restart, a terminal when you open it, and an **Add member** card. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
+`dasteam_ctrl up` also starts the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard's **Team** section carries the team's terminals: each member's row has Start, Stop and Restart and opens its terminal under it, and **+ Add member** adds one. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
 
 ## Operating tips
 
@@ -153,7 +153,7 @@ dasteam managed restore                  # after a host or container restart
 | [docs/prediction.md](docs/prediction.md) | Learned history, memory reservation (typical peak, spread, floor, order-statistic bound), the predictor, the model and its trainer |
 | [docs/machines.md](docs/machines.md) | Remote workers, host trees, local mirrors, Lake cache pruning, deployment topologies, shared installs |
 | [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, `[web]` settings, Tailscale access, mail and owner questions |
-| [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the Terminals cards |
+| [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminals in the Team section |
 | [docs/github.md](docs/github.md) | Pull request and workflow run watches, the GitHub quota |
 | [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, the `[monitor]` settings |
 | [docs/store.md](docs/store.md) | The SQLite store, its tables, the daemon bridge, artifacts and the top-level settings |
