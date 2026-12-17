@@ -25,6 +25,8 @@ One thread gathers a snapshot of the store and the host every interval (1 s) and
 - **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([github.md](github.md)).
 - **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), and filters by team and text.
 
+The sections are placed in columns by the page's width; a column's edge resizes it, a section's header (a long press on a touch screen) moves the section, and the browser keeps the arrangement per column count, with **reset layout** beside the theme button. On a phone the sections are popups. The details are in [layout.md](layout.md).
+
 ### The machine card
 
 A click (or a tap on a phone) on a host's chip in the queue header opens its card; a second click or a click elsewhere closes it. It shows what the snapshot has on that machine, and leaves a row out when its value is unknown:
@@ -54,7 +56,8 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 # pr_links = "graphite"     # where PR links open: github (default) | graphite, or per repository:
 # pr_links = { myrepo = "graphite" }
 # as = "Ada"                # your name for mail from the page (one no agent uses); unset: no Mail panel
-# layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # also `top`; omit a section to hide it
+# layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # also `top`; omit a section to hide it;
+#                           # the two-column arrangement and the sections' order for other widths (layout.md)
 # allowed_hosts = ["*.ts.net"]  # extra Host/Origin names the page answers (exact names or *.suffix)
 ```
 
