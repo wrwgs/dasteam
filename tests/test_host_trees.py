@@ -525,6 +525,40 @@ class TestWorkerTreeEnv(TempDirCase):
 
 
 class TestWorkerTreeRemoval(TempDirCase):
+    def test_snapshots_read_only_the_jobs_trees(self) -> None:
+        cfg = load_config(home=self.tmp / "home")
+        store = LocalStore(cfg)
+        trees = self.tmp / "trees"
+        w = QueueWorker(store, cfg, name="mac2", queue_name="default", containment=PosixPgidBackend(),
+                        work_home=self.tmp / "wh", host_trees=trees, mirror_root=str(self.tmp / "mirror"))
+        try:
+            for d, job in (("jA", "jA"), (".trash-jB-0000", "jB")):  # a tree put aside is not reported
+                (trees / d).mkdir(parents=True)
+                (trees / d / "ws.json").write_text(json.dumps({"job": job, "snapshot": f"s-{job}"}))
+            self.assertEqual(w._tree_snapshots(), {"jA": "s-jA"})
+            # the trash thread removes put-aside trees while the heartbeat lists the jobs' trees
+            stop = threading.Event()
+
+            def churn() -> None:
+                i = 0
+                while not stop.is_set():
+                    d = trees / f".trash-x-{i}"
+                    (d / "sub").mkdir(parents=True)
+                    mirror.remove_tree(d)
+                    i += 1
+
+            t = threading.Thread(target=churn, daemon=True)
+            t.start()
+            try:
+                for _ in range(300):
+                    self.assertEqual(w._tree_snapshots(), {"jA": "s-jA"})
+            finally:
+                stop.set()
+                t.join(10.0)
+        finally:
+            w._release_lock()
+            store.close()
+
     def test_trees_of_jobs_not_listed_go(self) -> None:
         cfg = load_config(home=self.tmp / "home")
         store = LocalStore(cfg)

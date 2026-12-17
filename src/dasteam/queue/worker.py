@@ -991,14 +991,22 @@ class QueueWorker:
         if self.pool is not None:
             self.pool.release(set(keep_jobs) | {str(e["job_id"]) for e in self._units.values()}, time.time())
             self._measure_generations()
-        for d in sorted(self.host_trees.iterdir()):
-            if d.name in keep or d.name.startswith(".") or not d.is_dir() or d.is_symlink():
+        for d in self._job_tree_dirs():
+            if d.name in keep:
                 continue
             try:  # gone under its name at once; removed off the heartbeat (a built tree is large)
                 os.rename(d, self.host_trees / f".trash-{d.name}-{os.urandom(4).hex()}")
             except OSError as e:
                 print(f"queue worker {self.name}: cannot remove host tree {d}: {e}", file=sys.stderr, flush=True)
         self._empty_trash()
+
+    def _job_tree_dirs(self) -> list[Path]:
+        """The jobs' directories of trees under the host-trees directory: not its dot-named entries,
+        the trees put aside (`.trash-*`, which the trash thread removes meanwhile) and the
+        generations (`.generations*`, `generations`)."""
+        assert self.host_trees is not None
+        return [d for d in sorted(self.host_trees.iterdir())
+                if not d.name.startswith(".") and d.is_dir() and not d.is_symlink()]
 
     def _empty_trash(self) -> None:
         """Remove the host trees put aside (`.trash-*`) in a background thread."""
@@ -1023,10 +1031,11 @@ class QueueWorker:
         """The snapshot of each job's synced host tree, by job id (for the dispatcher's `start` events)."""
         out: dict[str, str] = {}
         assert self.host_trees is not None
-        for marker in sorted(self.host_trees.glob("*/*.json")):
-            rec = mirror.tree_record(marker.with_suffix(""))
-            if rec and rec.get("job") and rec.get("snapshot"):
-                out[str(rec["job"])] = str(rec["snapshot"])
+        for d in self._job_tree_dirs():
+            for marker in sorted(d.glob("*.json")):
+                rec = mirror.tree_record(marker.with_suffix(""))
+                if rec and rec.get("job") and rec.get("snapshot"):
+                    out[str(rec["job"])] = str(rec["snapshot"])
         if self.pool is not None:
             out.update(self.pool.snapshots())
         return out
