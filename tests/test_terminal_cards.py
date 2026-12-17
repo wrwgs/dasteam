@@ -93,6 +93,17 @@ assert.deepEqual(chain(ada.box), before);
 assert.ok(!moved.some(n => before.includes(n)), "an ancestor of the open terminal moved");
 assert.ok(!moved.includes(ada.body), "the open terminal moved");
 assert.equal(ada.closed, undefined);
+// Shown, the sub-agents are inside the row, above its terminal; the terminal does not move.
+ui.openKids.add("ada");
+moved.length = 0;
+render(s);
+const kidsAt = ada.box.children.findIndex(n => n.className === "kids");
+assert.ok(kidsAt >= 0 && kidsAt < ada.box.children.indexOf(ada.body), "the sub-agents are not above the terminal");
+assert.equal(items()[0].children.length, 1);
+assert.ok(!moved.includes(ada.body), "the open terminal moved");
+ui.openKids.delete("ada");
+render(s);
+assert.equal(ada.box.children.findIndex(n => n.className === "kids"), -1);
 
 // A new member's row is inserted where it belongs; the open row stays.
 moved.length = 0;

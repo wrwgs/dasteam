@@ -1814,10 +1814,11 @@ function memberEntry(r, fold) {
   return el("div", { class: "member" }, el("div", { class: "line" }, memberParts(r, fold)), memberStatus(r));
 }
 // A managed member's entry is its terminal's row (`termCard`), kept across renders: its line and
-// status are those of the roster, and its controls and terminal stay as they are.
-function managedEntry(c, r, fold) {
+// status are those of the roster, then its sub-agents (`kids`, when shown), then its terminal, which
+// stays as it is.
+function managedEntry(c, r, fold, kids) {
   c.main.replaceChildren(...memberParts(r, fold).filter(Boolean));
-  setChildren(c.box, [c.head, memberStatus(r), c.note, c.body]);
+  setChildren(c.box, [c.head, memberStatus(r), c.note, kids, c.body]);
   return c.box;
 }
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
@@ -1860,7 +1861,9 @@ function renderRoster(s) {
   // sub-agent with sub-agents of its own has its own toggle.
   const size = n => n.size ??= n.kids.reduce((a, k) => a + 1 + size(k), 0);  // once per node
   const toggles = new Map();
-  const entry = n => {
+  // A member's nodes in its item: its entry and its sub-agents' branch; a managed member's
+  // sub-agents go inside its row, above its terminal.
+  const item = n => {
     const key = n.r.agent_key, c = team && !n.r.parent ? term.cards.get(key) : null;
     let b = null;
     if (n.kids.length) {
@@ -1872,10 +1875,10 @@ function renderRoster(s) {
       b._fold = key;
       toggles.set(key, b);
     }
-    return c ? managedEntry(c, n.r, b) : memberEntry(n.r, b);
+    return c ? [managedEntry(c, n.r, b, subtree(n))] : [memberEntry(n.r, b), subtree(n)];
   };
   const subtree = n => n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n.kids) : null;
-  const branch = list => el("ul", { class: "kids" }, list.map(n => el("li", {}, entry(n), subtree(n))));
+  const branch = list => el("ul", { class: "kids" }, list.map(n => el("li", {}, ...item(n))));
   // A rebuild keeps the keyboard focus on the toggle that had it.
   const a = document.activeElement, focus = a && a.classList && a.classList.contains("fold") ? a._fold : null;
   // The kept nodes: made the first time, their children set in place; those no longer shown go.
@@ -1887,7 +1890,7 @@ function renderRoster(s) {
                                                         el("ul", { class: "kids" })) }));
     setChildren(tn.node.lastElementChild, list.map(n => {
       const it = kept(rosterView.items, n.r.agent_key, () => ({ node: el("li", {}) }));
-      setChildren(it.node, [entry(n), subtree(n)]);
+      setChildren(it.node, item(n));
       return it.node;
     }));
     return tn.node;
