@@ -241,7 +241,7 @@ class TeamMonitor:
     def _notify_about_manager(self, label: str, detail: str, teams: list[str], manager: str) -> None:
         """Mail about manager `manager` (its name) who has no listener, so cannot act on it: in
         each of its teams to the owner (`[web] as`), with kind `block`, which reaches a low-traffic
-        member, and to the team's other managers as any alert; never to an architect, for whom it
+        member, and to the team's other managers as any alert; not to an architect as such, for whom it
         is routine. A team with nobody else to tell mails the manager, who reads it when it
         listens again."""
         try:
@@ -511,7 +511,7 @@ class TeamMonitor:
         # 3c2. Members down: a member's CLI stopped on a failure it does not recover from by
         # itself (a usage limit, an expired login, the API unavailable), read from the end of its
         # transcript (`session_outage`) and recorded on its session for the roster. Tells the
-        # team's managers what it holds; once a known reset time has passed and it is still
+        # team's managers what it holds (a manager's own, the architect of its team); once a known reset time has passed and it is still
         # stopped, tells them again (a new alert): someone has to continue it in its terminal.
         down_keys: set[str] = set()
         down_members: set[str] = set()
