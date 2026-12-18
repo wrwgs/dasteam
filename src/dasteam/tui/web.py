@@ -62,6 +62,8 @@ DEFAULT_UI: dict[str, Any] = {
     "team": None,            # the team filter a browser starts with (until it picks one)
     "theme": "system",       # light | dark | system, until a browser picks one
     "palette": "default",    # default | solarized | nord | contrast, until a browser picks one
+    "terminal_night": 25,    # percent from the panel toward black for a terminal at night
+    "terminal_day": 50,      # percent from the panel toward white for a terminal by day
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
     "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "alerts", "messages"]},
     "as": None,              # the name the person at the page mails the team as; None: no mail dialog
@@ -95,6 +97,16 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             ui["palette"] = str(web["palette"]).lower()
         else:
             bad("palette", f"one of {', '.join(PALETTE_NAMES)}")
+    for key in ("terminal_night", "terminal_day"):
+        if key in web:
+            try:
+                depth = float(web[key])
+                if isinstance(web[key], bool) or not 0 <= depth <= 100:
+                    raise ValueError
+            except (TypeError, ValueError):
+                bad(key, "a number from 0 to 100")
+            else:
+                ui[key] = depth
     # `pr_links = "graphite"` for every repository, or `{ myrepo = "graphite" }` per repository
     # (`name` or `owner/name`; the others open on GitHub).
     links = web.get("pr_links")
