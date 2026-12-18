@@ -56,10 +56,12 @@ STATIC = {"xterm.js": "text/javascript; charset=utf-8", "xterm.css": "text/css; 
 TERM_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/([A-Za-z0-9][A-Za-z0-9_-]*)")
 SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
+PALETTE_NAMES = ("default", "solarized", "nord", "contrast")
 DEFAULT_UI: dict[str, Any] = {
     "interval": 1.0,         # seconds between snapshots
     "team": None,            # the team filter a browser starts with (until it picks one)
     "theme": "system",       # light | dark | system, until a browser picks one
+    "palette": "default",    # default | solarized | nord | contrast, until a browser picks one
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
     "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "alerts", "messages"]},
     "as": None,              # the name the person at the page mails the team as; None: no mail dialog
@@ -88,6 +90,11 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             ui["theme"] = str(web["theme"]).lower()
         else:
             bad("theme", "one of light, dark, system")
+    if "palette" in web:
+        if str(web["palette"]).lower() in PALETTE_NAMES:
+            ui["palette"] = str(web["palette"]).lower()
+        else:
+            bad("palette", f"one of {', '.join(PALETTE_NAMES)}")
     # `pr_links = "graphite"` for every repository, or `{ myrepo = "graphite" }` per repository
     # (`name` or `owner/name`; the others open on GitHub).
     links = web.get("pr_links")

@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-palette="default">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -13,28 +13,48 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>dasteam top</title>
 <style>
-:root {
-  color-scheme: light;  /* scrollbars and other browser-drawn parts follow the theme */
-  --bg: #f6f7f9; --panel: #ffffff; --line: #e3e6eb; --text: #1d2330; --muted: #6b7385; --faint: #9aa1b0;
-  --accent: #3563e9; --green: #1f9d55; --red: #d23b3b; --yellow: #b7791f; --cyan: #0e8fa3;
-  --shards: #3563e9; --services: #8b5cf6; --local: #0e8fa3; --rest: #94a3b8; --slab: #cbd5e1; --free: #eef1f5;
-  --hover: #f1f4f9; --chip: #eef1f6; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+/* Each variable carries its day and night values once. light-dark() follows the system's color scheme
+   until the existing theme button forces light or dark; no night palette is repeated for data-theme. */
+:root { color-scheme: light dark; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+:root[data-theme="light"] { color-scheme: light; }
+:root[data-theme="dark"] { color-scheme: dark; }
+:root[data-palette="default"] {
+  --bg: light-dark(#f6f7f9, #0f1218); --panel: light-dark(#ffffff, #171b23); --line: light-dark(#e3e6eb, #262c38);
+  --text: light-dark(#1d2330, #e3e7ef); --muted: light-dark(#6b7385, #98a1b3); --faint: light-dark(#9aa1b0, #6b7385);
+  --accent: light-dark(#3563e9, #7aa2ff); --green: light-dark(#1f9d55, #4ade80); --red: light-dark(#d23b3b, #f87171);
+  --yellow: light-dark(#b7791f, #facc15); --cyan: light-dark(#0e8fa3, #22d3ee);
+  --shards: light-dark(#3563e9, #7aa2ff); --services: light-dark(#8b5cf6, #a78bfa); --local: light-dark(#0e8fa3, #22d3ee);
+  --rest: light-dark(#94a3b8, #64748b); --slab: light-dark(#cbd5e1, #3b4252); --free: light-dark(#eef1f5, #232936);
+  --hover: light-dark(#f1f4f9, #1e2430); --chip: light-dark(#eef1f6, #232936);
 }
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    color-scheme: dark;
-    --bg: #0f1218; --panel: #171b23; --line: #262c38; --text: #e3e7ef; --muted: #98a1b3; --faint: #6b7385;
-    --accent: #7aa2ff; --green: #4ade80; --red: #f87171; --yellow: #facc15; --cyan: #22d3ee;
-    --shards: #7aa2ff; --services: #a78bfa; --local: #22d3ee; --rest: #64748b; --slab: #3b4252; --free: #232936;
-    --hover: #1e2430; --chip: #232936;
-  }
+/* Solarized base colours: base3/base01 by day, base03/base02/base1 by night. */
+:root[data-palette="solarized"] {
+  --bg: light-dark(#fdf6e3, #002b36); --panel: light-dark(#fdf6e3, #073642); --line: light-dark(#eee8d5, #586e75);
+  --text: light-dark(#586e75, #93a1a1); --muted: light-dark(#586e75, #93a1a1); --faint: light-dark(#657b83, #839496);
+  --accent: light-dark(#268bd2, #268bd2); --green: light-dark(#859900, #859900); --red: light-dark(#dc322f, #dc322f);
+  --yellow: light-dark(#b58900, #b58900); --cyan: light-dark(#2aa198, #2aa198);
+  --shards: light-dark(#268bd2, #268bd2); --services: light-dark(#6c71c4, #6c71c4); --local: light-dark(#2aa198, #2aa198);
+  --rest: light-dark(#93a1a1, #586e75); --slab: light-dark(#eee8d5, #586e75); --free: light-dark(#eee8d5, #002b36);
+  --hover: light-dark(#eee8d5, #073642); --chip: light-dark(#eee8d5, #073642);
 }
-:root[data-theme="dark"] {
-  color-scheme: dark;
-  --bg: #0f1218; --panel: #171b23; --line: #262c38; --text: #e3e7ef; --muted: #98a1b3; --faint: #6b7385;
-  --accent: #7aa2ff; --green: #4ade80; --red: #f87171; --yellow: #facc15; --cyan: #22d3ee;
-  --shards: #7aa2ff; --services: #a78bfa; --local: #22d3ee; --rest: #64748b; --slab: #3b4252; --free: #232936;
-  --hover: #1e2430; --chip: #232936;
+/* Nord Snow Storm by day and Polar Night with Frost/Aurora accents by night. */
+:root[data-palette="nord"] {
+  --bg: light-dark(#e5e9f0, #2e3440); --panel: light-dark(#eceff4, #3b4252); --line: light-dark(#d8dee9, #4c566a);
+  --text: light-dark(#2e3440, #eceff4); --muted: light-dark(#4c566a, #d8dee9); --faint: light-dark(#4c566a, #d8dee9);
+  --accent: light-dark(#5e81ac, #88c0d0); --green: light-dark(#a3be8c, #a3be8c); --red: light-dark(#bf616a, #bf616a);
+  --yellow: light-dark(#ebcb8b, #ebcb8b); --cyan: light-dark(#8fbcbb, #8fbcbb);
+  --shards: light-dark(#5e81ac, #88c0d0); --services: light-dark(#b48ead, #b48ead); --local: light-dark(#8fbcbb, #8fbcbb);
+  --rest: light-dark(#4c566a, #4c566a); --slab: light-dark(#d8dee9, #434c5e); --free: light-dark(#eceff4, #2e3440);
+  --hover: light-dark(#e5e9f0, #434c5e); --chip: light-dark(#e5e9f0, #434c5e);
+}
+:root[data-palette="contrast"] {
+  --bg: light-dark(#ffffff, #000000); --panel: light-dark(#ffffff, #000000); --line: light-dark(#000000, #ffffff);
+  --text: light-dark(#000000, #ffffff); --muted: light-dark(#000000, #ffffff); --faint: light-dark(#000000, #ffffff);
+  --accent: light-dark(#0000cc, #66ccff); --green: light-dark(#006600, #66ff66); --red: light-dark(#b30000, #ff6666);
+  --yellow: light-dark(#7a5200, #ffff00); --cyan: light-dark(#006666, #00ffff);
+  --shards: light-dark(#0000cc, #66ccff); --services: light-dark(#8b008b, #ff66ff); --local: light-dark(#006666, #00ffff);
+  --rest: light-dark(#666666, #aaaaaa); --slab: light-dark(#aaaaaa, #666666); --free: light-dark(#eeeeee, #222222);
+  --hover: light-dark(#eeeeee, #222222); --chip: light-dark(#eeeeee, #222222);
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
@@ -74,7 +94,7 @@ svg.spark { display: block; }
 input.search { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 4px 8px; font: inherit; min-width: 180px; }
 .spacer { flex: 1; }
-button.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
+button.theme, select.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
   padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 
 /* The cards in the user's columns (docs/layout.md): `applyLayout` sets each column's width and each
@@ -509,7 +529,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   input.search { flex: 1 1 100%; font-size: 16px; min-width: 0; padding: 10px 12px; border-radius: 8px; }
   .filters .spacer { display: none; }
   .filters #clock { font-size: 13.5px; margin-right: auto; }
-  button.theme { min-height: 38px; padding: 6px 14px; font-size: 14.5px; border-radius: 8px; }
+  button.theme, select.theme { min-height: 38px; padding: 6px 14px; font-size: 14.5px; border-radius: 8px; }
 
   /* Quick-tap bar for Alerts / PRs / Tasks / Messages popups. */
   .mobbar { display: flex; flex-wrap: wrap; gap: 8px;
@@ -822,6 +842,9 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <span id="chips" style="display:contents"></span>
   <input class="search" id="search" type="search" placeholder="filter…">
   <span class="spacer"></span><span class="muted" id="clock"></span>
+  <select class="theme" id="palette" title="colour palette" aria-label="colour palette">
+    <option value="default">default palette</option><option value="solarized">solarized palette</option>
+    <option value="nord">nord palette</option><option value="contrast">contrast palette</option></select>
   <button class="theme" id="theme" title="light / dark / system">theme</button>
   <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button></div>
 <div class="err" id="err"></div>
@@ -866,9 +889,11 @@ function section(name, data, fn) {
 const hist = { cpu: [], swap: [] };
 let snap = null;
 
-// A browser's own choice of theme and team wins over [web] theme and team.
-let ownTheme = null, ownTopic = false;
+// A browser's own choices of theme, palette and team win over [web] theme, palette and team.
+const PALETTE_NAMES = ["default", "solarized", "nord", "contrast"];
+let ownTheme = null, ownTopic = false, ownPalette = null;
 try { ownTheme = localStorage.getItem("dasteam-theme"); if (ownTheme) document.documentElement.dataset.theme = ownTheme; } catch (e) {}
+try { ownPalette = localStorage.getItem("dasteam-palette"); if (PALETTE_NAMES.includes(ownPalette)) setPalette(ownPalette); else ownPalette = null; } catch (e) {}
 try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
 // The roster members whose sub-agents this browser opened (by agent_key); the others are folded.
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
@@ -886,6 +911,7 @@ function applySettings(cfg) {
   const first = !applied;
   applied = key;
   if (!ownTheme) { if (cfg.theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = cfg.theme; }
+  if (!ownPalette) setPalette(cfg.palette || "default");
   if (first && !ownTopic && cfg.team) ui.topic = cfg.team;
   const lists = cfg.layout || {};
   const placed = new Set([...(lists.top || []), ...(lists.left || []), ...(lists.right || [])]);
@@ -1401,6 +1427,16 @@ document.getElementById("filterclear").addEventListener("click", () => {
 document.getElementById("backdrop").addEventListener("click", () => setPopup(null));
 document.getElementById("search").addEventListener("input", e => { ui.query = e.target.value.trim(); render(); });
 document.getElementById("theme").addEventListener("click", () => cycleTheme());
+function setPalette(name) {
+  document.documentElement.dataset.palette = name;
+  document.getElementById("palette").value = name;
+  updateThemeColor();
+}
+document.getElementById("palette").addEventListener("change", e => {
+  ownPalette = e.target.value;
+  setPalette(ownPalette);
+  try { localStorage.setItem("dasteam-palette", ownPalette); } catch (e) {}
+});
 function setTopic(t) { ui.topic = t; ownTopic = true; try { localStorage.setItem("dasteam-topic", t || ""); } catch (e) {} render(); }
 function cycleTheme() {
   const d = document.documentElement, next = { "": "light", light: "dark", dark: "" }[d.dataset.theme || ""];
@@ -2633,26 +2669,87 @@ async function termControl(c, action, b = c.buttons[action]) {
   } catch (e) { termNote(c, String(e.message || e), true); }
   c.busy = false; for (const x of all) x.disabled = false;
 }
-// A terminal takes the page's colours, light or dark as the page is (its own setting, the
-// dashboard's, or the system's), and follows when that changes. On a light background the ANSI
-// colours are darker, so that what CLIs print in yellow, white or bright colours stays readable.
-const TERM_LIGHT_ANSI = {
-  black: "#1d2330", red: "#c62828", green: "#1b7f3b", yellow: "#8a6100", blue: "#1f57c3", magenta: "#8e3aa8",
-  cyan: "#0b7285", white: "#6b7385", brightBlack: "#5c6577", brightRed: "#d23b3b", brightGreen: "#1f9d55",
-  brightYellow: "#9a6a00", brightBlue: "#3563e9", brightMagenta: "#a24bbf", brightCyan: "#0e8fa3", brightWhite: "#1d2330",
+// A terminal takes the selected palette and the page's day/night mode. Solarized and Nord use their
+// published terminal colours; default keeps xterm's set by night and the dashboard's darker set by day.
+const TERM_PALETTES = {
+  default: {
+    day: {
+      selectionBackground: "#cfd8ea", black: "#1d2330", red: "#c62828", green: "#1b7f3b", yellow: "#8a6100",
+      blue: "#1f57c3", magenta: "#8e3aa8", cyan: "#0b7285", white: "#6b7385", brightBlack: "#5c6577",
+      brightRed: "#d23b3b", brightGreen: "#1f9d55", brightYellow: "#9a6a00", brightBlue: "#3563e9",
+      brightMagenta: "#a24bbf", brightCyan: "#0e8fa3", brightWhite: "#1d2330",
+    },
+    night: {
+      selectionBackground: "#3b4252", black: "#000000", red: "#cd3131", green: "#0dbc79", yellow: "#e5e510",
+      blue: "#2472c8", magenta: "#bc3fbc", cyan: "#11a8cd", white: "#e5e5e5", brightBlack: "#666666",
+      brightRed: "#f14c4c", brightGreen: "#23d18b", brightYellow: "#f5f543", brightBlue: "#3b8eea",
+      brightMagenta: "#d670d6", brightCyan: "#29b8db", brightWhite: "#e5e5e5",
+    },
+  },
+  solarized: {
+    day: {
+      selectionBackground: "#eee8d5", black: "#073642", red: "#dc322f", green: "#859900", yellow: "#b58900",
+      blue: "#268bd2", magenta: "#d33682", cyan: "#2aa198", white: "#eee8d5", brightBlack: "#002b36",
+      brightRed: "#cb4b16", brightGreen: "#586e75", brightYellow: "#657b83", brightBlue: "#839496",
+      brightMagenta: "#6c71c4", brightCyan: "#93a1a1", brightWhite: "#fdf6e3",
+    },
+    night: {
+      selectionBackground: "#586e75", black: "#073642", red: "#dc322f", green: "#859900", yellow: "#b58900",
+      blue: "#268bd2", magenta: "#d33682", cyan: "#2aa198", white: "#eee8d5", brightBlack: "#002b36",
+      brightRed: "#cb4b16", brightGreen: "#586e75", brightYellow: "#657b83", brightBlue: "#839496",
+      brightMagenta: "#6c71c4", brightCyan: "#93a1a1", brightWhite: "#fdf6e3",
+    },
+  },
+  nord: {
+    day: {
+      selectionBackground: "#d8dee9", black: "#3b4252", red: "#bf616a", green: "#a3be8c", yellow: "#ebcb8b",
+      blue: "#81a1c1", magenta: "#b48ead", cyan: "#88c0d0", white: "#e5e9f0", brightBlack: "#4c566a",
+      brightRed: "#bf616a", brightGreen: "#a3be8c", brightYellow: "#ebcb8b", brightBlue: "#81a1c1",
+      brightMagenta: "#b48ead", brightCyan: "#8fbcbb", brightWhite: "#eceff4",
+    },
+    night: {
+      selectionBackground: "#434c5e", black: "#3b4252", red: "#bf616a", green: "#a3be8c", yellow: "#ebcb8b",
+      blue: "#81a1c1", magenta: "#b48ead", cyan: "#88c0d0", white: "#e5e9f0", brightBlack: "#4c566a",
+      brightRed: "#bf616a", brightGreen: "#a3be8c", brightYellow: "#ebcb8b", brightBlue: "#81a1c1",
+      brightMagenta: "#b48ead", brightCyan: "#8fbcbb", brightWhite: "#eceff4",
+    },
+  },
+  contrast: {
+    day: {
+      selectionBackground: "#cccccc", black: "#000000", red: "#c00000", green: "#007000", yellow: "#806000",
+      blue: "#0000cc", magenta: "#a000a0", cyan: "#007080", white: "#404040", brightBlack: "#000000",
+      brightRed: "#cc0000", brightGreen: "#008000", brightYellow: "#806000", brightBlue: "#0000ff",
+      brightMagenta: "#cc00cc", brightCyan: "#008080", brightWhite: "#000000",
+    },
+    night: {
+      selectionBackground: "#444444", black: "#000000", red: "#ff6666", green: "#66ff66", yellow: "#ffff00",
+      blue: "#66a3ff", magenta: "#ff66ff", cyan: "#66ffff", white: "#ffffff", brightBlack: "#aaaaaa",
+      brightRed: "#ff0000", brightGreen: "#00ff00", brightYellow: "#ffff00", brightBlue: "#66a3ff",
+      brightMagenta: "#ff00ff", brightCyan: "#00ffff", brightWhite: "#ffffff",
+    },
+  },
 };
 function termTheme() {
-  const css = getComputedStyle(document.documentElement), v = name => css.getPropertyValue(name).trim();
-  const dark = css.colorScheme === "dark";
+  const root = document.documentElement;
+  const css = getComputedStyle(root), v = name => css.getPropertyValue(name).trim();
+  const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  const palette = PALETTE_NAMES.includes(root.dataset.palette) ? root.dataset.palette : "default";
   return { background: v("--panel"), foreground: v("--text"), cursor: v("--text"), cursorAccent: v("--panel"),
-           selectionBackground: dark ? "#3b4252" : "#cfd8ea", ...(dark ? {} : TERM_LIGHT_ANSI) };
+           ...TERM_PALETTES[palette][dark ? "night" : "day"] };
 }
 function termRetheme() {
   const theme = termTheme();
   for (const c of term.cards.values()) if (c.xt) c.xt.options.theme = theme;
 }
-new MutationObserver(termRetheme).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", termRetheme);
+function updateThemeColor() {
+  const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+  for (const m of document.querySelectorAll('meta[name="theme-color"]')) m.content = bg;
+}
+function appearanceChanged() { updateThemeColor(); termRetheme(); }
+new MutationObserver(appearanceChanged).observe(document.documentElement,
+  { attributes: true, attributeFilter: ["data-theme", "data-palette"] });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", appearanceChanged);
+updateThemeColor();
 // A file path in a terminal's output, with an optional :line[:col]: absolute, from ~, ./ or ../,
 // or relative to the member's working directory. It counts as a path when it has a directory part
 // or a file extension; one inside a URL does not (the character before it is part of the URL).
