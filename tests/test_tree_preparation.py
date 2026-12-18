@@ -55,6 +55,11 @@ class TreePreparationTests(unittest.TestCase):
         self.assertFalse(receipt["timed_out"])
         self.assertGreater(receipt["tree_preparation"]["duration_s"], 0.8)
         self.assertEqual(receipt["tree_preparation"]["file_count"], 1)
+        prep = receipt["tree_preparation"]
+        times = receipt["times"]
+        self.assertLessEqual(times["runner_start_at"], prep["started_at"])
+        self.assertLessEqual(prep["started_at"], prep["ended_at"])
+        self.assertLessEqual(prep["ended_at"], times["exec_at"])
         self.assertIn("command started", log)
 
     def test_preparation_limit_reports_tree_unusable(self):

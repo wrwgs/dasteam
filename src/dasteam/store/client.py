@@ -6,7 +6,7 @@ import http.client
 import json
 import socket
 import urllib.parse
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from ..config import DasteamConfig
 from ..util import Conflict, NotFound, StoreBusy, UnknownMethod, UsageError
@@ -84,14 +84,17 @@ class RemoteStore:
         finally:
             conn.close()
 
-    def stream_events(self, *, timeout: float = 25.0) -> Iterator[dict[str, Any]]:
-        """Yield SSE event dicts from `GET /events` until timeout or disconnect."""
+    def stream_events(self, *, timeout: float = 25.0,
+                      on_connect: Callable[[], None] | None = None) -> Iterator[dict[str, Any]]:
+        """Yield SSE event dicts until timeout or disconnect; `on_connect` fires once subscribed."""
         conn, base = self._make_conn(timeout=timeout)
         try:
             conn.request("GET", f"{base}/events", headers=self._auth_headers({"Accept": "text/event-stream"}))
             resp = conn.getresponse()
             if resp.status != 200:
                 return
+            if on_connect is not None:
+                on_connect()
             while True:
                 line = resp.fp.readline()
                 if not line:
