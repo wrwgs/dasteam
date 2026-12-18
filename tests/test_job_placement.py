@@ -697,15 +697,12 @@ class _Split(_Case):
 class TestBuildsPerHost(_Split):
     def test_a_job_with_builds_is_split_and_each_host_builds_once(self) -> None:
         """Tasks run on both hosts; B runs once here (itself) and once on mac2 (`B@mac2`), however
-        many tasks chose mac2 over the ticks; a task placed on mac2 waits for `B@mac2`
-        (`host-build`), and every task there starts after it."""
+        many tasks chose mac2 over the ticks. The two builds write in different trees and may run
+        concurrently; every task on mac2 still starts after `B@mac2` has produced its outputs."""
         self.worker.script = {"B@mac2": [(2, {})]}
-        waiting: set[str] = set()
         for _ in range(12):
             time.sleep(0.05)  # local shards end
             self.rounds(1)
-            waiting |= {sid for sid, r in self.rows(self.store.get_job("j")).items()
-                        if r["state"] == "ready" and r["blocked_why"] == "host-build"}
         job = self.finish()
         rows = self.rows(job)
         self.assertEqual(job["state"], "done")
@@ -715,7 +712,6 @@ class TestBuildsPerHost(_Split):
         self.assertEqual(self.worker.started.count("B@mac2"), 1)
         self.assertEqual(self.worker.started[0], "B@mac2")  # before any task there
         self.assertFalse(self.on_mac2(rows["B"]))
-        self.assertTrue(waiting and waiting <= set(on_mac2) | set(home), waiting)
         built = next(e["t"] for e in self.events("end") if e["shard"] == "B@mac2")
         self.assertTrue(all(e["t"] >= built for e in self.events("start") if e.get("worker") == "mac2"
                             and e["shard"].startswith("T")))

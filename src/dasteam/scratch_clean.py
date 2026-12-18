@@ -133,17 +133,23 @@ def _remote_problem(path: Path, checkout: dict[str, Any]) -> str | None:
     `unpushed == 0` reads the local remote-tracking refs, which go stale: a branch deleted or
     force-pushed on the server since the last fetch still counts as pushed, and a clone whose HEAD is
     landed may hold other branches that are not. Each commit tip of the checkout (HEAD of a worktree,
-    every local branch of a clone) that is not already an ancestor of a remote's default branch needs a
-    remote-tracking ref containing it whose server still has a branch at exactly the tracking ref's
-    commit, checked with `git ls-remote`. Otherwise (no such ref, the ref is gone or moved, or the
-    server cannot be reached) the answer is the reason a verified bundle is needed.
+    every local branch of a clone) other than a HEAD that is landed or a merged pull request's head,
+    and that is not already an ancestor of a remote's default branch, needs a remote-tracking ref
+    containing it whose server still has a branch at exactly the tracking ref's commit, checked with
+    `git ls-remote`. Otherwise (no such ref, the ref is gone or moved, or the server cannot be reached)
+    the answer is the reason a verified bundle is needed. A checkout whose tips are all landed or
+    ancestors of a remote default branch costs no `ls-remote`.
     """
+    tips = {str(checkout["head"])} if checkout.get("kind") == "worktree" else \
+        {str(tip) for tip in (checkout.get("branch_tips") or {}).values()} | {str(checkout["head"])}
+    if checkout.get("landed") or checkout.get("pr"):
+        tips.discard(str(checkout["head"]))
+    if not tips:
+        return None
     rc, names = scratch_report._git(str(path), "remote")
     remotes = sorted(names.split(), key=len, reverse=True) if rc == 0 else []
     rc, defaults = scratch_report._git(str(path), "for-each-ref", "--format=%(refname)", "refs/remotes/*/HEAD")
     default_refs = defaults.split() if rc == 0 else []
-    tips = {str(checkout["head"])} if checkout.get("kind") == "worktree" else \
-        {str(tip) for tip in (checkout.get("branch_tips") or {}).values()} | {str(checkout["head"])}
     served: dict[tuple[str, str], tuple[str | None, str | None]] = {}  # (remote, ref) -> (error, tip)
     for tip in sorted(tips):
         if any(scratch_report._git(str(path), "merge-base", "--is-ancestor", tip, ref)[0] == 0
@@ -198,18 +204,24 @@ def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: fl
     if now - newest < min_age_s:
         return None, f"younger than the minimum age ({newest:.3f} newest age-counted mtime)", []
     verdict = row.get("verdict")
-    if verdict in ("landed", "build-output-only"):
-        return verdict, None, []
-    if verdict != "unlanded-work":
+    if verdict not in ("landed", "build-output-only", "unlanded-work"):
         return None, str(row.get("reason") or f"verdict {verdict or 'unknown'} is not whole-tree removable"), []
     if facts.get("other_files"):
         return None, "other files are never hidden by a bundle: " + str(row.get("reason") or ""), []
+    # One rule for every verdict: the verdict `landed` rests on HEAD and on `unpushed == 0`, which reads
+    # the local, possibly stale remote-tracking refs, so the checkouts of a landed tree are checked
+    # per commit tip exactly as those of a tree with unlanded work.
     archives: list[dict[str, Any]] = []
     problems: list[str] = []
     for checkout in facts.get("checkouts") or []:
         where = checkout.get("path") or "."
+        if "answer" in checkout:
+            sides = checkout.get("sides") or []
+            if checkout["answer"].get("error") or not all(s.get("exact") and s.get("landed") for s in sides):
+                return None, f"{where}: identified side is not landed; a bundle cannot preserve it", []
+            continue
         if checkout.get("kind") not in ("worktree", "clone"):
-            return None, f"{where}: identified side is not landed; a bundle cannot preserve it", []
+            return None, f"{where}: checkout kind {checkout.get('kind')} cannot be preserved", []
         if checkout.get("error"):
             return None, f"{where}: {checkout['error']}", []
         for key, label in (("tracked", "tracked changes"), ("untracked", "untracked files"),
@@ -229,7 +241,9 @@ def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: fl
                             else {"checkout": where})
     if archives and config.scratch_archive is None:
         return None, f"{problems[0]}; set [scratch] archive for verified bundles", []
-    return "verified-bundle" if archives else "preserved-remotes", None, archives
+    if archives:
+        return "verified-bundle", None, archives
+    return (verdict if verdict != "unlanded-work" else "preserved-remotes"), None, []
 
 
 def _make_tier2_plan(config: DasteamConfig, rows: list[dict[str, Any]], caller: str, *,
