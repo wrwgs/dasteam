@@ -40,13 +40,15 @@ class TestWeb(unittest.TestCase):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.dash, LOCAL_HOSTS))
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
-        threading.Thread(target=self.dash.run, daemon=True).start()
+        self.serving = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        self.serving.start()
+        self.dash.start()
 
     def tearDown(self) -> None:
-        self.dash.close()
+        self.dash.close()  # waits for the refresh in progress, which reads the home
         self.server.shutdown()
         self.server.server_close()
+        self.serving.join()
         self.store.close()
         self.tmp.cleanup()
 
@@ -543,6 +545,28 @@ assert.equal(byId.modelbody.children.length, 0);
             return r.status, json.loads(r.read() or b"{}")
         finally:
             conn.close()
+
+    def test_close_waits_for_the_refresh_in_progress(self) -> None:
+        # A refresh reads the store and config.toml in the home (opening the database creates its
+        # files there). Held in progress when the dashboard is closed, it still writes into the home
+        # afterwards; close() must not return before it has ended, or the home's removal races it
+        # (OSError 39 'Directory not empty' in tearDown).
+        entered, closed, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def held_refresh() -> None:
+            entered.set()
+            self.dash.stop.wait()  # the close has begun
+            closed.wait(0.5)  # set once close() has returned: it must not return while this runs
+            (self.home / "late-write").write_text("x", encoding="utf-8")
+            finished.set()
+
+        self.dash.refresh = held_refresh  # type: ignore[method-assign]
+        self.dash.wake.set()
+        self.assertTrue(entered.wait(5.0))
+        self.dash.close()
+        ended = finished.is_set()
+        closed.set()
+        self.assertTrue(ended, "close() returned while a refresh was still writing into the home")
 
     def test_mail_from_the_page(self) -> None:
         self.dash.next_payload(0, 5.0)
