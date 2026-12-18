@@ -318,6 +318,21 @@ All in `$DASTEAM_HOME/logs` unless noted:
 
 Each tick also publishes a summary to the store (`last_tick`): per host the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows). On Linux it logs NFS latency per mount (logged only; admission does not use it).
 
+### Attempt times
+
+The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree_unusable` where one does) logs `times`, the epoch seconds of each step from the command's exit to the dispatcher, so the time a shard held its slot after its command ended can be split. Readers ignore keys they do not know; events from before carry no `times`.
+
+| Key | When | Clock |
+|---|---|---|
+| `exit_at` | The runner saw the command exit (it polls every 0.25 s), or a timeout's kill ended it. Its final reap (`kill_unit`, up to `reap_grace_s`) starts here; it has no time of its own | the shard's host |
+| `reap_end_at` | The runner's final reap and the unit's cleanup ended | the shard's host |
+| `receipt_at` | The runner wrote the receipt (on the dispatcher host the dispatcher reads this file itself) | the shard's host |
+| `worker_read_at` | A worker read the receipt; its own reap of the unit follows | the worker's |
+| `worker_publish_at` | The worker's first state write that carried it (taken just before that write) | the worker's |
+| `dispatcher_at` | The dispatcher's tick took the receipt (the event's `t` is the tick's start) | the dispatcher's |
+
+The two `worker_*` keys are absent on the dispatcher host; a receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only `worker_publish_at` and `dispatcher_at`. A difference across hosts includes their clock skew. Cost: one object of at most six numbers, at most about 200 bytes, per consuming event.
+
 ## Queue settings
 
 `config.toml`, per queue (`[queues.<name>]`; the defaults apply to `default` when there is no table):

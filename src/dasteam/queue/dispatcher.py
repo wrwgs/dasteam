@@ -152,6 +152,16 @@ def _nfs_fields(rec: dict[str, Any]) -> dict[str, Any]:
     return {k: rec[k] for k in ("nfs_meta_ops_s", "nfs_meta_exec_ms") if rec.get(k) is not None}
 
 
+def _receipt_times(rec: dict[str, Any]) -> dict[str, float]:
+    """The attempt's times its receipt carries (the runner's, and a worker's), with `dispatcher_at`:
+    when this tick took the receipt; logged as `times` by the event that consumes the receipt
+    (`docs/queue.md`, "Attempt times")."""
+    times = rec.get("times")
+    got = {str(k): v for k, v in times.items() if isinstance(v, (int, float))} if isinstance(times, dict) else {}
+    got["dispatcher_at"] = round(now_ts(), 3)
+    return got
+
+
 def track_idle(
     idle_since: dict[tuple[str, str], float], key: tuple[str, str], ema: float, elapsed: float, ramp_s: float, now: float
 ) -> bool:
@@ -1629,6 +1639,7 @@ class Dispatcher:
                     if tok and tok in w_receipts:
                         rec = w_receipts[tok]
                         next_acks.setdefault(wname, set()).add(tok)
+                        times = _receipt_times(rec)
                         prep = rec.get("tree_preparation")
                         if isinstance(prep, dict):
                             self.events.event("tree_preparation", now, worker=wname, job=job["id"], shard=sid,
@@ -1662,7 +1673,7 @@ class Dispatcher:
                             self.events.event(
                                 "kill", now, reason="cap", worker=wname, job=job["id"], shard=sid, attempt=att_n,
                                 who=job["who"], mem_gib=round(peak_gib, 2), cap_gib=round(cap_gib, 2),
-                                bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1),
+                                bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1), times=times,
                                 **self._workload_fields(spec),
                             )
                             self._record_shard_history(spec, now,
@@ -1703,7 +1714,7 @@ class Dispatcher:
                             # runs again there. Never a failure of the shard or the job.
                             self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
                                               attempt=att_n, reason=(prep or {}).get("reason", "tree unusable"),
-                                              **self._workload_fields(spec))
+                                              times=times, **self._workload_fields(spec))
                             if job.get("host") != LOCAL_HOST:
                                 shard_updates.extend(self._move_home(job, "tree unusable", now))
                                 moved_home = True
@@ -1739,7 +1750,7 @@ class Dispatcher:
                             self.events.event(
                                 "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
                                 attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
-                                bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
+                                bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1), times=times,
                                 **self._build_completion_fields(spec, rec, success=False),
                                 **self._workload_fields(spec),
                             )
@@ -1777,7 +1788,8 @@ class Dispatcher:
                             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             queue_oom=is_queue_oom,
-                            backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
+                            backend=str((wstate or {}).get("containment") or "remote"), times=times,
+                            **_nfs_fields(rec),
                             **self._build_completion_fields(
                                 spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
                             **self._workload_fields(spec),
@@ -2024,6 +2036,7 @@ class Dispatcher:
                         rec = json.loads(receipt_p.read_text(encoding="utf-8"))
                     except Exception:
                         rec = {"exit_code": 1, "wall_s": 1.0, "peak_gib": 0.0, "cpu_s": 0.0}
+                    times = _receipt_times(rec)
                     rc = int(rec.get("exit_code", 1))
                     wall_s = max(0.1, float(rec.get("wall_s", 1.0)))
                     peak_gib = float(rec.get("peak_gib", 0.0))
@@ -2068,7 +2081,7 @@ class Dispatcher:
                         self.events.event(
                             "preempt", now, reason="cgroup_oom", requeued=True, job=job["id"], shard=sid,
                             attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
-                            bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
+                            bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1), times=times,
                             **self._build_completion_fields(spec, rec, success=False),
                             **self._workload_fields(spec),
                         )
@@ -2108,7 +2121,7 @@ class Dispatcher:
                         mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         queue_oom=is_queue_oom,
-                        backend=unit.get("backend", "posix"), **_nfs_fields(rec),
+                        backend=unit.get("backend", "posix"), times=times, **_nfs_fields(rec),
                         **self._build_completion_fields(
                                 spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
                         **self._workload_fields(spec),
