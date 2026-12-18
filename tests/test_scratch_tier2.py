@@ -248,6 +248,55 @@ class TestScratchTier2(unittest.TestCase):
         self.assertEqual(_git(restored, "rev-parse", "refs/remotes/origin/side"), side)
         self.assertEqual(_git(restored, "rev-parse", "refs/remotes/origin/second"), second)
 
+    def landed_clone_with_pushed_side_branch(self, tree: str) -> tuple[Path, str]:
+        path, side = self.landed_clone_with_side_branch(tree)
+        _git(path, "push", "-q", "origin", "side")  # HEAD (main) landed, the side branch tracked
+        return path, side
+
+    def test_landed_clone_with_side_branch_confirmed_on_the_server_is_removable(self) -> None:
+        path, _side = self.landed_clone_with_pushed_side_branch("Priam-landed-side")
+        plan = self.plan()
+        [item] = plan["items"]
+        self.assertEqual((item["created_verdict"], item["rule"], item["archives"]), ("landed", "landed", []))
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "removed", result)
+        self.assertFalse(path.exists())
+
+    def test_landed_clone_with_stale_side_branch_is_never_removed_bare(self) -> None:
+        path, side = self.landed_clone_with_pushed_side_branch("Priam-landed-stale")
+        _git(self.remote, "update-ref", "-d", "refs/heads/side")  # deleted after the last fetch
+        self.assertEqual(_git(path, "rev-parse", "origin/side"), side)  # the tracking ref is stale
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("gone from the server", blocked["excluded"][0]["reason"])
+        self.assertTrue(path.exists())
+        self.configure(archive=True)
+        [item] = self.plan()["items"]
+        self.assertEqual((item["created_verdict"], item["rule"], len(item["archives"])),
+                         ("landed", "verified-bundle", 1))
+
+    def test_landed_clone_with_force_pushed_side_branch_is_never_removed_bare(self) -> None:
+        path, _side = self.landed_clone_with_pushed_side_branch("Priam-landed-moved")
+        other = self.base / "other"
+        _git(self.base, "clone", "-q", str(self.remote), str(other))
+        _git(other, "checkout", "-q", "-B", "side", "origin/main")
+        self.commit(other, "rewritten")
+        _git(other, "push", "-q", "--force", "origin", "side")
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("moved on the server", blocked["excluded"][0]["reason"])
+        self.assertTrue(path.exists())
+
+    def test_landed_clone_side_branch_deleted_between_plan_and_apply_blocks_removal(self) -> None:
+        path, _side = self.landed_clone_with_pushed_side_branch("Priam-landed-late")
+        plan = self.plan()
+        self.assertEqual([item["rule"] for item in plan["items"]], ["landed"])
+        _git(self.remote, "update-ref", "-d", "refs/heads/side")
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "skipped", result)
+        self.assertIn("gone from the server", result["reason"])
+        self.assertTrue(path.exists())
+
     def test_clone_with_a_stash_is_never_removed(self) -> None:
         path = self.clone("Priam-stash")
         _write(path / "README", "changed\n")
