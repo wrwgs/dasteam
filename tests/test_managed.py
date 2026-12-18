@@ -23,6 +23,7 @@ from typing import Any
 from unittest import mock
 
 from dasteam import ctrl
+from dasteam.adapters.codex import default_codex_socket
 from dasteam.adapters.launch import adapter
 from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.daemon.monitor import TeamMonitor
@@ -42,6 +43,12 @@ from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.store.client import RemoteStore
 from dasteam.util import EX_USAGE, Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
+
+# A Codex client connects to the shared server: given a model or an effort it would start one of its own,
+# and its thread would not be on the control socket that watchers and recovery reach.
+def remote(home: str | None = None) -> list[str]:  # of `home`, the one a fake pane runs with, else the process's
+    sock = Path(home) / ".codex" / "app-server-control" / "app-server-control.sock" if home else default_codex_socket()
+    return ["--remote", f"unix://{sock}"]
 
 RESUME_PROMPT = "Your session was restarted: re-arm your listener with msg wait and continue."
 
@@ -223,8 +230,8 @@ class TestPromptAndLaunch(unittest.TestCase):
         claude, codex = adapter("claude"), adapter("codex")
         self.assertEqual(claude.launch_argv("hi", None, model="opus", args=["--x"]), ["claude", "--model", "opus", "--x", "hi"])
         self.assertEqual(claude.launch_argv("hi", "S1", model="opus"), ["claude", "--resume", "S1", "--model", "opus", "hi"])
-        self.assertEqual(codex.launch_argv("hi", None), ["codex", "hi"])
-        self.assertEqual(codex.launch_argv("hi", "T1", model="m"), ["codex", "resume", "--model", "m", "T1", "hi"])
+        self.assertEqual(codex.launch_argv("hi", None), ["codex", *remote(), "hi"])
+        self.assertEqual(codex.launch_argv("hi", "T1", model="m"), ["codex", "resume", *remote(), "--model", "m", "T1", "hi"])
         self.assertEqual(codex.resume_id({"session_id": "S", "thread_id": "T"}), "T")
         self.assertEqual(claude.resume_id({"session_id": "S", "thread_id": None}), "S")
         self.assertIsNone(claude.resume_id({"session_id": "local-123"}))
@@ -238,7 +245,8 @@ class TestPromptAndLaunch(unittest.TestCase):
         # The gateway is the launcher's first argument, before a resume prefix.
         self.assertEqual(claude.launch_argv("hi", "S1", proxy="prod"), ["claude", "--proxy=prod", "--resume", "S1", "hi"])
         self.assertEqual(codex.launch_argv("hi", "T1", proxy="staging"),
-                         ["codex", "--proxy=staging", "resume", "T1", "hi"])
+                         ["codex", "--proxy=staging", "resume", "T1", "hi"])  # a gateway session runs without the shared server
+        self.assertNotIn("--remote", codex.launch_argv("hi", None, proxy="prod"))
         self.assertEqual(agy.launch_argv("hi", None, proxy="prod"), ["agy", "--proxy=prod", "--prompt-interactive", "hi"])
         with self.assertRaisesRegex(ValueError, "grok is not launched through the LLM gateway launcher"):
             grok.launch_argv("hi", None, proxy="prod")
@@ -301,7 +309,7 @@ class TestManagedTmux(unittest.TestCase):
         self.add("Ares", cli="codex", prompt="Only for Ares")
         argv = self.h.wait_file(self.h.out / "claude-Hermes.argv").splitlines()
         self.assertEqual(argv, ["--model", "opus", "--flag", f"You are Hermes (developer) of alpha on h1 in {self.h.work}."])
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), ["Only for Ares"])
+        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Only for Ares"])
         env = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "claude-Hermes.env").splitlines() if "=" in line)
         self.assertEqual(env[MANAGED_ENV], "alpha/Hermes")
         self.assertEqual(env["DASTEAM_HOME"], str(self.h.home))
@@ -534,13 +542,14 @@ class TestLifecycle(unittest.TestCase):
         self.mg.add("Hermes", cli="codex", role="developer", cwd=str(self.h.work),
                     model="m", args=["--no-alt-screen"], prompt="First input")
         self.argv = self.h.out / "codex-Hermes.argv"
-        self.assertEqual(self.next_argv(), ["--model", "m", "--no-alt-screen", "First input"])
+        self.assertEqual(self.next_argv(), [*remote(self.h.env["HOME"]), "--model", "m", "--no-alt-screen", "First input"])
         self.h.store.join_session(session_id="SESSION", thread_id="THREAD", agent="Hermes",
                                   topics=["alpha"], cli="codex", host=socket.gethostname())
         self.argv.unlink()
         self.mg.restart("Hermes")
         self.assertEqual(self.next_argv(),
-                         ["resume", "--model", "m", "--no-alt-screen", "THREAD", "Welcome back, Hermes of alpha."])
+                         ["resume", *remote(self.h.env["HOME"]), "--model", "m", "--no-alt-screen", "THREAD",
+                          "Welcome back, Hermes of alpha."])
 
     def running_member(self, *, host: str | None = None, cli: str = "claude", by_turn: bool = True,
                        thread_id: str | None = None) -> int:
@@ -731,7 +740,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(asked, ["THREAD"] * 3)  # waited for idle
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(self.next_argv(), ["resume", "THREAD", RESUME_PROMPT])  # the pane resumes the thread
+        self.assertEqual(self.next_argv(), ["resume", *remote(self.h.env["HOME"]), "THREAD", RESUME_PROMPT])  # the pane resumes the thread
         self.assertIn("close its old terminal", " ".join(said))
         self.assertNotIn("ending its running CLI", " ".join(said))
 
@@ -746,7 +755,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertTrue(m["moved"])
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(self.next_argv(), ["resume", "THREAD", RESUME_PROMPT])
+        self.assertEqual(self.next_argv(), ["resume", *remote(self.h.env["HOME"]), "THREAD", RESUME_PROMPT])
         self.assertIn("close its old terminal", " ".join(said))
 
     def test_attaching_gives_up_when_the_thread_does_not_come_idle(self) -> None:
@@ -1024,7 +1033,7 @@ class TestBridge(unittest.TestCase):
         code, res = http_json(self.url, "POST", "/add", {"name": "Ares", "cli": "codex", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi Ares"}, token=self.token)
         self.assertEqual((code, res["name"]), (200, "Ares"), res)
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hi Ares")
+        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Hi Ares"])
         code, res = http_json(self.url, "POST", "/add", {"name": "Iris", "cli": "agy", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi", "proxy": "prod"},
                               token=self.token)
@@ -1301,7 +1310,7 @@ class TestDashboardRelay(unittest.TestCase):
         code, res = post("/term/alpha/add", {"name": "Ares", "cli": "codex", "role": "developer", "cwd": str(self.h.work)},
                          self.dash.token)
         self.assertEqual((code, res.get("name")), (200, "Ares"), res)
-        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").strip(), "Hello Ares")
+        self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Hello Ares"])
         code, res = post("/term/beta/add", {"name": "X", "cli": "codex", "role": "developer", "cwd": "/"}, self.dash.token)
         self.assertEqual(code, 404)
 
