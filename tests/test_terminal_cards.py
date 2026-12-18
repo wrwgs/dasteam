@@ -57,6 +57,7 @@ const layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"
 const controls = [], termControl = (c, action, b) => controls.push([c.name, action, b === c.rowStart]);
 const attached = [], termAttach = c => { c.open = true; attached.push(c.name); };
 let renders = 0; const render = () => { renders++; };
+const speechMic = () => new Node("button"), speechCancel = () => {};  // the speech input is tested in test_speech_input.py
 const openDir = () => {}, addCard = team => ({ team, box: new Node("add") });  // as the page's: its team and its form
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"

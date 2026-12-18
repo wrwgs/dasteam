@@ -605,7 +605,7 @@ class TestTreeLimitWorkerCompatibility(unittest.TestCase):
         from dasteam.queue.scheduler import CandidateShard, _WorkerState
         candidate = CandidateShard(job_id='j', shard_id='b', who='w', team='t', prio='medium',
                                    spec={'kind': 'build'}, ready_at=0, bound_gib=1, need_cores=1,
-                                   expected_s=1, in_tree=True, job_host='remote')
+                                   expected_s=1, in_tree=True, target='remote')
         worker = _WorkerState(name='remote', accepts=frozenset(), accepts_any=False,
                               allow_exclusive=False, is_local=False, cpu_budget=4,
                               cpu_avail_raw=4, cpu_avail=4, avail_room_gib=4,

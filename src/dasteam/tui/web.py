@@ -68,6 +68,7 @@ DEFAULT_UI: dict[str, Any] = {
     "terminal_day_tint": "#fff3e0",    # terminal mix target by day: #rgb or #rrggbb
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
     "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "alerts", "messages"]},
+    "speech_lang": None,     # BCP 47 tag of the language a terminal's microphone button recognises; None: the browser's
     "as": None,              # the name the person at the page mails the team as; None: no mail dialog
     "allowed_hosts": [],     # extra Host/Origin names allowed (e.g. ["*.ts.net"] for Tailscale)
 }
@@ -124,6 +125,13 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         ui["pr_links"] = parsed_links
     elif links is not None:
         bad("pr_links", "github, graphite, or a table of repository = github | graphite")
+    if "speech_lang" in web:
+        tag = web["speech_lang"]
+        # A BCP 47 tag: a language and subtags of letters and digits, at most 35 characters.
+        if isinstance(tag, str) and len(tag) <= 35 and re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", tag):
+            ui["speech_lang"] = tag
+        else:
+            bad("speech_lang", "a BCP 47 language tag such as en-US")
     if web.get("as"):
         try:
             ui["as"] = owner_name(web["as"])
@@ -688,6 +696,23 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         self.send_header(k, v)
                     self.end_headers()
                     self.wfile.write(body)
+                elif m := re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/dirs", path):
+                    # The add-member picker predates a member: list only directory names on the host.
+                    params = urllib.parse.parse_qs(query)
+                    given = self.headers.get("X-Dasteam-Token") or ""
+                    if not secrets.compare_digest(given, dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    if not self._origin_ok(required=False):
+                        self._json({"error": "forbidden origin"}, 403)
+                        return
+                    q = urllib.parse.urlencode({"path": (params.get("path") or [""])[0]})
+                    try:
+                        code, res = dash.bridge_call(m.group(1).lower(), f"/dirs?{q}", None, timeout=30.0)
+                        self._json(res, code)
+                    except (NotFound, Conflict) as e:
+                        self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
+                    return
                 elif (m := TERM_RE.fullmatch(path)) and websocket.is_upgrade(self.headers):
                     self.close_connection = True
                     self._terminal(m.group(1).lower(), m.group(2), query)

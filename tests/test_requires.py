@@ -1,9 +1,9 @@
 """A shard states `requires`: the installed software it needs, by names the dispatcher's config
 defines (`[capabilities]`, each with a probe command). Every host runs the probes at its start
 (the dispatcher for its own host, each worker the dispatcher's probes from its command) and
-publishes the set it has; placement considers only hosts whose set holds every name the job's
-shards require (they all run on the job's one host). While no online host has them the job
-waits, with the reason in `queue show`; a name that is not defined is refused at submit, naming
+publishes the set it has; placement considers only hosts whose set holds every name a shard
+requires (for a job with builds, placed as one unit, every name its shards require). While no
+online host has them the shard waits, with the reason in `queue show`; a name that is not defined is refused at submit, naming
 the defined ones; a job that requires nothing is placed as before."""
 
 from __future__ import annotations
@@ -120,20 +120,22 @@ class TestOnlyTheDispatcherHostHasIt(_CapCase):
 
 
 class TestNoHostHasIt(_CapCase):
-    def test_the_job_waits_with_the_reason_until_a_host_has_it(self) -> None:
+    def test_the_shard_waits_with_the_reason_until_a_host_has_it(self) -> None:
+        """A job without builds is placed per shard: t1 waits for a host with torch, t2, which
+        requires nothing, runs."""
         self.submit("j", self.requiring(NO_BUILD_JOB, t1=["torch"]))
-        self.rounds(3)
+        self.until(lambda: self.rows(self.store.get_job("j"))["t2"]["state"] == "done")
+        self.rounds(2)
         job = self.store.get_job("j")
-        self.assertEqual(job["state"], "queued")  # waits, never fails
-        self.assertEqual({s["shard_id"]: (s["state"], s["blocked_why"]) for s in job["shards"]},
-                         {"t1": ("ready", "needs:torch"), "t2": ("ready", "needs:torch")})
+        self.assertEqual(job["state"], "running")  # waits, never fails
+        self.assertEqual((self.rows(job)["t1"]["state"], self.rows(job)["t1"]["blocked_why"]), ("ready", "needs:torch"))
         shown = self.show("j")
         self.assertIn("t1 needs torch: no online host has it", shown)
         self.assertIn("wait=needs:torch", shown)
-        # mac2 starts again, now with torch: the job runs there
+        # mac2 starts again, now with torch: t1 runs there
         self.worker.has = {"torch"}
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"]), ("done", "mac2"))
+        self.assertEqual((job["state"], self.on_mac2(self.rows(job)["t1"])), ("done", True))
 
     def test_a_worker_still_probing_has_none(self) -> None:
         """mac2 has torch but has not published its probes' result yet: the job waits."""
