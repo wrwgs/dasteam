@@ -1877,24 +1877,49 @@ def _exclusive_units(running: list[RunningShardView]) -> int:
     return sum(r.pools.get("exclusive", 0) for r in running)
 
 
+@dataclass(eq=False, slots=True)
+class _TimelineWork:
+    """One piece of a host's predicted work (`_HostTimeline`): it holds `cores`, `mem_gib` and its
+    memory model's terms (private and combined, `_item_sides`) from `start_s` until `end_s`, in
+    seconds from now."""
+
+    start_s: float
+    end_s: float
+    cores: float
+    mem_gib: float
+    terms: tuple[float, float, float]
+    combined_terms: tuple[float, float, float]
+    split: bool
+    writes: list[str]
+    part: tuple[str | None, float | None, float]
+
+
 @dataclass
 class _HostTimeline:
-    """A host's work in the order it is predicted to end, from now: its running shards, each at its
-    predicted remaining time (`RunningShardView.remaining_s`), the not-started work of the jobs
-    bound to it, and the jobs weighed onto it earlier in this tick's binding pass, each job holding
-    its width until its predicted finish (`add`). It keeps
-    the sums of the memory model's terms (`_mem_terms`), so that `wait_s` walks the work once."""
+    """A host's predicted work, each piece over an interval from now: its running shards from now
+    until their predicted remaining time (`RunningShardView.remaining_s`), the not-started work of
+    the jobs bound to it from now until its predicted finish, and the jobs weighed onto it earlier
+    in this tick's binding pass, each holding its width from its predicted start until its
+    predicted finish (`add`). It keeps the free cores, the memory room and the sums of the memory
+    model's terms (`_mem_terms`) beside the work that holds from now, so that `wait_s` walks the
+    starts and ends of the work once."""
 
-    cpu_avail_raw: float
-    room_gib: float
+    cpu_avail_raw: float  # free cores beside the work that holds from now
+    room_gib: float  # memory room now (beside the memory that work holds now, `held_gib`)
     pending_factor: float
-    # (end s from now, cores, memory held now in GiB, private terms, writes, mapped part,
-    # combined terms), by end. The two term triples are what `host_commitment` mins.
-    items: list[tuple] = field(default_factory=list)
+    items: list[_TimelineWork] = field(default_factory=list)  # all the work, by end
+    later: list[_TimelineWork] = field(default_factory=list)  # the work that starts later, by start
+    # The sums of the private and of the combined terms of the work that holds from now, and how
+    # many of its pieces carry a combined reservation beside their private one (a split).
     sums: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     combined_sums: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
-    has_split: bool = False  # some item carries a combined reservation beside its private one
+    split_n: int = 0
     held_gib: float = 0.0  # the memory its work holds now, which its ends give back
+
+    @property
+    def has_split(self) -> bool:
+        """Some work that holds from now carries a combined reservation beside its private one."""
+        return self.split_n > 0
 
     def admits_when_empty(
         self, mem_item: tuple[float, ...],
@@ -1914,40 +1939,50 @@ class _HostTimeline:
 
     def add(
         self, end_s: float, cores: float, mem_gib: float, mem_item: tuple[float, ...], writes: list[str],
-        mapped: tuple[str | None, float | None, float] | None = None,
+        mapped: tuple[str | None, float | None, float] | None = None, *, start_s: float = 0.0,
     ) -> None:
-        """Work that holds `cores` and `mem_item` from now until `end_s`."""
+        """Work that holds `cores`, `mem_gib` and `mem_item` from `start_s` until `end_s`. Work
+        that never starts (`start_s` infinite) holds nothing."""
+        if math.isinf(start_s):
+            return
         priv, comb, split = _item_sides(mem_item)
         pf = max(0.0, self.pending_factor)
-        terms = _mem_terms(priv, pf)
-        combined_terms = _mem_terms(comb, pf)
-        if split:
-            self.has_split = True
-        part = mapped if mapped is not None else (None, None, 0.0)
-        i = len(self.items)
-        while i > 0 and self.items[i - 1][0] > end_s:
-            i -= 1
-        self.items.insert(i, (end_s, cores, mem_gib, terms, writes, part, combined_terms))
+        work = _TimelineWork(
+            start_s=max(0.0, start_s), end_s=end_s, cores=cores, mem_gib=mem_gib,
+            terms=_mem_terms(priv, pf), combined_terms=_mem_terms(comb, pf), split=split,
+            writes=writes, part=mapped if mapped is not None else (None, None, 0.0),
+        )
+        _insert_by(self.items, work, end_s, lambda w: w.end_s)
+        if work.start_s > 0.0:
+            _insert_by(self.later, work, work.start_s, lambda w: w.start_s)
+            return
         self.cpu_avail_raw -= cores
         self.held_gib += mem_gib
+        self.split_n += split
         for k in range(3):
-            self.sums[k] += terms[k]
-            self.combined_sums[k] += combined_terms[k]
+            self.sums[k] += work.terms[k]
+            self.combined_sums[k] += work.combined_terms[k]
 
     def empty_s(self) -> float:
         """When all its work has ended."""
-        return self.items[-1][0] if self.items else 0.0
+        return self.items[-1].end_s if self.items else 0.0
 
     def wait_s(
         self, cores: float, mem_item: tuple[float, ...], writes: list[str],
         mapped: tuple[str | None, float | None, float] | None = None,
+        *, duration_s: float = 0.0, not_before: float = 0.0,
     ) -> float:
-        """When a shard of `cores`, `mem_item` and `writes` finds room here: the first end after
-        which its cores and its memory (`committed_mem_gib`, as admission counts it) fit beside
-        the work still running and no write set of that work overlaps its own, at the latest when
-        all of it has ended, as admission admits any need on an empty host that has 1 GiB of
-        memory room (`_check_admission`); never (infinity) on a host that lacks even that room
-        when empty, which no end of work here changes."""
+        """The earliest start, not before `not_before`, from which work of `cores`, `mem_item` and
+        `writes` finds room here over `duration_s`: at every instant of `[start, start +
+        duration_s)` its cores and its memory (`committed_mem_gib`, as admission counts it) fit
+        beside the work that holds then, and no write set of that work overlaps its own; an
+        instant at which no work holds admits it as admission admits any need on an empty host
+        that has 1 GiB of memory room (`_check_admission`). Never (infinity) on a host that lacks
+        even that room when empty, which no end of work here changes.
+
+        The work's holdings change only at its starts and ends, so the walk takes the intervals
+        between them in order, each with the holdings kept up to date, and moves the start past
+        every interval in the way that lacks room."""
         priv, comb, cand_split = _item_sides(mem_item)
         pf = max(0.0, self.pending_factor)
         lin_c, typ_c, tsq_c = _mem_terms(priv, pf)
@@ -1956,33 +1991,86 @@ class _HostTimeline:
         clin = self.combined_sums[0] + clin_c
         ctyp = self.combined_sums[1] + ctyp_c
         ctsq = self.combined_sums[2] + ctsq_c
-        use_min = self.has_split or cand_split
         extra = mapped if mapped is not None else (None, None, 0.0)
-        last_write = -1
-        if writes:
-            for i, it in enumerate(self.items):
-                if it[4] and write_sets_overlap(it[4], writes):
-                    last_write = i
-        cpu, room, t = self.cpu_avail_raw, self.room_gib, 0.0
-        for i, (end_s, it_cores, it_mem, (it_lin, it_typ, it_tsq), _, _, (c_lin, c_typ, c_tsq)) in enumerate(self.items):
-            charge = mapped_tree_charge([* (it[5] for it in self.items[i:]), extra])
+        cpu, room, split_n = self.cpu_avail_raw, self.room_gib, self.split_n
+        holding = len(self.items) - len(self.later)
+        blocking: set[_TimelineWork] = set()  # the work holding now whose writes overlap `writes`
+        parts: dict[_TimelineWork, tuple[str | None, float | None, float]] = {}  # with a mapped part
+        for work in self.items:
+            if work.start_s > 0.0:
+                continue
+            if writes and work.writes and write_sets_overlap(work.writes, writes):
+                blocking.add(work)
+            if work.part[0] and work.part[1] is not None:
+                parts[work] = work.part
+        charge: float | None = None  # `mapped_tree_charge` of `parts` and `extra`, while unchanged
+
+        def fits() -> bool:
+            nonlocal charge
+            if charge is None:
+                charge = mapped_tree_charge([*parts.values(), extra])
             need = _smaller_commitment(
-                _mem_total(clin, ctyp, ctsq), _mem_total(lin, typ, tsq) + charge, split=use_min,
+                _mem_total(clin, ctyp, ctsq), _mem_total(lin, typ, tsq) + charge,
+                split=split_n > 0 or cand_split,
             )
-            if i > last_write and cores <= cpu and need <= room:
-                return t
-            t = end_s
-            cpu += it_cores
-            room += it_mem
-            lin, typ, tsq = lin - it_lin, typ - it_typ, tsq - it_tsq
-            clin, ctyp, ctsq = clin - c_lin, ctyp - c_typ, ctsq - c_tsq
-        charge = mapped_tree_charge([extra])
-        need = _smaller_commitment(
-            _mem_total(clin, ctyp, ctsq), _mem_total(lin, typ, tsq) + charge, split=use_min,
-        )
-        if (cores <= cpu and need <= room) or self.admits_when_empty(mem_item, extra):
-            return t
-        return math.inf
+            if cores <= cpu and need <= room and not blocking:
+                return True
+            return holding == 0 and self.admits_when_empty(mem_item, extra)
+
+        start = max(0.0, not_before)
+        ends, later = self.items, self.later
+        i = j = 0
+        a = 0.0
+        while True:
+            b = min(later[j].start_s if j < len(later) else math.inf,
+                    ends[i].end_s if i < len(ends) else math.inf)
+            if a >= start + duration_s and (duration_s > 0.0 or a > start):
+                return start  # no later interval meets [start, start + duration_s)
+            if b > a and b > start and not fits():
+                start = b
+                if math.isinf(start):
+                    return math.inf
+            if math.isinf(b):
+                return start
+            while j < len(later) and later[j].start_s == b:  # starts before ends at one instant
+                work = later[j]
+                j += 1
+                holding += 1
+                cpu -= work.cores
+                room -= work.mem_gib
+                split_n += work.split
+                lin, typ, tsq = lin + work.terms[0], typ + work.terms[1], tsq + work.terms[2]
+                clin += work.combined_terms[0]
+                ctyp += work.combined_terms[1]
+                ctsq += work.combined_terms[2]
+                if writes and work.writes and write_sets_overlap(work.writes, writes):
+                    blocking.add(work)
+                if work.part[0] and work.part[1] is not None:
+                    parts[work] = work.part
+                    charge = None
+            while i < len(ends) and ends[i].end_s == b:
+                work = ends[i]
+                i += 1
+                holding -= 1
+                cpu += work.cores
+                room += work.mem_gib
+                split_n -= work.split
+                lin, typ, tsq = lin - work.terms[0], typ - work.terms[1], tsq - work.terms[2]
+                clin -= work.combined_terms[0]
+                ctyp -= work.combined_terms[1]
+                ctsq -= work.combined_terms[2]
+                blocking.discard(work)
+                if parts.pop(work, None) is not None:
+                    charge = None
+            a = b
+
+
+def _insert_by(seq: list[Any], item: Any, key: float, key_of: Any) -> None:
+    """Insert `item` into `seq`, which is ordered by `key_of`, after the elements of equal key."""
+    i = len(seq)
+    while i > 0 and key_of(seq[i - 1]) > key:
+        i -= 1
+    seq.insert(i, item)
 
 
 def _secs(s: float) -> float | None:
@@ -2274,12 +2362,21 @@ def plan(
             c.ready_at,
         )
 
+    def _writes_wait(writes: list[str]) -> float:
+        """How long admission refuses a shard of `writes` (`_check_admission`): until every running
+        shard, on any host, whose write set overlaps it has ended, by its predicted remaining time."""
+        return max(
+            (r.remaining_s(now) for r in running if writes and r.writes and write_sets_overlap(r.writes, writes)),
+            default=0.0,
+        )
+
     # Binding: a job is bound to a host when its first shard starts. Each tick, every job not
     # bound yet that may start a shard (it passed stage 1) is weighed, in stage 3's order, on each
     # host that may run all its ready shards: its predicted finish there is when that host has room
-    # for its first ready shard (`_HostTimeline.wait_s`: the host's running shards by their
-    # predicted remaining time, the not-started work of the jobs bound to it, and the jobs
-    # weighed onto it earlier in this pass) plus its
+    # for its first ready shard over its duration there (`_HostTimeline.wait_s`: the host's
+    # running shards by their predicted remaining time, the not-started work of the jobs bound to
+    # it, and the jobs weighed onto it earlier in this pass, each from its predicted start), and
+    # not before admission admits its writes (`_writes_wait`), plus its
     # predicted duration there (the longer of its critical path, `_critical_path`, and its work
     # over the host's budget). Its ready shards may start this tick only on the
     # host of the earliest finish (a tie goes to the local host), by the admission rules; one that
@@ -2359,26 +2456,28 @@ def plan(
             got.append(o)
         return got
 
-    def _wait_s(w: _WorkerState, c: CandidateShard) -> float:
-        """When host `w` has room for `c`, the first ready shard of a job not bound yet. A host under
+    def _wait_s(w: _WorkerState, c: CandidateShard, run_s: float) -> float:
+        """When host `w` has room for `c`, the first ready shard of a job not bound yet, over the
+        job's duration there (`run_s`). Admission admits no shard while a running shard on any host
+        writes what it writes (`_writes_wait`). A host under
         backpressure (CPU throttling, memory reclaim, swapping, preemption) admits nothing until
         its load drops: not before the first predicted end of its running shards, and never
         (infinity) while nothing of the queue runs there to end (the pressure comes from outside)."""
         tl = _timeline(w)
-        if w.exclusive_running > 0:
-            wait = tl.empty_s()
-        elif not _usable(w, c):  # draining for an exclusive shard ahead of `c`
-            assert drain_lead is not None
-            wait = tl.empty_s() + drain_lead.est_on(w.name).expected_s
-        else:
-            e = c.est_on(w.name)
-            wait = tl.wait_s(
-                e.cores, c.item_on(w.name), c.spec.get("writes") or [],
-                candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
-            )
+        not_before = _writes_wait(c.spec.get("writes") or [])
         if w.backpressure is not None:
-            wait = max(wait, min((r.remaining_s(now) for r in w.running), default=math.inf))
-        return wait
+            not_before = max(not_before, min((r.remaining_s(now) for r in w.running), default=math.inf))
+        if w.exclusive_running > 0:
+            return max(not_before, tl.empty_s())
+        if not _usable(w, c):  # draining for an exclusive shard ahead of `c`
+            assert drain_lead is not None
+            return max(not_before, tl.empty_s() + drain_lead.est_on(w.name).expected_s)
+        e = c.est_on(w.name)
+        return tl.wait_s(
+            e.cores, c.item_on(w.name), c.spec.get("writes") or [],
+            candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
+            duration_s=run_s, not_before=not_before,
+        )
 
     unbindable: set[str] = set()
     for c in sorted(pool_cands, key=_fair_order):
@@ -2393,7 +2492,7 @@ def plan(
         pred: dict[str, tuple[float, float, float]] = {}
         for w in hosts:
             run_s, core_s = _duration(shards, w)
-            pred[w.host] = (_wait_s(w, c), run_s, core_s)
+            pred[w.host] = (_wait_s(w, c, run_s), run_s, core_s)
         best = min(hosts, key=lambda w: (round(pred[w.host][0] + pred[w.host][1], 3), not w.is_local))
         wait_s, run_s, core_s = pred[best.host]
         targets[c.job_id] = {
@@ -2401,12 +2500,13 @@ def plan(
             "finish_s": {h: _secs(v[0] + v[1]) for h, v in pred.items()},
         }
         # The job holds its average width on the host (at least its first shard's cores, at most
-        # the host's budget) from now until its predicted finish there.
+        # the host's budget) from its predicted start there until its predicted finish there.
         e = c.est_on(best.name)
         width = min(best.cpu_budget, max(e.cores, core_s / run_s if 0 < run_s < math.inf else 0.0))
         _timeline(best).add(
             wait_s + run_s, width, 0.0, c.item_on(best.name), c.spec.get("writes") or [],
             candidate_mapped(c, worker=best.name, is_local=best.is_local, host_trees=best.host_trees),
+            start_s=wait_s,
         )
         for o in mine:
             o.job_host = best.host
@@ -2546,11 +2646,7 @@ def plan(
         provisional[f"m:{m_key}"] = provisional.get(f"m:{m_key}", 0.0) + 5.0
 
     def _shadow_time_multi(holder: CandidateShard) -> float:
-        held_writes = holder.spec.get("writes") or []
-        writes_t = max(
-            (r.remaining_s(now) for r in running if held_writes and write_sets_overlap(r.writes, held_writes)),
-            default=0.0,
-        )
+        writes_t = _writes_wait(holder.spec.get("writes") or [])
         elig = [w for w in worker_states if _usable(w, holder)]
         if not elig:
             return max(30.0, writes_t)

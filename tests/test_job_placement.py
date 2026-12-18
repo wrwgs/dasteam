@@ -405,6 +405,89 @@ class TestBackpressure(unittest.TestCase):
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("Q", LOCAL_HOST)])
 
 
+class TestReservations(unittest.TestCase):
+    """`plan()` alone, at 200 s. A job weighed onto a host holds its width there from its predicted
+    start to its predicted finish, not from now; and its predicted start follows admission's
+    writes rule: not before every running shard, on any host, whose writes overlap its first
+    shard's has ended. The dispatcher host (16 cores) runs R, 8 cores until 790 s (590 s from
+    now); mod (16 cores) is idle unless a test fills it."""
+
+    NOW = 200.0
+
+    @staticmethod
+    def job(jid: str, ready_at: float, shards: list[dict], *, who: str = "alice", state: str = "queued",
+            host: str | None = None) -> dict:
+        rows = [{"shard_id": s["id"], "state": "running"} if state == "running" else
+                ({"shard_id": s["id"], "state": "ready", "ready_at": ready_at} if not s["after"] else
+                 {"shard_id": s["id"], "state": "pending"}) for s in shards]
+        return {"id": jid, "state": state, "prio": "medium", "who": who, "team": "default", "created_at": ready_at,
+                "host": host, "manifest": {"workspace": "/w", "shards": shards}, "shards": rows}
+
+    @staticmethod
+    def spec(sid: str, cores: int, expected_s: float, writes: list[str] | None = None,
+             after: list[str] | None = None) -> dict:
+        return dict(_pspec(sid, after), cores=cores, expected_s=expected_s, writes=writes or [])
+
+    def plan(self, jobs: list[dict], r_writes: list[str], *, mod_factor: float = 1.0, mod: bool = True) -> Any:
+        """Plan `jobs` beside R (writing `r_writes`), with mod online when `mod`; a shard runs
+        `mod_factor` times its expected time on mod and twice it on the dispatcher host when
+        `mod_factor` is below 1."""
+        r = self.job("R", 90.0, [self.spec("r0", 8, 600.0, r_writes)], who="carol", state="running", host=LOCAL_HOST)
+        r0 = RunningShardView(job_id="R", shard_id="r0", who="carol", team="default", prio="medium", writes=r_writes,
+                              pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=8.0, started_at=190.0,
+                              expected_s=600.0)
+        self.assertEqual(r0.remaining_s(self.NOW), 590.0)
+
+        def stub(c: Any, worker: str | None) -> PlanEstimate:
+            factor = mod_factor if worker == "mod" else (2.0 if mod_factor < 1.0 else 1.0)
+            return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=float(c.spec["cores"]),
+                                expected_s=float(c.spec["expected_s"]) * factor)
+
+        workers = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
+                              is_local=True, cpu_budget=16.0, cpu_used=8.0, avail_room_gib=30.0, running=[r0]),
+                   WorkerView(name="mod", accepts=frozenset({"task"}), host_trees=True, cpu_budget=16.0,
+                              avail_room_gib=30.0)][:2 if mod else 1]
+        return plan(jobs=[r, *jobs], running=[r0], cores_effective=32.0, outside_busy_cores=0.0,
+                    mem_headroom_gib=30.0, accounts=Accounts(), history=History(),
+                    cfg=QueueConfig(max_starts_per_tick=8), now=self.NOW, workers=workers, estimate=stub)
+
+    def test_a_job_blocked_by_writes_does_not_take_an_idle_host(self) -> None:
+        """The moderato idle (#4475): R writes /w/ir; A's first shard writes it too, so admission
+        refuses A everywhere until R has ended, and A waits for R (`writes`). B (1 core, 5 s)
+        finishes on idle mod in 5 s with A waiting as without it, A not holding mod meanwhile."""
+        a = self.job("A", 100.0, [self.spec("a0", 1, 10.0, ["/w/ir"])]
+                     + [self.spec(f"a{i}", 4, 100.0, after=["a0"]) for i in range(1, 21)])
+        b = self.job("B", 150.0, [self.spec("b0", 1, 5.0)], who="bob")
+        alone = self.plan([b], ["/w/ir"])
+        beside = self.plan([a, b], ["/w/ir"])
+        self.assertEqual(beside.blocked_reasons[("A", "a0")], "writes")
+        self.assertEqual(alone.placements["B"]["finish_s"], {LOCAL_HOST: 5.0, "mod": 5.0})
+        self.assertEqual(beside.placements["B"]["finish_s"], alone.placements["B"]["finish_s"])
+
+    def test_writes_on_another_host_delay_the_predicted_start(self) -> None:
+        """R writes /w/ir on the dispatcher host; A (1 core, 100 s on mod, 400 s here) writes it
+        too, so it starts nowhere before R ends (590 s): it is weighed onto mod over [590, 690],
+        not from now. B (16 cores, 1000 s on mod) then fits on mod only after A: 690 + 1000."""
+        a = self.job("A", 100.0, [self.spec("a0", 1, 200.0, ["/w/ir"])])
+        b = self.job("B", 150.0, [self.spec("b0", 16, 2000.0)], who="bob")
+        res = self.plan([a, b], ["/w/ir"], mod_factor=0.5)
+        self.assertEqual(res.blocked_reasons[("A", "a0")], "writes")
+        self.assertEqual(res.placements["B"]["host"], "mod")
+        self.assertEqual(res.placements["B"]["finish_s"], {LOCAL_HOST: 590.0 + 4000.0, "mod": 690.0 + 1000.0})
+
+    def test_a_job_holds_its_host_from_its_predicted_start(self) -> None:
+        """The dispatcher host alone. A (16 cores, 500 s) waits for R's end (590 s) and holds the
+        host over [590, 1090]. B (8 cores) fits beside R before A starts when it ends before then
+        (100 s: finish 100); one that would run into A's interval waits for A's end (600 s:
+        finish 1090 + 600)."""
+        a = self.job("A", 100.0, [self.spec("a0", 16, 500.0)])
+        for b_s, finish in ((100.0, 100.0), (600.0, 1090.0 + 600.0)):
+            b = self.job("B", 150.0, [self.spec("b0", 8, b_s)], who="bob")
+            res = self.plan([a, b], [], mod=False)
+            self.assertEqual(res.blocked_reasons[("A", "a0")], "cpu")
+            self.assertEqual(res.placements["B"]["finish_s"], {LOCAL_HOST: finish}, b_s)
+
+
 class TestTie(_Case):
     local_cores = 8.0
     mac2_cores = 8.0
