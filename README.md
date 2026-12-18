@@ -128,10 +128,11 @@ dasteam managed create --team perf-sprint --prompt-template first-prompt.md   # 
 dasteam managed add Hermes --cli claude --role manager --cwd ~/work/repo --model opus
 dasteam managed attach Hermes            # or: tmux -L dasteam attach -t Hermes
 dasteam managed restart Hermes           # resumes its conversation; --fresh starts a new one
+dasteam managed reset Hermes             # a new conversation with the team's reset (recovery) prompt
 dasteam managed restore                  # after a host or container restart
 ```
 
-`dasteam_ctrl up` also starts the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard's **Team** section carries the team's terminals: each member's row has Start, Stop and Restart and opens its terminal under it, and **+ Add member** adds one. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
+`dasteam_ctrl up` also starts the terminal bridge on a managed team's host unless `[managed] enabled = false`. The dashboard's **Team** section carries the team's terminals: each member's row has Start, Stop, Restart and Reset and opens its terminal under it, and **+ Add member** adds one. `add` on a member that already runs on the host moves it into its session between two turns, keeping its conversation. A member of a managed team can join only from its own session. Details: [docs/managed.md](docs/managed.md).
 
 ## Operating tips
 

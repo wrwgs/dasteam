@@ -31,7 +31,7 @@ from ..adapters.launch import ADAPTERS, MANAGED_CLIS, PROXIES
 from ..config import DasteamConfig, load_config
 from ..managed import websocket
 from ..managed.bridge import RAW_CSP
-from ..managed.team import MOVE_WAIT_S, Managed
+from ..managed.team import CONTROLS, MOVE_WAIT_S, Managed
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
@@ -723,8 +723,8 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     raise UsageError("expected a JSON object")
                 if control:
                     action, fresh = req.get("action"), req.get("fresh", False)
-                    if action not in ("start", "stop", "restart") or not isinstance(fresh, bool):
-                        raise UsageError("action is start, stop or restart, and fresh true or false")
+                    if action not in CONTROLS or not isinstance(fresh, bool):
+                        raise UsageError(f"action is one of {', '.join(CONTROLS)}, and fresh true or false")
                     code, res = dash.bridge_call(control.group(1).lower(), f"/control/{control.group(2)}",
                                                  {"action": action, "fresh": fresh}, timeout=60.0)
                     self._json(res, code)

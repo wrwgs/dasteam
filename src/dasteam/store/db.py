@@ -44,7 +44,7 @@ from ..queue.eventlog import QueueEventLog
 from ..queue.scheduler import MEMORY_KILL_EXIT
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 41
+SCHEMA_VERSION = 42
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -490,7 +490,8 @@ CREATE TABLE IF NOT EXISTS service_status (
 -- (socket `socket`) holds one session per root member. At most one per host, and a topic on at
 -- most one host. `host`: what the host is called, `$DASTEAM_HOST_NAME` there, else its
 -- `socket.gethostname()` (docs/managed.md). `prompt_template`: the first prompt of a new member, before its placeholders are
--- filled in; `bridge_token`: what the host's terminal bridge requires of a connection, and
+-- filled in, `resume_template` that of a resumed conversation and `reset_template` that of a reset
+-- (NULL: the defaults of dasteam.managed.team); `bridge_token`: what the host's terminal bridge requires of a connection, and
 -- `bridge_url` where it listens (set by the bridge when it starts). Written only by the
 -- `dasteam managed` commands and the bridge; the live state of the sessions is not stored here.
 CREATE TABLE IF NOT EXISTS managed_teams (
@@ -499,6 +500,7 @@ CREATE TABLE IF NOT EXISTS managed_teams (
     socket          TEXT NOT NULL,
     prompt_template TEXT,
     resume_template TEXT,
+    reset_template  TEXT,
     bridge_token    TEXT NOT NULL,
     bridge_url      TEXT,
     created_at      REAL NOT NULL
@@ -767,7 +769,7 @@ class LocalStore:
         on the runs that did not end by a memory path (a memory path records `MEMORY_KILL_EXIT`),
         which a writer before it marked censored for any non-zero exit; the change counts in
         `shard_history_rewrites`, so a reader of the runs reads them again; version 41 adds the
-        nullable `managed_members.proxy`.
+        nullable `managed_members.proxy`; version 42 adds the nullable `managed_teams.reset_template`.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. Since version 28 nothing writes
         `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
@@ -894,6 +896,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE managed_teams ADD COLUMN resume_template TEXT")
             if "proxy" not in {r[1] for r in conn.execute("PRAGMA table_info(managed_members)")}:  # version 41
                 conn.execute("ALTER TABLE managed_members ADD COLUMN proxy TEXT")
+            if "reset_template" not in managed_cols:  # version 42
+                conn.execute("ALTER TABLE managed_teams ADD COLUMN reset_template TEXT")
             if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -5025,7 +5029,7 @@ class LocalStore:
 
     def create_managed_team(
         self, *, host: str, topic: str, socket: str, bridge_token: str, prompt_template: str | None = None,
-        resume_template: str | None = None,
+        resume_template: str | None = None, reset_template: str | None = None,
     ) -> dict[str, Any]:
         """Bind `topic` to `host` as its managed team. Refused when the host has a managed team or
         the topic is managed on another host (each named), or the topic does not exist."""
@@ -5044,9 +5048,9 @@ class LocalStore:
             if there is not None:
                 raise Conflict(f"{slug} is already managed on {there['host']}")
             conn.execute(
-                "INSERT INTO managed_teams(host, topic, socket, prompt_template, resume_template, bridge_token, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (host, slug, socket, prompt_template, resume_template, bridge_token, ts),
+                "INSERT INTO managed_teams(host, topic, socket, prompt_template, resume_template, reset_template, "
+                "bridge_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (host, slug, socket, prompt_template, resume_template, reset_template, bridge_token, ts),
             )
             return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())
 
@@ -5067,9 +5071,10 @@ class LocalStore:
 
     def update_managed_team(
         self, *, host: str, prompt_template: str | None = None, resume_template: str | None = None,
-        bridge_url: str | None = None,
+        reset_template: str | None = None, bridge_url: str | None = None,
     ) -> dict[str, Any]:
-        """Replace the team's first-prompt template and/or record where its bridge listens."""
+        """Replace the team's first-prompt, resume or reset template and/or record where its bridge
+        listens."""
         with self._tx(write=True) as conn:
             if conn.execute("SELECT 1 FROM managed_teams WHERE host = ?", (host,)).fetchone() is None:
                 raise NotFound(f"{host} has no managed team")
@@ -5077,6 +5082,8 @@ class LocalStore:
                 conn.execute("UPDATE managed_teams SET prompt_template = ? WHERE host = ?", (prompt_template, host))
             if resume_template is not None:
                 conn.execute("UPDATE managed_teams SET resume_template = ? WHERE host = ?", (resume_template, host))
+            if reset_template is not None:
+                conn.execute("UPDATE managed_teams SET reset_template = ? WHERE host = ?", (reset_template, host))
             if bridge_url is not None:
                 conn.execute("UPDATE managed_teams SET bridge_url = ? WHERE host = ?", (bridge_url or None, host))
             return dict(conn.execute("SELECT * FROM managed_teams WHERE host = ?", (host,)).fetchone())

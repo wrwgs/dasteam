@@ -25,17 +25,25 @@ from ..adapters.launch import MANAGED_CLIS, adapter
 from ..adapters.transcript import session_outage
 from ..platform.process import parent_and_name
 from ..config import DasteamConfig
+from ..levels import format_free, level_name, load_free, session_level
 from ..util import UsageError, now_ts, validate_agent
 from .tmux import SOCKET, Tmux
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
 MANAGED_ENV = "DASTEAM_MANAGED"
 HOST_NAME_ENV = "DASTEAM_HOST_NAME"  # what a host is called (a container's name), else its host name
-# The placeholders of a first-prompt template.
-PLACEHOLDERS = ("name", "role", "team", "host", "cwd")
+# The placeholders of the prompt templates (first, resume, reset). `level` and `free` are the
+# member's as its last session of its CLI recorded them (`Managed.prompt_values`).
+PLACEHOLDERS = ("name", "role", "team", "host", "cwd", "level", "free")
+NOT_RECORDED = "not recorded"
 DEFAULT_PROMPT = ("Join {team} as {name} with role {role} (`msg join --as {name} --topic {team} --role {role}`) "
                   "and follow the team skill.")
 DEFAULT_RESUME_TEMPLATE = "Your session was restarted: re-arm your listener with msg wait and continue."
+# The lifecycle controls of a member (`dasteam managed`, the bridge, the dashboard's terminal cards).
+CONTROLS = ("start", "stop", "restart", "reset")
+DEFAULT_RESET_TEMPLATE = ("rejoin {team} as {name}, role {role}, level {level} and free slots {free} as last recorded, "
+                          "then follow the team skill's restart reference (restore from your status, tasks, mail and "
+                          "scratch trees) and continue.")
 ROOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 # How long a CLI has to exit after its exit signal, and again after SIGTERM.
 STOP_GRACE_S = 10.0
@@ -80,8 +88,9 @@ def descends_from(pid: int, ancestor: int, *, depth: int = 8) -> bool:
 
 
 def fill_prompt(template: str, values: Mapping[str, str]) -> str:
-    """`template` with `{name}`, `{role}`, `{team}`, `{host}` and `{cwd}` filled in; other braces
-    stay as they are, so a template may quote code."""
+    """`template` with its placeholders (PLACEHOLDERS: `{name}`, `{role}`, `{team}`, `{host}`,
+    `{cwd}`, `{level}`, `{free}`) filled in; other braces stay as they are, so a template may quote
+    code."""
     return re.sub(r"\{(" + "|".join(PLACEHOLDERS) + r")\}", lambda m: str(values[m.group(1)]), template)
 
 
@@ -154,11 +163,12 @@ class Managed:
             raise UsageError(f"{self.host} has no managed team (`dasteam managed create --team T`)")
         return team
 
-    def create(self, topic: str, prompt_template: str | None = None, *, resume_template: str | None = None) -> dict[str, Any]:
+    def create(self, topic: str, prompt_template: str | None = None, *, resume_template: str | None = None,
+               reset_template: str | None = None) -> dict[str, Any]:
         """Bind `topic` to this host and start its tmux server."""
         team = self.store.create_managed_team(host=self.host, topic=topic, socket=self.tmux.socket,
-                                              bridge_token=secrets.token_urlsafe(24),
-                                              prompt_template=prompt_template, resume_template=resume_template)
+                                              bridge_token=secrets.token_urlsafe(24), prompt_template=prompt_template,
+                                              resume_template=resume_template, reset_template=reset_template)
         try:
             started = self.tmux.start_server()
         except Exception:
@@ -178,11 +188,13 @@ class Managed:
                              f"run this on the host where it runs")
         return self.store.rehost_managed_team(old=old, host=self.host)
 
-    def set_template(self, text: str, *, resume: bool = False) -> dict[str, Any]:
+    def set_template(self, text: str, *, resume: bool = False, reset: bool = False) -> dict[str, Any]:
+        """Replace the team's first-prompt template, or its resume or reset template."""
         self.team()
-        if resume:
-            return self.store.update_managed_team(host=self.host, resume_template=text)
-        return self.store.update_managed_team(host=self.host, prompt_template=text)
+        if resume and reset:
+            raise UsageError("one template at a time: --resume or --reset")
+        field = "resume_template" if resume else "reset_template" if reset else "prompt_template"
+        return self.store.update_managed_team(host=self.host, **{field: text})
 
     def destroy(self, *, force: bool = False) -> dict[str, Any]:
         """Unbind the topic and stop the server; refused while a member's CLI runs, unless `force`."""
@@ -209,16 +221,28 @@ class Managed:
             return str(member["prompt"])
         return self.render_prompt(team.get("prompt_template") or DEFAULT_PROMPT, team, member)
 
-    @staticmethod
-    def render_prompt(template: str, team: dict[str, Any], member: dict[str, Any]) -> str:
-        values = {"name": member["name"], "role": member["role"], "team": team["topic"], "host": team["host"],
-                  "cwd": member["cwd"]}
-        return fill_prompt(template, values)
+    def prompt_values(self, team: dict[str, Any], member: dict[str, Any]) -> dict[str, str]:
+        """The placeholders' values for `member`. `level` and `free` are those of its newest session
+        of its CLI (`cli_session`, the one a resume continues): its level as the roster gives it
+        (`session_level`: the level table's for its model, else the one it declared) and its free
+        slots as it last declared them (`format_free`); NOT_RECORDED for what that session did not
+        record, or when there is none."""
+        last = self.store.cli_session(agent=member["name"], cli=member["cli"]) or {}
+        level = session_level(self.config.levels, last) if last else None
+        return {"name": member["name"], "role": member["role"], "team": team["topic"], "host": team["host"],
+                "cwd": member["cwd"], "level": level_name(level) if level is not None else NOT_RECORDED,
+                "free": format_free(load_free(last["free_levels"])) if last.get("free_levels") is not None
+                else NOT_RECORDED}
 
-    def run_argv(self, topic: str, name: str, *, fresh: bool) -> list[str]:
-        """The command a member's pane runs: `dasteam managed run NAME --team T`, on this store."""
+    def render_prompt(self, template: str, team: dict[str, Any], member: dict[str, Any]) -> str:
+        return fill_prompt(template, self.prompt_values(team, member))
+
+    def run_argv(self, topic: str, name: str, *, fresh: bool, reset: bool = False) -> list[str]:
+        """The command a member's pane runs: `dasteam managed run NAME --team T`, on this store,
+        with `--fresh` or `--reset` (see `run`)."""
         store_args = ["--home", str(self.config.home)] + (["--url", self.config.url] if self.config.url else [])
-        return [*self.dasteam, *store_args, "managed", "run", name, "--team", topic, *(["--fresh"] if fresh else [])]
+        how = ["--reset"] if reset else ["--fresh"] if fresh else []
+        return [*self.dasteam, *store_args, "managed", "run", name, "--team", topic, *how]
 
     def _need_server(self, start: bool) -> None:
         if self.tmux.running():
@@ -417,14 +441,15 @@ class Managed:
 
     # -- lifecycle --------------------------------------------------------------------------
 
-    def start(self, name: str, *, fresh: bool = False, start_server: bool = True) -> dict[str, Any]:
+    def start(self, name: str, *, fresh: bool = False, reset: bool = False, start_server: bool = True) -> dict[str, Any]:
         """Start the member's CLI in its session unless it runs: resuming its conversation, or
-        with `fresh` a new one with its first prompt."""
+        with `fresh` a new one with its first prompt, with `reset` a new one with the team's reset
+        prompt."""
         team = self.team()
         m = self.member(name)
         self._need_server(start_server)
         session = self.tmux.session_name(m["name"])
-        argv = self.run_argv(team["topic"], m["name"], fresh=fresh)
+        argv = self.run_argv(team["topic"], m["name"], fresh=fresh, reset=reset)
         if session is None:
             self.tmux.new_session(m["name"], m["cwd"], argv)
             return {"name": m["name"], "started": True, "session_created": True}
@@ -468,6 +493,13 @@ class Managed:
     def restart(self, name: str, *, fresh: bool = False, start_server: bool = True) -> dict[str, Any]:
         self.stop(name)
         return self.start(name, fresh=fresh, start_server=start_server)
+
+    def reset(self, name: str, *, start_server: bool = True) -> dict[str, Any]:
+        """Stop the member's CLI when it runs (as `stop`: a hung CLI ends on SIGTERM), then start a
+        new conversation with the team's reset prompt: it recovers from what it recorded, not
+        from its context."""
+        self.stop(name)
+        return self.start(name, reset=True, start_server=start_server)
 
     def restore(self) -> dict[str, Any]:
         """After the server ended (a host or container restart): start it, recreate every
@@ -556,21 +588,25 @@ class Managed:
 
     # -- the member's CLI -------------------------------------------------------------------
 
-    def run(self, topic: str, name: str, *, fresh: bool = False) -> int:
+    def run(self, topic: str, name: str, *, fresh: bool = False, reset: bool = False) -> int:
         """`dasteam managed run NAME --team T`, in the member's pane: exec its CLI with the
         environment of the host's dasteam (this store) and `DASTEAM_MANAGED`, less any other
-        agent's identity."""
+        agent's identity. It resumes the member's conversation when it can, with the resume prompt;
+        with `fresh`, or when there is none to resume, it starts a new one with the first prompt;
+        with `reset` a new one with the reset prompt."""
         team = self.store.managed_team(topic=topic)
         m = self.store.managed_member(topic=topic, name=name) if team else None
         if team is None or m is None:
             raise UsageError(f"{name} is not a member of managed team {topic}")
         ad = adapter(m["cli"])
         resume = None
-        if not fresh:
+        if not fresh and not reset:
             last = self.store.cli_session(agent=m["name"], cli=m["cli"])
             # Transcripts are local: only a conversation of this host resumes here.
             resume = ad.resume_id(last) if last and last.get("host") == socket.gethostname() else None
-        if resume:
+        if reset:
+            prompt = self.render_prompt(team.get("reset_template") or DEFAULT_RESET_TEMPLATE, team, m)
+        elif resume:
             prompt = self.render_prompt(team.get("resume_template") or DEFAULT_RESUME_TEMPLATE, team, m)
         else:
             prompt = self.first_prompt(team, m)
@@ -582,7 +618,7 @@ class Managed:
             env["DASTEAM_URL"] = self.config.url
         else:
             env.pop("DASTEAM_URL", None)
-        how = f"resuming {resume}" if resume else "fresh"
+        how = f"resuming {resume}" if resume else "reset" if reset else "fresh"
         print(f"dasteam managed: {m['name']} ({m['cli']}, {how}) in {m['cwd']} at "
               f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')}", flush=True)
         try:
@@ -594,4 +630,4 @@ class Managed:
         return 0  # not reached
 
 
-__all__ = ["DEFAULT_PROMPT", "MANAGED_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "root_name"]
+__all__ = ["CONTROLS", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE", "MANAGED_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "root_name"]
