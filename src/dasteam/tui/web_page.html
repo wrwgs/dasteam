@@ -93,6 +93,13 @@ body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: n
   background: var(--panel); border: 1px solid var(--line); color: var(--text); }
 #layoutline span:empty { display: none; }
 #layoutline.no span { color: var(--red); border-color: var(--red); }
+/* While a section is dragged and one more column fits: the zone at the right edge that adds it. */
+#layoutnew { position: fixed; z-index: 5; bottom: 12px; display: flex; align-items: center; justify-content: center; pointer-events: none;
+  border: 2px dashed var(--accent); border-radius: 8px; background: color-mix(in srgb, var(--accent) 8%, transparent); }
+#layoutnew[hidden] { display: none; }
+#layoutnew.on { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+#layoutnew span { writing-mode: vertical-rl; font-size: 11px; color: var(--muted); }
+#layoutnew.on span { color: var(--text); }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
 section > h2 { margin: 0; padding: 8px 12px; font-size: 12px; font-weight: 650; text-transform: uppercase;
   letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
@@ -520,7 +527,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .layout { display: flex; flex-direction: column; gap: 12px;
     padding: 10px max(10px, env(safe-area-inset-right, 0px)) calc(28px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px)); }
   .layout > main, main > .lcol, .lcol > .col { display: contents; }
-  .colgrip, #layoutreset, #layoutline { display: none; }
+  .colgrip, #layoutreset, #layoutline, #layoutnew { display: none; }
   main section > h2 { cursor: auto; }
 
   section { border-radius: 12px; }
@@ -831,6 +838,7 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
 </div>
 <div id="area-hidden" hidden></div>
 <div id="layoutline" hidden><span></span></div>
+<div id="layoutnew" hidden><span>new column</span></div>
 <aside id="modelcard" aria-label="the model's status">
   <div class="mchead"><h2>Model</h2><button type="button" class="x" id="modelclose" title="close (Esc)">×</button></div>
   <div id="modelbody"></div>
@@ -906,7 +914,7 @@ const LAYOUT_SECTIONS = { queue: [520, 3], team: [340, 2], messages: [340, 2], p
 // row's frame, the terminals' weight added to its own, and first in the first column. Its span: on a
 // page with room, it spans that many columns, one column of members each (renderRoster).
 const LAYOUT_TEAM_TERMINALS = [660, 5, 2];
-const LAYOUT_FILE_MIN = 480, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
+const LAYOUT_FILE_MIN = 480, LAYOUT_GAP = 14, LAYOUT_PAD = 32, LAYOUT_ZONE_PX = 32;
 // The width columns of these sections need: each column its widest section's minimum (an empty one none), and the gaps.
 function layoutNeed(cols) {
   return cols.reduce((w, c) => w + Math.max(0, ...c.map(s => s.min)), 0) + (cols.length - 1) * LAYOUT_GAP + LAYOUT_PAD;
@@ -956,7 +964,7 @@ function layoutArrange(n, width, sections, saved) {
     if (s.first) cols[0].unshift(s); else layoutPlace(width, cols, s);
   }
   if (used && (!cols.every(c => c.length) || layoutCount(cols) !== n)) return layoutArrange(n, width, sections, null);
-  return { cols, fr };
+  return { cols, fr, used };
 }
 // The columns' widths in px. Automatic: each its minimum, and the rest of the width by weight.
 // With fractions: by them, but a column below its minimum is held at it and the others share the rest.
@@ -986,20 +994,28 @@ function layoutWidths(width, cols, fr) {
 // A section with a span (Team with terminals) spans when some count fits with it spanning, its
 // minimum then that many of its own and the gaps between them, and the others in the remaining
 // columns; else no section spans. So it spans from a width on, whatever the count. The plan's
-// sections (`secs`) are those it was made with.
-function layoutPlan(width, sections, saved) {
+// sections (`secs`) are those it was made with. `count`, when given, is the user's column count:
+// taken while it fits (its saved arrangement first, with or without the span), and no larger count
+// is; when it does not fit, the largest smaller count that does, as without it.
+function layoutPlan(width, sections, saved, count) {
   const file = sections.find(s => s.name === "file"), shown = sections.filter(s => s.name !== "file");
+  const w = file ? width - file.min : width;
   const spanned = shown.map(s => layoutSpan(s) > 1 ? { ...s, min: layoutSpan(s) * s.min + (layoutSpan(s) - 1) * LAYOUT_GAP } : s);
   const variants = shown.some(s => layoutSpan(s) > 1) ? [spanned, shown.map(s => ({ ...s, span: 1 }))] : [shown];
+  const fit = (n, v) => { const a = layoutArrange(n, w, v, saved[n]); return a && layoutFits(w, a.cols) ? { n, w, a, v } : null; };
   const best = w => {
+    if (count) {
+      const at = variants.map(v => fit(count, v)).filter(Boolean);
+      if (at.length) return at.find(f => f.a.used) || at[0];
+    }
     for (const v of variants)
-      for (let n = Math.max(1, v.reduce((a, s) => a + layoutSpan(s), 0)); n >= 1; n--) {
-        const a = layoutArrange(n, w, v, saved[n]);
-        if (a && layoutFits(w, a.cols)) return { n, w, a, v };
+      for (let n = Math.min(Math.max(1, v.reduce((a, s) => a + layoutSpan(s), 0)), count || Infinity); n >= 1; n--) {
+        const f = fit(n, v);
+        if (f) return f;
       }
     return null;
   };
-  const w = file ? width - file.min : width, last = variants[variants.length - 1];
+  const last = variants[variants.length - 1];
   const found = best(w) || { n: 1, w, a: layoutArrange(1, w, last, saved[1]), v: last };
   const widths = layoutWidths(found.w, found.a.cols, found.a.fr);
   return { n: found.n, width: found.w, fr: found.a.fr, file: file ? "column" : null, secs: found.v,
@@ -2706,15 +2722,26 @@ function fileSideWidth() {
 // The columns on the page (docs/layout.md). `layoutUpdate` computes the plan for the page's width
 // and the sections shown, and `applyLayout` moves only the sections whose column or position
 // changed: a section keeps its node, so an open terminal keeps its connection and scrollback. The
-// arrangements the user made are kept by column count (`dasteam-layout`). A phone (the narrow
-// layout) has one column, whose sections its stylesheet shows in the flow or as popups.
-const layoutState = { saved: {}, plan: null, key: "", frame: 0, resizing: false, drag: null };
+// arrangements the user made are kept by column count (`dasteam-layout`), and the user's column
+// count (`dasteam-layout-count`). A phone (the narrow layout) has one column, whose sections its
+// stylesheet shows in the flow or as popups.
+const layoutState = { saved: {}, count: 0, plan: null, key: "", frame: 0, resizing: false, drag: null };
 try { layoutState.saved = JSON.parse(localStorage.getItem("dasteam-layout") || "{}") || {}; } catch (e) {}
-function layoutSave(n, arrangement) {
+try { layoutState.count = Number(localStorage.getItem("dasteam-layout-count")) || 0; } catch (e) {}
+// The user's arrangement for `n` columns (none: removed), made at `n`, or by a drop that removed or
+// added a column (`counted`). The user's count becomes `n` unless the change was made at a smaller
+// count the width forced, whose own arrangement it is: then the user's comes back with the width.
+// Removing the arrangement of the user's count removes the count: the width's count again.
+function layoutSave(n, arrangement, counted) {
+  const cur = layoutState.count;
   if (arrangement) layoutState.saved[n] = arrangement; else delete layoutState.saved[n];
+  if (!arrangement) { if (cur === n) layoutState.count = 0; }
+  else if (!cur || counted || cur === n) layoutState.count = n;
   try {
     if (Object.keys(layoutState.saved).length) localStorage.setItem("dasteam-layout", JSON.stringify(layoutState.saved));
     else localStorage.removeItem("dasteam-layout");
+    if (layoutState.count) localStorage.setItem("dasteam-layout-count", String(layoutState.count));
+    else localStorage.removeItem("dasteam-layout-count");
   } catch (e) {}
   layoutState.plan = null;  // nothing applied is kept: Reset layout gives the automatic arrangement
   layoutUpdate();
@@ -2747,7 +2774,7 @@ function layoutUpdate() {
   const plan = narrowLayout()
     ? { n: 1, width: innerWidth, fr: null, file: null, phone: true,
         cols: [{ names: sections.filter(s => s.name !== "file").map(s => s.name), min: 0, weight: 1, width: 1 }] }
-    : layoutPlan(innerWidth, sections, layoutArrangements(sections));
+    : layoutPlan(innerWidth, sections, layoutArrangements(sections), layoutState.saved[layoutState.count] ? layoutState.count : 0);
   plan.shown = layoutShown(sections);
   applyLayout(plan);
 }
@@ -2845,10 +2872,13 @@ function layoutResizeAuto(ev) {
   layoutSaveWidths(plan, w);
 }
 // Moving a section: its header drags it (on a touch screen after a long press) to another column
-// or between two sections; a line shows where it lands, or why it cannot. A drop that leaves a
-// column empty, or the columns wider than the page, is refused.
+// or between two sections, or to a new column at the right edge (layoutZone); a line shows where it
+// lands, or why it cannot. A column it leaves empty is removed; a drop that leaves the columns wider
+// than the page is refused.
 function layoutTarget(d, x, y) {
   const plan = layoutState.plan, wraps = [...document.querySelector("main").children].slice(0, plan.cols.length);
+  const same = cols => JSON.stringify(cols) === JSON.stringify(plan.cols.map(c => c.names));
+  if (d.zone && x >= d.zone.left) return { ...d.zone.result, zone: true, same: same(d.zone.result.cols) };
   let i = wraps.findIndex(w => x <= w.getBoundingClientRect().right + LAYOUT_GAP / 2);
   if (i < 0) i = wraps.length - 1;
   const box = wraps[i].lastElementChild, others = [...box.children].filter(s => s !== d.sec);
@@ -2856,15 +2886,41 @@ function layoutTarget(d, x, y) {
   const name = d.sec.id.slice(4), cols = plan.cols.map(c => c.names.filter(x => x !== name));
   const at = before ? cols[i].indexOf(before.id.slice(4)) : cols[i].length;
   cols[i].splice(at, 0, name);
-  const by = new Map(plan.secs.map(s => [s.name, s])), secs = cols.map(c => c.map(x => by.get(x)).filter(Boolean));
-  const spanned = secs.find(c => c.length > 1 && layoutColSpan(c) > 1);
-  const why = !cols.every(c => c.length) ? "a column would be empty"
-    : spanned ? `${layoutTitle(spanned.find(s => layoutSpan(s) > 1).name)} spans ${layoutColSpan(spanned)} columns alone`
-    : !layoutFits(plan.width, secs) ? `no room: ${d.title} needs ${by.get(name).min} px` : "";
+  const res = layoutResult(plan, cols, plan.fr, name);
   const br = box.getBoundingClientRect(), r = before ? before.getBoundingClientRect() : null;
   const last = others.length ? others[others.length - 1].getBoundingClientRect() : null;
   const top = r ? r.top - LAYOUT_GAP / 2 : last ? last.bottom + LAYOUT_GAP / 2 : br.top;
-  return { cols, why, same: JSON.stringify(cols) === JSON.stringify(plan.cols.map(c => c.names)), left: br.left, width: br.width, top };
+  return { ...res, same: same(res.cols), left: br.left, width: br.width, top };
+}
+// The arrangement a drop of section `name` gives (`cols`: names by column): the columns it leaves
+// empty removed, those to their right shifting left, the others keeping their fractions; its column
+// count (a spanning column counts its span), and why it cannot be: a spanning section that would
+// share its column, or no room. Else `why` is "".
+function layoutResult(plan, cols, fr, name) {
+  const keep = cols.map(c => c.length > 0), out = cols.filter(c => c.length);
+  const kept = Array.isArray(fr) && fr.length === cols.length ? fr.filter((f, i) => keep[i]) : null;
+  const total = kept ? kept.reduce((a, b) => a + b, 0) : 0;
+  const by = new Map(plan.secs.map(s => [s.name, s])), secs = out.map(c => c.map(x => by.get(x)).filter(Boolean));
+  const spanned = secs.find(c => c.length > 1 && layoutColSpan(c) > 1);
+  const why = spanned ? `${layoutTitle(spanned.find(s => layoutSpan(s) > 1).name)} spans ${layoutColSpan(spanned)} columns alone`
+    : !layoutFits(plan.width, secs) ? `no room: ${layoutTitle(name)} needs ${by.get(name).min} px` : "";
+  return { cols: out, fr: total > 0 ? kept.map(f => f / total) : null, n: layoutCount(secs), why };
+}
+// A new column: while the dragged section fits in one more column at the right (its own column
+// removed when it leaves it empty), a zone at the right edge of the columns takes it. None otherwise.
+function layoutZone(d) {
+  const plan = layoutState.plan, name = d.sec.id.slice(4);
+  const result = layoutResult(plan, [...plan.cols.map(c => c.names.filter(x => x !== name)), [name]], null, name);
+  if (result.why) return null;
+  const r = document.querySelector("main").getBoundingClientRect();
+  return { left: r.right - LAYOUT_ZONE_PX, top: r.top, result };
+}
+// A drop saves its arrangement for its column count; one that removed or added a column sets the
+// user's count (layoutSave).
+function layoutDrop(t) {
+  if (!t || t.why || t.same) return;
+  const plan = layoutState.plan;
+  layoutSave(t.n, { cols: t.cols, fr: t.fr }, t.n !== plan.n || t.cols.length !== plan.cols.length);
 }
 // A section's title: its header's first text.
 function layoutTitle(name) {
@@ -2872,8 +2928,13 @@ function layoutTitle(name) {
   return h && h.firstChild ? h.firstChild.textContent.trim() : name;
 }
 function layoutDragShow(d, x, y) {
-  const t = d.target = layoutTarget(d, x, y), line = document.getElementById("layoutline");
-  line.hidden = false; line.classList.toggle("no", Boolean(t.why));
+  const t = d.target = layoutTarget(d, x, y), line = document.getElementById("layoutline"), zone = document.getElementById("layoutnew");
+  zone.hidden = !d.zone;
+  if (d.zone) Object.assign(zone.style, { left: d.zone.left + "px", top: d.zone.top + "px", width: LAYOUT_ZONE_PX + "px" });
+  zone.classList.toggle("on", Boolean(t.zone));
+  line.hidden = Boolean(t.zone);
+  if (t.zone) return;
+  line.classList.toggle("no", Boolean(t.why));
   Object.assign(line.style, { left: t.left + "px", width: t.width + "px", top: (t.top - 2) + "px" });
   line.firstElementChild.textContent = t.why;
 }
@@ -2883,7 +2944,10 @@ function layoutDragStart(ev) {
   const touch = ev.pointerType === "touch", x0 = ev.clientX, y0 = ev.clientY;
   const d = { sec: h.parentNode, title: h.firstChild ? h.firstChild.textContent.trim() : "", id: ev.pointerId, active: false, target: null };
   if (!touch) ev.preventDefault();  // no text selection, and the terminal keeps the keys
-  const begin = (x, y) => { d.active = true; d.sec.classList.add("dragsrc"); document.body.classList.add("layoutdrag"); layoutDragShow(d, x, y); };
+  const begin = (x, y) => {
+    d.active = true; d.zone = layoutZone(d);
+    d.sec.classList.add("dragsrc"); document.body.classList.add("layoutdrag"); layoutDragShow(d, x, y);
+  };
   const timer = touch ? setTimeout(() => { if (layoutState.drag === d) begin(x0, y0); }, LONG_PRESS_MS) : null;
   const move = e => {
     if (e.pointerId !== d.id) return;
@@ -2899,10 +2963,8 @@ function layoutDragStart(ev) {
     for (const [k, f] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) window.removeEventListener(k, f);
     layoutState.drag = null;
     d.sec.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag");
-    document.getElementById("layoutline").hidden = true;
-    const t = d.target;
-    if (d.active && e && e.type === "pointerup" && t && !t.why && !t.same)
-      layoutSave(layoutState.plan.n, { cols: t.cols, fr: layoutState.plan.fr });
+    document.getElementById("layoutline").hidden = true; document.getElementById("layoutnew").hidden = true;
+    if (d.active && e && e.type === "pointerup") layoutDrop(d.target);
   };
   layoutState.drag = d;
   window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);

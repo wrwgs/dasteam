@@ -106,6 +106,97 @@ assert.deepEqual(cols(p), saved[3].cols);
 near(p.cols[0].width, (2200 - 32 - 14) * 0.7);
 """)
 
+    def test_the_users_column_count(self) -> None:
+        self.node(r"""
+// Without the user's count, the width's (ruling 5): four columns fit at 1934.
+const three = { 3: { cols: [["team"], ["prs", "queue"], ["tasks", "alerts", "messages"]], fr: null } };
+assert.equal(L.layoutPlan(1934, ALL, three).n, 4);
+// The user's count is taken while it fits, though the width allows more (ruling 1).
+let p = L.layoutPlan(1934, ALL, three, 3);
+assert.deepEqual(cols(p), three[3].cols);
+assert.equal(L.layoutPlan(5000, ALL, three, 3).n, 3);
+// Narrower than it needs: the width's count with its own saved arrangement; the user's comes back
+// when the width allows it again (ruling 4).
+const both = { ...three, 2: { cols: [["team", "queue"], ["prs", "tasks", "alerts", "messages"]], fr: null } };
+p = L.layoutPlan(1300, ALL, both, 3);
+assert.deepEqual(cols(p), both[2].cols);
+assert.deepEqual(cols(L.layoutPlan(1000, ALL, both, 3)), [["team", "prs", "tasks", "queue", "alerts", "messages"]]);
+assert.deepEqual(cols(L.layoutPlan(1580, ALL, both, 3)), three[3].cols);
+// Team spanning counts two: the user's three is Team spanning and one column, though four fit.
+const SPAN = [{ ...TEAM_TERMINALS, span: L.LAYOUT_TEAM_TERMINALS[2] }, ...ALL.slice(1)];
+const spanned = { 3: { cols: [["team"], ["prs", "tasks", "queue", "alerts", "messages"]], fr: null } };
+assert.equal(L.layoutPlan(2300, SPAN, spanned).n, 4);
+p = L.layoutPlan(2300, SPAN, spanned, 3);
+assert.deepEqual([cols(p), p.cols.map(c => c.span)], [spanned[3].cols, [2, 1]]);
+// The user's three without the span is taken as saved, where Team could span.
+assert.deepEqual(cols(L.layoutPlan(2300, SPAN, three, 3)), three[3].cols);
+""")
+
+    def test_drops_remove_and_add_columns(self) -> None:
+        subprocess.run(["node", "-e", PLAN + r"""
+// The drag's targets on a small DOM: columns 400 px apart, sections 100 px apart; the page's
+// layoutSave with its storage.
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null, removeItem: k => { delete stored[k]; } };
+const rect = (left, top, w, h) => ({ left, top, right: left + w, bottom: top + h, width: w, height: h });
+const secs = {};
+const sec = name => secs[name] ||= { id: "sec-" + name, firstElementChild: { firstChild: { textContent: name } } };
+const main = { children: [] };
+const document = { querySelector: () => main, getElementById: id => secs[id.slice(4)] };
+let layoutUpdate = () => {};
+eval(["LAYOUT_SECTIONS", "LAYOUT_TEAM_TERMINALS", "LAYOUT_FILE_MIN", "layoutWeight", "layoutSpan", "layoutColSpan", "layoutCount", "layoutState"]
+       .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
+     + ["layoutNeed", "layoutFits", "layoutPlace", "layoutArrange", "layoutWidths", "layoutPlan", "layoutSave", "layoutTarget", "layoutResult",
+        "layoutZone", "layoutDrop", "layoutTitle"].map(fn).join("\n")
+     + "\nObject.assign(globalThis, { S: layoutState, plan: layoutPlan, save: layoutSave, target: layoutTarget, zone: layoutZone, drop: layoutDrop });");
+// The page at `width` as the plan for it lays it out.
+const show = width => {
+  const p = S.plan = plan(width, OTHERS, S.saved, S.saved[S.count] ? S.count : 0);
+  main.children = p.cols.map((c, i) => ({ getBoundingClientRect: () => rect(i * 400, 0, 390, 1000),
+    lastElementChild: { getBoundingClientRect: () => rect(i * 400, 0, 390, 1000),
+      children: c.names.map((n, j) => Object.assign(sec(n), { getBoundingClientRect: () => rect(i * 400, j * 100, 390, 90) })) } }));
+  main.getBoundingClientRect = () => rect(0, 0, p.cols.length * 400 + 16, 1000);
+  return cols(p);
+};
+const drag = name => ({ sec: sec(name), title: name });
+S.saved = { 3: { cols: [["team", "prs"], ["queue"], ["tasks", "alerts", "messages"]], fr: [0.3, 0.3, 0.4] } };
+S.count = 3;
+assert.deepEqual(show(1600), S.saved[3].cols);
+// Ruling 2: the Queue, alone in its column, dropped below the Prs: its column is removed, the one
+// to its right shifts left keeping its fraction, and the result is saved for two columns, the user's.
+let d = drag("queue"), t = target(d, 100, 950);
+assert.deepEqual([t.cols, t.why, t.n], [[["team", "prs", "queue"], ["tasks", "alerts", "messages"]], "", 2]);
+near(t.fr[0], 0.3 / 0.7);
+drop(t);
+assert.deepEqual(S.saved[2].cols, t.cols);
+assert.deepEqual([S.count, stored["dasteam-layout-count"]], [2, "2"]);
+assert.deepEqual(JSON.parse(stored["dasteam-layout"])[2].cols, t.cols);
+assert.deepEqual(show(1600), t.cols);  // two columns, though three fit
+// Ruling 3: one more column fits, so the zone at the right edge is there; Messages dropped in it
+// makes a third column, the user's count again.
+d = drag("messages"); d.zone = zone(d);
+assert.ok(d.zone);
+assert.equal(d.zone.left, 2 * 400 + 16 - 32);
+t = target(d, 800, 300);
+assert.deepEqual([t.zone, t.cols, t.n, t.why], [true, [["team", "prs", "queue"], ["tasks", "alerts"], ["messages"]], 3, ""]);
+assert.equal(target(d, 700, 300).zone, undefined);  // left of the zone: the last column
+drop(t);
+assert.equal(S.count, 3);
+assert.deepEqual(show(1600), t.cols);
+// Where one more column does not fit, there is no zone.
+assert.deepEqual(show(1200), [["team", "prs", "queue"], ["tasks", "alerts", "messages"]]);  // the width's two
+assert.equal(zone(drag("alerts")), null);
+// Ruling 4: a change at a count the width forced is saved for that count, and the user's three
+// comes back with the width.
+t = target(drag("alerts"), 100, 950);
+drop(t);
+assert.deepEqual(S.saved[2].cols, [["team", "prs", "queue", "alerts"], ["tasks", "messages"]]);
+assert.equal(S.count, 3);
+assert.deepEqual(show(1600), [["team", "prs", "queue"], ["tasks", "alerts"], ["messages"]]);
+// Reset layout of the user's count: the width's count again.
+save(3, null);
+assert.deepEqual([S.count, stored["dasteam-layout-count"]], [0, undefined]);
+""", str(PAGE)], check=True)
+
     def test_saved_arrangements_and_their_repair(self) -> None:
         self.node(r"""
 // A saved arrangement for three columns, with fractions; Team with the terminals, which it lacks,
