@@ -39,9 +39,10 @@ def add_parser(sub: Any) -> None:
         which.add_argument("--resume", action="store_true", help=f"{verb} the resume prompt template")
         which.add_argument("--reset", action="store_true", help=f"{verb} the reset prompt template")
     pa = ms.add_parser("add", help="register a member and start its CLI in its session",
-                       usage="%(prog)s NAME --cli CLI --role ROLE --cwd DIR [options] [-- ARGS...]",
+                       usage="%(prog)s [NAME] --cli CLI --role ROLE --cwd DIR [options] [-- ARGS...]",
                        epilog="ARGS: extra arguments of the CLI, after -- (taken apart before parsing, see split_cli_args)")
-    pa.add_argument("name")
+    pa.add_argument("name", nargs="?", default=None,
+                    help="omitted: the CLI's model names the member in the theme of the team's names")
     pa.add_argument("--cli", required=True, choices=SUPPORTED_CLIS)
     pa.add_argument("--role", required=True)
     pa.add_argument("--cwd", required=True, help="where its CLI runs (absolute, on this host)")
@@ -150,7 +151,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
                        args=args.cli_args, proxy=args.proxy, wait_s=max(0.0, args.wait) * 60.0,
                        say=lambda line: print(line, file=sys.stderr, flush=True))
-            how = "moved" if m["moved"] else "added"
+            how = "moved" if m["moved"] else "added (named by the model)" if m["named"] else "added"
             out, text = m, f"{how} {m['name']} ({m['cli']}) in {m['cwd']}: `dasteam managed attach {m['name']}`"
         elif cmd in ("start", "restart"):
             res = getattr(mg, cmd)(args.name, fresh=args.fresh)

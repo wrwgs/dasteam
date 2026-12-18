@@ -68,6 +68,7 @@ DEFAULT_UI: dict[str, Any] = {
     "terminal_day_tint": "#fff3e0",    # terminal mix target by day: #rgb or #rrggbb
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
     "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "alerts", "messages"]},
+    "speech_lang": None,     # BCP 47 tag of the language a terminal's microphone button recognises; None: the browser's
     "as": None,              # the name the person at the page mails the team as; None: no mail dialog
     "allowed_hosts": [],     # extra Host/Origin names allowed (e.g. ["*.ts.net"] for Tailscale)
 }
@@ -124,6 +125,13 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
         ui["pr_links"] = parsed_links
     elif links is not None:
         bad("pr_links", "github, graphite, or a table of repository = github | graphite")
+    if "speech_lang" in web:
+        tag = web["speech_lang"]
+        # A BCP 47 tag: a language and subtags of letters and digits, at most 35 characters.
+        if isinstance(tag, str) and len(tag) <= 35 and re.fullmatch(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*", tag):
+            ui["speech_lang"] = tag
+        else:
+            bad("speech_lang", "a BCP 47 language tag such as en-US")
     if web.get("as"):
         try:
             ui["as"] = owner_name(web["as"])

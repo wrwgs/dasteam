@@ -5196,11 +5196,14 @@ class LocalStore:
 
     def add_managed_member(
         self, *, topic: str, name: str, cli: str, role: str, cwd: str, model: str | None = None,
-        args: list[str] | None = None, prompt: str | None = None, proxy: str | None = None,
+        args: list[str] | None = None, prompt: str | None = None, proxy: str | None = None, unused: bool = False,
     ) -> dict[str, Any]:
         """Register a root member of a managed team. Its name is a session name, so it is a root
         member's (no `.`), unique in the team without case. `proxy`: the LLM gateway its CLI's
-        launcher takes (`managed.team` checks it, as its CLI)."""
+        launcher takes (`managed.team` checks it, as its CLI). With `unused` (a name a model
+        proposed for a blank add) the name must also be no member's of any team and no session's,
+        retired ones included: checked and registered in one transaction, so concurrent adds get
+        distinct names; Conflict when it is taken."""
         slug, _ = validate_topic(topic)
         _, disp = validate_agent(name)
         if "." in disp:
@@ -5216,6 +5219,12 @@ class LocalStore:
             old = conn.execute("SELECT name FROM managed_members WHERE topic = ? AND name = ?", (slug, disp)).fetchone()
             if old is not None:
                 raise Conflict(f"{old['name']} is already a member of managed team {slug}")
+            if unused:
+                taken = conn.execute("SELECT name FROM managed_members WHERE name = ?", (disp,)).fetchone() or \
+                    conn.execute("SELECT agent_disp AS name FROM sessions WHERE agent = ? LIMIT 1",
+                                  (disp.lower(),)).fetchone()
+                if taken is not None:
+                    raise Conflict(f"{taken['name']} is taken: a member or a session has that name")
             conn.execute(
                 "INSERT INTO managed_members(topic, name, cli, role, cwd, model, args, prompt, proxy, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -5237,6 +5246,23 @@ class LocalStore:
             rows = conn.execute("SELECT * FROM managed_members WHERE topic = ? ORDER BY created_at, name",
                                 (validate_topic(topic)[0],)).fetchall()
             return [self._managed_member_dict(r) for r in rows]
+
+    def team_member_names(self, *, topic: str) -> list[str]:
+        """The names of team `topic`'s members, without case duplicates, in order of first
+        appearance: its managed members and every root member that had a session in it, retired
+        included. A blank add takes its name's theme from them."""
+        slug = validate_topic(topic)[0]
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                "SELECT name, created_at AS t FROM managed_members WHERE topic = ? "
+                "UNION ALL SELECT s.agent_disp AS name, COALESCE(s.joined_at, s.last_turn_at) AS t "
+                "FROM sessions s, json_each(s.topics_json) j "
+                "WHERE j.value = ? AND s.parent_agent IS NULL AND instr(s.agent, '.') = 0 "
+                "ORDER BY t, name", (slug, slug)).fetchall()
+        seen: dict[str, str] = {}
+        for r in rows:
+            seen.setdefault(str(r["name"]).lower(), str(r["name"]))
+        return list(seen.values())
 
     def remove_managed_member(self, *, topic: str, name: str) -> dict[str, Any]:
         with self._tx(write=True) as conn:
