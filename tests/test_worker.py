@@ -402,12 +402,12 @@ class TestMultiWorkerScheduler(unittest.TestCase):
 
     def test_a_task_behind_the_aged_build_goes_to_the_empty_host(self) -> None:
         # Here the task (2 GiB, 60 s) has j_old (4 cores x 150 s) and the aged build ahead of it
-        # (2 cores x 60 s) over 16 cores: it would start in 45 s and finish at 105 s; on the
-        # empty mac2 at 60 s. It goes to mac2.
+        # (2 cores x 60 s) over 16 cores. Its memory fits beside that build only once j_old ends
+        # at 150 s, so it would finish at 210 s; on the empty mac2 at 60 s. It goes to mac2.
         res = self._plan_aged_hold(task_mem_gib=2.0)
         self.assertEqual(res.aged_hold_for, ("jb_aged", "b_aged"))
         self.assertEqual(res.shadow_s, 150.0)
-        self.assertEqual(res.placed[("jt2", "t2")]["finish_s"], {LOCAL_WORKER_NAME: 105.0, "mac2": 60.0})
+        self.assertEqual(res.placed[("jt2", "t2")]["finish_s"], {LOCAL_WORKER_NAME: 210.0, "mac2": 60.0})
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt2", "mac2")])
 
     def _plan_aged_hold(self, *, task_mem_gib: float) -> PlanResult:

@@ -253,13 +253,15 @@ Placement is the queue's; a manifest names no host (`remote`, `per_host` and `ho
 Each tick, every ready shard that is not bound goes to the host where it would finish first, and may start this tick only there, by the admission rules. For a shard s on an eligible host h:
 
 ```
-start(s, h)  = max(drain(h, s), ready(s, h))
+start(s, h)  = max(drain(h, s), ready(s, h), memory(s, h))
 drain(h, s)  = (sum over the work q ahead of s on h of cores(q) x dur(q)) / cores(h)
+memory(s, h) = the first predicted end of work ahead on h at which admission's memory check admits s
 finish(s, h) = start(s, h) + dur(s, h)
 ```
 
 - **Ahead** is, in the order stage 3 takes candidates (fair share, then class, then readiness), all jobs counted: the host's running shards for their predicted remaining time, the not-started work of the jobs bound to it, and the shards placed on it earlier in the tick. So a second large job sees the first one's queue rather than an empty slot. `cores(h)` is the host's CPU budget; `dur` and `cores` are the plan's estimates, which learn per command from runs on any host ([prediction.md](prediction.md)): the hosts differ in capacity (cores, memory), not in how long a command runs.
 - **ready** is the time until the build outputs the shard needs (its `after`, through builds) are on h: 0 when they are, the remaining time of a build running there, else the build's predicted duration there after its own builds. When one placement requests several missing builds, each retains its own finish time for the placements after it; they do not all inherit the first shard's latest readiness time. Build outputs do not yet reach a second host (no build of a job runs on two hosts), so a job with builds is placed as one unit (below).
+- **memory** is 0 when admission has memory room now, otherwise the first predicted end of the host's running work or of work placed there earlier in the pass at which the same admission memory check admits the shard. At each end the walk removes that work's reservation and returns the measured memory of a running shard to the host's room.
 - **The least finish wins**, comparing the exact predicted finish times without rounding. An exact tie goes to the host with more free cores, then to the dispatcher's host; times rounded in a placement report are display only, not inputs to this comparison.
 - **Revised each tick.** A shard that has not started is placed again at the next tick, by the work then; a started shard never moves.
 - **Admission bounds the start from below:** a shard whose writes overlap those of a running shard on any host starts nowhere before that shard has ended; a host under backpressure (CPU throttling, memory reclaim, swapping) admits nothing before its first predicted end, and never while nothing runs there; a host running an exclusive shard, nothing before its running shards have ended; a host draining for an exclusive shard ahead, nothing before that shard has run there too. A host that would not admit the shard even when empty (its memory room) is never chosen. Memory and cores are admitted as before ([prediction.md](prediction.md#admission)).

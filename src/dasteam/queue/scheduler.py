@@ -16,10 +16,11 @@ Core invariants:
   admitted while the queue was busy (`busy_admission = admitted`) starts nothing until then
 - Priority-aware memory pressure victim selection & per-shard runaway cap
 - Placement per shard, queue-aware: each tick every ready shard not bound goes to the host where
-  it would finish first, start = max(drain, ready) plus its predicted duration there; drain is
-  the core-seconds ahead of it on that host (running, bound, and placed earlier in the tick, in
-  stage 3's order) over the host's cores, ready the time until the build outputs it needs are
-  there; an exact tie goes to the host with more free cores. It is placed again each tick until
+  it would finish first, start = max(drain, ready, memory) plus its predicted duration there;
+  drain is the core-seconds ahead of it on that host (running, bound, and placed earlier in the
+  tick, in stage 3's order) over the host's cores, ready the time until the build outputs it needs
+  are there, and memory the first predicted end at which admission accepts its memory there; an
+  exact tie goes to the host with more free cores. It is placed again each tick until
   it starts. `home_reasons` keeps a shard on the local host: a build outside the workspace, in a
   job with builds a task that declares writes, and the shards after those. On a remote worker a
   job with builds runs in that worker's per-job copy of the workspace (its host tree); a job that
@@ -1920,6 +1921,16 @@ class _WorkerState:
         return None if str(cand.spec.get("kind") or "task") in self.accepts else "kind-not-accepted"
 
 
+@dataclass(frozen=True)
+class _WorkEnd:
+    """One predicted end in a host's memory walk. `freed_gib` is the measured memory a running
+    shard returns to the host's room; work placed earlier in the pass has not used host memory yet."""
+    at_s: float
+    mem_item: tuple[float, ...]
+    part: tuple[str | None, float | None, float]
+    freed_gib: float = 0.0
+
+
 def _exclusive_units(running: list[RunningShardView]) -> int:
     return sum(r.pools.get("exclusive", 0) for r in running)
 
@@ -2235,10 +2246,12 @@ def plan(
     # Placement (docs/queue.md, "Placement"): each tick, in stage 3's order, every ready shard that
     # may start (it passed stage 1) and is not bound chooses the host where it would finish first,
     # and may start this tick only there, by the admission rules. On host h it would start at
-    #   start = max(drain(h), ready(h)),  drain(h) = (core-seconds ahead of it on h) / cores(h),
+    #   start = max(drain(h), ready(h), memory(h)),
+    #   drain(h) = (core-seconds ahead of it on h) / cores(h),
     # the work ahead being h's running shards for their predicted remaining time, the not-started
     # work of the jobs bound to h, and the shards placed on h earlier in this pass (all jobs, in
-    # this order); ready(h) is the time until the build outputs it needs are on h (`_ready_s`).
+    # this order); ready(h) is the time until the build outputs it needs are on h (`_ready_s`), and
+    # memory(h) is the first predicted end at which admission's memory check admits it (`_memory_s`).
     # It finishes at start + its predicted duration there; the least finish wins, an exact tie
     # the host with more free cores (then the dispatcher's host). Nothing of it is kept: an
     # unstarted shard is placed again next tick, a started one never moves.
@@ -2253,6 +2266,7 @@ def plan(
     # placed as a whole by the same rule, its duration there the longer of its critical path
     # (`_critical_path`) and its work over the host's cores; its work holds that host from then.
     ahead: dict[str, float] = {}  # per host: the core-seconds ahead (above)
+    memory_ends: dict[str, list[_WorkEnd]] = {}  # running and earlier placements, by predicted end
     targets: dict[tuple[str, str], dict[str, Any]] = {}  # the placement of each candidate placed
     unit_targets: dict[str, dict[str, Any]] = {}  # the placement of each job placed as one unit
     shard_cands: dict[tuple[str, str], CandidateShard] = {(c.job_id, c.shard_id): c for c in candidates}
@@ -2310,6 +2324,63 @@ def plan(
         if not all(w.admits_when_empty(o, cfg) for o in shards):
             return math.inf, core_s
         return max(path_s, core_s / w.cpu_budget), core_s
+
+    def _memory_work(w: _WorkerState) -> list[_WorkEnd]:
+        """The work ahead on `w` for placement's memory walk, initialized from what runs there and
+        extended by each placement on it earlier in this pass."""
+        got = memory_ends.get(w.host)
+        if got is None:
+            got = memory_ends[w.host] = sorted(
+                (_WorkEnd(r.remaining_s(now), r.mem_item,
+                          (r.checkout, r.mapped_gib, r.mapped_resident_gib), r.mem_gib)
+                 for r in w.running),
+                key=lambda e: e.at_s,
+            )
+        return got
+
+    def _memory_s(w: _WorkerState, c: CandidateShard) -> float:
+        """The first predicted end at which admission accepts `c` on `w` for memory, or 0 if it does
+        now. Core drain supplies the CPU term separately; the memory check is admission's own."""
+        work = _memory_work(w)
+        part = candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees)
+        room, i, t = w.avail_room_gib, 0, 0.0
+        while True:
+            active = work[i:]
+            why = _check_admission(
+                c,
+                cpu_avail=math.inf,
+                avail_room_gib=room,
+                active_mem_items=[o.mem_item for o in active],
+                active_writes=[],
+                running_pools={},
+                total_running_count=len(active),
+                worker_running_count=len(active),
+                cfg=cfg,
+                worker=w.name,
+                mapped_parts=[o.part for o in active],
+                cand_part=part,
+            )
+            if why is None:
+                return t
+            if not active:
+                return math.inf
+            t = active[0].at_s
+            while i < len(work) and work[i].at_s == t:
+                room += work[i].freed_gib
+                i += 1
+
+    def _record_end(w: _WorkerState, c: CandidateShard, start_s: float, run_s: float) -> None:
+        """Record one chosen placement once, for the candidates placed after it. A unit uses its
+        first ready shard's memory item, as it does for its placement estimate."""
+        end_s = start_s + run_s
+        if math.isinf(end_s):
+            return
+        work = _memory_work(w)
+        work.append(_WorkEnd(
+            end_s, c.item_on(w.name),
+            candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
+        ))
+        work.sort(key=lambda e: e.at_s)
 
     def _ahead(w: _WorkerState) -> float:
         got = ahead.get(w.host)
@@ -2388,10 +2459,12 @@ def plan(
             pred: dict[str, tuple[float, float, float]] = {}
             for w in hosts:
                 run_s, core_s = _duration(shards, w)
-                pred[w.host] = (max(_ahead(w) / w.cpu_budget, _floor_s(w, c)), run_s, core_s)
+                pred[w.host] = (max(_ahead(w) / w.cpu_budget, _floor_s(w, c), _memory_s(w, c)),
+                                run_s, core_s)
             best = _best(hosts, {h: v[0] + v[1] for h, v in pred.items()})
             start_s, run_s, core_s = pred[best.host]
             ahead[best.host] = _ahead(best) + core_s
+            _record_end(best, c, start_s, run_s)
             placed = {"host": best.host, "wait_s": _secs(start_s), "run_s": _secs(run_s),
                       "finish_s": {h: _secs(v[0] + v[1]) for h, v in pred.items()}}
             unit_targets[c.job_id] = placed
@@ -2407,11 +2480,15 @@ def plan(
         for w in hosts:
             run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, cfg) else math.inf
             ready_s, missing = _ready_s(c, w)
-            options[w.host] = (max(_ahead(w) / w.cpu_budget, ready_s, _floor_s(w, c)), run_s, ready_s, missing)
+            options[w.host] = (
+                max(_ahead(w) / w.cpu_budget, ready_s, _floor_s(w, c), _memory_s(w, c)),
+                run_s, ready_s, missing,
+            )
         best = _best(hosts, {h: v[0] + v[1] for h, v in options.items()})
         start_s, run_s, ready_s, missing = options[best.host]
         e = c.est_on(best.name)
         ahead[best.host] = _ahead(best) + e.cores * e.expected_s
+        _record_end(best, c, start_s, run_s)
         for b, done_at in missing.items():
             in_flight[(c.job_id, b, best.host)] = done_at
             res.host_builds.append((c.job_id, b, best.host))

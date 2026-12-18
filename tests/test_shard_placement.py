@@ -168,6 +168,53 @@ class TestDrain(unittest.TestCase):
         self.assertEqual(res.blocked_reasons[("j", "W")], "writes")
 
 
+class TestMemoryPlacement(unittest.TestCase):
+    @staticmethod
+    def blocker(name: str, *, ends_in_s: float) -> RunningShardView:
+        """Six GiB in use, with another six reserved, but no cores occupied."""
+        r = _running(name, 1, ends_in_s=ends_in_s, cores=0.0)[0]
+        r.mem_gib, r.typical_gib, r.bound_gib = 6.0, 6.0, 12.0
+        return r
+
+    def test_free_cores_without_memory_go_to_the_other_host(self) -> None:
+        workers = [
+            _view(LOCAL_WORKER_NAME, 4.0, [self.blocker(LOCAL_WORKER_NAME, ends_in_s=100.0)],
+                  avail_room_gib=2.0),
+            _view("mac2", 4.0, avail_room_gib=2.0),
+        ]
+        res = _plan([_job("j", [_spec("T1")])], workers)
+        placed = res.placed[("j", "T1")]
+        self.assertEqual(placed["host"], "mac2")
+        self.assertEqual(placed["finish_s"], {LOCAL_HOST: 130.0, "mac2": 30.0})
+        self.assertEqual(_started_on(res), {"mac2": 1})
+
+    def test_memory_freeing_first_predicts_the_earlier_start(self) -> None:
+        workers = [
+            _view(LOCAL_WORKER_NAME, 4.0, [self.blocker(LOCAL_WORKER_NAME, ends_in_s=40.0)],
+                  avail_room_gib=2.0),
+            _view("mac2", 4.0, [self.blocker("mac2", ends_in_s=80.0)], avail_room_gib=2.0),
+        ]
+        res = _plan([_job("j", [_spec("T1")])], workers)
+        placed = res.placed[("j", "T1")]
+        self.assertEqual((placed["host"], placed["start_s"]), (LOCAL_HOST, 40.0))
+        self.assertEqual(placed["finish_s"], {LOCAL_HOST: 70.0, "mac2": 110.0})
+        self.assertEqual(res.starts, [])
+
+    def test_the_same_memory_facts_place_the_same_way_on_the_next_tick(self) -> None:
+        workers = [
+            _view(LOCAL_WORKER_NAME, 4.0, [self.blocker(LOCAL_WORKER_NAME, ends_in_s=100.0)],
+                  avail_room_gib=2.0),
+            _view("mac2", 4.0, avail_room_gib=2.0),
+        ]
+        job = _job("j", [_spec("T1")])
+        first = _plan([job], workers)
+        second = _plan([job], workers)
+        self.assertEqual(first.placed, second.placed)
+        self.assertEqual(first.placed[("j", "T1")]["host"], "mac2")
+        self.assertEqual(_started_on(first), _started_on(second))
+        self.assertEqual(_started_on(second), {"mac2": 1})
+
+
 class TestPooledHistory(unittest.TestCase):
     def test_a_host_without_runs_of_its_own_uses_the_build_time_of_the_others(self) -> None:
         # The build ran only on the dispatcher host, and the history has no host: on mac2 its time
