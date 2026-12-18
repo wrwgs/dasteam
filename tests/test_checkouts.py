@@ -43,7 +43,7 @@ class TestCheckoutPool(_Case):
     def commit(self, **files: str) -> source.Snapshot:
         for rel, text in files.items():
             (self.ws / rel).write_text(text)
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20)
+        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         return snap
 
@@ -191,7 +191,7 @@ class TestEndToEndCheckout(_Case):
         manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
                                         queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
                                                                       cpu_limit_cores=None))
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20)
+        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         manifest["source"] = snap.manifest_source()
         self.store.submit_job(job_id=job_id, queue_name="default", who="alice", team="default", prio="medium",

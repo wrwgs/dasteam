@@ -461,11 +461,12 @@ def _submit_manifest(
     snap = None
     if qcfg.git_root:  # the job's commit on the git server (`queue/source.py`), before the job exists
         snap, why = source.snapshot(manifest["workspace"], qcfg.git_root,
-                                    max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20))
+                                    max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
+                                    max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
         if snap is not None:
             manifest["source"] = snap.manifest_source()
         else:
-            notes.append(f"no commit for this job ({why}): it runs from your tree as before")
+            notes.append(f"no commit for this job ({why}): it runs without one, in host trees spread per shard")
     job = store.submit_job(
         queue_name=queue_name,
         who=who,

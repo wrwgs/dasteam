@@ -81,7 +81,7 @@ class TestSnapshot(_Case):
                   _git(self.ws, "symbolic-ref", "HEAD"), _git(self.ws, "status", "--porcelain"),
                   sorted(p.name for p in (git_dir / "objects").rglob("*") if p.is_file()))
 
-        snap, why = source.snapshot(self.ws / "sub", self.git_root, max_untracked_bytes=2**20)
+        snap, why = source.snapshot(self.ws / "sub", self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
 
         self.assertIsNone(why)
         assert snap is not None
@@ -114,7 +114,7 @@ class TestSnapshot(_Case):
         os.utime(self.ws / ".git" / "index", ns=(past, past))
         (self.ws / "a.txt").write_text("a2")
         os.utime(self.ws / "a.txt", ns=(past, past))
-        snap, _ = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20)
+        snap, _ = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None
         self.assertEqual(_ls_tree(source.bare_path(self.git_root, snap.project), snap.commit)["a.txt"], ("100644", "a2"))
 
@@ -122,8 +122,8 @@ class TestSnapshot(_Case):
         clone = self.tmp / "clone"
         _git(self.tmp, "clone", "--quiet", str(self.ws), str(clone))
         _git(clone, "commit", "--quiet", "--allow-empty", "-m", "c2")
-        a, _ = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20)
-        b, _ = source.snapshot(clone, self.git_root, max_untracked_bytes=2**20)
+        a, _ = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        b, _ = source.snapshot(clone, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert a is not None and b is not None
         self.assertEqual(a.project, b.project)
         self.assertEqual([p.name for p in self.git_root.iterdir() if p.name.endswith(".git")], [f"{a.project}.git"])
@@ -134,23 +134,79 @@ class TestSnapshot(_Case):
         (self.ws / "out").mkdir()
         (self.ws / "out" / "huge.bin").write_bytes(b"x" * 4 * 2**20)  # ignored: not an input
         with self.assertRaises(source.SnapshotRefused) as cm:
-            source.snapshot(self.ws, self.git_root, max_untracked_bytes=2 * 2**20)
+            source.snapshot(self.ws, self.git_root, max_untracked_bytes=2 * 2**20,
+                            max_untracked_total_bytes=2**30)
         self.assertEqual(str(cm.exception),
                          f"untracked file {self.ws / 'big.bin'} is 3 MiB, over the 2 MiB limit for a job's commit "
                          "(submit_untracked_max_mib); add it to .gitignore or commit it")
         self.assertFalse(self.git_root.exists())
 
+    def test_untracked_files_over_the_total_refuse_naming_total_limit_and_setting(self) -> None:
+        # Each file is under the per-file limit (1 MiB), together over the total (3 MiB).
+        for i in range(4):
+            (self.ws / f"part{i}.bin").write_bytes(b"x" * (900 * 1024))
+        (self.ws / "out").mkdir()
+        (self.ws / "out" / "huge.bin").write_bytes(b"x" * 4 * 2**20)  # ignored: not counted
+        with self.assertRaises(source.SnapshotRefused) as cm:
+            source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=3 * 2**20)
+        self.assertEqual(str(cm.exception),
+                         f"untracked files in {self.ws} total 3.5 MiB, over the 3 MiB limit for a job's commit "
+                         "(submit_untracked_total_mib); add them to .gitignore or commit them")
+        self.assertFalse(self.git_root.exists())
+
+    def test_untracked_files_just_under_the_total_ship(self) -> None:
+        for i in range(3):
+            (self.ws / f"part{i}.bin").write_bytes(b"x" * (900 * 1024))  # 2.64 MiB of 3
+        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                                    max_untracked_total_bytes=3 * 2**20)
+        self.assertIsNone(why)
+        assert snap is not None
+        self.assertEqual(len(_ls_tree(source.bare_path(self.git_root, snap.project), snap.commit)["part2.bin"][1]), 900 * 1024)
+
+    def test_one_big_file_is_refused_per_file_first_even_when_the_total_is_over_too(self) -> None:
+        (self.ws / "big.bin").write_bytes(b"x" * 4 * 2**20)
+        (self.ws / "other.bin").write_bytes(b"x" * 900 * 1024)
+        with self.assertRaises(source.SnapshotRefused) as cm:
+            source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=3 * 2**20)
+        self.assertIn(f"untracked file {self.ws / 'big.bin'} is 4 MiB, over the 1 MiB limit", str(cm.exception))
+        self.assertIn("submit_untracked_max_mib", str(cm.exception))
+
+    def test_a_worktree_snapshots_as_it_is_and_leaves_its_index_alone(self) -> None:
+        wt = self.tmp / "wt"
+        _git(self.ws, "worktree", "add", "--quiet", "-b", "wt-branch", str(wt))
+        self.assertTrue((wt / ".git").is_file())  # a worktree: .git is a file naming its git dir
+        (wt / "a.txt").write_text("a2")
+        (wt / "new.txt").write_text("n1")
+        (wt / "b.txt").unlink()
+        _git(wt, "add", "new.txt")
+        git_dir = Path(_git(wt, "rev-parse", "--path-format=absolute", "--git-dir").strip())
+        self.assertNotEqual(git_dir, wt / ".git")
+        before = ((git_dir / "index").read_bytes(), _git(wt, "rev-parse", "HEAD"), _git(wt, "status", "--porcelain"),
+                  (self.ws / ".git" / "index").read_bytes())
+
+        snap, why = source.snapshot(wt, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+
+        self.assertIsNone(why)
+        assert snap is not None
+        self.assertEqual(snap.root, str(wt))
+        tree = _ls_tree(source.bare_path(self.git_root, snap.project), snap.commit)
+        self.assertEqual({k: v[1] for k, v in tree.items()},
+                         {".gitignore": "out/\n", "a.txt": "a2", "new.txt": "n1", "sub/tool.sh": "echo hi\n"})
+        after = ((git_dir / "index").read_bytes(), _git(wt, "rev-parse", "HEAD"), _git(wt, "status", "--porcelain"),
+                 (self.ws / ".git" / "index").read_bytes())
+        self.assertEqual(after, before)
+
     def test_no_commit_and_why(self) -> None:
         plain = self.tmp / "plain"
         plain.mkdir()
-        self.assertEqual(source.snapshot(plain, self.git_root, max_untracked_bytes=2**20),
+        self.assertEqual(source.snapshot(plain, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
                          (None, "the workspace is not in a Git checkout"))
         empty = self.tmp / "empty"
         empty.mkdir()
         _git(empty, "init", "--quiet")
-        self.assertEqual(source.snapshot(empty, self.git_root, max_untracked_bytes=2**20), (None, "HEAD has no commit"))
+        self.assertEqual(source.snapshot(empty, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30), (None, "HEAD has no commit"))
         _repo(self.ws / "nested", {"n.txt": "n"})  # an embedded repository: a gitlink
-        self.assertEqual(source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20),
+        self.assertEqual(source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
                          (None, "the tree holds a submodule (gitlink)"))
 
     def test_unmerged_entries_give_no_commit(self) -> None:
@@ -162,8 +218,23 @@ class TestSnapshot(_Case):
         _git(self.ws, "commit", "--quiet", "-am", "main")
         with self.assertRaises(subprocess.CalledProcessError):
             _git(self.ws, "merge", "--quiet", "other")
-        self.assertEqual(source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20),
+        self.assertEqual(source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
                          (None, "the index has unmerged entries"))
+
+
+class TestConfig(_Case):
+    def load(self, text: str):
+        home = self.tmp / "home"
+        home.mkdir(exist_ok=True)
+        (home / "config.toml").write_text(f"[queues.default]\n{text}")
+        return load_config(home=home, allow_unsafe_fs=True).queues["default"]
+
+    def test_the_total_limit_defaults_to_500_and_is_configurable_and_positive(self) -> None:
+        self.assertEqual(self.load("").submit_untracked_total_mib, 500.0)
+        self.assertEqual(self.load("submit_untracked_total_mib = 3\n").submit_untracked_total_mib, 3.0)
+        for bad in ("0", "-1"):
+            with self.assertRaisesRegex(ValueError, "queues.default.submit_untracked_total_mib must be positive"):
+                self.load(f"submit_untracked_total_mib = {bad}\n")
 
 
 class TestRefs(_Case):
@@ -172,7 +243,7 @@ class TestRefs(_Case):
         snaps = []
         for _ in range(3):
             (ws / "a.txt").write_text(f"a{len(snaps)}")
-            snap, _ = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20)
+            snap, _ = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
             assert snap is not None
             snaps.append(snap)
         source.promote(self.git_root, snaps[0], "j-active")
@@ -197,7 +268,7 @@ class TestSubmitCli(_Case):
         self.home = self.tmp / "home"
         self.home.mkdir()
         (self.home / "config.toml").write_text(
-            f"[queues.default]\ngit_root = \"{self.git_root}\"\nsubmit_untracked_max_mib = 1\n")
+            f"[queues.default]\ngit_root = \"{self.git_root}\"\nsubmit_untracked_max_mib = 1\nsubmit_untracked_total_mib = 3\n")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_", "QUEUE_"))}
@@ -235,11 +306,30 @@ class TestSubmitCli(_Case):
         self.assertIn(f"untracked file {self.ws / 'data.bin'} is 2 MiB, over the 1 MiB limit", err)
         self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
 
+    def test_untracked_files_over_the_total_refuse_the_submit_and_queue_nothing(self) -> None:
+        for i in range(4):
+            (self.ws / f"part{i}.bin").write_bytes(b"x" * (900 * 1024))
+        rc, err = self.submit()
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn(f"untracked files in {self.ws} total 3.5 MiB, over the 3 MiB limit for a job's commit "
+                      "(submit_untracked_total_mib)", err)
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
+        self.assertFalse(self.git_root.exists())  # no ref, no repository
+
+    def test_untracked_files_just_under_the_total_ship(self) -> None:
+        for i in range(3):
+            (self.ws / f"part{i}.bin").write_bytes(b"x" * (900 * 1024))
+        rc, err = self.submit()
+        self.assertEqual((rc, err), (0, ""))
+        [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
+        self.assertIn("source", job["manifest"])
+
     def test_without_a_commit_the_job_is_queued_with_the_reason(self) -> None:
         _repo(self.ws / "nested", {"n.txt": "n"})
         rc, err = self.submit()
         self.assertEqual(rc, 0)
-        self.assertIn("no commit for this job (the tree holds a submodule (gitlink)): it runs from your tree as before", err)
+        self.assertIn("no commit for this job (the tree holds a submodule (gitlink)): "
+                      "it runs without one, in host trees spread per shard", err)
         [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
         self.assertNotIn("source", job["manifest"])
 

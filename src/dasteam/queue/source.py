@@ -14,11 +14,13 @@ server lacks), then moves that ref to `refs/queue/<job>` once the store has assi
 dispatcher's sweep (`sweep`) deletes `refs/queue/<job>` of jobs no longer active and incoming refs
 older than `INCOMING_TTL_S`; git's garbage collection takes the objects later.
 
-A job gets no commit, and runs as before (from the submitter's tree on the dispatcher's host), when
-its workspace is not in a Git checkout, `HEAD` has no commit, the index has unmerged entries, the
-tree holds a gitlink (a submodule: its content would not be in the commit), or git or the server
-fails; `snapshot` returns the reason. An untracked file over the size limit refuses the submit
-(`SnapshotRefused`), naming the file, its size and the limit.
+A job gets no commit, and is placed as a job of a queue without a git server (its shards run in
+host trees or the shared workspace, spread per shard), when its workspace is not in a Git checkout,
+`HEAD` has no commit, the index has unmerged entries, the tree holds a gitlink (a submodule: its
+content would not be in the commit), or git or the server fails; `snapshot` returns the reason. An
+untracked, not ignored file over the per-file limit, or untracked files totalling more than the
+total limit, refuse the submit (`SnapshotRefused`), naming the file or the total, its size and the
+limit; the per-file limit is checked first.
 """
 
 from __future__ import annotations
@@ -126,23 +128,34 @@ def ensure_bare(path: Path) -> Path:
     return path
 
 
-def _untracked_over(root: str, limit_bytes: int) -> tuple[str, int] | None:
-    """The first untracked, not ignored file of the checkout at `root` larger than `limit_bytes`."""
+def _untracked_sizes(root: str, limit_bytes: int) -> tuple[tuple[str, int] | None, int]:
+    """The first untracked, not ignored file of the checkout at `root` larger than `limit_bytes`
+    (or None), and the total size of all of them. A symbolic link is a few bytes in the commit,
+    whatever it points to."""
     out = git("-C", root, "ls-files", "-z", "--others", "--exclude-standard")
+    first: tuple[str, int] | None = None
+    total = 0
     for rel in out.split(b"\0"):
         if not rel:
             continue
+        path = os.path.join(os.fsencode(root), rel)
         try:
-            st = os.lstat(os.path.join(os.fsencode(root), rel))
+            st = os.lstat(path)
         except OSError:
             continue  # gone since the listing: not in the commit either
-        if st.st_size > limit_bytes and not os.path.islink(os.path.join(os.fsencode(root), rel)):
-            return os.fsdecode(rel), st.st_size
-    return None
+        if os.path.islink(path):
+            continue
+        total += st.st_size
+        if first is None and st.st_size > limit_bytes:
+            first = (os.fsdecode(rel), st.st_size)
+    return first, total
 
 
 def _mib(n: int) -> str:
-    return f"{n / 2**20:.0f} MiB" if n >= 2**20 else f"{n} bytes"
+    if n < 2**20:
+        return f"{n} bytes"
+    text = f"{n / 2**20:.1f}"
+    return f"{text[:-2] if text.endswith('.0') else text} MiB"
 
 
 def project_of(root: str) -> str:
@@ -155,10 +168,11 @@ def project_of(root: str) -> str:
 
 
 def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str], *,
-             max_untracked_bytes: int) -> tuple[Snapshot | None, str | None]:
+             max_untracked_bytes: int, max_untracked_total_bytes: int) -> tuple[Snapshot | None, str | None]:
     """The commit of the checkout holding `workspace`, pushed to its project's bare repository
     under `git_root` (module docstring); else None and the reason the job has no commit.
-    Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`."""
+    Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`, else for untracked
+    files totalling more than `max_untracked_total_bytes`."""
     ws = os.path.realpath(workspace)
     try:
         top = git("-C", ws, "rev-parse", "--show-toplevel").decode().strip()
@@ -172,12 +186,17 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
     try:
         if git("-C", root, "ls-files", "--unmerged"):
             return None, "the index has unmerged entries"
-        big = _untracked_over(root, max_untracked_bytes)
+        big, total = _untracked_sizes(root, max_untracked_bytes)
         if big is not None:
             raise SnapshotRefused(
                 f"untracked file {os.path.join(root, big[0])} is {_mib(big[1])}, over the "
                 f"{_mib(max_untracked_bytes)} limit for a job's commit (submit_untracked_max_mib); "
                 "add it to .gitignore or commit it")
+        if total > max_untracked_total_bytes:
+            raise SnapshotRefused(
+                f"untracked files in {root} total {_mib(total)}, over the "
+                f"{_mib(max_untracked_total_bytes)} limit for a job's commit (submit_untracked_total_mib); "
+                "add them to .gitignore or commit them")
         common = git("-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
         index = git("-C", root, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
         project = project_of(root)
