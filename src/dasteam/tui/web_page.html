@@ -3326,25 +3326,22 @@ function termLinkStep(link, ev, now) {
 // elsewhere on the page takes away; so one handler on the page takes the chord.
 const TERM_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
 // The natural Mac editing keys xterm.js does not provide without a terminal-specific keyboard
-// protocol. Strings go through input as typed bytes; functions are the card-local buffer actions.
+// protocol. Strings go through input as typed bytes. tmux holds the history, so buffer actions are
+// not the card's: scrollback goes through tmux copy mode, whose design is separate.
 const TERM_KEYS = {
   "meta:Enter": "\n", "shift:Enter": "\n",
   "meta:ArrowLeft": "\x01", "meta:ArrowRight": "\x05", "meta:Backspace": "\x15",
   "alt:ArrowLeft": "\x1bb", "alt:ArrowRight": "\x1bf",
-  "alt:Backspace": "\x1b\x7f", "alt:Delete": "\x1bd",
-  "meta:k": xt => { xt.clear(); xt.input("\x0c", true); },
-  "meta:a": xt => xt.selectAll(),
-  "meta:ArrowUp": xt => xt.scrollToTop(), "meta:ArrowDown": xt => xt.scrollToBottom(),
+  "alt:Backspace": "\x1b\x7f", "alt:Delete": "\x1bd", "meta:k": "\x0c",
 };
 function termKey(c, ev, mac) {
   if (!mac || ev.type !== "keydown") return true;
   const mods = ["meta", "ctrl", "alt", "shift"].filter(m => ev[m + "Key"]).join(":");
   const key = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
-  const action = TERM_KEYS[(mods ? mods + ":" : "") + key];
-  if (action === undefined) return true;
+  const bytes = TERM_KEYS[(mods ? mods + ":" : "") + key];
+  if (bytes === undefined) return true;
   ev.preventDefault();
-  if (typeof action === "string") c.xt.input(action, true);
-  else action(c.xt);
+  c.xt.input(bytes, true);
   return false;
 }
 function termCopyChord(ev, mac) {

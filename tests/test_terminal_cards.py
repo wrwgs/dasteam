@@ -77,7 +77,7 @@ const item = name => items().find(li => nameOf(li) === name);
 const texts_ = n => n.all().map(x => x.textContent).filter(Boolean);
 """
 
-# The Mac editing keys of one terminal, with the bytes and xterm.js calls each must make.
+# The Mac editing keys of one terminal, with the exact bytes each must send.
 TERMINAL_KEYS = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
@@ -96,10 +96,7 @@ const cases = [
   [key("ArrowRight", { altKey: true }), [["input", "\x1bf", true]]],
   [key("Backspace", { altKey: true }), [["input", "\x1b\x7f", true]]],
   [key("Delete", { altKey: true }), [["input", "\x1bd", true]]],
-  [key("k", { metaKey: true }), [["clear"], ["input", "\x0c", true]]],
-  [key("a", { metaKey: true }), [["selectAll"]]],
-  [key("ArrowUp", { metaKey: true }), [["scrollToTop"]]],
-  [key("ArrowDown", { metaKey: true }), [["scrollToBottom"]]],
+  [key("k", { metaKey: true }), [["input", "\x0c", true]]],
 ];
 const card = () => { const calls = []; return { calls, c: { xt: {
   input: (bytes, user) => calls.push(["input", bytes, user]), clear: () => calls.push(["clear"]),
@@ -386,6 +383,7 @@ assert.equal(written.length, 1);
 
     def test_mac_editing_keys_in_a_terminal(self) -> None:
         subprocess.run(["node", "-e", TERMINAL_KEYS + r"""
+assert.ok(Object.values(TERM_KEYS).every(bytes => typeof bytes === "string"));
 for (const [ev, expected] of cases) {
   const { c, calls } = card();
   assert.equal(termKey(c, ev, true), false, JSON.stringify(ev));
@@ -397,6 +395,8 @@ for (const ev of [key("ArrowLeft", { metaKey: true, shiftKey: true }),
                   key("Enter", { metaKey: true, shiftKey: true }),
                   key("ArrowLeft", { altKey: true, ctrlKey: true }),
                   key("c", { metaKey: true }), key("x", { metaKey: true }),
+                  key("a", { metaKey: true }),
+                  key("ArrowUp", { metaKey: true }), key("ArrowDown", { metaKey: true }),
                   { ...key("ArrowLeft", { metaKey: true }), type: "keyup" }]) {
   const { c, calls } = card();
   assert.equal(termKey(c, ev, true), true, JSON.stringify(ev));
