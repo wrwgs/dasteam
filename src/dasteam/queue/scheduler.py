@@ -2338,13 +2338,14 @@ def plan(
             return max(not_before, max(ends, default=0.0) + drain_lead.est_on(w.name).expected_s)
         return not_before
 
-    def _ready_s(c: CandidateShard, w: _WorkerState) -> tuple[float, list[str]]:
+    def _ready_s(c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, float]]:
         """When the outputs of the builds `c` needs (its `after`, through builds) are on `w`, and
-        the builds `w` lacks and is not running: 0 for those it has, the remaining time of one it
-        runs, else its predicted duration there after its own builds there (a second host builds
-        them). Without `host_builds` the plan places a job with builds as one unit: 0."""
+        each build `w` lacks and is not running with its own finish time: 0 for those it has, the
+        remaining time of one it runs, else its predicted duration there after its own builds there
+        (a second host builds them). Without `host_builds` the plan places a job with builds as one
+        unit: 0."""
         if host_builds is None:
-            return 0.0, []
+            return 0.0, {}
         specs, _, builds = _facts(c.job_id)
         need: list[str] = []
         todo = [d for d in c.spec.get("after") or [] if d in builds]
@@ -2354,7 +2355,7 @@ def plan(
                 need.append(b)
                 todo.extend(d for d in specs[b].get("after") or [] if d in builds)
         done_at: dict[str, float] = {}
-        missing: list[str] = []
+        missing: dict[str, float] = {}
         for o in _dag_order([_shard_cand(c.job_id, b) for b in need]):
             b = o.shard_id
             state = host_builds(c.job_id, b, w.host)
@@ -2365,13 +2366,13 @@ def plan(
             elif (c.job_id, b, w.host) in in_flight:
                 done_at[b] = in_flight[(c.job_id, b, w.host)]
             else:
-                missing.append(b)
                 done_at[b] = o.est_on(w.name).expected_s + max(
                     (done_at[d] for d in specs[b].get("after") or [] if d in done_at), default=0.0)
+                missing[b] = done_at[b]
         return max(done_at.values(), default=0.0), missing
 
     def _best(hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
-        return min(hosts, key=lambda w: (round(finish[w.host], 3), -w.cpu_avail, not w.is_local))
+        return min(hosts, key=lambda w: (finish[w.host], -w.cpu_avail, not w.is_local))
 
     unplaceable: set[tuple[str, str]] = set()
     for c in sorted(pool_cands, key=_fair_order):
@@ -2402,7 +2403,7 @@ def plan(
         if not hosts:
             unplaceable.add(key)
             continue
-        options: dict[str, tuple[float, float, float, list[str]]] = {}
+        options: dict[str, tuple[float, float, float, dict[str, float]]] = {}
         for w in hosts:
             run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, cfg) else math.inf
             ready_s, missing = _ready_s(c, w)
@@ -2411,8 +2412,8 @@ def plan(
         start_s, run_s, ready_s, missing = options[best.host]
         e = c.est_on(best.name)
         ahead[best.host] = _ahead(best) + e.cores * e.expected_s
-        for b in missing:
-            in_flight[(c.job_id, b, best.host)] = ready_s
+        for b, done_at in missing.items():
+            in_flight[(c.job_id, b, best.host)] = done_at
             res.host_builds.append((c.job_id, b, best.host))
         c.target = best.host
         c.placed = targets[key] = {

@@ -192,6 +192,21 @@ class TestPooledHistory(unittest.TestCase):
         self.assertEqual(res.placed[("j", "T1")]["ready_s"], 200.0)
 
 
+class TestInFlightReadiness(unittest.TestCase):
+    def test_each_missing_build_keeps_its_own_finish_time(self) -> None:
+        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
+                   _view("mac2", 16.0)]
+        short = _spec("B1", kind="build", expected_s=100.0)
+        long = _spec("B2", kind="build", expected_s=600.0)
+        job = _job("j", [short, long, _spec("T1", after=["B1", "B2"]), _spec("T2", after=["B1"])],
+                   states={"B1": "done", "B2": "done"})
+        res = _plan([job], workers, host_builds=_built_home)
+        self.assertEqual(res.placed[("j", "T1")]["ready_s"], 600.0)
+        self.assertEqual(res.placed[("j", "T2")]["ready_s"], 100.0)
+        self.assertEqual(res.placed[("j", "T2")]["finish_s"][LOCAL_HOST], 5030.0)
+        self.assertEqual(res.placed[("j", "T2")]["finish_s"]["mac2"], 130.0)
+
+
 class TestBinding(unittest.TestCase):
     def test_a_writing_task_of_a_job_with_builds_stays_home(self) -> None:
         # Each shard on its own: the writer and the shard after it run home, the other task moves.
@@ -237,6 +252,17 @@ class TestTie(unittest.TestCase):
         placed = res.placed[("j", "T1")]
         self.assertEqual(placed["finish_s"], {LOCAL_HOST: 30.0, "mac2": 30.0})
         self.assertEqual(placed["host"], "mac2")
+
+
+    def test_a_small_finish_difference_is_not_an_exact_tie(self) -> None:
+        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 8.0)]
+        job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
+        res = _plan(
+            [job], workers,
+            host_builds=lambda j, b, h: ("done", 0.0) if h == LOCAL_HOST else ("running", 0.0004),
+        )
+        self.assertEqual(res.placed[("j", "T1")]["host"], LOCAL_HOST)
+        self.assertEqual(_started_on(res), {LOCAL_WORKER_NAME: 1})
 
 
 class TestRevision(unittest.TestCase):
