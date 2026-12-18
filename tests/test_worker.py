@@ -108,20 +108,22 @@ class TestDaemonAuthAndMetaRPC(unittest.TestCase):
 
                 # Authorized SSE stream receives set_queue_meta with its key
                 got: list[dict] = []
+                connected = threading.Event()
 
                 def _listen() -> None:
-                    for ev in good_auth.stream_events(timeout=2.0):
+                    for ev in good_auth.stream_events(timeout=2.0, on_connect=connected.set):
                         got.append(ev)
                         break
 
                 lt = threading.Thread(target=_listen, daemon=True)
                 lt.start()
-                time.sleep(0.1)
+                self.assertTrue(connected.wait(timeout=2.0), "SSE subscription did not become ready")
                 good_auth.set_queue_meta(queue_name="default", key="worker:mac2:cmd", value={"run": {"a": 1}})
                 lt.join(timeout=2.0)
                 self.assertTrue(got)
                 self.assertEqual(got[0].get("method"), "set_queue_meta")
                 self.assertEqual(got[0].get("key"), "worker:mac2:cmd")
+                self.assertEqual(got[0].get("queue_name"), "default")
             finally:
                 srv.shutdown()
                 srv.server_close()
