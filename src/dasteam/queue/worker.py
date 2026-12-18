@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import selectors
 import signal
 import socket
 import subprocess
@@ -71,6 +72,11 @@ def worker_state_key(name: str) -> str:
 
 def worker_cmd_key(name: str) -> str:
     return f"worker:{name}:cmd"
+
+
+def worker_receipt_key(name: str) -> str:
+    """The small post-state-write event that tells the dispatcher new receipts are durable."""
+    return f"worker:{name}:receipt"
 
 
 def _read_log_tail(path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> str:
@@ -191,13 +197,16 @@ class QueueWorker:
         self.sampler = HostSampler()
         self.nfs_sampler = NfsSampler()
         self._lock_fh: Any = None
-        self._runner_procs: list[subprocess.Popen[Any]] = []
+        self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         # token -> runtime metadata
         self._units: dict[str, dict[str, Any]] = {}
         # token -> unacknowledged receipt dict
         self._receipts: dict[str, dict[str, Any]] = {}
         # the receipts a state write carried: the first such write is their `worker_publish_at`
         self._receipts_published: set[str] = set()
+        # The receipt tokens whose post-state-write arrival notification succeeded. A failed
+        # notification is retried without changing the first-publish timestamps.
+        self._receipts_notified: set[str] = set()
         # token -> attempt control files to clean up once dispatcher acks the receipt
         self._receipt_files: dict[str, list[Path]] = {}
         # tokens we already handled (killed or acked) so stale cmd entries never re-launch
@@ -227,7 +236,12 @@ class QueueWorker:
         self._limits_n = 0
         self._stop = False
         self._wake = threading.Event()
+        # `serve` selects the read end with the runners' exit pipes. The pair lives for the
+        # process lifetime: the daemon SSE thread can outlive one `serve` call during shutdown.
+        self._wake_read: int | None = None
+        self._wake_write: int | None = None
         self._sse_thread: threading.Thread | None = None
+        self._events_ready = threading.Event()
         # Capabilities (`capabilities.py`): the dispatcher's probes, from its command (never this
         # host's config), run once on the prober's thread when this worker first sees them, and
         # again only when they change; their result is published in the state (`capabilities`).
@@ -241,18 +255,69 @@ class QueueWorker:
             raise RuntimeError(f"worker {self.name!r} for queue {self.queue_name!r} is already running: {e}") from e
 
     def _release_lock(self) -> None:
-        for p in self._runner_procs:
+        for p, exit_fd in self._runner_procs.items():
             if p.poll() is None:
                 try:
                     p.wait(timeout=3.0)
                 except subprocess.TimeoutExpired:
                     pass
+            if exit_fd is not None:
+                os.close(exit_fd)
         self._runner_procs.clear()
         try:
             singleton.release(self._lock_fh)
         except Exception:
             pass
         self._lock_fh = None
+
+    def _reap_runners(self) -> None:
+        """Forget exited runners and close the pipe that announced each exit."""
+        for proc, exit_fd in list(self._runner_procs.items()):
+            if proc.poll() is not None:
+                if exit_fd is not None:
+                    os.close(exit_fd)
+                del self._runner_procs[proc]
+
+    def _wake_serve(self) -> None:
+        """Wake `serve` from the SSE thread or a signal handler, if it is resting."""
+        self._wake.set()
+        if self._wake_write is not None:
+            try:
+                os.write(self._wake_write, b"w")
+            except (BlockingIOError, OSError):
+                # A full pipe already announces a wake; a closed one belongs to a past serve.
+                pass
+
+    def _rest(self, interval_s: float) -> None:
+        """Rest until a command event or runner exit, with the heartbeat as the fallback."""
+        if self._wake_read is None:
+            read_fd, write_fd = os.pipe()
+            os.set_blocking(read_fd, False)
+            os.set_blocking(write_fd, False)
+            self._wake_read, self._wake_write = read_fd, write_fd
+            if self._wake.is_set():
+                self._wake_serve()
+        wake_read = self._wake_read
+        with selectors.DefaultSelector() as sel:
+            sel.register(wake_read, selectors.EVENT_READ)
+            for proc, exit_fd in self._runner_procs.items():
+                if exit_fd is not None:
+                    sel.register(exit_fd, selectors.EVENT_READ, proc)
+            ended = sel.select(max(0.25, interval_s))
+        for key, _ in ended:
+            if key.data is None:
+                try:
+                    while os.read(wake_read, 4096):
+                        pass
+                except (BlockingIOError, OSError):
+                    pass
+                self._wake.clear()
+                continue
+            proc = key.data
+            exit_fd = self._runner_procs.get(proc)
+            if exit_fd is not None:
+                os.close(exit_fd)
+                self._runner_procs[proc] = None
 
     def _protected_busy_cores(self, now: float) -> float:
         used = self.containment.protected_cpu_s()
@@ -427,22 +492,36 @@ class QueueWorker:
             "wreceipt_path": str(wreceipt_p),
             "log_path": str(log_p),
             "unit": unit,
+            "times": {
+                "worker_received_at": round(float(spec.get("worker_received_at") or now_ts()), 3),
+                "worker_launch_at": round(now_ts(), 3),
+            },
         }
         if tree is not None:
             token_payload["tree"] = tree
         atomic_write_text(token_p, json.dumps(token_payload))
 
         spawn_env = self._runner_env(unset_env)
-        proc = subprocess.Popen(
-            [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=spawn_env,
-            start_new_session=True,
-            close_fds=True,
-        )
-        self._runner_procs.append(proc)
+        # The runner exits just after durably writing its receipt. Its inherited write end then
+        # closes, so `_rest` can wake on EOF instead of waiting for the next receipt poll.
+        exit_r, exit_w = os.pipe()
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env=spawn_env,
+                start_new_session=True,
+                close_fds=True,
+                pass_fds=(exit_w,),
+            )
+        except BaseException:
+            os.close(exit_r)
+            raise
+        finally:
+            os.close(exit_w)
+        self._runner_procs[proc] = exit_r
         self._units[token] = {
             "token": token,
             "job_id": job_id,
@@ -626,7 +705,7 @@ class QueueWorker:
 
     def tick(self) -> dict[str, Any]:
         """Run one worker reconciliation & heartbeat tick and publish `worker:<name>:state`."""
-        self._runner_procs = [p for p in self._runner_procs if p.poll() is None]
+        self._reap_runners()
         now = now_ts()
         self._restore_limits()
         metrics = self.sampler.sample(0.0)
@@ -640,6 +719,7 @@ class QueueWorker:
 
         # 1. Read declarative command from dispatcher
         cmd = self.store.get_queue_meta(queue_name=self.queue_name, key=worker_cmd_key(self.name)) or {}
+        worker_received_at = now_ts()
         seen_cmd_t = float(cmd.get("t") or 0.0)
         ack_tokens = set(cmd.get("ack_receipts") or [])
         for tok in ack_tokens:
@@ -849,7 +929,7 @@ class QueueWorker:
                     continue
                 if not isinstance(spec, dict):
                     continue
-                self._spawn_attempt(spec, now)
+                self._spawn_attempt({**spec, "worker_received_at": worker_received_at}, now)
                 if tok in self._units:
                     e = self._units[tok]
                     units_pub[tok] = {
@@ -983,6 +1063,11 @@ class QueueWorker:
             "receipts": dict(self._receipts),
             "limits_restored": dict(self._limits_restored),
         }
+        if (isinstance(self.store, RemoteStore) and self._events_ready.is_set() and self.config.url
+                and self.config.url.startswith(("http://", "https://"))):
+            # Advertise only once the event stream is connected: an earlier command push would be
+            # missed until the next poll. A worker-local Unix socket is not a dispatcher endpoint.
+            state["events_url"] = self.config.url
         if nfs is not None:
             state["nfs"] = nfs
         if self.host_trees is not None:
@@ -1007,6 +1092,14 @@ class QueueWorker:
                 note_time(rec, "worker_publish_at", publish_at)
         self.store.set_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name), value=state)
         self._receipts_published.update(self._receipts)
+        self._receipts_notified.intersection_update(self._receipts)
+        notify = set(self._receipts) - self._receipts_notified
+        if notify:
+            # The state write is durable first. This small write exists for its daemon event;
+            # receipt payloads and idempotent acknowledgement stay in the ordinary worker state.
+            self.store.set_queue_meta(queue_name=self.queue_name, key=worker_receipt_key(self.name),
+                                      value={"t": publish_at, "tokens": sorted(notify)})
+            self._receipts_notified.update(notify)
         return state
 
     def _remove_job_trees(self, keep_jobs: set[str]) -> None:
@@ -1145,6 +1238,11 @@ class QueueWorker:
         except Exception as e:  # the heartbeat goes on; the next run reports again
             print(f"queue worker {self.name}: cannot record the cache pruning: {e}", file=sys.stderr, flush=True)
 
+    def _on_events_connect(self) -> None:
+        """Publish a newly connected event stream without waiting out the current heartbeat."""
+        self._events_ready.set()
+        self._wake_serve()
+
     def _start_sse_watcher(self) -> None:
         if not isinstance(self.store, RemoteStore):
             return
@@ -1153,13 +1251,14 @@ class QueueWorker:
         def _loop() -> None:
             while not self._stop:
                 try:
-                    for ev in self.store.stream_events(timeout=20.0):  # type: ignore[union-attr]
+                    for ev in self.store.stream_events(timeout=20.0, on_connect=self._on_events_connect):  # type: ignore[union-attr]
                         if self._stop:
                             return
                         if ev.get("method") == "set_queue_meta" and ev.get("key") in (None, cmd_k):
-                            self._wake.set()
+                            self._wake_serve()
                 except Exception:
                     pass
+                self._events_ready.clear()
                 if not self._stop:
                     self._wake.wait(timeout=2.0)
 
@@ -1175,7 +1274,7 @@ class QueueWorker:
 
         def _on_sig(_s: int, _f: Any) -> None:
             self._stop = True
-            self._wake.set()
+            self._wake_serve()
 
         prev_term = signal.getsignal(signal.SIGTERM)
         prev_int = signal.getsignal(signal.SIGINT)
@@ -1195,12 +1294,11 @@ class QueueWorker:
                     print(f"queue worker {self.name}: transient store error, retrying: {e}", file=sys.stderr, flush=True)
                 if once:
                     return 0
-                self._wake.wait(timeout=max(0.25, interval_s))
-                self._wake.clear()
+                self._rest(interval_s)
             return 0
         finally:
             self._stop = True
-            self._wake.set()
+            self._wake_serve()
             try:
                 signal.signal(signal.SIGTERM, prev_term)
                 signal.signal(signal.SIGINT, prev_int)

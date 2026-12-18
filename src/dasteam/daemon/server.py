@@ -220,13 +220,13 @@ def _make_handler(
                 if not self._authorized():
                     self._send_json(401, {"error": "unauthorized"})
                     return
-                self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
-                self.send_header("Cache-Control", "no-cache")
-                self.send_header("Connection", "keep-alive")
-                self.end_headers()
                 q = broker.subscribe()
                 try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "keep-alive")
+                    self.end_headers()
                     self.wfile.write(b": connected\n\n")
                     self.wfile.flush()
                     while True:
@@ -269,6 +269,7 @@ def _make_handler(
                     ev: dict[str, Any] = {"method": method, "t": now_ts()}
                     if method == "set_queue_meta" and "key" in params:
                         ev["key"] = params["key"]
+                        ev["queue_name"] = params.get("queue_name")
                     broker.publish(ev)
                 self._send_json(200, {"result": result})
             except NotFound as e:

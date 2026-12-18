@@ -25,12 +25,14 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import mirror
-from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.dispatcher import LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import REMOTE_IGNORED, validate_manifest
 from dasteam.queue.mirror import MirrorStore
+from dasteam.queue.scheduler import LOCAL_HOST, PlanResult
 from dasteam.queue.worker import QueueWorker, rewrite_run_spec, worker_cmd_key
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import UsageError
+from test_shard_placement import _history, _plan, _running, _spec, _view
 
 
 def _metrics(*, cores: float = 16.0, busy_pct: float = 5.0) -> HostMetrics:
@@ -395,6 +397,73 @@ class TestSchema(TempDirCase):
             with store._tx(write=True) as c:
                 c.execute("DELETE FROM jobs WHERE id = 'j1'")
             self.assertEqual(store.query_sql("SELECT COUNT(*) AS n FROM build_hosts")[0]["n"], 0)
+        finally:
+            store.close()
+
+    def test_upgrade_from_42_backfills_the_builds_done_where_they_ran(self) -> None:
+        """A job queued or running from before 43 has its done builds' outputs where the attempt
+        ran (`attempt_host`, `tree`): the migration writes those rows and no others, so a shard
+        placed there asks for no build, and one after a build without that evidence asks for it."""
+        cfg = load_config(home=self.tmp / "home42b")
+        store = LocalStore(cfg)
+        specs = [_spec("B1", kind="build"), _spec("B2", kind="build"), _spec("B3", kind="build"),
+                 _spec("B4", kind="build"), _spec("B5", kind="build"), _spec("B6", kind="build"),
+                 _spec("T1", after=["B1", "B2"]), _spec("T2", after=["B5"]), _spec("T3", after=["B6"])]
+        worker = {"attempt_host": f"{REMOTE_HOST_PREFIX}mac2", "tree": "host", "started_at": 10.0, "ended_at": 20.0}
+        states = {
+            "B1": {"state": "done", **worker}, "B2": {"state": "done", **worker, "started_at": 11.0},
+            "B3": {"state": "running", "attempt_host": f"{REMOTE_HOST_PREFIX}mac2", "tree": "host"},
+            "B4": {"state": "pending"},
+            "B5": {"state": "done", "tree": "host", "started_at": 10.0, "ended_at": 20.0},  # no attempt_host
+            "B6": {"state": "done", "attempt_host": "box", "tree": "home", "started_at": 1.0, "ended_at": 2.0},
+            "T1": {"state": "ready", "ready_at": 900.0}, "T2": {"state": "ready", "ready_at": 900.0},
+            "T3": {"state": "ready", "ready_at": 900.0},
+        }
+        for jid, jstate in (("live", "running"), ("ended", "done")):
+            store.submit_job(job_id=jid, queue_name="default", who="alice", team="default", prio="medium",
+                             label="x", manifest={"workspace": "/ws", "shards": specs})
+            store.update_job_state(job_id=jid, state=jstate, host="mac2",
+                                   shards=[{"shard_id": k, **v} for k, v in states.items()])
+        store.close()
+        conn = sqlite3.connect(cfg.db_path)
+        conn.execute("DROP TABLE build_hosts")
+        conn.execute("ALTER TABLE jobs DROP COLUMN tree_unusable")
+        conn.execute("PRAGMA user_version = 42")
+        conn.commit()
+        conn.close()
+        store = LocalStore(cfg)  # migrates
+        try:
+            live, ended = store.get_job("live"), store.get_job("ended")
+            self.assertEqual(
+                [(r["build_id"], r["host"], r["state"], r["run"], r["tree"], r["started_at"], r["ended_at"])
+                 for r in live["build_hosts"]],
+                [("B1", "mac2", "done", "B1", "host", 10.0, 20.0), ("B2", "mac2", "done", "B2", "host", 11.0, 20.0),
+                 ("B6", LOCAL_HOST, "done", "B6", "home", 1.0, 2.0)])
+            self.assertEqual(ended["build_hosts"], [])
+
+            def built(job_id: str, build: str, host: str) -> tuple[str, float | None] | None:
+                row = next((r for r in live["build_hosts"] if (r["build_id"], r["host"]) == (build, host)), None)
+                return None if row is None else (row["state"], 0.0)
+
+            def placed(task: str) -> PlanResult:
+                # The job with its builds and that one task to place.
+                job = {**live, "shards": [s for s in live["shards"] if s["shard_id"][0] == "B" or s["shard_id"] == task]}
+                # The dispatcher host is full for 30 minutes: the shard goes to mac2.
+                workers = [_view(LOCAL_WORKER_NAME, 22.0, _running(LOCAL_WORKER_NAME, 22, ends_in_s=1800.0)), _view("mac2", 16.0)]
+                return _plan([job], workers, history=_history(600.0), host_builds=built)
+
+            res = placed("T1")
+            self.assertEqual(res.host_builds, [])
+            self.assertEqual((res.placed[("live", "T1")]["host"], res.placed[("live", "T1")].get("ready_s", 0.0)),
+                             ("mac2", 0.0))
+            self.assertEqual([c.shard_id for c in res.starts], ["T1"])
+            # A build done without a recorded host has no row: it runs again where the shard goes.
+            self.assertEqual(placed("T2").host_builds, [("live", "B5", "mac2")])
+            # A build done at home: placed on the dispatcher host, nothing is asked.
+            res = _plan([{**live, "shards": [s for s in live["shards"] if s["shard_id"] in ("B6", "T3")]}],
+                        [_view(LOCAL_WORKER_NAME, 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=1800.0))],
+                        history=_history(600.0), host_builds=built)
+            self.assertEqual((res.host_builds, [c.shard_id for c in res.starts]), ([], ["T3"]))
         finally:
             store.close()
 

@@ -159,6 +159,7 @@ def run_gate(argv: list[str]) -> int:
     source_tree = None
     if tree:
         prep_start = time.monotonic()
+        prep_started_at = now_ts()
         prep_path = Path(str(spec["receipt_path"]) + ".tree-prep")
         # A shard of a job placed on this worker runs in its per-job copy of the workspace, or in a
         # checkout of its commit. Until a shard of the job has finished in it, a shard syncs it or
@@ -182,6 +183,7 @@ def run_gate(argv: list[str]) -> int:
             except Exception as e:
                 print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
                 atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                                  "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
                                   "file_count": None, "reason": str(e), "ok": False}))
                 return TREE_UNUSABLE_EXIT
             how = "reused" if rec["reused"] else "synced"
@@ -192,12 +194,14 @@ def run_gate(argv: list[str]) -> int:
                 print(f"dasteam tree: {tree['path']} is not the tree its job's shards ran in "
                       f"(snapshot {rec.get('snapshot')}, expected {want})", flush=True)
                 atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                                  "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
                                   "file_count": None, "reason": "expected host tree unavailable", "ok": False}))
                 return TREE_UNUSABLE_EXIT
             how = "used"
         source_tree = mirror.source_tree_id(rec.get("source_tree"))
         print(f"dasteam tree: {rec.get('path') or tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
         tree_prep_record = {"duration_s": round(time.monotonic() - prep_start, 3),
+                            "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
                             "file_count": rec.get("file_count"), "action": how, "ok": True,
                             "snapshot_bytes": rec.get("snapshot_bytes"),
                             "source_bytes_copied": rec.get("source_bytes_copied") if how == "synced" else 0}
@@ -221,6 +225,18 @@ def run_gate(argv: list[str]) -> int:
     if tree_prep_record is not None:
         tree_prep_record["command_start_mono"] = time.monotonic()
         atomic_write_text(prep_path, json.dumps(tree_prep_record))
+    # The claim is durable before the gate opens. Add the actual exec point atomically so the
+    # parent can distinguish worker/startup and tree preparation from the command itself.
+    claim_path = Path(spec["claim_path"])
+    try:
+        claim_data = json.loads(claim_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        # `run_gate` is also exercised directly, without a parent runner's claim. A normal
+        # `run_attempt` always creates it before opening the gate.
+        claim_data = None
+    if claim_data is not None:
+        claim_data["exec_at"] = round(now_ts(), 3)
+        atomic_write_text(claim_path, json.dumps(claim_data))
     os.execvpe(cmd[0], cmd, env)
     return 127  # unreachable
 
@@ -478,10 +494,19 @@ def run_attempt(token_path: str | Path) -> int:
         series_json = series.to_json()
         if series_json is not None:
             receipt["series"] = series_json
-        # The attempt's end, by this host's clock (`docs/queue.md`, "Attempt times"); the worker
-        # and the dispatcher add theirs.
-        receipt["times"] = {"exit_at": round(exit_at, 3), "reap_end_at": round(reap_end_at, 3),
-                            "receipt_at": round(now_ts(), 3)}
+        # The attempt's start and end, by this host's clock (`docs/queue.md`, "Attempt times");
+        # the worker and the dispatcher add theirs.
+        attempt_times = dict(spec.get("times") or {})
+        attempt_times["runner_start_at"] = round(start_ts, 3)
+        try:
+            exec_at = json.loads(claim_path.read_text(encoding="utf-8")).get("exec_at")
+        except (OSError, ValueError):
+            exec_at = None
+        if exec_at is not None:
+            attempt_times["exec_at"] = exec_at
+        attempt_times.update({"exit_at": round(exit_at, 3), "reap_end_at": round(reap_end_at, 3),
+                              "receipt_at": round(now_ts(), 3)})
+        receipt["times"] = attempt_times
         atomic_write_text(receipt_path, json.dumps(receipt))
 
     return 0

@@ -34,7 +34,7 @@ The store assigns the job id (`MMDD-HHMMSS-xxxx`, UTC) in the transaction that i
 
 Shard fields beyond the basics: `timeout_s` (exit 124), `mem_gib` (lowers the memory estimate, never raises a measured one), `mem_cap_gib` (bounded by `max_shard_mem_cap_gib`), `idempotent` (may be re-queued after preemption), `always` (cleanup shards), `long` (with a reason, above `long_step_s`), `profile` (groups runs whose command lines differ per submission), named `pools`, `requires` and `inputs`.
 
-Every shard command has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a command there whatever it declares. Only the queue's configuration raises it. Remote host-tree preparation precedes the command and has its own `tree_prepare_timeout_s` limit; it does not consume the command timeout. The `tree_preparation` event records its duration, regular-file count when known, and result. A preparation that exceeds either `tree_prepare_timeout_s` or `tree_max_files` (60,000 regular files by default) is reported as `tree_unusable` with the reason and the job falls back to its home tree. The file limit is checked during the walk before copying any file; older workers that cannot enforce it do not receive host-tree builds.
+Every shard command has a hard wall-clock ceiling, `max_shard_s` (1800 s): a shard whose expected time is above it is refused, a longer `timeout_s` is clamped to it, and the dispatcher kills a command there whatever it declares. Only the queue's configuration raises it. Remote host-tree preparation precedes the command and has its own `tree_prepare_timeout_s` limit; it does not consume the command timeout. The `tree_preparation` event records its duration, absolute `started_at` and `ended_at` on the worker's clock, regular-file count when known, and result. A preparation that exceeds either `tree_prepare_timeout_s` or `tree_max_files` (60,000 regular files by default) is reported as `tree_unusable` with the reason and the job falls back to its home tree. The file limit is checked during the walk before copying any file; older workers that cannot enforce it do not receive host-tree builds.
 
 ## Build outcome
 
@@ -290,7 +290,7 @@ Why per host: a job's builds held a whole job on one host, so its shards waited 
 
 Why: on 2026-12-18 moderato sat idle for 51 core-h of 6.2 h with work queued, 46 of them while that work was bound to allegro by a whole-job binding (737 one-core shards at 00:46 PST with 15 free cores on moderato); and the previous predicted wait was off by 228 s at p90. A shard placed by the work queued ahead of it on each host fills the free host; the drain term is the simple, all-jobs measure of that queue.
 
-The plan records its choice: the `start` event of a shard placed on its own carries `placed` (`host`, its predicted `start_s` and `run_s` there, `ready_s` when its builds were not there, and `finish_s` per eligible host); a build asked for on a host is the `host_build` event (`job`, `build`, `host`, `shard`: the instance). Jobs bound to a host before build outputs were kept per host (`jobs.host`, shown as `@host`) are placed per shard like any other; their builds run again where a shard needs them.
+The plan records its choice: the `start` event of a shard placed on its own carries `placed` (`host`, its predicted `start_s` and `run_s` there, `ready_s` when its builds were not there, and `finish_s` per eligible host); a build asked for on a host is the `host_build` event (`job`, `build`, `host`, `shard`: the instance). Jobs bound to a host before build outputs were kept per host (`jobs.host`, shown as `@host`) are placed per shard like any other. For a job queued or running at the upgrade (schema 43), the migration writes a `done` row for each build shard that is `done` and whose row records where it ran (`attempt_host`) and its tree, on that host (`run_host`), and for no other build: a shard placed where such a build ran asks for nothing, while a build without that record, or not done, runs again where a shard needs its outputs. A job that has ended gets no rows.
 
 ## Admission control
 
@@ -368,10 +368,14 @@ It is logged at a tick when it differs from the last one logged and at least 6 t
 
 ### Attempt times
 
-The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree_unusable` where one does) logs `times`, the epoch seconds of each step from the command's exit to the dispatcher, so the time a shard held its slot after its command ended can be split. Readers ignore keys they do not know; events from before carry no `times`.
+The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree_unusable` where one does) logs `times`, the epoch seconds of each step from the worker's receipt of a run command to the dispatcher's receipt of its result, so startup, execution and result handoff can be split. Readers ignore keys they do not know; events from before carry no `times`.
 
 | Key | When | Clock |
 |---|---|---|
+| `worker_received_at` | A remote worker read the declarative command containing this attempt | the worker's |
+| `worker_launch_at` | The worker prepared its runner token, immediately before spawning the runner | the worker's |
+| `runner_start_at` | The runner started, before spawning its gated child | the shard's host |
+| `exec_at` | The gated child reached the command's `exec`, after tree preparation | the shard's host |
 | `exit_at` | The runner saw the command exit (it polls every 0.25 s), or a timeout's kill ended it. Its final reap (`kill_unit`, up to `reap_grace_s`) starts here; it has no time of its own | the shard's host |
 | `reap_end_at` | The runner's final reap and the unit's cleanup ended | the shard's host |
 | `receipt_at` | The runner wrote the receipt (on the dispatcher host the dispatcher reads this file itself) | the shard's host |
@@ -379,7 +383,7 @@ The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree
 | `worker_publish_at` | The worker's first state write that carried it (taken just before that write) | the worker's |
 | `dispatcher_at` | The dispatcher's tick took the receipt (the event's `t` is the tick's start) | the dispatcher's |
 
-The two `worker_*` keys are absent on the dispatcher host; a receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only `worker_publish_at` and `dispatcher_at`. The `times` of an attempt come from different hosts' clocks: compare only differences taken on one host, or state the skew. Cost: one object of at most six numbers, at most about 200 bytes, per consuming event.
+The `worker_received_at` and `worker_launch_at` keys are present only for a run a worker launches; the other two `worker_*` keys are absent on the dispatcher host. A receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only the phase keys it reached. The `times` of an attempt come from different hosts' clocks: compare only differences taken on one host, or state the skew. Cost: one object of at most ten numbers, at most about 450 bytes, per consuming event.
 
 ## Queue settings
 

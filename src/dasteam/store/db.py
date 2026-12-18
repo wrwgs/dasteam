@@ -41,7 +41,7 @@ from ..util import (
     validate_topic,
 )
 from ..queue.eventlog import QueueEventLog
-from ..queue.scheduler import MEMORY_KILL_EXIT
+from ..queue.scheduler import MEMORY_KILL_EXIT, run_host
 from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
@@ -795,7 +795,8 @@ class LocalStore:
         outputs are, per host), the nullable `jobs.tree_unusable` (the workers whose copy of the
         job's workspace could not be used, a JSON list; null: none) and writes `shards.instance_of`
         again: an instance row `B@H` runs build `B` on host `H` when a shard placed there needs its
-        outputs.
+        outputs. The same version writes `build_hosts` rows for the builds done in jobs before it, where
+        their attempt ran (`_backfill_build_hosts`), so that they do not run again there.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. From version 28 to 42 nothing wrote
         `shards.instance_of`: the instance rows of jobs from before 28 belong to jobs that ended.
@@ -926,12 +927,39 @@ class LocalStore:
                 conn.execute("ALTER TABLE managed_members ADD COLUMN proxy TEXT")
             if "reset_template" not in managed_cols:  # version 42
                 conn.execute("ALTER TABLE managed_teams ADD COLUMN reset_template TEXT")
+            if version < 43:
+                self._backfill_build_hosts(conn)
             if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
             raise
+
+    @staticmethod
+    def _backfill_build_hosts(conn: sqlite3.Connection) -> None:
+        """Version 43 keeps where a job's build outputs are (`build_hosts`). A job queued or
+        running from before it has its builds' outputs where they ran: each build shard of its
+        manifest that is `done` with an `attempt_host` and a `tree` (`home` or `host`) gets the
+        row `done` on the host its attempt ran on (`run_host`: the dispatcher's host or a worker),
+        run by the build shard itself, with the shard's `started_at` and `ended_at`. That is the
+        only evidence used: the job's own binding (`jobs.host`) is not (it says where the first
+        shard started, not where each build ran); a build not done, or done without a recorded
+        host or tree, gets no row and runs again where a shard needs its outputs. Without the
+        rows every build would. Ended jobs get none; a row already there stays.
+        """
+        for job_id, manifest in conn.execute(
+                "SELECT id, manifest FROM jobs WHERE state IN ('queued', 'running')").fetchall():
+            builds = {str(s["id"]) for s in json.loads(manifest).get("shards") or [] if s.get("kind") == "build"}
+            for shard_id, attempt_host, tree, started_at, ended_at in conn.execute(
+                    "SELECT shard_id, attempt_host, tree, started_at, ended_at FROM shards "
+                    "WHERE job_id = ? AND instance_of IS NULL AND state = 'done' AND attempt_host IS NOT NULL "
+                    "AND attempt_host != '' AND tree IN ('home', 'host')", (job_id,)).fetchall():
+                if shard_id in builds:
+                    conn.execute(
+                        "INSERT OR IGNORE INTO build_hosts(job_id, build_id, host, state, run, tree, started_at, "
+                        "ended_at) VALUES (?, ?, ?, 'done', ?, ?, ?, ?)",
+                        (job_id, shard_id, run_host(attempt_host), shard_id, tree, started_at, ended_at))
 
     @staticmethod
     def _drop_plain_free(conn: sqlite3.Connection) -> None:
