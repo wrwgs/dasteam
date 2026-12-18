@@ -36,6 +36,7 @@ gave them, and the pull request or run it serves with the ids of its watches. `d
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import socket
@@ -45,7 +46,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
@@ -56,6 +57,21 @@ PAGE = 100  # items per page, GitHub's maximum
 POLL_INTERVAL_S = 60.0  # seconds between polls of a watch, by default
 QUOTA_FLOOR = 500  # REST calls left below which the watches are polled less often, by default
 SENDER = "dasteam.github"
+
+
+def configured_interval(monitor: Mapping[str, Any], explicit: float | None) -> float:
+    """Seconds between polls of a watch: `explicit` (`--github-interval`), else `[monitor]
+    github_interval_s`, else POLL_INTERVAL_S. A configured value must be a positive number,
+    or it is a config error naming the key."""
+    if explicit is not None:
+        return explicit
+    value = monitor.get("github_interval_s")
+    if value is None:
+        return POLL_INTERVAL_S
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise UsageError(f"[monitor] github_interval_s must be a positive number of seconds, not {value!r}")
+    return float(value)
+
 # Check outcomes as GitHub counts them for required checks: these pass, these fail; anything
 # else (queued, in progress, cancelled, stale, pending) is neither.
 PASS_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
