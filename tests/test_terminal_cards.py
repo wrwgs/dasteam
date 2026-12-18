@@ -1,7 +1,9 @@
-"""The terminals of a managed team, in its Team section: each member's roster row carries its
-terminal, and the roster is keyed, so a snapshot leaves an open terminal's node where it is and it
-keeps the keyboard focus while the page refreshes; a terminal takes the page's light or dark colours
-and follows a change."""
+"""The terminals of a managed team: the Team roster is a navigator, whose managed members' entries
+open their terminal cards (none holds a terminal); the roster is keyed, so a snapshot leaves its
+nodes where they are; the open terminal cards are saved by team and member; a card's link that
+closes or falls silent reattaches by itself; a terminal's selection
+copies with Cmd-C (Ctrl-Shift-C) whatever has the focus; a terminal takes the page's light or dark
+colours and follows a change."""
 
 from __future__ import annotations
 
@@ -13,33 +15,33 @@ from pathlib import Path
 PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 
 # The roster of a managed team on a minimal DOM: `render(snapshot)`, the team's member items
-# (`items()`) and their names (`names()`, a terminal row's prefixed `T:`).
+# (`items()`) and their names (`names()`, a managed member's prefixed `T:`); the terminal cards'
+# attaching (`attached`) and the page's renders (`renders`) recorded.
 ROSTER = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
+const line = name => pick(new RegExp("^function " + name + "\\(.*$", "m"));  // a function on one line
 // A minimal DOM that records every move of a node that already has a parent.
 const moved = [];
 class Node {
-  constructor(tag) { this.tag = tag; this.children = []; this.parentNode = null; this.hidden = false; this.textContent = ""; }
+  constructor(tag) { this.tag = tag; this.children = []; this.parentNode = null; this.hidden = false; this.textContent = ""; this.on = {}; this.views = 0; }
   get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { return this.children[this.children.length - 1] || null; }
   detach() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); moved.push(this); } }
   append(...kids) { for (const k of kids) { k.detach(); k.parentNode = this; this.children.push(k); } }
   insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
-  replaceChildren(...kids) {  // a node put back counts as moved, as the browser takes its focus
-    const old = this.children; this.children = [];
-    for (const k of old) { k.parentNode = null; if (kids.includes(k)) moved.push(k); }
-    this.append(...kids);
-  }
-  setAttribute() {}
+  replaceChildren(...kids) { for (const k of this.children) k.parentNode = null; this.children = []; this.append(...kids); }
+  scrollIntoView() { this.views++; }
+  all() { return [this, ...this.children.flatMap(c => c.all())]; }
 }
 const ids = { roster: new Node("div"), addbody: new Node("div"), termaddbtn: new Node("button") };
 const document = { getElementById: id => ids[id] || (ids[id] = new Node("x")), activeElement: null };
 const el = (tag, attrs, ...kids) => {
-  const n = new Node(tag); n.className = (attrs || {}).class || ""; n.textContent = (attrs || {}).text || "";
+  const n = new Node(tag); attrs = attrs || {};
+  n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
+  for (const [k, v] of Object.entries(attrs)) if (k.startsWith("on")) n.on[k.slice(2)] = v;
   n.append(...kids.flat().filter(k => k != null && typeof k === "object"));
   n.textContent += kids.flat().filter(k => typeof k === "string").join(""); return n;
 };
@@ -48,193 +50,127 @@ const ui = { topic: "t", query: "", openKids: new Set(), openAsleep: new Set() }
 const texts = {}, setText = (id, t) => { texts[id] = t; };
 const shortModel = x => x, age = x => String(x), matches = () => true, memberCard = () => null, toggleKids = () => {}, toggleAsleep = () => {};
 const rosterInTopic = r => (r.topics || []).includes(ui.topic);
-const termControl = () => {}, termToggle = () => {}, openDir = () => {}, termClose = c => { c.closed = true; };
-const addCard = () => ({ box: new Node("add") });
-eval(pick(/^const term = .*$/m) + "\n" + pick(/^const rosterView = .*$/m) + "\n"
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
+const layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]), innerWidth = 1600;
+const controls = [], termControl = (c, action, b) => controls.push([c.name, action, b === c.rowStart]);
+const attached = [], termAttach = c => { c.open = true; attached.push(c.name); };
+let renders = 0; const render = () => { renders++; };
+const openDir = () => {}, addCard = () => ({ box: new Node("add") });
+eval(["term", "rosterView", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState"]
+       .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "termCard", "termSync"].map(fn).join("\n")
-     + "\nglobalThis.T = { term, renderRoster, termSync, rosterView };");
+        "renderRoster", "termCard", "termShow", "termClose", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "layoutRec", "layoutStore"].map(fn).join("\n") + "\n" + line("termNote")
+     + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
 const row = (agent, extra) => ({ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening", cli: "claude",
                                  topics: ["t"], age_s: 5, ...extra });
 const member = name => ({ name, cli: "claude", role: "developer", state_known: true, session: { running: true, activity: 1 } });
 const snap = (roster, members) => ({ token: "k", t: 10, roster, managed: [{ topic: "t", host: "h", online: true, members }] });
-const render = s => { T.termSync(s); T.renderRoster(s); };
-const items = () => ids.roster.firstElementChild.children[0].lastElementChild.children;  // the team's member items
-const nameOf = li => li.children[0].tag === "div" && li.children[0].className.includes("tmember")
-  ? "T:" + li.children[0].children[0].children[0].children[0].textContent : li.children[0].children[0].children[0].textContent;
+const show = s => { T.termSync(s); T.renderRoster(s); };
+const items = () => ids.roster.firstElementChild.children[0].children[1].children;  // the team's member items
+const entry = li => li.children[0];
+const nameOf = li => (entry(li).className.includes("tmember") ? "T:" : "") + entry(li).children[0].children[0].textContent;
 const names = () => items().map(nameOf);
-const columns = () => items().map(ul => ul.children.map(nameOf));  // while the team has member columns
-
+const item = name => items().find(li => nameOf(li) === name);
+const texts_ = n => n.all().map(x => x.textContent).filter(Boolean);
 """
 
 
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
 class TestTerminalCardsPage(unittest.TestCase):
-    def test_roster_rows_carry_the_terminals(self) -> None:
+    def test_the_roster_is_a_navigator(self) -> None:
         subprocess.run(["node", "-e", ROSTER + r"""
-// The managed team's members are their terminal rows; a plain roster entry stays a plain row; a
-// managed member that is not on the roster (never joined) gets a row too, after the others.
+// The managed team's members are its entries with their session state and terminal mark; a plain
+// roster entry stays a plain entry; a managed member that is not on the roster (never joined) has one
+// too, after the others. No entry holds a terminal.
 const roster = [row("Ada"), row("Plain"), row("Ada.sub", { parent: "ada" })];
-let s = snap(roster, [member("Ada"), member("Zed")]);
-render(s);
+const s = snap(roster, [member("Ada"), member("Zed")]);
+show(s);
 assert.deepEqual(names(), ["T:Ada", "Plain", "T:Zed"]);
 assert.equal(texts.rcount, "4");
 assert.equal(ids.termaddbtn.hidden, false);
-assert.equal(ids.addbody.children[0].tag, "add");
-const ada = T.term.cards.get("ada"), zed = T.term.cards.get("zed");
-assert.equal(items()[0].children[0], ada.box);
-assert.equal(items()[2].children[0], zed.box);
-// The never-joined member shows that, with its CLI; the session fields are the card's.
-assert.ok(zed.main.children.some(n => n.className === "state not joined"));
-assert.equal(ada.fields.sess.textContent, "running");
-// The sub-agent stays folded under its parent, with no terminal of its own.
-assert.equal(items()[0].children.length, 1);
+const ada = T.term.cards.get("ada");
+assert.deepEqual(texts_(entry(item("T:Ada"))).slice(-2), ["running", "□"]);
+assert.ok(texts_(entry(item("T:Zed"))).includes("not joined"));
+for (const c of T.term.cards.values()) assert.equal(c.box.parentNode, null);  // the cards are not in the roster
+assert.ok(!ids.roster.all().some(n => n.tag === "section" || n.className === "tterm"));
+// The sub-agent stays folded under its parent, with no terminal card of its own.
+assert.equal(item("T:Ada").children.length, 1);
 assert.equal(T.term.cards.has("ada.sub"), false);
 
-// Re-renders with an open terminal keep its node where it is: not moved, nor anything above it.
-ada.open = true;
-const chain = n => { const out = []; for (; n; n = n.parentNode) out.push(n); return out; };
-const before = chain(ada.box);
-moved.length = 0;
-render(s); render(snap([...roster.map(r => ({ ...r, age_s: 9 }))], [member("Ada"), member("Zed")]));
-assert.deepEqual(chain(ada.box), before);
-assert.ok(!moved.some(n => before.includes(n)), "an ancestor of the open terminal moved");
-assert.ok(!moved.includes(ada.body), "the open terminal moved");
-assert.equal(ada.closed, undefined);
-// Shown, the sub-agents are inside the row, above its terminal; the terminal does not move.
-ui.openKids.add("ada");
-moved.length = 0;
-render(s);
-const kidsAt = ada.box.children.findIndex(n => n.className === "kids");
-assert.ok(kidsAt >= 0 && kidsAt < ada.box.children.indexOf(ada.body), "the sub-agents are not above the terminal");
-assert.equal(items()[0].children.length, 1);
-assert.ok(!moved.includes(ada.body), "the open terminal moved");
-ui.openKids.delete("ada");
-render(s);
-assert.equal(ada.box.children.findIndex(n => n.className === "kids"), -1);
+// A click on a managed member's entry opens its terminal card: attached, open in this browser's
+// record, the page laid out again, the card brought into view.
+entry(item("T:Ada")).on.click();
+assert.deepEqual([attached, T.layoutRec().open, renders, ada.box.views], [["Ada"], ["term:t/ada"], 1, 1]);
+show(s);
+assert.equal(texts_(entry(item("T:Ada"))).pop(), "▣");
+// Open, a click brings it into view and gives it the keys; it does not attach again.
+let focused = 0; ada.xt = { focus: () => focused++ };
+entry(item("T:Ada")).on.click();
+assert.deepEqual([attached, ada.box.views, focused], [["Ada"], 2, 1]);
+ada.xt = null;
+// A click on another entry does nothing: it has no handler.
+assert.equal(entry(item("Plain")).on.click, undefined);
 
-// A new member's row is inserted where it belongs; the open row stays.
+// Re-renders keep the roster's nodes where they are.
+const kept = item("T:Ada"), tree = ids.roster.firstElementChild;
 moved.length = 0;
-render(snap([row("Ada"), row("Bob"), row("Plain"), row("Ada.sub", { parent: "ada" })], [member("Ada"), member("Zed")]));
-assert.deepEqual(names(), ["T:Ada", "Bob", "Plain", "T:Zed"]);
-assert.deepEqual(chain(ada.box), before);
-assert.ok(!moved.some(n => before.includes(n)));
-// The never-joined member joins: its row becomes the roster's, the same terminal row.
-render(snap([row("Ada"), row("Bob"), row("Plain"), row("Zed"), row("Ada.sub", { parent: "ada" })], [member("Ada"), member("Zed")]));
-assert.deepEqual(names(), ["T:Ada", "Bob", "Plain", "T:Zed"]);
-assert.equal(T.term.cards.get("zed"), zed);
-assert.ok(zed.main.children.some(n => n.className === "state listening"));
-// The Add member form stays; another team closes the terminals and leaves plain rows.
-const form = ids.addbody.children[0];
-render(s);
-assert.equal(ids.addbody.children[0], form);
-render({ ...s, managed: [] });
-assert.equal(ada.closed, true);
+show(snap(roster.map(r => ({ ...r, age_s: 9 })), [member("Ada"), member("Zed")]));
+assert.equal(item("T:Ada"), kept);
+assert.equal(ids.roster.firstElementChild, tree);
+assert.ok(!moved.includes(kept) && !moved.includes(tree));
+
+// Another team: the cards are detached and go, the roster's entries are plain; this browser keeps
+// the card open, by team and member, and it opens again when the team is shown again.
+show({ ...s, managed: [] });
+assert.deepEqual([ada.open, T.term.cards.size, names()], [false, 0, ["Ada", "Plain"]]);
+assert.deepEqual(T.layoutRec().open, ["term:t/ada"]);
 assert.equal(ids.termaddbtn.hidden, true);
-assert.deepEqual(names(), ["Ada", "Plain"]);
+show(s);
+const again = T.term.cards.get("ada");
+assert.notEqual(again, ada);
+assert.deepEqual([attached, again.open], [["Ada", "Ada"], true]);
+// Its x closes it: detached, no longer open in the record.
+again.ws = { close() { this.closed = true; } }; const ws = again.ws;
+T.term.cards.get("ada").box.all().find(n => n.className === "x").on.click();
+assert.deepEqual([again.open, again.ws, ws.closed, T.layoutRec().open], [false, null, true, []]);
+// A member removed from the team takes its card, and what this browser saved of it, with it.
+entry(item("T:Zed")).on.click();
+assert.deepEqual(T.layoutRec().open, ["term:t/zed"]);
+show(snap(roster, [member("Ada")]));
+assert.deepEqual([T.term.cards.has("zed"), T.layoutRec().open], [false, []]);
 """, str(PAGE)], check=True)
 
     def test_asleep_members_fold_at_the_end_of_their_team(self) -> None:
         subprocess.run(["node", "-e", ROSTER + r"""
 // Bob's CLI exited and Cy has no session: asleep, dimmed, folded after the others. Dee's host is
-// offline: not known to be asleep. A plain roster entry has no terminal and never folds.
+// offline: not known to be asleep. A plain roster entry never folds.
 const asleep = (name, session) => ({ name, cli: "claude", role: "developer", state_known: true, session });
-const members = (bob) => [member("Ada"), bob, asleep("Cy", null), { ...member("Dee"), state_known: false }];
+const members = bob => [member("Ada"), bob, asleep("Cy", null), { ...member("Dee"), state_known: false }];
 const exited = asleep("Bob", { running: false, exit_status: 0, activity: 1 });
 const roster = [row("Ada"), row("Bob"), row("Plain")];
-render(snap(roster, members(exited)));
+show(snap(roster, members(exited)));
 assert.deepEqual(names(), ["T:Ada", "Plain", "T:Dee", "▸ 2 asleep"]);
-const bob = T.term.cards.get("bob"), cy = T.term.cards.get("cy"), ada = T.term.cards.get("ada");
-assert.ok(bob.box.className.split(" ").includes("asleep"));
-assert.ok(cy.box.className.split(" ").includes("asleep"));
-assert.ok(!ada.box.className.split(" ").includes("asleep"));
-assert.ok(!T.term.cards.get("dee").box.className.split(" ").includes("asleep"));
 assert.equal(texts.rcount, "5");
-// Opened, the asleep rows follow the toggle, each with its Start button.
+// Opened, the asleep entries follow the toggle, dimmed, each with its Start, which starts the member.
 ui.openAsleep.add("t");
-render(snap(roster, members(exited)));
+show(snap(roster, members(exited)));
 assert.deepEqual(names(), ["T:Ada", "Plain", "T:Dee", "▾ 2 asleep", "T:Bob", "T:Cy"]);
-const chain = n => { const out = []; for (; n; n = n.parentNode) out.push(n); return out; };
-assert.ok(chain(bob.buttons.start).includes(items()[4]));
-// An open terminal does not move: folded again, Bob's row stays shown, and it stays on its side
-// of the fold when its CLI runs again, until its terminal closes.
-bob.open = true;
-const before = chain(bob.box);
-moved.length = 0;
+const bob = T.term.cards.get("bob");
+assert.ok(entry(item("T:Bob")).className.split(" ").includes("asleep"));
+assert.ok(!entry(item("T:Ada")).className.split(" ").includes("asleep"));
+assert.ok(!entry(item("T:Dee")).className.split(" ").includes("asleep"));
+assert.ok(entry(item("T:Bob")).all().includes(bob.rowStart));
+assert.ok(texts_(entry(item("T:Bob"))).includes("exited (0)"));
+assert.ok(!entry(item("T:Ada")).all().some(n => n.className === "tstart"));
+bob.rowStart.on.click({ stopPropagation() {} });
+assert.deepEqual(controls, [["Bob", "start", true]]);
+// Its CLI runs again: out of the fold, in team order.
+show(snap(roster, members({ ...member("Bob") })));
+assert.deepEqual(names(), ["T:Ada", "T:Bob", "Plain", "T:Dee", "▾ 1 asleep", "T:Cy"]);
 ui.openAsleep.delete("t");
-render(snap(roster, members(exited)));
-assert.deepEqual(names(), ["T:Ada", "Plain", "T:Dee", "▸ 2 asleep", "T:Bob"]);
-assert.deepEqual(chain(bob.box), before);
-assert.ok(!moved.some(n => before.includes(n)), "an ancestor of the open terminal moved");
-const running = { ...member("Bob") };
-render(snap(roster, members(running)));
-assert.deepEqual(names(), ["T:Ada", "Plain", "T:Dee", "▸ 2 asleep", "T:Bob"]);
-assert.deepEqual(chain(bob.box), before);
-assert.ok(!bob.box.className.split(" ").includes("asleep"));
-bob.open = false;
-render(snap(roster, members(running)));
+show(snap(roster, members({ ...member("Bob") })));
 assert.deepEqual(names(), ["T:Ada", "T:Bob", "Plain", "T:Dee", "▸ 1 asleep"]);
-""", str(PAGE)], check=True)
-
-    def test_member_columns_while_the_team_spans(self) -> None:
-        subprocess.run(["node", "-e", ROSTER + r"""
-// Team spans two page columns (the layout's rosterSpan): two member columns, by team order
-// alternating; each column folds its own asleep members. Eve's CLI does not run.
-const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
-const asleep = name => ({ ...member(name), session: null });
-const team = (dee = member("Dee")) => [member("Ada"), member("Bob"), member("Cy"), dee, asleep("Eve")];
-const roster = [row("Ada"), row("Bob"), row("Cy"), row("Dee"), row("Bob.sub", { parent: "bob" })];
-let s = snap(roster, team());
-ui.memberCols = {};  // nothing moved in this browser
-T.rosterView.span = 2;
-render(s);
-assert.deepEqual(columns(), [["T:Ada", "T:Cy", "▸ 1 asleep"], ["T:Bob", "T:Dee"]]);
-render(s = snap(roster, team(asleep("Dee"))));
-assert.deepEqual(columns(), [["T:Ada", "T:Cy", "▸ 1 asleep"], ["T:Bob", "▸ 1 asleep"]]);
-ui.openAsleep.add("t");
-render(s);
-assert.deepEqual(columns(), [["T:Ada", "T:Cy", "▾ 1 asleep", "T:Eve"], ["T:Bob", "▾ 1 asleep", "T:Dee"]]);
-ui.openAsleep.delete("t");
-render(s = snap(roster, team()));
-
-// A member dragged to the other column stays there across refreshes and page loads (this browser).
-let current = s;
-const move = (topic, key, col) => {
-  const snap = current, rosterView = T.rosterView, render = () => T.renderRoster(current);
-  eval(fn("rosterMove") + "\nrosterMove(topic, key, col);");
-};
-move("t", "cy", 1);
-assert.deepEqual(columns(), [["T:Ada", "▸ 1 asleep"], ["T:Bob", "T:Cy", "T:Dee"]]);
-assert.deepEqual(JSON.parse(stored["dasteam-roster-cols"]), { t: { cy: 1 } });
-render(s); render(s);
-assert.deepEqual(columns(), [["T:Ada", "▸ 1 asleep"], ["T:Bob", "T:Cy", "T:Dee"]]);
-ui.memberCols = {};
-eval(pick(/^try \{ ui\.memberCols = .*$/m));
-render(s);
-assert.deepEqual(columns(), [["T:Ada", "▸ 1 asleep"], ["T:Bob", "T:Cy", "T:Dee"]]);
-
-// An open terminal does not move when another member's row grows (Bob's sub-agents unfold, Dee's
-// status gets long), nor when a new member (Abe, first in team order) shifts the alternation, which
-// the closed rows follow; closed, it takes its column.
-const ada = T.term.cards.get("ada");
-ada.open = true;
-const chain = n => { const out = []; for (; n; n = n.parentNode) out.push(n); return out; };
-const before = chain(ada.box);
-moved.length = 0;
-ui.openKids.add("bob");
-const grown = roster.map(r => r.agent === "Dee" ? { ...r, status: "x".repeat(2000) } : r);
-render(s = snap([row("Abe"), ...grown], [member("Abe"), ...team()]));
-assert.deepEqual(columns(), [["T:Abe", "T:Ada", "T:Bob", "T:Dee"], ["T:Cy", "▸ 1 asleep"]]);
-assert.deepEqual(chain(ada.box), before);
-assert.ok(!moved.some(n => before.includes(n)), "an ancestor of the open terminal moved");
-ada.open = false;
-render(s);
-assert.deepEqual(columns(), [["T:Abe", "T:Bob", "T:Dee"], ["T:Ada", "T:Cy", "▸ 1 asleep"]]);
-
-// One column again (a narrower page): as before, the fold at the end.
-T.rosterView.span = 1;
-render(s);
-assert.deepEqual(names(), ["T:Abe", "T:Ada", "T:Bob", "T:Cy", "T:Dee", "▸ 1 asleep"]);
 """, str(PAGE)], check=True)
 
     def test_the_open_asleep_folds_are_kept_in_this_browser(self) -> None:
@@ -256,6 +192,105 @@ assert.equal(renders, 3);
 const line = pick(/^try \{ ui\.openAsleep = .*$/m);
 ui.openAsleep = new Set(); eval(line);
 assert.deepEqual([...ui.openAsleep], ["u"]);
+""", str(PAGE)], check=True)
+
+    def test_a_terminal_link_reattaches_by_itself(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+eval(pick(/^const TERM_SILENT_MS = .*$/m).replace("const", "var") + "\n" + ["termLinkStep", "termConnect", "termDrop", "termLink"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+// The state machine: attached while heard from; silent past TERM_SILENT_MS, detached and dropped;
+// a try after a delay that doubles, up to its cap; a message resets it; a closed card stays closed.
+const S = TERM_SILENT_MS;
+let l = termLinkStep({ state: "idle", tries: 0, heard: 0, at: 0 }, "connect", 0);
+assert.deepEqual([l.state, l.action], ["connecting", "connect"]);
+l = termLinkStep(l, "open", 100);
+assert.deepEqual([l.state, l.action, l.heard], ["attached", null, 100]);
+l = termLinkStep(l, "message", 5000);
+assert.equal(termLinkStep(l, "tick", 5000 + S).action, null);   // heard within the window
+l = termLinkStep(l, "tick", 5001 + S);                             // a half-open link: silent
+assert.deepEqual([l.state, l.action, l.tries, l.at], ["detached", "drop", 1, 5001 + S + 1000]);
+assert.equal(termLinkStep(l, "close", 5002 + S).state, "detached");  // the dropped socket's late close
+assert.equal(termLinkStep(l, "tick", 5000 + S + 1000).action, null);
+l = termLinkStep(l, "tick", 5001 + S + 1000);
+assert.deepEqual([l.state, l.action], ["connecting", "connect"]);
+l = termLinkStep(l, "close", 7000 + S);                              // the try failed: twice as long
+assert.deepEqual([l.state, l.tries, l.at], ["detached", 2, 7000 + S + 2000]);
+let t = l.at;
+for (let i = 0; i < 8; i++) { l = termLinkStep(termLinkStep(l, "tick", t), "close", t); t = l.at; }
+l = termLinkStep(termLinkStep(l, "tick", t), "close", t);
+assert.deepEqual([l.tries, l.at - t], [11, 30000]);  // capped
+t = l.at;
+l = termLinkStep(termLinkStep(termLinkStep(l, "tick", t), "open", t), "message", t);
+assert.deepEqual([l.state, l.tries], ["attached", 0]);
+l = termLinkStep(l, "close", t);
+l = termLinkStep(l, "tick", l.at);                                   // a try that hangs is dropped too
+t = l.at;
+l = termLinkStep(l, "tick", t + S + 1);
+assert.deepEqual([l.state, l.action], ["detached", "drop"]);
+l = termLinkStep(l, "user-close", t + S + 2);
+assert.deepEqual([l.state, l.action], ["closed", "drop"]);
+for (const ev of ["tick", "close", "open", "message"]) assert.deepEqual([termLinkStep(l, ev, t + 10 * S).state, termLinkStep(l, ev, t + 10 * S).action], ["closed", null]);
+// A card's link on a fake WebSocket: output written, the heartbeat not; a close detaches it with a
+// note, and the next try opens a new socket.
+const sockets = [];
+class WebSocket { constructor(url) { this.url = url; this.readyState = 0; sockets.push(this); } close() { this.closed = true; } }
+const termUrl = () => "ws://x", notes = [], termNote = (c, t) => notes.push(t);
+const written = [], c = { topic: "t", name: "Ada", xt: { cols: 80, rows: 24, write: d => written.push([...d]) }, link: { state: "idle", tries: 0, heard: 0, at: 0 } };
+termLink(c, "connect");
+const ws = sockets[0];
+ws.onopen(); ws.onmessage({ data: new Uint8Array([104, 105]).buffer }); ws.onmessage({ data: '{"alive":true}' });
+assert.deepEqual([c.link.state, written], ["attached", [[104, 105]]]);
+ws.onclose();
+assert.deepEqual([c.link.state, c.ws, notes.pop().startsWith("detached")], ["detached", null, true]);
+c.link.at = 0; termLink(c, "tick");
+assert.equal(sockets.length, 2);
+sockets[1].onopen();
+assert.deepEqual([c.link.state, notes.pop()], ["attached", ""]);
+ws.onmessage({ data: new Uint8Array([1]).buffer });  // the old socket is no longer heard
+assert.equal(written.length, 1);
+""", str(PAGE)], check=True)
+
+    def test_copy_a_terminal_selection(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+eval(["termCopyChord", "termCopySource", "termCopy"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+(async () => {
+// The chord: Cmd-C on a Mac, Ctrl-Shift-C elsewhere; Ctrl-C stays the CLI's; only the key going down.
+const key = (k, mods) => ({ type: "keydown", key: k, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, ...mods });
+assert.equal(termCopyChord(key("c", { metaKey: true }), true), true);
+assert.equal(termCopyChord(key("c", { ctrlKey: true }), true), false);
+assert.equal(termCopyChord(key("C", { ctrlKey: true, shiftKey: true }), false), true);
+assert.equal(termCopyChord(key("c", { ctrlKey: true }), false), false);
+assert.equal(termCopyChord(key("c", { metaKey: true }), false), false);
+assert.equal(termCopyChord(key("c", { metaKey: true, altKey: true }), true), false);
+assert.equal(termCopyChord({ ...key("c", { metaKey: true }), type: "keyup" }, true), false);
+// The source: the focused card with a selection, else the one selected last, whatever the focus;
+// none while a field has the focus or the page has its own text selection.
+const card = sel => { const box = { kids: new Set(), contains: n => box.kids.has(n) }; return { box, xt: { hasSelection: () => sel } }; };
+const a = card(true), b = card(true), none = card(false), inA = { tagName: "TEXTAREA" }, body = { tagName: "BODY" };
+a.box.kids.add(inA);
+assert.equal(termCopySource([a, b], inA, b, ""), a);
+assert.equal(termCopySource([a, b], body, b, ""), b);
+assert.equal(termCopySource([a, b], null, b, ""), b);
+assert.equal(termCopySource([a, none], body, none, ""), null);  // the last one's selection is gone
+assert.equal(termCopySource([a, b], { tagName: "INPUT" }, b, ""), null);
+assert.equal(termCopySource([a, b], body, b, "some page text"), null);
+assert.equal(termCopySource([{ ...a, xt: null }], inA, a, ""), null);  // a closed card
+// The copy: through the Clipboard API where the page has it, else the fallback within the event;
+// the fallback too when the API refuses.
+const copied = [], fallback = t => copied.push("field:" + t);
+const api = { writeText: t => { copied.push("api:" + t); return Promise.resolve(); } };
+assert.equal(termCopy("x", api, fallback), "clipboard");
+assert.equal(termCopy("y", null, fallback), "fallback");
+assert.equal(termCopy("z", {}, fallback), "fallback");
+assert.equal(termCopy("w", { writeText: () => Promise.reject(new Error("denied")) }, fallback), "clipboard");
+await new Promise(r => setTimeout(r, 0));
+assert.deepEqual(copied, ["api:x", "field:y", "field:z", "field:w"]);
+})().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
     def test_terminals_follow_the_page_theme(self) -> None:

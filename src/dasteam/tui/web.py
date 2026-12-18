@@ -58,7 +58,6 @@ SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
 DEFAULT_UI: dict[str, Any] = {
     "interval": 1.0,         # seconds between snapshots
-    "list_max": 20,          # messages shown, after the page's filters
     "team": None,            # the team filter a browser starts with (until it picks one)
     "theme": "system",       # light | dark | system, until a browser picks one
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
@@ -70,7 +69,7 @@ DEFAULT_UI: dict[str, Any] = {
 
 def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
     """The page settings from `[web]` in config.toml, with what was wrong in them; a bad value
-    keeps its default. `layout` places sections in areas; a section left out is hidden."""
+    keeps its default. `layout` names the cards shown, in areas; a card left out is hidden."""
     ui = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_UI.items()}
     errors: list[str] = []
 
@@ -82,11 +81,6 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             ui["interval"] = max(0.25, float(web["interval"]))
         except (TypeError, ValueError):
             bad("interval", "not a number")
-    if "list_max" in web:
-        try:
-            ui["list_max"] = max(1, int(web["list_max"]))
-        except (TypeError, ValueError):
-            bad("list_max", "not a whole number")
     if web.get("team"):
         ui["team"] = str(web["team"]).strip().lower()
     if "theme" in web:
@@ -628,7 +622,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 self._json({"error": str(e)}, e.status or 400)
                 return
             try:
-                websocket.relay(browser, upstream)
+                websocket.relay(browser, upstream, beat=websocket.HEARTBEAT)  # the page hears the link alive
             finally:
                 upstream.release()
 
