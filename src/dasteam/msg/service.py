@@ -438,7 +438,9 @@ def wait_for_mail(
                         session_id=session_id,
                         wake_all=wake_all,
                     )
-                    last_db_stamp = _db_wal_stamp(store)
+                    # Keep the pre-probe stamp: a commit during the probe must still look new on
+                    # the next pass, rather than be recorded here as though the probe observed it.
+                    last_db_stamp = cur_stamp
                     probe_passive = int(probe.get("passive_count", 0))
                     cnt = int(probe.get("actionable_count", 0))
                     if cnt > 0:

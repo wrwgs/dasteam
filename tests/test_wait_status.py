@@ -13,12 +13,14 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.config import load_config
 from dasteam.daemon.watch import run_codex_watcher
 from dasteam.levels import load_free
 from dasteam.msg.cli import run_cli
+from dasteam.msg.service import wait_for_mail
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_TEMPFAIL, EX_USAGE, now_ts
 
@@ -114,6 +116,29 @@ class TestWaitStatus(StatusCase):
         self.assertEqual(rc, 0, err)
         self.assertIn("listener pid", err)
         self.assertIn("look at #12", out)
+
+    def test_mail_committed_during_an_empty_probe_is_seen_on_the_next_poll(self) -> None:
+        unread = self.store.unread
+        probes = 0
+
+        def empty_then_mail(**kw: Any) -> dict[str, Any]:
+            nonlocal probes
+            probes += 1
+            result = unread(**kw)
+            if probes == 1:
+                self.assertEqual(result["actionable_count"], 0)
+                # This commit is after the read. Recording a fresh WAL stamp here would hide it.
+                self.mail()
+            return result
+
+        with mock.patch.object(self.store, "unread", side_effect=empty_then_mail):
+            rc, res = wait_for_mail(
+                self.store, self.cfg, agent="Worker", topics=["t"], session_id="w-1",
+                timeout_s=DEADLINE_S, debounce_s=0.0, heartbeat_interval_s=60.0, poll_interval_s=0.25,
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual([m["body"] for m in res["messages"]], ["look at #12"])
+        self.assertEqual(probes, 2)
 
     def test_the_rules_of_wait_and_status_still_hold(self) -> None:
         # A member that takes assigned work still waits with --free; refused, nothing is set.
