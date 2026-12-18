@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam.cli import build_parser
+from dasteam.cli import build_parser, run_cli
 from dasteam.config import load_config
-from dasteam.daemon.github import GitHubClient, GitHubError, GitHubWatcher, parse_pr_ref
+from dasteam.daemon.github import GitHubClient, GitHubError, GitHubWatcher, configured_interval, parse_pr_ref
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.store.db import LocalStore
@@ -532,7 +532,7 @@ class TestGitHubQuota(unittest.TestCase):
             conn.execute("UPDATE pr_watches SET polled_at = strftime('%s','now') - ?", (seconds,))
 
     def test_a_watch_is_polled_once_a_minute_by_default(self) -> None:
-        self.assertEqual(build_parser().parse_args(["monitor"]).github_interval, 60.0)
+        self.assertIsNone(build_parser().parse_args(["monitor"]).github_interval)
         w = self.watcher()
         self.assertEqual(w.interval_s, 60.0)
         w.check_interval_s = 30.0
@@ -615,6 +615,46 @@ class TestGitHubQuota(unittest.TestCase):
                     pass
             self.assertEqual(client.rate, (int(left), 1_800_000_600.0))
 
+
+
+class TestGitHubIntervalConfig(unittest.TestCase):
+    """The poll interval: `--github-interval`, else `[monitor] github_interval_s`, else 60 s."""
+
+    def test_neither_flag_nor_key_gives_sixty_seconds(self) -> None:
+        self.assertEqual(configured_interval({}, None), 60.0)
+
+    def test_the_key_sets_the_interval(self) -> None:
+        self.assertEqual(configured_interval({"github_interval_s": 30}, None), 30.0)
+
+    def test_the_flag_wins_over_the_key(self) -> None:
+        self.assertEqual(configured_interval({"github_interval_s": 30}, 15.0), 15.0)
+
+    def test_an_invalid_key_is_a_config_error_naming_it(self) -> None:
+        for bad in ("30", 0, -5, True, float("nan"), float("inf"), [30]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(UsageError, r"\[monitor\] github_interval_s"):
+                configured_interval({"github_interval_s": bad}, None)
+
+    def run_monitor(self, toml: str, *flags: str) -> tuple[int, Any, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            (home / "config.toml").write_text(toml + f'[scratch]\nroot = "{tmp}/scratch"\n')
+            err = io.StringIO()
+            with mock.patch("dasteam.cli.GitHubWatcher") as watcher, mock.patch("dasteam.cli.TeamMonitor") as mon, \
+                    mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": f"{tmp}/xdg"}), redirect_stderr(err):
+                mon.return_value.run.return_value = 0
+                rc = run_cli(["--home", str(home), "monitor", "--once", *flags])
+            return rc, watcher, err.getvalue()
+
+    def test_the_monitor_reads_the_key(self) -> None:
+        rc, watcher, _ = self.run_monitor("[monitor]\ngithub_interval_s = 30\n")
+        self.assertEqual(rc, 0)
+        self.assertEqual(watcher.call_args.kwargs["interval_s"], 30.0)
+
+    def test_the_monitor_exits_64_on_an_invalid_key(self) -> None:
+        rc, _, err = self.run_monitor("[monitor]\ngithub_interval_s = 0\n")
+        self.assertEqual(rc, 64)
+        self.assertIn("[monitor] github_interval_s", err)
 
 
 if __name__ == "__main__":

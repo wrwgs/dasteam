@@ -80,9 +80,10 @@ The monitor reads what the CLIs and the mailbox already record; no agent spends 
 # lake_caches = ["/path/to/lake-cache"]   # pruned under a cap (docs/machines.md)
 # lake_cache_cap_gib = 200
 # github_call_log = "/path/to/dir"        # GitHub request log (docs/github.md)
+# github_interval_s = 60      # seconds between polls of a watched PR; --github-interval wins
 ```
 
-`dasteam monitor` flags (all with defaults): `--manager`, `--topic`, `--interval` (30 s), `--mem-alert-gib` (6), `--listener-grace` (120 s), `--dispatcher-grace` (60 s), `--stall-minutes` (5), `--subagent-idle-minutes` (60), `--member-idle-minutes` (30), `--task-stuck-hours` (4), `--github-interval` (60 s), `--github-quota-floor` (500), `--no-github`, `--once`. `--stall-minutes`, `--subagent-idle-minutes`, `--member-idle-minutes` and `--task-stuck-hours` at 0 turn their check off.
+`dasteam monitor` flags (all with defaults): `--manager`, `--topic`, `--interval` (30 s), `--mem-alert-gib` (6), `--listener-grace` (120 s), `--dispatcher-grace` (60 s), `--stall-minutes` (5), `--subagent-idle-minutes` (60), `--member-idle-minutes` (30), `--task-stuck-hours` (4), `--github-interval` (`[monitor] github_interval_s`, else 60 s), `--github-quota-floor` (500), `--no-github`, `--once`. `--stall-minutes`, `--subagent-idle-minutes`, `--member-idle-minutes` and `--task-stuck-hours` at 0 turn their check off.
 
 ### Queue memory incidents
 

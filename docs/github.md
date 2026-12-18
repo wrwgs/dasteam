@@ -49,7 +49,7 @@ The monitor mails the run's conclusion, branch, commit and link when the run com
 
 ## Polling and the quota
 
-- Each watch is polled every `--github-interval` (60 s). A pull request or run is read once per poll however many members watch it: its watches are claimed together, in one write transaction, so several monitors never poll it twice per interval, and each watch gets the events since its own last snapshot.
+- Each watch is polled every `--github-interval`, else `[monitor] github_interval_s`: the configured interval, 60 s by default. A pull request or run is read once per poll however many members watch it: its watches are claimed together, in one write transaction, so several monitors never poll it twice per interval, and each watch gets the events since its own last snapshot.
 - Every request is conditional (`If-None-Match`): an unchanged answer is a `304`, which GitHub does not count against the rate limit, and the stored snapshot stands in for it. A list is read page by page, each page with its own ETag.
 - Every response carries the token's REST quota, which the token's other users share. Below `--github-quota-floor` (500) calls left, the interval grows in proportion until the reset; at none, nothing is polled until then. While the quota is low, one machine-wide `github_quota_low` alert names the calls left and the reset time.
 - Failed requests (network, rate limit) raise one machine-wide `github_unavailable` alert, resolved by the next working poll.
