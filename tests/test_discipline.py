@@ -659,6 +659,15 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual((t3["state"], t3["owner"], t3["ack_due_at"]), ("backlog", "", None))
         self.assertEqual(t3["events"][-1]["change"], "owner Hector.fix -> backlog, state assigned -> backlog (Hector retired)")
 
+    def test_a_plain_leave_reads_as_a_restart_and_keeps_its_state_name_in_json(self) -> None:
+        rc, out, err = self.msg("leave")
+        self.assertEqual((rc, out.strip()), (0, "left (for a restart)"), err)
+        self.assertEqual(self.store.get_session(session_id="h-sid")["state"], "retired")
+        self.store.join_session(session_id="h2", agent="Hector", topics=["team-t"], role="developer", status="back")
+        rc, out, err = self.msg("leave", "--json", session="h2")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(json.loads(out)["state"], "retired")
+
     def test_work_in_progress_limits(self) -> None:
         self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
         rc, _, err = self.msg("limit", "Hector", "2")

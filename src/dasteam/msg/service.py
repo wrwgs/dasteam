@@ -223,6 +223,7 @@ def _queue_behind(
     listener_id: str,
     host: str,
     pid: int,
+    cli_kw: dict[str, Any],
     init_ppid: int,
     stopped: Callable[[], bool],
     start_mono: float,
@@ -257,7 +258,7 @@ def _queue_behind(
                 if covering is None or beat:
                     claim = store.claim_listener(
                         listener_id=listener_id, agent=agent, topics=topics, mode=mode,
-                        session_id=session_id, host=host, pid=pid, require_session=joined,
+                        session_id=session_id, host=host, pid=pid, require_session=joined, **cli_kw,
                     )
                     if claim["status"] == "claimed":
                         return claim, None
@@ -294,6 +295,7 @@ def wait_for_mail(
     guard_interval_s: float = 60.0,
     poll_interval_s: float = 1.0,
     on_queued: Callable[[dict[str, Any]], None] | None = None,
+    cli_pid: int | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Wait indefinitely (or until timeout_s) for actionable mail with in-process heartbeats and burst coalescing.
 
@@ -306,6 +308,9 @@ def wait_for_mail(
     was removed (a deregistered sub-agent) or the listener was orphaned, 4 at once when the
     session has a covering live listener and another wait is already queued behind it (`result["listener"]`:
     the live one, `result["queue_full"]`), or when this listener was superseded by a covering one, 130 on signal.
+
+    `cli_pid`: the process of the CLI this wait runs in, recorded on its session when the listener
+    is armed (see `register_listener`).
     """
     deb = config.wait_debounce_s if debounce_s is None else float(debounce_s)
     max_deb = config.wait_max_debounce_s if max_debounce_s is None else float(max_debounce_s)
@@ -313,6 +318,8 @@ def wait_for_mail(
     my_pid = os.getpid()
     init_ppid = os.getppid()
     listener_id = f"{my_host}-{my_pid}-{uuid.uuid4().hex[:8]}"
+    # Named only when known, so a daemon of an older version still takes the claim.
+    cli_kw: dict[str, Any] = {"cli_pid": cli_pid} if cli_pid else {}
     # The listener also guards the local servers (e.g. a language server) its session started.
     guard = LocalServerGuard(store, config.local, session_id=session_id)
 
@@ -349,7 +356,7 @@ def wait_for_mail(
         joined = sess is not None and sess.get("state") == "active"
         claim = store.claim_listener(
             listener_id=listener_id, agent=agent, topics=topics, mode=mode,
-            session_id=session_id, host=my_host, pid=my_pid,
+            session_id=session_id, host=my_host, pid=my_pid, **cli_kw,
         )
         if claim["status"] == "full":
             return 4, {"messages": [], "passive_pending": 0, "listener": claim["listener"], "queue_full": True}
@@ -359,7 +366,7 @@ def wait_for_mail(
                 on_queued(claim["listener"])
             claim, early = _queue_behind(
                 store, agent=agent, topics=topics, mode=mode, session_id=session_id, joined=joined,
-                listener_id=listener_id, host=my_host, pid=my_pid, init_ppid=init_ppid,
+                listener_id=listener_id, host=my_host, pid=my_pid, cli_kw=cli_kw, init_ppid=init_ppid,
                 stopped=lambda: stop_flag, start_mono=start_mono, timeout_s=timeout_s,
                 heartbeat_interval_s=heartbeat_interval_s, poll_interval_s=poll_interval_s,
             )
@@ -407,7 +414,7 @@ def wait_for_mail(
                             return 4, {"messages": [], "passive_pending": 0, "listener": sup}
                         store.register_listener(
                             listener_id=listener_id, agent=agent, topics=topics, mode=mode,
-                            session_id=session_id, host=my_host, pid=my_pid,
+                            session_id=session_id, host=my_host, pid=my_pid, **cli_kw,
                         )
                     last_hb = now_m
 

@@ -14,6 +14,7 @@ from typing import Any, NoReturn
 from .. import scratch
 from ..adapters.base import detect_cli_session
 from ..adapters.grok import session_model as grok_session_model
+from ..adapters.launch import ADAPTERS
 from ..adapters.subagent_hook import SUBAGENT_HOOK_CLIS
 from ..config import DasteamConfig, load_config
 from ..levels import EFFORTS, level_fields
@@ -401,6 +402,17 @@ def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: li
         _kept_trees(store, config, agent or "", [])
     return store.update_status(agent=agent or "", status=text, session_id=sid,
                                topic=topics[0] if topics else None, free=free)
+
+
+def _own_cli_process(sid: str | None) -> int | None:
+    """The process of the agent CLI this command runs in, when `sid` is that CLI's own session (as
+    its environment names it): `msg join` and `msg wait` record it on the session, as the Stop hook
+    does at a turn end, so `dasteam managed add` can move a member that does not end a turn. None
+    for another session (a sub-agent's, or one named by `--session`): this process is not its CLI's."""
+    ctx = detect_cli_session()
+    if not sid or ctx.session_id != sid or ctx.cli not in ADAPTERS:
+        return None
+    return ADAPTERS[ctx.cli].own_process()
 
 
 def _require_wait_flags(sess: dict[str, Any] | None, *, status: str | None, free: dict[int, int] | None) -> None:
@@ -836,6 +848,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 model=model,
                 effort=args.effort,
                 level=args.level,
+                # Named only when known, so a daemon of an older version still takes the join.
+                **({"cli_pid": own} if (own := _own_cli_process(sid)) else {}),
             )
             if not is_sub:
                 _save_local_default(config, res["agent_disp"], res["topics"], args.role)
@@ -883,7 +897,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 moved = res.get("tasks") or []
                 ids = ", ".join("#" + str(t["id"]) for t in moved)
                 tasks_s = f"; tasks {ids} -> {res.get('tasks_to') or 'backlog'}" if moved else ""
-                print(f"left ({res.get('state', 'ok')}){tasks_s}")
+                state = res.get("state", "ok")
+                # State `retired` is a leave for a restart: the member keeps its tasks and its conversation.
+                print(f"left ({'for a restart' if state == 'retired' else state}){tasks_s}")
                 _warn_over_limit(res.get("over_limit"))
             return 0
 
@@ -1181,6 +1197,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     f"msg wait: listener pid {live.get('pid')} is live; this one takes over when it ends",
                     file=sys.stderr, flush=True,
                 ),
+                cli_pid=_own_cli_process(sid),
             )
             if rc == 0:
                 if args.json:

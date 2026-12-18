@@ -22,8 +22,8 @@ from pathlib import Path
 from typing import Any
 
 from .base import MODEL_NAME_RE
-from ..platform.process import cli_process
 from .grok import session_model as grok_session_model
+from .launch import adapter
 from .transcript import search_back
 from ..config import DasteamConfig
 from ..levels import clean_effort, fits, normalize_free
@@ -259,7 +259,7 @@ def evaluate_stop_hook(
     readable = cli in ("claude", "codex") and isinstance(transcript, str) and bool(transcript)
     # Its transcript tells the monitor when the session stops on a failure (`session_outage`).
     store.touch_turn(session_id=sid, model=model, effort=effort, transcript=transcript if readable else None,
-                     cli_pid=cli_process())
+                     cli_pid=adapter(cli).own_process())
     if readable:
         models = subagent_models(store, cli, sess["agent_disp"], sid, transcript)
         if models:

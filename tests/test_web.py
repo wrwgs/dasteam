@@ -143,7 +143,8 @@ const store = new Map();
 const localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)) };
 const card = {}, isTouch = false, memo = {};
 let ui, snap = null;
-const fresh = () => { ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set() }; };
+const fresh = () => { ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set(),
+                              openAsleep: new Set() }; };
 const term = { team: null, cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
@@ -151,7 +152,7 @@ eval([fn("el"), fn("matches"), fn("age"), line("replace"), line("setText"), fn("
       fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"),
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
-      "globalThis.renderRoster = renderRoster; globalThis.section = section;"].join("\n"));
+      "globalThis.renderRoster = renderRoster; globalThis.section = section; globalThis.rosterView = rosterView;"].join("\n"));
 const load = page.match(/^try \{ ui\.openKids = .*$/m)[0];
 const rosterLine = page.match(/^  section\("roster", .*$/m)[0];
 const managedLine = page.match(/^  const managed = term\.team .*$/m)[0];  // the managed team's members: none here

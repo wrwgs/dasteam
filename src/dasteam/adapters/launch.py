@@ -1,8 +1,9 @@
 """How each agent CLI is started in a managed member's session (`dasteam managed run`).
 
 An adapter knows its CLI's command line for a first prompt and for resuming a conversation
-(`launch_argv`), which of the ids a session row records its CLI resumes by (`resume_id`), and the
-signal that asks it to exit as when its terminal closes (`exit_signal`).
+(`launch_argv`), which of the ids a session row records its CLI resumes by (`resume_id`), the
+signal that asks it to exit as when its terminal closes (`exit_signal`), and the processes between
+it and its hooks and tool commands (`helpers`), which `cli_process` passes on its way to the CLI.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ import signal
 from dataclasses import dataclass
 from typing import Any
 
+from ..platform.process import cli_process
 from .base import SUPPORTED_CLIS
 
 # The LLM gateways the launcher of `claude`, `codex` and `agy` (dev-config's `agent-dispatch`)
@@ -36,6 +38,13 @@ class CliAdapter:
     # Whether its command is a launcher that takes the LLM gateway (`--proxy=prod|staging`) as its
     # first argument and strips it before the CLI's own (`agent-dispatch`, see `PROXIES`).
     proxy: bool = True
+    # The command names of the processes the CLI runs its hooks and tool commands in, below it and
+    # above their shells: not the CLI, though they descend from it. Ending one leaves the CLI running.
+    helpers: frozenset[str] = frozenset()
+
+    def own_process(self) -> int | None:
+        """The process of this CLI that runs this process, a hook or a tool command (`msg wait`)."""
+        return cli_process(helpers=self.helpers)
 
     def launch_argv(
         self, prompt: str | None, resume_id: str | None, *, model: str | None = None, args: list[str] | tuple[str, ...] = (),
@@ -79,7 +88,9 @@ ADAPTERS: dict[str, CliAdapter] = {
                         resume_fields=("thread_id", "session_id")),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.
     "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",)),
-    "grok": CliAdapter("grok", "grok", "--model", ("--resume",), proxy=False),
+    # Grok Build runs its hooks and tool commands in its agent host, a `node` process it starts
+    # under a `sh` supervisor: `grok` -> `sh` -> `node` -> the command's shell.
+    "grok": CliAdapter("grok", "grok", "--model", ("--resume",), proxy=False, helpers=frozenset({"node"})),
 }
 # The CLIs a managed team runs: those whose launch and resume lines have been verified.
 MANAGED_CLIS = tuple(ADAPTERS)
