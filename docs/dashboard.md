@@ -52,6 +52,7 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 # interval = 1              # seconds between pushes (at least 0.25)
 # team = "perf-sprint"      # the team a browser starts with (until it picks one)
 # theme = "system"          # light | dark | system (until a browser picks one)
+# palette = "default"       # default | solarized | nord | contrast (until a browser picks one)
 # pr_links = "graphite"     # where PR links open: github (default) | graphite, or per repository:
 # pr_links = { myrepo = "graphite" }
 # as = "Ada"                # your name for mail from the page (one no agent uses); unset: no Mail panel
@@ -61,6 +62,8 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 ```
 
 `[queue] local_name` sets what the page calls the dispatcher's host (default: its short host name).
+
+Theme and palette are independent choices: **theme** leaves day/night following the system in `system`, or forces one in `light`/`dark`, while the adjacent palette selector chooses the `default`, `solarized`, `nord` or `contrast` day/night pair. The initial values come from `[web] theme` and `[web] palette`; a browser's own choices are kept in `localStorage` as `dasteam-theme` and `dasteam-palette`, and terminals follow both choices.
 
 ## Remote access and security
 
