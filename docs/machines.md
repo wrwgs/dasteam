@@ -52,6 +52,7 @@ The dispatcher stays the single scheduler and the only writer of the store. A wo
 
 - The plan treats a worker as a host like the dispatcher's own: write locks, pools, the job cap and fair share hold across hosts; backpressure or memory pressure on one host pauses or preempts only that host's shards.
 - A worker accepts shard kinds (`--accepts`, default `task`) for jobs that run in the shared workspace, and jobs with builds only into its [host trees](#host-trees). Exclusive shards run only on the dispatcher's host.
+- The shards of a job without builds are placed one by one, each on the host where it would finish first by the work queued ahead of it there ([queue.md](queue.md#placement)), so one such job runs on several hosts at once. A job with builds runs whole on one host, since its build outputs do not reach a second one.
 - It has its own CPU and memory settings (`--target-cpu`, `--cpu-limit`, `--mem-limit`, `--mem-reserve`, `--mem-cgroup-reserve`, `--mem-kill`, `--max-starts`), probes the dispatcher's `[capabilities]`, and owns its host's queue cgroups only with `--host-cgroups`.
 - With `[queues.<q>] remote_dir` on the shared mount, both hosts read remote shard logs and `$QUEUE_OUT` directly; otherwise receipts carry the log's tail.
 - A worker silent for 30 s is stale: its shards are lost (an idempotent shard is retried, any other fails with 137), and it reaps its stale units when it reconnects.
@@ -66,7 +67,7 @@ A worker started with `--host-trees DIR` runs a job with builds whole in a per-j
 - `--tree-env NAME=VALUE` sets a variable only for runs in a host tree.
 - `--persistent-trees N` keeps up to N host trees from one job to the next ([Persistent generations](#persistent-generations)).
 - The worker removes a job's tree when the job ends.
-- A job with an exclusive shard, or a build that writes outside the workspace (a Cargo target elsewhere, an artifact cache), runs on the dispatcher's host instead. If the worker goes offline or a shard cannot use its tree (exit 69), the job moves home ([queue.md](queue.md#placement-one-host-per-job)).
+- A job with an exclusive shard, or a build that writes outside the workspace (a Cargo target elsewhere, an artifact cache), runs on the dispatcher's host instead, and so does one with a task that declares writes (its writes land in the submitter's workspace, not in a host tree). If the worker goes offline or a shard cannot use its tree (exit 69), the job moves home ([queue.md](queue.md#placement)).
 - `dasteam tree sync <workspace> <dest>` makes such a tree by hand.
 
 ### Persistent generations

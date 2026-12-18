@@ -22,13 +22,10 @@ from dasteam.queue.scheduler import (
     History,
     PlanEstimate,
     RunningShardView,
-    _HostTimeline,
     _WorkerState,
     _check_admission,
     _committed_with_charge,
     _fits_beside,
-    _mem_terms,
-    _mem_total,
     _shadow_time,
     _worker_headroom_score,
     candidate_mapped,
@@ -1006,21 +1003,6 @@ class FlagOffMatchesMain(unittest.TestCase):
                 self._main_shadow(room, held_part),
             )
 
-        timeline = _HostTimeline(
-            cpu_avail_raw=100.0 + sum(r.counted_cores for r in self.running),
-            room_gib=main_running, pending_factor=self.pf,
-        )
-        for r in self.running:
-            timeline.add(
-                r.remaining_s(self.now), r.counted_cores, r.mem_gib, r.mem_item, r.writes,
-                (r.checkout, r.mapped_gib, r.mapped_resident_gib),
-            )
-        self.assertFalse(timeline.has_split)
-        held_item = self.held.item_on(None)
-        self.assertAlmostEqual(
-            timeline.wait_s(self.held.need_cores, held_item, self.held.spec["writes"], held_part),
-            self._main_wait(main_running, held_item, held_part),
-        )
         tiny = self._candidate("tiny", 0.15, 0.25, None, 1.0, 0.2, "/trees/d", [])
         tiny_item = tiny.item_on(None)
         tiny_part = self._part(tiny)
@@ -1028,10 +1010,13 @@ class FlagOffMatchesMain(unittest.TestCase):
         full = bare + mapped_tree_charge([tiny_part])
         self.assertLess(bare, full)
         self.assertLess(full, 1.0)
-        tight = _HostTimeline(cpu_avail_raw=4.0, room_gib=(bare + full) / 2.0, pending_factor=self.pf)
-        wide = _HostTimeline(cpu_avail_raw=4.0, room_gib=full + 0.01, pending_factor=self.pf)
-        self.assertFalse(tight.admits_when_empty(tiny_item, tiny_part))
-        self.assertTrue(wide.admits_when_empty(tiny_item, tiny_part))
+        def empty_host(room: float) -> _WorkerState:
+            return _WorkerState(
+                name=None, accepts=frozenset(), accepts_any=True, allow_exclusive=True, is_local=True,
+                cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=room,
+                active_mem_items=[], running=[], running_count=0, backpressure=None, max_starts=4)
+        self.assertFalse(empty_host((bare + full) / 2.0).admits_when_empty(tiny, self.cfg))
+        self.assertTrue(empty_host(full + 0.01).admits_when_empty(tiny, self.cfg))
 
         ws = _WorkerState(
             name=None, accepts=frozenset(), accepts_any=True, allow_exclusive=True, is_local=True,
@@ -1069,47 +1054,6 @@ class FlagOffMatchesMain(unittest.TestCase):
             cpu += r.counted_cores
             room_left += r.mem_gib
         return t
-
-    def _main_wait(self, room: float, mem_item: tuple, mapped) -> float:
-        pf = self.pf
-        order = sorted(self.running, key=lambda r: r.remaining_s(self.now))
-        rows = []
-        lin = typ = tsq = 0.0
-        for r in order:
-            terms = _mem_terms(r.mem_item, pf)
-            rows.append((r.remaining_s(self.now), r.counted_cores, r.mem_gib, terms, r.writes,
-                         (r.checkout, r.mapped_gib, r.mapped_resident_gib)))
-            lin += terms[0]
-            typ += terms[1]
-            tsq += terms[2]
-        extra_terms = _mem_terms(mem_item, pf)
-        lin += extra_terms[0]
-        typ += extra_terms[1]
-        tsq += extra_terms[2]
-        extra = mapped if mapped is not None else (None, None, 0.0)
-        writes = self.held.spec["writes"]
-        last_write = -1
-        for i, row in enumerate(rows):
-            if row[4] and write_sets_overlap(row[4], writes):
-                last_write = i
-        cpu, room_left, t = 100.0, room, 0.0
-        for i, (end_s, cores, mem, terms, _, _) in enumerate(rows):
-            charge = mapped_tree_charge([* (row[5] for row in rows[i:]), extra])
-            if i > last_write and self.held.need_cores <= cpu and _mem_total(lin, typ, tsq) + charge <= room_left:
-                return t
-            t = end_s
-            cpu += cores
-            room_left += mem
-            lin -= terms[0]
-            typ -= terms[1]
-            tsq -= terms[2]
-        charge = mapped_tree_charge([extra])
-        held = sum(r.mem_gib for r in self.running)
-        empty_room = room + held
-        admits = empty_room >= 1.0 or _mem_total(*_mem_terms(mem_item, pf)) + charge <= empty_room
-        if self.held.need_cores <= cpu and _mem_total(lin, typ, tsq) + charge <= room_left or admits:
-            return t
-        return math.inf
 
 
 if __name__ == "__main__":

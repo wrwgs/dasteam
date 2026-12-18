@@ -22,6 +22,7 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "pace": ("⋯", "start pacing"),
     "approval": ("?", "architect approval"),
     "preempted": ("↯", "preempted"),
+    "host-build": ("⚒", "its builds run on its host"),
 }
 POOL = ("⊘", "pool")  # pool:<name>, pool:exclusive
 # needs:<names> (no online host has them), needs-all:<names> (no online host has them all):

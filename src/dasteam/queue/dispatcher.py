@@ -1261,6 +1261,9 @@ class Dispatcher:
                                "private_shadow": self._private_shadow_event(history, cand, bound_gib)}
         if cand.spec.get("key_workload") and cand.spec.get("kind") == "build":
             out["kind"] = "build"
+        if cand.placed is not None:  # the plan's choice of its host (`scheduler.plan`, placement)
+            out["placed"] = {**cand.placed, "host": self._host_label(cand.placed["host"]),
+                             "finish_s": {self._host_label(h): v for h, v in cand.placed["finish_s"].items()}}
         if shadow is not None:
             out["shadow"] = shadow
         return out
@@ -1602,8 +1605,10 @@ class Dispatcher:
             cancel_shards = set(job.get("cancel_shards") or [])
             shard_updates: list[dict[str, Any]] = []
             moved_home = False
-            # A job placed on a worker that is gone runs on here (`_move_home`)
+            # A job with builds placed on a worker that is gone runs on here (`_move_home`); a job
+            # without builds is placed per shard (a binding of one from before is not followed).
             if (job.get("host") not in (None, LOCAL_HOST) and job["host"] not in online_workers
+                    and not no_build_job(job["manifest"]["shards"])
                     and not cancel_all and job["state"] in ("queued", "running")):
                 shard_updates.extend(self._move_home(job, "worker offline", now))
                 moved_home = True
@@ -2857,6 +2862,7 @@ class Dispatcher:
             queue_mem_room_gib=queue_mem_room,
             workers=worker_views,
             estimate=estimate,
+            host_builds=None,  # build outputs do not reach a second host: a job with builds is one unit
         )
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
