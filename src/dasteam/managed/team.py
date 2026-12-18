@@ -33,12 +33,13 @@ from .tmux import SOCKET, Tmux
 MANAGED_ENV = "DASTEAM_MANAGED"
 HOST_NAME_ENV = "DASTEAM_HOST_NAME"  # what a host is called (a container's name), else its host name
 # The placeholders of the prompt templates (first, resume, reset). `level` and `free` are the
-# member's as its last session of its CLI recorded them (`Managed.prompt_values`).
-PLACEHOLDERS = ("name", "role", "team", "host", "cwd", "level", "free")
+# member's as its last session of its CLI recorded them, `listener` the command that arms a
+# listener in the member's CLI (`Managed.prompt_values`).
+PLACEHOLDERS = ("name", "role", "team", "host", "cwd", "level", "free", "listener")
 NOT_RECORDED = "not recorded"
 DEFAULT_PROMPT = ("Join {team} as {name} with role {role} (`msg join --as {name} --topic {team} --role {role}`) "
                   "and follow the team skill.")
-DEFAULT_RESUME_TEMPLATE = "Your session was restarted: re-arm your listener with msg wait and continue."
+DEFAULT_RESUME_TEMPLATE = "Your session was restarted: re-arm your listener ({listener}) and continue."
 # The lifecycle controls of a member (`dasteam managed`, the bridge, the dashboard's terminal cards).
 CONTROLS = ("start", "stop", "restart", "reset")
 DEFAULT_RESET_TEMPLATE = (
@@ -91,7 +92,7 @@ def descends_from(pid: int, ancestor: int, *, depth: int = 8) -> bool:
 
 def fill_prompt(template: str, values: Mapping[str, str]) -> str:
     """`template` with its placeholders (PLACEHOLDERS: `{name}`, `{role}`, `{team}`, `{host}`,
-    `{cwd}`, `{level}`, `{free}`) filled in; other braces stay as they are, so a template may quote
+    `{cwd}`, `{level}`, `{free}`, `{listener}`) filled in; other braces stay as they are, so a template may quote
     code."""
     return re.sub(r"\{(" + "|".join(PLACEHOLDERS) + r")\}", lambda m: str(values[m.group(1)]), template)
 
@@ -234,7 +235,9 @@ class Managed:
         return {"name": member["name"], "role": member["role"], "team": team["topic"], "host": team["host"],
                 "cwd": member["cwd"], "level": level_name(level) if level is not None else NOT_RECORDED,
                 "free": format_free(load_free(last["free_levels"])) if last.get("free_levels") is not None
-                else NOT_RECORDED}
+                else NOT_RECORDED,
+                "listener": adapter(member["cli"]).listener_for(member["name"], team["topic"],
+                                                                manager=member["role"] == "manager")}
 
     def render_prompt(self, template: str, team: dict[str, Any], member: dict[str, Any]) -> str:
         return fill_prompt(template, self.prompt_values(team, member))

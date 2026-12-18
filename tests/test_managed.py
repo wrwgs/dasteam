@@ -28,7 +28,7 @@ from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.cli import run_cli
 from dasteam.config import load_config
-from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, MANAGED_ENV, Managed, fill_prompt, join_refusal,
+from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MANAGED_ENV, Managed, fill_prompt, join_refusal,
                                   pid_alive, state_name)
 from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
@@ -43,7 +43,11 @@ from dasteam.store.client import RemoteStore
 from dasteam.util import EX_USAGE, Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
 
-RESUME_PROMPT = "Your session was restarted: re-arm your listener with msg wait and continue."
+RESUME_PROMPT = ('Your session was restarted: re-arm your listener (background `msg wait --status "..." --free L6=1`) '
+                 "and continue.")
+# Codex arms its listener with `dasteam watch`, not `msg wait` (the team skill's table).
+CODEX_RESUME_PROMPT = ("Your session was restarted: re-arm your listener (background `dasteam watch --cli codex --as "
+                       'Hermes --topic alpha`; when it wakes you, run `msg check --status "..." --free L6=1`) and continue.')
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TMUX = shutil.which("tmux") is not None
@@ -218,6 +222,20 @@ class TestPromptAndLaunch(unittest.TestCase):
         self.assertEqual(fill_prompt("{name}@{host} in {team} {cwd} as {role} at {level}, {free}; {other} {\"a\": 1}", values),
                          "Hermes@h1 in alpha /w as developer at L6, L5=1; {other} {\"a\": 1}")
         self.assertIn("msg join --as Hermes --topic alpha --role developer", fill_prompt(DEFAULT_PROMPT, values))
+
+    def test_each_cli_arms_its_listener_as_the_team_skill_gives_it(self) -> None:
+        # A resume prompt names the listener of the member's CLI: Codex has `dasteam watch`, not `msg wait`.
+        listener = lambda cli, manager=False: adapter(cli).listener_for("Cedar", "perf", manager=manager)
+        self.assertEqual(listener("claude"), 'background `msg wait --status "..." --free L6=1`')
+        self.assertEqual(listener("claude", True), 'background `msg wait --status "..." --free L6=1 --manager`')
+        self.assertEqual(listener("agy"), listener("claude"))
+        self.assertEqual(listener("codex", True),
+                         'background `dasteam watch --cli codex --as Cedar --topic perf --manager`; '
+                         'when it wakes you, run `msg check --status "..." --free L6=1`')
+        self.assertEqual(listener("grok"), '`msg wait --status "..." --free L6=1` as a Shell background task with '
+                                           '`block_until_ms` 0')
+        self.assertEqual(fill_prompt(DEFAULT_RESUME_TEMPLATE, {"listener": "L"}),
+                         "Your session was restarted: re-arm your listener (L) and continue.")
 
     def test_launch_argv(self) -> None:
         claude, codex = adapter("claude"), adapter("codex")
@@ -731,7 +749,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(asked, ["THREAD"] * 3)  # waited for idle
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(self.next_argv(), ["resume", "THREAD", RESUME_PROMPT])  # the pane resumes the thread
+        self.assertEqual(self.next_argv(), ["resume", "THREAD", CODEX_RESUME_PROMPT])  # the pane resumes the thread
         self.assertIn("close its old terminal", " ".join(said))
         self.assertNotIn("ending its running CLI", " ".join(said))
 
@@ -746,7 +764,7 @@ class TestLifecycle(unittest.TestCase):
         self.assertTrue(m["moved"])
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
-        self.assertEqual(self.next_argv(), ["resume", "THREAD", RESUME_PROMPT])
+        self.assertEqual(self.next_argv(), ["resume", "THREAD", CODEX_RESUME_PROMPT])
         self.assertIn("close its old terminal", " ".join(said))
 
     def test_attaching_gives_up_when_the_thread_does_not_come_idle(self) -> None:
