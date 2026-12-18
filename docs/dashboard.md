@@ -63,7 +63,7 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 
 `[queue] local_name` sets what the page calls the dispatcher's host (default: its short host name).
 
-Theme and palette are independent choices: **theme** leaves day/night following the system in `system`, or forces one in `light`/`dark`, while the adjacent palette selector chooses the `default`, `solarized`, `nord` or `contrast` day/night pair. The initial values come from `[web] theme` and `[web] palette`; a browser's own choices are kept in `localStorage` as `dasteam-theme` and `dasteam-palette`, and terminals follow both choices.
+Theme and palette are independent choices: **theme** leaves day/night following the system in `system`, or forces one in `light`/`dark`, while the adjacent palette selector chooses the `default`, `solarized`, `nord` or `contrast` day/night pair. The initial values come from `[web] theme` and `[web] palette`; a browser's own choices are kept in `localStorage` as `dasteam-theme` and `dasteam-palette`, and terminals follow both choices. A terminal's background (`--term`) is set apart from the cards: darker than the card by night, brighter by day (a palette whose card is already black or white keeps it).
 
 ## Remote access and security
 

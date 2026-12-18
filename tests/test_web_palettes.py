@@ -27,12 +27,14 @@ def palettes() -> dict[str, dict[str, dict[str, str]]]:
 
 def contrast_ratio(one: str, two: str) -> float:
     """WCAG 2 relative-luminance contrast for two six-digit sRGB colours."""
-    def luminance(colour: str) -> float:
-        channels = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
-        linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in channels]
-        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
     light, dark = sorted((luminance(one), luminance(two)), reverse=True)
     return (light + 0.05) / (dark + 0.05)
+
+
+def luminance(colour: str) -> float:
+    channels = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+    linear = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in channels]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
 
 
 def contrast_cases() -> Iterator[tuple[str, str, float, float, float, float]]:
@@ -58,6 +60,23 @@ class TestWebPalettes(unittest.TestCase):
                 self.assertGreaterEqual(text_panel, floor)
                 self.assertGreaterEqual(muted_panel, floor)
                 self.assertGreaterEqual(accent_panel, 3.0)
+
+    def test_a_terminal_is_darker_by_night_and_brighter_by_day_than_its_panel(self) -> None:
+        """`--term` is the terminal's background: beyond `--panel` toward black at night and toward white
+        by day, where the panel is not already black or white; its text keeps the palette's contrast."""
+        for name, modes in palettes().items():
+            for mode, colours in modes.items():
+                with self.subTest(palette=name, mode=mode):
+                    term, panel = luminance(colours["--term"]), luminance(colours["--panel"])
+                    extreme = (mode == "night" and panel < 0.001) or (mode == "day" and panel > 0.999)
+                    if extreme:
+                        self.assertEqual(colours["--term"], colours["--panel"])
+                    elif mode == "night":
+                        self.assertLess(term, panel)
+                    else:
+                        self.assertGreater(term, panel)
+                    floor = 7.0 if name == "contrast" else 4.5
+                    self.assertGreaterEqual(contrast_ratio(colours["--text"], colours["--term"]), floor)
 
 
 if __name__ == "__main__":
