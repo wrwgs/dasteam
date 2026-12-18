@@ -280,15 +280,20 @@ assert.deepEqual(L.layoutPhone(["queue", "term:t/a"]), ["term:t/a", "queue"]);
 
     def test_apply_moves_only_changed_cards(self) -> None:
         subprocess.run(["node", "-e", DOM + r"""
-eval(["CARD_MIN", "cardMin"].map(n => pick(new RegExp("^const " + n + " = .*$", "m"))).join("\n") + "\n"
+eval(["CARD_MIN", "cardMin", "cardFills"].map(n => pick(new RegExp("^const " + n + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout", "layoutCardMinHeight"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
-     + "\nglobalThis.apply = applyLayout;");
+     + "\nglobalThis.apply = applyLayout; globalThis.cardFills = cardFills;");
 // The lowest a card is dragged to: the table's minimum, or less when its content is shorter; the
 // card's own height is put back.
 const fakeCard = natural => ({ style: { height: "300px" }, getBoundingClientRect() { return { height: this.style.height ? parseFloat(this.style.height) : natural }; } });
 const short = fakeCard(70.4), tall = fakeCard(500);
 assert.deepEqual([layoutCardMinHeight(short, "prs"), short.style.height], [71, "300px"]);
 assert.deepEqual([layoutCardMinHeight(tall, "prs"), tall.style.height], [120, "300px"]);
+// A card whose body fills its height (terminal, file view) measures tiny when sized: its table
+// minimum stays.
+const filled = fakeCard(30);
+assert.deepEqual(["term:t/ada", "file"].map(id => layoutCardMinHeight(filled, id)), [240, 240]);
+assert.deepEqual(["term:t/ada", "file", "prs", "queue"].map(id => cardFills(id)), [true, true, false, false]);
 const plan = (...cs) => ({ phone: false, cols: cs.map(([id, width, cards]) => ({ id, width, cards: cards.map(c => typeof c === "string" ? { id: c, h: null } : c) })) });
 const shape = () => main.children.map(w => [w._col, w._box.children.map(s => s.id)]);
 moved.length = 0;

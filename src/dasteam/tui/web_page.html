@@ -910,6 +910,8 @@ function applySettings(cfg) {
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
 const CARD_MIN = { queue: [520, 200], team: [340, 160], messages: [340, 200], tasks: [340, 160], alerts: [340, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
+// A card whose body fills its height (a terminal, a file view) has no content height of its own.
+const cardFills = id => String(id).startsWith("term:") || id === "file";
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The default arrangement's columns (owner, 12-17); no terminal card is open.
 const LAYOUT_DEFAULT = [["team", "queue", "prs"], ["messages", "tasks", "alerts"]];
@@ -2819,8 +2821,10 @@ function layoutColumnResize(ev) {
 }
 // The lowest a card can be dragged to: its table minimum, or its content's own height when that is
 // less (a short list is not held open with empty space below it). The content's height is the
-// card's with no height of its own, read before the drag sets one.
+// card's with no height of its own, read before the drag sets one. A card whose body fills its
+// height has none: its table minimum stays.
 function layoutCardMinHeight(sec, id) {
+  if (cardFills(id)) return cardMin(id)[1];
   const own = sec.style.height;
   sec.style.height = "";
   const natural = Math.ceil(sec.getBoundingClientRect().height);
