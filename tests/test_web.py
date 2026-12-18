@@ -459,15 +459,24 @@ assert.equal(byId.modelbody.children.length, 0);
         self.assertEqual(ui_settings({"as": "Wolf.web"})[0]["as"], None)  # not a sub-agent's name
         self.assertEqual(ui_settings({"as": "no spaces"})[0]["as"], None)
 
+    def test_palette_settings(self) -> None:
+        from dasteam.tui.web import ui_settings
+        for name in ("default", "solarized", "nord", "contrast"):
+            ui, errors = ui_settings({"palette": name.upper()})
+            self.assertEqual((ui["palette"], errors), (name, []))
+        ui, errors = ui_settings({"palette": "sepia"})
+        self.assertEqual(ui["palette"], "default")
+        self.assertEqual(errors, ["[web] palette: one of default, solarized, nord, contrast; using 'default'"])
+
     def test_settings_reach_the_page_and_reload(self) -> None:
         self.dash.next_payload(0, 5.0)
         self.assertEqual(json.loads(self.get("/api/snapshot")[1])["ui"]["pr_links"], "github")
-        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\npr_links = "graphite"\ntheme = "dark"\n', encoding="utf-8")
+        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\npr_links = "graphite"\ntheme = "dark"\npalette = "nord"\n', encoding="utf-8")
         os.utime(self.home / "config.toml", (time.time() + 5, time.time() + 5))
         version, _ = self.dash.next_payload(self.dash.version, 5.0)
         version, _ = self.dash.next_payload(version, 5.0)
         ui = json.loads(self.get("/api/snapshot")[1])["ui"]
-        self.assertEqual((ui["pr_links"], ui["theme"], ui["errors"]), ("graphite", "dark", []))
+        self.assertEqual((ui["pr_links"], ui["theme"], ui["palette"], ui["errors"]), ("graphite", "dark", "nord", []))
         self.assertNotIn("list_max", ui)  # no cut: Messages, Tasks and Alerts scroll in their cards
 
     def test_listen_spec(self) -> None:

@@ -413,31 +413,50 @@ const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 let scheme = "light";
-const vars = { light: { "--panel": "#ffffff", "--text": "#1d2330" }, dark: { "--panel": "#171b23", "--text": "#e3e7ef" } };
-const document = { documentElement: {} };
-const getComputedStyle = () => ({ colorScheme: scheme, getPropertyValue: n => " " + vars[scheme][n] });
+const vars = { light: { "--bg": "#f6f7f9", "--panel": "#ffffff", "--text": "#1d2330" },
+               dark: { "--bg": "#0f1218", "--panel": "#171b23", "--text": "#e3e7ef" } };
+const metas = [{ content: "" }, { content: "" }];
+const document = { documentElement: { dataset: { theme: "light", palette: "default" } },
+                   querySelectorAll: q => { assert.equal(q, 'meta[name="theme-color"]'); return metas; } };
+const getComputedStyle = () => ({ getPropertyValue: n => " " + vars[scheme][n] });
 const observed = [], media = [];
 function MutationObserver(f) { this.observe = (node, opts) => observed.push([f, opts]); }
-const matchMedia = q => ({ addEventListener: (ev, f) => media.push([q, ev, f]) });
+const matchMedia = q => ({ matches: scheme === "dark", addEventListener: (ev, f) => media.push([q, ev, f]) });
 const term = { cards: new Map() };
-eval(pick(/^const TERM_LIGHT_ANSI = \{.*?^\};/ms) + pick(/^function termTheme\(\) \{.*?^\}/ms)
-     + pick(/^function termRetheme\(\) \{.*?^\}/ms) + pick(/^new MutationObserver\(termRetheme\).*$/m)
-     + pick(/^matchMedia\("\(prefers-color-scheme: dark\)"\).*$/m));
-// Light: the page's panel and text, darker ANSI colours.
-let t = termTheme();
-assert.equal(t.background, "#ffffff"); assert.equal(t.foreground, "#1d2330"); assert.equal(t.brightWhite, "#1d2330");
-// Dark: the page's colours and xterm's own ANSI palette.
-scheme = "dark"; t = termTheme();
-assert.equal(t.background, "#171b23"); assert.equal(t.foreground, "#e3e7ef"); assert.equal(t.brightWhite, undefined);
-// An open terminal follows a change of the page's theme or the system's; a closed card has none.
+eval(pick(/^const PALETTE_NAMES = .*$/m).replace("const", "var") + pick(/^const TERM_PALETTES = \{.*?^\};/ms).replace("const", "var")
+     + pick(/^function termTheme\(\) \{.*?^\}/ms) + pick(/^function termRetheme\(\) \{.*?^\}/ms)
+     + pick(/^function updateThemeColor\(\) \{.*?^\}/ms) + pick(/^function appearanceChanged\(\) .*$/m)
+     + pick(/^new MutationObserver\(appearanceChanged\).*?\n[^\n]*$/ms) + pick(/^matchMedia\("\(prefers-color-scheme: dark\)"\).*$/m)
+     + pick(/^updateThemeColor\(\);$/m));
+// Every palette supplies all sixteen ANSI colours and a selection colour in both modes.
+assert.deepEqual(PALETTE_NAMES, ["default", "solarized", "nord", "contrast"]);
+for (const palette of PALETTE_NAMES) for (const mode of ["day", "night"]) {
+  scheme = mode === "day" ? "light" : "dark";
+  Object.assign(document.documentElement.dataset, { theme: scheme, palette });
+  const t = termTheme(), expected = TERM_PALETTES[palette][mode];
+  assert.equal(Object.keys(expected).length, 17);
+  for (const [name, colour] of Object.entries(expected)) assert.equal(t[name], colour, `${palette} ${mode} ${name}`);
+}
+assert.equal(TERM_PALETTES.solarized.day.blue, "#268bd2");
+assert.equal(TERM_PALETTES.nord.night.black, "#3b4252");
+assert.equal(TERM_PALETTES.contrast.day.blue, "#0000cc");
+assert.deepEqual(metas.map(m => m.content), ["#f6f7f9", "#f6f7f9"]);
+// An open terminal follows a palette or theme change; a closed card has no terminal to retheme.
 const open = { xt: { options: {} } }, closed = { xt: null };
 term.cards.set("a", open); term.cards.set("b", closed);
-assert.deepEqual(observed[0][1], { attributes: true, attributeFilter: ["data-theme"] });
-scheme = "light"; observed[0][0]();
-assert.equal(open.xt.options.theme.background, "#ffffff");
+assert.deepEqual(observed[0][1], { attributes: true, attributeFilter: ["data-theme", "data-palette"] });
+observed[0][0]();
+assert.equal(open.xt.options.theme.blue, "#66a3ff");
+assert.equal(metas[0].content, "#0f1218");
+// With no forced theme, both the terminal and the browser chrome follow the system.
+document.documentElement.dataset.theme = "";
+Object.assign(document.documentElement.dataset, { palette: "nord" });
+scheme = "light";
+assert.equal(termTheme().selectionBackground, "#d8dee9");
 assert.equal(media[0][1], "change");
 scheme = "dark"; media[0][2]();
-assert.equal(open.xt.options.theme.background, "#171b23");
+assert.equal(open.xt.options.theme.selectionBackground, "#434c5e");
+assert.equal(metas[0].content, "#0f1218");
 """, str(PAGE)], check=True)
 
     def test_file_paths_in_the_output_are_links(self) -> None:
