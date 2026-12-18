@@ -448,9 +448,9 @@ assert.equal(byId.modelbody.children.length, 0);
     def test_ui_settings(self) -> None:
         from dasteam.tui.web import DEFAULT_UI, ui_settings
         self.assertEqual(ui_settings({}), (DEFAULT_UI, []))
-        ui, errors = ui_settings({"list_max": 5, "team": "Perf", "pr_links": {"verex": "graphite"}, "theme": "dark",
+        ui, errors = ui_settings({"team": "Perf", "pr_links": {"verex": "graphite"}, "theme": "dark",
                                   "layout": {"top": ["queue", "bogus"], "right": ["team", "queue"], "middle": []}})
-        self.assertEqual((ui["list_max"], ui["team"], ui["pr_links"], ui["theme"]), (5, "perf", {"verex": "graphite"}, "dark"))
+        self.assertEqual((ui["team"], ui["pr_links"], ui["theme"]), ("perf", {"verex": "graphite"}, "dark"))
         self.assertEqual(ui["layout"], {"top": ["queue"], "right": ["team"]})  # unknown and repeated sections dropped
         self.assertEqual(len(errors), 2)  # the unknown section and area
         ui, errors = ui_settings({"pr_links": "gitlab", "interval": "x"})
@@ -462,12 +462,13 @@ assert.equal(byId.modelbody.children.length, 0);
     def test_settings_reach_the_page_and_reload(self) -> None:
         self.dash.next_payload(0, 5.0)
         self.assertEqual(json.loads(self.get("/api/snapshot")[1])["ui"]["pr_links"], "github")
-        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\npr_links = "graphite"\nlist_max = 3\n', encoding="utf-8")
+        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\npr_links = "graphite"\ntheme = "dark"\n', encoding="utf-8")
         os.utime(self.home / "config.toml", (time.time() + 5, time.time() + 5))
         version, _ = self.dash.next_payload(self.dash.version, 5.0)
         version, _ = self.dash.next_payload(version, 5.0)
         ui = json.loads(self.get("/api/snapshot")[1])["ui"]
-        self.assertEqual((ui["pr_links"], ui["list_max"], ui["errors"]), ("graphite", 3, []))
+        self.assertEqual((ui["pr_links"], ui["theme"], ui["errors"]), ("graphite", "dark", []))
+        self.assertNotIn("list_max", ui)  # no cut: Messages, Tasks and Alerts scroll in their cards
 
     def test_listen_spec(self) -> None:
         self.assertEqual(parse_listen("8765"), ("127.0.0.1", 8765))

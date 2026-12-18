@@ -74,32 +74,32 @@ input.search { border: 1px solid var(--line); background: var(--panel); color: v
 button.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
   padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 
-/* The columns (docs/layout.md): `applyLayout` sets their count, their sections and their widths
-   (`flex`); a grip at a column's right edge resizes it, a section's header moves the section. */
-main { display: flex; gap: 14px; padding: 14px 16px 24px; }
-.lcol { position: relative; min-width: 0; }
-.col { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+/* The cards in the user's columns (docs/layout.md): `applyLayout` sets each column's width and each
+   card's height; a grip at a column's right edge sizes the column, one at a card's bottom edge the
+   card, and a card's header moves it. The page scrolls when the columns or a column's cards do not
+   fit the window; a card's body scrolls inside it, under its header. */
+main { display: flex; align-items: flex-start; gap: 14px; padding: 14px 16px 24px; width: max-content; min-width: 100%; }
+.lcol { position: relative; flex: none; }
+.col { display: flex; flex-direction: column; gap: 14px; }
+.colempty { display: flex; align-items: center; justify-content: center; min-height: 120px; border: 2px dashed var(--line);
+  border-radius: 8px; color: var(--faint); font-size: 12px; }
+.colempty[hidden] { display: none; }
+main section { display: flex; flex-direction: column; overflow: hidden; position: relative; max-height: 100vh; }
+main section.sized { max-height: none; }
+section > h2 { flex: none; }
+.cbody { flex: 1 1 auto; min-height: 0; overflow: auto; }
 section.none { display: none; }
 .colgrip { position: absolute; z-index: 1; top: 0; bottom: 0; right: -11px; width: 8px; border-radius: 4px; cursor: col-resize; touch-action: none; }
-.colgrip:hover, .colgrip.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
+.hgrip { position: absolute; z-index: 1; left: 0; right: 0; bottom: 0; height: 6px; cursor: row-resize; touch-action: none; }
+.colgrip:hover, .colgrip.on, .hgrip:hover, .hgrip.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 .colgrip[hidden] { display: none; }
 main section > h2 { cursor: grab; }
-main section.dragsrc, main .mcol > li.dragsrc { opacity: .45; }
+main section.dragsrc { opacity: .45; }
 body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
 #layoutline { position: fixed; z-index: 5; height: 4px; border-radius: 2px; background: var(--accent); pointer-events: none; }
 #layoutline[hidden] { display: none; }
-#layoutline.no { background: var(--red); }
-#layoutline span { position: absolute; left: 0; top: 7px; padding: 1px 6px; border-radius: 4px; font-size: 11px; white-space: nowrap;
-  background: var(--panel); border: 1px solid var(--line); color: var(--text); }
-#layoutline span:empty { display: none; }
-#layoutline.no span { color: var(--red); border-color: var(--red); }
-/* While a section is dragged and one more column fits: the zone at the right edge that adds it. */
-#layoutnew { position: fixed; z-index: 5; bottom: 12px; display: flex; align-items: center; justify-content: center; pointer-events: none;
-  border: 2px dashed var(--accent); border-radius: 8px; background: color-mix(in srgb, var(--accent) 8%, transparent); }
-#layoutnew[hidden] { display: none; }
-#layoutnew.on { background: color-mix(in srgb, var(--accent) 30%, transparent); }
-#layoutnew span { writing-mode: vertical-rl; font-size: 11px; color: var(--muted); }
-#layoutnew.on span { color: var(--text); }
+button.colbtn { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
+  padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
 section > h2 { margin: 0; padding: 8px 12px; font-size: 12px; font-weight: 650; text-transform: uppercase;
   letter-spacing: .6px; color: var(--muted); border-bottom: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
@@ -189,8 +189,6 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .kids > li::after { content: ""; position: absolute; left: 0; top: 12px; bottom: 0; border-left: 1px solid var(--branch); }
 .kids > li:last-child::after { display: none; }
 .member { padding: 2px 0 3px; }
-/* The Team section's member columns while it spans page columns (renderRoster). */
-.mcols { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); column-gap: 14px; align-items: start; }
 .member .line { display: flex; align-items: center; gap: 6px; min-height: 20px; }
 .member .rolename { font-size: 11px; color: var(--faint); }
 .member .cli { font-family: var(--mono); font-size: 11px; color: var(--faint); }
@@ -232,7 +230,6 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .msg pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); font-size: 12px; margin: 6px 0 2px;
   padding: 8px; background: var(--hover); border-radius: 6px; max-height: 480px; overflow: auto; }
 .msg.urgent .who::before { content: "!"; color: var(--red); margin-right: 3px; }
-.more { padding: 4px 12px 6px; font-size: 11.5px; }
 .err { color: var(--red); padding: 0 16px; font-size: 12px; }
 /* The hover card: an entry's details, next to it. */
 #card { position: fixed; z-index: 5; display: none; max-width: min(520px, calc(100vw - 32px)); max-height: 60vh; overflow: auto;
@@ -463,10 +460,10 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup="addmember"] #addcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
     max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
   #addcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
-  body[data-side="file"] #filecard { left: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto; border-left: 0;
-    border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); }
-  #fileresize { display: none; }
-  #filecard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
+  /* The file card is a bottom sheet. */
+  #sec-file { position: fixed; z-index: 4; left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
+    border-radius: 16px 16px 0 0; border-bottom: 0; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); }
+  #sec-file .x { font-size: 24px; min-width: 36px; min-height: 36px; }
   #modelcard h3 { font-size: 12.5px; }
   .mwin button { font-size: 14.5px; padding: 6px 14px; }
   .mlink, #modelcard .mctl { font-size: 14px; }
@@ -523,12 +520,16 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .mobpill.alert { border-color: color-mix(in srgb, var(--red) 45%, var(--line)); color: var(--red); background: color-mix(in srgb, var(--red) 8%, var(--panel)); }
   .mobpill.alert .pilln { background: var(--red); color: #fff; font-weight: 650; }
 
-  /* Mobile main screen: show only the Team roster; every other section opens as a bottom sheet on tap. */
+  /* Mobile main screen: one column in the page's flow, at the cards' natural heights: the Team
+     roster and the open terminal cards under it, full width; every other card opens as a bottom
+     sheet on tap. */
   .layout { display: flex; flex-direction: column; gap: 12px;
     padding: 10px max(10px, env(safe-area-inset-right, 0px)) calc(28px + env(safe-area-inset-bottom, 0px)) max(10px, env(safe-area-inset-left, 0px)); }
   .layout > main, main > .lcol, .lcol > .col { display: contents; }
-  .colgrip, #layoutreset, #layoutline, #layoutnew { display: none; }
+  .colgrip, .hgrip, .colempty, #layoutreset, #layoutline, .colbtn { display: none; }
   main section > h2 { cursor: auto; }
+  main section, main section.sized { max-height: none; height: auto !important; overflow: visible; }
+  main .cbody { overflow: visible; }
 
   section { border-radius: 12px; }
   section > h2 { font-size: 13.5px; padding: 12px 14px; gap: 4px 10px; align-items: center; }
@@ -551,7 +552,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #sec-queue > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2 { flex: 0 0 auto; }
   #sec-queue > h2 .extra { margin-left: 0; }
   #sec-queue .workersbar { flex: 0 0 auto; padding: 10px 14px; gap: 8px; }
-  #sec-queue > .body, #sec-prs > #prs, #sec-tasks > #tasks, #sec-messages > #messages, #sec-alerts > #alerts {
+  :is(#sec-queue, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-file) > .cbody {
     flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
   .wchip { font-size: 13.5px; padding: 5px 9px; line-height: 1.35; white-space: normal; }
   .wtag { font-size: 12.5px; padding: 1px 6px; margin-left: 6px; }
@@ -630,7 +631,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .msg .md { font-size: 15.5px; line-height: 1.5; padding: 10px 12px; margin-top: 8px; }
   .md pre, .msg pre { font-size: 13px; }
   .md table { font-size: 13.5px; }
-  .more { padding: 10px 14px; font-size: 14.5px; }
 
   /* Mail full-screen panel & tap cards. */
   #mail { top: 0; right: 0; left: 0; bottom: 0; width: 100%; height: 100dvh; border-radius: 0; border: 0;
@@ -668,7 +668,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   #jobmenu button { padding: 10px 14px; }
   #jobmenu .jmacts button { padding: 10px 16px; }
 }
-/* Terminals of a managed team (docs/managed.md): in the Team section, a row per member; an open row holds a terminal. */
+/* Terminals of a managed team (docs/managed.md): the Team header's Add member; each member's terminal card (below). */
 .taddbtn { margin-left: auto; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   font: inherit; font-size: 12px; font-weight: 500; padding: 2px 8px; cursor: pointer; }
 .taddbtn:hover, .taddbtn.on { border-color: var(--accent); }
@@ -681,24 +681,16 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 #addcard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 #addcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
 #addcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
-/* A file a terminal names (a path in its output or a file:// link): read-only, at its line, in a
-   panel at the right. It is the last column (docs/layout.md): the page narrows beside it
-   (`body.filecol`), so a terminal stays usable.
-   Its left edge drags to resize it (`--side-w`, kept per browser). */
-#filecard { display: none; position: fixed; z-index: 4; top: 0; right: 0; bottom: 0; width: var(--side-w, clamp(480px, 46vw, 900px));
-  flex-direction: column; background: var(--panel); border-left: 1px solid var(--line); box-shadow: -6px 0 24px rgb(0 0 0 / .12); outline: none; }
-body[data-side="file"] #filecard { display: flex; }
-body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
-#fileresize { position: absolute; left: -4px; top: 0; bottom: 0; width: 8px; cursor: col-resize; touch-action: none; }
-#fileresize:hover, #fileresize.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
-#filecard .mchead { display: flex; align-items: center; gap: 8px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
-#filecard .mchead h2 { margin: 0; font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
-#filecard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
-#filecard .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
+/* A file a terminal names (a path in its output or a file:// link): read-only, at its line, in the
+   file card, placed and sized like the other cards (docs/layout.md). */
+#sec-file { outline: none; }
+#sec-file > h2, .tcard > h2 { text-transform: none; letter-spacing: 0; align-items: center; color: var(--text); }
+#filepath { font-size: 13px; font-weight: 600; font-family: var(--mono); overflow-wrap: anywhere; }
+:is(#sec-file, .tcard) .x { border: 0; background: none; color: var(--muted); font: inherit; font-size: 18px; line-height: 1; cursor: pointer; padding: 0 4px; }
+#sec-file .fbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; font: inherit;
   font-size: 12px; padding: 2px 8px; cursor: pointer; white-space: nowrap; }
-#filecard .fbtn:hover { border-color: var(--accent); }
-#filecard #fileinfo { margin-right: auto; }
-#filecard .x { margin-left: 0; }
+#sec-file .fbtn:hover { border-color: var(--accent); }
+#sec-file #fileinfo { margin-right: auto; font-weight: 400; }
 #filepath a { color: var(--accent); text-decoration: none; } #filepath a:hover { text-decoration: underline; }
 /* The file explorer. */
 .flist { display: flex; flex-direction: column; padding: 4px 0; }
@@ -707,7 +699,6 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
 .fent:hover { background: var(--hover); }
 .fent .fico { color: var(--muted); } .fent.dir .fname { font-weight: 600; } .fent.hid .fname { color: var(--muted); }
 .fent .fname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .fent .fsize { color: var(--faint); }
-#filebody { flex: 1; overflow: auto; }
 /* A rendered Markdown file (GitHub's look, in the page's colours). */
 .mdview { padding: 8px 28px 28px; max-width: 980px; font-size: 14px; line-height: 1.6; overflow-wrap: break-word; }
 .mdview > :first-child { margin-top: 8px; }
@@ -750,30 +741,33 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
 .fsrc .fl::before { content: attr(data-n); display: inline-block; width: 5.5ch; margin-right: 12px; padding-right: 6px;
   text-align: right; color: var(--faint); border-right: 1px solid var(--line); user-select: none; }
 .fsrc .fl.hit { background: color-mix(in srgb, var(--accent) 18%, transparent); }
-/* A managed member's roster row: the roster's line with the terminal's controls; a click on it opens
-   the terminal under the row, across the roster's width (out of the member's indentation, over the
-   tree's branch line). */
-.member .thead { flex-wrap: wrap; gap: 4px 8px; cursor: pointer; border-radius: 5px; }
-.member .thead:hover { background: var(--hover); }
-.thead .tmain { display: contents; }
-.tmember .age { margin-left: 0; }
-/* A member whose CLI does not run: dimmed, its controls (Start) as they are. */
-.tmember.asleep .tmain, .tmember.asleep .tsess, .tmember.asleep .num, .tmember.asleep > .status { opacity: .5; }
+/* A managed member's roster row: the roster's line with its session state and terminal mark; a
+   click on it opens the member's terminal card. */
+.tmember { cursor: pointer; border-radius: 5px; }
+.tmember:hover { background: var(--hover); }
+.tmark { font-size: 11px; color: var(--faint); } .tmark.on { color: var(--accent); }
+/* A member whose CLI does not run: dimmed, its Start as it is. */
+.tmember.asleep > .line > :not(.tstart), .tmember.asleep > .status { opacity: .5; }
 .tmember .tnote { padding: 0 0 4px; }
-.tmember .tnote:empty { display: none; }
-.tmember .tbody { position: relative; z-index: 1; background: var(--panel); padding: 4px 0 8px;
-  margin-left: calc(-1 * (var(--kids-pad) + var(--kid-pad))); }
-.thead .tsess.running { color: var(--green); } .thead .tsess.exited { color: var(--red); } .thead .tsess.none { color: var(--faint); }
+.tnote:empty { display: none; }
+.tsess.running { color: var(--green); } .tsess.exited { color: var(--red); } .tsess.none { color: var(--faint); }
+.tsess { font-size: 12px; }
+/* A terminal card: the member's name and session state, Files, the lifecycle buttons and its x;
+   the terminal fills the card (420 px high until the card is sized). */
+.tcard .tname { font-weight: 650; }
+.tcard .cbody { display: flex; flex-direction: column; padding: 4px 8px 8px; }
+.tcard .tnote { padding: 0 0 4px; }
+.tcard:not(.sized) .tterm { height: 420px; }
+.tcard.sized .tterm { flex: 1 1 auto; min-height: 0; }
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
-.tbtns button, .taddform button { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
+.tbtns button, .taddform button, .tmember .tstart { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 .tbtns button.armed { border-color: var(--red); color: var(--red); }
-.tbtns button:disabled { opacity: .5; cursor: default; }
+.tbtns button:disabled, .tmember .tstart:disabled { opacity: .5; cursor: default; }
 .tbtns label { font-size: 12px; color: var(--muted); }
 .tnote { padding: 0 12px 6px; font-size: 12px; color: var(--muted); }
 .tnote.bad { color: var(--red); }
-.tbody { padding: 0 12px 10px; }
-.tterm { height: 420px; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-sizing: border-box; }
+.tterm { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-sizing: border-box; }
 .taddform { display: grid; grid-template-columns: max-content 1fr; gap: 6px 10px; padding: 8px 12px 10px; align-items: center; }
 .taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
   background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 6px; min-width: 0; }
@@ -793,6 +787,7 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
     <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter team or search">Filter <span class="fbadge" id="filterbadge"></span></button>
+    <button type="button" class="colbtn" id="addcol" title="add an empty column at the right">+ Column</button>
   </div>
 </header>
 <div id="backdrop"></div>
@@ -818,27 +813,25 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
   <input class="search" id="search" type="search" placeholder="filter…">
   <span class="spacer"></span><span class="muted" id="clock"></span>
   <button class="theme" id="theme" title="light / dark / system">theme</button>
-  <button class="theme" id="layoutreset" hidden title="the automatic arrangement for this number of columns">reset layout</button></div>
+  <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button></div>
 <div class="err" id="err"></div>
-<!-- The sections in columns (docs/layout.md): `applyLayout` builds them; a section not shown waits in #area-hidden. -->
+<!-- The cards in the user's columns (docs/layout.md): `applyLayout` builds the columns and places
+     the cards; a card not shown waits in #area-hidden. -->
 <div class="layout">
 <section id="sec-questions" hidden aria-label="questions for you"><h2>Questions for you <span class="count" id="qnum"></span></h2><div id="questions"></div></section>
 <div id="addcard" role="dialog" aria-label="add member"><div class="mchead"><h2>Add member</h2><span class="faint" id="addhost"></span><button type="button" class="x" id="addclose" title="close (Esc)">×</button></div><div id="addbody"></div></div>
-<div id="filecard" role="complementary" aria-label="file" tabindex="-1"><div id="fileresize" title="drag to resize"></div><div class="mchead"><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><h2 id="filepath"></h2><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></div><div id="filebody"></div></div>
-<main>
-  <div class="lcol"><div class="colgrip" hidden title="drag to resize; double-click: the automatic widths"></div><div class="col">
-    <section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div id="roster"></div></section>
-    <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="prs"></div></section>
-    <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="tasks"></div></section>
-    <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></section>
-    <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="alerts"></div></section>
-    <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div id="messages"></div></section>
-  </div></div>
-</main>
+<main></main>
 </div>
-<div id="area-hidden" hidden></div>
-<div id="layoutline" hidden><span></span></div>
-<div id="layoutnew" hidden><span>new column</span></div>
+<div id="area-hidden" hidden>
+<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-file" aria-label="file" tabindex="-1"><h2><button type="button" class="fbtn" id="fileback" title="back to the previous file" hidden>‹ Back</button><span id="filepath"></span><span class="faint" id="fileinfo"></span><button type="button" class="fbtn" id="filemode" hidden></button><button type="button" class="fbtn" id="filefiles" title="the file's directory" hidden>Files</button><button type="button" class="x" id="fileclose" title="close (Esc)">×</button></h2><div class="cbody" id="filebody"></div><div class="hgrip" title="drag to size the card"></div></section>
+</div>
+<div id="layoutline" hidden></div>
 <aside id="modelcard" aria-label="the model's status">
   <div class="mchead"><h2>Model</h2><button type="button" class="x" id="modelclose" title="close (Esc)">×</button></div>
   <div id="modelbody"></div>
@@ -851,10 +844,8 @@ body.filecol { padding-right: var(--side-w, clamp(480px, 46vw, 900px)); }
 <script>
 "use strict";
 const HIST = 180;
-let LIST_MAX = 20;  // messages shown, after filtering: [web] list_max
-const more = n => n > 0 ? el("div", { class: "more faint", text: `+${n} more` }) : null;
 const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
-  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set(), memberCols: {} };
+  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -873,29 +864,22 @@ try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopi
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
 // The managed teams whose asleep members this browser shows (by topic); the others' are folded.
 try { ui.openAsleep = new Set(JSON.parse(localStorage.getItem("dasteam-roster-asleep") || "[]")); } catch (e) {}
-// The member columns this browser moved members to, by team and member key (rosterMove).
-try { ui.memberCols = JSON.parse(localStorage.getItem("dasteam-roster-cols") || "{}") || {}; } catch (e) {}
 
 // Settings from [web] in config.toml, sent with every snapshot.
 let applied = "";
+// `[web] layout`: the cards shown, those its lists (top, left, right) name.
 let layoutHas = new Set(["queue", "prs", "alerts", "tasks", "team", "messages"]);
-// `[web] layout`: its lists in order (top, left, right) are the configured order of the sections,
-// and, when both columns have sections, the arrangement for two columns (`top` first in the first).
-let layoutConf = { order: ["team", "prs", "tasks", "queue", "alerts", "messages"],
-  two: { cols: [["team", "prs", "tasks"], ["queue", "alerts", "messages"]], fr: null } };
 function applySettings(cfg) {
   if (!cfg) return;
   const key = JSON.stringify(cfg);
   if (key === applied) return;
   const first = !applied;
   applied = key;
-  LIST_MAX = cfg.list_max || 20;
   if (!ownTheme) { if (cfg.theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = cfg.theme; }
   if (first && !ownTopic && cfg.team) ui.topic = cfg.team;
-  const lists = cfg.layout || {}, head = [...(lists.top || []), ...(lists.left || [])], right = lists.right || [];
-  layoutConf = { order: [...head, ...right], two: head.length && right.length ? { cols: [head, right], fr: null } : null };
-  const placed = new Set(layoutConf.order);
-  layoutHas = placed;  // the columns follow in render (`layoutUpdate`)
+  const lists = cfg.layout || {};
+  const placed = new Set([...(lists.top || []), ...(lists.left || []), ...(lists.right || [])]);
+  layoutHas = placed;  // the cards follow in render (`layoutUpdate`)
   document.getElementById("queuebtn").hidden = !placed.has("queue");
   document.getElementById("prsbtn").hidden = !placed.has("prs");
   document.getElementById("tasksbtn").hidden = !placed.has("tasks");
@@ -906,121 +890,148 @@ function applySettings(cfg) {
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
 }
 
-// The layout (docs/layout.md): the page's width alone decides the columns. A section has a minimum
-// width and a weight, a fixed estimate of its usual height ([min px, weight]); `main` has the
-// columns' gap and its own padding (both sides).
-const LAYOUT_SECTIONS = { queue: [520, 3], team: [340, 2], messages: [340, 2], prs: [340, 1], tasks: [340, 1], alerts: [340, 1] };
-// The Team section of a managed team carries its terminals: as wide as 80 terminal columns and the
-// row's frame, the terminals' weight added to its own, and first in the first column. Its span: on a
-// page with room, it spans that many columns, one column of members each (renderRoster).
-const LAYOUT_TEAM_TERMINALS = [660, 5, 2];
-const LAYOUT_FILE_MIN = 480, LAYOUT_GAP = 14, LAYOUT_PAD = 32, LAYOUT_ZONE_PX = 32;
-// The width columns of these sections need: each column its widest section's minimum (an empty one none), and the gaps.
-function layoutNeed(cols) {
-  return cols.reduce((w, c) => w + Math.max(0, ...c.map(s => s.min)), 0) + (cols.length - 1) * LAYOUT_GAP + LAYOUT_PAD;
-}
-const layoutWeight = c => c.reduce((w, s) => w + s.weight, 0);
-// The page columns a section spans, and a column: its widest section's. The column count `n` counts them.
-const layoutSpan = s => s.span || 1;
-const layoutColSpan = c => Math.max(1, ...c.map(layoutSpan));
-const layoutCount = cols => cols.reduce((n, c) => n + layoutColSpan(c), 0);
-// Columns fit a width when none is empty, a section that spans has its column to itself, and their
-// minimums fit.
-function layoutFits(width, cols) {
-  return cols.every(c => c.length && (c.length === 1 || layoutColSpan(c) === 1)) && layoutNeed(cols) <= width;
-}
-// A section into the column with the least weight that stays wide enough for it (the leftmost of
-// equals), never a spanning section's; when none does, into the lightest, and the columns will not fit.
-function layoutPlace(width, cols, s) {
-  let pick = -1;
-  const open = cols.map(c => layoutColSpan(c) === 1);
-  cols.forEach((c, i) => {
-    const wide = open[i] && layoutNeed(cols.map((d, j) => j === i ? [...d, s] : d)) <= width;
-    if (wide && (pick < 0 || layoutWeight(c) < layoutWeight(cols[pick]))) pick = i;
-  });
-  if (pick < 0) pick = cols.reduce((p, c, i) => layoutWeight(c) < layoutWeight(cols[p]) ? i : p, 0);
-  cols[pick].push(s);
-}
-// The arrangement for `n` columns ({ cols: sections by column, fr: fractions or null }), or null when
-// the sections' spans leave no column for `n`: the saved one, else the automatic one. A spanning
-// section counts its span in `n`, so its column stands for that many. Saved: the sections not shown
-// are left out, and those it lacks are added as in the automatic one; one that leaves a column empty,
-// or whose columns do not count `n`, is not used. Automatic: a section marked `first` (Team with
-// terminals) first in the first column, then the others in the configured order (`sections`), by
-// `layoutPlace`.
-function layoutArrange(n, width, sections, saved) {
-  const m = n - sections.reduce((a, s) => a + layoutSpan(s) - 1, 0);
-  if (m < 1) return null;
-  const by = new Map(sections.map(s => [s.name, s])), seen = new Set();
-  const used = Boolean(saved && Array.isArray(saved.cols) && saved.cols.length === m);
-  let cols, fr = null;
-  if (used) {
-    cols = saved.cols.map(names => (Array.isArray(names) ? names : [])
-      .filter(name => by.has(name) && !seen.has(name) && seen.add(name)).map(name => by.get(name)));
-    fr = saved.fr || null;
-  } else cols = Array.from({ length: m }, () => []);
-  for (const s of sections) {
-    if (seen.has(s.name)) continue;
-    if (s.first) cols[0].unshift(s); else layoutPlace(width, cols, s);
+// The cards (docs/layout.md): the page is a row of the user's columns, each a stack of cards. The
+// arrangement is one record per browser (`dasteam-layout`): the columns in order, each with an id,
+// the width the user gave it (`w`, px) and its cards in order, each with the height the user gave
+// it (`h`, px, or null: its natural height); the last place of each card not shown (`places`: its
+// column's id, its position there, its height); and the open terminal cards (`open`). A terminal
+// card is `term:<team>/<member key>`. These functions take a record and return a new one.
+// Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
+const CARD_MIN = { queue: [520, 200], team: [340, 160], messages: [340, 200], tasks: [340, 160], alerts: [340, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
+const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
+const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
+// The default arrangement's columns (owner, 12-17); no terminal card is open.
+const LAYOUT_DEFAULT = [["team", "queue", "prs"], ["messages", "tasks", "alerts"]];
+const termId = (topic, key) => `term:${topic}/${key}`;
+const layoutCopy = rec => JSON.parse(JSON.stringify(rec));
+// A column's minimum width: its widest card's, at least a new column's; its width: the user's, at
+// least that.
+const layoutColMin = col => Math.max(LAYOUT_COL_W, ...col.cards.map(c => cardMin(c.id)[0]));
+const layoutColWidth = col => Math.max(col.w || 0, layoutColMin(col));
+// Where a card is: [column index, position], or null when it is not placed.
+function layoutFind(rec, id) {
+  for (let i = 0; i < rec.cols.length; i++) {
+    const j = rec.cols[i].cards.findIndex(c => c.id === id);
+    if (j >= 0) return [i, j];
   }
-  if (used && (!cols.every(c => c.length) || layoutCount(cols) !== n)) return layoutArrange(n, width, sections, null);
-  return { cols, fr, used };
+  return null;
 }
-// The columns' widths in px. Automatic: each its minimum, and the rest of the width by weight.
-// With fractions: by them, but a column below its minimum is held at it and the others share the rest.
-function layoutWidths(width, cols, fr) {
-  const n = cols.length, avail = width - LAYOUT_PAD - (n - 1) * LAYOUT_GAP;
-  const min = cols.map(c => Math.max(0, ...c.map(s => s.min))), weight = cols.map(layoutWeight);
-  const sum = xs => xs.reduce((a, b) => a + b, 0);
-  if (!(Array.isArray(fr) && fr.length === n && fr.every(f => f > 0))) {
-    const rest = Math.max(0, avail - sum(min)), total = sum(weight);
-    return min.map((m, i) => m + rest * (total ? weight[i] / total : 1 / n));
-  }
-  const held = new Set();
-  for (;;) {
-    const free = avail - sum(min.filter((m, i) => held.has(i))), share = sum(fr.filter((f, i) => !held.has(i)));
-    const w = fr.map((f, i) => held.has(i) ? min[i] : free * f / share);
-    const low = w.map((x, i) => !held.has(i) && x < min[i] ? i : -1).filter(i => i >= 0);
-    if (!low.length) return w;
-    for (const i of low) held.add(i);
-    if (held.size === n) return min;
-  }
+// Every card the record names: placed, with a last place, or open.
+function layoutIds(rec) {
+  return [...new Set([...rec.cols.flatMap(c => c.cards.map(x => x.id)), ...Object.keys(rec.places), ...rec.open])];
 }
-// The plan for a page `width` wide: `n`, each column's sections, minimum, weight and width, and
-// where the file panel goes. `sections` are those shown in the configured order (the file panel,
-// while open, as `file` with its width); `saved` the arrangements by column count. `n` is the
-// largest count whose arrangement fits in the page less the file panel, which is the last column
-// (one column narrower than its minimum when nothing fits: the terminal stays beside the panel).
-// A section with a span (Team with terminals) spans when some count fits with it spanning, its
-// minimum then that many of its own and the gaps between them, and the others in the remaining
-// columns; else no section spans. So it spans from a width on, whatever the count. The plan's
-// sections (`secs`) are those it was made with. `count`, when given, is the user's column count:
-// taken while it fits (its saved arrangement first, with or without the span), and no larger count
-// is; when it does not fit, the largest smaller count that does, as without it.
-function layoutPlan(width, sections, saved, count) {
-  const file = sections.find(s => s.name === "file"), shown = sections.filter(s => s.name !== "file");
-  const w = file ? width - file.min : width;
-  const spanned = shown.map(s => layoutSpan(s) > 1 ? { ...s, min: layoutSpan(s) * s.min + (layoutSpan(s) - 1) * LAYOUT_GAP } : s);
-  const variants = shown.some(s => layoutSpan(s) > 1) ? [spanned, shown.map(s => ({ ...s, span: 1 }))] : [shown];
-  const fit = (n, v) => { const a = layoutArrange(n, w, v, saved[n]); return a && layoutFits(w, a.cols) ? { n, w, a, v } : null; };
-  const best = w => {
-    if (count) {
-      const at = variants.map(v => fit(count, v)).filter(Boolean);
-      if (at.length) return at.find(f => f.a.used) || at[0];
-    }
-    for (const v of variants)
-      for (let n = Math.min(Math.max(1, v.reduce((a, s) => a + layoutSpan(s), 0)), count || Infinity); n >= 1; n--) {
-        const f = fit(n, v);
-        if (f) return f;
-      }
-    return null;
-  };
-  const last = variants[variants.length - 1];
-  const found = best(w) || { n: 1, w, a: layoutArrange(1, w, last, saved[1]), v: last };
-  const widths = layoutWidths(found.w, found.a.cols, found.a.fr);
-  return { n: found.n, width: found.w, fr: found.a.fr, file: file ? "column" : null, secs: found.v,
-           cols: found.a.cols.map((c, i) => ({ names: c.map(s => s.name), min: Math.max(0, ...c.map(s => s.min)),
-                                               weight: layoutWeight(c), width: widths[i], span: layoutColSpan(c) })) };
+// The default arrangement of the cards shown (`shown`, ids): the default columns less the cards not
+// shown, a column left empty dropped, sharing the page's `width`, each at least a new column's.
+function layoutDefault(shown, width) {
+  const cols = LAYOUT_DEFAULT.map(ids => ids.filter(id => shown.includes(id))).filter(ids => ids.length);
+  const each = Math.floor((width - LAYOUT_PAD - (cols.length - 1) * LAYOUT_GAP) / Math.max(1, cols.length));
+  return { v: 2, next: cols.length, places: {}, open: [],
+           cols: cols.map((ids, i) => ({ id: i, w: Math.max(LAYOUT_COL_W, each), cards: ids.map(id => ({ id, h: null })) })) };
+}
+// A card out of the arrangement, its place kept (in place).
+function layoutHide(rec, id) {
+  const at = layoutFind(rec, id);
+  if (!at) return;
+  const col = rec.cols[at[0]], [card] = col.cards.splice(at[1], 1);
+  rec.places[id] = { col: col.id, at: at[1], h: card.h };
+}
+// A card into the arrangement (in place): back at its last place, at its last height, when its
+// column is still there; else a terminal card at the end of the column right of the roster's (the
+// roster's own when it is the last), and any other card at the end of the shortest column
+// (`height(column id)` in px; the leftmost of equals); a new column when there is none.
+function layoutShow(rec, id, height) {
+  const p = rec.places[id];
+  delete rec.places[id];
+  let col = p ? rec.cols.find(c => c.id === p.col) : null;
+  const at = col ? Math.min(p.at, col.cards.length) : null;
+  const team = !col && id.startsWith("term:") ? layoutFind(rec, "team") : null;
+  if (team) col = rec.cols[Math.min(team[0] + 1, rec.cols.length - 1)];
+  if (!col && rec.cols.length) col = rec.cols.reduce((a, c) => height(c.id) < height(a.id) ? c : a);
+  if (!col) rec.cols.push(col = { id: rec.next++, w: LAYOUT_COL_W, cards: [] });
+  col.cards.splice(at == null ? col.cards.length : at, 0, { id, h: p ? p.h : null });
+}
+// The arrangement of the cards shown (`shown`, ids in order): those placed that are not shown leave,
+// keeping their places, and those shown that are not placed come in (layoutShow).
+function layoutReconcile(rec, shown, height) {
+  rec = layoutCopy(rec);
+  const want = new Set(shown);
+  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id)) layoutHide(rec, id);
+  for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height);
+  return rec;
+}
+// A move: card `id` to column `col` (an id), at position `at` among that column's other cards. The
+// move ends: every empty column goes, the one it left and those added with the button alike.
+function layoutMove(rec, id, col, at) {
+  rec = layoutCopy(rec);
+  const from = layoutFind(rec, id), to = rec.cols.find(c => c.id === col);
+  if (from && to) {
+    const [card] = rec.cols[from[0]].cards.splice(from[1], 1);
+    to.cards.splice(Math.max(0, Math.min(at, to.cards.length)), 0, card);
+  }
+  rec.cols = rec.cols.filter(c => c.cards.length);
+  return rec;
+}
+// "+ Column": an empty column at the right end, kept until the next move ends.
+function layoutAddColumn(rec) {
+  rec = layoutCopy(rec);
+  rec.cols.push({ id: rec.next++, w: LAYOUT_COL_W, cards: [] });
+  return rec;
+}
+// A column's width, or a card's height, as the user dragged it, never below the minimum.
+function layoutSizeColumn(rec, col, w) {
+  rec = layoutCopy(rec);
+  const c = rec.cols.find(c => c.id === col);
+  if (c) c.w = Math.round(Math.max(w, layoutColMin(c)));
+  return rec;
+}
+function layoutSizeCard(rec, id, h) {
+  rec = layoutCopy(rec);
+  const at = layoutFind(rec, id);
+  if (at) rec.cols[at[0]].cards[at[1]].h = Math.round(Math.max(h, cardMin(id)[1]));
+  return rec;
+}
+// A terminal card opened or closed: in the open ones or not (its place follows: layoutReconcile).
+function layoutOpen(rec, id, open) {
+  rec = layoutCopy(rec);
+  rec.open = rec.open.filter(x => x !== id);
+  if (open) rec.open.push(id);
+  return rec;
+}
+// Cards gone for good (a member removed from its team): neither placed, nor with a place, nor open.
+function layoutForget(rec, ids) {
+  rec = layoutCopy(rec);
+  const gone = new Set(ids);
+  for (const c of rec.cols) c.cards = c.cards.filter(x => !gone.has(x.id));
+  for (const id of ids) delete rec.places[id];
+  rec.open = rec.open.filter(x => !gone.has(x));
+  return rec;
+}
+// Reset layout: the default arrangement of the cards shown, the open terminal cards kept open and
+// placed as when they open (layoutShow).
+function layoutReset(rec, shown, width, height) {
+  return layoutReconcile({ ...layoutDefault(shown, width), open: [...rec.open] }, shown, height);
+}
+// A saved record, or null when there is none or it is not of this form (an older one: the default).
+// Cards it does not know, repeated ones and malformed entries are left out.
+function layoutLoad(text) {
+  let r;
+  try { r = JSON.parse(text); } catch (e) { return null; }
+  if (!r || r.v !== 2 || !Array.isArray(r.cols)) return null;
+  const num = x => Number.isFinite(x) && x > 0 ? x : null, nat = x => Number.isInteger(x) && x >= 0;
+  const seen = new Set(), ids = new Set(), card = id => typeof id === "string" && Boolean(cardMin(id));
+  const cols = r.cols.filter(c => c && nat(c.id) && Array.isArray(c.cards) && !ids.has(c.id) && ids.add(c.id))
+    .map(c => ({ id: c.id, w: num(c.w) || LAYOUT_COL_W,
+                 cards: c.cards.filter(x => x && card(x.id) && !seen.has(x.id) && seen.add(x.id)).map(x => ({ id: x.id, h: num(x.h) })) }));
+  const places = {};
+  for (const [id, p] of Object.entries(r.places && typeof r.places === "object" ? r.places : {}))
+    if (card(id) && !seen.has(id) && p && nat(p.col) && nat(p.at)) places[id] = { col: p.col, at: p.at, h: num(p.h) };
+  const open = [...new Set(Array.isArray(r.open) ? r.open.filter(id => card(id) && id.startsWith("term:")) : [])];
+  return { v: 2, next: Math.max(nat(r.next) ? r.next : 0, ...cols.map(c => c.id + 1)), places, open, cols };
+}
+// A phone's one column: the roster, the open terminal cards under it, then the other cards.
+function layoutPhone(shown) {
+  const rank = id => id === "team" ? 0 : id.startsWith("term:") ? 1 : 2;
+  return shown.map((id, i) => [rank(id), i, id]).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]);
 }
 // [web] pr_links: one choice for all, or per repository (`name` or `owner/name`).
 function prHref(url) {
@@ -1857,31 +1868,28 @@ function memberStatus(r) {
 function memberEntry(r, fold) {
   return el("div", { class: "member" }, el("div", { class: "line" }, memberParts(r, fold)), memberStatus(r));
 }
-// A managed member's entry is its terminal's row (`termCard`), kept across renders: its line and
-// status are those of the roster, then its sub-agents (`kids`, when shown), then its terminal, which
-// stays as it is.
-function managedEntry(c, r, fold, kids) {
-  c.main.replaceChildren(...memberParts(r, fold).filter(Boolean));
-  setChildren(c.box, [c.head, memberStatus(r), c.note, kids, c.body]);
-  return c.box;
+// A managed member's entry (`c`, its terminal card): the roster's line with its session state, a
+// terminal mark (filled while its terminal card is open) and, while it is asleep, Start; its status;
+// a note from its controls. A click on it opens its terminal card or brings it into view (termShow).
+function managedEntry(c, r, fold) {
+  return el("div", { class: "member tmember" + (c.asleep ? " asleep" : ""), title: c.open ? "show the terminal" : "open the terminal",
+      onclick: () => termShow(c) },
+    el("div", { class: "line" }, memberParts(r, fold), el("span", { class: "tsess " + c.sess[1], text: c.sess[0] }),
+      el("span", { class: "tmark" + (c.open ? " on" : ""), title: c.open ? "its terminal card is open" : "its terminal card is closed",
+                   text: c.open ? "▣" : "□" }),
+      c.asleep ? c.rowStart : null),
+    memberStatus(r), c.rowNote);
 }
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
-// member's item at the top level, by key; the member columns (`span`, from the layout: rosterSpan),
-// and each top-level member's column in the last render (`col`, made for `colSpan` columns).
-const rosterView = { tree: null, teams: new Map(), items: new Map(), asleep: new Set(), span: 1, col: new Map(), colSpan: 1 };
-// The roster as a tree: team, its members (by role, then name), their sub-agents. When the shown
-// team is managed (`term.team`), each of its members' entries is its terminal's row, and a member
-// that is not on the roster (stopped, or never joined) has one too, after the others. A managed
-// member whose CLI does not run (`memberAsleep`) is dimmed and folded with the team's others at the
-// end of the team, under a toggle that this browser opens (ui.openAsleep). The tree is keyed: a
-// re-render keeps each team's node and each member's top-level item, and moves only those whose
-// place changed, so an open terminal keeps its node, its connection and the keyboard focus: a row
-// with its terminal open stays on the side of the fold it was on, and stays shown when folded.
-// While the Team section spans columns (rosterView.span), each team's top-level entries are in as many
-// member columns, each entry whole (its sub-agents and terminal in its row): in the column this
-// browser moved it to (ui.memberCols), else by team order, alternating. Each column folds its own
-// asleep members at its end, so falling asleep or waking moves nobody to another column. Nothing
-// depends on a height: an open terminal keeps the column it had while the columns stay.
+// member's item at the top level, by key.
+const rosterView = { tree: null, teams: new Map(), items: new Map() };
+// The roster as a tree, a navigator: team, its members (by role, then name), their sub-agents. When
+// the shown team is managed (`term.team`), its members' entries lead to their terminal cards
+// (managedEntry), and a member that is not on the roster (stopped, or never joined) has one too,
+// after the others. A managed member whose CLI does not run (`memberAsleep`) is dimmed and folded
+// with the team's others at the end of the team, under a toggle that this browser opens
+// (ui.openAsleep). The tree is keyed: a re-render keeps each team's node and each member's top-level
+// item, and moves only those whose place changed, so nothing flickers.
 function renderRoster(s) {
   const team = term.team;
   const rs = s.roster.filter(r => rosterInTopic(r) && matches(r.agent, r.status, r.role, ...(r.topics || [])));
@@ -1895,7 +1903,7 @@ function renderRoster(s) {
   setText("rcount", String(rs.length));
   const box = document.getElementById("roster");
   if (!rs.length) {
-    rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear(); rosterView.asleep.clear(); rosterView.col.clear();
+    rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear();
     return box.replaceChildren(el("div", { class: "empty", text: "nobody here" }));
   }
   const teams = new Map(), nodes = new Map();
@@ -1914,10 +1922,10 @@ function renderRoster(s) {
   // sub-agent with sub-agents of its own has its own toggle.
   const size = n => n.size ??= n.kids.reduce((a, k) => a + 1 + size(k), 0);  // once per node
   const toggles = new Map();
-  // A member's nodes in its item: its entry and its sub-agents' branch; a managed member's
-  // sub-agents go inside its row, above its terminal.
+  const card = n => team && !n.r.parent ? term.cards.get(n.r.agent_key) : null;
+  // A member's nodes in its item: its entry and its sub-agents' branch.
   const item = n => {
-    const key = n.r.agent_key, c = team && !n.r.parent ? term.cards.get(key) : null;
+    const key = n.r.agent_key, c = card(n);
     let b = null;
     if (n.kids.length) {
       const open = ui.openKids.has(key), count = size(n);
@@ -1928,7 +1936,7 @@ function renderRoster(s) {
       b._fold = key;
       toggles.set(key, b);
     }
-    return c ? [managedEntry(c, n.r, b, subtree(n))] : [memberEntry(n.r, b), subtree(n)];
+    return [c ? managedEntry(c, n.r, b) : memberEntry(n.r, b), subtree(n)];
   };
   const subtree = n => n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n.kids) : null;
   const branch = list => el("ul", { class: "kids" }, list.map(n => el("li", {}, ...item(n))));
@@ -1941,87 +1949,33 @@ function renderRoster(s) {
   const li = n => {
     const it = kept(rosterView.items, n.r.agent_key, () => ({ node: el("li", {}) }));
     setChildren(it.node, item(n));
-    Object.assign(it.node, { _key: n.r.agent_key, _idx: n.i, _asleep: asleepNow.has(n.r.agent_key) });  // for rosterDragStart
     return it.node;
-  };
-  // Which side of the fold a managed member's row is on: asleep or not, unless its terminal is
-  // open, which keeps the side it had.
-  const asleepNow = new Set();
-  const asleep = n => {
-    const c = team && !n.r.parent ? term.cards.get(n.r.agent_key) : null;
-    const was = rosterView.asleep.has(n.r.agent_key);
-    const now = c ? (c.open ? was : c.asleep) : false;
-    if (now) asleepNow.add(n.r.agent_key);
-    return now;
-  };
-  // A top-level entry's member column (of `k`): the one this browser moved it to, else by team order
-  // (`i`), alternating; an open terminal keeps the one it had while there are as many columns.
-  const k = rosterView.span || 1, colNow = new Map();
-  const column = (t, n, i) => {
-    if (k < 2) return 0;
-    const key = n.r.agent_key, c = team && !n.r.parent ? term.cards.get(key) : null;
-    if (c && c.open && rosterView.colSpan === k && rosterView.col.has(key)) return rosterView.col.get(key);
-    const want = ((ui.memberCols || {})[t] || {})[key];
-    return Number.isInteger(want) && want >= 0 ? Math.min(want, k - 1) : i % k;
   };
   setChildren(tree, [...teams].map(([t, list]) => {
     const tn = kept(rosterView.teams, t, () => {
       const label = el("div", { class: "team", text: t || "(no team)" });
-      return { node: el("div", { class: "teamnode" }, label), label, lists: [], grid: null };
+      return { node: el("div", { class: "teamnode" }, label), label, list: el("ul", { class: "kids" }) };
     });
-    while (tn.lists.length < k) tn.lists.push(el("ul", { class: "kids" }));
-    const cols = tn.lists.slice(0, k).map(() => ({ awake: [], sleepers: [] }));
-    list.forEach((n, i) => {
-      const j = column(t, n, i);
-      n.i = i; colNow.set(n.r.agent_key, j);
-      (asleep(n) ? cols[j].sleepers : cols[j].awake).push(n);
-    });
-    cols.forEach(({ awake, sleepers }, j) => {
-      let fold = [];
-      if (sleepers.length) {
-        const key = "asleep:" + t + (j ? "#" + j : ""), open = ui.openAsleep.has(t), words = `${sleepers.length} asleep`;
-        const b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
-          title: open ? "fold the members whose CLI does not run" : "show the members whose CLI does not run",
-          onclick: ev => { ev.stopPropagation(); toggleAsleep(t); } }, (open ? "▾ " : "▸ ") + words);
-        b._fold = key;
-        toggles.set(key, b);
-        const it = kept(rosterView.items, "\u0000" + key, () => ({ node: el("li", {}) }));
-        setChildren(it.node, [el("div", { class: "member asleepfold" }, el("div", { class: "line" }, b))]);
-        const shown = open ? sleepers : sleepers.filter(n => term.cards.get(n.r.agent_key).open);
-        fold = [it.node, ...shown.map(li)];
-      }
-      const ul = tn.lists[j];
-      Object.assign(ul, { className: k > 1 ? "kids mcol" : "kids", _team: t, _col: j });
-      setChildren(ul, [...awake.map(li), ...fold]);
-    });
-    if (k > 1) setChildren(tn.grid ||= el("div", { class: "mcols" }), tn.lists.slice(0, k));
-    setChildren(tn.node, [tn.label, k > 1 ? tn.grid : tn.lists[0]]);
+    const awake = list.filter(n => !(card(n) && card(n).asleep)), sleepers = list.filter(n => card(n) && card(n).asleep);
+    let fold = [];
+    if (sleepers.length) {
+      const key = "asleep:" + t, open = ui.openAsleep.has(t), words = `${sleepers.length} asleep`;
+      const b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
+        title: open ? "fold the members whose CLI does not run" : "show the members whose CLI does not run",
+        onclick: ev => { ev.stopPropagation(); toggleAsleep(t); } }, (open ? "▾ " : "▸ ") + words);
+      b._fold = key;
+      toggles.set(key, b);
+      const it = kept(rosterView.items, "\u0000" + key, () => ({ node: el("li", {}) }));
+      setChildren(it.node, [el("div", { class: "member asleepfold" }, el("div", { class: "line" }, b))]);
+      fold = [it.node, ...(open ? sleepers.map(li) : [])];
+    }
+    setChildren(tn.list, [...awake.map(li), ...fold]);
+    setChildren(tn.node, [tn.label, tn.list]);
     return tn.node;
   }));
-  rosterView.asleep = asleepNow;
-  rosterView.col = colNow; rosterView.colSpan = k;
   for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
   setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
-}
-// The Team section's member columns, as many as the page columns it spans (applyLayout): a change
-// lays the roster out again.
-function rosterSpan(k) {
-  if (k === rosterView.span) return;
-  rosterView.span = k;
-  if (snap) { delete memo.roster; renderRoster(snap); }
-}
-// A member to another member column, kept in this browser for the managed teams there are now and
-// their members. The user moved it: an open terminal goes too.
-function rosterMove(topic, key, col) {
-  const all = ui.memberCols, mine = all[topic] = { ...(all[topic] || {}), [key]: col };
-  const managed = snap ? snap.managed || [] : [], team = managed.find(t => t.topic === topic);
-  const here = new Set([...(snap ? snap.roster : []).map(r => r.agent_key), ...(team ? team.members : []).map(m => m.name.toLowerCase())]);
-  for (const t of Object.keys(all)) if (!managed.some(m => m.topic === t)) delete all[t];
-  for (const m of Object.keys(mine)) if (!here.has(m)) delete mine[m];
-  rosterView.col.set(key, col);
-  try { localStorage.setItem("dasteam-roster-cols", JSON.stringify(all)); } catch (e) {}
-  render();
 }
 // Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
 // those of members on the roster now, so the list does not grow with members that left.
@@ -2226,9 +2180,9 @@ async function loadFull(id) {
   ui.fullVersion++;
   render();
 }
+// The messages the filters leave, all of them: the list scrolls in its card.
 function renderMessages(s) {
-  const all = s.messages.filter(m => inTopic(m.topic) && matches(m.subject, m.body, m.sender_disp, ...(m.to || []))).reverse();
-  const ms = all.slice(0, LIST_MAX);
+  const ms = s.messages.filter(m => inTopic(m.topic) && matches(m.subject, m.body, m.sender_disp, ...(m.to || []))).reverse();
   setText("mcount", String(ms.length));
   setText("msgsbtn-n", ms.length ? String(ms.length) : "");
   if (!ms.length) return replace("messages", el("div", { class: "empty", text: "no messages" }));
@@ -2254,7 +2208,7 @@ function renderMessages(s) {
         ui.topic ? null : el("span", { class: "topic", text: m.topic }),
         el("span", { class: "faint num", style: "margin-left:auto", text: "#" + m.id })),
       el("div", { class: "subj", text: m.subject }), body);
-  }), more(all.length - ms.length));
+  }));
 }
 
 // Mail to the team: shown when [web] as names the person at the page. A message goes to the
@@ -2445,7 +2399,7 @@ document.getElementById("maildraft").addEventListener("input", e => { try { loca
 document.addEventListener("keydown", e => {
   if (e.key === "Escape") {
     if (jobMenu.id !== null) closeJobMenu();
-    else if (fileView.open && document.getElementById("filecard").contains(document.activeElement)) setFileOpen(false);
+    else if (fileView.open && document.getElementById("sec-file").contains(document.activeElement)) setFileOpen(false);
     else if (quest.modal) setQuestionsOpen(false);
     else if (mail.open) setMailOpen(false);
     else if (activePopup) setPopup(null);
@@ -2577,11 +2531,11 @@ document.getElementById("qmodalclose").addEventListener("click", () => setQuesti
 document.getElementById("qmodal").addEventListener("click", e => { if (e.target.id === "qmodal") setQuestionsOpen(false); });
 
 
-// Terminals of a managed team (docs/managed.md): in the Team section, a row per root member (a card,
-// `termCard`), and the Add member popup. A closed row holds no connection; opening it attaches a
-// terminal through this server (`term/<team>/<NAME>`), which relays to the bridge on the team's
-// host; closing detaches. Rows persist across snapshots (an open terminal must survive a refresh);
-// only their texts change. `team` is the managed team shown, or null.
+// Terminals of a managed team (docs/managed.md): a terminal card per root member (`termCard`), which
+// its roster entry opens, and the Add member popup. A closed card holds no connection; opening it
+// attaches a terminal through this server (`term/<team>/<NAME>`), which relays to the bridge on the
+// team's host; closing detaches. Cards persist across snapshots (an open terminal must survive a
+// refresh); only their texts change. `team` is the managed team shown, or null.
 const term = { topic: null, team: null, cards: new Map(), add: null, xterm: null };
 function loadScript(src) {
   return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
@@ -2613,7 +2567,8 @@ function memberState(s, name) {
   const r = (s.roster || []).find(r => !r.parent && r.agent_key === name.toLowerCase());
   return r ? r.state : "not joined";
 }
-function termNote(c, text, bad) { c.note.textContent = text || ""; c.note.className = "tnote" + (bad ? " bad" : ""); }
+// A note from a member's controls, in its terminal card and under its roster entry.
+function termNote(c, text, bad) { for (const n of [c.note, c.rowNote]) { n.textContent = text || ""; n.className = "tnote" + (bad ? " bad" : ""); } }
 async function termPost(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
                                 body: JSON.stringify(body) });
@@ -2621,23 +2576,24 @@ async function termPost(path, body) {
   if (!r.ok) throw new Error(res.error || r.statusText);
   return res;
 }
-async function termControl(c, action) {
+// A lifecycle button (`b`: the card's, or the roster entry's Start).
+async function termControl(c, action, b = c.buttons[action]) {
   if (c.busy) return;
-  const b = c.buttons[action];
   if (action !== "start" && !b.classList.contains("armed")) {  // Stop and Restart ask once more in the card
     b.classList.add("armed"); b.textContent = `confirm ${action}`;
     setTimeout(() => { b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1); }, 5000);
     return;
   }
   b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1);
-  c.busy = true; for (const x of Object.values(c.buttons)) x.disabled = true;
+  const all = [...Object.values(c.buttons), c.rowStart];
+  c.busy = true; for (const x of all) x.disabled = true;
   termNote(c, `${action}…`);
   try {
     const res = await termPost(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/control`,
                                { action, fresh: action !== "stop" && c.fresh.checked });
     termNote(c, action === "stop" ? (res.stopped ? "stopped" : res.why || "") : `started (${c.fresh.checked ? "fresh" : "resuming"})`);
   } catch (e) { termNote(c, String(e.message || e), true); }
-  c.busy = false; for (const x of Object.values(c.buttons)) x.disabled = false;
+  c.busy = false; for (const x of all) x.disabled = false;
 }
 // A terminal takes the page's colours, light or dark as the page is (its own setting, the
 // dashboard's, or the system's), and follows when that changes. On a light background the ANSI
@@ -2682,104 +2638,66 @@ function termFileLinks(c) {
     },
   };
 }
-// The file panel: the bridge reads the file on the team's host (`/term/<topic>/<NAME>/file`); a
+// The file card: the bridge reads the file on the team's host (`/term/<topic>/<NAME>/file`); a
 // relative path is taken from the member's working directory. Read-only; at most the first MiB.
-// A Markdown file shows rendered (with a Source view): its links open in the panel (Back returns),
+// A Markdown file shows rendered (with a Source view): its links open in the card (Back returns),
 // its images come from the same host (`/raw`), and a line number lands on the block holding it.
 // It shows a file or, as the file explorer, a directory (`kind`); Back walks both.
 const fileView = { open: false, card: null, seq: 0, kind: "file", path: "", text: "", res: null, at: null, mode: "source", history: [] };
 const fileHere = () => fileView.kind === "dir" ? { kind: "dir", path: fileView.path } : { kind: "file", path: fileView.path, at: fileView.at, mode: fileView.mode };
-function fileGo(c, opts) {  // where the panel goes next: a step (`push`), Back, or a fresh start
+function fileGo(c, opts) {  // where the card goes next: a step (`push`), Back, or a fresh start
   if (opts.push && fileView.path) fileView.history.push(fileHere());
   else if (!opts.back) fileView.history = [];
   fileView.card = c;
   setFileOpen(true);
   return ++fileView.seq;
 }
-// The panel does not take the keys: the terminal it was opened from keeps them, so the CLI can be
-// used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
+// The file card does not take the keys: the terminal it was opened from keeps them, so the CLI can
+// be used beside the file. Esc closes it only while it has the focus; closing it hands the keys back.
 function setFileOpen(on) {
   fileView.open = on;
-  document.body.dataset.side = on ? "file" : "";
-  layoutUpdate();  // a column, when the page has room
+  layoutUpdate();  // the card is placed or leaves
   if (!on && fileView.card && fileView.card.xt) fileView.card.xt.focus();
 }
-try { const w = Number(localStorage.getItem("dasteam-side-w")); if (w) document.documentElement.style.setProperty("--side-w", w + "px"); } catch (e) {}
-document.getElementById("fileresize").addEventListener("pointerdown", e => {
-  const bar = e.currentTarget; bar.setPointerCapture(e.pointerId); bar.classList.add("on"); e.preventDefault();
-  let w = null;
-  const move = ev => { w = Math.round(Math.min(Math.max(innerWidth - ev.clientX, LAYOUT_FILE_MIN), innerWidth - 360));
-                       document.documentElement.style.setProperty("--side-w", w + "px"); layoutSoon(); };
-  const up = () => { bar.classList.remove("on"); bar.removeEventListener("pointermove", move); bar.removeEventListener("pointerup", up);
-                     if (w) try { localStorage.setItem("dasteam-side-w", String(w)); } catch (err) {} };
-  bar.addEventListener("pointermove", move); bar.addEventListener("pointerup", up);
-});
-// The file panel's width: its own (`--side-w`), else the stylesheet's default.
-function fileSideWidth() {
-  return parseFloat(document.documentElement.style.getPropertyValue("--side-w")) || Math.max(LAYOUT_FILE_MIN, Math.min(0.46 * innerWidth, 900));
-}
 
-// The columns on the page (docs/layout.md). `layoutUpdate` computes the plan for the page's width
-// and the sections shown, and `applyLayout` moves only the sections whose column or position
-// changed: a section keeps its node, so an open terminal keeps its connection and scrollback. The
-// arrangements the user made are kept by column count (`dasteam-layout`), and the user's column
-// count (`dasteam-layout-count`). A phone (the narrow layout) has one column, whose sections its
-// stylesheet shows in the flow or as popups.
-const layoutState = { saved: {}, count: 0, plan: null, key: "", frame: 0, resizing: false, drag: null };
-try { layoutState.saved = JSON.parse(localStorage.getItem("dasteam-layout") || "{}") || {}; } catch (e) {}
-try { layoutState.count = Number(localStorage.getItem("dasteam-layout-count")) || 0; } catch (e) {}
-// The user's arrangement for `n` columns (none: removed), made at `n`, or by a drop that removed or
-// added a column (`counted`). The user's count becomes `n` unless the change was made at a smaller
-// count the width forced, whose own arrangement it is: then the user's comes back with the width.
-// Removing the arrangement of the user's count removes the count: the width's count again.
-function layoutSave(n, arrangement, counted) {
-  const cur = layoutState.count;
-  if (arrangement) layoutState.saved[n] = arrangement; else delete layoutState.saved[n];
-  if (!arrangement) { if (cur === n) layoutState.count = 0; }
-  else if (!cur || counted || cur === n) layoutState.count = n;
-  try {
-    if (Object.keys(layoutState.saved).length) localStorage.setItem("dasteam-layout", JSON.stringify(layoutState.saved));
-    else localStorage.removeItem("dasteam-layout");
-    if (layoutState.count) localStorage.setItem("dasteam-layout-count", String(layoutState.count));
-    else localStorage.removeItem("dasteam-layout-count");
-  } catch (e) {}
-  layoutState.plan = null;  // nothing applied is kept: Reset layout gives the automatic arrangement
-  layoutUpdate();
+// The cards on the page (docs/layout.md). `layoutUpdate` brings the browser's record to the cards
+// shown (layoutReconcile), saves it when it changed, and `applyLayout` places the cards: only those
+// whose column or position changed move, so an open terminal keeps its connection and scrollback.
+// A phone (the narrow layout) has one column, whose cards its stylesheet shows in the flow or as
+// popups; it neither changes nor uses the record's places.
+const layoutState = { rec: null, saved: null, drag: null };
+try { const text = localStorage.getItem("dasteam-layout"); layoutState.rec = layoutLoad(text); layoutState.saved = text; } catch (e) {}
+// The cards shown: those `[web] layout` names in the default order, the open terminal cards of the
+// managed team shown, and the file card while it is open.
+function layoutShown(rec) {
+  const open = new Set(rec.open);
+  return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
+          ...(fileView.open ? ["file"] : [])];
 }
-// The sections shown. Team carries the terminals while the shown team is managed (`term.team`), and
-// is then shown even when `[web] layout` leaves it out, as the terminals always are; it may span.
-function layoutSections() {
-  const terminals = Boolean(term.team);
-  const names = layoutConf.order.filter(n => layoutHas.has(n) && LAYOUT_SECTIONS[n]);
-  if (terminals && !names.includes("team")) names.unshift("team");
-  const out = names.map(name => name === "team" && terminals
-    ? { name, min: LAYOUT_TEAM_TERMINALS[0], weight: LAYOUT_TEAM_TERMINALS[1], span: LAYOUT_TEAM_TERMINALS[2], first: true }
-    : { name, min: LAYOUT_SECTIONS[name][0], weight: LAYOUT_SECTIONS[name][1] });
-  if (fileView.open) out.push({ name: "file", min: Math.max(LAYOUT_FILE_MIN, fileSideWidth()), weight: 0 });
-  return out;
+// The record, the default one for a browser that has none.
+function layoutRec() {
+  return layoutState.rec ||= layoutDefault(LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), innerWidth);
 }
-// The sections a plan was made for, with their minimums and weights (Team's change with its terminals).
-const layoutShown = sections => JSON.stringify(sections.filter(s => s.name !== "file").map(s => [s.name, s.min, s.weight]).sort());
-// The arrangements by column count: the user's, else for two columns `[web] layout`'s. While the
-// same sections are shown, the automatic arrangement applied stays as long as its count does and
-// it fits: a change of width alone moves sections only when the count changes or they no longer fit.
-function layoutArrangements(sections) {
-  const saved = { ...(layoutConf.two ? { 2: layoutConf.two } : {}), ...layoutState.saved }, cur = layoutState.plan;
-  if (cur && !cur.phone && !saved[cur.n] && cur.shown === layoutShown(sections))
-    saved[cur.n] = { cols: cur.cols.map(c => c.names), fr: null };
-  return saved;
+function layoutStore(rec) {
+  layoutState.rec = rec;
+  const text = JSON.stringify(rec);
+  if (text === layoutState.saved) return;
+  layoutState.saved = text;
+  try { localStorage.setItem("dasteam-layout", text); } catch (e) {}
+}
+// A user's change: the record it gives, saved and applied.
+function layoutChange(f) { layoutStore(f(layoutRec())); layoutUpdate(); }
+// A column's height on the page, for a card placed at the end of the shortest column.
+function layoutHeight(id) {
+  const w = [...document.querySelector("main").children].find(w => w._col === id);
+  return w ? w._box.getBoundingClientRect().height : 0;
 }
 function layoutUpdate() {
-  const sections = layoutSections();
-  const plan = narrowLayout()
-    ? { n: 1, width: innerWidth, fr: null, file: null, phone: true,
-        cols: [{ names: sections.filter(s => s.name !== "file").map(s => s.name), min: 0, weight: 1, width: 1 }] }
-    : layoutPlan(innerWidth, sections, layoutArrangements(sections), layoutState.saved[layoutState.count] ? layoutState.count : 0);
-  plan.shown = layoutShown(sections);
-  applyLayout(plan);
-}
-function layoutSoon() {
-  if (!layoutState.frame) layoutState.frame = requestAnimationFrame(() => { layoutState.frame = 0; layoutUpdate(); });
+  if (!snap) return;
+  const rec = layoutRec(), shown = layoutShown(rec);
+  layoutStore(layoutReconcile(rec, shown, layoutHeight));
+  applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(shown).map(id => ({ id, h: null })) }] }
+    : { phone: false, cols: layoutState.rec.cols.map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
 }
 // Children of `box` into the order of `nodes` (each in it, or new to it, but no others): the longest
 // run already in order stays, and only the others move or are inserted.
@@ -2800,154 +2718,101 @@ function setChildren(box, nodes) {
   for (const n of [...box.children]) if (!want.has(n)) n.remove();
   layoutOrder(box, nodes);
 }
-function layoutColumn() {
-  return el("div", { class: "lcol" }, el("div", { class: "colgrip", title: "drag to resize; double-click: the automatic widths" }),
-            el("div", { class: "col" }));
+// A column's element: its grip, its box of cards, and the drop zone it shows while it is empty.
+function layoutColumn(id) {
+  const w = el("div", { class: "lcol" }, el("div", { class: "colgrip", title: "drag to size the column" }), el("div", { class: "col" }),
+               el("div", { class: "colempty", text: "drop a card here" }));
+  return Object.assign(w, { _col: id, _grip: w.children[0], _box: w.children[1], _empty: w.children[2] });
 }
+// A card's element: a section of the page, or a terminal card of the managed team shown.
+function cardNode(id) {
+  if (!id.startsWith("term:")) return document.getElementById("sec-" + id);
+  const c = term.cards.get(id.slice(id.indexOf("/") + 1));
+  return c && c.id === id ? c.box : null;
+}
+// The plan on the page: `cols`, each with its id, width and cards ({ id, h }); `phone`. Each card
+// moves only when its column or its place in it changed; a card no longer placed waits in the hidden
+// area; a column's width and a card's height are set, a card's minimum height too.
 function applyLayout(plan) {
-  const main = document.querySelector("main"), wraps = [...main.children], m = plan.cols.length;
-  const key = JSON.stringify([plan.cols.map(c => [c.names, c.span || 1]), plan.file, Boolean(plan.phone)]);
-  if (key !== layoutState.key) {
-    layoutState.key = key;
-    while (wraps.length < m) { const w = layoutColumn(); main.append(w); wraps.push(w); }
-    const boxes = wraps.map(w => w.lastElementChild), sec = name => document.getElementById("sec-" + name);
-    const shown = new Set(plan.cols.flatMap(c => c.names)), hidden = document.getElementById("area-hidden");
-    // Each section into its column (only those whose column changed), those not shown out of the columns.
-    plan.cols.forEach((c, i) => { for (const name of c.names) if (sec(name).parentNode !== boxes[i]) boxes[i].append(sec(name)); });
-    for (const box of boxes) for (const s of [...box.children]) if (!shown.has(s.id.slice(4))) hidden.append(s);
-    for (const w of wraps.splice(m)) w.remove();
-    plan.cols.forEach((c, i) => layoutOrder(boxes[i], c.names.map(sec)));
-    wraps.forEach((w, i) => { w.firstElementChild.hidden = i === m - 1; });
-    document.body.classList.toggle("filecol", plan.file === "column");
-  }
-  document.getElementById("layoutreset").hidden = Boolean(plan.phone) || !layoutState.saved[plan.n];
-  layoutState.plan = plan;
-  // The Team section's member columns: as many as the columns it spans.
-  const team = plan.cols.find(c => c.names.includes("team"));
-  rosterSpan(team ? team.span || 1 : 1);
-  if (layoutState.resizing) return;  // the grip sets the widths until it is let go
-  wraps.forEach((w, i) => {
-    const flex = `${Math.round(plan.cols[i].width * 10) / 10} 1 0px`;
-    if (w._flex !== flex) { w._flex = flex; w.style.flex = flex; }
+  const main = document.querySelector("main"), hidden = document.getElementById("area-hidden");
+  const old = [...main.children], byId = new Map(old.map(w => [w._col, w]));
+  const was = old.flatMap(w => [...w._box.children]), placed = new Set();
+  const wraps = plan.cols.map(c => byId.get(c.id) || layoutColumn(c.id));
+  plan.cols.forEach((c, i) => {
+    const w = wraps[i], nodes = c.cards.map(x => cardNode(x.id)).filter(Boolean);
+    for (const n of nodes) placed.add(n);
+    setChildren(w._box, nodes);
+    w._empty.hidden = nodes.length > 0;
+    w._grip.hidden = Boolean(plan.phone);
+    const width = plan.phone ? "" : c.width + "px";
+    if (w.style.width !== width) w.style.width = width;
+    for (const x of c.cards) {
+      const n = cardNode(x.id);
+      if (!n) continue;
+      const h = plan.phone || !x.h ? "" : x.h + "px", min = plan.phone ? "" : cardMin(x.id)[1] + "px";
+      if (n.style.height !== h) n.style.height = h;
+      if (n.style.minHeight !== min) n.style.minHeight = min;
+      n.classList.toggle("sized", Boolean(h));
+      n._cardId = x.id;
+    }
   });
+  setChildren(main, wraps);
+  for (const n of was) if (!placed.has(n)) hidden.append(n);
 }
-// Resizing: a column's grip moves the boundary to the next column, within both minimums; a
-// double-click gives the two columns their automatic widths. Both save the fractions.
-function layoutWidthsNow(wraps) { return wraps.map(w => w.getBoundingClientRect().width); }
-function layoutSaveWidths(plan, w) {
-  const total = w.reduce((a, b) => a + b, 0);
-  if (total > 0) layoutSave(plan.n, { cols: plan.cols.map(c => c.names), fr: w.map(x => x / total) });
-}
-function layoutGrip(ev) {
-  const grip = ev.target.closest(".colgrip"), plan = layoutState.plan;
-  const wraps = [...document.querySelector("main").children], i = wraps.indexOf(grip.parentNode);
-  if (!plan || i < 0 || i + 1 >= plan.cols.length) return null;
-  return { grip, plan, wraps, i };
-}
-function layoutResizeStart(ev) {
-  const g = layoutGrip(ev);
-  if (!g) return;
-  const { grip, plan, wraps, i } = g, w0 = layoutWidthsNow(wraps), x0 = ev.clientX, pair = w0[i] + w0[i + 1];
+// Sizing: a column's grip sets its width, a card's bottom grip its height, never below the minimum;
+// the change is saved when the grip is let go.
+function layoutGripDrag(ev, grip, size, done) {
   grip.setPointerCapture(ev.pointerId); grip.classList.add("on"); ev.preventDefault();
-  layoutState.resizing = true;
-  let w = null;
-  const move = e => {
-    const a = Math.min(Math.max(w0[i] + e.clientX - x0, plan.cols[i].min), pair - plan.cols[i + 1].min);
-    w = w0.slice(); w[i] = a; w[i + 1] = pair - a;
-    wraps.forEach((x, j) => { x._flex = `${w[j]} 1 0px`; x.style.flex = x._flex; });
-  };
+  let v = null;
+  const move = e => { v = size(e); };
   const up = () => {
-    grip.classList.remove("on"); layoutState.resizing = false;
+    grip.classList.remove("on");
     for (const [k, f] of [["pointermove", move], ["pointerup", up], ["pointercancel", up]]) grip.removeEventListener(k, f);
-    if (w) layoutSaveWidths(plan, w); else layoutUpdate();
+    if (v != null) done(v);
   };
   grip.addEventListener("pointermove", move); grip.addEventListener("pointerup", up); grip.addEventListener("pointercancel", up);
 }
-function layoutResizeAuto(ev) {
-  const g = layoutGrip(ev);
-  if (!g) return;
-  const { plan, wraps, i } = g, w = layoutWidthsNow(wraps), a = plan.cols[i], b = plan.cols[i + 1];
-  const pair = w[i] + w[i + 1], rest = Math.max(0, pair - a.min - b.min), weights = a.weight + b.weight;
-  w[i] = a.min + rest * (weights ? a.weight / weights : 0.5); w[i + 1] = pair - w[i];
-  layoutSaveWidths(plan, w);
+function layoutColumnResize(ev) {
+  const w = ev.target.closest(".lcol"), c = layoutRec().cols.find(c => c.id === w._col);
+  if (!c) return;
+  const w0 = w.getBoundingClientRect().width, x0 = ev.clientX, min = layoutColMin(c);
+  layoutGripDrag(ev, ev.target, e => { const v = Math.max(min, w0 + e.clientX - x0); w.style.width = v + "px"; return v; },
+                 v => layoutChange(r => layoutSizeColumn(r, c.id, v)));
 }
-// Moving a section: its header drags it (on a touch screen after a long press) to another column
-// or between two sections, or to a new column at the right edge (layoutZone); a line shows where it
-// lands, or why it cannot. A column it leaves empty is removed; a drop that leaves the columns wider
-// than the page is refused.
+function layoutCardResize(ev) {
+  const sec = ev.target.closest("section"), id = sec._cardId;
+  if (!id) return;
+  const h0 = sec.getBoundingClientRect().height, y0 = ev.clientY, min = cardMin(id)[1];
+  layoutGripDrag(ev, ev.target, e => { const v = Math.max(min, h0 + e.clientY - y0); sec.style.height = v + "px"; sec.classList.add("sized"); return v; },
+                 v => layoutChange(r => layoutSizeCard(r, id, v)));
+}
+// Moving a card: its header drags it (on a touch screen after a long press) into any column, at any
+// place; a line shows where it lands. The column under the pointer, and the place before the first
+// card whose middle is below it.
 function layoutTarget(d, x, y) {
-  const plan = layoutState.plan, wraps = [...document.querySelector("main").children].slice(0, plan.cols.length);
-  const same = cols => JSON.stringify(cols) === JSON.stringify(plan.cols.map(c => c.names));
-  if (d.zone && x >= d.zone.left) return { ...d.zone.result, zone: true, same: same(d.zone.result.cols) };
+  const wraps = [...document.querySelector("main").children];
   let i = wraps.findIndex(w => x <= w.getBoundingClientRect().right + LAYOUT_GAP / 2);
   if (i < 0) i = wraps.length - 1;
-  const box = wraps[i].lastElementChild, others = [...box.children].filter(s => s !== d.sec);
-  const before = others.find(s => { const r = s.getBoundingClientRect(); return y < r.top + r.height / 2; }) || null;
-  const name = d.sec.id.slice(4), cols = plan.cols.map(c => c.names.filter(x => x !== name));
-  const at = before ? cols[i].indexOf(before.id.slice(4)) : cols[i].length;
-  cols[i].splice(at, 0, name);
-  const res = layoutResult(plan, cols, plan.fr, name);
-  const br = box.getBoundingClientRect(), r = before ? before.getBoundingClientRect() : null;
-  const last = others.length ? others[others.length - 1].getBoundingClientRect() : null;
+  const box = wraps[i]._box, others = [...box.children].filter(s => s !== d.sec);
+  const before = others.find(s => { const r = s.getBoundingClientRect(); return r.height > 0 && y < r.top + r.height / 2; }) || null;
+  const at = before ? others.indexOf(before) : others.length;
+  const br = (others.length ? box : wraps[i]).getBoundingClientRect(), r = before ? before.getBoundingClientRect() : null;
+  const shown = others.filter(s => s.getBoundingClientRect().height > 0), last = shown.length ? shown[shown.length - 1].getBoundingClientRect() : null;
   const top = r ? r.top - LAYOUT_GAP / 2 : last ? last.bottom + LAYOUT_GAP / 2 : br.top;
-  return { ...res, same: same(res.cols), left: br.left, width: br.width, top };
-}
-// The arrangement a drop of section `name` gives (`cols`: names by column): the columns it leaves
-// empty removed, those to their right shifting left, the others keeping their fractions; its column
-// count (a spanning column counts its span), and why it cannot be: a spanning section that would
-// share its column, or no room. Else `why` is "".
-function layoutResult(plan, cols, fr, name) {
-  const keep = cols.map(c => c.length > 0), out = cols.filter(c => c.length);
-  const kept = Array.isArray(fr) && fr.length === cols.length ? fr.filter((f, i) => keep[i]) : null;
-  const total = kept ? kept.reduce((a, b) => a + b, 0) : 0;
-  const by = new Map(plan.secs.map(s => [s.name, s])), secs = out.map(c => c.map(x => by.get(x)).filter(Boolean));
-  const spanned = secs.find(c => c.length > 1 && layoutColSpan(c) > 1);
-  const why = spanned ? `${layoutTitle(spanned.find(s => layoutSpan(s) > 1).name)} spans ${layoutColSpan(spanned)} columns alone`
-    : !layoutFits(plan.width, secs) ? `no room: ${layoutTitle(name)} needs ${by.get(name).min} px` : "";
-  return { cols: out, fr: total > 0 ? kept.map(f => f / total) : null, n: layoutCount(secs), why };
-}
-// A new column: while the dragged section fits in one more column at the right (its own column
-// removed when it leaves it empty), a zone at the right edge of the columns takes it. None otherwise.
-function layoutZone(d) {
-  const plan = layoutState.plan, name = d.sec.id.slice(4);
-  const result = layoutResult(plan, [...plan.cols.map(c => c.names.filter(x => x !== name)), [name]], null, name);
-  if (result.why) return null;
-  const r = document.querySelector("main").getBoundingClientRect();
-  return { left: r.right - LAYOUT_ZONE_PX, top: r.top, result };
-}
-// A drop saves its arrangement for its column count; one that removed or added a column sets the
-// user's count (layoutSave).
-function layoutDrop(t) {
-  if (!t || t.why || t.same) return;
-  const plan = layoutState.plan;
-  layoutSave(t.n, { cols: t.cols, fr: t.fr }, t.n !== plan.n || t.cols.length !== plan.cols.length);
-}
-// A section's title: its header's first text.
-function layoutTitle(name) {
-  const h = document.getElementById("sec-" + name).firstElementChild;
-  return h && h.firstChild ? h.firstChild.textContent.trim() : name;
+  return { col: wraps[i]._col, at, left: br.left, width: br.width, top };
 }
 function layoutDragShow(d, x, y) {
-  const t = d.target = layoutTarget(d, x, y), line = document.getElementById("layoutline"), zone = document.getElementById("layoutnew");
-  zone.hidden = !d.zone;
-  if (d.zone) Object.assign(zone.style, { left: d.zone.left + "px", top: d.zone.top + "px", width: LAYOUT_ZONE_PX + "px" });
-  zone.classList.toggle("on", Boolean(t.zone));
-  line.hidden = Boolean(t.zone);
-  if (t.zone) return;
-  line.classList.toggle("no", Boolean(t.why));
+  const t = d.target = layoutTarget(d, x, y), line = document.getElementById("layoutline");
+  line.hidden = false;
   Object.assign(line.style, { left: t.left + "px", width: t.width + "px", top: (t.top - 2) + "px" });
-  line.firstElementChild.textContent = t.why;
 }
 function layoutDragStart(ev) {
-  const h = ev.target.closest("section > h2"), plan = layoutState.plan;
-  if (!h || !plan || plan.phone || ev.button !== 0 || ev.target.closest("button, a, input, select, textarea")) return;
+  const h = ev.target.closest("section > h2"), sec = h && h.parentNode;
+  if (!h || !sec._cardId || narrowLayout() || ev.button !== 0 || ev.target.closest("button, a, input, select, textarea, label")) return;
   const touch = ev.pointerType === "touch", x0 = ev.clientX, y0 = ev.clientY;
-  const d = { sec: h.parentNode, title: h.firstChild ? h.firstChild.textContent.trim() : "", id: ev.pointerId, active: false, target: null };
+  const d = { sec, card: sec._cardId, id: ev.pointerId, active: false, target: null };
   if (!touch) ev.preventDefault();  // no text selection, and the terminal keeps the keys
-  const begin = (x, y) => {
-    d.active = true; d.zone = layoutZone(d);
-    d.sec.classList.add("dragsrc"); document.body.classList.add("layoutdrag"); layoutDragShow(d, x, y);
-  };
+  const begin = (x, y) => { d.active = true; sec.classList.add("dragsrc"); document.body.classList.add("layoutdrag"); layoutDragShow(d, x, y); };
   const timer = touch ? setTimeout(() => { if (layoutState.drag === d) begin(x0, y0); }, LONG_PRESS_MS) : null;
   const move = e => {
     if (e.pointerId !== d.id) return;
@@ -2962,70 +2827,24 @@ function layoutDragStart(ev) {
     clearTimeout(timer);
     for (const [k, f] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) window.removeEventListener(k, f);
     layoutState.drag = null;
-    d.sec.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag");
-    document.getElementById("layoutline").hidden = true; document.getElementById("layoutnew").hidden = true;
-    if (d.active && e && e.type === "pointerup") layoutDrop(d.target);
-  };
-  layoutState.drag = d;
-  window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
-}
-// Moving a member to another member column of the Team section: its line drags it (on a touch screen
-// after a long press), as a section's header does; a line shows where it lands, by team order in its
-// column. Only the column is the user's (rosterMove).
-function rosterDragStart(ev) {
-  const line = ev.target.closest(".mcol > li > .member > .line"), plan = layoutState.plan;
-  if (!line || !plan || plan.phone || ev.button !== 0 || ev.target.closest("button, a, input, select, textarea, label")) return;
-  const item = line.parentNode.parentNode, from = item.parentNode, mark = document.getElementById("layoutline");
-  const touch = ev.pointerType === "touch", x0 = ev.clientX, y0 = ev.clientY;
-  const d = { id: ev.pointerId, active: false, to: null };
-  if (!touch) ev.preventDefault();  // no text selection, and the terminal keeps the keys
-  const show = x => {
-    const cols = [...from.parentNode.children], to = d.to = cols.find(u => x <= u.getBoundingClientRect().right + LAYOUT_GAP / 2) || cols[cols.length - 1];
-    const others = [...to.children].filter(c => c !== item && c._idx != null && c._asleep === item._asleep);
-    const before = others.find(c => c._idx > item._idx), br = to.getBoundingClientRect();
-    const top = before ? before.getBoundingClientRect().top - LAYOUT_GAP / 2
-      : others.length ? others[others.length - 1].getBoundingClientRect().bottom + LAYOUT_GAP / 2 : br.top;
-    mark.hidden = false; mark.classList.remove("no"); mark.firstElementChild.textContent = "";
-    Object.assign(mark.style, { left: br.left + "px", width: br.width + "px", top: (top - 2) + "px" });
-  };
-  const begin = x => { d.active = true; item.classList.add("dragsrc"); document.body.classList.add("layoutdrag"); show(x); };
-  const timer = touch ? setTimeout(() => { if (layoutState.drag === d) begin(x0); }, LONG_PRESS_MS) : null;
-  const move = e => {
-    if (e.pointerId !== d.id) return;
-    if (!d.active) {
-      if (Math.hypot(e.clientX - x0, e.clientY - y0) <= PRESS_SLOP_PX) return;
-      if (touch) return end(null);  // a scroll, not a press
-      begin(e.clientX);
-    } else show(e.clientX);
-  };
-  const end = e => {
-    if (e && e.pointerId !== d.id) return;
-    clearTimeout(timer);
-    for (const [k, f] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) window.removeEventListener(k, f);
-    layoutState.drag = null;
-    item.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag"); mark.hidden = true;
-    if (!d.active) return;
-    // The click that ends a drag does not open or close the terminal.
-    const swallow = c => c.stopPropagation();
-    window.addEventListener("click", swallow, { capture: true, once: true });
-    setTimeout(() => window.removeEventListener("click", swallow, { capture: true }), 0);
-    if (e && e.type === "pointerup" && d.to && d.to !== from) rosterMove(from._team, item._key, d.to._col);
+    sec.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag");
+    document.getElementById("layoutline").hidden = true;
+    if (d.active && e && e.type === "pointerup" && d.target) layoutChange(r => layoutMove(r, d.card, d.target.col, d.target.at));
   };
   layoutState.drag = d;
   window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
 }
 document.querySelector("main").addEventListener("pointerdown", ev => {
-  if (ev.target.closest(".colgrip")) layoutResizeStart(ev);
-  else if (ev.target.closest(".mcol")) rosterDragStart(ev);
+  if (ev.target.closest(".colgrip")) layoutColumnResize(ev);
+  else if (ev.target.closest(".hgrip")) layoutCardResize(ev);
   else layoutDragStart(ev);
 });
-document.querySelector("main").addEventListener("dblclick", ev => { if (ev.target.closest(".colgrip")) layoutResizeAuto(ev); });
-// While a section is dragged on a touch screen, the finger moves it and does not scroll the page.
+// While a card is dragged on a touch screen, the finger moves it and does not scroll the page.
 document.addEventListener("touchmove", ev => { if (layoutState.drag && layoutState.drag.active) ev.preventDefault(); }, { passive: false });
-document.getElementById("layoutreset").addEventListener("click", () => { if (layoutState.plan) layoutSave(layoutState.plan.n, null); });
-// The width only: a change of the page's width recomputes the plan, at most once a frame.
-if (window.ResizeObserver) new ResizeObserver(layoutSoon).observe(document.documentElement);
-else window.addEventListener("resize", layoutSoon);
+document.getElementById("addcol").addEventListener("click", () => layoutChange(layoutAddColumn));
+document.getElementById("layoutreset").addEventListener("click", () => layoutChange(r => layoutReset(r, layoutShown(r), innerWidth, layoutHeight)));
+// A phone and a wider page lay the same cards out differently.
+if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", layoutUpdate);
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);
 const fileDir = p => p.replace(/\/[^/]*$/, "") || "/";
 function fileResolve(rel) {
@@ -3055,7 +2874,7 @@ async function openFile(c, path, at, opts = {}) {
   }
 }
 // The file explorer: a directory on the team's host (`/term/<topic>/<NAME>/list`), from the
-// member's working directory; a directory opens in place, a file in the panel.
+// member's working directory; a directory opens in place, a file in the card.
 async function openDir(c, path, opts = {}) {
   const seq = fileGo(c, opts);
   setText("filepath", path || "…"); setText("fileinfo", "loading…"); replace("filebody");
@@ -3297,41 +3116,58 @@ function termLinkClicks(c) {
     }, true);
   }
 }
-// A managed member's row in the roster (managedEntry fills `main` with the roster's line and adds
-// its status): the session state, last activity and controls, and the terminal under the row.
+// A member's terminal card (docs/layout.md): its header has the member's name, the session state,
+// its last activity, Files, the lifecycle buttons and the x that closes it; the terminal fills its
+// body. Its roster entry (managedEntry) has the session state too, and Start while it is asleep.
 function termCard(topic, name) {
-  const c = { topic, name, open: false, ws: null, xt: null, fit: null, busy: false };
-  const stop = ev => ev.stopPropagation();
+  const c = { topic, name, id: termId(topic, name.toLowerCase()), open: false, ws: null, xt: null, fit: null, busy: false,
+              asleep: false, sess: ["", "none"] };
   c.fields = { sess: el("span", { class: "tsess" }), act: el("span", { class: "num faint", title: "last activity" }) };
-  c.main = el("span", { class: "tmain" });
   c.buttons = {};
   for (const a of ["start", "stop", "restart"])
-    c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), onclick: ev => { stop(ev); termControl(c, a); } });
+    c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), onclick: () => termControl(c, a) });
+  c.rowStart = el("button", { type: "button", class: "tstart", text: "Start", title: "start the member's CLI",
+                              onclick: ev => { ev.stopPropagation(); termControl(c, "start", c.rowStart); } });
   c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
-  c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory",
-                                    onclick: ev => { stop(ev); openDir(c, "", {}); } });
-  const btns = el("span", { class: "tbtns", onclick: stop }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart,
-                  el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh"));
-  c.head = el("div", { class: "line thead", role: "button", "aria-expanded": "false", title: "open or close the terminal",
-                       // A tap on the name shows the member's card (touch), not the terminal.
-                       onclick: ev => { if (!(isTouch && ev.target.closest("[data-card]"))) termToggle(c); } },
-              c.main, c.fields.sess, c.fields.act, btns);
+  c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", {}) });
   c.note = el("div", { class: "tnote" });
+  c.rowNote = el("div", { class: "tnote" });
   c.host = el("div", { class: "tterm" });
-  c.body = el("div", { class: "tbody", hidden: "" }, c.host);
-  c.box = el("div", { class: "member tmember" }, c.head, c.note, c.body);
+  c.box = el("section", { class: "tcard", "aria-label": "terminal of " + name },
+    el("h2", {}, el("span", { class: "tname", text: name }), c.fields.sess, c.fields.act,
+      el("span", { class: "tbtns" }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart,
+        el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
+      el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
+    el("div", { class: "cbody" }, c.note, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
   return c;
 }
-async function termToggle(c) {
-  if (c.open) return termClose(c);
-  c.open = true; c.body.hidden = false; c.head.setAttribute("aria-expanded", "true");
+// A click on a managed member's roster entry: its terminal card opens (layoutShow places it), or,
+// open, comes into view and takes the keys.
+function termShow(c) {
+  if (!c.open) {
+    termAttach(c);
+    layoutStore(layoutOpen(layoutRec(), c.id, true));
+    render();
+  }
+  c.box.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (c.xt) c.xt.focus();
+}
+// The card's x: it detaches and leaves; the member's session keeps running, other viewers stay.
+function termClose(c) {
+  termDetach(c);
+  layoutStore(layoutOpen(layoutRec(), c.id, false));
+  render();
+}
+// Attach the card's terminal (once it is placed: after the first await) and give it the keys.
+async function termAttach(c) {
+  c.open = true;
   let noted = false; try { noted = !!localStorage.getItem("dasteam-term-keys"); localStorage.setItem("dasteam-term-keys", "1"); } catch (e) {}
   termNote(c, noted ? "" : "Keys go to this terminal while it has the focus; the browser keeps a few (Ctrl/Cmd-W, Ctrl-T).");
   try { await loadXterm(); } catch (e) { termNote(c, String(e.message || e), true); return; }
-  if (!c.open) return;
+  if (!c.open || c.xt) return;
   // Links: a web URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, which
   // tmux passes through) opens in a new tab; a file:// hyperlink or a file path in the output opens
-  // the file in the side panel (termFileLinks).
+  // the file in the file card (termFileLinks).
   const openLink = (_ev, uri) => {
     if (/^https?:/i.test(uri)) window.open(uri, "_blank", "noopener");
     else if (/^file:/i.test(uri)) openFile(c, decodeURIComponent(new URL(uri).pathname), null);
@@ -3350,19 +3186,21 @@ async function termToggle(c) {
   ws.binaryType = "arraybuffer"; c.ws = ws;
   const enc = new TextEncoder();
   ws.onmessage = e => { if (c.xt) c.xt.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data)); };
-  ws.onclose = () => { if (c.ws === ws) { c.ws = null; if (c.open) termNote(c, "detached: close and open the terminal to attach again"); } };
+  ws.onclose = () => { if (c.ws === ws) { c.ws = null; if (c.open) termNote(c, "detached: close the card and open it again to attach"); } };
   c.xt.onData(d => { if (ws.readyState === 1) ws.send(enc.encode(d)); });
   c.xt.onBinary(d => { if (ws.readyState === 1) ws.send(Uint8Array.from(d, ch => ch.charCodeAt(0))); });
   c.xt.onResize(({ cols, rows }) => { if (ws.readyState === 1) ws.send(JSON.stringify({ resize: [cols, rows] })); });
+  // The terminal's columns and rows follow the card's size: the card's height, its column's width.
   c.resize = new ResizeObserver(() => { if (c.fit) c.fit.fit(); }); c.resize.observe(c.host);
   c.xt.focus();
 }
-function termClose(c) {
-  c.open = false; c.body.hidden = true; c.head.setAttribute("aria-expanded", "false");
+function termDetach(c) {
+  c.open = false;
   if (c.ws) { const ws = c.ws; c.ws = null; ws.close(); }
   if (c.resize) { c.resize.disconnect(); c.resize = null; }
   if (c.xt) { c.xt.dispose(); c.xt = c.fit = null; }
   c.host.replaceChildren();
+  termNote(c, "");
 }
 function addCard(team) {
   const f = {};
@@ -3406,13 +3244,15 @@ async function submitAdd(a) {
   a.button.disabled = false;
 }
 // The managed team shown (`term.team`): the selected team when it is managed and the page has the
-// token. This keeps one terminal row per member (by lower-cased name, the roster's key) with its
-// session state and last activity current; renderRoster places the rows. Another team, or none,
-// closes them all.
+// token. This keeps one terminal card per member (by lower-cased name, the roster's key) with its
+// session state and last activity current, and attaches those this browser has open
+// (`dasteam-layout`, by team and member), so they reopen after a reload or when the team is shown
+// again. Another team, or none, detaches them all. A member removed from the team takes its card,
+// and what this browser saved of it, with it.
 function termSync(s) {
   const team = (ui.topic && s.token && (s.managed || []).find(t => t.topic === ui.topic)) || null;
   if (term.topic !== (team ? team.topic : null)) {
-    for (const c of term.cards.values()) termClose(c);
+    for (const c of term.cards.values()) { termDetach(c); c.box.remove(); }
     term.cards.clear(); term.add = null; term.topic = team ? team.topic : null;
     document.getElementById("addbody").replaceChildren();
     if (activePopup === "addmember") setPopup(null);
@@ -3426,13 +3266,18 @@ function termSync(s) {
     const key = m.name.toLowerCase();
     seen.add(key);
     if (!term.cards.has(key)) term.cards.set(key, termCard(team.topic, m.name));
-    const c = term.cards.get(key), [st, cls] = sessionText(m), f = c.fields;
-    f.sess.textContent = st; f.sess.className = "tsess " + cls;
+    const c = term.cards.get(key), f = c.fields;
+    c.sess = sessionText(m);
+    f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
     c.asleep = memberAsleep(m);
-    c.box.className = "member tmember" + (c.asleep ? " asleep" : "");
     f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
   }
-  for (const [k, c] of term.cards) if (!seen.has(k)) { termClose(c); term.cards.delete(k); }
+  for (const [k, c] of term.cards) if (!seen.has(k)) { termDetach(c); c.box.remove(); term.cards.delete(k); }
+  const prefix = termId(team.topic, ""), rec = layoutRec();
+  const gone = layoutIds(rec).filter(id => id.startsWith(prefix) && !seen.has(id.slice(prefix.length)));
+  if (gone.length) layoutStore(layoutForget(rec, gone));
+  const open = new Set(layoutRec().open);
+  for (const c of term.cards.values()) if (!c.open && open.has(c.id)) termAttach(c);
   // Add member is a popup (the Team header's button): its form is built once per team.
   if (!term.add) {
     term.add = addCard(team);
@@ -3448,14 +3293,14 @@ function render() {
   section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("prs", s.prs, () => renderPRs(s));
-  termSync(s);  // before the roster, whose managed members' entries are their terminal rows
-  // A row's side of the asleep fold depends on whether its terminal is open (renderRoster).
-  const managed = term.team && term.team.members.map(m => [m.name, m.role, m.cli, m.model, memberAsleep(m), !!term.cards.get(m.name.toLowerCase())?.open]);
-  section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed, rosterView.span, ui.memberCols], () => renderRoster(s));
+  termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
+  // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.
+  const managed = term.team && term.team.members.map(m => [m.name, m.role, m.cli, m.model, sessionText(m), memberAsleep(m), !!term.cards.get(m.name.toLowerCase())?.open]);
+  section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
-  layoutUpdate();  // after the settings and the terminals: Team's width and place follow them
+  layoutUpdate();  // after the settings and the terminals: the cards shown follow them
   section("mail", [s.mail, (s.questions || []).map(q => q.id), mail.open, mail.team, mail.seen], () => renderMail(s));
   section("questions", [s.questions, s.tasks, quest.modal, Math.floor(s.t / 60)], () => renderQuestions(s));
   const mp = s.queue.model && s.queue.model.panel;

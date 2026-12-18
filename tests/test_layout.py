@@ -1,6 +1,9 @@
-"""The dashboard's layout (docs/layout.md): the column count follows the page's width, sections are
-placed by weight, a saved arrangement is used and repaired, the file panel is a column when the page
-has room, and applying a plan moves only the sections whose column or position changed."""
+"""The dashboard's cards (docs/layout.md): the user's columns of cards, one saved record per browser.
+A card has a minimum size; a move goes anywhere and removes the columns it leaves empty, a column
+added with the button stays until the next move ends; a card shown for the first time goes to the
+end of the shortest column, a terminal card to the column right of the roster's, and a card shown
+again to its last place; terminal cards are saved by team and member; Reset gives the default; a
+phone has one column; applying an arrangement moves only the cards whose place changed."""
 
 from __future__ import annotations
 
@@ -11,240 +14,181 @@ from pathlib import Path
 
 PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 
-# The page's pure layout functions, evaluated in Node.
-PLAN = r"""
+# The page's functions of the record, evaluated in Node.
+MODEL = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
-eval(["LAYOUT_SECTIONS", "LAYOUT_TEAM_TERMINALS", "LAYOUT_FILE_MIN", "layoutWeight", "layoutSpan", "layoutColSpan", "layoutCount"]
+eval(["CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["layoutNeed", "layoutFits", "layoutPlace", "layoutArrange", "layoutWidths", "layoutPlan"].map(fn).join("\n")
-     + "\nglobalThis.L = { layoutPlan, LAYOUT_SECTIONS, LAYOUT_TEAM_TERMINALS, LAYOUT_GAP, LAYOUT_PAD };");
-const sections = (...names) => names.map(name => ({ name, min: L.LAYOUT_SECTIONS[name][0], weight: L.LAYOUT_SECTIONS[name][1] }));
-// Team as layoutSections gives it while the shown team is managed: with the terminals, first.
-const TEAM_TERMINALS = { name: "team", min: L.LAYOUT_TEAM_TERMINALS[0], weight: L.LAYOUT_TEAM_TERMINALS[1], first: true };
-const ALL = [TEAM_TERMINALS, ...sections("prs", "tasks", "queue", "alerts", "messages")];
-const OTHERS = sections("team", "prs", "tasks", "queue", "alerts", "messages");
-const TWO = { 2: { cols: [["team", "prs", "tasks"], ["queue", "alerts", "messages"]], fr: null } };  // [web] layout's default
-const cols = p => p.cols.map(c => c.names);
-const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
-// The widths fill the width the plan was made for, and no column is below its minimum.
-const filled = p => {
-  near(p.cols.reduce((w, c) => w + c.width, 0) + (p.cols.length - 1) * L.LAYOUT_GAP + L.LAYOUT_PAD, p.width);
-  for (const c of p.cols) assert.ok(c.width >= c.min - 1e-6, JSON.stringify(c));
-};
+     + ["layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutReconcile", "layoutMove", "layoutAddColumn",
+        "layoutSizeColumn", "layoutSizeCard", "layoutOpen", "layoutForget", "layoutReset", "layoutLoad", "layoutPhone"].map(fn).join("\n")
+     + "\nglobalThis.L = { CARD_MIN, cardMin, LAYOUT_COL_W, LAYOUT_GAP, LAYOUT_PAD, layoutColWidth, layoutDefault, layoutReconcile, layoutMove,"
+     + " layoutAddColumn, layoutSizeColumn, layoutSizeCard, layoutOpen, layoutForget, layoutReset, layoutLoad, layoutPhone, layoutIds };");
+const BASE = ["team", "queue", "prs", "messages", "tasks", "alerts"];
+const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
+const ids = rec => rec.cols.map(c => c.id);
+const flat = () => 0;  // every column equally high
 """
 
 
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
-class TestLayoutPlan(unittest.TestCase):
+class TestCards(unittest.TestCase):
     def node(self, script: str) -> None:
-        subprocess.run(["node", "-e", PLAN + script, str(PAGE)], check=True)
+        subprocess.run(["node", "-e", MODEL + script, str(PAGE)], check=True)
 
-    def test_column_count_by_width(self) -> None:
+    def test_default_and_minimum_sizes(self) -> None:
         self.node(r"""
-// Two columns from [web] layout (Team with the terminals in the first) once both minimums fit:
-// 660 + 520, the gap and the padding.
-assert.equal(L.layoutPlan(1225, ALL, TWO).n, 1);
-let p = L.layoutPlan(1226, ALL, TWO);
-assert.deepEqual(cols(p), [["team", "prs", "tasks"], ["queue", "alerts", "messages"]]);
-filled(p);
-// One column below that: the automatic order, Team with the terminals first.
-assert.deepEqual(cols(L.layoutPlan(1000, ALL, TWO)), [["team", "prs", "tasks", "queue", "alerts", "messages"]]);
-// Three columns: the Queue to the right of the terminals.
-p = L.layoutPlan(1580, ALL, TWO);
-assert.deepEqual(cols(p), [["team"], ["prs", "queue"], ["tasks", "alerts", "messages"]]);
-filled(p);
-// The automatic widths: each column its minimum, the rest by weight (5, 4, 4).
-p = L.layoutPlan(1753, ALL, TWO);
-assert.equal(p.n, 3);
-const rest = 1753 - 32 - 28 - (660 + 520 + 340);
-near(p.cols[0].width, 660 + rest * 5 / 13); near(p.cols[2].width, 340 + rest * 4 / 13);
-// Wider still, more columns; at most one per section.
-assert.equal(L.layoutPlan(1933, ALL, TWO).n, 3);
-assert.equal(L.layoutPlan(1934, ALL, TWO).n, 4);
-assert.equal(L.layoutPlan(5000, ALL, TWO).n, 6);
-// Without the terminals two columns fit earlier; no sections: one empty column.
-assert.equal(L.layoutPlan(1000, OTHERS, TWO).n, 2);
-assert.deepEqual(cols(L.layoutPlan(1500, [], {})), [[]]);
-// Without [web] layout's arrangement two columns are automatic too.
-assert.deepEqual(cols(L.layoutPlan(1000, OTHERS, {})), [["team", "queue"], ["prs", "tasks", "alerts", "messages"]]);
+// A new browser: two columns, Team, Queue and PRs, then Messages, Tasks and Alerts, sharing the
+// window's width; no terminal card is open, no card has a height of its own.
+let rec = L.layoutDefault(BASE, 1600);
+assert.deepEqual(cols(rec), [["team", "queue", "prs"], ["messages", "tasks", "alerts"]]);
+assert.deepEqual(rec.cols.map(c => c.w), [777, 777]);  // (1600 - 32 - 14) / 2
+assert.deepEqual([rec.open, rec.places], [[], {}]);
+assert.ok(rec.cols.every(c => c.cards.every(x => x.h === null)));
+// A card not shown is not placed; a column it leaves empty is not there; a narrow window gives each
+// column at least a new column's width.
+assert.deepEqual(cols(L.layoutDefault(["team", "queue", "prs"], 1600)), [["team", "queue", "prs"]]);
+assert.deepEqual(L.layoutDefault(BASE, 500).cols.map(c => c.w), [340, 340]);
+// The minimum sizes, by card (a terminal card by its kind).
+assert.deepEqual(["queue", "team", "messages", "tasks", "alerts", "prs", "term:t/ada", "file"].map(L.cardMin),
+                 [[520, 200], [340, 160], [340, 200], [340, 160], [340, 120], [340, 120], [660, 240], [480, 240]]);
+// A column is as wide as the user made it, at least its widest card's minimum; a drag below the
+// minimum stops at it, for a column's width and for a card's height alike.
+rec = L.layoutDefault(BASE, 1000);
+assert.deepEqual(rec.cols.map(c => c.w), [477, 477]);
+assert.deepEqual(rec.cols.map(L.layoutColWidth), [520, 477]);  // the Queue's 520
+rec = L.layoutSizeColumn(rec, 1, 200);
+assert.equal(rec.cols[1].w, 340);
+rec = L.layoutSizeColumn(rec, 0, 900.4);
+assert.equal(rec.cols[0].w, 900);
+rec = L.layoutSizeCard(rec, "queue", 50);
+assert.equal(rec.cols[0].cards[1].h, 200);
+rec = L.layoutSizeCard(rec, "alerts", 333.6);
+assert.equal(rec.cols[1].cards[2].h, 334);
 """)
 
-    def test_team_spans_two_columns_on_a_wide_page(self) -> None:
+    def test_moves_and_columns(self) -> None:
         self.node(r"""
-// Team with the terminals as layoutSections gives it: with its span.
-const SPAN = [{ ...TEAM_TERMINALS, span: L.LAYOUT_TEAM_TERMINALS[2] }, ...ALL.slice(1)];
-const spans = p => p.cols.map(c => c.span);
-// Team spans once two member columns fit in what it can take beside the others, which need one
-// column: 2 * 660 + 14, then the Queue's 520, the gap and the padding. Below that, as without the span.
-let p = L.layoutPlan(1899, SPAN, TWO);
-assert.deepEqual(spans(p), [1, 1, 1]);
-assert.deepEqual(cols(p), cols(L.layoutPlan(1899, ALL, TWO)));
-p = L.layoutPlan(1900, SPAN, TWO);
-assert.deepEqual(spans(p), [2, 1]);
-assert.equal(p.n, 3);  // Team's column counts two
-assert.deepEqual(cols(p), [["team"], ["prs", "tasks", "queue", "alerts", "messages"]]);
-near(p.cols[0].width, 2 * 660 + 14);
-filled(p);
-// Wider, it keeps spanning, and the others take more columns as without it; all are placed.
-p = L.layoutPlan(2254, SPAN, TWO);
-assert.equal(p.n, 4);
-assert.deepEqual(cols(p), [["team"], ["prs", "queue"], ["tasks", "alerts", "messages"]]);
-filled(p);
-p = L.layoutPlan(5000, SPAN, TWO);
-assert.deepEqual(spans(p), [2, 1, 1, 1, 1, 1]);
-assert.deepEqual(cols(p).flat().sort(), ["alerts", "messages", "prs", "queue", "tasks", "team"]);
-// Narrow: one column as today; with [web] layout's two columns, two.
-assert.deepEqual(spans(L.layoutPlan(1000, SPAN, TWO)), [1]);
-assert.deepEqual(cols(L.layoutPlan(1300, SPAN, TWO)), TWO[2].cols);
-// A saved arrangement with Team spanning counts its two: it is the one for three columns.
-const saved = { 3: { cols: [["team"], ["queue", "prs", "tasks", "alerts", "messages"]], fr: [0.7, 0.3] } };
-p = L.layoutPlan(2200, SPAN, saved);
-assert.deepEqual(cols(p), saved[3].cols);
-near(p.cols[0].width, (2200 - 32 - 14) * 0.7);
+let rec = L.layoutDefault(BASE, 1600);
+// A card goes to any column and any place in it.
+rec = L.layoutMove(rec, "alerts", 0, 1);
+assert.deepEqual(cols(rec), [["team", "alerts", "queue", "prs"], ["messages", "tasks"]]);
+rec = L.layoutMove(rec, "team", 0, 2);  // its place among the column's other cards
+assert.deepEqual(cols(rec), [["alerts", "queue", "team", "prs"], ["messages", "tasks"]]);
+// "+ Column": an empty column at the right end, kept while it is empty until the next move ends.
+rec = L.layoutAddColumn(rec);
+assert.deepEqual([ids(rec), cols(rec)[2]], [[0, 1, 2], []]);
+assert.equal(rec.cols[2].w, L.LAYOUT_COL_W);
+rec = L.layoutAddColumn(rec);
+rec = L.layoutMove(rec, "prs", 3, 0);  // the move ends: the other empty one goes, this one has a card
+assert.deepEqual([ids(rec), cols(rec)], [[0, 1, 3], [["alerts", "queue", "team"], ["messages", "tasks"], ["prs"]]]);
+rec = L.layoutAddColumn(rec);
+assert.equal(rec.cols[3].id, 4);  // ids are not reused
+rec = L.layoutMove(rec, "team", 0, 0);  // a move within a column ends too: the empty column goes
+assert.deepEqual(ids(rec), [0, 1, 3]);
+// A column a move leaves empty is removed at once, and those to its right shift left.
+rec = L.layoutMove(rec, "messages", 0, 9);
+rec = L.layoutMove(rec, "tasks", 3, 0);
+assert.deepEqual([ids(rec), cols(rec)], [[0, 3], [["team", "alerts", "queue", "messages"], ["tasks", "prs"]]]);
+// A move never fails for lack of room: a column takes the widest minimum of its cards.
+rec = L.layoutSizeColumn(rec, 3, 340);
+rec = L.layoutMove(rec, "queue", 3, 0);
+assert.deepEqual([rec.cols[1].w, L.layoutColWidth(rec.cols[1])], [340, 520]);
 """)
 
-    def test_the_users_column_count(self) -> None:
+    def test_cards_shown_and_hidden(self) -> None:
         self.node(r"""
-// Without the user's count, the width's (ruling 5): four columns fit at 1934.
-const three = { 3: { cols: [["team"], ["prs", "queue"], ["tasks", "alerts", "messages"]], fr: null } };
-assert.equal(L.layoutPlan(1934, ALL, three).n, 4);
-// The user's count is taken while it fits, though the width allows more (ruling 1).
-let p = L.layoutPlan(1934, ALL, three, 3);
-assert.deepEqual(cols(p), three[3].cols);
-assert.equal(L.layoutPlan(5000, ALL, three, 3).n, 3);
-// Narrower than it needs: the width's count with its own saved arrangement; the user's comes back
-// when the width allows it again (ruling 4).
-const both = { ...three, 2: { cols: [["team", "queue"], ["prs", "tasks", "alerts", "messages"]], fr: null } };
-p = L.layoutPlan(1300, ALL, both, 3);
-assert.deepEqual(cols(p), both[2].cols);
-assert.deepEqual(cols(L.layoutPlan(1000, ALL, both, 3)), [["team", "prs", "tasks", "queue", "alerts", "messages"]]);
-assert.deepEqual(cols(L.layoutPlan(1580, ALL, both, 3)), three[3].cols);
-// Team spanning counts two: the user's three is Team spanning and one column, though four fit.
-const SPAN = [{ ...TEAM_TERMINALS, span: L.LAYOUT_TEAM_TERMINALS[2] }, ...ALL.slice(1)];
-const spanned = { 3: { cols: [["team"], ["prs", "tasks", "queue", "alerts", "messages"]], fr: null } };
-assert.equal(L.layoutPlan(2300, SPAN, spanned).n, 4);
-p = L.layoutPlan(2300, SPAN, spanned, 3);
-assert.deepEqual([cols(p), p.cols.map(c => c.span)], [spanned[3].cols, [2, 1]]);
-// The user's three without the span is taken as saved, where Team could span.
-assert.deepEqual(cols(L.layoutPlan(2300, SPAN, three, 3)), three[3].cols);
+// Column heights in px, for the shortest column.
+const tall = { 0: 900, 1: 300, 2: 300 }, height = id => tall[id];
+let rec = L.layoutDefault(BASE, 1600);
+// A card that [web] layout no longer names leaves, its place kept; shown again, it is back there.
+rec = L.layoutSizeCard(rec, "queue", 400);
+rec = L.layoutReconcile(rec, BASE.filter(id => id !== "queue"), height);
+assert.deepEqual(cols(rec), [["team", "prs"], ["messages", "tasks", "alerts"]]);
+assert.deepEqual(rec.places.queue, { col: 0, at: 1, h: 400 });
+rec = L.layoutReconcile(rec, BASE, height);
+assert.deepEqual(cols(rec), [["team", "queue", "prs"], ["messages", "tasks", "alerts"]]);
+assert.deepEqual([rec.cols[0].cards[1].h, rec.places], [400, {}]);
+// A card shown for the first time (the file card) goes to the end of the shortest column, the
+// leftmost of equals.
+rec = L.layoutAddColumn(rec);
+let r2 = L.layoutReconcile(rec, [...BASE, "file"], height);
+assert.deepEqual(cols(r2)[1], ["messages", "tasks", "alerts", "file"]);
+r2 = L.layoutReconcile(rec, [...BASE, "file"], id => ({ 0: 900, 1: 300, 2: 0 })[id]);
+assert.deepEqual(cols(r2)[2], ["file"]);
+// Closed, its place is kept, and its column too, emptied by a card leaving, not by a move; shown
+// again, it is back there. Its column gone (a move ended while it was empty): the rule again.
+let r3 = L.layoutReconcile(r2, BASE, height);
+assert.deepEqual([r3.places.file, cols(r3)[2]], [{ col: 2, at: 0, h: null }, []]);
+assert.deepEqual(cols(L.layoutReconcile(r3, [...BASE, "file"], height))[2], ["file"]);
+r3 = L.layoutMove(r3, "team", 0, 0);
+assert.deepEqual(ids(r3), [0, 1]);
+assert.deepEqual(cols(L.layoutReconcile(r3, [...BASE, "file"], height))[1], ["messages", "tasks", "alerts", "file"]);
+// No card placed and none shown before: a column for the first.
+assert.deepEqual(cols(L.layoutReconcile({ v: 2, next: 0, cols: [], places: {}, open: [] }, ["tasks"], flat)), [["tasks"]]);
 """)
 
-    def test_drops_remove_and_add_columns(self) -> None:
-        subprocess.run(["node", "-e", PLAN + r"""
-// The drag's targets on a small DOM: columns 400 px apart, sections 100 px apart; the page's
-// layoutSave with its storage.
-const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null, removeItem: k => { delete stored[k]; } };
-const rect = (left, top, w, h) => ({ left, top, right: left + w, bottom: top + h, width: w, height: h });
-const secs = {};
-const sec = name => secs[name] ||= { id: "sec-" + name, firstElementChild: { firstChild: { textContent: name } } };
-const main = { children: [] };
-const document = { querySelector: () => main, getElementById: id => secs[id.slice(4)] };
-let layoutUpdate = () => {};
-eval(["LAYOUT_SECTIONS", "LAYOUT_TEAM_TERMINALS", "LAYOUT_FILE_MIN", "layoutWeight", "layoutSpan", "layoutColSpan", "layoutCount", "layoutState"]
-       .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["layoutNeed", "layoutFits", "layoutPlace", "layoutArrange", "layoutWidths", "layoutPlan", "layoutSave", "layoutTarget", "layoutResult",
-        "layoutZone", "layoutDrop", "layoutTitle"].map(fn).join("\n")
-     + "\nObject.assign(globalThis, { S: layoutState, plan: layoutPlan, save: layoutSave, target: layoutTarget, zone: layoutZone, drop: layoutDrop });");
-// The page at `width` as the plan for it lays it out.
-const show = width => {
-  const p = S.plan = plan(width, OTHERS, S.saved, S.saved[S.count] ? S.count : 0);
-  main.children = p.cols.map((c, i) => ({ getBoundingClientRect: () => rect(i * 400, 0, 390, 1000),
-    lastElementChild: { getBoundingClientRect: () => rect(i * 400, 0, 390, 1000),
-      children: c.names.map((n, j) => Object.assign(sec(n), { getBoundingClientRect: () => rect(i * 400, j * 100, 390, 90) })) } }));
-  main.getBoundingClientRect = () => rect(0, 0, p.cols.length * 400 + 16, 1000);
-  return cols(p);
-};
-const drag = name => ({ sec: sec(name), title: name });
-S.saved = { 3: { cols: [["team", "prs"], ["queue"], ["tasks", "alerts", "messages"]], fr: [0.3, 0.3, 0.4] } };
-S.count = 3;
-assert.deepEqual(show(1600), S.saved[3].cols);
-// Ruling 2: the Queue, alone in its column, dropped below the Prs: its column is removed, the one
-// to its right shifts left keeping its fraction, and the result is saved for two columns, the user's.
-let d = drag("queue"), t = target(d, 100, 950);
-assert.deepEqual([t.cols, t.why, t.n], [[["team", "prs", "queue"], ["tasks", "alerts", "messages"]], "", 2]);
-near(t.fr[0], 0.3 / 0.7);
-drop(t);
-assert.deepEqual(S.saved[2].cols, t.cols);
-assert.deepEqual([S.count, stored["dasteam-layout-count"]], [2, "2"]);
-assert.deepEqual(JSON.parse(stored["dasteam-layout"])[2].cols, t.cols);
-assert.deepEqual(show(1600), t.cols);  // two columns, though three fit
-// Ruling 3: one more column fits, so the zone at the right edge is there; Messages dropped in it
-// makes a third column, the user's count again.
-d = drag("messages"); d.zone = zone(d);
-assert.ok(d.zone);
-assert.equal(d.zone.left, 2 * 400 + 16 - 32);
-t = target(d, 800, 300);
-assert.deepEqual([t.zone, t.cols, t.n, t.why], [true, [["team", "prs", "queue"], ["tasks", "alerts"], ["messages"]], 3, ""]);
-assert.equal(target(d, 700, 300).zone, undefined);  // left of the zone: the last column
-drop(t);
-assert.equal(S.count, 3);
-assert.deepEqual(show(1600), t.cols);
-// Where one more column does not fit, there is no zone.
-assert.deepEqual(show(1200), [["team", "prs", "queue"], ["tasks", "alerts", "messages"]]);  // the width's two
-assert.equal(zone(drag("alerts")), null);
-// Ruling 4: a change at a count the width forced is saved for that count, and the user's three
-// comes back with the width.
-t = target(drag("alerts"), 100, 950);
-drop(t);
-assert.deepEqual(S.saved[2].cols, [["team", "prs", "queue", "alerts"], ["tasks", "messages"]]);
-assert.equal(S.count, 3);
-assert.deepEqual(show(1600), [["team", "prs", "queue"], ["tasks", "alerts"], ["messages"]]);
-// Reset layout of the user's count: the width's count again.
-save(3, null);
-assert.deepEqual([S.count, stored["dasteam-layout-count"]], [0, undefined]);
-""", str(PAGE)], check=True)
-
-    def test_saved_arrangements_and_their_repair(self) -> None:
+    def test_terminal_cards(self) -> None:
         self.node(r"""
-// A saved arrangement for three columns, with fractions; Team with the terminals, which it lacks,
-// goes first in the first column, and a column below its minimum is held there while the others
-// share the rest.
-const saved = { 3: { cols: [["prs"], ["queue"], ["tasks", "alerts", "messages"]], fr: [0.2, 0.5, 0.3] } };
-let p = L.layoutPlan(1700, ALL, { ...TWO, ...saved });
-assert.deepEqual(cols(p), [["team", "prs"], ["queue"], ["tasks", "alerts", "messages"]]);
-const avail = 1700 - 32 - 28;
-near(p.cols[0].width, 660); near(p.cols[1].width, (avail - 660) * 0.5 / 0.8); near(p.cols[2].width, (avail - 660) * 0.3 / 0.8);
-filled(p);
-// A count whose saved arrangement does not fit is not taken: these four columns need 1754.
-const four = { 4: { cols: [["team", "queue"], ["prs"], ["tasks"], ["alerts", "messages"]] } };
-assert.equal(L.layoutPlan(1753, ALL, four).n, 3);
-assert.equal(L.layoutPlan(1754, ALL, four).n, 4);
-// Sections not shown (and names it does not know, such as the former Terminals) are left out;
-// those it lacks are added to the lightest column that is wide enough.
-p = L.layoutPlan(1100, OTHERS, { 2: { cols: [["terminals", "team", "prs", "bogus"], ["queue", "messages"]], fr: null } });
-assert.deepEqual(cols(p), [["team", "prs", "tasks", "alerts"], ["queue", "messages"]]);
-// A saved arrangement that leaves a column empty is not used: the automatic one is.
-p = L.layoutPlan(1100, OTHERS, { 2: { cols: [["terminals"], ["team", "prs", "tasks", "queue", "alerts", "messages"]], fr: [0.5, 0.5] } });
-assert.deepEqual(cols(p), cols(L.layoutPlan(1100, OTHERS, {})));
-assert.equal(p.fr, null);
-// A saved arrangement for another count is not used for this one.
-assert.deepEqual(cols(L.layoutPlan(1100, OTHERS, { 3: saved[3] })), cols(L.layoutPlan(1100, OTHERS, {})));
+const ada = "term:t/ada", bob = "term:t/bob", eve = "term:u/eve";
+let rec = L.layoutDefault(BASE, 1600);
+// Opened from the roster: at the end of the column right of the roster card's.
+rec = L.layoutOpen(rec, ada, true);
+assert.deepEqual(rec.open, [ada]);
+rec = L.layoutReconcile(rec, [...BASE, ada], flat);
+assert.deepEqual(cols(rec)[1], ["messages", "tasks", "alerts", ada]);
+// The roster in the last column: its own column.
+let r2 = L.layoutReconcile(L.layoutMove(L.layoutOpen(rec, bob, true), "team", 1, 0), [...BASE, ada, bob], flat);
+assert.deepEqual(cols(r2), [["queue", "prs"], ["team", "messages", "tasks", "alerts", ada, bob]]);
+// Sized, moved and closed: it reopens at its last place and height.
+rec = L.layoutSizeCard(L.layoutMove(rec, ada, 0, 1), ada, 500);
+rec = L.layoutReconcile(L.layoutOpen(rec, ada, false), BASE, flat);
+assert.deepEqual([rec.open, cols(rec)[0], rec.places[ada]], [[], ["team", "queue", "prs"], { col: 0, at: 1, h: 500 }]);
+rec = L.layoutReconcile(L.layoutOpen(rec, ada, true), [...BASE, ada], flat);
+assert.deepEqual([cols(rec)[0], rec.cols[0].cards[1]], [["team", ada, "queue", "prs"], { id: ada, h: 500 }]);
+// Saved by team and member: another team shown, this team's open cards leave and stay open; shown
+// again, they are back in their places.
+rec = L.layoutReconcile(L.layoutOpen(rec, eve, true), [...BASE, eve], flat);
+assert.deepEqual([rec.open, cols(rec)], [[ada, eve], [["team", "queue", "prs"], ["messages", "tasks", "alerts", eve]]]);
+rec = L.layoutReconcile(rec, [...BASE, ada], flat);
+assert.deepEqual(cols(rec)[0], ["team", ada, "queue", "prs"]);
+// A member removed: its card goes, with its place and its being open.
+rec = L.layoutForget(rec, [ada, eve]);
+assert.deepEqual([rec.open, rec.places, L.layoutIds(rec).filter(id => id.startsWith("term:"))], [[], {}, []]);
 """)
 
-    def test_the_file_panel_column(self) -> None:
+    def test_saved_record_and_reset(self) -> None:
         self.node(r"""
-const file = { name: "file", min: 600, weight: 0 };
-// Room for the sections in at least one column beside it: the panel is the last column, and the
-// sections are laid out in the rest of the width.
-let p = L.layoutPlan(2000, [...ALL, file], TWO);
-assert.equal(p.file, "column");
-assert.equal(p.width, 1400);
-assert.deepEqual(cols(p), cols(L.layoutPlan(1400, ALL, TWO)));
-filled(p);
-// Less room than one column needs (Team with the terminals alone needs 692): still a column, so the terminal
-// stays visible beside it; the sections take one column, narrower than their minimum.
-p = L.layoutPlan(1250, [...ALL, file], TWO);
-assert.equal(p.file, "column");
-assert.equal(p.width, 650);
-assert.equal(p.n, 1);
-assert.deepEqual(cols(p), cols(L.layoutPlan(650, ALL, TWO)));
-assert.equal(L.layoutPlan(1250, ALL, TWO).file, null);
+// A record saved and read back is the same; an older one (arrangements by column count) or none
+// gives the default (null); entries it cannot use are left out.
+let rec = L.layoutReconcile(L.layoutOpen(L.layoutAddColumn(L.layoutDefault(BASE, 1600)), "term:t/ada", true), [...BASE, "term:t/ada"], flat);
+rec = L.layoutReconcile(L.layoutSizeCard(rec, "prs", 300), BASE.filter(id => id !== "alerts"), flat);
+assert.deepEqual(L.layoutLoad(JSON.stringify(rec)), rec);
+assert.equal(L.layoutLoad(JSON.stringify({ 2: { cols: [["team"], ["queue"]], fr: null } })), null);
+assert.equal(L.layoutLoad(null), null);
+assert.equal(L.layoutLoad("{"), null);
+const bad = { v: 2, next: 0, cols: [{ id: 4, w: -1, cards: [{ id: "team", h: "x" }, { id: "bogus" }, { id: "team" }, null] }, { id: 4, cards: [] }, { cards: [] }],
+              places: { queue: { col: 4, at: 0, h: null }, team: { col: 4, at: 1 }, nope: { col: 1, at: 0 } }, open: ["term:t/a", "term:t/a", "queue"] };
+assert.deepEqual(L.layoutLoad(JSON.stringify(bad)), { v: 2, next: 5, cols: [{ id: 4, w: L.LAYOUT_COL_W, cards: [{ id: "team", h: null }] }],
+                                                     places: { queue: { col: 4, at: 0, h: null } }, open: ["term:t/a"] });
+// Reset layout: the default arrangement of the cards shown, the open terminal cards kept and placed
+// as when they open; no place of a closed card is kept.
+const reset = L.layoutReset(rec, [...BASE.filter(id => id !== "alerts"), "term:t/ada"], 1600, flat);
+assert.deepEqual(cols(reset), [["team", "queue", "prs"], ["messages", "tasks", "term:t/ada"]]);
+assert.deepEqual([reset.open, reset.places], [["term:t/ada"], {}]);
+assert.ok(reset.cols.every(c => c.cards.every(x => x.h === null)));
 """)
 
-    def test_apply_moves_only_changed_sections(self) -> None:
+    def test_phone_is_one_column(self) -> None:
+        self.node(r"""
+// The roster, the open terminal cards under it, then the others, in the order shown.
+assert.deepEqual(L.layoutPhone(["queue", "team", "prs", "term:t/a", "file", "term:t/b"]), ["team", "term:t/a", "term:t/b", "queue", "prs", "file"]);
+assert.deepEqual(L.layoutPhone(["queue", "term:t/a"]), ["term:t/a", "queue"]);
+""")
+
+    def test_apply_moves_only_changed_cards(self) -> None:
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
@@ -252,59 +196,67 @@ const pick = re => page.match(re)[0];
 // A minimal DOM that counts every move of a node that already has a parent, by its id.
 const moved = [];
 class Node {
-  constructor(tag, id) { this.tag = tag; this.id = id || ""; this.children = []; this.parentNode = null; this.hidden = false; this.style = {}; this.className = ""; }
-  get firstElementChild() { return this.children[0] || null; }
-  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  constructor(tag, id) { this.tag = tag; this.id = id || ""; this.children = []; this.parentNode = null; this.hidden = false; this.style = {}; this.className = "";
+                         this.classList = { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); }, contains(c) { return this.on.has(c); } }; }
   detach() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); moved.push(this.id); } }
   append(...kids) { for (const k of kids) { k.detach(); k.parentNode = this; this.children.push(k); } }
   insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
-  remove() { this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
 }
-const main = new Node("main"), hidden = new Node("div", "area-hidden"), reset = new Node("button", "layoutreset");
-const secs = {};
-for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages"]) secs["sec-" + n] = new Node("section", "sec-" + n);
+const main = new Node("main"), hidden = new Node("div", "area-hidden"), secs = {};
+for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages", "file"]) hidden.append(secs["sec-" + n] = new Node("section", "sec-" + n));
 const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.className = attrs.class; n.append(...kids); return n; };
-const document = { querySelector: () => main, getElementById: id => secs[id] || { "area-hidden": hidden, layoutreset: reset }[id],
-                   body: { classList: { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); } } } };
-const spans = [], rosterSpan = k => spans.push(k);  // the Team section's member columns, from each plan applied
-eval(pick(/^const layoutState = .*$/m) + "\n" + ["layoutOrder", "layoutColumn", "applyLayout"].map(
-  n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n") + "\nglobalThis.apply = applyLayout; globalThis.layoutState = layoutState;");
-const plan = (...cs) => ({ n: cs.length, file: null, fr: null, cols: cs.map(names => ({ names, min: 0, weight: 1, width: 100 })) });
-const shape = () => main.children.map(w => w.lastElementChild.children.map(s => s.id.slice(4)));
-// The first plan builds the columns: one column grows to three.
-const first = main; first.append(el("div", { class: "lcol" }, el("div", { class: "colgrip" }), el("div", { class: "col" })));
-first.children[0].lastElementChild.append(...Object.values(secs));
+const document = { querySelector: () => main, getElementById: id => secs[id] || { "area-hidden": hidden }[id] };
+const term = { cards: new Map() };
+const ada = { id: "term:t/ada", box: new Node("section", "term-ada") };
+term.cards.set("ada", ada);
+eval(["CARD_MIN", "cardMin"].map(n => pick(new RegExp("^const " + n + " = .*$", "m"))).join("\n") + "\n"
+     + ["layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
+     + "\nglobalThis.apply = applyLayout;");
+const plan = (...cs) => ({ phone: false, cols: cs.map(([id, width, cards]) => ({ id, width, cards: cards.map(c => typeof c === "string" ? { id: c, h: null } : c) })) });
+const shape = () => main.children.map(w => [w._col, w._box.children.map(s => s.id)]);
 moved.length = 0;
-apply(plan(["team", "messages"], ["prs", "queue"], ["tasks", "alerts"]));
-assert.deepEqual(shape(), [["team", "messages"], ["prs", "queue"], ["tasks", "alerts"]]);
-assert.ok(!moved.includes("sec-team"), moved.join());
-// Only the last column's grip is hidden; each column's width is its flex grow.
-assert.deepEqual(main.children.map(w => w.firstElementChild.hidden), [false, false, true]);
-assert.equal(main.children[1].style.flex, "100 1 0px");
+// The first plan builds the columns, each its width; a card's minimum height is set, and its own
+// height when it has one.
+apply(plan([0, 700, ["team", "queue", { id: "prs", h: 300 }]], [1, 400, ["messages", "tasks", "alerts"]]));
+assert.deepEqual(shape(), [[0, ["sec-team", "sec-queue", "sec-prs"]], [1, ["sec-messages", "sec-tasks", "sec-alerts"]]]);
+assert.deepEqual(main.children.map(w => w.style.width), ["700px", "400px"]);
+assert.deepEqual([secs["sec-prs"].style.height, secs["sec-prs"].classList.contains("sized"), secs["sec-team"].style.height], ["300px", true, ""]);
+assert.deepEqual([secs["sec-queue"].style.minHeight, secs["sec-team"]._cardId], ["200px", "team"]);
+assert.deepEqual(hidden.children.map(s => s.id), ["sec-file"]);
 // The same plan again moves nothing.
 moved.length = 0;
-apply(plan(["team", "messages"], ["prs", "queue"], ["tasks", "alerts"]));
+apply(plan([0, 700, ["team", "queue", { id: "prs", h: 300 }]], [1, 400, ["messages", "tasks", "alerts"]]));
 assert.deepEqual(moved, []);
-// One section to another column, or to another place in its own: only it moves.
-apply(plan(["team", "messages", "alerts"], ["prs", "queue"], ["tasks"]));
+// One card to another column, or to another place in its own: only it moves. A terminal card is
+// placed from its member's card; an empty column (added with the button) shows its drop zone.
+apply(plan([0, 700, ["team", "queue", "prs", "alerts"]], [1, 400, ["messages", "tasks"]], [2, 340, []]));
 assert.deepEqual(moved, ["sec-alerts"]);
+assert.deepEqual(main.children.map(w => w._empty.hidden), [true, true, false]);
+assert.equal(secs["sec-prs"].classList.contains("sized"), false);
 moved.length = 0;
-apply(plan(["messages", "alerts", "team"], ["prs", "queue"], ["tasks"]));
-assert.deepEqual(moved, ["sec-team"]);
-// Fewer columns: the sections of the removed one move, the column goes; a section not shown waits
-// in the hidden area; the file panel's column narrows the page.
+apply(plan([0, 700, ["queue", "prs", "alerts", "team"]], [2, 340, ["term:t/ada"]], [1, 400, ["messages", "tasks"]]));
+assert.deepEqual(moved.filter(Boolean), ["sec-team"]);  // and a column element: their order changed
+assert.deepEqual(shape().map(c => c[0]), [0, 2, 1]);
+assert.equal(ada.box.parentNode, main.children[1]._box);
+// A column no longer in the plan goes; its cards, when not placed elsewhere, wait in the hidden area.
 moved.length = 0;
-apply({ ...plan(["messages", "alerts", "team", "tasks"], ["prs"]), file: "column" });
-assert.deepEqual(shape(), [["messages", "alerts", "team", "tasks"], ["prs"]]);
-assert.deepEqual(hidden.children.map(s => s.id), ["sec-queue"]);
-assert.deepEqual(moved.sort(), ["sec-queue", "sec-tasks"]);
-assert.ok(document.body.classList.on.has("filecol"));
-// The Reset button shows while this count has a saved arrangement.
-assert.equal(reset.hidden, true);
-layoutState.saved[2] = { cols: [], fr: null };
-apply(plan(["messages", "alerts", "team", "tasks"], ["prs"]));
-assert.equal(reset.hidden, false);
+apply(plan([0, 700, ["queue", "prs", "alerts", "team", "messages"]]));
+assert.deepEqual(shape(), [[0, ["sec-queue", "sec-prs", "sec-alerts", "sec-team", "sec-messages"]]]);
+assert.deepEqual(hidden.children.map(s => s.id).sort(), ["sec-file", "sec-tasks", "term-ada"]);
+// A phone: one column, no widths, no heights.
+apply({ phone: true, cols: [{ id: -1, width: 0, cards: [{ id: "team", h: null }, { id: "queue", h: 300 }] }] });
+assert.deepEqual([main.children[0].style.width, secs["sec-queue"].style.height, secs["sec-queue"].style.minHeight], ["", "", ""]);
 """, str(PAGE)], check=True)
+
+    def test_what_the_width_driven_layout_had_is_gone(self) -> None:
+        page = PAGE.read_text()
+        for gone in ("layoutPlan", "layoutArrange", "layoutZone", "rosterSpan", "rosterMove", "dasteam-layout-count",
+                     "dasteam-roster-cols", "LIST_MAX", 'class: "more', "managedEntry(c, r, fold, kids)", "fileresize", "--side-w"):
+            self.assertNotIn(gone, page)
+        # The header has "+ Column"; the card model saves one record per browser.
+        self.assertIn('id="addcol"', page[page.index("<header>"):page.index("</header>")])
+        self.assertEqual(page.count('localStorage.setItem("dasteam-layout"'), 1)
 
 
 if __name__ == "__main__":
