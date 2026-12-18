@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import unittest
 from typing import Any
+from unittest import mock
 
 from dasteam.config import QueueConfig
+from dasteam.queue import scheduler
 from dasteam.queue.dispatcher import LOCAL_WORKER_NAME
 from dasteam.queue.scheduler import (
     LOCAL_HOST,
@@ -213,6 +215,19 @@ class TestMemoryPlacement(unittest.TestCase):
         self.assertEqual(first.placed[("j", "T1")]["host"], "mac2")
         self.assertEqual(_started_on(first), _started_on(second))
         self.assertEqual(_started_on(second), {"mac2": 1})
+
+    def test_memory_wait_search_is_logarithmic_in_the_placed_work(self) -> None:
+        # Every placement adds a predicted end. With four GiB on either host, later candidates
+        # search many of those ends before admission accepts them. The old linear walk made
+        # Theta(ready**2 * hosts) admission calls; the logarithmic search stays below 16 per shard.
+        n = 128
+        workers = [_view(LOCAL_WORKER_NAME, 2.0, avail_room_gib=4.0),
+                   _view("mac2", 2.0, avail_room_gib=4.0)]
+        job = _job("j", [_spec(f"T{i}") for i in range(n)])
+        with mock.patch.object(scheduler, "_check_admission", wraps=scheduler._check_admission) as check:
+            res = _plan([job], workers)
+        self.assertEqual(len(res.placed), n)
+        self.assertLessEqual(check.call_count, 16 * n)
 
 
 class TestPooledHistory(unittest.TestCase):
