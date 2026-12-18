@@ -12,10 +12,11 @@ PALETTE_NAMES = ("default", "solarized", "nord", "contrast")
 PALETTE_RE = re.compile(r':root\[data-palette="([^"]+)"\]\s*\{(.*?)^\}', re.MULTILINE | re.DOTALL)
 COLOUR_RE = re.compile(r"(--[\w-]+):\s*light-dark\((#[0-9a-f]{6}),\s*(#[0-9a-f]{6})\);")
 PANEL_RE = re.compile(r"--panel-day:\s*(#[0-9a-f]{6});\s*--panel-night:\s*(#[0-9a-f]{6});")
+ROOT_RE = re.compile(r"^:root\s*\{(.*?)^\}", re.MULTILINE | re.DOTALL)
 TERMINAL_RE = re.compile(
     r"--term:\s*light-dark\(\s*"
-    r"color-mix\(in srgb,\s*var\(--panel-day\)\s*calc\(100%\s*-\s*var\(--terminal-day\)\),\s*white\),\s*"
-    r"color-mix\(in srgb,\s*var\(--panel-night\)\s*calc\(100%\s*-\s*var\(--terminal-night\)\),\s*black\)\s*\);",
+    r"color-mix\(in srgb,\s*var\(--panel-day\)\s*calc\(100%\s*-\s*var\(--terminal-day\)\),\s*var\(--terminal-day-tint\)\),\s*"
+    r"color-mix\(in srgb,\s*var\(--panel-night\)\s*calc\(100%\s*-\s*var\(--terminal-night\)\),\s*var\(--terminal-night-tint\)\)\s*\);",
     re.DOTALL,
 )
 
@@ -27,13 +28,23 @@ def mix(panel: str, target: str, depth: float) -> str:
     return "#" + "".join(f"{channel:02x}" for channel in channels)
 
 
-def palettes(terminal_day: float = 50, terminal_night: float = 25) -> dict[str, dict[str, dict[str, str]]]:
-    """The named day/night colours, including the terminal mix the page's root declaration derives."""
+def palettes(terminal_day: float | None = None, terminal_night: float | None = None,
+             terminal_day_tint: str | None = None,
+             terminal_night_tint: str | None = None) -> dict[str, dict[str, dict[str, str]]]:
+    """Resolve the page's root terminal variables before deriving each palette's terminal colour."""
     text = PAGE.read_text(encoding="utf-8")
-    has_terminal_mix = TERMINAL_RE.search(text) is not None
+    root = ROOT_RE.search(text)
+    terminal = TERMINAL_RE.search(text)
+    if not root or not terminal:
+        raise AssertionError("the terminal color-mix must resolve its percentages and tints from root variables")
+    root_values = dict(re.findall(r"(--[\w-]+):\s*([^;]+);", root.group(1)))
+    day_depth = float(root_values["--terminal-day"].removesuffix("%")) if terminal_day is None else terminal_day
+    night_depth = float(root_values["--terminal-night"].removesuffix("%")) if terminal_night is None else terminal_night
+    day_tint = terminal_day_tint or root_values["--terminal-day-tint"]
+    night_tint = terminal_night_tint or root_values["--terminal-night-tint"]
     found = {}
     for match in PALETTE_RE.finditer(text):
-        values = {"day": {}, "night": {}}
+        values = {"day": {"--terminal-tint": day_tint}, "night": {"--terminal-tint": night_tint}}
         for name, day, night in COLOUR_RE.findall(match.group(2)):
             values["day"][name] = day
             values["night"][name] = night
@@ -41,9 +52,8 @@ def palettes(terminal_day: float = 50, terminal_night: float = 25) -> dict[str, 
         if panel:
             day, night = panel.groups()
             values["day"]["--panel"], values["night"]["--panel"] = day, night
-            if has_terminal_mix:
-                values["day"]["--term"] = mix(day, "#ffffff", terminal_day)
-                values["night"]["--term"] = mix(night, "#000000", terminal_night)
+            values["day"]["--term"] = mix(day, day_tint, day_depth)
+            values["night"]["--term"] = mix(night, night_tint, night_depth)
         found[match.group(1)] = values
     return found
 
@@ -84,19 +94,18 @@ class TestWebPalettes(unittest.TestCase):
                 self.assertGreaterEqual(muted_panel, floor)
                 self.assertGreaterEqual(accent_panel, 3.0)
 
-    def test_a_terminal_is_darker_by_night_and_brighter_by_day_than_its_panel(self) -> None:
-        """The derived terminal background goes beyond the panel except at the contrast palette's extremes."""
+    def test_a_terminal_mixes_between_its_panel_and_tint(self) -> None:
         for name, modes in palettes().items():
             for mode, colours in modes.items():
                 with self.subTest(palette=name, mode=mode):
-                    term, panel = luminance(colours["--term"]), luminance(colours["--panel"])
-                    extreme = (mode == "night" and panel < 0.001) or (mode == "day" and panel > 0.999)
-                    if extreme:
-                        self.assertEqual(colours["--term"], colours["--panel"])
-                    elif mode == "night":
-                        self.assertLess(term, panel)
-                    else:
-                        self.assertGreater(term, panel)
+                    for i in (1, 3, 5):
+                        panel = int(colours["--panel"][i:i + 2], 16)
+                        tint = int(colours["--terminal-tint"][i:i + 2], 16)
+                        term = int(colours["--term"][i:i + 2], 16)
+                        if panel <= tint:
+                            self.assertTrue(panel <= term <= tint)
+                        else:
+                            self.assertTrue(tint <= term <= panel)
                     floor = 7.0 if name == "contrast" else 4.5
                     self.assertGreaterEqual(contrast_ratio(colours["--text"], colours["--term"]), floor)
 
@@ -106,14 +115,30 @@ class TestWebPalettes(unittest.TestCase):
                 with self.subTest(palette=name, mode=mode):
                     self.assertEqual(colours["--term"], colours["--panel"])
 
-    def test_the_contrast_terminal_keeps_black_and_white(self) -> None:
-        for depth in (0, 12.5, 50, 100):
-            with self.subTest(depth=depth):
-                modes = palettes(terminal_day=depth, terminal_night=depth)["contrast"]
-                self.assertEqual(modes["day"]["--term"], modes["day"]["--panel"])
-                self.assertEqual(modes["day"]["--term"], "#ffffff")
-                self.assertEqual(modes["night"]["--term"], modes["night"]["--panel"])
-                self.assertEqual(modes["night"]["--term"], "#000000")
+    def test_default_terminals_are_not_lighter_and_are_warmer_than_before(self) -> None:
+        for name, modes in palettes().items():
+            for mode, colours in modes.items():
+                if name == "contrast" and mode == "night":
+                    continue  # black cannot become warmer without becoming lighter
+                with self.subTest(palette=name, mode=mode):
+                    if mode == "day":
+                        old = mix(colours["--panel"], "#ffffff", 50)
+                    else:
+                        old = mix(colours["--panel"], "#000000", 25)
+                    new = colours["--term"]
+                    self.assertLessEqual(luminance(new), luminance(old))
+                    old_warmth = int(old[1:3], 16) - int(old[5:7], 16)
+                    new_warmth = int(new[1:3], 16) - int(new[5:7], 16)
+                    if mode == "night":
+                        self.assertGreater(new_warmth, old_warmth)
+                    else:
+                        self.assertGreaterEqual(new_warmth, old_warmth)
+
+    def test_full_terminal_depth_is_the_tint(self) -> None:
+        for name, modes in palettes(terminal_day=100, terminal_night=100).items():
+            for mode, colours in modes.items():
+                with self.subTest(palette=name, mode=mode):
+                    self.assertEqual(colours["--term"], colours["--terminal-tint"])
 
 
 if __name__ == "__main__":
