@@ -39,6 +39,12 @@ def _write(p: Path, size: int = 8 * KIB, byte: bytes = b"x") -> Path:
     return p
 
 
+def _dir_allocation(path: Path) -> int:
+    """The bytes the filesystem allocates to the directories at and below `path`: none on some
+    filesystems, a block each on others (ext4), so a test of sizes adds what its tree's directories take."""
+    return sum(os.lstat(d).st_blocks * 512 for d, _dirs, _files in os.walk(path))
+
+
 class _Base(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -75,7 +81,7 @@ class TestWalk(_Base):
         _write(t / "out" / "debug" / "obj")
         _write(t / "pkg" / "__pycache__" / "m.pyc")
         facts = self.scan("Hector-build")
-        self.assertEqual(facts["apparent"]["other"], 0)
+        self.assertEqual(facts["other_files"], 0)
         self.assertGreater(facts["apparent"]["build"], 0)
         self.assertEqual(scratch_report.verdict(facts, None)[0], "build-output-only")
 
@@ -94,7 +100,7 @@ class TestWalk(_Base):
         _write(u / "lakefile.toml", 0)
         _write(u / "Cargo.toml", 0)
         facts = self.scan("Hector-loose")
-        self.assertEqual(facts["apparent"]["build"], 16 * KIB)
+        self.assertEqual(facts["apparent"]["build"], 16 * KIB + _dir_allocation(u / ".lake") + _dir_allocation(u / "target"))
         self.assertEqual(facts["other_files"], 3)  # the two manifests and the unsigned tag
 
     def test_hardlinks_count_once_and_links_from_outside_free_nothing(self) -> None:
