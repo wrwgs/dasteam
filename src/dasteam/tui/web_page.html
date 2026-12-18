@@ -1009,10 +1009,10 @@ function layoutSizeColumn(rec, col, w) {
   if (c) c.w = Math.round(Math.max(w, layoutColMin(c)));
   return rec;
 }
-function layoutSizeCard(rec, id, h) {
+function layoutSizeCard(rec, id, h, min = cardMin(id)[1]) {
   rec = layoutCopy(rec);
   const at = layoutFind(rec, id);
-  if (at) rec.cols[at[0]].cards[at[1]].h = Math.round(Math.max(h, cardMin(id)[1]));
+  if (at) rec.cols[at[0]].cards[at[1]].h = Math.round(Math.max(h, min));
   return rec;
 }
 // A terminal card opened or closed: in the open ones or not (its place follows: layoutReconcile).
@@ -2770,7 +2770,8 @@ function cardNode(id) {
 }
 // The plan on the page: `cols`, each with its id, width and cards ({ id, h }); `phone`. Each card
 // moves only when its column or its place in it changed; a card no longer placed waits in the hidden
-// area; a column's width and a card's height are set, a card's minimum height too.
+// area; a column's width and a card's height are set. A card's minimum height bounds only the drag
+// that sizes it (`layoutCardResize`); a card the user has not sized takes its content's height.
 function applyLayout(plan) {
   const main = document.querySelector("main"), hidden = document.getElementById("area-hidden");
   const old = [...main.children], byId = new Map(old.map(w => [w._col, w]));
@@ -2787,9 +2788,8 @@ function applyLayout(plan) {
     for (const x of c.cards) {
       const n = cardNode(x.id);
       if (!n) continue;
-      const h = plan.phone || !x.h ? "" : x.h + "px", min = plan.phone ? "" : cardMin(x.id)[1] + "px";
+      const h = plan.phone || !x.h ? "" : x.h + "px";
       if (n.style.height !== h) n.style.height = h;
-      if (n.style.minHeight !== min) n.style.minHeight = min;
       n.classList.toggle("sized", Boolean(h));
       n._cardId = x.id;
     }
@@ -2817,12 +2817,22 @@ function layoutColumnResize(ev) {
   layoutGripDrag(ev, ev.target, e => { const v = Math.max(min, w0 + e.clientX - x0); w.style.width = v + "px"; return v; },
                  v => layoutChange(r => layoutSizeColumn(r, c.id, v)));
 }
+// The lowest a card can be dragged to: its table minimum, or its content's own height when that is
+// less (a short list is not held open with empty space below it). The content's height is the
+// card's with no height of its own, read before the drag sets one.
+function layoutCardMinHeight(sec, id) {
+  const own = sec.style.height;
+  sec.style.height = "";
+  const natural = Math.ceil(sec.getBoundingClientRect().height);
+  sec.style.height = own;
+  return Math.min(cardMin(id)[1], natural);
+}
 function layoutCardResize(ev) {
   const sec = ev.target.closest("section"), id = sec._cardId;
   if (!id) return;
-  const h0 = sec.getBoundingClientRect().height, y0 = ev.clientY, min = cardMin(id)[1];
+  const h0 = sec.getBoundingClientRect().height, y0 = ev.clientY, min = layoutCardMinHeight(sec, id);
   layoutGripDrag(ev, ev.target, e => { const v = Math.max(min, h0 + e.clientY - y0); sec.style.height = v + "px"; sec.classList.add("sized"); return v; },
-                 v => layoutChange(r => layoutSizeCard(r, id, v)));
+                 v => layoutChange(r => layoutSizeCard(r, id, v, min)));
 }
 // Moving a card: its header drags it (on a touch screen after a long press) into any column, at any
 // place; a line shows where it lands. The column under the pointer, and the place before the first

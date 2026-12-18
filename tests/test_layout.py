@@ -94,6 +94,9 @@ rec = L.layoutSizeCard(rec, "queue", 50);
 assert.equal(rec.cols[0].cards[1].h, 200);
 rec = L.layoutSizeCard(rec, "alerts", 333.6);
 assert.equal(rec.cols[1].cards[2].h, 334);
+// A card whose content is shorter than the table's minimum may be dragged down to its content.
+rec = L.layoutSizeCard(rec, "alerts", 60, 71);
+assert.equal(rec.cols[1].cards[2].h, 71);
 """)
 
     def test_moves_and_columns(self) -> None:
@@ -278,18 +281,25 @@ assert.deepEqual(L.layoutPhone(["queue", "term:t/a"]), ["term:t/a", "queue"]);
     def test_apply_moves_only_changed_cards(self) -> None:
         subprocess.run(["node", "-e", DOM + r"""
 eval(["CARD_MIN", "cardMin"].map(n => pick(new RegExp("^const " + n + " = .*$", "m"))).join("\n") + "\n"
-     + ["layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
+     + ["layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout", "layoutCardMinHeight"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
      + "\nglobalThis.apply = applyLayout;");
+// The lowest a card is dragged to: the table's minimum, or less when its content is shorter; the
+// card's own height is put back.
+const fakeCard = natural => ({ style: { height: "300px" }, getBoundingClientRect() { return { height: this.style.height ? parseFloat(this.style.height) : natural }; } });
+const short = fakeCard(70.4), tall = fakeCard(500);
+assert.deepEqual([layoutCardMinHeight(short, "prs"), short.style.height], [71, "300px"]);
+assert.deepEqual([layoutCardMinHeight(tall, "prs"), tall.style.height], [120, "300px"]);
 const plan = (...cs) => ({ phone: false, cols: cs.map(([id, width, cards]) => ({ id, width, cards: cards.map(c => typeof c === "string" ? { id: c, h: null } : c) })) });
 const shape = () => main.children.map(w => [w._col, w._box.children.map(s => s.id)]);
 moved.length = 0;
-// The first plan builds the columns, each its width; a card's minimum height is set, and its own
-// height when it has one.
+// The first plan builds the columns, each its width; a sized card has its height, an unsized one
+// none (it takes its content's height, however short); no card has a minimum height of its own: it
+// bounds the drag only.
 apply(plan([0, 700, ["team", "queue", { id: "prs", h: 300 }]], [1, 400, ["messages", "tasks", "alerts"]]));
 assert.deepEqual(shape(), [[0, ["sec-team", "sec-queue", "sec-prs"]], [1, ["sec-messages", "sec-tasks", "sec-alerts"]]]);
 assert.deepEqual(main.children.map(w => w.style.width), ["700px", "400px"]);
 assert.deepEqual([secs["sec-prs"].style.height, secs["sec-prs"].classList.contains("sized"), secs["sec-team"].style.height], ["300px", true, ""]);
-assert.deepEqual([secs["sec-queue"].style.minHeight, secs["sec-team"]._cardId], ["200px", "team"]);
+assert.deepEqual([secs["sec-queue"].style.minHeight, secs["sec-prs"].style.minHeight, secs["sec-team"]._cardId], [undefined, undefined, "team"]);  // never set
 assert.deepEqual(hidden.children.map(s => s.id), ["sec-file"]);
 // The same plan again moves nothing.
 moved.length = 0;
@@ -313,7 +323,7 @@ assert.deepEqual(shape(), [[0, ["sec-queue", "sec-prs", "sec-alerts", "sec-team"
 assert.deepEqual(hidden.children.map(s => s.id).sort(), ["sec-file", "sec-tasks", "term-ada"]);
 // A phone: one column, no widths, no heights.
 apply({ phone: true, cols: [{ id: -1, width: 0, cards: [{ id: "team", h: null }, { id: "queue", h: 300 }] }] });
-assert.deepEqual([main.children[0].style.width, secs["sec-queue"].style.height, secs["sec-queue"].style.minHeight], ["", "", ""]);
+assert.deepEqual([main.children[0].style.width, secs["sec-queue"].style.height, secs["sec-queue"].style.minHeight], ["", "", undefined]);
 """, str(PAGE)], check=True)
 
     def test_the_default_and_reset_fit_the_page(self) -> None:
