@@ -2120,6 +2120,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                tree=str(sh.get("tree") or "home"),
                                 **_mapped_fields(
                                     est, job["id"], private_copy=remote_private,
                                     resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
@@ -2162,6 +2163,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                tree=str(sh.get("tree") or "home"),
                                 **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
                             )
                         )
@@ -2225,6 +2227,7 @@ class Dispatcher:
                                 timeout_s=spec.get("timeout_s"),
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
+                                tree=str(sh.get("tree") or "home"),
                                 **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
                             )
                         )
