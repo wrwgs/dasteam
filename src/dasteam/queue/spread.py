@@ -79,8 +79,10 @@ def static_reason(job: dict[str, Any]) -> str | None:
     dispatcher's host (`home_reason`): the job needs a build closure to replicate (`no-build`)
     made of builds alone (`build-after-task`), tasks to share (`no-task`), and tasks that write
     nothing into the workspace, since such outputs stay in the tree of the host that ran them and a
-    later shard on the other host would not see them (`task-writes`). Writes outside the workspace
-    are where they are for a job on one remote host too."""
+    later shard on the other host would not see them (`task-writes`). For the same reason, no
+    shard may depend on a task with declared writes (`task-chain`), wherever that task writes.
+    Writes outside the workspace are where they are for a job on one remote host too when no
+    shard depends on the writer."""
     why = home_reason(job)
     if why is not None:
         return why
@@ -97,6 +99,9 @@ def static_reason(job: dict[str, Any]) -> str | None:
     ws = str(job["manifest"].get("workspace") or "")
     if any(paths_inside(str(w), ws) for s in tasks for w in s.get("writes") or []):
         return "task-writes"
+    writing_tasks = {s.get("id") for s in tasks if s.get("writes")}
+    if any(dep in writing_tasks for s in shards for dep in s.get("after") or []):
+        return "task-chain"
     return None
 
 

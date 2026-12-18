@@ -97,6 +97,20 @@ class TestEligibility(unittest.TestCase):
         self.assertEqual(static_reason(job([{**BUILD, "writes": ["/elsewhere"]}, TASK])), "build-outside")
         self.assertEqual(static_reason(job([BUILD, {**TASK, "pools": {"exclusive": 1}}])), "exclusive")
 
+    def test_task_chain_behind_outside_writer(self):
+        writer = {**TASK, "writes": ["/results/out"]}
+        dependent = {**TASK2, "after": ["t1"]}
+        self.assertEqual(static_reason(job([BUILD, writer, dependent])), "task-chain")
+
+    def test_outside_writer_without_dependent_shard_is_eligible(self):
+        writer = {**TASK, "writes": ["/results/out"]}
+        self.assertIsNone(static_reason(job([BUILD, writer, TASK2])))
+
+    def test_inside_writer_keeps_task_writes_reason(self):
+        writer = {**TASK, "writes": ["/ws/out"]}
+        dependent = {**TASK2, "after": ["t1"]}
+        self.assertEqual(static_reason(job([BUILD, writer, dependent])), "task-writes")
+
     def test_closure_key_is_the_build_keys(self):
         other = {**BUILD, "id": "b2", "key_exact": "a|b"}
         self.assertEqual(closure_key(job([BUILD, other, TASK])["manifest"]),
