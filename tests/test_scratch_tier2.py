@@ -1,0 +1,319 @@
+"""Synthetic tier-2 whole-tree controls. Only disposable repositories and trees are removed."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from dasteam import scratch_clean, scratch_report
+from dasteam.config import load_config
+from dasteam.msg.cli import run_cli as msg_cli
+from dasteam.store.db import LocalStore
+
+
+def _write(path: Path, data: bytes | str = b"x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data.encode() if isinstance(data, str) else data)
+    return path
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", *args],
+        cwd=cwd, capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+class TestScratchTier2(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.home, self.root = self.base / "dasteam", self.base / "scratch"
+        self.home.mkdir()
+        self.root.mkdir()
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_", "GIT_"))}
+        env.update({"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        self._env = mock.patch.dict(os.environ, env, clear=True)
+        self._env.start()
+        self.configure()
+        self.store = LocalStore(self.cfg)
+        self.store.create_topic("t")
+        self.store.join_session(session_id="p", agent="Priam", topics=["t"], status="coding")
+        self.store.join_session(session_id="h", agent="Hector", topics=["t"], status="coding")
+
+        self.remote = self.base / "remote.git"
+        _git(self.base, "init", "-q", "--bare", str(self.remote))
+        seed = self.base / "seed"
+        seed.mkdir()
+        _git(seed, "init", "-q")
+        _write(seed / "README", "landed\n")
+        _write(seed / ".gitignore", ".lake/\n")
+        _write(seed / "lakefile.toml", "")
+        _git(seed, "add", "-A")
+        _git(seed, "commit", "-q", "-m", "base")
+        _git(seed, "push", "-q", str(self.remote), "main")
+        self.repo = self.base / "repo"
+        _git(self.base, "clone", "-q", str(self.remote), str(self.repo))
+        self.plan_no = 0
+
+    def configure(self, *, archive: bool = False) -> None:
+        extra = f'archive = "{self.base / "archive"}"\n' if archive else ""
+        (self.home / "config.toml").write_text(
+            f'[scratch]\nroot = "{self.root}"\nanswerer = "Heimdall"\n{extra}', encoding="utf-8")
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+
+    def tearDown(self) -> None:
+        self.store.close()
+        self._env.stop()
+        self.tmp.cleanup()
+
+    def msg(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = msg_cli(["--home", str(self.home), *argv])
+        return rc, out.getvalue(), err.getvalue()
+
+    def worktree(self, tree: str, *, branch: str | None = None) -> Path:
+        path = self.root / tree
+        _git(self.repo, "worktree", "add", "-q", *(["-b", branch] if branch else ["--detach"]),
+             str(path), "origin/main")
+        return path
+
+    def clone(self, tree: str) -> Path:
+        path = self.root / tree
+        _git(self.base, "clone", "-q", str(self.remote), str(path))
+        return path
+
+    def commit(self, path: Path, name: str = "work") -> str:
+        _write(path / f"{name}.txt", name)
+        _git(path, "add", "-A")
+        _git(path, "commit", "-q", "-m", name)
+        return _git(path, "rev-parse", "HEAD")
+
+    def plan(self, *, age: str = "0s", owner: str = "Priam") -> dict:
+        scratch_report.refresh(self.cfg)
+        self.plan_no += 1
+        out = self.base / f"plan-{self.plan_no}.json"
+        rc, _stdout, stderr = self.msg("scratch", "plan", "--tier", "2", "--as", "Priam",
+                                       "--owner", owner, "--min-age", age, "--out", str(out))
+        self.assertEqual(rc, 0, stderr)
+        return json.loads(out.read_text())
+
+    def apply(self, plan: dict) -> list[dict]:
+        self.plan_no += 1
+        path = self.base / f"apply-{self.plan_no}.json"
+        path.write_text(json.dumps(plan))
+        before = self.home / "logs" / "scratch-clean.jsonl"
+        old = before.read_text().splitlines() if before.exists() else []
+        rc, _stdout, stderr = self.msg("scratch", "apply", str(path), "--as", "Priam")
+        self.assertEqual(rc, 0, stderr)
+        lines = before.read_text().splitlines()
+        return [json.loads(line) for line in lines[len(old):]]
+
+    def test_landed_worktree_uses_git_remove_deletes_merged_branch_and_is_idempotent(self) -> None:
+        path = self.worktree("Priam-landed", branch="landed")
+        _write(path / ".lake" / "build" / "artifact", "reproducible")
+        plan = self.plan()
+        self.assertEqual([item["tree"] for item in plan["items"]], ["Priam-landed"])
+        self.assertEqual(plan["items"][0]["path"], ".")
+        self.assertGreater(plan["items"][0]["bytes"], 0)
+        [first] = self.apply(plan)
+        self.assertEqual(first["status"], "removed", first)
+        self.assertFalse(path.exists())
+        self.assertNotIn(str(path), _git(self.repo, "worktree", "list", "--porcelain"))
+        self.assertNotIn("refs/heads/landed", _git(self.repo, "show-ref"))
+        [second] = self.apply(plan)
+        self.assertEqual((second["status"], second["reason"]), ("skipped", "already absent"))
+
+    def test_build_output_only_tree_uses_secure_whole_tree_removal(self) -> None:
+        path = self.root / "Priam-output"
+        tag = _write(path / "CACHEDIR.TAG", scratch_report.CACHEDIR_SIGNATURE + b"\n")
+        _write(path / "nested" / "artifact", "reproducible")
+        outside = _write(self.base / "outside" / "keep")
+        os.symlink(outside.parent, path / "nested" / "link")
+        [item] = self.plan()["items"]
+        self.assertEqual(item["rule"], "build-output-only")
+        [result] = self.apply(self.plan())
+        self.assertEqual(result["status"], "removed", result)
+        self.assertFalse(path.exists())
+        self.assertTrue(outside.exists())
+        self.assertTrue(tag)
+
+    def test_pushed_unmerged_branch_needs_no_bundle_and_remote_retains_tip(self) -> None:
+        path = self.worktree("Priam-pushed", branch="feature")
+        head = self.commit(path)
+        _git(path, "push", "-q", "origin", "feature")
+        [item] = self.plan()["items"]
+        self.assertEqual(item["archives"], [])
+        [result] = self.apply(self.plan())
+        self.assertEqual(result["status"], "removed", result)
+        self.assertFalse(path.exists())
+        self.assertEqual(_git(self.repo, "rev-parse", "origin/feature"), head)
+        self.assertNotIn("refs/heads/feature", _git(self.repo, "show-ref"))
+
+    def test_unpushed_unmerged_branch_requires_verified_restore_and_second_apply_is_idempotent(self) -> None:
+        path = self.worktree("Priam-archived", branch="feature")
+        head = self.commit(path)
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("archive", blocked["excluded"][0]["reason"])
+
+        self.configure(archive=True)
+        plan = self.plan()
+        [item] = plan["items"]
+        self.assertEqual(len(item["archives"]), 1)
+        self.assertEqual(item["rule"], "verified-bundle")
+        [first] = self.apply(plan)
+        self.assertEqual(first["status"], "removed", first)
+        self.assertFalse(path.exists())
+        bundle = Path(item["archives"][0]["bundle"])
+        metadata = Path(item["archives"][0]["metadata"])
+        record = json.loads(metadata.read_text())
+        self.assertTrue(record["verified_restore"])
+        self.assertEqual(record["head"], head)
+        restored = self.base / "restored-check"
+        _git(self.base, "clone", "-q", str(bundle), str(restored))
+        self.assertEqual(_git(restored, "rev-parse", "refs/heads/feature"), head)
+        before = metadata.read_bytes()
+        [second] = self.apply(plan)
+        self.assertEqual((second["status"], second["reason"]), ("skipped", "already absent"))
+        self.assertEqual(metadata.read_bytes(), before)
+
+    def test_corrupt_existing_bundle_blocks_removal(self) -> None:
+        path = self.worktree("Priam-corrupt", branch="feature")
+        self.commit(path)
+        self.configure(archive=True)
+        plan = self.plan()
+        archive = plan["items"][0]["archives"][0]
+        _write(Path(archive["bundle"]), "not a git bundle")
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("bundle", result["reason"])
+        self.assertTrue(path.exists())
+
+    def test_untracked_files_cannot_be_hidden_by_a_bundle(self) -> None:
+        path = self.worktree("Priam-notes", branch="feature")
+        self.commit(path)
+        _write(path / "notes", "only copy")
+        self.configure(archive=True)
+        plan = self.plan()
+        self.assertEqual(plan["items"], [])
+        self.assertIn("untracked", plan["excluded"][0]["reason"])
+
+    def test_plan_rechecks_changed_head_and_open_files(self) -> None:
+        path = self.worktree("Priam-live", branch="landed")
+        plan = self.plan()
+        self.commit(path, "after-plan")
+        [changed] = self.apply(plan)
+        self.assertEqual(changed["status"], "skipped")
+        self.assertIn("changed", changed["reason"])
+        self.assertTrue(path.exists())
+
+        other = self.worktree("Priam-open", branch="other-landed")
+        plan = self.plan()
+        with (other / "README").open("rb"):
+            [held] = self.apply(plan)
+        self.assertEqual(held["status"], "skipped")
+        self.assertIn("open", held["reason"])
+        self.assertTrue(other.exists())
+
+    def test_hardlinks_and_git_packs_do_not_refresh_age_but_ordinary_metadata_does(self) -> None:
+        path = self.clone("Priam-age")
+        old = 1_000_000
+        for directory, dirs, files in os.walk(path, topdown=False, followlinks=False):
+            for name in files:
+                os.utime(Path(directory) / name, (old, old), follow_symlinks=False)
+            os.utime(directory, (old, old), follow_symlinks=False)
+        outside = _write(self.base / "cache" / "shared")
+        linked = path / ".git" / "objects" / "shared"
+        os.link(outside, linked)
+        pack = _write(path / ".git" / "objects" / "pack" / "fresh.pack", "pack")
+        future = time.time() + 86400
+        os.utime(linked, (future, future))
+        os.utime(pack, (future, future))
+        plan = self.plan(age="24h")
+        self.assertEqual([item["tree"] for item in plan["items"]], ["Priam-age"])
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "removed", result)
+
+        ordinary = self.clone("Priam-age-change")
+        _write(ordinary / ".git" / "description", "new metadata")
+        blocked = self.plan(age="24h")
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("younger", blocked["excluded"][0]["reason"])
+
+    def assert_dependent_blocks(self, kind: str) -> None:
+        target = self.worktree("Priam-target", branch="landed")
+        _write(target / ".lake" / "archive.bundle", "bundle")
+        foreign = self.root / "Hector-dependent"
+        created: Path
+        def add() -> None:
+            nonlocal created
+            if kind == "symlink":
+                created = foreign / "link"
+                foreign.mkdir(parents=True, exist_ok=True)
+                os.symlink(target, created)
+            elif kind == "alternates":
+                created = _write(foreign / ".git" / "objects" / "info" / "alternates",
+                                 str(target / ".lake" / "objects") + "\n")
+            elif kind == "worktree":
+                created = _write(foreign / ".git", "gitdir: " + str(target / ".git" / "worktrees" / "w") + "\n")
+            elif kind == "worktree-host":
+                created = _write(foreign / ".git" / "worktrees" / "w" / "gitdir", str(target / ".git") + "\n")
+            elif kind == "bundle":
+                created = _write(foreign / ".git" / "config",
+                                 '[remote "origin"]\n\turl = ' + str(target / ".lake" / "archive.bundle") + "\n")
+            else:
+                raise AssertionError(kind)
+        def remove() -> None:
+            created.unlink()
+        add()
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [], blocked)
+        self.assertIn("dependent", blocked["excluded"][0]["reason"])
+        remove()
+        plan = self.plan()
+        self.assertEqual([item["tree"] for item in plan["items"]], ["Priam-target"])
+        add()
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn("dependent", result["reason"])
+        self.assertTrue(target.exists())
+
+    def test_symlink_dependent_blocks_plan_and_apply(self) -> None:
+        self.assert_dependent_blocks("symlink")
+
+    def test_alternates_dependent_blocks_plan_and_apply(self) -> None:
+        self.assert_dependent_blocks("alternates")
+
+    def test_worktree_git_file_dependent_blocks_plan_and_apply(self) -> None:
+        self.assert_dependent_blocks("worktree")
+
+    def test_worktree_admin_dependent_blocks_plan_and_apply(self) -> None:
+        self.assert_dependent_blocks("worktree-host")
+
+    def test_bundle_dependent_blocks_plan_and_apply(self) -> None:
+        self.assert_dependent_blocks("bundle")
+
+    def test_clone_hosting_foreign_worktree_is_never_removed(self) -> None:
+        host = self.root / "Priam-host"
+        _git(self.base, "clone", "-q", str(self.remote), str(host))
+        foreign = self.root / "Hector-worktree"
+        _git(host, "worktree", "add", "-q", "--detach", str(foreign), "origin/main")
+        plan = self.plan()
+        self.assertEqual(plan["items"], [])
+        self.assertIn("worktree", plan["excluded"][0]["reason"])
+        self.assertTrue(host.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

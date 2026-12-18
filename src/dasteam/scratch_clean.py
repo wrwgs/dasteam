@@ -7,10 +7,12 @@ a time through directory file descriptors without following symlinks or crossing
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -51,9 +53,11 @@ def authorization(row: dict[str, Any], caller: str) -> str | None:
 
 def make_plan(config: DasteamConfig, rows: list[dict[str, Any]], caller: str, *, tier: int = 1,
               min_age_s: float = DEFAULT_MIN_AGE_S, now: float | None = None) -> dict[str, Any]:
-    """A dry-run tier-1 plan from snapshot rows. Exclusions stay visible with their reasons."""
+    """A dry-run tier-1 or tier-2 plan. Exclusions stay visible with their reasons."""
+    if tier == 2:
+        return _make_tier2_plan(config, rows, caller, min_age_s=min_age_s, now=now)
     if tier != 1:
-        raise ValueError("only tier 1 is implemented")
+        raise ValueError("only tiers 1 and 2 are implemented")
     if config.scratch_root is None:
         raise ValueError("[scratch] root is not configured")
     if min_age_s < 0:
@@ -96,6 +100,119 @@ def make_plan(config: DasteamConfig, rows: list[dict[str, Any]], caller: str, *,
             "totals": totals, "dependent_scan": {"entries": scan_entries, "source": "snapshot"}}
 
 
+def _archive_spec(config: DasteamConfig, tree: str, checkout: dict[str, Any]) -> dict[str, Any]:
+    assert config.scratch_archive is not None
+    digest = hashlib.sha256((tree + "\0" + checkout["path"]).encode()).hexdigest()
+    directory = config.scratch_archive / tree / digest
+    archive_root = os.path.realpath(config.scratch_archive)
+    scratch_root = os.path.realpath(config.scratch_root) if config.scratch_root is not None else ""
+    if scratch_root and (archive_root == scratch_root or archive_root.startswith(scratch_root + os.sep)):
+        raise ValueError("[scratch] archive must be outside the scratch root")
+    return {"tree": tree, "checkout": checkout["path"], "head": checkout["head"],
+            "branch": checkout.get("branch"), "branch_tips": dict(checkout.get("branch_tips") or {}),
+            "kind": checkout["kind"], "bundle": str(directory / "tree.bundle"),
+            "metadata": str(directory / "restore.json")}
+
+
+def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: float,
+                       now: float) -> tuple[str | None, str | None, list[dict[str, Any]]]:
+    """Return (rule, exclusion reason, archive requirements) for one snapshot row."""
+    tree = row["tree"]
+    facts = row.get("facts")
+    if facts is None:
+        return None, "not in the snapshot; run msg scratch report --fresh", []
+    if row.get("in_use"):
+        return None, "tree is in use: " + row["in_use"], []
+    if dependents := facts.get("dependents") or []:
+        return None, scratch_report.dependent_reason(dependents[0]), []
+    newest = float(facts.get("newest_mtime") or 0)
+    if now - newest < min_age_s:
+        return None, f"younger than the minimum age ({newest:.3f} newest age-counted mtime)", []
+    verdict = row.get("verdict")
+    if verdict in ("landed", "build-output-only"):
+        return verdict, None, []
+    if verdict != "unlanded-work":
+        return None, str(row.get("reason") or f"verdict {verdict or 'unknown'} is not whole-tree removable"), []
+    if facts.get("other_files"):
+        return None, "other files are never hidden by a bundle: " + str(row.get("reason") or ""), []
+    archives = []
+    for checkout in facts.get("checkouts") or []:
+        where = checkout.get("path") or "."
+        if checkout.get("kind") not in ("worktree", "clone"):
+            return None, f"{where}: identified side is not landed; a bundle cannot preserve it", []
+        if checkout.get("error"):
+            return None, f"{where}: {checkout['error']}", []
+        for key, label in (("tracked", "tracked changes"), ("untracked", "untracked files"),
+                           ("ignored_non_build", "ignored files that are not build output")):
+            if checkout.get(key):
+                return None, f"{where}: {checkout[key]} {label}", []
+        if checkout.get("stash") or checkout.get("hosts"):
+            return None, str(row.get("reason") or f"{where}: stash or foreign worktrees"), []
+        if not checkout.get("head") or (checkout.get("unpushed") or 0) < 0:
+            return None, f"{where}: commit preservation is unknown", []
+        preserved = checkout.get("unpushed") == 0 or checkout.get("landed") == "ancestor"
+        if not preserved:
+            archives.append(_archive_spec(config, tree, checkout) if config.scratch_archive is not None
+                            else {"checkout": where})
+    if archives and config.scratch_archive is None:
+        return None, "unmerged commits are not preserved by a remote; set [scratch] archive for verified bundles", []
+    return "verified-bundle" if archives else "preserved-remotes", None, archives
+
+
+def _make_tier2_plan(config: DasteamConfig, rows: list[dict[str, Any]], caller: str, *,
+                     min_age_s: float, now: float | None) -> dict[str, Any]:
+    if config.scratch_root is None:
+        raise ValueError("[scratch] root is not configured")
+    if min_age_s < 0:
+        raise ValueError("minimum age cannot be negative")
+    now = time.time() if now is None else now
+    items: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    totals: dict[str, dict[str, int]] = {}
+    exclusion_verdicts: dict[str, dict[str, int]] = {}
+    for row in rows:
+        tree = row["tree"]
+        facts = row.get("facts") or {}
+        why = authorization(row, caller)
+        rule, reason, archives = _tier2_eligibility(config, row, min_age_s, now)
+        if why is not None:
+            reason = why
+        base = {"tree": tree, "path": "", "owner": row.get("owner"),
+                "bytes": sum(int(v) for v in (facts.get("apparent") or {}).values()),
+                "frees": int(facts.get("frees") or 0)}
+        if reason is not None or rule is None:
+            excluded.append({**base, "reason": reason or "not eligible"})
+            bucket = exclusion_verdicts.setdefault(str(row.get("verdict") or "not-snapshotted"),
+                                                   {"trees": 0, "bytes": 0, "frees": 0})
+            bucket["trees"] += 1
+            bucket["bytes"] += base["bytes"]
+            bucket["frees"] += base["frees"]
+            continue
+        try:
+            st = os.lstat(config.scratch_root / tree)
+        except OSError as e:
+            excluded.append({**base, "reason": f"cannot inspect the tree at plan time: {e.strerror}"})
+            continue
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            excluded.append({**base, "reason": "tree is a symlink or not a directory"})
+            continue
+        items.append({**base, "path": ".", "device": int(st.st_dev), "inode": int(st.st_ino),
+                      "rule": rule, "plan_time": now, "created_verdict": row.get("verdict"),
+                      "newest_mtime": float(facts.get("newest_mtime") or 0),
+                      "checkouts": json.loads(json.dumps(facts.get("checkouts") or [])),
+                      "archives": archives})
+        owner = str(row.get("owner") or "-")
+        total = totals.setdefault(owner, {"directories": 0, "bytes": 0, "frees": 0})
+        total["directories"] += 1
+        total["bytes"] += base["bytes"]
+        total["frees"] += base["frees"]
+    scan_entries = max((int((r.get("facts") or {}).get("dependent_scan_entries") or 0) for r in rows), default=0)
+    return {"version": PLAN_VERSION, "tier": 2, "root": str(config.scratch_root), "caller": caller,
+            "created_at": now, "min_age_s": min_age_s, "items": items, "excluded": excluded,
+            "totals": totals, "exclusion_verdicts": exclusion_verdicts,
+            "dependent_scan": {"entries": scan_entries, "source": "snapshot"}}
+
+
 def write_plan(plan: dict[str, Any], path: Path) -> None:
     """Write the caller's plan atomically; apply accepts only this file's recorded caller."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -124,7 +241,8 @@ def render_plan(plan: dict[str, Any]) -> str:
         rows.append((owner, tree, path, rule, fmt_size(nbytes), fmt_size(frees), "1"))
     widths = [max(len(str(row[i])) for row in rows) for i in range(len(rows[0]))]
     lines = ["  ".join(str(cell).ljust(width) for cell, width in zip(row, widths)) for row in rows]
-    lines.append(f"Planned: {len(plan['items'])} directories, "
+    noun = "trees" if plan.get("tier") == 2 else "directories"
+    lines.append(f"Planned: {len(plan['items'])} {noun}, "
                  f"{fmt_size(sum(i['bytes'] for i in plan['items']))} apparent, "
                  f"frees >= {fmt_size(sum(i['frees'] for i in plan['items']))}")
     scan = plan.get("dependent_scan") or {}
@@ -189,6 +307,7 @@ def live_dependents(root: Path, targets: list[tuple[str, str]]) -> tuple[dict[tu
     if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
         raise GuardSkip("dependent scan root is a symlink or not a directory")
     real_root = os.path.realpath(root)
+    root_device = root_st.st_dev
     builds = {os.path.realpath(root / tree / path): (tree, path) for tree, path in targets}
     matches: dict[tuple[str, str], list[dict[str, Any]]] = {}
     entries = 0
@@ -225,12 +344,12 @@ def live_dependents(root: Path, targets: list[tuple[str, str]]) -> tuple[dict[tu
                             or ref_path.startswith(build_path + os.sep)
                         if ref_tree != build_tree or not inside_own:
                             matches.setdefault((build_tree, build_path), []).append(
-                                {"tree": ref_tree, **ref, "path": ref_path})
+                                {"tree": ref_tree, **ref, "path": ref_path, "whole_tree": build_path == "."})
                     parent = os.path.dirname(current)
                     if parent == current:
                         break
                     current = parent
-            if stat.S_ISDIR(st.st_mode):
+            if stat.S_ISDIR(st.st_mode) and st.st_dev == root_device:
                 stack.append((entry.path, erel))
     return ({key: sorted(rs, key=lambda r: (r["tree"], r["path"], r.get("entry") or ""))[0]
              for key, rs in matches.items()}, entries)
@@ -332,9 +451,253 @@ def _log_result(config: DasteamConfig, result: dict[str, Any]) -> None:
         log.write(json.dumps(result, sort_keys=True) + "\n")
 
 
+def _git_required(directory: Path, *args: str) -> str:
+    rc, out = scratch_report._git(str(directory), *args)
+    if rc != 0:
+        raise GuardSkip(f"git {args[0]} failed: {out}")
+    return out.strip()
+
+
+def _archive_refs(spec: dict[str, Any]) -> dict[str, str]:
+    refs = dict(spec.get("branch_tips") or {}) if spec.get("kind") == "clone" else {}
+    if spec.get("kind") == "worktree" and spec.get("branch"):
+        refs[str(spec["branch"])] = str(spec["head"])
+    if spec["head"] not in refs.values():
+        refs["HEAD"] = str(spec["head"])
+    return refs
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verify_bundle_restore(directory: Path, bundle: Path, spec: dict[str, Any]) -> None:
+    """A bundle is preservation only after an independent clone contains every expected ref."""
+    with tempfile.TemporaryDirectory(prefix=".restore-", dir=directory) as tmp:
+        restored = Path(tmp) / "repo"
+        _git_required(directory, "clone", "--no-checkout", "--quiet", str(bundle), str(restored))
+        _git_required(restored, "bundle", "verify", str(bundle))
+        listed = _git_required(directory, "bundle", "list-heads", str(bundle))
+        heads = {line.split(None, 1)[1]: line.split(None, 1)[0]
+                 for line in listed.splitlines() if len(line.split(None, 1)) == 2}
+        for ref, expected in _archive_refs(spec).items():
+            full_ref = ref if ref == "HEAD" or ref.startswith("refs/") else "refs/heads/" + ref
+            if heads.get(full_ref) != expected:
+                raise GuardSkip(f"bundle restore ref {full_ref} is not the expected {expected}")
+        _git_required(restored, "cat-file", "-e", f"{spec['head']}^{{commit}}")
+
+
+def _ensure_archive(config: DasteamConfig, item: dict[str, Any], spec: dict[str, Any],
+                    checkout: dict[str, Any]) -> dict[str, Any]:
+    expected = _archive_spec(config, item["tree"], checkout)
+    if spec != expected:
+        raise GuardSkip("archive plan does not match the live checkout")
+    bundle, metadata = Path(spec["bundle"]), Path(spec["metadata"])
+    directory = bundle.parent
+    if metadata.parent != directory:
+        raise GuardSkip("archive bundle and metadata paths differ")
+    directory.mkdir(parents=True, exist_ok=True)
+    if not bundle.exists():
+        fd, tmp_name = tempfile.mkstemp(prefix=".bundle-", dir=directory)
+        os.close(fd)
+        tmp = Path(tmp_name)
+        tmp.unlink()
+        try:
+            args = ["bundle", "create", str(tmp)]
+            if checkout["kind"] == "clone":
+                args.append("--branches")
+            for ref in _archive_refs(spec):
+                if checkout["kind"] == "worktree" or ref == "HEAD":
+                    args.append(ref if ref == "HEAD" or ref.startswith("refs/") else "refs/heads/" + ref)
+            if "HEAD" not in args:
+                args.append("HEAD")
+            path = path_for_checkout(config.scratch_root, item["tree"], checkout)
+            _git_required(path, *args)
+            _verify_bundle_restore(directory, tmp, spec)
+            try:
+                os.link(tmp, bundle)  # install atomically without replacing an existing archive
+                tmp.unlink()
+            except FileExistsError:
+                pass
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+    if not bundle.is_file() or bundle.is_symlink():
+        raise GuardSkip("archive bundle is not a regular file")
+    try:
+        _verify_bundle_restore(directory, bundle, spec)
+    except GuardSkip as e:
+        raise GuardSkip(f"bundle restore verification failed: {e}") from e
+    record = {**spec, "version": 1, "sha256": _sha256(bundle), "bytes": bundle.stat().st_size,
+              "verified_restore": True, "refs": _archive_refs(spec)}
+    tmp_meta = metadata.with_name(metadata.name + f".tmp-{os.getpid()}")
+    fd = os.open(tmp_meta, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_meta, metadata)
+    finally:
+        if tmp_meta.exists():
+            tmp_meta.unlink()
+    return record
+
+
+def path_for_checkout(root: Path | None, tree: str, checkout: dict[str, Any]) -> Path:
+    if root is None:
+        raise GuardSkip("scratch root is not configured")
+    path, _rel = _item_path(root, {"tree": tree, "path": checkout.get("path") or "."})
+    return path
+
+
+def _remove_registered_worktrees(root: Path, item: dict[str, Any]) -> None:
+    """Preflight every branch, remove each worktree through git, then remove rest of the tree."""
+    checkouts = [c for c in item.get("checkouts") or [] if c.get("kind") == "worktree"]
+    prepared: list[tuple[Path, str, dict[str, Any]]] = []
+    planned_branches = {c.get("branch") for c in checkouts if c.get("branch")}
+    for checkout in checkouts:
+        path = path_for_checkout(root, item["tree"], checkout)
+        common = _git_required(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if not common or not os.path.isdir(common):
+            raise GuardSkip("worktree common git directory is unavailable")
+        listing = _git_required(root, "--git-dir", common, "worktree", "list", "--porcelain")
+        current_path = None
+        for line in listing.splitlines() + [""]:
+            if line.startswith("worktree "):
+                current_path = line[len("worktree "):]
+            elif line.startswith("branch refs/heads/") and current_path is not None:
+                branch = line[len("branch refs/heads/"):]
+                in_planned = os.path.realpath(current_path) == os.path.realpath(root / item["tree"]) \
+                    or os.path.realpath(current_path).startswith(os.path.realpath(root / item["tree"]) + os.sep)
+                if branch in planned_branches and not in_planned:
+                    raise GuardSkip(f"branch {branch} is also checked out at {current_path}")
+            elif not line:
+                current_path = None
+        prepared.append((path, common, checkout))
+    for path, common, _checkout in prepared:
+        _git_required(root, "--git-dir", common, "worktree", "remove", str(path))
+    for common in sorted({common for _path, common, _checkout in prepared}):
+        _git_required(root, "--git-dir", common, "worktree", "prune")
+    for _path, common, checkout in prepared:
+        branch = checkout.get("branch")
+        if not branch:
+            continue
+        actual = _git_required(root, "--git-dir", common, "rev-parse", "--verify", f"refs/heads/{branch}")
+        if actual != checkout.get("head"):
+            raise GuardSkip(f"branch {branch} changed while its worktree was removed")
+        # -d retains git's ordinary merged check. A pushed, squash-merged, or restored branch needs -D;
+        # eligibility and, when necessary, the verified bundle above are the independent preservation guard.
+        mode = "-d" if checkout.get("landed") == "ancestor" else "-D"
+        _git_required(root, "--git-dir", common, "branch", mode, branch)
+
+
+def _apply_tier2(config: DasteamConfig, plan: dict[str, Any], caller: str, states: list[dict[str, Any]],
+                 store: Any, root: Path, by_agent: dict[str, Any]) -> list[dict[str, Any]]:
+    items = plan.get("items")
+    if not isinstance(items, list):
+        raise ValueError("plan items are not a list")
+    targets: list[tuple[str, str]] = []
+    for item in items:
+        try:
+            _item_path(root, item)
+            targets.append((str(item["tree"]), "."))
+        except (GuardSkip, KeyError, TypeError):
+            pass
+    dependents: dict[tuple[str, str], dict[str, Any]] = {}
+    dependent_entries = 0
+    dependent_error = None
+    if targets:
+        try:
+            dependents, dependent_entries = live_dependents(root, targets)
+        except GuardSkip as e:
+            dependent_error = str(e)
+    results: list[dict[str, Any]] = []
+    for number, item in enumerate(items, 1):
+        result = {"time": time.time(), "caller": caller, "tree": item.get("tree"), "path": ".",
+                  "status": "skipped", "bytes_freed": 0, "dependent_scan_entries": dependent_entries,
+                  "tier": 2, "archives": []}
+        try:
+            path, rel = _item_path(root, item)
+            if item.get("path") not in ("", "."):
+                raise GuardSkip("a tier-2 item must name its whole tree")
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise GuardSkip("tree is a symlink or not a directory")
+            device, inode = int(item["device"]), int(item["inode"])
+            if (st.st_dev, st.st_ino) != (device, inode):
+                raise GuardSkip("device/inode changed since the plan (tree was replaced)")
+            row = {"tree": item["tree"], **scratch_report.owner_info(item["tree"], by_agent,
+                                                                     config.scratch_answerer)}
+            if why := authorization(row, caller):
+                raise GuardSkip(why)
+            if why := scratch_report.in_use_now(store, root).get(item["tree"]):
+                raise GuardSkip("tree is in use: " + why)
+            if held := open_files_below(path):
+                raise GuardSkip(held[0])
+            _live_directory_state(path, device)  # rejects a mount before git or unlink touches the tree
+            if item.get("checkouts") is None:
+                raise GuardSkip("invalid plan item: checkout state is missing")
+            facts = scratch_report.scan_tree(path, config)
+            if item["checkouts"] != facts.get("checkouts"):
+                raise GuardSkip("checkout heads or git state changed since the plan")
+            verdict, reason = scratch_report.verdict(facts, None)
+            if item.get("created_verdict") != verdict:
+                raise GuardSkip(f"tree verdict changed since the plan ({verdict}: {reason})")
+            live_row = {**row, "facts": facts, "verdict": verdict, "reason": reason, "in_use": None}
+            rule, why, archives = _tier2_eligibility(config, live_row, float(plan["min_age_s"]), time.time())
+            if why is not None:
+                raise GuardSkip(why)
+            if rule != item.get("rule") or archives != item.get("archives"):
+                raise GuardSkip("preservation rule or archive requirements changed since the plan")
+            if dependent_error is not None:
+                raise GuardSkip(dependent_error)
+            dependent = dependents.get((str(item["tree"]), "."))
+            if dependent is not None:
+                raise GuardSkip(scratch_report.dependent_reason(dependent))
+            by_checkout = {c["path"]: c for c in facts.get("checkouts") or []}
+            for spec in archives:
+                result["archives"].append(_ensure_archive(config, item, spec, by_checkout[spec["checkout"]]))
+            _remove_registered_worktrees(root, item)
+            try:
+                remaining = os.lstat(path)
+            except FileNotFoundError:
+                remaining = None
+            if remaining is not None:
+                if (remaining.st_dev, remaining.st_ino) != (device, inode):
+                    raise GuardSkip("tree was replaced while its worktrees were removed")
+                _remove_secure(root, rel, device, inode, (remaining.st_mtime, remaining.st_ctime))
+            result.update({"status": "removed", "reason": "", "bytes_freed": int(item.get("frees") or 0)})
+        except FileNotFoundError:
+            result["reason"] = "already absent"
+        except GuardSkip as e:
+            result["reason"] = str(e)
+        except OSError as e:
+            result["reason"] = f"removal failed: {e.strerror or e}"
+        except (KeyError, TypeError, ValueError) as e:
+            result["reason"] = f"invalid plan item: {e}"
+        results.append(result)
+        _log_result(config, result)
+        print(f"[{number}/{len(items)}] {result['status']} {item.get('tree')}: "
+              + (f"frees >= {fmt_size(result['bytes_freed'])}" if result["status"] == "removed"
+                 else result["reason"]), flush=True)
+    return results
+
+
 def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states: list[dict[str, Any]],
                store: Any) -> list[dict[str, Any]]:
-    """Apply a caller-written tier-1 plan item by item. Every guard failure is a skip, never force."""
+    """Apply a caller-written tier-1 or tier-2 plan. Every guard failure is a skip, never force."""
+    if plan.get("version") == PLAN_VERSION and plan.get("tier") == 2:
+        if config.scratch_root is None or plan.get("root") != str(config.scratch_root):
+            raise ValueError("the plan's scratch root does not match [scratch] root")
+        if str(plan.get("caller") or "").lower() != caller.lower():
+            raise PermissionError(f"plan was written by {plan.get('caller') or 'nobody'}, not {caller}")
+        lower_priority()
+        return _apply_tier2(config, plan, caller, states, store, config.scratch_root,
+                            {a["agent"]: a for a in states})
     if plan.get("version") != PLAN_VERSION or plan.get("tier") != 1:
         raise ValueError("not a tier-1 scratch plan")
     if config.scratch_root is None or plan.get("root") != str(config.scratch_root):
