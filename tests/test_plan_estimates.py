@@ -261,7 +261,9 @@ def mixed_trace(root: Path, detail: list[Any] | None = None) -> list[Any]:
 
 # The trace of `mixed_trace`: the decisions only. Written by main 42dab6d for the estimates
 # frozen at the start (whose decisions did not change); written again by one host per job
-# (#2555), which places j-mix on one worker, whole, where main ran B's instances on both.
+# (#2555), which placed j-mix on one worker, whole; and again by build outputs per host, which
+# places each shard of j-mix on its own: the X, which need no build, on both workers, T on w1
+# where B ran.
 MIXED_TRACE_MAIN: list[Any] = json.loads((Path(__file__).parent / "plan_estimates_trace.json").read_text()) \
     if (Path(__file__).parent / "plan_estimates_trace.json").exists() else []
 

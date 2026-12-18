@@ -2,7 +2,7 @@
 defines (`[capabilities]`, each with a probe command). Every host runs the probes at its start
 (the dispatcher for its own host, each worker the dispatcher's probes from its command) and
 publishes the set it has; placement considers only hosts whose set holds every name a shard
-requires (for a job with builds, placed as one unit, every name its shards require). While no
+requires (a shard placed where its job's builds have not run has them run there). While no
 online host has them the shard waits, with the reason in `queue show`; a name that is not defined is refused at submit, naming
 the defined ones; a job that requires nothing is placed as before."""
 
@@ -90,14 +90,13 @@ class TestOnlyTheWorkerHasIt(_CapCase):
     def test_a_job_requiring_nothing_still_goes_home(self) -> None:
         self.submit("j", BUILD_JOB)
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
+        self.assertEqual((job["state"], self.worker.started), ("done", []))
 
     def test_a_job_requiring_a_name_only_the_worker_has_runs_there(self) -> None:
         self.submit("j", self.requiring(BUILD_JOB, B=["torch"], T1=["torch"], T2=["torch"]))
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], sorted(self.worker.started)), ("done", "mac2", ["B", "T1", "T2"]))
-        [placed] = self.events("job_placed")
-        self.assertEqual(placed["finish_s"], {"mac2": 60.0})  # the dispatcher host is not weighed
+        self.assertEqual((job["state"], sorted(self.worker.started)), ("done", ["B", "T1", "T2"]))
+        self.assertEqual(self.placed("j", "B")["finish_s"], {"mac2": 30.0})  # the dispatcher host is not weighed
 
 
 class TestOnlyTheDispatcherHostHasIt(_CapCase):
@@ -107,16 +106,18 @@ class TestOnlyTheDispatcherHostHasIt(_CapCase):
 
     def test_a_job_requiring_nothing_still_goes_to_the_worker(self) -> None:
         self.submit("j", BUILD_JOB)
-        self.assertEqual(self.ticks("j")["host"], "mac2")
+        self.ticks("j")
+        self.assertEqual(sorted(self.worker.started), ["B", "T1", "T2"])
 
-    def test_the_names_of_shards_not_ready_bind_the_job(self) -> None:
-        """Only T2 requires torch: B, the first ready shard, requires nothing itself, but its job
-        is bound to a host that has every name of its shards, the dispatcher host."""
+    def test_a_shard_requiring_a_name_only_this_host_has_runs_here_after_its_build(self) -> None:
+        """Only T2 requires torch: B and T1 run on mac2 (as without requires), T2 here, after B
+        has run here too (`B@__local__`)."""
         self.submit("j", self.requiring(BUILD_JOB, T2=["torch"]))
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
-        [placed] = self.events("job_placed")
-        self.assertEqual(placed["finish_s"], {self.cfg.queue_local_name: 90.0})
+        rows = self.rows(job)
+        self.assertEqual((job["state"], self.worker.started), ("done", ["B", "T1"]))
+        self.assertEqual(list(self.placed("j", "T2")["finish_s"]), [self.cfg.queue_local_name])
+        self.assertEqual((self.on_mac2(rows["T2"]), rows[f"B@{LOCAL_HOST}"]["state"]), (False, "done"))
 
 
 class TestNoHostHasIt(_CapCase):

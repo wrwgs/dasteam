@@ -49,6 +49,8 @@ from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from .graph import QueueGraph
 from .scheduler import (
     MEMORY_KILL_EXIT,
+    REMOTE_HOST_PREFIX,
+    TERMINAL_SHARD_STATES,
     TREE_UNUSABLE_EXIT,
     Accounts,
     CandidateShard,
@@ -62,6 +64,8 @@ from .scheduler import (
     effective_prio,
     LOCAL_HOST,
     extract_error_lines,
+    instance_host,
+    instance_id,
     job_terminal_state,
     memory_short,
     reclaim_admission_backpressure,
@@ -71,6 +75,7 @@ from .scheduler import (
     own_host_tree,
     running_charge,
     reclaim_thrashing,
+    run_host,
     planning_spec,
     shard_mem_cap_gib,
     shard_specs,
@@ -84,7 +89,6 @@ EST_ALERT_MS = 1000.0
 # The `host_waits` event is logged when it differs from the last one logged, at most once per this
 # many ticks (docs/queue.md, "Why a host takes no work").
 HOST_WAITS_EVERY_TICKS = 6
-REMOTE_HOST_PREFIX = "worker:"
 
 
 def _combined_view_fields(est: PlanEstimate) -> dict[str, Any]:
@@ -1052,6 +1056,7 @@ class Dispatcher:
                 "attempt_host": socket.gethostname(),
                 "tree": "home",
             }],
+            build_hosts=[r for r in [self._build_row(job, cand.shard_id, "running", LOCAL_HOST, now, "home")] if r],
         )
 
     def _dispatch_remote_shard(
@@ -1115,12 +1120,12 @@ class Dispatcher:
             run_spec["workspace"] = str(job["manifest"].get("workspace") or "")
             snapshot = (worker_state.get("trees") or {}).get(job["id"])
             # One snapshot per job and host: the tree is synced (or reused, `mirror.ensure_tree`)
-            # until a shard of the job has finished in it; after that a shard uses that tree and
-            # snapshot or none (a lost tree is never synced afresh without the job's builds: the
-            # attempt exits TREE_UNUSABLE_EXIT and the job moves home).
-            here = f"{REMOTE_HOST_PREFIX}{worker_name}"
+            # until a build of the job has finished in it (`build_hosts`: its outputs are there);
+            # after that a shard uses that tree and snapshot or none (a lost tree is never synced
+            # afresh under the outputs recorded there: the attempt exits TREE_UNUSABLE_EXIT, the
+            # outputs there are dropped, and the next build there syncs it again).
             run_spec["tree_sync"] = not any(
-                r["state"] == "done" and r.get("tree") == "host" and r.get("attempt_host") == here for r in job["shards"])
+                r["state"] == "done" and r["host"] == worker_name for r in job.get("build_hosts") or [])
             run_spec["snapshot"] = snapshot
             if job["manifest"].get("persistent_tree"):  # the worker may run it in a generation (`generations`)
                 run_spec["persistent_tree"] = {
@@ -1165,6 +1170,7 @@ class Dispatcher:
                 "attempt_host": f"{REMOTE_HOST_PREFIX}{worker_name}",
                 "tree": cand.tree,
             }],
+            build_hosts=[r for r in [self._build_row(job, cand.shard_id, "running", worker_name, now, cand.tree)] if r],
         )
         return run_spec
 
@@ -1417,31 +1423,120 @@ class Dispatcher:
         }
         return all_states, online, prev_cmds
 
-    def _move_home(self, job: dict[str, Any], why: str, now: float) -> list[dict[str, Any]]:
-        """Move a job placed on a remote worker to the local host (its worker is lost, or its tree
-        unusable): its host becomes the local one; its done builds run again here (their outputs
-        are in that worker's tree only), its other shards not done or running wait for them
-        (`pending`); its done tasks stay done (their logs and outputs are on the shared remote
-        directory). Running shards are left to the lost-shard rule. Returns the shard updates."""
-        specs = shard_specs(job)
-        moved_from = job.get("host")
-        job["host"] = LOCAL_HOST
+    @staticmethod
+    def _run_host(sh: dict[str, Any]) -> str:
+        """The host a shard row's attempt runs or ran on: LOCAL_HOST or a worker's name."""
+        return run_host(sh.get("attempt_host"))
+
+    def _outputs_lost(self, job: dict[str, Any], host: str, why: str, now: float) -> list[dict[str, Any]]:
+        """The build outputs of `job` on `host` are gone (its worker is lost, or its tree could not
+        be used): its `build_hosts` rows there are dropped, so a shard placed there asks for them
+        again and none waits for outputs that will not come. Returns the rows to delete."""
+        lost = [r for r in job.get("build_hosts") or [] if r["host"] == host]
+        if not lost:
+            return []
+        job["build_hosts"] = [r for r in job["build_hosts"] if r["host"] != host]
+        self.events.event("build_outputs_lost", now, job=job["id"], who=job["who"], host=self._host_label(host),
+                          why=why, builds=sorted(r["build_id"] for r in lost))
+        return [{"build_id": r["build_id"], "host": host, "state": None} for r in lost]
+
+    def _ask_builds(self, jobs_by_id: dict[str, dict[str, Any]], asked: list[tuple[str, str, str]],
+                    now: float) -> None:
+        """Run each build a placement needs on a host that has not got its outputs (the plan's
+        `host_builds`) there: its instance row `B@H` is made ready (added, or, after an earlier run
+        whose outputs are gone, ready again), to start like any shard on that host, and its
+        `build_hosts` row is `pending` until it starts."""
+        by_job: dict[str, list[tuple[str, str]]] = {}
+        for job_id, build, host in asked:
+            by_job.setdefault(job_id, []).append((build, host))
+        for job_id, wanted in by_job.items():
+            job = jobs_by_id[job_id]
+            rows = {s["shard_id"]: s for s in job["shards"]}
+            instances: list[dict[str, Any]] = []
+            shards: list[dict[str, Any]] = []
+            builds: list[dict[str, Any]] = []
+            for build, host in wanted:
+                iid = instance_id(build, host)
+                row = rows.get(iid)
+                if row is None:
+                    instances.append({"shard_id": iid, "instance_of": build})
+                    row = rows[iid] = {"shard_id": iid, "instance_of": build, "state": "pending", "attempts": 0}
+                    job["shards"].append(row)
+                elif row["state"] not in TERMINAL_SHARD_STATES:
+                    # It waits to run there already (its row was dropped while its host was away).
+                    got = self._build_row(job, iid, "pending", host, now) if row["state"] != "running" else None
+                    if got is not None:
+                        builds.append(got)
+                    continue
+                row.update(state="ready", ready_at=now)
+                shards.append({"shard_id": iid, "state": "ready", "ready_at": now, "ended_at": None,
+                               "exit_code": None, "blocked_why": None, "attempt_host": None,
+                               "attempt_token": None, "attempt_pid": None, "attempt_pgid": None})
+                got = self._build_row(job, iid, "pending", host, now)
+                if got is not None:
+                    builds.append(got)
+                self.events.event("host_build", now, job=job_id, who=job["who"], build=build,
+                                  host=self._host_label(host), shard=iid)
+            if shards or builds:
+                self.store.update_job_state(job_id=job_id, instances=instances, shards=shards, build_hosts=builds)
+
+    def _fail_unbuildable(self, jobs_by_id: dict[str, dict[str, Any]], keys: list[tuple[str, str]],
+                          now: float) -> None:
+        """A ready shard a build of which failed on every host that may run it can never start
+        (the plan's `build_failed`): it fails, so that nothing waits for outputs that will not come."""
+        for job_id, sid in keys:
+            job = jobs_by_id[job_id]
+            sh = next(s for s in job["shards"] if s["shard_id"] == sid)
+            sh.update(state="failed", ended_at=now, blocked_why="host-build-failed")
+            self.events.event("host_build_failed", now, job=job_id, who=job["who"], shard=sid)
+            builds = []
+            if sh.get("instance_of"):
+                got = self._build_row(job, sid, "failed", instance_host(sid), now)
+                if got is not None:
+                    builds.append(got)
+            self.store.update_job_state(job_id=job_id, shards=[{
+                "shard_id": sid, "state": "failed", "ended_at": now, "blocked_why": "host-build-failed"}],
+                build_hosts=builds)
+
+    def _end_instances(self, job: dict[str, Any], now: float) -> list[dict[str, Any]]:
+        """Once every shard of the job's own has ended, its instance rows (builds run again on a
+        second host) have no use: one not started is cancelled, a running one is stopped where it
+        runs (asked as a cancel, taken at the next tick). Returns the shard updates."""
+        own = [s for s in job["shards"] if not s.get("instance_of")]
+        if not own or not all(s["state"] in TERMINAL_SHARD_STATES for s in own):
+            return []
         updates: list[dict[str, Any]] = []
-        rebuilt: list[str] = []
         for sh in job["shards"]:
-            spec = specs.get(sh["shard_id"])
-            if spec is None or sh["state"] in ("running", "failed", "cancelled", "skipped"):
+            if not sh.get("instance_of") or sh["state"] in TERMINAL_SHARD_STATES:
                 continue
-            if sh["state"] == "done" and spec.get("kind") != "build":
+            if sh["state"] == "running":
+                if sh["shard_id"] not in (job.get("cancel_shards") or []):
+                    self.store.request_cancel(job["id"], sh["shard_id"])
+                    job.setdefault("cancel_shards", []).append(sh["shard_id"])
                 continue
-            if sh["state"] == "done":
-                rebuilt.append(sh["shard_id"])
-            sh["state"] = "pending"
-            sh["ready_at"] = None
-            updates.append({"shard_id": sh["shard_id"], "state": "pending", "ready_at": None})
-        self.events.event("job_moved", now, job=job["id"], who=job["who"], host_from=moved_from,
-                          host=self._host_label(LOCAL_HOST), why=why, rebuilt=rebuilt)
+            sh["state"], sh["ended_at"] = "cancelled", now
+            updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": now})
         return updates
+
+    def _build_row(self, job: dict[str, Any], sid: str, state: str | None, host: str, now: float,
+                   tree: str | None = None) -> dict[str, Any] | None:
+        """The `build_hosts` row of the build run `sid` (a build, or an instance `B@H`) of `job` in
+        `state` on `host` (`state` None: deleted), kept in `job["build_hosts"]` too; None when `sid`
+        runs no build."""
+        spec = shard_specs(job).get(sid)
+        if spec is None or spec.get("kind") != "build":
+            return None
+        build = str(spec.get("instance_of") or sid)
+        rows = [r for r in job.get("build_hosts") or [] if (r["build_id"], r["host"]) != (build, host)]
+        row: dict[str, Any] = {"build_id": build, "host": host, "state": state}
+        if state is not None:
+            old = next((r for r in job.get("build_hosts") or [] if (r["build_id"], r["host"]) == (build, host)), {})
+            row.update(run=sid, tree=tree if tree is not None else old.get("tree"),
+                       started_at=now if state == "running" else old.get("started_at"),
+                       ended_at=now if state in ("done", "failed") else None)
+            rows.append(row)
+        job["build_hosts"] = rows
+        return row
 
     def _host_label(self, host: str | None) -> str | None:
         """A placement's host as people read it: the dispatcher's host by its configured name."""
@@ -1466,7 +1561,7 @@ class Dispatcher:
         if notify_on == "fail" and final_state == "done":
             return
 
-        own = [s for s in job["shards"] if not s.get("instance_of")]  # nor instance rows from before #2555
+        own = [s for s in job["shards"] if not s.get("instance_of")]  # nor instance rows (a build run again elsewhere)
         total = len(own)
         done_n = sum(1 for s in own if s["state"] == "done")
         failed = [s for s in own if s["state"] == "failed"]
@@ -1697,14 +1792,14 @@ class Dispatcher:
             cancel_all = bool(job.get("cancel_requested"))
             cancel_shards = set(job.get("cancel_shards") or [])
             shard_updates: list[dict[str, Any]] = []
-            moved_home = False
-            # A job with builds placed on a worker that is gone runs on here (`_move_home`); a job
-            # without builds is placed per shard (a binding of one from before is not followed).
-            if (job.get("host") not in (None, LOCAL_HOST) and job["host"] not in online_workers
-                    and not no_build_job(job["manifest"]["shards"])
-                    and not cancel_all and job["state"] in ("queued", "running")):
-                shard_updates.extend(self._move_home(job, "worker offline", now))
-                moved_home = True
+            tree_unusable: list[str] | None = None  # changed this tick (`jobs.tree_unusable`)
+            # Where its build runs ran before this tick's changes (`_build_row`).
+            run_hosts = {sh["shard_id"]: self._run_host(sh) for sh in job["shards"] if sh["state"] == "running"}
+            # The build outputs on a worker that is gone are lost with it (`_outputs_lost`).
+            build_updates: list[dict[str, Any]] = []
+            for host in sorted({r["host"] for r in job.get("build_hosts") or []}):
+                if host != LOCAL_HOST and host not in online_workers:
+                    build_updates.extend(self._outputs_lost(job, host, "worker offline", now))
 
             for sh in job["shards"]:
                 sid = sh["shard_id"]
@@ -1824,19 +1919,26 @@ class Dispatcher:
 
                         if (rc == TREE_UNUSABLE_EXIT and sh.get("tree") == "host"
                                 and not (cancel_all or sid in cancel_shards)):
-                            # Its host tree could not be used: the job moves home, and the shard
-                            # runs again there. Never a failure of the shard or the job.
+                            # Its host tree could not be used: the job runs no more shards in a
+                            # copy of its workspace on that worker (`jobs.tree_unusable`), its build
+                            # outputs there are lost, and the shard is placed again (an instance
+                            # there ends). Never a failure of the shard or the job.
                             self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
                                               attempt=att_n, reason=(prep or {}).get("reason", "tree unusable"),
                                               times=times, **self._workload_fields(spec))
-                            if job.get("host") != LOCAL_HOST:
-                                shard_updates.extend(self._move_home(job, "tree unusable", now))
-                                moved_home = True
-                            sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
+                            if wname not in job["tree_unusable"]:
+                                job["tree_unusable"] = [*job["tree_unusable"], wname]
+                                tree_unusable = job["tree_unusable"]
+                            build_updates.extend(self._outputs_lost(job, wname, "tree unusable", now))
+                            if spec.get("instance_of"):
+                                sh["state"], sh["ended_at"] = "cancelled", now
+                            else:
+                                sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
                             sh["ready_at"] = now
                             shard_updates.append({
                                 "shard_id": sid, "state": sh["state"], "ready_at": now, "attempt_pid": None,
                                 "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
+                                **({"ended_at": now} if sh["state"] == "cancelled" else {}),
                             })
                             self._live_units.pop(key, None)
                             self._lost_since.pop(key, None)
@@ -2467,7 +2569,41 @@ class Dispatcher:
 
             # Advance DAG & check job terminal state
             shard_updates.extend(advance_dag(job, now))
-            build_ids = {sid for sid, spec in spec_by_id.items() if spec.get("kind") == "build"}
+            if job["state"] in ("queued", "running"):
+                shard_updates.extend(self._end_instances(job, now))
+            for sh in job["shards"]:  # an instance waiting on a worker the job's tree is unusable on ends
+                if (sh.get("instance_of") and sh["state"] in ("pending", "ready")
+                        and instance_host(sh["shard_id"]) in (job.get("tree_unusable") or ())):
+                    sh["state"], sh["ended_at"] = "cancelled", now
+                    shard_updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": now})
+            # The build runs that ended or went back to wait this tick (`build_hosts`).
+            ended: dict[str, str] = {}
+            for u in shard_updates:
+                if "state" in u:
+                    ended[u["shard_id"]] = u["state"]
+            for sid, state in ended.items():
+                spec = spec_by_id.get(sid) or {}
+                if spec.get("kind") != "build" or state == "running":
+                    continue
+                if spec.get("instance_of"):
+                    host = instance_host(sid)
+                elif sid in run_hosts:
+                    host = run_hosts[sid]
+                else:
+                    continue
+                lost_host = host != LOCAL_HOST and host not in online_workers
+                if state == "done" and not lost_host:
+                    row = self._build_row(job, sid, "done", host, now)
+                elif state == "failed" and not lost_host:
+                    row = self._build_row(job, sid, "failed", host, now)
+                elif state in ("ready", "pending") and spec_by_id.get(sid, {}).get("instance_of") and not lost_host:
+                    row = self._build_row(job, sid, "pending", host, now)  # an instance waits to run again
+                else:
+                    row = self._build_row(job, sid, None, host, now)
+                if row is not None:
+                    build_updates.append(row)
+            build_ids = {sid for sid, spec in spec_by_id.items()
+                         if spec.get("kind") == "build" and not spec.get("instance_of")}
             newly_done = {u["shard_id"] for u in shard_updates if u.get("state") == "done"} & build_ids
             build_rows = [sh for sh in job["shards"] if sh["shard_id"] in build_ids]
             if newly_done and build_rows and all(sh.get("state") == "done" and sh.get("started_at") is not None
@@ -2481,18 +2617,22 @@ class Dispatcher:
                                   elapsed_s=round(max(ends) - min(starts), 3),
                                   shard_wall_s=round(sum(float(sh.get("wall_s") or 0.0) for sh in build_rows), 3))
             term = job_terminal_state(job)
-            moved = {"host": LOCAL_HOST} if moved_home else {}
             if term:
                 job["state"] = term
                 job["ended_at"] = now
                 self.store.update_job_state(
-                    job_id=job["id"], state=term, ended_at=now, shards=shard_updates, **moved
+                    job_id=job["id"], state=term, ended_at=now, shards=shard_updates, build_hosts=build_updates,
+                    tree_unusable=tree_unusable,
                 )
                 self._notify_job_terminal(job, term)
-            elif shard_updates or moved_home:
-                self.store.update_job_state(job_id=job["id"], shards=shard_updates, **moved)
-            if not term and job.get("host") in tree_jobs:  # the worker keeps the tree of a job placed there
-                tree_jobs[job["host"]].add(job["id"])
+            elif shard_updates or build_updates or tree_unusable is not None:
+                self.store.update_job_state(job_id=job["id"], shards=shard_updates, build_hosts=build_updates,
+                                            tree_unusable=tree_unusable)
+            if not term:  # a worker keeps the tree of a job while it has its outputs or runs a shard in it
+                for host in {r["host"] for r in job.get("build_hosts") or []} | {
+                        self._run_host(sh) for sh in job["shards"] if sh["state"] == "running" and sh.get("tree") == "host"}:
+                    if host in tree_jobs:
+                        tree_jobs[host].add(job["id"])
         self._flush_held_results(jobs, now)
         # Shards that ended without a receipt (cancelled, lost, killed) keep what they earned.
         running_keys = {(j["id"], sh["shard_id"]) for j in jobs for sh in j["shards"] if sh["state"] == "running"}
@@ -2941,6 +3081,20 @@ class Dispatcher:
                 self._note_workload_failure("estimate for admission", exc)
                 return legacy
 
+        # Where each job's build outputs are (`build_hosts`), for placement: a running build by its
+        # predicted remaining time, as the running shard that builds them counts it.
+        remaining = {(r.job_id, r.shard_id): r.remaining_s(now) for r in running_views}
+        outputs = {(j["id"], r["build_id"], r["host"]): r for j in plan_jobs for r in j.get("build_hosts") or []}
+
+        def host_builds(job_id: str, build: str, host: str) -> tuple[str, float | None] | None:
+            row = outputs.get((job_id, build, host))
+            if row is None:
+                return None
+            if row["state"] == "running":
+                left = remaining.get((job_id, row["run"]))
+                return ("running", left) if left is not None else ("pending", None)
+            return (row["state"], 0.0 if row["state"] == "done" else None)
+
         plan_res = plan(
             jobs=plan_jobs,
             running=running_views,
@@ -2955,7 +3109,7 @@ class Dispatcher:
             queue_mem_room_gib=queue_mem_room,
             workers=worker_views,
             estimate=estimate,
-            host_builds=None,  # build outputs do not reach a second host: a job with builds is one unit
+            host_builds=host_builds,
         )
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
@@ -3044,6 +3198,8 @@ class Dispatcher:
                 self._hold_workload_shadow(key, attempt_n, machine, default.get("workload_model"))
                 accounts.aged_dispatches += 1
                 started_n += 1
+            self._ask_builds(jobs_by_id, plan_res.host_builds, now)
+        self._fail_unbuildable(jobs_by_id, plan_res.build_failed, now)
         limit_acks = self._worker_limits_restored(worker_states, now)
         self._sync_worker_events(online_workers)
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)

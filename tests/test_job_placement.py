@@ -1,12 +1,12 @@
 """Placement through the dispatcher's real ticks with a fake remote worker that has host trees
-(docs/queue.md, "Placement"). A job with builds is placed as one unit while its build outputs
-cannot reach a second host: bound to a host when its first shard starts, on the host of its
-earliest predicted finish (its start there by the work ahead of it over the host's cores, plus its
-predicted duration there; a tie goes to the host with more free cores), and all its shards run
-there; until then it waits unbound and is placed again each tick. A shard of a job without builds
-is placed on its own by the same rule. A job with a build outside the workspace or an exclusive
-shard is bound home; the binding survives a dispatcher restart; a job whose worker is lost moves
-home, its done builds run again there and its done tasks stay done."""
+(docs/queue.md, "Placement"). Each ready shard is placed on its own, on the host of its earliest
+predicted finish (its start there by the work ahead of it over the host's cores, or later when the
+build outputs it needs are not there, plus its predicted duration there; a tie goes to the host
+with more free cores), and placed again each tick until it starts; nothing binds a job to a host.
+A job whose shards all choose one host builds once and runs there; a build outside the workspace
+and the shards after it stay home; a shard placed on a host its build outputs have not reached
+waits there while they are built there (`build_hosts`, `B@H`). A lost worker's outputs are
+dropped: its running shards run again elsewhere, and the builds they need are run where they go."""
 
 from __future__ import annotations
 
@@ -230,33 +230,51 @@ BUILD_JOB = [{"id": "B", "kind": "build", "cmd": PASS, "outputs": ["out"], "core
 class TestPlacement(_Case):
     """The dispatcher host has 1 core, mac2 8: a job of width 2 finishes sooner on mac2."""
 
-    def test_every_shard_of_a_job_runs_on_its_host_in_its_tree(self) -> None:
+    def test_a_job_whose_shards_all_choose_one_host_builds_once_and_runs_there(self) -> None:
+        """The single-host case: B finishes at 30 s on both hosts, a tie, to mac2 (8 free cores
+        against 1); T1 and T2 then finish sooner on mac2, where B's outputs are (30 s and 33.75 s),
+        than here, where B would run first (60 s). No build runs a second time."""
         self.submit("j", BUILD_JOB)
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"]), ("done", "mac2"))
+        self.assertEqual((job["state"], job["host"]), ("done", None))
         self.assertEqual(sorted(self.worker.started), ["B", "T1", "T2"])  # the build once, on mac2
         for sid, r in self.rows(job).items():
             self.assertEqual((self.on_mac2(r), r["tree"]), (True, "host"), sid)
         # The first shard syncs the job's tree; after B finished in it, T1 and T2 use that tree
         self.assertEqual([(r["shard_id"], r["tree"], r["tree_sync"]) for r in self.worker.runs],
                          [("B", "host", True), ("T1", "host", False), ("T2", "host", False)])
-        # On mac2 the critical path (B, then T1 beside T2: 60 s); here the work over 1 core (90 s)
-        [placed] = self.events("job_placed")
-        self.assertEqual((placed["job"], placed["host"], placed["wait_s"], placed["run_s"], placed["finish_s"]),
-                         ("j", "mac2", 0.0, 60.0, {"mac2": 60.0, self.cfg.queue_local_name: 90.0}))
+        local = self.cfg.queue_local_name
+        self.assertEqual(self.placed("j", "B")["finish_s"], {"mac2": 30.0, local: 30.0})
+        self.assertEqual(self.placed("j", "T1")["finish_s"], {"mac2": 30.0, local: 60.0})
+        self.assertEqual([(r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]],
+                         [("B", "mac2", "done", "B")])
+        self.assertEqual((self.events("host_build"), self.events("job_placed")), ([], []))
 
     def test_a_job_with_a_build_outside_the_workspace_is_placed_home(self) -> None:
         shards = [dict(BUILD_JOB[0], outputs=[str(self.root / "target")]), *BUILD_JOB[1:]]
         self.submit("j", shards)
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
-        self.assertEqual(self.events("job_placed")[0]["finish_s"], {self.cfg.queue_local_name: 90.0})
+        self.assertEqual((job["state"], self.worker.started), ("done", []))
+        self.assertEqual(self.placed("j", "B")["finish_s"], {self.cfg.queue_local_name: 30.0})
+        self.assertEqual([(r["build_id"], r["host"], r["state"]) for r in job["build_hosts"]],
+                         [("B", LOCAL_HOST, "done")])
 
-    def test_a_job_with_an_exclusive_shard_is_placed_home(self) -> None:
+    def test_a_job_with_an_exclusive_shard_is_split_across_the_hosts(self) -> None:
+        """B, T1 and T2 run on mac2 (above); E, exclusive, only here, so B runs here as well, once,
+        as its instance `B@__local__`, and E starts after it."""
         shards = [*BUILD_JOB, {"id": "E", "cmd": PASS, "after": ["B"], "pools": {"exclusive": 1}, "expected_s": 30}]
         self.submit("j", shards)
         job = self.ticks("j")
-        self.assertEqual((job["host"], self.worker.started), (LOCAL_HOST, []))
+        rows = self.rows(job)
+        self.assertEqual((job["state"], job["host"], sorted(self.worker.started)), ("done", None, ["B", "T1", "T2"]))
+        self.assertFalse(self.on_mac2(rows["E"]))
+        inst = rows[f"B@{LOCAL_HOST}"]
+        self.assertEqual((inst["instance_of"], inst["state"], inst["tree"], inst["attempts"]), ("B", "done", "home", 1))
+        self.assertLessEqual(inst["ended_at"], rows["E"]["started_at"])
+        self.assertEqual([(e["build"], e["host"]) for e in self.events("host_build")],
+                         [("B", self.cfg.queue_local_name)])
+        self.assertEqual(sorted((r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]),
+                         [("B", LOCAL_HOST, "done", f"B@{LOCAL_HOST}"), ("B", "mac2", "done", "B")])
 
     def test_the_shards_of_a_job_that_names_no_build_are_placed_each_on_its_own(self) -> None:
         """t1 finishes at 30 s on both hosts: a tie, to mac2 (8 free cores against 1); t2 then has t1
@@ -269,23 +287,9 @@ class TestPlacement(_Case):
         self.assertEqual({r["tree"] for r in self.rows(job).values()}, {"home"})
         self.assertNotIn("tree", self.worker.runs[0])
 
-    def test_the_binding_survives_a_dispatcher_restart(self) -> None:
-        self.worker.script = {"B": [(1, {})], "T1": [(0, None)], "T2": [(0, None)]}
-        self.submit("j", BUILD_JOB)
-        self.ticks("j", 4)
-        self.assertEqual(self.store.get_job("j")["host"], "mac2")
-        self.disp._release_lock()
-        self.cfg.queues[QUEUE].cpu_limit_cores = 64.0  # now the dispatcher's host has more room
-        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
-        self.submit("k", BUILD_JOB[:1])
-        self.ticks("k", 6)
-        self.assertEqual(self.store.get_job("k")["host"], LOCAL_HOST)  # a tie: home
-        self.assertEqual(self.store.get_job("j")["host"], "mac2")
-        self.assertEqual(self.worker.started, ["B", "T1", "T2"])
-
-    def test_a_started_job_never_moves(self) -> None:
-        """T1 and T2 (8 cores each) wait for each other on mac2, while the dispatcher host is
-        empty (an empty host admits any need): T2 still runs on mac2."""
+    def test_a_started_shard_never_moves(self) -> None:
+        """T1 (8 cores) runs on mac2 for 3 of its ticks and T2 (8 cores) waits (`cpu`) while the
+        dispatcher host is empty (an empty host admits any need): T1 runs to its end on mac2, once."""
         self.worker.script = {"T1": [(3, {})]}
         shards = [BUILD_JOB[0], *(dict(t, cores=8) for t in BUILD_JOB[1:])]
         self.submit("j", shards, cores_budget=16)
@@ -296,8 +300,9 @@ class TestPlacement(_Case):
             waited = waited or (t2["state"], t2["blocked_why"]) == ("ready", "cpu")
             if job["state"] == "done":
                 break
-        self.assertEqual((job["state"], job["host"], waited), ("done", "mac2", True))
-        self.assertEqual(sorted(self.worker.started), ["B", "T1", "T2"])
+        t1 = self.rows(job)["T1"]
+        self.assertEqual((job["state"], self.on_mac2(t1), t1["attempts"], waited), ("done", True, 1, True))
+        self.assertEqual(self.worker.started.count("T1"), 1)
 
 
 NO_BUILD_JOB = [{"id": "t1", "cmd": PASS, "cores": 1, "expected_s": 30, "after": []},
@@ -422,11 +427,11 @@ class TestTie(_Case):
     mac2_cores = 8.0
 
     def test_a_tie_goes_to_the_dispatcher_host(self) -> None:
+        """B: 30 s on both, with as many free cores: home; T1 and T2 then finish sooner here."""
         self.submit("j", BUILD_JOB)
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", LOCAL_HOST, []))
-        [placed] = self.events("job_placed")
-        self.assertEqual(placed["finish_s"], {"mac2": 60.0, self.cfg.queue_local_name: 60.0})
+        self.assertEqual((job["state"], self.worker.started), ("done", []))
+        self.assertEqual(self.placed("j", "B")["finish_s"], {"mac2": 30.0, self.cfg.queue_local_name: 30.0})
 
     def test_a_host_without_memory_room_even_when_empty_is_not_chosen(self) -> None:
         """Both hosts are empty; the dispatcher host has 0.6 GiB of memory room (less than the 1 GiB
@@ -435,9 +440,8 @@ class TestTie(_Case):
         self.headroom_gib = 1.6
         self.submit("j", BUILD_JOB)
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], sorted(self.worker.started)), ("done", "mac2", ["B", "T1", "T2"]))
-        [placed] = self.events("job_placed")
-        self.assertEqual(placed["finish_s"], {"mac2": 60.0, self.cfg.queue_local_name: None})
+        self.assertEqual((job["state"], sorted(self.worker.started)), ("done", ["B", "T1", "T2"]))
+        self.assertEqual(self.placed("j", "B")["finish_s"], {"mac2": 30.0, self.cfg.queue_local_name: None})
 
 
 class _Blocked(_Case):
@@ -453,7 +457,7 @@ class _Blocked(_Case):
                            "expected_s": expected_s, "long": "holds the host", "outputs": [str(self.root / "l-out")]},
                           *(after or [])], cores_budget=16)
         self.until(lambda: self.rows(self.store.get_job("l"))["L"]["state"] == "running")
-        self.assertEqual(self.store.get_job("l")["host"], LOCAL_HOST)
+        self.assertFalse(self.on_mac2(self.rows(self.store.get_job("l"))["L"]))
 
     def tearDown(self) -> None:
         if getattr(self, "flag", None) is not None:
@@ -530,13 +534,12 @@ class TestBacklogSpreads(_Blocked):
         self.flag.touch()
         self.until(lambda: self.store.get_job("j")["state"] == "done", worker=False)
         self.assertFalse(self.on_mac2(self.rows(self.store.get_job("j"))["X"]))
-        self.assertNotIn("j", [e["job"] for e in self.events("job_moved")])
 
 
 class TestBoundWork(_Blocked):
-    """The work of a bound job that has not started counts on its host (#49331): the dispatcher
-    host runs L (1 core of 4) of a job bound there whose 80 tasks wait for L (80 x 30 s: 600 s on
-    4 cores); it has 3 cores free now. mac2 is busy with F (8 cores) for 30 s. X (2 cores, 60 s)
+    """The work that runs only on the dispatcher host and has not started counts there (#49331):
+    the dispatcher host runs L (1 core of 4), a build outside the workspace, whose 80 tasks wait
+    for it and run only there (80 x 30 s: 600 s on 4 cores); it has 3 cores free now. mac2 is busy with F (8 cores) for 30 s. X (2 cores, 60 s)
     would start here now, but finishes sooner on mac2 (90 s against 660 s)."""
 
     local_cores = 4.0
@@ -619,16 +622,9 @@ class TestFastHostFreesSoon(_Blocked):
 
 
 class TestLostWorker(_Case):
-    def test_a_job_moves_home_when_its_worker_is_lost(self) -> None:
-        """B and T1 are done on mac2, T2 runs there when mac2 goes away: the job moves home, B runs
-        again here, T1 stays done, T2 (idempotent) runs again here after B."""
-        shards = [dict(BUILD_JOB[0], cores=2), BUILD_JOB[1], dict(BUILD_JOB[2], after=["T1"], idempotent=True)]
-        self.worker.script = {"T2": [(0, None)]}
-        self.submit("j", shards, cores_budget=16)
-        self.ticks("j", 8)
-        rows = self.rows(self.store.get_job("j"))
-        self.assertEqual({s: rows[s]["state"] for s in rows}, {"B": "done", "T1": "done", "T2": "running"})
-        # mac2 goes away: no more ticks, and its state ages past the stale limit
+    def lose_mac2(self, job_id: str) -> dict:
+        """mac2 goes away (no more ticks, its state ages past the stale limit); the dispatcher ticks
+        on until the job ends. Returns the job."""
         with self.store._tx(write=True) as conn:
             conn.execute("UPDATE queue_meta SET updated_at = ? WHERE queue_name = ? AND key = ?",
                          (now_ts() - (WORKER_STALE_S + 10.0), QUEUE, worker_state_key("mac2")))
@@ -636,18 +632,144 @@ class TestLostWorker(_Case):
         for _ in range(3):  # the lost-shard grace runs out (simulated)
             for key in list(lost):
                 lost[key] = now_ts() - 6.0
-            self.ticks("j", 1, worker=False)
-        job = self.ticks("j", worker=False)
+            self.ticks(job_id, 1, worker=False)
+        return self.ticks(job_id, worker=False)
+
+    def test_a_lost_worker_with_done_outputs(self) -> None:
+        """B and T1 are done on mac2, T2 runs there when mac2 goes away: B's outputs there are
+        dropped, T2 (idempotent) is placed again, here, where B runs (once, as `B@__local__`)
+        before it; B and T1 stay done."""
+        shards = [dict(BUILD_JOB[0], cores=2), BUILD_JOB[1], dict(BUILD_JOB[2], after=["T1"], idempotent=True)]
+        self.worker.script = {"T2": [(0, None)]}
+        self.submit("j", shards, cores_budget=16)
+        self.ticks("j", 8)
+        rows = self.rows(self.store.get_job("j"))
+        self.assertEqual({s: rows[s]["state"] for s in rows}, {"B": "done", "T1": "done", "T2": "running"})
+        job = self.lose_mac2("j")
         rows = self.rows(job)
-        self.assertEqual((job["state"], job["host"]), ("done", LOCAL_HOST))
-        self.assertTrue(self.on_mac2(rows["T1"]))  # done on mac2, kept
-        for sid in ("B", "T2"):
-            self.assertFalse(self.on_mac2(rows[sid]), sid)
-            self.assertEqual((rows[sid]["state"], rows[sid]["tree"]), ("done", "home"), sid)
-        self.assertEqual(rows["B"]["attempts"], 2)
-        [moved] = self.events("job_moved")
-        self.assertEqual((moved["host_from"], moved["host"], moved["why"], moved["rebuilt"]),
-                         ("mac2", self.cfg.queue_local_name, "worker offline", ["B"]))
+        self.assertEqual((job["state"], job["host"]), ("done", None))
+        for sid in ("B", "T1"):  # done on mac2, kept
+            self.assertEqual((self.on_mac2(rows[sid]), rows[sid]["attempts"]), (True, 1), sid)
+        self.assertEqual((self.on_mac2(rows["T2"]), rows["T2"]["state"], rows["T2"]["tree"]), (False, "done", "home"))
+        inst = rows[f"B@{LOCAL_HOST}"]
+        self.assertEqual((inst["state"], inst["attempts"]), ("done", 1))
+        self.assertLessEqual(inst["ended_at"], rows["T2"]["started_at"])
+        [gone] = self.events("build_outputs_lost")
+        self.assertEqual((gone["host"], gone["why"], gone["builds"]), ("mac2", "worker offline", ["B"]))
+        self.assertEqual([(r["build_id"], r["host"], r["state"]) for r in job["build_hosts"]],
+                         [("B", LOCAL_HOST, "done")])
+        self.assertEqual(self.events("job_moved"), [])
+
+
+class _Split(_Case):
+    """The dispatcher host has 2 cores, mac2 8, where a shard takes twice as long: B (30 s here)
+    runs here; of J's ten tasks (30 s here, each until `release` here) those placed while this
+    host is full go to mac2, which runs B there first, as `B@mac2`."""
+
+    local_cores = 2.0
+    factors = {"home": 1.0, "mac2": 2.0}
+    tasks = 10
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.flag = self.root / "release"
+        code = f"import os, time\nwhile not os.path.exists({str(self.flag)!r}): time.sleep(0.02)\n"
+        self.submit("j", [{"id": "B", "kind": "build", "cmd": PASS, "outputs": ["out"], "cores": 1, "expected_s": 30},
+                          *({"id": f"T{i}", "cmd": [sys.executable, "-c", code], "after": ["B"], "cores": 1,
+                             "expected_s": 30} for i in range(self.tasks))], cores_budget=16)
+
+    def tearDown(self) -> None:
+        self.flag.touch()
+        deadline = time.time() + 30.0
+        while not self.local_settled("j") and time.time() < deadline:
+            time.sleep(0.02)
+        super().tearDown()
+
+    def started_on_mac2(self) -> list[str]:
+        return [sid for sid in self.worker.started if sid.startswith("T")]
+
+    def finish(self, *, worker: bool = True) -> dict:
+        self.flag.touch()
+        self.until(lambda: self.store.get_job("j")["state"] in ("done", "failed"), 120, worker=worker)
+        return self.store.get_job("j")
+
+
+class TestBuildsPerHost(_Split):
+    def test_a_job_with_builds_is_split_and_each_host_builds_once(self) -> None:
+        """Tasks run on both hosts; B runs once here (itself) and once on mac2 (`B@mac2`), however
+        many tasks chose mac2 over the ticks; a task placed on mac2 waits for `B@mac2`
+        (`host-build`), and every task there starts after it."""
+        self.worker.script = {"B@mac2": [(2, {})]}
+        waiting: set[str] = set()
+        for _ in range(12):
+            time.sleep(0.05)  # local shards end
+            self.rounds(1)
+            waiting |= {sid for sid, r in self.rows(self.store.get_job("j")).items()
+                        if r["state"] == "ready" and r["blocked_why"] == "host-build"}
+        job = self.finish()
+        rows = self.rows(job)
+        self.assertEqual(job["state"], "done")
+        on_mac2 = self.started_on_mac2()
+        home = [f"T{i}" for i in range(self.tasks) if not self.on_mac2(rows[f"T{i}"])]
+        self.assertTrue(on_mac2 and home, (on_mac2, home))
+        self.assertEqual(self.worker.started.count("B@mac2"), 1)
+        self.assertEqual(self.worker.started[0], "B@mac2")  # before any task there
+        self.assertFalse(self.on_mac2(rows["B"]))
+        self.assertTrue(waiting and waiting <= set(on_mac2) | set(home), waiting)
+        built = next(e["t"] for e in self.events("end") if e["shard"] == "B@mac2")
+        self.assertTrue(all(e["t"] >= built for e in self.events("start") if e.get("worker") == "mac2"
+                            and e["shard"].startswith("T")))
+        self.assertEqual([(e["build"], e["host"]) for e in self.events("host_build")], [("B", "mac2")])
+        self.assertEqual(sorted((r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]),
+                         [("B", LOCAL_HOST, "done", "B"), ("B", "mac2", "done", "B@mac2")])
+        # The tree on mac2 is synced by B@mac2, and used by the tasks after it
+        self.assertEqual([(r["shard_id"], r["tree_sync"]) for r in self.worker.runs][:2],
+                         [("B@mac2", True), (on_mac2[0], False)])
+
+    def test_a_restarted_dispatcher_reads_the_build_rows_back(self) -> None:
+        """The dispatcher restarts while `B@mac2` runs: it reads the row back (running), asks for
+        no second build there, and the tasks placed on mac2 start after it."""
+        self.worker.script = {"B@mac2": [(4, {})]}
+        self.until(lambda: "B@mac2" in self.worker.started)
+        self.assertEqual(self.store.get_job("j")["build_hosts"][-1]["state"], "running")
+        runners = list(self.disp._runner_procs)
+        self.disp._release_lock()
+        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.disp._acquire_lock()
+        job = self.finish()
+        self.assertEqual(job["state"], "done")
+        self.assertTrue(self.started_on_mac2())
+        self.assertEqual(self.worker.started.count("B@mac2"), 1)
+        self.assertEqual(len(self.events("host_build")), 1)
+        for p in runners:
+            p.wait(timeout=30.0)
+
+
+class TestLostWorkerWithARunningBuild(_Split):
+    def test_no_shard_waits_for_the_build_of_a_lost_worker(self) -> None:
+        """mac2 goes away while `B@mac2` runs, with tasks placed there waiting for it: its row is
+        dropped, and they are placed again here, where B's outputs are; the job ends."""
+        self.worker.script = {"B@mac2": [(0, None)]}
+        self.until(lambda: "B@mac2" in self.worker.started
+                   and any(r["blocked_why"] == "host-build" for r in self.store.get_job("j")["shards"]))
+        with self.store._tx(write=True) as conn:
+            conn.execute("UPDATE queue_meta SET updated_at = ? WHERE queue_name = ? AND key = ?",
+                         (now_ts() - (WORKER_STALE_S + 10.0), QUEUE, worker_state_key("mac2")))
+        for _ in range(3):  # the lost-shard grace runs out (simulated)
+            for key in list(self.disp._lost_since):
+                self.disp._lost_since[key] = now_ts() - 6.0
+            self.rounds(1, worker=False)
+        job = self.store.get_job("j")
+        self.assertEqual([r["shard_id"] for r in job["shards"] if r["blocked_why"] == "host-build"], [])
+        self.assertEqual([(r["build_id"], r["host"]) for r in job["build_hosts"]], [("B", LOCAL_HOST)])
+        [gone] = self.events("build_outputs_lost")
+        self.assertEqual((gone["host"], gone["builds"]), ("mac2", ["B"]))
+        job = self.finish(worker=False)
+        rows = self.rows(job)
+        self.assertEqual((job["state"], self.started_on_mac2()), ("done", []))
+        self.assertEqual(rows["B@mac2"]["state"], "failed")  # lost; an instance decides nothing
+        self.assertTrue(all(not self.on_mac2(rows[f"T{i}"]) for i in range(self.tasks)))
 
 
 if __name__ == "__main__":

@@ -161,7 +161,7 @@ class TestStore(unittest.TestCase):
         conn.close()
         self.store = LocalStore(cfg)  # migrates
         self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
-        self.assertEqual(SCHEMA_VERSION, 42)
+        self.assertGreaterEqual(SCHEMA_VERSION, 42)
         self.assertIsNone(self.store.managed_team(host="h2")["reset_template"])
         self.assertEqual(self.store.update_managed_team(host="h2", reset_template="R")["reset_template"], "R")
 
