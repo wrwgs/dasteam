@@ -162,6 +162,9 @@ assert.deepEqual([t.id, t.topic, u.id, u.topic, T.term.cards.size], ["term:t/ada
 assert.deepEqual([teamOf(0), teamOf(1)], [["t", ["T:Ada", "Plain"]], ["u", ["T:Ada"]]]);
 assert.deepEqual([texts_(header(t)).slice(0, 2), texts_(header(u)).slice(0, 2)], [["Ada", "t"], ["Ada", "u"]]);
 assert.deepEqual([ids.termaddbtn.hidden, texts.termhost], [true, ""]);
+// Ada of u never joined: her entry does not show the state of Ada of t, who did.
+assert.ok(texts_(entry(teamNodes()[1].children[1].children[0])).includes("not joined"));
+assert.ok(!texts_(entry(teamNodes()[0].children[1].children[0])).includes("not joined"));
 entry(teamNodes()[1].children[1].children[0]).on.click();
 assert.deepEqual([u.open, t.open, T.layoutRec().open], [true, false, ["term:u/ada"]]);
 entry(teamNodes()[0].children[1].children[0]).on.click();

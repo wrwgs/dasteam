@@ -1984,7 +1984,7 @@ function renderRoster(s) {
     for (const m of t.members) {
       const c = term.cards.get(termId(t.topic, m.name.toLowerCase()));
       if (listed.has(c) || !matches(m.name, m.role)) continue;
-      const r = { agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name), cli: m.cli,
+      const r = { agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name, t.topic), cli: m.cli,
                   model: m.model, topics: [t.topic] };
       rs.push(r); cardOf.set(r, c);
     }
@@ -2654,8 +2654,8 @@ function sessionText(m) {
   if (!x) return ["no session", "none"];
   return x.running ? ["running", "running"] : [`exited (${x.exit_status})`, "exited"];
 }
-function memberState(s, name) {
-  const r = (s.roster || []).find(r => !r.parent && r.agent_key === name.toLowerCase());
+function memberState(s, name, topic) {
+  const r = (s.roster || []).find(r => !r.parent && r.agent_key === name.toLowerCase() && (r.topics || []).includes(topic));
   return r ? r.state : "not joined";
 }
 // A note from a member's controls, in its terminal card and under its roster entry.
