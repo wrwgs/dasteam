@@ -25,6 +25,7 @@
   --yellow: light-dark(#b7791f, #facc15); --cyan: light-dark(#0e8fa3, #22d3ee);
   --shards: light-dark(#3563e9, #7aa2ff); --services: light-dark(#8b5cf6, #a78bfa); --local: light-dark(#0e8fa3, #22d3ee);
   --rest: light-dark(#94a3b8, #64748b); --slab: light-dark(#cbd5e1, #3b4252); --free: light-dark(#eef1f5, #232936);
+  --term: light-dark(#ffffff, #0b0e13);
   --hover: light-dark(#f1f4f9, #1e2430); --chip: light-dark(#eef1f6, #232936);
 }
 /* Solarized base colours: base3/base01 by day, base03/base02/base1 by night. */
@@ -35,6 +36,7 @@
   --yellow: light-dark(#b58900, #b58900); --cyan: light-dark(#2aa198, #2aa198);
   --shards: light-dark(#268bd2, #268bd2); --services: light-dark(#6c71c4, #6c71c4); --local: light-dark(#2aa198, #2aa198);
   --rest: light-dark(#93a1a1, #586e75); --slab: light-dark(#eee8d5, #586e75); --free: light-dark(#eee8d5, #002b36);
+  --term: light-dark(#fffdf5, #00212b);
   --hover: light-dark(#eee8d5, #073642); --chip: light-dark(#eee8d5, #073642);
 }
 /* Nord Snow Storm by day and Polar Night with Frost/Aurora accents by night. */
@@ -45,6 +47,7 @@
   --yellow: light-dark(#ebcb8b, #ebcb8b); --cyan: light-dark(#8fbcbb, #8fbcbb);
   --shards: light-dark(#5e81ac, #88c0d0); --services: light-dark(#b48ead, #b48ead); --local: light-dark(#8fbcbb, #8fbcbb);
   --rest: light-dark(#4c566a, #4c566a); --slab: light-dark(#d8dee9, #434c5e); --free: light-dark(#eceff4, #2e3440);
+  --term: light-dark(#f8f9fc, #242933);
   --hover: light-dark(#e5e9f0, #434c5e); --chip: light-dark(#e5e9f0, #434c5e);
 }
 :root[data-palette="contrast"] {
@@ -54,6 +57,7 @@
   --yellow: light-dark(#7a5200, #ffff00); --cyan: light-dark(#006666, #00ffff);
   --shards: light-dark(#0000cc, #66ccff); --services: light-dark(#8b008b, #ff66ff); --local: light-dark(#006666, #00ffff);
   --rest: light-dark(#666666, #aaaaaa); --slab: light-dark(#aaaaaa, #666666); --free: light-dark(#eeeeee, #222222);
+  --term: light-dark(#ffffff, #000000);
   --hover: light-dark(#eeeeee, #222222); --chip: light-dark(#eeeeee, #222222);
 }
 * { box-sizing: border-box; }
@@ -791,7 +795,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tnote { padding: 0 12px 6px; font-size: 12px; color: var(--muted); }
 .tnote.bad { color: var(--red); }
 .tcopy { position: fixed; left: -9999px; top: 0; opacity: 0; }
-.tterm { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-sizing: border-box; }
+.tterm { background: var(--term); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-sizing: border-box; }
 /* A terminal's scrollbar is always visible, also where the system draws scrollbars that hide until
    a scroll (macOS overlay): a styled scrollbar is drawn by the page. */
 .tterm .xterm-viewport::-webkit-scrollbar { width: 10px; }
@@ -2748,7 +2752,7 @@ function termTheme() {
   const v = cssColor;
   const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   const palette = PALETTE_NAMES.includes(root.dataset.palette) ? root.dataset.palette : "default";
-  return { background: v("--panel"), foreground: v("--text"), cursor: v("--text"), cursorAccent: v("--panel"),
+  return { background: v("--term"), foreground: v("--text"), cursor: v("--text"), cursorAccent: v("--term"),
            ...TERM_PALETTES[palette][dark ? "night" : "day"] };
 }
 function termRetheme() {
