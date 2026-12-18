@@ -375,7 +375,8 @@ class TeamMonitor:
                 ),
                 teams=[task["topic"]],
                 agent=task["owner"],
-                owner=task["assigner_disp"],
+                owner=task["owner_disp"],
+                managers=True,
             )
             fired.append(a)
 

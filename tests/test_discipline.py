@@ -596,6 +596,18 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual(self.stuck_mail(), [["Priam"]])
         self.assertEqual([m for m in self.store.recent_messages(topics=["team-t"]) if m["sender_disp"] == "dasteam.monitor" and "Ada" in m["to"]], [])
 
+    def test_unacked_task_goes_to_its_assignee_and_the_managers_never_to_an_architect_who_assigned_it(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
+        t = self.store.add_task(topic="team-t", title="Fix parser", owner="Hector", assigner="Ada", ack_minutes=0.01, notify=False)
+        self.sql("UPDATE tasks SET ack_due_at = created_at - 10")
+        self.monitor().check_once()
+        [alert] = [a for a in self.store.list_alerts() if a["kind"] == "ack_overdue"]
+        self.assertEqual(alert["owner"], "Hector")
+        mail = [sorted(m["to"]) for m in self.store.recent_messages(topics=["team-t"])
+                if m["kind"] == "alert" and m["subject"].startswith("[monitor:ack_overdue]")]
+        self.assertEqual(mail, [["Hector", "Priam"]])
+        self.assertEqual([m for m in self.store.recent_messages(topics=["team-t"]) if m["sender_disp"] == "dasteam.monitor" and "Ada" in m["to"]], [])
+
     def test_stuck_task_alerts_its_owner(self) -> None:
         t = self.store.add_task(topic="team-t", title="Fix parser", owner="Hector", assigner="Priam", notify=False)
         self.store.update_task(task_id=t["id"], state="in_progress", actor="Hector")
