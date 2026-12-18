@@ -77,6 +77,34 @@ const item = name => items().find(li => nameOf(li) === name);
 const texts_ = n => n.all().map(x => x.textContent).filter(Boolean);
 """
 
+# The Mac editing keys of one terminal, with the exact bytes each must send.
+TERMINAL_KEYS = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
+eval(pick(/^const TERM_KEYS = \{.*?^\};/ms).replace("const ", "var ") + "\n" + fn("termKey"));
+const key = (k, mods) => ({ type: "keydown", key: k, metaKey: false, ctrlKey: false, altKey: false, shiftKey: false,
+                            prevented: 0, preventDefault() { this.prevented++; }, ...mods });
+const cases = [
+  [key("Enter", { metaKey: true }), [["input", "\n", true]]],
+  [key("Enter", { shiftKey: true }), [["input", "\n", true]]],
+  [key("ArrowLeft", { metaKey: true }), [["input", "\x01", true]]],
+  [key("ArrowRight", { metaKey: true }), [["input", "\x05", true]]],
+  [key("Backspace", { metaKey: true }), [["input", "\x15", true]]],
+  [key("ArrowLeft", { altKey: true }), [["input", "\x1bb", true]]],
+  [key("ArrowRight", { altKey: true }), [["input", "\x1bf", true]]],
+  [key("Backspace", { altKey: true }), [["input", "\x1b\x7f", true]]],
+  [key("Delete", { altKey: true }), [["input", "\x1bd", true]]],
+  [key("k", { metaKey: true }), [["input", "\x0c", true]]],
+];
+const card = () => { const calls = []; return { calls, c: { xt: {
+  input: (bytes, user) => calls.push(["input", bytes, user]), clear: () => calls.push(["clear"]),
+  selectAll: () => calls.push(["selectAll"]), scrollToTop: () => calls.push(["scrollToTop"]),
+  scrollToBottom: () => calls.push(["scrollToBottom"]),
+} } }; };
+"""
+
 
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
 class TestTerminalCardsPage(unittest.TestCase):
@@ -351,6 +379,77 @@ sockets[1].onopen();
 assert.deepEqual([c.link.state, notes.pop()], ["attached", ""]);
 ws.onmessage({ data: new Uint8Array([1]).buffer });  // the old socket is no longer heard
 assert.equal(written.length, 1);
+""", str(PAGE)], check=True)
+
+    def test_mac_editing_keys_in_a_terminal(self) -> None:
+        subprocess.run(["node", "-e", TERMINAL_KEYS + r"""
+assert.ok(Object.values(TERM_KEYS).every(bytes => typeof bytes === "string"));
+for (const [ev, expected] of cases) {
+  const { c, calls } = card();
+  assert.equal(termKey(c, ev, true), false, JSON.stringify(ev));
+  assert.deepEqual(calls, expected, JSON.stringify(ev));
+  assert.equal(ev.prevented, 1, JSON.stringify(ev));
+}
+// Only the exact modifier set matches; an unmapped key stays xterm.js's, including the page's Cmd-C.
+for (const ev of [key("ArrowLeft", { metaKey: true, shiftKey: true }),
+                  key("Enter", { metaKey: true, shiftKey: true }),
+                  key("ArrowLeft", { altKey: true, ctrlKey: true }),
+                  key("c", { metaKey: true }), key("x", { metaKey: true }),
+                  key("a", { metaKey: true }),
+                  key("ArrowUp", { metaKey: true }), key("ArrowDown", { metaKey: true }),
+                  { ...key("ArrowLeft", { metaKey: true }), type: "keyup" }]) {
+  const { c, calls } = card();
+  assert.equal(termKey(c, ev, true), true, JSON.stringify(ev));
+  assert.deepEqual(calls, [], JSON.stringify(ev));
+  assert.equal(ev.prevented, 0, JSON.stringify(ev));
+}
+""", str(PAGE)], check=True)
+
+    def test_mac_editing_keys_are_untouched_elsewhere(self) -> None:
+        subprocess.run(["node", "-e", TERMINAL_KEYS + r"""
+for (const [ev] of cases) {
+  const { c, calls } = card();
+  assert.equal(termKey(c, ev, false), true, JSON.stringify(ev));
+  assert.deepEqual(calls, [], JSON.stringify(ev));
+  assert.equal(ev.prevented, 0, JSON.stringify(ev));
+}
+""", str(PAGE)], check=True)
+
+    def test_a_terminal_registers_its_key_handler_once(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const navigator = { platform: "MacIntel", userAgent: "" };
+eval(pick(/^const TERM_MAC = .*$/m).replace("const ", "var ") + "\n"
+     + pick(/^const TERM_KEYS = \{.*?^\};/ms).replace("const ", "var ") + "\n"
+     + pick(/^function termKey\(.*?^}/ms) + "\n" + pick(/^async function termAttach\(.*?^}/ms));
+const localStorage = { getItem: () => "1", setItem: () => {} };
+const termNote = () => {}, loadXterm = async () => {}, termFileLinks = () => ({}), termLinkClicks = () => {}, termLink = () => {};
+const termTheme = () => ({});
+const getComputedStyle = () => ({ getPropertyValue: () => "monospace" }), document = { body: {} };
+const FitAddon = { FitAddon: class { fit() {} } }, WebLinksAddon = { WebLinksAddon: class {} };
+const ResizeObserver = class { observe() {} }, setInterval = () => 1;
+const terminals = [];
+class Terminal {
+  constructor() { this.parser = { registerOscHandler: () => {} }; this.keys = []; this.inputs = []; terminals.push(this); }
+  attachCustomKeyEventHandler(f) { this.keys.push(f); }
+  loadAddon() {} registerLinkProvider() {} onSelectionChange() {} open() {} focus() {}
+  onData(f) { this.data = f; } onBinary() {} onResize() {}
+  input(bytes, user) { this.inputs.push([bytes, user]); this.data(bytes); }
+}
+(async () => {
+  const c = { open: false, xt: null, host: {}, ws: null };
+  await termAttach(c); await termAttach(c);
+  assert.equal(terminals.length, 1);
+  assert.equal(c.xt.keys.length, 1);
+  const sent = []; c.ws = { readyState: 1, send: bytes => sent.push([...bytes]) };
+  const ev = { type: "keydown", key: "ArrowLeft", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false,
+               prevented: 0, preventDefault() { this.prevented++; } };
+  assert.equal(c.xt.keys[0](ev), false);
+  assert.deepEqual([c.xt.inputs, sent], [[["\x01", true]], [[1]]]);
+  assert.equal(ev.prevented, 1);
+})().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
     def test_copy_a_terminal_selection(self) -> None:

@@ -3325,6 +3325,25 @@ function termLinkStep(link, ev, now) {
 // whatever has the focus. xterm.js copies only through a copy event on its own element, which a click
 // elsewhere on the page takes away; so one handler on the page takes the chord.
 const TERM_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+// The natural Mac editing keys xterm.js does not provide without a terminal-specific keyboard
+// protocol. Strings go through input as typed bytes. tmux holds the history, so buffer actions are
+// not the card's: scrollback goes through tmux copy mode, whose design is separate.
+const TERM_KEYS = {
+  "meta:Enter": "\n", "shift:Enter": "\n",
+  "meta:ArrowLeft": "\x01", "meta:ArrowRight": "\x05", "meta:Backspace": "\x15",
+  "alt:ArrowLeft": "\x1bb", "alt:ArrowRight": "\x1bf",
+  "alt:Backspace": "\x1b\x7f", "alt:Delete": "\x1bd", "meta:k": "\x0c",
+};
+function termKey(c, ev, mac) {
+  if (!mac || ev.type !== "keydown") return true;
+  const mods = ["meta", "ctrl", "alt", "shift"].filter(m => ev[m + "Key"]).join(":");
+  const key = ev.key.length === 1 ? ev.key.toLowerCase() : ev.key;
+  const bytes = TERM_KEYS[(mods ? mods + ":" : "") + key];
+  if (bytes === undefined) return true;
+  ev.preventDefault();
+  c.xt.input(bytes, true);
+  return false;
+}
 function termCopyChord(ev, mac) {
   if (ev.type !== "keydown" || ev.altKey || (ev.key || "").toLowerCase() !== "c") return false;
   return mac ? ev.metaKey && !ev.ctrlKey && !ev.shiftKey : ev.ctrlKey && ev.shiftKey && !ev.metaKey;
@@ -3488,6 +3507,7 @@ async function termAttach(c) {
   c.xt.open(c.host); c.fit.fit();
   const enc = new TextEncoder(), send = data => { if (c.ws && c.ws.readyState === 1) c.ws.send(data); };
   c.xt.onData(d => send(enc.encode(d)));
+  c.xt.attachCustomKeyEventHandler(ev => termKey(c, ev, TERM_MAC));
   c.xt.onBinary(d => send(Uint8Array.from(d, ch => ch.charCodeAt(0))));
   c.xt.onResize(({ cols, rows }) => send(JSON.stringify({ resize: [cols, rows] })));
   // The terminal's columns and rows follow the card's size: the card's height, its column's width.
