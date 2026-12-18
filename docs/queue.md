@@ -11,7 +11,7 @@ How work is described, admitted, placed, run and contained. The `queue` skill te
 - [`after`: builds a shard needs](#after-builds-a-shard-needs)
 - [`requires`: capabilities of a host](#requires-capabilities-of-a-host)
 - [The scheduler](#the-scheduler)
-- [Placement: one host per job](#placement-one-host-per-job)
+- [Placement](#placement)
 - [Admission control](#admission-control)
 - [CPU budget](#cpu-budget)
 - [Memory protection and preemption](#memory-protection-and-preemption)
@@ -231,7 +231,7 @@ A shard that needs installed software only some hosts have states `requires` (`"
 torch = "python3 -c 'import torch'"   # exit 0: present
 ```
 
-Each host runs the probes at its start (the dispatcher for its own host; each worker the dispatcher's probes, which it receives with its commands), each under a 60 s timeout on a thread of its own, and publishes the set it has (`queue workers`, the dashboard). A host that has not finished probing has none. A job is placed only on a host that has every name its shards require; while no online host has them it waits (`queue show`: `needs torch: no online host has it`, glyph `⚙`). A name the config does not define is refused at submit. A manifest never names a host.
+Each host runs the probes at its start (the dispatcher for its own host; each worker the dispatcher's probes, which it receives with its commands), each under a 60 s timeout on a thread of its own, and publishes the set it has (`queue workers`, the dashboard). A host that has not finished probing has none. A shard is placed only on a host that has every name it requires (a job with builds, placed as one unit, on a host that has every name its shards require); while no online host has them it waits (`queue show`: `needs torch: no online host has it`, glyph `⚙`). A name the config does not define is refused at submit. A manifest never names a host.
 
 ## The scheduler
 
@@ -240,24 +240,41 @@ The dispatcher (`queue serve`) is the queue's single scheduler and its only writ
 1. **Job cap.** A higher class drains first at the job cap, which is off unless `job_cap` is set.
 2. **Aging and backfill.** A shard that waited `aging_s` (180 s; `medium` after twice that, `low` never) holds room for itself against same-or-lower priorities, checked every `aging_every` (10) dispatches. Under a hold, a shard starts only by EASY backfill: it writes nothing the held shard writes, and ends before the held shard's predicted start or leaves it its CPU, memory and pools.
 3. **Fair share and admission.** Candidates are taken by hierarchical weighted fair share (team, then class 6:3:1, then member) over a 30-minute window, with a CPU overrun penalty after the ramp (`ramp_s`, 30 s). Each is admitted against the CPU budget and the memory room of its host ([prediction.md](prediction.md#admission)). Starts per tick are paced: a worker with a queue memory cgroup admits as many as its budgets allow, others four (`max_starts_per_tick` overrides; 0 removes pacing).
-4. **Wait reasons.** Each ready shard that does not start records why (`shards.blocked_why`), shown as a glyph and words: `◔` CPU busy or throttled, `▤` memory short or reclaim, `✎` a write lock, `⊘` a pool, `⇠` room held for an older job, `⇡` a higher class waits, `◆` an exclusive job waits for its host to empty, `≡` the job cap, `⋯` start pacing, `?` an architect's approval, `↯` preempted, `⚙` a capability no online host has.
+4. **Wait reasons.** Each ready shard that does not start records why (`shards.blocked_why`), shown as a glyph and words: `◔` CPU busy or throttled, `▤` memory short or reclaim, `✎` a write lock, `⊘` a pool, `⇠` room held for an older job, `⇡` a higher class waits, `◆` an exclusive job waits for its host to empty, `≡` the job cap, `⋯` start pacing, `?` an architect's approval, `↯` preempted, `⚙` a capability no online host has, `⚒` its builds run on the host it was placed on.
 
 Shards that write the same path, or an ancestor or descendant of it, never run together.
 
 The dispatcher keeps the history of finished runs from tick to tick and reads only the runs recorded since its last tick; it rebuilds from the whole 7-day window only when a row was deleted or changed, the table's last id went back, a run was recorded out of order, or the clock went back.
 
-## Placement: one host per job
+## Placement
 
 Placement is the queue's; a manifest names no host (`remote`, `per_host` and `host_tree` are accepted and ignored, with one note).
 
-A job is bound to a host when its first shard starts, and every shard of the job then runs there. Until then the job is unbound, and each tick weighs it on every eligible host, in fair-share order: its predicted finish there is its wait until the host has room for its first ready shard over the job's duration there, plus that duration (the longer of its critical path and its work over the host's CPU budget). The host's work is its running shards from now until their predicted remaining time, the not-started work of jobs bound to it from now until its predicted finish, and the jobs weighed onto it earlier in the tick, each holding its average width from its predicted start until its predicted finish; so a job that fits before a weighed job starts and ends by then does not wait for it. The wait is never shorter than admission's writes rule: a shard whose writes overlap those of a running shard on any host waits until that shard has ended. Its ready shards may start only on the host of the earliest finish; a tie goes to the dispatcher's host, whose workspace is warm. So a backlog goes to whichever host frees first.
+Each tick, every ready shard that is not bound goes to the host where it would finish first, and may start this tick only there, by the admission rules. For a shard s on an eligible host h:
 
-- A host under backpressure (CPU throttling, memory reclaim, swapping) has room no earlier than its first predicted end, and never while nothing runs there.
-- A job with an exclusive shard, or with a build that writes outside the workspace (a Cargo target elsewhere, an artifact cache), is placed on the dispatcher's host.
-- A remote worker takes a job with builds only into its host trees, where the whole job runs in a per-job copy of the workspace ([machines.md](machines.md#host-trees)); a job that names no build runs in the shared workspace on a worker that accepts its shards' kind.
+```
+start(s, h)  = max(drain(h, s), ready(s, h))
+drain(h, s)  = (sum over the work q ahead of s on h of cores(q) x dur(q)) / cores(h)
+finish(s, h) = start(s, h) + dur(s, h)
+```
+
+- **Ahead** is, in the order stage 3 takes candidates (fair share, then class, then readiness), all jobs counted: the host's running shards for their predicted remaining time, the not-started work of the jobs bound to it, and the shards placed on it earlier in the tick. So a second large job sees the first one's queue rather than an empty slot. `cores(h)` is the host's CPU budget; `dur` and `cores` are the plan's estimates, which learn per command from runs on any host ([prediction.md](prediction.md)): the hosts differ in capacity (cores, memory), not in how long a command runs.
+- **ready** is the time until the build outputs the shard needs (its `after`, through builds) are on h: 0 when they are, the remaining time of a build running there, else the build's predicted duration there after its own builds. Build outputs do not yet reach a second host (no build of a job runs on two hosts), so a job with builds is placed as one unit (below).
+- **The least finish wins**; an exact tie goes to the host with more free cores, then to the dispatcher's host.
+- **Revised each tick.** A shard that has not started is placed again at the next tick, by the work then; a started shard never moves.
+- **Admission bounds the start from below:** a shard whose writes overlap those of a running shard on any host starts nowhere before that shard has ended; a host under backpressure (CPU throttling, memory reclaim, swapping) admits nothing before its first predicted end, and never while nothing runs there; a host running an exclusive shard, nothing before its running shards have ended; a host draining for an exclusive shard ahead, nothing before that shard has run there too. A host that would not admit the shard even when empty (its memory room) is never chosen. Memory and cores are admitted as before ([prediction.md](prediction.md#admission)).
+
+What stays bound:
+
+- **A job with builds is one unit** while build outputs cannot reach a second host: it is placed as a whole by the same rule, its duration on a host the longer of its critical path and its work over the host's CPU budget, and it is bound to that host when its first shard starts (`@host`); all its shards run there. On a remote worker it runs in a per-job copy of the workspace ([machines.md](machines.md#host-trees)). A shard of a job that names no build is placed on its own and runs in the shared workspace on a worker that accepts its kind.
+- **Writing tasks stay home** in a job with builds: a task that declares writes runs where its writes land, the submitter's workspace on the dispatcher's host, not a host's copy of it; so does every shard after it (its inputs are there). In a job without builds every host runs in the shared workspace, so its writers are placed like other shards.
+- **A build outside the workspace** (its `cwd` or a write outside it: a Cargo target elsewhere, an artifact cache) runs on the dispatcher's host, and so does every shard after it.
+- **Exclusive shards** run only on the dispatcher's host; **capabilities** bind a shard to the hosts that have every name it `requires`.
 - When a job's worker goes offline, or a shard cannot use its tree (exit 69), the job moves home: its builds run again there, its other unfinished shards wait for them, its done tasks stay done.
 
-`queue status`, `queue list` and the dashboard show a job's host (`@host`).
+Why: on 2026-12-18 moderato sat idle for 51 core-h of 6.2 h with work queued, 46 of them while that work was bound to allegro by a whole-job binding (737 one-core shards at 00:46 PST with 15 free cores on moderato); and the previous predicted wait was off by 228 s at p90. A shard placed by the work queued ahead of it on each host fills the free host; the drain term is the simple, all-jobs measure of that queue.
+
+The plan records its choice: the `start` event of a shard placed on its own carries `placed` (`host`, its predicted `start_s` and `run_s` there, `ready_s` when its builds were not there, and `finish_s` per eligible host); the binding of a job placed as one unit is the `job_placed` event (`host`, `wait_s`, `run_s`, `finish_s`). `queue status`, `queue list` and the dashboard show a bound job's host (`@host`).
 
 ## Admission control
 
@@ -329,7 +346,7 @@ A `wait` event gives a shard's reason, as the plan decided it over all hosts; it
 - `ready`: all of them; `untargeted`: those without a host to start on this tick (their job is not bound and was not weighed onto a host, e.g. at the job cap).
 - `hosts.<host>` (the dispatcher host under its name): `eligible`, those it could take (its job bound to it, or not bound and allowed there whatever the load); `target`, those whose job is bound to it or was weighed onto it this tick; `started`, those the plan starts there; and `why`, every other one by the reason it did not start there.
 
-The reason is, in this order: why it may not run there whatever the load (`needs:<capabilities>` this host lacks, `home-only` (a job with an exclusive shard or a build outside the workspace), `no-host-trees` (a build on a worker without host trees), `kind-not-accepted`, `no-exclusive` (an exclusive shard on a worker), `bound-to-other-host`); else `target-other-host`, its job weighed onto another host this tick (by earliest predicted finish, [above](#placement-one-host-per-job)); else this host's last admission check of it (`cpu`, `mem`, `writes`, `pace`, `aged-hold`, `pool:<name>`, or the host's backpressure: `cpu_throttled`, `reclaim`, `swap_out`, `preempted`); else `drain-for-exclusive`; else its `wait` reason (`jobcap`, `drain-for-higher-prio`, `aged-hold-writes`, ...).
+The reason is, in this order: why it may not run there whatever the load (`needs:<capabilities>` this host lacks, `home-only` (a build outside the workspace or, in a job with builds, a writing task, and the shards after them), `no-host-trees` (a build on a worker without host trees), `kind-not-accepted`, `no-exclusive` (an exclusive shard on a worker), `bound-to-other-host`); else `target-other-host`, placed onto another host this tick (by earliest predicted finish, [above](#placement)); else this host's last admission check of it (`cpu`, `mem`, `writes`, `pace`, `aged-hold`, `pool:<name>`, or the host's backpressure: `cpu_throttled`, `reclaim`, `swap_out`, `preempted`); else `drain-for-exclusive`; else its `wait` reason (`jobcap`, `drain-for-higher-prio`, `aged-hold-writes`, ...).
 
 It is logged at a tick when it differs from the last one logged and at least 6 ticks have passed since that one (the first tick of a dispatcher logs it), so it holds from its `t` until the next, except for changes that lasted under 6 ticks. Cost: its size grows with the hosts and the distinct reasons, not with the shards (about 300 to 500 bytes for two hosts); at most one per 6 ticks, about 80 bytes per tick at most beside the tick event's 1.5 KB. Logging only: no decision reads it.
 

@@ -400,15 +400,15 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         self.assertEqual(res2.aged_hold_for, ("jb_aged", "b_aged"))
         self.assertEqual([(c.job_id, c.worker) for c in res2.starts], [("jt2", "mac2")])
 
-    def test_a_task_that_ends_before_the_aged_builds_start_backfills_locally(self) -> None:
-        # The aged build is predicted to start here when j_old ends (150 s) and holds this host
-        # only from then: the task (2 GiB, 60 s) fits here before it and ends by then, as soon as
-        # on mac2 (a tie goes to this host), and backfills beside the hold.
+    def test_a_task_behind_the_aged_build_goes_to_the_empty_host(self) -> None:
+        # Here the task (2 GiB, 60 s) has j_old (4 cores x 150 s) and the aged build ahead of it
+        # (2 cores x 60 s) over 16 cores: it would start in 45 s and finish at 105 s; on the
+        # empty mac2 at 60 s. It goes to mac2.
         res = self._plan_aged_hold(task_mem_gib=2.0)
         self.assertEqual(res.aged_hold_for, ("jb_aged", "b_aged"))
         self.assertEqual(res.shadow_s, 150.0)
-        self.assertEqual(res.placements["jt2"]["finish_s"], {LOCAL_WORKER_NAME: 60.0, "mac2": 60.0})
-        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt2", LOCAL_WORKER_NAME)])
+        self.assertEqual(res.placed[("jt2", "t2")]["finish_s"], {LOCAL_WORKER_NAME: 105.0, "mac2": 60.0})
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt2", "mac2")])
 
     def _plan_aged_hold(self, *, task_mem_gib: float) -> PlanResult:
         """The dispatcher host runs j_old (8 GiB, 4 cores, ending in 150 s) with 4 GiB of room
