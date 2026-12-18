@@ -59,7 +59,7 @@ const openDir = () => {}, addCard = () => ({ box: new Node("add") });
 eval(["term", "rosterView", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "termCard", "termShow", "termClose", "termDetach", "termDrop", "termSync", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "termCard", "termShow", "termClose", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore"].map(fn).join("\n") + "\n" + line("termNote")
      + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
 const row = (agent, extra) => ({ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening", cli: "claude",

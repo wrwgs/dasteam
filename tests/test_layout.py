@@ -22,7 +22,7 @@ const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
 eval(["CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutColMin", "layoutColWidth"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutReconcile", "layoutMove", "layoutAddColumn",
+     + ["layoutTidy", "layoutFind", "layoutIds", "layoutDefault", "layoutHide", "layoutShow", "layoutReconcile", "layoutMove", "layoutAddColumn",
         "layoutSizeColumn", "layoutSizeCard", "layoutOpen", "layoutForget", "layoutReset", "layoutLoad", "layoutPhone"].map(fn).join("\n")
      + "\nglobalThis.L = { CARD_MIN, cardMin, LAYOUT_COL_W, LAYOUT_GAP, LAYOUT_PAD, layoutColWidth, layoutDefault, layoutReconcile, layoutMove,"
      + " layoutAddColumn, layoutSizeColumn, layoutSizeCard, layoutOpen, layoutForget, layoutReset, layoutLoad, layoutPhone, layoutIds };");
@@ -118,16 +118,51 @@ let r2 = L.layoutReconcile(rec, [...BASE, "file"], height);
 assert.deepEqual(cols(r2)[1], ["messages", "tasks", "alerts", "file"]);
 r2 = L.layoutReconcile(rec, [...BASE, "file"], id => ({ 0: 900, 1: 300, 2: 0 })[id]);
 assert.deepEqual(cols(r2)[2], ["file"]);
-// Closed, its place is kept, and its column too, emptied by a card leaving, not by a move; shown
-// again, it is back there. Its column gone (a move ended while it was empty): the rule again.
+// Closed, its place is kept; the column it leaves empty goes at once. Shown again, back at its
+// place when its column is there, else by the rule again.
 let r3 = L.layoutReconcile(r2, BASE, height);
-assert.deepEqual([r3.places.file, cols(r3)[2]], [{ col: 2, at: 0, h: null }, []]);
-assert.deepEqual(cols(L.layoutReconcile(r3, [...BASE, "file"], height))[2], ["file"]);
-r3 = L.layoutMove(r3, "team", 0, 0);
-assert.deepEqual(ids(r3), [0, 1]);
+assert.deepEqual([r3.places.file, ids(r3)], [{ col: 2, at: 0, h: null }, [0, 1]]);
 assert.deepEqual(cols(L.layoutReconcile(r3, [...BASE, "file"], height))[1], ["messages", "tasks", "alerts", "file"]);
+r3 = L.layoutReconcile(L.layoutMove(r2, "file", 1, 1), BASE, height);
+assert.deepEqual(cols(L.layoutReconcile(r3, [...BASE, "file"], height))[1], ["messages", "file", "tasks", "alerts"]);
 // No card placed and none shown before: a column for the first.
 assert.deepEqual(cols(L.layoutReconcile({ v: 2, next: 0, cols: [], places: {}, open: [] }, ["tasks"], flat)), [["tasks"]]);
+""")
+
+    def test_an_empty_column_goes_at_once(self) -> None:
+        self.node(r"""
+const ada = "term:t/ada", bob = "term:t/bob";
+const open = (rec, id, shown) => L.layoutReconcile(L.layoutOpen(rec, id, true), shown, flat);
+const close = (rec, id, shown) => L.layoutReconcile(L.layoutOpen(rec, id, false), shown, flat);
+let rec = open(L.layoutDefault(BASE, 1600), ada, [...BASE, ada]);
+rec = L.layoutMove(L.layoutAddColumn(rec), ada, 2, 0);  // the terminal card alone in a column of its own
+rec = L.layoutAddColumn(rec);                           // and an empty column added with the button
+assert.deepEqual([ids(rec), cols(rec)[2], cols(rec)[3]], [[0, 1, 2, 3], [ada], []]);
+// A card closed (its x) that leaves its column empty: the column goes at once. The column added with
+// the button stays, a close elsewhere being no move.
+rec = close(rec, ada, BASE);
+assert.deepEqual([ids(rec), cols(rec)[2], rec.places[ada]], [[0, 1, 3], [], { col: 2, at: 0, h: null }]);
+// Reopened, its column gone: by the rule, the column right of the roster's.
+rec = open(rec, ada, [...BASE, ada]);
+assert.deepEqual([ids(rec), cols(rec)[1]], [[0, 1, 3], ["messages", "tasks", "alerts", ada]]);
+// Saved and read back, the column added with the button is still kept; the next move ends: it goes.
+assert.deepEqual(L.layoutLoad(JSON.stringify(rec)), rec);
+rec = L.layoutMove(rec, "team", 0, 0);
+assert.deepEqual(ids(rec), [0, 1]);
+// A card that lands in a column added with the button ends its keeping: emptied, it goes at once.
+rec = L.layoutMove(L.layoutAddColumn(rec), ada, 4, 0);
+assert.deepEqual(ids(close(rec, ada, BASE)), [0, 1]);
+// Any other cause alike: a card no longer shown, the file card closing, a terminal card removed.
+rec = L.layoutMove(L.layoutAddColumn(rec), "alerts", 5, 0);
+assert.deepEqual(ids(L.layoutReconcile(rec, [...BASE.filter(id => id !== "alerts"), ada], flat)), [0, 1, 4]);
+rec = L.layoutMove(L.layoutReconcile(L.layoutAddColumn(rec), [...BASE, ada, "file"], flat), "file", 6, 0);
+assert.deepEqual(ids(L.layoutReconcile(rec, [...BASE, ada], flat)), [0, 1, 4, 5]);
+rec = L.layoutMove(open(L.layoutAddColumn(rec), bob, [...BASE, ada, "file", bob]), bob, 7, 0);
+assert.deepEqual(ids(L.layoutForget(rec, [bob])), [0, 1, 4, 5, 6]);
+// A saved record with an empty column not added with the button: the column is not there.
+const saved = { v: 2, next: 3, places: {}, open: [], cols: [{ id: 0, w: 400, cards: [{ id: "team", h: null }] }, { id: 1, w: 400, cards: [] },
+                                                          { id: 2, w: 400, cards: [], kept: true }] };
+assert.deepEqual(ids(L.layoutLoad(JSON.stringify(saved))), [0, 2]);
 """)
 
     def test_terminal_cards(self) -> None:

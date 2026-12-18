@@ -30,7 +30,7 @@ The user places every card.
 - **Columns.** The page is a row of columns, each a stack of cards. A column is as wide as the user made it, at least its widest card's minimum (and at least 340 px).
 - **Moving a card.** Dragging a card's header moves it to any column and any place in that column (on a touch screen after a long press). A line shows where it lands. A move never fails for lack of room, since the page scrolls.
 - **Adding a column.** The **+ Column** button in the page's header adds an empty column, 340 px wide, at the right end. While empty it shows a drop zone saying "drop a card here".
-- **Empty columns.** When a move ends, every empty column is removed, and the columns to its right shift left: the column the move left empty at once, and a column added with the button that is still empty. A column that becomes empty otherwise (its last card closed or hidden) stays until the next move ends.
+- **Empty columns.** An empty column disappears, and the columns to its right shift left. A column that becomes empty goes at once, whatever emptied it: a move, a card's **×**, the file card closing, a card `[web] layout` no longer names, a terminal card removed with its member. Only a column added with **+ Column** stays while it is empty, until a card lands in it or the next move ends.
 - **Hidden cards.** `[web] layout` names the cards shown ([dashboard.md](dashboard.md#settings-web)); a card not shown is not placed.
 - **A card shown again** (a card `[web] layout` names again, a terminal or file card opened again) goes back to its last column and position, at its last height. When that column is gone, or the card was never placed in this browser, it goes to the end of the shortest column (the leftmost of equals); a terminal card to the end of the column right of the roster card's ([Terminal cards](#terminal-cards)).
 
@@ -62,7 +62,7 @@ Several terminal cards can be open at once, in any columns. The file viewer that
 
 The whole arrangement is one record per browser (`localStorage`, `dasteam-layout`):
 
-- the columns in order, each with its width and its cards in order; a card that was sized has its height;
+- the columns in order, each with its width and its cards in order; a card that was sized has its height; an empty column added with **+ Column** is marked kept;
 - the last place (column, position, height) of each card that is not shown;
 - the open terminal cards, by team and member, so they reopen after a reload, and when their team is shown again after another.
 
@@ -77,7 +77,7 @@ A page at most 760 px wide has one column, as cards in the page's flow at their 
 
 ## Implementation
 
-- **The model.** Functions of the record in the page, each returning a new record: `layoutDefault`, `layoutReconcile` (the cards shown: those not shown leave, keeping their places, `layoutHide`; those shown come in, `layoutShow`), `layoutMove`, `layoutAddColumn`, `layoutSizeColumn`, `layoutSizeCard`, `layoutOpen`, `layoutForget`, `layoutReset`, `layoutLoad`, and `layoutPhone` for a phone's column; the minimum sizes are `CARD_MIN`. Node tests drive them (`tests/test_layout.py`), and the keyed roster with its terminal cards (`tests/test_terminal_cards.py`).
+- **The model.** Functions of the record in the page, each returning a new record: `layoutDefault`, `layoutReconcile` (the cards shown: those not shown leave, keeping their places, `layoutHide`; those shown come in, `layoutShow`), `layoutMove`, `layoutTidy` (the empty columns, applied by each function that can empty one), `layoutAddColumn`, `layoutSizeColumn`, `layoutSizeCard`, `layoutOpen`, `layoutForget`, `layoutReset`, `layoutLoad`, and `layoutPhone` for a phone's column; the minimum sizes are `CARD_MIN`. Node tests drive them (`tests/test_layout.py`), and the keyed roster with its terminal cards (`tests/test_terminal_cards.py`).
 - **Applying.** `layoutUpdate` brings the record to the cards shown, saves it when it changed, and `applyLayout` places the cards: a card keeps its node and moves only when its column or its place in it changed (the longest run already in order stays: `layoutOrder`, which the keyed roster uses for its rows too), so an open terminal keeps its connection and scrollback. A card not shown waits in a hidden area. A Node test drives it with a small DOM.
 - **Dragging.** Sizing and moving use pointer events; a long press on touch takes the job menu's `LONG_PRESS_MS` and `PRESS_SLOP_PX`, and while a card is dragged the finger does not scroll the page. Each change is saved when the pointer is let go.
 

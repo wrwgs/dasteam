@@ -894,9 +894,10 @@ function applySettings(cfg) {
 // The cards (docs/layout.md): the page is a row of the user's columns, each a stack of cards. The
 // arrangement is one record per browser (`dasteam-layout`): the columns in order, each with an id,
 // the width the user gave it (`w`, px) and its cards in order, each with the height the user gave
-// it (`h`, px, or null: its natural height); the last place of each card not shown (`places`: its
-// column's id, its position there, its height); and the open terminal cards (`open`). A terminal
-// card is `term:<team>/<member key>`. These functions take a record and return a new one.
+// it (`h`, px, or null: its natural height), and `kept: true` on an empty column added with
+// "+ Column"; the last place of each card not shown (`places`: its column's id, its position there,
+// its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
+// These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
 const CARD_MIN = { queue: [520, 200], team: [340, 160], messages: [340, 200], tasks: [340, 160], alerts: [340, 120], prs: [340, 120], term: [660, 240], file: [480, 240] };
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : id];
@@ -909,6 +910,13 @@ const layoutCopy = rec => JSON.parse(JSON.stringify(rec));
 // least that.
 const layoutColMin = col => Math.max(LAYOUT_COL_W, ...col.cards.map(c => cardMin(c.id)[0]));
 const layoutColWidth = col => Math.max(col.w || 0, layoutColMin(col));
+// Empty columns (in place): one goes at once, whatever emptied it, but a column added with "+ Column"
+// is kept while it is empty until a card lands in it or a move ends (`ended`).
+function layoutTidy(rec, ended) {
+  for (const c of rec.cols) if (c.cards.length || ended) delete c.kept;
+  rec.cols = rec.cols.filter(c => c.cards.length || c.kept);
+  return rec;
+}
 // Where a card is: [column index, position], or null when it is not placed.
 function layoutFind(rec, id) {
   for (let i = 0; i < rec.cols.length; i++) {
@@ -952,13 +960,15 @@ function layoutShow(rec, id, height) {
   col.cards.splice(at == null ? col.cards.length : at, 0, { id, h: p ? p.h : null });
 }
 // The arrangement of the cards shown (`shown`, ids in order): those placed that are not shown leave,
-// keeping their places, and those shown that are not placed come in (layoutShow).
+// keeping their places, and those shown that are not placed come in (layoutShow); a column left
+// empty goes (layoutTidy), before the cards come in, so a card whose column went comes in by the rule.
 function layoutReconcile(rec, shown, height) {
   rec = layoutCopy(rec);
   const want = new Set(shown);
   for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id)) layoutHide(rec, id);
+  layoutTidy(rec, false);
   for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height);
-  return rec;
+  return layoutTidy(rec, false);
 }
 // A move: card `id` to column `col` (an id), at position `at` among that column's other cards. The
 // move ends: every empty column goes, the one it left and those added with the button alike.
@@ -969,13 +979,12 @@ function layoutMove(rec, id, col, at) {
     const [card] = rec.cols[from[0]].cards.splice(from[1], 1);
     to.cards.splice(Math.max(0, Math.min(at, to.cards.length)), 0, card);
   }
-  rec.cols = rec.cols.filter(c => c.cards.length);
-  return rec;
+  return layoutTidy(rec, true);
 }
-// "+ Column": an empty column at the right end, kept until the next move ends.
+// "+ Column": an empty column at the right end, kept until a card lands in it or the next move ends.
 function layoutAddColumn(rec) {
   rec = layoutCopy(rec);
-  rec.cols.push({ id: rec.next++, w: LAYOUT_COL_W, cards: [] });
+  rec.cols.push({ id: rec.next++, w: LAYOUT_COL_W, cards: [], kept: true });
   return rec;
 }
 // A column's width, or a card's height, as the user dragged it, never below the minimum.
@@ -1005,7 +1014,7 @@ function layoutForget(rec, ids) {
   for (const c of rec.cols) c.cards = c.cards.filter(x => !gone.has(x.id));
   for (const id of ids) delete rec.places[id];
   rec.open = rec.open.filter(x => !gone.has(x));
-  return rec;
+  return layoutTidy(rec, false);
 }
 // Reset layout: the default arrangement of the cards shown, the open terminal cards kept open and
 // placed as when they open (layoutShow).
@@ -1013,7 +1022,8 @@ function layoutReset(rec, shown, width, height) {
   return layoutReconcile({ ...layoutDefault(shown, width), open: [...rec.open] }, shown, height);
 }
 // A saved record, or null when there is none or it is not of this form (an older one: the default).
-// Cards it does not know, repeated ones and malformed entries are left out.
+// Cards it does not know, repeated ones and malformed entries are left out, and with them a column
+// they leave empty (layoutTidy).
 function layoutLoad(text) {
   let r;
   try { r = JSON.parse(text); } catch (e) { return null; }
@@ -1021,13 +1031,13 @@ function layoutLoad(text) {
   const num = x => Number.isFinite(x) && x > 0 ? x : null, nat = x => Number.isInteger(x) && x >= 0;
   const seen = new Set(), ids = new Set(), card = id => typeof id === "string" && Boolean(cardMin(id));
   const cols = r.cols.filter(c => c && nat(c.id) && Array.isArray(c.cards) && !ids.has(c.id) && ids.add(c.id))
-    .map(c => ({ id: c.id, w: num(c.w) || LAYOUT_COL_W,
+    .map(c => ({ id: c.id, w: num(c.w) || LAYOUT_COL_W, ...(c.kept === true ? { kept: true } : {}),
                  cards: c.cards.filter(x => x && card(x.id) && !seen.has(x.id) && seen.add(x.id)).map(x => ({ id: x.id, h: num(x.h) })) }));
   const places = {};
   for (const [id, p] of Object.entries(r.places && typeof r.places === "object" ? r.places : {}))
     if (card(id) && !seen.has(id) && p && nat(p.col) && nat(p.at)) places[id] = { col: p.col, at: p.at, h: num(p.h) };
   const open = [...new Set(Array.isArray(r.open) ? r.open.filter(id => card(id) && id.startsWith("term:")) : [])];
-  return { v: 2, next: Math.max(nat(r.next) ? r.next : 0, ...cols.map(c => c.id + 1)), places, open, cols };
+  return layoutTidy({ v: 2, next: Math.max(nat(r.next) ? r.next : 0, ...cols.map(c => c.id + 1)), places, open, cols }, false);
 }
 // A phone's one column: the roster, the open terminal cards under it, then the other cards.
 function layoutPhone(shown) {
