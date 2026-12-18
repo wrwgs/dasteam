@@ -358,6 +358,7 @@ class TestGitHubWatches(unittest.TestCase):
         self.assertEqual(self.store.claim_pr_watches(interval_s=60), [])
 
     def test_monitor_raises_and_resolves_one_alert_when_github_is_unreachable(self) -> None:
+        self.store.join_session(session_id="m-sid", agent="Manager", topics=["team-t"], role="manager")
         self.store.add_pr_watch(repo="o/r", number=7, agent="Priam", topic="team-t")
         self.cfg.monitor["disk_alert_gib"] = 0
         mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, github=self.watcher)
@@ -370,7 +371,10 @@ class TestGitHubWatches(unittest.TestCase):
         self.gh.fail = None
         mon.check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "github_unavailable"], [])
-        self.assertEqual(self.store.recent_messages(topics=["team-t"]), [])  # no one was woken
+        mail = self.store.recent_messages(topics=["team-t"])
+        self.assertEqual(len(mail), 1)  # the machine-wide alert reaches this team's manager immediately
+        self.assertEqual((mail[0]["kind"], mail[0]["to"]), ("alert", ["Manager"]))
+        self.assertTrue(mail[0]["subject"].startswith("[monitor:github_unavailable] "))
 
     def run_msg(self, *argv: str) -> tuple[int, str]:
         out, err = io.StringIO(), io.StringIO()
