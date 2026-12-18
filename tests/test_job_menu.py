@@ -158,16 +158,18 @@ class TestJobMenuEndpoints(_Jobs):
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.dash, LOCAL_HOSTS))
         self.server.daemon_threads = True
         self.port = self.server.server_address[1]
-        threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True).start()
-        threading.Thread(target=self.dash.run, daemon=True).start()
+        self.serving = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
+        self.serving.start()
+        self.dash.start()
         self.dash.next_payload(0, 5.0)
         self.token = self.snapshot()["token"]
         self.origin = f"http://localhost:{self.port}"
 
     def tearDown(self) -> None:
-        self.dash.close()
+        self.dash.close()  # waits for the refresh in progress, which reads the home
         self.server.shutdown()
         self.server.server_close()
+        self.serving.join()
         super().tearDown()
 
     def snapshot(self) -> dict:

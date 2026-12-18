@@ -165,16 +165,38 @@ BRIEF_FIELDS = {
 }
 BRIEF_REQUIRED = ("goal", "done", "cap")
 
+# The text fields of a task and the most characters each holds. Each is one line: the title is
+# the row of `msg task list` and the subject of the assignment mail; the summary, the title and
+# the brief fields are that mail's body and the text `msg brief` gives a sub-agent at its start,
+# read whole into a context with a budget. At these limits the mail (four free-text brief
+# fields, a duration and a name) stays within `inline_body_limit` and is delivered inline. Text
+# over a field's limit is refused, never cut (`task_text`): the full text goes in a file the
+# field names, or in a mail with `--attach`.
+TASK_TEXT_LIMITS = {"title": 200, "summary": 200, **{k: 600 for k in BRIEF_FIELDS}}
+
+
+def task_text(field: str, text: Any) -> str:
+    """A task's text field (`TASK_TEXT_LIMITS`) as one line; refused if over the field's limit."""
+    s = " ".join(str(text or "").split())
+    limit = TASK_TEXT_LIMITS[field]
+    if len(s) > limit:
+        raise UsageError(
+            f"the task's {field} is {len(s)} characters, over its limit of {limit}: shorten it, or write the "
+            f"full text to a file and name the file in the {field}, or send it with `msg send --attach FILE --task <id>`"
+        )
+    return s
+
 
 def clean_brief(fields: dict[str, Any] | None) -> dict[str, str]:
-    """The given brief fields, validated: known names, one line each, a parsable `cap`."""
+    """The given brief fields, validated: known names, one line each within its limit
+    (`task_text`), a parsable `cap`."""
     out: dict[str, str] = {}
     for k, v in (fields or {}).items():
         if v is None:
             continue
         if k not in BRIEF_FIELDS:
             raise UsageError(f"unknown brief field {k!r} (expected {'|'.join(BRIEF_FIELDS)})")
-        text = flatten_one_line(str(v), 600)
+        text = task_text(k, v)
         if k == "cap" and text:
             parse_duration(text)
         if k == "result_to" and text:

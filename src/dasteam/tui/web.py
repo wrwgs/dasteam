@@ -166,7 +166,9 @@ def parse_listen(spec: str) -> tuple[str, int]:
 
 
 class Dashboard:
-    """The latest snapshot, refreshed by `run()`, and its version for the event streams."""
+    """The latest snapshot, refreshed by `run()` on the thread `start()` starts, and its version
+    for the event streams. `close()` stops that thread and waits for it: a refresh reads the store
+    and config.toml, so nothing of the dashboard touches the home once `close()` returns."""
 
     def __init__(
         self,
@@ -193,6 +195,7 @@ class Dashboard:
         self.error: str | None = None
         self.stop = threading.Event()
         self.wake = threading.Event()  # refresh after a write, or stop
+        self.producer: threading.Thread | None = None  # the thread running `run()`, from `start()`
         self.token = secrets.token_urlsafe(24)  # the page's proof for writes; see the module doc
         self.series = MachineSeries(time.time())  # the machine cards' last hour, since this process started
 
@@ -259,12 +262,19 @@ class Dashboard:
             self.wake.wait(max(0.0, self.interval_s - (time.monotonic() - started)))
             self.wake.clear()
 
+    def start(self) -> None:
+        """Run `run()` on a thread of its own, which `close()` ends."""
+        self.producer = threading.Thread(target=self.run, name="dasteam-top-snapshots", daemon=True)
+        self.producer.start()
+
     def close(self) -> None:
-        """End `run()` and every event stream."""
+        """End `run()` and every event stream, and wait for the refresh in progress to end."""
         self.stop.set()
         self.wake.set()
         with self.cond:
             self.cond.notify_all()
+        if self.producer is not None and self.producer is not threading.current_thread():
+            self.producer.join()
 
     def next_payload(self, after: int, timeout: float) -> tuple[int, bytes | None]:
         """The first payload newer than version `after`, or None after `timeout` seconds."""
@@ -820,8 +830,7 @@ def serve_dashboard(
     allowed = LOCAL_HOSTS | {host.lower()}
     server = ThreadingHTTPServer((host, port), make_handler(dash, frozenset(allowed)))
     server.daemon_threads = True
-    producer = threading.Thread(target=dash.run, name="dasteam-top-snapshots", daemon=True)
-    producer.start()
+    dash.start()
     print(f"dasteam top: {terminal_link(page_url(host, server.server_address[1]), sys.stdout)}", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)

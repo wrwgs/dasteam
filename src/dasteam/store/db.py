@@ -32,6 +32,7 @@ from ..util import (
     UsageError,
     clean_brief,
     flatten_one_line,
+    task_text,
     now_ts,
     owner_name,
     validate_agent,
@@ -2860,7 +2861,7 @@ class LocalStore:
         force = flatten_one_line(force) if force else ""
         if force:
             body_text = f"[forced: {force}]\n{body_text}"
-        new_task = flatten_one_line(new_task) if new_task else ""
+        new_task = task_text("title", new_task) if new_task else ""
         if new_task and task_id is not None:
             raise UsageError("give --task or --new-task, not both")
 
@@ -3900,7 +3901,8 @@ class LocalStore:
         priority: str, ack_due: float | None, summary: str, kind: str, pr: str | None, ts: float,
         brief: dict[str, str] | None = None, level: int | None = None,
     ) -> int:
-        """Insert a task (state `assigned`, or `backlog` without an owner) with its creation event."""
+        """Insert a task (state `assigned`, or `backlog` without an owner) with its creation event; its
+        title and summary as `task_text` gives them."""
         (owner_key, owner_disp), (assigner_key, assigner_disp) = owner, assigner
         cur = conn.execute(
             """
@@ -3910,8 +3912,8 @@ class LocalStore:
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                slug, flatten_one_line(title), owner_key, owner_disp, assigner_key, assigner_disp,
-                priority, "assigned" if owner_key else "backlog", ack_due, flatten_one_line(summary), ts, ts, kind,
+                slug, title, owner_key, owner_disp, assigner_key, assigner_disp,
+                priority, "assigned" if owner_key else "backlog", ack_due, summary, ts, ts, kind,
                 pr or None, json.dumps(brief) if brief else None, level,
             ),
         )
@@ -3966,7 +3968,7 @@ class LocalStore:
         """A task for `owner`, or without one a backlog item (state `backlog`, no ACK deadline).
         `brief`: what the owner must know to start (`util.BRIEF_FIELDS`); `level` (`L6`): the least
         level of a free slot that can take it, set by a manager or architect of the team."""
-        brief = clean_brief(brief)
+        title, summary, brief = task_text("title", title), task_text("summary", summary), clean_brief(brief)
         slug, _ = validate_topic(topic)
         owner_key, owner_disp = validate_agent(owner) if owner else ("", "")
         assigner_key, assigner_disp = validate_agent(assigner)
@@ -4019,6 +4021,8 @@ class LocalStore:
         deadline starts and the owner is mailed. `pr=""` removes the PR link. `brief` sets the
         given brief fields (an empty value removes one). `level` (`L6`): see `add_task`."""
         brief = clean_brief(brief)
+        title = task_text("title", title) if title is not None else None
+        summary = task_text("summary", summary) if summary is not None else None
         ts = now_ts()
         actor_disp = validate_agent(actor)[1] if actor else "?"
         with self._tx(write=True) as conn:
@@ -4065,14 +4069,14 @@ class LocalStore:
                 if pv != old["priority"]:
                     new["priority"] = pv
                     changes.append(f"priority {old['priority']} -> {pv}")
-            if title is not None and flatten_one_line(title) != old["title"]:
-                new["title"] = flatten_one_line(title)
+            if title is not None and title != old["title"]:
+                new["title"] = title
                 changes.append("title changed")
             if pr is not None and (pr or None) != old["pr"]:
                 new["pr"] = pr or None
                 changes.append(f"PR {pr}" if pr else "PR link removed")
-            if summary is not None and flatten_one_line(summary) != old["summary"]:
-                new["summary"] = flatten_one_line(summary)
+            if summary is not None and summary != old["summary"]:
+                new["summary"] = summary
                 changes.append("summary: " + new["summary"])
             if brief:
                 was = json.loads(old["brief"]) if old.get("brief") else {}

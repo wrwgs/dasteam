@@ -59,7 +59,7 @@ The monitor sends an alert (`monitor:*` mail, `dasteam alerts`) to the member it
 
 ## Delegating to a sub-agent
 A sub-agent is a team member named `<You>.<name>`. It starts with a fresh context, from a task that is its brief:
-1. Write the task: `msg task add --to <You>.<name> --title "..." --goal "..." --done "<the one control and the number to report>" --cap 90m [--tree "<tree and base commit>"] [--checks "..."] [--result-to <Name>]`.
+1. Write the task: `msg task add --to <You>.<name> --title "..." --goal "..." --done "<the one control and the number to report>" --cap 90m [--tree "<tree and base commit>"] [--checks "..."] [--result-to <Name>]`. A field holds one line (600 characters; title 200): a longer brief goes in a file the goal names.
 2. Launch it with one line, plus only what the task cannot hold (files you already identified, a diff):
    ```
    You are <You>.<name>. Run `msg brief <task-id>` and follow it.
