@@ -160,7 +160,7 @@ class TestHostWaitsSummary(unittest.TestCase):
         jobs = [
             _job("torch", [_spec("t", cores=2, requires=["torch"])], ready_at=100.0),
             _job("outside", [_spec("b", kind="build", cores=2, cwd="/elsewhere")], ready_at=200.0),
-            _job("bound", [_spec("x", cores=8)], host=LOCAL_HOST, ready_at=300.0),
+            _job("bound", [_spec("x", kind="build", cores=8)], host=LOCAL_HOST, ready_at=300.0),
             _job("free", [_spec("f", cores=1)], ready_at=400.0),
         ]
         res = _plan(jobs, [local, mac2])

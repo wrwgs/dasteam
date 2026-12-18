@@ -505,11 +505,6 @@ def unknown_capabilities(sid: str, unknown: list[str], defined: Collection[str])
             f"(defined: {known})")
 
 
-def job_requires(shards: list[dict[str, Any]]) -> frozenset[str]:
-    """The capabilities a job requires: every name its shards require (they run on one host)."""
-    return frozenset(n for s in shards for n in s.get("requires") or ())
-
-
 def no_build_job(shards: list[dict[str, Any]]) -> bool:
     """Whether a job names no build shard: on a remote worker it runs in the shared workspace,
     with no host tree to build."""
