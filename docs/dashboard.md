@@ -27,6 +27,8 @@ One thread gathers a snapshot of the store and the host every interval (1 s) and
 
 Each of these is a card in the user's columns: a column's right edge sizes it, a card's bottom edge sizes the card, a card's header (a long press on a touch screen) moves it, **+ Column** adds a column, and the browser keeps the arrangement, with **reset layout** beside the theme button. When the cards do not fit, the page scrolls; a card's content scrolls inside it. On a phone the Team card and the terminal cards are in the page's flow and the others are popups. The details are in [layout.md](layout.md).
 
+For each managed team, the browser remembers the working directory and edited first prompt of the last member added and prefills them next time. **Reset to team template** restores the prompt. **Browse** chooses a directory on that team's host without leaving the popup; directory names are read through the guarded dashboard-to-bridge route described in [managed.md](managed.md#terminals-on-the-web-page).
+
 ### The machine card
 
 A click (or a tap on a phone) on a host's chip in the queue header opens its card; a second click or a click elsewhere closes it. It shows what the snapshot has on that machine, and leaves a row out when its value is unknown:

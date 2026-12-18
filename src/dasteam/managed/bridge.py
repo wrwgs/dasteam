@@ -4,13 +4,16 @@ It attaches WebSocket connections to member sessions (`/attach/<NAME>`: a tmux c
 pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lifecycle controls
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
 the files a member's terminal names, read-only (`/file/<NAME>?path=...`: text; `/raw/<NAME>`: the
-images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), and publishes the host's state every STATE_INTERVAL_S. It never starts the tmux server: it holds only
+images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), lists host
+subdirectory names for the add-member picker (`/dirs`), and publishes the host's state every
+STATE_INTERVAL_S. It never starts the tmux server: it holds only
 tmux clients, so restarting it detaches viewers and nothing else. Every request carries the
 team's bridge token (`Authorization: Bearer ...`).
 """
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -46,6 +49,8 @@ RAW_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", "
 RAW_MAX = 10 << 20
 # The entries of a directory the explorer shows; the rest are cut off.
 LIST_MAX = 5000
+# The subdirectory names one add-member picker listing shows.
+DIR_LIST_MAX = 200
 # What an image may do when opened by itself: nothing (an SVG runs no script, loads nothing).
 RAW_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 # Make the pseudo-terminal the controlling terminal of the tmux client (so it gets SIGWINCH on a
@@ -211,6 +216,46 @@ class Bridge:
         entries.sort(key=lambda x: (not x["dir"], x["name"].casefold()))
         return {"path": str(d), "entries": entries[:LIST_MAX], "truncated": len(entries) > LIST_MAX}
 
+    def directories(self, path: str) -> dict[str, Any]:
+        """Subdirectory names for the add-member picker, without following symbolic links.
+
+        Opening each component relative to its parent keeps the whole walk inside real directories
+        the bridge's user can read. The entry scan never stats a symlink target or reads a file.
+        """
+        if "\0" in path:
+            raise UsageError("invalid path")
+        p = Path(path) if path else Path.home()
+        if not p.is_absolute():
+            raise UsageError("an absolute directory path is required")
+        p = Path(os.path.normpath(p))
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        fd: int | None = None
+        try:
+            fd = os.open(os.sep, flags)
+            for part in p.parts[1:]:
+                next_fd = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+            entries: list[str] = []
+            with os.scandir(fd) as found:
+                for entry in found:
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:  # one removed meanwhile does not end the listing
+                        continue
+                    entries.append(entry.name)
+            entries.sort(key=str.casefold)
+            return {"path": str(p), "parent": None if p.parent == p else str(p.parent),
+                    "entries": entries[:DIR_LIST_MAX], "truncated": len(entries) > DIR_LIST_MAX}
+        except OSError as e:
+            if e.errno in (errno.ENOTDIR, errno.ELOOP):
+                raise UsageError(f"{p} is not a directory without symbolic links") from e
+            raise NotFound(f"{p}: {e.strerror}") from e
+        finally:
+            if fd is not None:
+                os.close(fd)
+
     def read(self, name: str, path: str, limit: int) -> tuple[Path, int, bytes]:
         """A file a member's terminal names, read-only (`resolve`): its path, size, and first
         `limit` + 1 bytes."""
@@ -334,6 +379,15 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
             path, _, query = self.path.partition("?")
             if path == "/state":
                 self._json(bridge.mg.local_state())
+                return
+            if path == "/dirs":
+                want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
+                try:
+                    self._json(bridge.directories(want))
+                except NotFound as e:
+                    self._json({"error": str(e)}, 404)
+                except (UsageError, StoreBusy) as e:
+                    self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
                 return
             if m := re.fullmatch(r"/(file|raw|list)/([A-Za-z0-9][A-Za-z0-9_-]*)", path):
                 want = (urllib.parse.parse_qs(query).get("path") or [""])[0]
