@@ -772,6 +772,12 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tnote.bad { color: var(--red); }
 .tcopy { position: fixed; left: -9999px; top: 0; opacity: 0; }
 .tterm { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-sizing: border-box; }
+/* A terminal's scrollbar is always visible, also where the system draws scrollbars that hide until
+   a scroll (macOS overlay): a styled scrollbar is drawn by the page. */
+.tterm .xterm-viewport::-webkit-scrollbar { width: 10px; }
+.tterm .xterm-viewport::-webkit-scrollbar-track { background: transparent; }
+.tterm .xterm-viewport::-webkit-scrollbar-thumb { background: var(--faint); border-radius: 5px; border: 2px solid transparent; background-clip: content-box; }
+@supports not selector(::-webkit-scrollbar) { .tterm .xterm-viewport { scrollbar-width: thin; scrollbar-color: var(--faint) transparent; } }
 .taddform { display: grid; grid-template-columns: max-content 1fr; gap: 6px 10px; padding: 8px 12px 10px; align-items: center; }
 .taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
   background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 6px; min-width: 0; }
