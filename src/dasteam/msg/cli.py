@@ -897,7 +897,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                 moved = res.get("tasks") or []
                 ids = ", ".join("#" + str(t["id"]) for t in moved)
                 tasks_s = f"; tasks {ids} -> {res.get('tasks_to') or 'backlog'}" if moved else ""
-                print(f"left ({res.get('state', 'ok')}){tasks_s}")
+                state = res.get("state", "ok")
+                # State `retired` is a leave for a restart: the member keeps its tasks and its conversation.
+                print(f"left ({'for a restart' if state == 'retired' else state}){tasks_s}")
                 _warn_over_limit(res.get("over_limit"))
             return 0
 
