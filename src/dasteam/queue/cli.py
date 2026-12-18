@@ -857,6 +857,13 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--persistent-trees", dest="persistent_trees", type=int, metavar="N",
                      help="with --host-trees: host trees kept from one job to the next for persistent_tree jobs "
                           "(default: the queue config's persistent_tree_limit, else 0)")
+    pwk.add_argument("--git-url", dest="git_url", metavar="URL",
+                     help="with --host-trees: the queue's git server as this host reaches it (a git URL or path "
+                          "whose <project>.git are the dispatcher's bare repositories); a job that names a commit "
+                          "then runs in a checkout of it instead of a host tree")
+    pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
+                     help="with --git-url: ready checkouts kept from one job to the next "
+                          "(default: the queue config's checkout_limit)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
 
@@ -1288,6 +1295,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 tree_env=_parse_tree_env(args.tree_env),
                 host_cgroups=bool(args.host_cgroups),
                 persistent_trees=args.persistent_trees,
+                git_url=args.git_url,
+                checkout_limit=args.checkout_limit,
             )
             try:
                 return wk.serve(interval_s=args.interval, once=args.once)

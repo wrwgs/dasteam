@@ -32,8 +32,9 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sam
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import cache_prune, generations, mirror
+from . import cache_prune, checkouts, generations, mirror
 from .capabilities import Prober
+from .mirror import rewrite_run_spec
 from .queue_cpu import QueueCpuMeter
 from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, reclaim_admission_backpressure, reclaim_thrashing
 
@@ -70,33 +71,6 @@ def worker_state_key(name: str) -> str:
 
 def worker_cmd_key(name: str) -> str:
     return f"worker:{name}:cmd"
-
-
-def rewrite_run_spec(spec: dict[str, Any], workspace: str, tree: str) -> dict[str, Any]:
-    """`spec` for a run in the host tree `tree`: the workspace prefix, as given and as its real path,
-    replaced by the tree's path (at path boundaries, `mirror.rewrite_prefix`) in its `cwd`, its env
-    values and its command. A run that would still name a path in the workspace (`path_residue`)
-    is refused (`MirrorError`): in the tree it would read or write the workspace the home build is
-    building, so it runs on the home build instead."""
-    forms = [os.path.normpath(workspace)]
-    real = os.path.realpath(workspace)
-    if real not in forms:
-        forms.append(real)
-
-    def rw(v: str) -> str:
-        for form in forms:
-            v = mirror.rewrite_prefix(v, form, tree)
-        left = next((f for f in forms if mirror.path_residue(v.replace(tree, ""), f)), None)
-        if left is not None:
-            raise mirror.MirrorError(f"{v!r} still names a path in the workspace {left}")
-        return v
-
-    out = dict(spec)
-    out["cwd"] = rw(str(spec.get("cwd") or ""))
-    out["env"] = {str(k): rw(str(v)) for k, v in (spec.get("env") or {}).items()}
-    cmd = spec.get("cmd")
-    out["cmd"] = rw(cmd) if isinstance(cmd, str) else [rw(str(c)) for c in cmd or []]
-    return out
 
 
 def _read_log_tail(path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> str:
@@ -143,11 +117,16 @@ class QueueWorker:
         tree_env: dict[str, str] | None = None,
         host_cgroups: bool = False,
         persistent_trees: int | None = None,
+        git_url: str | None = None,
+        checkout_limit: int | None = None,
     ) -> None:
         """`host_cgroups` (`queue worker --host-cgroups`): this worker owns its host's queue
         cgroups, as `[local] host_cgroups` in its home's config says (either suffices).
         `persistent_trees` (`--persistent-trees`): the generations it keeps (`generations`),
-        else its queue config's `persistent_tree_limit`."""
+        else its queue config's `persistent_tree_limit`. `git_url` (`--git-url`): the queue's git
+        server as this host reaches it, for checkouts (`checkouts`); `checkout_limit`
+        (`--checkout-limit`): the ready checkouts it keeps, else its queue config's
+        `checkout_limit`."""
         self.store = store
         self.config = config
         self.name = validate_worker_name(name or socket.gethostname())
@@ -182,6 +161,15 @@ class QueueWorker:
             raise UsageError("--persistent-trees takes a count of 0 or more, with --host-trees")
         limit = self.qcfg.persistent_tree_limit if persistent_trees is None else persistent_trees
         self.pool = generations.GenerationPool(self.host_trees, limit) if self.host_trees is not None else None
+        # Checkout pools (`checkouts`): with `git_url`, a job that names a commit runs in a checkout
+        # of it where it would run in a host tree; at most `checkout_limit` ready ones are kept.
+        if git_url and self.host_trees is None:
+            raise UsageError("--git-url needs --host-trees: the checkouts live beside the host trees")
+        if checkout_limit is not None and checkout_limit < 0:
+            raise UsageError("--checkout-limit takes a count of 0 or more")
+        self.checkouts = checkouts.CheckoutPool(
+            self.host_trees, git_url, self.qcfg.checkout_limit if checkout_limit is None else checkout_limit,
+        ) if git_url and self.host_trees is not None else None
         self._measure_thread: threading.Thread | None = None
         # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
@@ -348,21 +336,29 @@ class QueueWorker:
                 }
                 self._done_tokens.add(token)
                 return
-            tree_path, generation = self._job_tree(spec, job_id, workspace)
-            try:
-                spec = rewrite_run_spec(spec, workspace, tree_path)
-            except mirror.MirrorError as e:
-                self._receipts[token] = {
-                    "token": token, "exit_code": TREE_UNUSABLE_EXIT, "timed_out": False, "unit_oom": False,
-                    "oom_killed": False, "wall_s": 0.01, "peak_gib": 0.0, "cpu_s": 0.0, "ended_at": now,
-                    "log_tail": f"queue worker {self.name}: cannot run on a host tree: {e}\n",
-                }
-                self._done_tokens.add(token)
-                return
-            cwd = str(spec.get("cwd") or tree_path)
-            tree = {"root": self.mirror_root, "workspace": workspace, "path": tree_path, "job": job_id,
-                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"),
-                    "generation": generation}
+            src = spec.get("source") if isinstance(spec.get("source"), dict) else None
+            if self.checkouts is not None and src is not None:
+                # The runner leases and prepares the job's checkout (`checkouts`), which needs the
+                # commit fetched first, and maps the checkout root into the run there.
+                tree = {"checkout": True, "host_trees": str(self.host_trees), "url": self.checkouts.url,
+                        "limit": self.checkouts.limit, "source": src, "job": job_id,
+                        "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None}
+            else:
+                tree_path, generation = self._job_tree(spec, job_id, workspace)
+                try:
+                    spec = rewrite_run_spec(spec, workspace, tree_path)
+                except mirror.MirrorError as e:
+                    self._receipts[token] = {
+                        "token": token, "exit_code": TREE_UNUSABLE_EXIT, "timed_out": False, "unit_oom": False,
+                        "oom_killed": False, "wall_s": 0.01, "peak_gib": 0.0, "cpu_s": 0.0, "ended_at": now,
+                        "log_tail": f"queue worker {self.name}: cannot run on a host tree: {e}\n",
+                    }
+                    self._done_tokens.add(token)
+                    return
+                cwd = str(spec.get("cwd") or tree_path)
+                tree = {"root": self.mirror_root, "workspace": workspace, "path": tree_path, "job": job_id,
+                        "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"),
+                        "generation": generation}
         if tree is None and not Path(cwd).is_dir():
             self._receipts[token] = {
                 "token": token,
@@ -466,6 +462,7 @@ class QueueWorker:
             "pid": None,
             "pgid": None,
             "tree_path": tree["path"] if tree is not None else None,
+            "checkout": bool(tree and tree.get("checkout")),
         }
 
     @staticmethod
@@ -610,6 +607,7 @@ class QueueWorker:
                     "pid": pid,
                     "pgid": pgid,
                     "tree_path": (data.get("tree") or {}).get("path"),
+                    "checkout": bool((data.get("tree") or {}).get("checkout")),
                 }
             elif claim_p.is_file():
                 # Old dead claim without receipt: prevent re-spawn on stale cmd
@@ -719,6 +717,8 @@ class QueueWorker:
                     rec["log_tail"] = _read_log_tail(log_p)
                 if entry.get("tree_path"):
                     rec["snapshot"] = (mirror.tree_record(entry["tree_path"]) or {}).get("snapshot")
+                elif entry.get("checkout"):  # the runner's record names the commit it ran at
+                    rec["snapshot"] = self._prep_record(receipt_p).get("snapshot")
                 self._receipts[tok] = rec
                 self._receipt_files[tok] = [
                     Path(entry["token_path"]),
@@ -992,6 +992,8 @@ class QueueWorker:
             pool = self.pool.summary() if self.pool is not None else {}
             if pool.get("limit") or pool.get("generations"):
                 state["persistent_pool"] = pool
+            if self.checkouts is not None:
+                state["checkouts"] = self.checkouts.summary()
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}
         elif probes:
@@ -1016,6 +1018,11 @@ class QueueWorker:
         if self.pool is not None:
             self.pool.release(set(keep_jobs) | {str(e["job_id"]) for e in self._units.values()}, time.time())
             self._measure_generations()
+        if self.checkouts is not None:
+            try:
+                self.checkouts.release(set(keep_jobs) | {str(e["job_id"]) for e in self._units.values()}, time.time())
+            except (OSError, checkouts.CheckoutError) as e:
+                print(f"queue worker {self.name}: cannot release checkouts: {e}", file=sys.stderr, flush=True)
         for d in self._job_tree_dirs():
             if d.name in keep:
                 continue
@@ -1052,6 +1059,15 @@ class QueueWorker:
         self._trash_thread = threading.Thread(target=_remove, name=f"worker-trash-{self.name}", daemon=True)
         self._trash_thread.start()
 
+    @staticmethod
+    def _prep_record(receipt_p: Path) -> dict[str, Any]:
+        """The runner's tree-preparation record of an attempt (`runner`), or {}."""
+        try:
+            rec = json.loads(Path(str(receipt_p) + ".tree-prep").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return rec if isinstance(rec, dict) else {}
+
     def _tree_snapshots(self) -> dict[str, str]:
         """The snapshot of each job's synced host tree, by job id (for the dispatcher's `start` events)."""
         out: dict[str, str] = {}
@@ -1063,6 +1079,8 @@ class QueueWorker:
                     out[str(rec["job"])] = str(rec["snapshot"])
         if self.pool is not None:
             out.update(self.pool.snapshots())
+        if self.checkouts is not None:
+            out.update(self.checkouts.snapshots())
         return out
 
     def _measure_generations(self) -> None:

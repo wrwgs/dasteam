@@ -100,6 +100,7 @@ class QueueConfig:
     # commit takes; a larger one refuses the submit.
     git_root: str | None = None
     submit_untracked_max_mib: float = 50.0
+    checkout_limit: int = 4  # ready checkouts a worker with a git URL keeps (`queue/checkouts.py`)
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
@@ -455,6 +456,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "tree_max_files",
         "persistent_tree_limit",
         "submit_untracked_max_mib",
+        "checkout_limit",
         "ramp_s",
         "delivered_window_s",
         "log_archive_gib",
@@ -475,6 +477,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.tree_max_files must be positive")
     if qc.persistent_tree_limit < 0:
         raise ValueError(f"queues.{name}.persistent_tree_limit must not be negative")
+    if qc.checkout_limit < 0:
+        raise ValueError(f"queues.{name}.checkout_limit must not be negative")
     if qc.submit_untracked_max_mib <= 0:
         raise ValueError(f"queues.{name}.submit_untracked_max_mib must be positive")
     qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}

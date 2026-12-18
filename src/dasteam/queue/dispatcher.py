@@ -1036,6 +1036,8 @@ class Dispatcher:
             run_spec["tree_sync"] = not any(
                 r["state"] == "done" and r["host"] == worker_name for r in job.get("build_hosts") or [])
             run_spec["snapshot"] = snapshot
+            if isinstance(job["manifest"].get("source"), dict):  # a worker with a git URL runs it in a checkout
+                run_spec["source"] = job["manifest"]["source"]
             if job["manifest"].get("persistent_tree"):  # the worker may run it in a generation (`generations`)
                 run_spec["persistent_tree"] = {
                     "packages": sorted({str(s["cwd"]) for s in job["manifest"]["shards"] if s.get("kind") == "build"}),
