@@ -1349,6 +1349,18 @@ function when(ts) {
   return snap.t >= ts ? `${t} (${age(snap.t - ts)} ago)` : `${t} (in ${age(ts - snap.t)})`;
 }
 
+// A palette colour as a computed colour (`#rrggbb`): a custom property holding `light-dark(day, night)`
+// reads back as that text, not as the colour in force, so the colour is read from an element that
+// uses it. For what takes a colour as a value (a terminal's theme, an SVG attribute, a meta tag).
+function cssColor(name) {
+  const probe = document.createElement("span");
+  probe.style.color = `var(${name})`;
+  document.body.append(probe);
+  const c = getComputedStyle(probe).color;
+  probe.remove();
+  const m = c.match(/^rgba?\(\s*(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)/);
+  return m ? "#" + [m[1], m[2], m[3]].map(x => Math.round(Number(x)).toString(16).padStart(2, "0")).join("") : c;
+}
 function spark(id, values, max, color) {
   const svg = document.getElementById(id), w = 160, h = 22;
   if (!values.length) { svg.replaceChildren(); return; }
@@ -1372,7 +1384,7 @@ function memParts(s) {
 }
 
 function renderHeader(s) {
-  const h = s.host, css = getComputedStyle(document.documentElement);
+  const h = s.host;
   setText("cpu", `${h.cpu_busy_pct.toFixed(0)}% of ${h.cores_effective}c · runq ${h.runq}`);
   const used = h.mem_used_gib, total = h.mem_total_gib, parts = memParts(s);
   setText("mem", `${used.toFixed(0)} / ${total.toFixed(0)}G used`);  // slab has its own segment in the bar
@@ -1384,8 +1396,8 @@ function renderHeader(s) {
   setText("disk", h.disk_summary || "–");
   replace("swap", `${h.swap_out_mib_s.toFixed(1)} MiB/s `,
     h.pressure_level !== "normal" ? el("span", { class: "pressure " + h.pressure_level, text: h.pressure_level }) : null);
-  spark("cpuspark", hist.cpu, 100, css.getPropertyValue("--accent"));
-  spark("swapspark", hist.swap, 16, css.getPropertyValue("--red"));
+  spark("cpuspark", hist.cpu, 100, cssColor("--accent"));
+  spark("swapspark", hist.swap, 16, cssColor("--red"));
 }
 
 function renderFilters(s) {
@@ -2733,7 +2745,7 @@ const TERM_PALETTES = {
 };
 function termTheme() {
   const root = document.documentElement;
-  const css = getComputedStyle(root), v = name => css.getPropertyValue(name).trim();
+  const v = cssColor;
   const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   const palette = PALETTE_NAMES.includes(root.dataset.palette) ? root.dataset.palette : "default";
   return { background: v("--panel"), foreground: v("--text"), cursor: v("--text"), cursorAccent: v("--panel"),
@@ -2744,7 +2756,7 @@ function termRetheme() {
   for (const c of term.cards.values()) if (c.xt) c.xt.options.theme = theme;
 }
 function updateThemeColor() {
-  const bg = getComputedStyle(document.documentElement).getPropertyValue("--bg").trim();
+  const bg = cssColor("--bg");
   for (const m of document.querySelectorAll('meta[name="theme-color"]')) m.content = bg;
 }
 function appearanceChanged() { updateThemeColor(); termRetheme(); }
