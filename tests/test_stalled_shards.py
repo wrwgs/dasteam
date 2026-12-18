@@ -78,7 +78,7 @@ class TestStalledShards(unittest.TestCase):
         self.assertIn("shard j1/s1 (Dev1: build) has used ~0 CPU for 6m while reserving 6.5G", alert["detail"])
         mail = [m for m in self.store.recent_messages(topics=["perf"]) if m["kind"] == "alert"]
         self.assertEqual(len(mail), 1)
-        self.assertEqual((mail[0]["to"], mail[0]["origin_topic"]), (["Athens"], None))  # the job team's manager
+        self.assertEqual((mail[0]["to"], mail[0]["origin_topic"]), (["Dev1"], None))  # its owner, in the team's own topic
 
         self.tick([])  # it uses CPU again (or ended)
         self.mon.check_once()
@@ -191,8 +191,8 @@ class TestStalledShards(unittest.TestCase):
         self.mon.check_once()
         self.assertEqual(len(self.alerts()), 2)
         mail = [m for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
-        # s1: its team's manager; s2: machine-wide, including this team's manager.
-        self.assertEqual(sorted(m["to"][0] for m in mail), ["Priam", "Priam"])
+        # s1: its owner (who never joined, so nobody is there) and then the monitor's manager; s2: machine-wide.
+        self.assertEqual(sorted(m["to"][0] for m in mail), ["Dev1", "Priam", "Priam"])
 
     def test_alerts_reach_active_team_managers_else_the_monitors_manager(self) -> None:
         self.store.create_topic("ops")
@@ -205,8 +205,8 @@ class TestStalledShards(unittest.TestCase):
         self.assertEqual(alerts, {"j1/s3": "ops", "j1/s4": None})  # an unknown team: machine-wide
         def mail(topic: str) -> list[tuple[str, list[str]]]:
             return sorted((m["body"].split()[1], m["to"]) for m in self.store.recent_messages(topics=[topic]) if m["kind"] == "alert")
-        self.assertEqual(mail("ops"), [])  # a retired manager and no owner-first delivery
-        # The monitor's manager answers; machine-wide: every live team's managers.
+        self.assertEqual(mail("ops"), [("j1/s3", ["Dev1"])])  # its owner, who is not there
+        # so the monitor's manager; machine-wide: every live team's managers.
         self.assertEqual(mail("team-t"), [("j1/s3", ["Priam"]), ("j1/s4", ["Priam"])])
         self.assertEqual(mail("perf"), [("j1/s4", ["Athens"])])
 

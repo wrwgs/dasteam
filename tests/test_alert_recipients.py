@@ -46,12 +46,12 @@ class TestAlertRecipients(unittest.TestCase):
             {"ops": ["OpsManager"], "other": ["OtherManager"]},
         )
 
-    def test_shard_stalled_goes_to_job_team_managers(self) -> None:
+    def test_shard_stalled_goes_to_submitter_before_managers(self) -> None:
         self.store.create_alert(
             kind="shard_stalled", dedup_key="shard_stalled", detail="stalled shard",
             topic="ops", agent="worker", owner="Worker",
         )
-        self.assertEqual(self.recipients("shard_stalled"), {"ops": ["OpsManager"]})
+        self.assertEqual(self.recipients("shard_stalled"), {"ops": ["Worker"]})
 
     def test_github_unavailable_goes_machine_wide(self) -> None:
         self.assert_machine_wide("github_unavailable")

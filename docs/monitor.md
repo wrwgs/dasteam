@@ -26,7 +26,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `managed_session_exited` | a managed team member's CLI exited (its pane shows the status) while the member has not retired | its team's managers |
 | `stop_hook_giveup` | the Stop hook held a turn end three times for the same unread mail | the member's managers |
 | `scratch_orphans` | trees of an ended owner are left for 30 min | who answers for them |
-| `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's team's managers |
+| `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's submitter first, then the job team's managers on escalation |
 | `dispatcher_dead` | a queue has active jobs and its dispatcher's lease is missing or older than 60 s | machine-wide |
 | `mem_kill` | a shard was killed for memory | machine-wide |
 | `queue_memory` | a queue-wide OOM or a memory-pressure eviction or preemption | configured operator and reviewer, else machine-wide |
@@ -44,9 +44,9 @@ The monitor also removes a leftover sub-agent after an hour without listener, jo
 ## Who gets an alert
 
 - The table above is the one statement of who gets which alert. An alert about a team's members, tasks or jobs goes to that team's managers, as they are when it fires: those who are there, else those still joined. One about a member goes to the managers of every team the member is in.
-- An alert about something a member answers for (scratch trees it inherits) goes to that member first, or to its stand-in when it is away.
+- An alert about something a member answers for (a stalled shard's job, scratch trees it inherits) goes to that member first, or to its stand-in when it is away.
 - A machine-wide alert (memory, disk, dispatcher, GitHub) goes to the managers of every active team.
-- Routine alerts are not routed to an architect as such: only `member_down` of a manager is. An architect still gets what names him: a task he owns, or an owner configured in `[web] as` or `queue_memory_to`. A manager cannot act on its own `listener_dead`: that alert goes, as kind `block`, to the owner (`[web] as`), and to the team's other managers; with neither, to the manager itself.
+- Routine alerts are not routed to an architect as such: only `member_down` of a manager is. An architect still gets what names him: a task or job he owns, or an owner configured in `[web] as` or `queue_memory_to`. A manager cannot act on its own `listener_dead`: that alert goes, as kind `block`, to the owner (`[web] as`), and to the team's other managers; with neither, to the manager itself.
 - The monitor's own `manager` (in `[monitor] topic`) gets what would reach nobody. A finished team's leftover tasks alert nobody.
 
 ## Dismissal, resolution and escalation

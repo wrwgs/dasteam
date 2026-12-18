@@ -19,10 +19,6 @@ MEMBER_TEAM_ALERTS = frozenset({
     "stop_hook_giveup",
 })
 
-# A stalled shard is actionable by its job team's managers. Its owner remains on the stored alert
-# as context, but is not its immediate recipient.
-MANAGER_ONLY_ALERTS = frozenset({"shard_stalled"})
-
 # The dispatcher's durable record is turned into queue_memory by the monitor; it is not an alert
 # delivery in its own right.
 UNDELIVERED_ALERTS = frozenset({"queue_memory_event"})
@@ -140,9 +136,6 @@ class AlertRouter:
         if kind in UNDELIVERED_ALERTS:
             return
         teams = self._teams(kind, teams, agent)
-        if kind in MANAGER_ONLY_ALERTS:
-            owner = None
-            managers = True
         label = subject_kind or kind
 
         if kind == "queue_memory" and not teams and subject_kind is None:

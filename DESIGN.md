@@ -180,7 +180,7 @@ Details: [docs/monitor.md](docs/monitor.md), [docs/github.md](docs/github.md), [
 
 **6.1 A non-LLM monitor.** Overdue ACKs, dead listeners, idle or unresponsive members, free capacity, members down, stuck tasks, stalled shards, a dead dispatcher, low memory or disk: each is a condition the monitor checks in Python and turns into a deduplicated alert. Managers are woken only when a condition trips, not to look.
 
-**6.2 Alerts go to who can act.** Alert creation delivers immediately through one router, applying [`docs/monitor.md`](docs/monitor.md)'s per-kind recipients: a responsible member first where the table says so, the team's managers for other team alerts, and every active team's managers for machine-wide ones. A manager's own missing listener goes to the configured owner and the team's other managers. An alert nobody handles escalates at doubling intervals; a dismissed one stays quiet while its condition holds.
+**6.2 Alerts go to who can act.** An alert about something a member answers for goes to that member first; the rest to the team's managers, machine-wide ones to every team's. A manager's own missing listener goes to its architect or the owner. An alert nobody handles escalates at doubling intervals; a dismissed one stays quiet while its condition holds.
 
 **6.3 Members down are read from transcripts.** A CLI that stopped on a usage limit, an expired login or an API failure does not recover by itself and looks idle. The monitor reads the end of the session's transcript and reports a fixed label and reset time, never transcript text.
 
