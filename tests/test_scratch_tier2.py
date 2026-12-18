@@ -119,7 +119,7 @@ class TestScratchTier2(unittest.TestCase):
         lines = before.read_text().splitlines()
         return [json.loads(line) for line in lines[len(old):]]
 
-    def test_landed_worktree_uses_git_remove_deletes_merged_branch_and_is_idempotent(self) -> None:
+    def test_landed_worktree_uses_git_remove_keeps_its_branch_and_is_idempotent(self) -> None:
         path = self.worktree("Priam-landed", branch="landed")
         _write(path / ".lake" / "build" / "artifact", "reproducible")
         plan = self.plan()
@@ -130,7 +130,8 @@ class TestScratchTier2(unittest.TestCase):
         self.assertEqual(first["status"], "removed", first)
         self.assertFalse(path.exists())
         self.assertNotIn(str(path), _git(self.repo, "worktree", "list", "--porcelain"))
-        self.assertNotIn("refs/heads/landed", _git(self.repo, "show-ref"))
+        # the branch lives in the owner's repository: it is never deleted
+        self.assertEqual(_git(self.repo, "rev-parse", "refs/heads/landed"), _git(self.repo, "rev-parse", "origin/main"))
         [second] = self.apply(plan)
         self.assertEqual((second["status"], second["reason"]), ("skipped", "already absent"))
 
@@ -158,7 +159,74 @@ class TestScratchTier2(unittest.TestCase):
         self.assertEqual(result["status"], "removed", result)
         self.assertFalse(path.exists())
         self.assertEqual(_git(self.repo, "rev-parse", "origin/feature"), head)
-        self.assertNotIn("refs/heads/feature", _git(self.repo, "show-ref"))
+        self.assertEqual(_git(self.repo, "rev-parse", "refs/heads/feature"), head)
+
+    def pushed(self, tree: str, branch: str = "feature") -> tuple[Path, str]:
+        path = self.worktree(tree, branch=branch)
+        head = self.commit(path)
+        _git(path, "push", "-q", "origin", branch)
+        return path, head
+
+    def test_stale_tracking_ref_after_server_branch_deleted_needs_a_bundle(self) -> None:
+        path, head = self.pushed("Priam-gone")
+        _git(self.remote, "update-ref", "-d", "refs/heads/feature")  # deleted after the last fetch
+        self.assertEqual(_git(self.repo, "rev-parse", "origin/feature"), head)  # the tracking ref is stale
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("gone from the server", blocked["excluded"][0]["reason"])
+        self.configure(archive=True)
+        [item] = self.plan()["items"]
+        self.assertEqual(item["rule"], "verified-bundle")
+        self.assertEqual(len(item["archives"]), 1)
+
+    def test_stale_tracking_ref_after_server_branch_moved_needs_a_bundle(self) -> None:
+        path, head = self.pushed("Priam-moved")
+        other = self.base / "other"
+        _git(self.base, "clone", "-q", str(self.remote), str(other))
+        _git(other, "checkout", "-q", "-B", "feature", "origin/main")
+        self.commit(other, "rewritten")
+        _git(other, "push", "-q", "--force", "origin", "feature")
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("moved on the server", blocked["excluded"][0]["reason"])
+        self.configure(archive=True)
+        [item] = self.plan()["items"]
+        self.assertEqual(item["rule"], "verified-bundle")
+        [result] = self.apply(self.plan())
+        self.assertEqual(result["status"], "removed", result)
+        self.assertEqual(_git(self.repo, "rev-parse", "refs/heads/feature"), head)
+
+    def test_unreachable_remote_needs_a_bundle(self) -> None:
+        path, _head = self.pushed("Priam-offline")
+        _git(self.repo, "remote", "set-url", "origin", str(self.base / "no-such-server.git"))
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("cannot be reached", blocked["excluded"][0]["reason"])
+        self.configure(archive=True)
+        [item] = self.plan()["items"]
+        self.assertEqual(item["rule"], "verified-bundle")
+
+    def test_server_change_between_plan_and_apply_blocks_a_remote_preserved_removal(self) -> None:
+        path, _head = self.pushed("Priam-late")
+        plan = self.plan()
+        self.assertEqual([item["rule"] for item in plan["items"]], ["preserved-remotes"])
+        _git(self.remote, "update-ref", "-d", "refs/heads/feature")
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "skipped", result)
+        self.assertIn("gone from the server", result["reason"])
+        self.assertTrue(path.exists())
+
+    def test_clone_branches_are_each_checked_on_the_server(self) -> None:
+        path = self.clone("Priam-clone")
+        _git(path, "checkout", "-q", "-b", "side")
+        self.commit(path, "side")
+        _git(path, "push", "-q", "origin", "side")
+        [item] = self.plan()["items"]
+        self.assertEqual(item["rule"], "preserved-remotes")
+        _git(self.remote, "update-ref", "-d", "refs/heads/side")
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("gone from the server", blocked["excluded"][0]["reason"])
 
     def test_unpushed_unmerged_branch_requires_verified_restore_and_second_apply_is_idempotent(self) -> None:
         path = self.worktree("Priam-archived", branch="feature")
@@ -180,6 +248,7 @@ class TestScratchTier2(unittest.TestCase):
         record = json.loads(metadata.read_text())
         self.assertTrue(record["verified_restore"])
         self.assertEqual(record["head"], head)
+        self.assertEqual(_git(self.repo, "rev-parse", "refs/heads/feature"), head)  # branch ref kept
         restored = self.base / "restored-check"
         _git(self.base, "clone", "-q", str(bundle), str(restored))
         self.assertEqual(_git(restored, "rev-parse", "refs/heads/feature"), head)

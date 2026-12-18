@@ -23,6 +23,7 @@ from .scratch_report import BuildRules, fmt_size
 
 PLAN_VERSION = 1
 DEFAULT_MIN_AGE_S = 24 * 3600
+REMOTE_TIMEOUT_S = 60
 
 
 class GuardSkip(Exception):
@@ -114,6 +115,73 @@ def _archive_spec(config: DasteamConfig, tree: str, checkout: dict[str, Any]) ->
             "metadata": str(directory / "restore.json")}
 
 
+def _git_remote(directory: Path, *args: str) -> tuple[int, str]:
+    """Run one git command that may reach a server: no prompts, no terminal, bounded time."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    try:
+        r = subprocess.run(["git", "--no-optional-locks", "-C", str(directory), *args], capture_output=True,
+                           text=True, timeout=REMOTE_TIMEOUT_S, env=env, stdin=subprocess.DEVNULL,
+                           start_new_session=True)
+    except (OSError, subprocess.SubprocessError) as e:
+        return 1, str(e)
+    return r.returncode, r.stdout if r.returncode == 0 else (r.stderr.strip().splitlines() or [""])[-1][:200]
+
+
+def _remote_problem(path: Path, checkout: dict[str, Any]) -> str | None:
+    """None when the servers still hold every commit this checkout's remote preservation rests on.
+
+    `unpushed == 0` reads the local remote-tracking refs, which go stale: a branch deleted or
+    force-pushed on the server since the last fetch still counts as pushed. Each commit tip of the
+    checkout (HEAD of a worktree, every branch of a clone) that is not already an ancestor of a
+    remote's default branch needs a remote-tracking ref containing it whose server still has a
+    branch at exactly the tracking ref's commit, checked with `git ls-remote`. Otherwise (the ref is
+    gone or moved, or the server cannot be reached) the answer is the reason a verified bundle is needed.
+    """
+    rc, names = scratch_report._git(str(path), "remote")
+    remotes = sorted(names.split(), key=len, reverse=True) if rc == 0 else []
+    rc, defaults = scratch_report._git(str(path), "for-each-ref", "--format=%(refname)", "refs/remotes/*/HEAD")
+    default_refs = defaults.split() if rc == 0 else []
+    tips = {str(checkout["head"])} if checkout.get("kind") == "worktree" else \
+        {str(tip) for tip in (checkout.get("branch_tips") or {}).values()} | {str(checkout["head"])}
+    served: dict[tuple[str, str], tuple[str | None, str | None]] = {}  # (remote, ref) -> (error, tip)
+    for tip in sorted(tips):
+        if any(scratch_report._git(str(path), "merge-base", "--is-ancestor", tip, ref)[0] == 0
+               for ref in default_refs):
+            continue
+        rc, listing = scratch_report._git(str(path), "for-each-ref", "--contains", tip,
+                                          "--format=%(refname) %(objectname)", "refs/remotes")
+        if rc != 0:
+            return f"remote-tracking refs holding {tip[:10]} are unreadable"
+        problems: list[str] = []
+        for line in listing.splitlines():
+            if len(line.split()) != 2:
+                continue
+            refname, oid = line.split()
+            rest = refname[len("refs/remotes/"):]
+            remote = next((r for r in remotes if rest.startswith(r + "/")), None)
+            if remote is None or rest == remote + "/HEAD":
+                continue
+            name = rest[len(remote) + 1:]
+            if (remote, name) not in served:
+                rc, out = _git_remote(path, "ls-remote", remote, "refs/heads/" + name)
+                found = {ln.split("\t", 1)[1]: ln.split("\t", 1)[0] for ln in out.splitlines() if "\t" in ln}
+                served[(remote, name)] = (out or "ls-remote failed", None) if rc != 0 \
+                    else (None, found.get("refs/heads/" + name))
+            error, server_tip = served[(remote, name)]
+            if error is not None:
+                problems.append(f"{remote} cannot be reached ({error})")
+            elif server_tip is None:
+                problems.append(f"{remote}/{name} is gone from the server")
+            elif server_tip != oid:
+                problems.append(f"{remote}/{name} moved on the server since the last fetch")
+            else:
+                break
+        else:
+            return f"commit {tip[:10]} is not confirmed on a server: " + \
+                ("; ".join(dict.fromkeys(problems)) or "no remote-tracking branch holds it")
+    return None
+
+
 def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: float,
                        now: float) -> tuple[str | None, str | None, list[dict[str, Any]]]:
     """Return (rule, exclusion reason, archive requirements) for one snapshot row."""
@@ -135,7 +203,8 @@ def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: fl
         return None, str(row.get("reason") or f"verdict {verdict or 'unknown'} is not whole-tree removable"), []
     if facts.get("other_files"):
         return None, "other files are never hidden by a bundle: " + str(row.get("reason") or ""), []
-    archives = []
+    archives: list[dict[str, Any]] = []
+    problems: list[str] = []
     for checkout in facts.get("checkouts") or []:
         where = checkout.get("path") or "."
         if checkout.get("kind") not in ("worktree", "clone"):
@@ -150,12 +219,18 @@ def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: fl
             return None, str(row.get("reason") or f"{where}: stash or foreign worktrees"), []
         if not checkout.get("head") or (checkout.get("unpushed") or 0) < 0:
             return None, f"{where}: commit preservation is unknown", []
-        preserved = checkout.get("unpushed") == 0 or checkout.get("landed") == "ancestor"
-        if not preserved:
+        problem = None
+        if checkout.get("landed") != "ancestor":
+            if checkout.get("unpushed") == 0:
+                problem = _remote_problem(path_for_checkout(config.scratch_root, tree, checkout), checkout)
+            else:
+                problem = "unmerged commits are not preserved by a remote"
+        if problem is not None:
+            problems.append(f"{where}: {problem}")
             archives.append(_archive_spec(config, tree, checkout) if config.scratch_archive is not None
                             else {"checkout": where})
     if archives and config.scratch_archive is None:
-        return None, "unmerged commits are not preserved by a remote; set [scratch] archive for verified bundles", []
+        return None, f"{problems[0]}; set [scratch] archive for verified bundles", []
     return "verified-bundle" if archives else "preserved-remotes", None, archives
 
 
@@ -555,44 +630,23 @@ def path_for_checkout(root: Path | None, tree: str, checkout: dict[str, Any]) ->
 
 
 def _remove_registered_worktrees(root: Path, item: dict[str, Any]) -> None:
-    """Preflight every branch, remove each worktree through git, then remove rest of the tree."""
+    """Remove each registered worktree through git and prune its administrative entry.
+
+    Branches are never deleted: a worktree's branch lives in its common git directory, often the
+    owner's repository outside the scratch root, where it is tracked and where it keeps its commits.
+    """
     checkouts = [c for c in item.get("checkouts") or [] if c.get("kind") == "worktree"]
-    prepared: list[tuple[Path, str, dict[str, Any]]] = []
-    planned_branches = {c.get("branch") for c in checkouts if c.get("branch")}
+    prepared: list[tuple[Path, str]] = []
     for checkout in checkouts:
         path = path_for_checkout(root, item["tree"], checkout)
         common = _git_required(path, "rev-parse", "--path-format=absolute", "--git-common-dir")
         if not common or not os.path.isdir(common):
             raise GuardSkip("worktree common git directory is unavailable")
-        listing = _git_required(root, "--git-dir", common, "worktree", "list", "--porcelain")
-        current_path = None
-        for line in listing.splitlines() + [""]:
-            if line.startswith("worktree "):
-                current_path = line[len("worktree "):]
-            elif line.startswith("branch refs/heads/") and current_path is not None:
-                branch = line[len("branch refs/heads/"):]
-                in_planned = os.path.realpath(current_path) == os.path.realpath(root / item["tree"]) \
-                    or os.path.realpath(current_path).startswith(os.path.realpath(root / item["tree"]) + os.sep)
-                if branch in planned_branches and not in_planned:
-                    raise GuardSkip(f"branch {branch} is also checked out at {current_path}")
-            elif not line:
-                current_path = None
-        prepared.append((path, common, checkout))
-    for path, common, _checkout in prepared:
+        prepared.append((path, common))
+    for path, common in prepared:
         _git_required(root, "--git-dir", common, "worktree", "remove", str(path))
-    for common in sorted({common for _path, common, _checkout in prepared}):
+    for common in sorted({common for _path, common in prepared}):
         _git_required(root, "--git-dir", common, "worktree", "prune")
-    for _path, common, checkout in prepared:
-        branch = checkout.get("branch")
-        if not branch:
-            continue
-        actual = _git_required(root, "--git-dir", common, "rev-parse", "--verify", f"refs/heads/{branch}")
-        if actual != checkout.get("head"):
-            raise GuardSkip(f"branch {branch} changed while its worktree was removed")
-        # -d retains git's ordinary merged check. A pushed, squash-merged, or restored branch needs -D;
-        # eligibility and, when necessary, the verified bundle above are the independent preservation guard.
-        mode = "-d" if checkout.get("landed") == "ancestor" else "-D"
-        _git_required(root, "--git-dir", common, "branch", mode, branch)
 
 
 def _apply_tier2(config: DasteamConfig, plan: dict[str, Any], caller: str, states: list[dict[str, Any]],

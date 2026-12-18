@@ -160,10 +160,17 @@ repository hosting foreign worktrees unremovable.
 other git state, a changed verdict, age or preservation rule, a replaced tree, an open file, in-use
 state, or a new dependent. Linked worktrees are removed only with `git worktree remove`, followed by
 `git worktree prune`; the registered path is never recursively deleted as though it were a plain
-directory. A branch checked out by a removed worktree must still be at its planned tip. Its branch is
-deleted only after its commits are reachable from a remote, landed on a remote default branch, named
-as a squash-merged PR, or preserved in a verified bundle. Git's `-d` is used for an ordinary merged
-branch; `-D` is used only after one of the other preservation checks.
+directory. Branches are never deleted: a worktree's branch lives in its common git directory, often the
+owner's own repository outside the scratch root, where it is tracked and where it keeps the commits,
+so apply removes the worktree, prunes its entry and leaves the branch ref.
+
+A removal that rests on a remote (commits that are not landed on a remote default branch and count as
+pushed because a remote-tracking ref holds them) does not trust the local remote-tracking refs, which
+go stale. At plan and again at apply, `git ls-remote` asks the server whether it still has a branch
+at exactly the commit of a tracking ref that contains each commit tip (HEAD of a worktree, every
+branch of a clone). If the server's branch is gone or has moved, or the server cannot be reached
+within `REMOTE_TIMEOUT_S` (no prompts, no terminal), the commit is treated as preserved nowhere and
+needs a verified bundle.
 
 For an unpreserved checkout, apply creates a self-contained bundle of all local branches (or the
 worktree's head), clones it independently, runs `git bundle verify`, checks every expected ref and
@@ -180,6 +187,7 @@ The walk is one `lstat` per entry and one FIEMAP per inode with blocks, so it is
 entries of the trees walked. It reads no source contents; dependency records do read Git alternates,
 linked-worktree metadata, and local remote URLs in Git config. Dependency records are part of that
 same pass; planning and partial snapshot reuse add no walk.
+A tier-2 plan or apply runs one `git ls-remote` per remote branch a remote-preserved checkout rests on.
 Each apply adds one whole-root dependency walk for all of its candidates, linear in entries under
 the root. Tier 2 also re-walks each candidate and clones every required bundle into a temporary
 restore directory; those checks are linear in the candidate and preserved Git objects. Git runs `status` (which does not descend into ignored directories) and a few ref queries
@@ -202,5 +210,5 @@ the job list and this host's `/proc`: no walk. Run whole-root walks at idle prio
   redirected `.git` file outside it. Git operations cover worktrees registered with the checkout,
   but cannot discover every external consumer of a repository or bundle. The live walk is a
   point-in-time guard, not a lock against a dependent created after its directory was visited, and
-  worktree/branch operations and the final unlink are not one atomic transaction;
+  worktree operations and the final unlink are not one atomic transaction;
 - tier 3 (the answerer's disposition of remaining files) is a later increment.
