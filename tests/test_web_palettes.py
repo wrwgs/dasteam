@@ -11,16 +11,39 @@ PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 PALETTE_NAMES = ("default", "solarized", "nord", "contrast")
 PALETTE_RE = re.compile(r':root\[data-palette="([^"]+)"\]\s*\{(.*?)^\}', re.MULTILINE | re.DOTALL)
 COLOUR_RE = re.compile(r"(--[\w-]+):\s*light-dark\((#[0-9a-f]{6}),\s*(#[0-9a-f]{6})\);")
+PANEL_RE = re.compile(r"--panel-day:\s*(#[0-9a-f]{6});\s*--panel-night:\s*(#[0-9a-f]{6});")
+TERMINAL_RE = re.compile(
+    r"--term:\s*light-dark\(\s*"
+    r"color-mix\(in srgb,\s*var\(--panel-day\)\s*calc\(100%\s*-\s*var\(--terminal-day\)\),\s*white\),\s*"
+    r"color-mix\(in srgb,\s*var\(--panel-night\)\s*calc\(100%\s*-\s*var\(--terminal-night\)\),\s*black\)\s*\);",
+    re.DOTALL,
+)
 
 
-def palettes() -> dict[str, dict[str, dict[str, str]]]:
-    """The named day/night variable pairs, read from the same CSS data the page uses."""
+def mix(panel: str, target: str, depth: float) -> str:
+    """The page's sRGB color-mix: depth percent from the panel toward the day/night target."""
+    channels = [round(int(panel[i:i + 2], 16) * (1 - depth / 100) + int(target[i:i + 2], 16) * depth / 100)
+                for i in (1, 3, 5)]
+    return "#" + "".join(f"{channel:02x}" for channel in channels)
+
+
+def palettes(terminal_day: float = 50, terminal_night: float = 25) -> dict[str, dict[str, dict[str, str]]]:
+    """The named day/night colours, including the terminal mix the page's root declaration derives."""
+    text = PAGE.read_text(encoding="utf-8")
+    has_terminal_mix = TERMINAL_RE.search(text) is not None
     found = {}
-    for match in PALETTE_RE.finditer(PAGE.read_text(encoding="utf-8")):
+    for match in PALETTE_RE.finditer(text):
         values = {"day": {}, "night": {}}
         for name, day, night in COLOUR_RE.findall(match.group(2)):
             values["day"][name] = day
             values["night"][name] = night
+        panel = PANEL_RE.search(match.group(2))
+        if panel:
+            day, night = panel.groups()
+            values["day"]["--panel"], values["night"]["--panel"] = day, night
+            if has_terminal_mix:
+                values["day"]["--term"] = mix(day, "#ffffff", terminal_day)
+                values["night"]["--term"] = mix(night, "#000000", terminal_night)
         found[match.group(1)] = values
     return found
 
@@ -62,8 +85,7 @@ class TestWebPalettes(unittest.TestCase):
                 self.assertGreaterEqual(accent_panel, 3.0)
 
     def test_a_terminal_is_darker_by_night_and_brighter_by_day_than_its_panel(self) -> None:
-        """`--term` is the terminal's background: beyond `--panel` toward black at night and toward white
-        by day, where the panel is not already black or white; its text keeps the palette's contrast."""
+        """The derived terminal background goes beyond the panel except at the contrast palette's extremes."""
         for name, modes in palettes().items():
             for mode, colours in modes.items():
                 with self.subTest(palette=name, mode=mode):
@@ -77,6 +99,21 @@ class TestWebPalettes(unittest.TestCase):
                         self.assertGreater(term, panel)
                     floor = 7.0 if name == "contrast" else 4.5
                     self.assertGreaterEqual(contrast_ratio(colours["--text"], colours["--term"]), floor)
+
+    def test_zero_terminal_depth_keeps_the_panel_colour(self) -> None:
+        for name, modes in palettes(terminal_day=0, terminal_night=0).items():
+            for mode, colours in modes.items():
+                with self.subTest(palette=name, mode=mode):
+                    self.assertEqual(colours["--term"], colours["--panel"])
+
+    def test_the_contrast_terminal_keeps_black_and_white(self) -> None:
+        for depth in (0, 12.5, 50, 100):
+            with self.subTest(depth=depth):
+                modes = palettes(terminal_day=depth, terminal_night=depth)["contrast"]
+                self.assertEqual(modes["day"]["--term"], modes["day"]["--panel"])
+                self.assertEqual(modes["day"]["--term"], "#ffffff")
+                self.assertEqual(modes["night"]["--term"], modes["night"]["--panel"])
+                self.assertEqual(modes["night"]["--term"], "#000000")
 
 
 if __name__ == "__main__":

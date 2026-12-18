@@ -15,49 +15,53 @@
 <style>
 /* Each variable carries its day and night values once. light-dark() follows the system's color scheme
    until the existing theme button forces light or dark; no night palette is repeated for data-theme. */
-:root { color-scheme: light dark; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+:root { color-scheme: light dark; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --terminal-night: 25%; --terminal-day: 50%;
+  --term: light-dark(color-mix(in srgb, var(--panel-day) calc(100% - var(--terminal-day)), white),
+                     color-mix(in srgb, var(--panel-night) calc(100% - var(--terminal-night)), black));
+}
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
 :root[data-palette="default"] {
-  --bg: light-dark(#f6f7f9, #0f1218); --panel: light-dark(#ffffff, #171b23); --line: light-dark(#e3e6eb, #262c38);
+  --bg: light-dark(#f6f7f9, #0f1218); --panel-day: #ffffff; --panel-night: #171b23;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#e3e6eb, #262c38);
   --text: light-dark(#1d2330, #e3e7ef); --muted: light-dark(#6b7385, #98a1b3); --faint: light-dark(#9aa1b0, #6b7385);
   --accent: light-dark(#3563e9, #7aa2ff); --green: light-dark(#1f9d55, #4ade80); --red: light-dark(#d23b3b, #f87171);
   --yellow: light-dark(#b7791f, #facc15); --cyan: light-dark(#0e8fa3, #22d3ee);
   --shards: light-dark(#3563e9, #7aa2ff); --services: light-dark(#8b5cf6, #a78bfa); --local: light-dark(#0e8fa3, #22d3ee);
   --rest: light-dark(#94a3b8, #64748b); --slab: light-dark(#cbd5e1, #3b4252); --free: light-dark(#eef1f5, #232936);
-  --term: light-dark(#ffffff, #11141b);
   --hover: light-dark(#f1f4f9, #1e2430); --chip: light-dark(#eef1f6, #232936);
 }
 /* Solarized base colours: base3/base01 by day, base03/base02/base1 by night. */
 :root[data-palette="solarized"] {
-  --bg: light-dark(#fdf6e3, #002b36); --panel: light-dark(#fdf6e3, #073642); --line: light-dark(#eee8d5, #586e75);
+  --bg: light-dark(#fdf6e3, #002b36); --panel-day: #fdf6e3; --panel-night: #073642;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#eee8d5, #586e75);
   --text: light-dark(#586e75, #93a1a1); --muted: light-dark(#586e75, #93a1a1); --faint: light-dark(#657b83, #839496);
   --accent: light-dark(#268bd2, #268bd2); --green: light-dark(#859900, #859900); --red: light-dark(#dc322f, #dc322f);
   --yellow: light-dark(#b58900, #b58900); --cyan: light-dark(#2aa198, #2aa198);
   --shards: light-dark(#268bd2, #268bd2); --services: light-dark(#6c71c4, #6c71c4); --local: light-dark(#2aa198, #2aa198);
   --rest: light-dark(#93a1a1, #586e75); --slab: light-dark(#eee8d5, #586e75); --free: light-dark(#eee8d5, #002b36);
-  --term: light-dark(#fffdf5, #032b36);
   --hover: light-dark(#eee8d5, #073642); --chip: light-dark(#eee8d5, #073642);
 }
 /* Nord Snow Storm by day and Polar Night with Frost/Aurora accents by night. */
 :root[data-palette="nord"] {
-  --bg: light-dark(#e5e9f0, #2e3440); --panel: light-dark(#eceff4, #3b4252); --line: light-dark(#d8dee9, #4c566a);
+  --bg: light-dark(#e5e9f0, #2e3440); --panel-day: #eceff4; --panel-night: #3b4252;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#d8dee9, #4c566a);
   --text: light-dark(#2e3440, #eceff4); --muted: light-dark(#4c566a, #d8dee9); --faint: light-dark(#4c566a, #d8dee9);
   --accent: light-dark(#5e81ac, #88c0d0); --green: light-dark(#a3be8c, #a3be8c); --red: light-dark(#bf616a, #bf616a);
   --yellow: light-dark(#ebcb8b, #ebcb8b); --cyan: light-dark(#8fbcbb, #8fbcbb);
   --shards: light-dark(#5e81ac, #88c0d0); --services: light-dark(#b48ead, #b48ead); --local: light-dark(#8fbcbb, #8fbcbb);
   --rest: light-dark(#4c566a, #4c566a); --slab: light-dark(#d8dee9, #434c5e); --free: light-dark(#eceff4, #2e3440);
-  --term: light-dark(#f8f9fc, #2f3542);
   --hover: light-dark(#e5e9f0, #434c5e); --chip: light-dark(#e5e9f0, #434c5e);
 }
 :root[data-palette="contrast"] {
-  --bg: light-dark(#ffffff, #000000); --panel: light-dark(#ffffff, #000000); --line: light-dark(#000000, #ffffff);
+  --bg: light-dark(#ffffff, #000000); --panel-day: #ffffff; --panel-night: #000000;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#000000, #ffffff);
   --text: light-dark(#000000, #ffffff); --muted: light-dark(#000000, #ffffff); --faint: light-dark(#000000, #ffffff);
   --accent: light-dark(#0000cc, #66ccff); --green: light-dark(#006600, #66ff66); --red: light-dark(#b30000, #ff6666);
   --yellow: light-dark(#7a5200, #ffff00); --cyan: light-dark(#006666, #00ffff);
   --shards: light-dark(#0000cc, #66ccff); --services: light-dark(#8b008b, #ff66ff); --local: light-dark(#006666, #00ffff);
   --rest: light-dark(#666666, #aaaaaa); --slab: light-dark(#aaaaaa, #666666); --free: light-dark(#eeeeee, #222222);
-  --term: light-dark(#ffffff, #000000);
   --hover: light-dark(#eeeeee, #222222); --chip: light-dark(#eeeeee, #222222);
 }
 * { box-sizing: border-box; }
@@ -915,6 +919,9 @@ function applySettings(cfg) {
   if (key === applied) return;
   const first = !applied;
   applied = key;
+  const rootStyle = document.documentElement.style;
+  rootStyle.setProperty("--terminal-night", `${cfg.terminal_night ?? 25}%`);
+  rootStyle.setProperty("--terminal-day", `${cfg.terminal_day ?? 50}%`);
   if (!ownTheme) { if (cfg.theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = cfg.theme; }
   if (!ownPalette) setPalette(cfg.palette || "default");
   if (first && !ownTopic && cfg.team) ui.topic = cfg.team;
