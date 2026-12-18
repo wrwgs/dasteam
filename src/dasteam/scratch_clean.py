@@ -131,11 +131,12 @@ def _remote_problem(path: Path, checkout: dict[str, Any]) -> str | None:
     """None when the servers still hold every commit this checkout's remote preservation rests on.
 
     `unpushed == 0` reads the local remote-tracking refs, which go stale: a branch deleted or
-    force-pushed on the server since the last fetch still counts as pushed. Each commit tip of the
-    checkout (HEAD of a worktree, every branch of a clone) that is not already an ancestor of a
-    remote's default branch needs a remote-tracking ref containing it whose server still has a
-    branch at exactly the tracking ref's commit, checked with `git ls-remote`. Otherwise (the ref is
-    gone or moved, or the server cannot be reached) the answer is the reason a verified bundle is needed.
+    force-pushed on the server since the last fetch still counts as pushed, and a clone whose HEAD is
+    landed may hold other branches that are not. Each commit tip of the checkout (HEAD of a worktree,
+    every local branch of a clone) that is not already an ancestor of a remote's default branch needs a
+    remote-tracking ref containing it whose server still has a branch at exactly the tracking ref's
+    commit, checked with `git ls-remote`. Otherwise (no such ref, the ref is gone or moved, or the
+    server cannot be reached) the answer is the reason a verified bundle is needed.
     """
     rc, names = scratch_report._git(str(path), "remote")
     remotes = sorted(names.split(), key=len, reverse=True) if rc == 0 else []
@@ -219,12 +220,9 @@ def _tier2_eligibility(config: DasteamConfig, row: dict[str, Any], min_age_s: fl
             return None, str(row.get("reason") or f"{where}: stash or foreign worktrees"), []
         if not checkout.get("head") or (checkout.get("unpushed") or 0) < 0:
             return None, f"{where}: commit preservation is unknown", []
-        problem = None
-        if checkout.get("landed") != "ancestor":
-            if checkout.get("unpushed") == 0:
-                problem = _remote_problem(path_for_checkout(config.scratch_root, tree, checkout), checkout)
-            else:
-                problem = "unmerged commits are not preserved by a remote"
+        # Every commit tip of the checkout (all local branches of a clone, not only its HEAD) must be
+        # landed on a remote default branch or confirmed on a server; anything else needs a bundle.
+        problem = _remote_problem(path_for_checkout(config.scratch_root, tree, checkout), checkout)
         if problem is not None:
             problems.append(f"{where}: {problem}")
             archives.append(_archive_spec(config, tree, checkout) if config.scratch_archive is not None

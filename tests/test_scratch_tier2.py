@@ -216,6 +216,47 @@ class TestScratchTier2(unittest.TestCase):
         self.assertIn("gone from the server", result["reason"])
         self.assertTrue(path.exists())
 
+    def landed_clone_with_side_branch(self, tree: str) -> tuple[Path, str]:
+        path = self.clone(tree)  # HEAD (main) is landed; the side branch is on no remote
+        _git(path, "checkout", "-q", "-b", "side")
+        head = self.commit(path, "side")
+        _git(path, "checkout", "-q", "main")
+        return path, head
+
+    def test_landed_clone_head_with_unpushed_side_branch_is_never_removed_bare(self) -> None:
+        path, _side = self.landed_clone_with_side_branch("Priam-side")
+        blocked = self.plan()
+        self.assertEqual(blocked["items"], [])
+        self.assertIn("not confirmed on a server", blocked["excluded"][0]["reason"])
+        self.assertIn("archive", blocked["excluded"][0]["reason"])
+        self.assertTrue(path.exists())
+
+    def test_bundle_of_a_clone_holds_every_branch_not_only_head(self) -> None:
+        path, side = self.landed_clone_with_side_branch("Priam-side-bundle")
+        _git(path, "checkout", "-q", "-b", "second")
+        second = self.commit(path, "second")
+        _git(path, "checkout", "-q", "main")
+        self.configure(archive=True)
+        plan = self.plan()
+        [item] = plan["items"]
+        self.assertEqual(item["rule"], "verified-bundle")
+        [result] = self.apply(plan)
+        self.assertEqual(result["status"], "removed", result)
+        self.assertFalse(path.exists())
+        restored = self.base / "restored-all"
+        _git(self.base, "clone", "-q", item["archives"][0]["bundle"], str(restored))
+        self.assertEqual(_git(restored, "rev-parse", "refs/remotes/origin/side"), side)
+        self.assertEqual(_git(restored, "rev-parse", "refs/remotes/origin/second"), second)
+
+    def test_clone_with_a_stash_is_never_removed(self) -> None:
+        path = self.clone("Priam-stash")
+        _write(path / "README", "changed\n")
+        _git(path, "stash", "-q")
+        self.configure(archive=True)
+        plan = self.plan()
+        self.assertEqual(plan["items"], [])
+        self.assertTrue(path.exists())
+
     def test_clone_branches_are_each_checked_on_the_server(self) -> None:
         path = self.clone("Priam-clone")
         _git(path, "checkout", "-q", "-b", "side")

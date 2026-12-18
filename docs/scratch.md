@@ -164,15 +164,17 @@ directory. Branches are never deleted: a worktree's branch lives in its common g
 owner's own repository outside the scratch root, where it is tracked and where it keeps the commits,
 so apply removes the worktree, prunes its entry and leaves the branch ref.
 
-A removal that rests on a remote (commits that are not landed on a remote default branch and count as
-pushed because a remote-tracking ref holds them) does not trust the local remote-tracking refs, which
-go stale. At plan and again at apply, `git ls-remote` asks the server whether it still has a branch
-at exactly the commit of a tracking ref that contains each commit tip (HEAD of a worktree, every
-branch of a clone). If the server's branch is gone or has moved, or the server cannot be reached
-within `REMOTE_TIMEOUT_S` (no prompts, no terminal), the commit is treated as preserved nowhere and
-needs a verified bundle.
+Preservation is decided per commit tip, never from HEAD alone. Every tip of a checkout (HEAD of a
+worktree, **every local branch** of a clone) must be an ancestor of a remote default branch, or be
+confirmed on a server. A clone whose HEAD is landed but which holds one unpushed side branch is
+therefore not preserved: it needs a bundle of all its branches, or it stays excluded. A stash in a
+clone excludes it (a bundle cannot hold it). The remote-tracking refs are not trusted for the
+confirmation, because they go stale: at plan and again at apply, `git ls-remote` asks the server
+whether it still has a branch at exactly the commit of a tracking ref that contains the tip. If the
+server's branch is gone or has moved, or the server cannot be reached within `REMOTE_TIMEOUT_S` (no
+prompts, no terminal), the commit is treated as preserved nowhere and needs a verified bundle.
 
-For an unpreserved checkout, apply creates a self-contained bundle of all local branches (or the
+For an unpreserved checkout, apply creates a self-contained bundle of all local branches of a clone (or the
 worktree's head), clones it independently, runs `git bundle verify`, checks every expected ref and
 restored object, and records the bundle hash and successful restore in `restore.json`. A corrupt or
 mismatched existing bundle blocks removal. Reapplying the same plan can reuse a valid archive; an
