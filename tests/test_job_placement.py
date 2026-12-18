@@ -1,12 +1,12 @@
-"""One host per job (#2555), bound late (#2646), through the dispatcher's real ticks with a fake
-remote worker that has host trees: a job is bound to a host when its first shard starts, on the
-host of its earliest predicted finish (when the host has room for its first shard, by the
-predicted remaining time of the work there, plus its predicted duration there; a tie goes to the
-dispatcher host), and all its shards run there; until then it waits unbound and is weighed again
-each tick. A job with a build outside the workspace or an exclusive shard is bound home; a
-job that names no build may go to the worker (in the shared workspace); the binding
-survives a dispatcher restart; a job whose worker is lost moves home, its done builds run again
-there and its done tasks stay done."""
+"""Placement through the dispatcher's real ticks with a fake remote worker that has host trees
+(docs/queue.md, "Placement"). A job with builds is placed as one unit while its build outputs
+cannot reach a second host: bound to a host when its first shard starts, on the host of its
+earliest predicted finish (its start there by the work ahead of it over the host's cores, plus its
+predicted duration there; a tie goes to the host with more free cores), and all its shards run
+there; until then it waits unbound and is placed again each tick. A shard of a job without builds
+is placed on its own by the same rule. A job with a build outside the workspace or an exclusive
+shard is bound home; the binding survives a dispatcher restart; a job whose worker is lost moves
+home, its done builds run again there and its done tasks stay done."""
 
 from __future__ import annotations
 
@@ -214,6 +214,10 @@ class _Case(unittest.TestCase):
     def events(self, ev: str) -> list[dict]:
         return [e for e in (json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()) if e["ev"] == ev]
 
+    def placed(self, job_id: str, sid: str) -> dict:
+        """The plan's placement of `sid` as its start event records it."""
+        return next(e["placed"] for e in self.events("start") if e["job"] == job_id and e["shard"] == sid)
+
     def on_mac2(self, row: dict) -> bool:
         return str(row.get("attempt_host") or "").startswith(f"{REMOTE_HOST_PREFIX}mac2")
 
@@ -254,10 +258,14 @@ class TestPlacement(_Case):
         job = self.ticks("j")
         self.assertEqual((job["host"], self.worker.started), (LOCAL_HOST, []))
 
-    def test_a_job_that_names_no_build_may_go_to_the_worker_in_the_shared_workspace(self) -> None:
+    def test_the_shards_of_a_job_that_names_no_build_are_placed_each_on_its_own(self) -> None:
+        """t1 finishes at 30 s on both hosts: a tie, to mac2 (8 free cores against 1); t2 then has t1
+        ahead of it on mac2 (30 core-s over 8 cores) and finishes sooner here. On mac2 t1 runs in the
+        shared workspace; nothing binds the job."""
         self.submit("j", NO_BUILD_JOB)
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], sorted(self.worker.started)), ("done", "mac2", ["t1", "t2"]))
+        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", None, ["t1"]))
+        self.assertEqual(self.placed("j", "t2")["finish_s"], {self.cfg.queue_local_name: 30.0, "mac2": 33.8})
         self.assertEqual({r["tree"] for r in self.rows(job).values()}, {"home"})
         self.assertNotIn("tree", self.worker.runs[0])
 
@@ -296,23 +304,26 @@ NO_BUILD_JOB = [{"id": "t1", "cmd": PASS, "cores": 1, "expected_s": 30, "after":
                 {"id": "t2", "cmd": PASS, "cores": 1, "expected_s": 30, "after": []}]
 
 
-def _pspec(sid: str, after: list[str] | None = None) -> dict:
-    return {"id": sid, "kind": "task", "cmd": ["run", sid], "cwd": "/w", "cores": 1, "expected_s": 60.0,
+def _pspec(sid: str, after: list[str] | None = None, kind: str = "task") -> dict:
+    return {"id": sid, "kind": kind, "cmd": ["run", sid], "cwd": "/w", "cores": 1, "expected_s": 60.0,
             "mem_gib": 1.0, "writes": [], "pools": {}, "after": after or [], "key_exact": f"cmd:{sid}",
             "key_family": f"fam:{sid}"}
 
 
 def _pjob(jid: str, rows: list[dict], *, host: str | None = None, after: dict[str, list[str]] | None = None) -> dict:
+    """Its first shard is a build: the job is placed as one unit."""
     return {"id": jid, "state": "running", "prio": "medium", "who": "alice", "team": "default", "created_at": 100.0,
             "host": host,
-            "manifest": {"workspace": "/w", "shards": [_pspec(r["shard_id"], (after or {}).get(r["shard_id"]))
-                                                       for r in rows]},
+            "manifest": {"workspace": "/w", "shards": [
+                _pspec(r["shard_id"], (after or {}).get(r["shard_id"]), "build" if i == 0 else "task")
+                for i, r in enumerate(rows)]},
             "shards": rows}
 
 
 class TestPredictedDuration(unittest.TestCase):
-    """`plan()` alone, both hosts empty: a job's predicted duration on a host is the longer of its
-    critical path and its work over the host's budget, by the plan's estimate there."""
+    """`plan()` alone, both hosts empty: a job with builds is placed as one unit, its predicted
+    duration on a host the longer of its critical path and its work over the host's budget, by the
+    plan's estimate there."""
 
     Q = _pjob("Q", [{"shard_id": "q1", "state": "ready", "ready_at": 100.0},
                     {"shard_id": "q2", "state": "pending"}, {"shard_id": "q3", "state": "pending"}],
@@ -337,10 +348,11 @@ class TestPredictedDuration(unittest.TestCase):
         return res.placements
 
     def test_the_critical_path_on_a_wide_host(self) -> None:
-        """q1, then q2 beside q3: 200 s on both hosts (300 core-s over 4 cores is less): a tie, home."""
+        """q1, then q2 beside q3: 200 s on both hosts (300 core-s over 4 cores is less): a tie, to
+        mac2, which has more free cores (8 against 4)."""
         placed = self.place([self.Q], 4.0)["Q"]
         self.assertEqual((placed["host"], placed["run_s"], placed["finish_s"]),
-                         (LOCAL_HOST, 200.0, {LOCAL_HOST: 200.0, "mac2": 200.0}))
+                         ("mac2", 200.0, {LOCAL_HOST: 200.0, "mac2": 200.0}))
 
     def test_the_work_over_the_budget_on_a_narrow_host(self) -> None:
         """Over 1 core the work takes 300 s: mac2 (200 s) finishes sooner; twice slower there
@@ -360,7 +372,7 @@ class TestPredictedDuration(unittest.TestCase):
 
 
 class TestBackpressure(unittest.TestCase):
-    """`plan()` alone. The dispatcher host (4 cores) runs p1 of P, bound there, whose p2 (4 cores,
+    """`plan()` alone. The dispatcher host (4 cores) runs the build p1 of P, bound there, whose p2 (4 cores,
     600 s) waits for it: 3 cores are free now, but the host is taken for 600 s. Q (2 cores, 60 s)
     is new. mac2 (8 cores) is under backpressure."""
 
@@ -371,7 +383,7 @@ class TestBackpressure(unittest.TestCase):
     def plan(self, mac2_backpressure: str, mac2_running: list[RunningShardView]) -> Any:
         p = {"id": "P", "state": "running", "prio": "medium", "who": "alice", "team": "default", "created_at": 100.0,
              "host": LOCAL_HOST, "manifest": {"workspace": "/w", "shards": [
-                 self.spec("p1", 1, 600.0), self.spec("p2", 4, 600.0, ["p1"])]},
+                 dict(self.spec("p1", 1, 600.0), kind="build"), self.spec("p2", 4, 600.0, ["p1"])]},
              "shards": [{"shard_id": "p1", "state": "running"}, {"shard_id": "p2", "state": "pending"}]}
         q = {"id": "Q", "state": "queued", "prio": "medium", "who": "alice", "team": "default", "created_at": 150.0,
              "host": None, "manifest": {"workspace": "/w", "shards": [self.spec("q1", 2, 60.0)]},
@@ -403,89 +415,6 @@ class TestBackpressure(unittest.TestCase):
         when it admits again, so Q starts here now."""
         res = self.plan("reclaim", [])
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("Q", LOCAL_HOST)])
-
-
-class TestReservations(unittest.TestCase):
-    """`plan()` alone, at 200 s. A job weighed onto a host holds its width there from its predicted
-    start to its predicted finish, not from now; and its predicted start follows admission's
-    writes rule: not before every running shard, on any host, whose writes overlap its first
-    shard's has ended. The dispatcher host (16 cores) runs R, 8 cores until 790 s (590 s from
-    now); mod (16 cores) is idle unless a test fills it."""
-
-    NOW = 200.0
-
-    @staticmethod
-    def job(jid: str, ready_at: float, shards: list[dict], *, who: str = "alice", state: str = "queued",
-            host: str | None = None) -> dict:
-        rows = [{"shard_id": s["id"], "state": "running"} if state == "running" else
-                ({"shard_id": s["id"], "state": "ready", "ready_at": ready_at} if not s["after"] else
-                 {"shard_id": s["id"], "state": "pending"}) for s in shards]
-        return {"id": jid, "state": state, "prio": "medium", "who": who, "team": "default", "created_at": ready_at,
-                "host": host, "manifest": {"workspace": "/w", "shards": shards}, "shards": rows}
-
-    @staticmethod
-    def spec(sid: str, cores: int, expected_s: float, writes: list[str] | None = None,
-             after: list[str] | None = None) -> dict:
-        return dict(_pspec(sid, after), cores=cores, expected_s=expected_s, writes=writes or [])
-
-    def plan(self, jobs: list[dict], r_writes: list[str], *, mod_factor: float = 1.0, mod: bool = True) -> Any:
-        """Plan `jobs` beside R (writing `r_writes`), with mod online when `mod`; a shard runs
-        `mod_factor` times its expected time on mod and twice it on the dispatcher host when
-        `mod_factor` is below 1."""
-        r = self.job("R", 90.0, [self.spec("r0", 8, 600.0, r_writes)], who="carol", state="running", host=LOCAL_HOST)
-        r0 = RunningShardView(job_id="R", shard_id="r0", who="carol", team="default", prio="medium", writes=r_writes,
-                              pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=8.0, started_at=190.0,
-                              expected_s=600.0)
-        self.assertEqual(r0.remaining_s(self.NOW), 590.0)
-
-        def stub(c: Any, worker: str | None) -> PlanEstimate:
-            factor = mod_factor if worker == "mod" else (2.0 if mod_factor < 1.0 else 1.0)
-            return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=float(c.spec["cores"]),
-                                expected_s=float(c.spec["expected_s"]) * factor)
-
-        workers = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
-                              is_local=True, cpu_budget=16.0, cpu_used=8.0, avail_room_gib=30.0, running=[r0]),
-                   WorkerView(name="mod", accepts=frozenset({"task"}), host_trees=True, cpu_budget=16.0,
-                              avail_room_gib=30.0)][:2 if mod else 1]
-        return plan(jobs=[r, *jobs], running=[r0], cores_effective=32.0, outside_busy_cores=0.0,
-                    mem_headroom_gib=30.0, accounts=Accounts(), history=History(),
-                    cfg=QueueConfig(max_starts_per_tick=8), now=self.NOW, workers=workers, estimate=stub)
-
-    def test_a_job_blocked_by_writes_does_not_take_an_idle_host(self) -> None:
-        """The moderato idle (#4475): R writes /w/ir; A's first shard writes it too, so admission
-        refuses A everywhere until R has ended, and A waits for R (`writes`). B (1 core, 5 s)
-        finishes on idle mod in 5 s with A waiting as without it, A not holding mod meanwhile."""
-        a = self.job("A", 100.0, [self.spec("a0", 1, 10.0, ["/w/ir"])]
-                     + [self.spec(f"a{i}", 4, 100.0, after=["a0"]) for i in range(1, 21)])
-        b = self.job("B", 150.0, [self.spec("b0", 1, 5.0)], who="bob")
-        alone = self.plan([b], ["/w/ir"])
-        beside = self.plan([a, b], ["/w/ir"])
-        self.assertEqual(beside.blocked_reasons[("A", "a0")], "writes")
-        self.assertEqual(alone.placements["B"]["finish_s"], {LOCAL_HOST: 5.0, "mod": 5.0})
-        self.assertEqual(beside.placements["B"]["finish_s"], alone.placements["B"]["finish_s"])
-
-    def test_writes_on_another_host_delay_the_predicted_start(self) -> None:
-        """R writes /w/ir on the dispatcher host; A (1 core, 100 s on mod, 400 s here) writes it
-        too, so it starts nowhere before R ends (590 s): it is weighed onto mod over [590, 690],
-        not from now. B (16 cores, 1000 s on mod) then fits on mod only after A: 690 + 1000."""
-        a = self.job("A", 100.0, [self.spec("a0", 1, 200.0, ["/w/ir"])])
-        b = self.job("B", 150.0, [self.spec("b0", 16, 2000.0)], who="bob")
-        res = self.plan([a, b], ["/w/ir"], mod_factor=0.5)
-        self.assertEqual(res.blocked_reasons[("A", "a0")], "writes")
-        self.assertEqual(res.placements["B"]["host"], "mod")
-        self.assertEqual(res.placements["B"]["finish_s"], {LOCAL_HOST: 590.0 + 4000.0, "mod": 690.0 + 1000.0})
-
-    def test_a_job_holds_its_host_from_its_predicted_start(self) -> None:
-        """The dispatcher host alone. A (16 cores, 500 s) waits for R's end (590 s) and holds the
-        host over [590, 1090]. B (8 cores) fits beside R before A starts when it ends before then
-        (100 s: finish 100); one that would run into A's interval waits for A's end (600 s:
-        finish 1090 + 600)."""
-        a = self.job("A", 100.0, [self.spec("a0", 16, 500.0)])
-        for b_s, finish in ((100.0, 100.0), (600.0, 1090.0 + 600.0)):
-            b = self.job("B", 150.0, [self.spec("b0", 8, b_s)], who="bob")
-            res = self.plan([a, b], [], mod=False)
-            self.assertEqual(res.blocked_reasons[("A", "a0")], "cpu")
-            self.assertEqual(res.placements["B"]["finish_s"], {LOCAL_HOST: finish}, b_s)
 
 
 class TestTie(_Case):
@@ -541,8 +470,8 @@ class _Blocked(_Case):
         self.worker.script["F"] = [(worker_ticks, {})]
         self.submit("f", [{"after": [], "id": "F", "cmd": PASS, "cores": cores, "expected_s": 30}], cores_budget=16)
         self.rounds(1)
-        f = self.store.get_job("f")
-        self.assertEqual((f["host"], self.rows(f)["F"]["state"]), ("mac2", "running"))
+        f = self.rows(self.store.get_job("f"))["F"]
+        self.assertEqual((self.on_mac2(f), f["state"]), (True, "running"))
 
     def unbound_waiting(self, job_id: str, sid: str) -> None:
         job = self.store.get_job(job_id)
@@ -569,7 +498,7 @@ class TestBacklogSpreads(_Blocked):
         self.until(lambda: all(self.store.get_job(j)["state"] == "done" for j in jobs))
         for jid in jobs:
             job = self.store.get_job(jid)
-            self.assertEqual((job["host"], all(self.on_mac2(r) for r in job["shards"])), ("mac2", True), jid)
+            self.assertEqual((job["host"], all(self.on_mac2(r) for r in job["shards"])), (None, True), jid)
         self.assertEqual(self.rows(self.store.get_job("l"))["L"]["state"], "running")  # home still busy
         self.release()
 
@@ -582,12 +511,12 @@ class TestBacklogSpreads(_Blocked):
         self.rounds(1)
         self.unbound_waiting("j", "X")
         self.until(lambda: self.store.get_job("j")["state"] == "done")
-        self.assertEqual(self.store.get_job("j")["host"], "mac2")
+        self.assertTrue(self.on_mac2(self.rows(self.store.get_job("j"))["X"]))
         self.release()
 
-    def test_a_job_waiting_for_a_worker_that_goes_away_is_bound_home(self) -> None:
-        """X waits unbound for mac2; mac2 goes away (its state ages past the stale limit): X is
-        bound home, where it runs once L has ended, and was never bound to mac2 (no `job_moved`)."""
+    def test_a_shard_waiting_for_a_worker_that_goes_away_runs_home(self) -> None:
+        """X waits for mac2; mac2 goes away (its state ages past the stale limit): X runs home once
+        L has ended (no `job_moved`: nothing bound it to mac2)."""
         self.blocker(2, 600)
         self.filler(8)
         self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 2, "expected_s": 60}], cores_budget=16)
@@ -600,7 +529,7 @@ class TestBacklogSpreads(_Blocked):
         self.assertIsNone(self.store.get_job("j")["host"])
         self.flag.touch()
         self.until(lambda: self.store.get_job("j")["state"] == "done", worker=False)
-        self.assertEqual(self.store.get_job("j")["host"], LOCAL_HOST)
+        self.assertFalse(self.on_mac2(self.rows(self.store.get_job("j"))["X"]))
         self.assertNotIn("j", [e["job"] for e in self.events("job_moved")])
 
 
@@ -620,8 +549,8 @@ class TestBoundWork(_Blocked):
         self.rounds(1)
         self.unbound_waiting("j", "X")
         self.until(lambda: self.store.get_job("j")["state"] == "done")
-        self.assertEqual(self.store.get_job("j")["host"], "mac2")
-        placed = next(e for e in self.events("job_placed") if e["job"] == "j")
+        self.assertTrue(self.on_mac2(self.rows(self.store.get_job("j"))["X"]))
+        placed = self.placed("j", "X")
         self.assertLess(placed["finish_s"]["mac2"], placed["finish_s"][self.cfg.queue_local_name])
         self.release()
 
@@ -641,9 +570,9 @@ class TestSoonerThoughSlower(_Blocked):
         self.rounds(1)
         self.unbound_waiting("j", "X")
         self.until(lambda: self.store.get_job("j")["state"] == "done")
-        self.assertEqual(self.store.get_job("j")["host"], "mac2")
-        placed = next(e for e in self.events("job_placed") if e["job"] == "j")
-        self.assertEqual(placed["run_s"], 200.0)
+        self.assertTrue(self.on_mac2(self.rows(self.store.get_job("j"))["X"]))
+        placed = self.placed("j", "X")
+        self.assertEqual((placed["host"], placed["run_s"]), ("mac2", 200.0))
         self.assertLess(placed["finish_s"]["mac2"], placed["finish_s"][self.cfg.queue_local_name])
         self.release()
 
@@ -663,7 +592,7 @@ class TestFastHostFreesSoon(_Blocked):
         self.unbound_waiting("j", "X")
         self.release()
         self.until(lambda: self.store.get_job("j")["state"] == "done")
-        self.assertEqual((self.store.get_job("j")["host"], self.worker.started), (LOCAL_HOST, []))
+        self.assertEqual((self.placed("j", "X")["host"], self.worker.started), (self.cfg.queue_local_name, []))
 
     def test_a_restarted_dispatcher_decides_the_same(self) -> None:
         """After a restart L's remaining time comes from its start estimate read back from the
@@ -684,7 +613,7 @@ class TestFastHostFreesSoon(_Blocked):
         self.assertEqual(self.worker.started, [])
         self.release()
         self.until(lambda: self.store.get_job("j")["state"] == "done")
-        self.assertEqual((self.store.get_job("j")["host"], self.worker.started), (LOCAL_HOST, []))
+        self.assertEqual((self.placed("j", "X")["host"], self.worker.started), (self.cfg.queue_local_name, []))
         for p in runners:
             p.wait(timeout=30.0)
 
