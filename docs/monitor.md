@@ -26,7 +26,7 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 | `managed_session_exited` | a managed team member's CLI exited (its pane shows the status) while the member has not retired | its team's managers |
 | `stop_hook_giveup` | the Stop hook held a turn end three times for the same unread mail | the member's managers |
 | `scratch_orphans` | trees of an ended owner are left for 30 min | who answers for them |
-| `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's team's managers |
+| `shard_stalled` | a running shard used no CPU for 5 min after its ramp | the job's submitter first, then the job team's managers on escalation |
 | `dispatcher_dead` | a queue has active jobs and its dispatcher's lease is missing or older than 60 s | machine-wide |
 | `mem_kill` | a shard was killed for memory | machine-wide |
 | `queue_memory` | a queue-wide OOM or a memory-pressure eviction or preemption | configured operator and reviewer, else machine-wide |
