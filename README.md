@@ -153,7 +153,7 @@ dasteam managed restore                  # after a host or container restart
 | [docs/prediction.md](docs/prediction.md) | Learned history, memory reservation (typical peak, spread, floor, order-statistic bound), the predictor, the model and its trainer |
 | [docs/machines.md](docs/machines.md) | Remote workers, host trees, local mirrors, Lake cache pruning, deployment topologies, shared installs |
 | [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, `[web]` settings, Tailscale access, mail and owner questions |
-| [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminals in the Team section |
+| [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminal cards of the dashboard |
 | [docs/github.md](docs/github.md) | Pull request and workflow run watches, the GitHub quota |
 | [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, the `[monitor]` settings |
 | [docs/store.md](docs/store.md) | The SQLite store, its tables, the daemon bridge, artifacts and the top-level settings |

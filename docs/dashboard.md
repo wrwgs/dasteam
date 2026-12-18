@@ -20,12 +20,12 @@ The team, the queue and the machine on one live page, without waking an agent. `
 
 One thread gathers a snapshot of the store and the host every interval (1 s) and pushes it to each open page over Server-Sent Events; after the first, an event carries only the sections that changed (the machines' last-hour series change once per 30 s). The page is a single inline HTML file with no external assets. It shows:
 
-- **Team**: the roster with each member's role, CLI, model and level, state (listening, silent, down), status and free slots. Sub-agents are folded under their parent (`▸ 3 sub-agents`); a click opens them, and the page remembers which members are open.
+- **Team**: the roster with each member's role, CLI, model and level, state (listening, silent, down), status and free slots. Sub-agents are folded under their parent (`▸ 3 sub-agents`); a click opens them, and the page remembers which members are open. In a managed team a click on a member opens its terminal card ([managed.md](managed.md#terminals-on-the-web-page)).
 - **Queue**: jobs in a stable order (running first, then by effective priority, age and id), each expandable to its shards, with its host, measured CPU in cores (`8.6c`, split by host when it runs on several) and memory; a chip per host with running shards, CPU against its budget, memory and backpressure (a click or tap opens its [machine card](#the-machine-card)); CPU and swap sparklines; a memory bar split into shards, services, local servers and the rest; the model's status chip, which opens the Model card ([prediction.md](prediction.md#the-models-status)).
 - **PRs**: watched pull requests with CI marks, linking to GitHub (or Graphite) ([github.md](github.md)).
-- **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), and filters by team and text.
+- **Tasks**, **Alerts** (with **Clear**), **Messages** (expandable to full bodies and artifacts), each its full list, and filters by team and text.
 
-The sections are placed in columns by the page's width; a column's edge resizes it, a section's header (a long press on a touch screen) moves the section, and the browser keeps the arrangement per column count, with **reset layout** beside the theme button. On a phone the sections are popups. The details are in [layout.md](layout.md).
+Each of these is a card in the user's columns: a column's right edge sizes it, a card's bottom edge sizes the card, a card's header (a long press on a touch screen) moves it, **+ Column** adds a column, and the browser keeps the arrangement, with **reset layout** beside the theme button. When the cards do not fit, the page scrolls; a card's content scrolls inside it. On a phone the Team card and the terminal cards are in the page's flow and the others are popups. The details are in [layout.md](layout.md).
 
 ### The machine card
 
@@ -50,14 +50,13 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 # enabled = false           # `dasteam_ctrl up` then leaves the page out
 # listen = "127.0.0.1:8765"
 # interval = 1              # seconds between pushes (at least 0.25)
-# list_max = 20             # messages shown
 # team = "perf-sprint"      # the team a browser starts with (until it picks one)
 # theme = "system"          # light | dark | system (until a browser picks one)
 # pr_links = "graphite"     # where PR links open: github (default) | graphite, or per repository:
 # pr_links = { myrepo = "graphite" }
 # as = "Ada"                # your name for mail from the page (one no agent uses); unset: no Mail panel
-# layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # also `top`; omit a section to hide it;
-#                           # the two-column arrangement and the sections' order for other widths (layout.md)
+# layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # also `top`: the cards shown;
+#                           # omit one to hide it (its place is the user's: layout.md)
 # allowed_hosts = ["*.ts.net"]  # extra Host/Origin names the page answers (exact names or *.suffix)
 ```
 
@@ -83,7 +82,7 @@ msg ask-owner "Ship the API change this week?" --options yes,no,later --task 12
 
 The question is a message of kind `owner_question` in the asker's team; its state (`owner_questions`: waiting on the owner or on the agent, answered, withdrawn, or sent for discussion) moves in the same transaction as each message of its exchange.
 
-- The page shows the open questions in a **Questions for you** panel above the sections, with a badge counting those waiting on you and a popup when one is new or replied to.
+- The page shows the open questions in a **Questions for you** panel above the cards, with a badge counting those waiting on you and a popup when one is new or replied to.
 - **Answer** with one of its options (default yes and no) and optional text: the asker gets a `decision` mail (a sub-agent that is gone: its parent) and the question closes.
 - **Ask back** with text alone: the asker gets a `question` mail and the question waits on the agent, which answers with `msg ask-owner --reply <id> "..."`; then it waits on you again.
 - **Discuss** closes the dashboard question and sends its original asker an actionable message to present the question and options in its CLI's interactive discussion. If that session is unavailable, the message remains in its mailbox until it returns.
