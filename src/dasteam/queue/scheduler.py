@@ -2774,9 +2774,10 @@ def _host_waits_summary(
     usable: Callable[[_WorkerState, CandidateShard], bool],
 ) -> dict[str, Any]:
     """`PlanResult.host_waits`, for the log only: over the plan's ready candidates (not held, not
-    waiting for approval), each as `[count, declared cores]`: `ready` all of them, `untargeted`
-    those without a host to start on this tick (their job is not bound and was not weighed onto
-    one); and per host (`LOCAL_HOST` or a worker's name), `eligible` those it could take (bound
+    waiting for approval), each as `[count, estimated cores]`: the plan's `PlanEstimate.cores`
+    on the relevant host where it has one, else the declared cores. `ready` counts all of them,
+    `untargeted` those without a host to start on this tick (their job is not bound and was not
+    weighed onto one); and per host (`LOCAL_HOST` or a worker's name), `eligible` those it could take (bound
     to it, or not bound and allowed here whatever the load), `target` those whose job is bound or
     was weighed onto it, `started` those planned to start there, and `why` every other one by the
     reason it did not start there: why it could not run there whatever the load
@@ -2787,16 +2788,22 @@ def _host_waits_summary(
         n, sum_cores = into.get(key, (0, 0.0))
         into[key] = [n + 1, sum_cores + cores]
 
+    def planned_cores(c: CandidateShard, worker: str | None) -> float:
+        """The estimate the plan already holds on `worker`; never ask for a new one for the log."""
+        est = c.est if c.estimator is None else c._on.get(worker)
+        return est.cores if est is not None else float(c.spec.get("cores") or 0.0)
+
     started = {(c.job_id, c.shard_id): c.worker for c in res.starts}
     totals: dict[str, Any] = {"ready": [0, 0.0], "untargeted": [0, 0.0]}
     hosts: dict[str, dict[str, Any]] = {}
     for c in cands:
         key = (c.job_id, c.shard_id)
-        cores = float(c.spec.get("cores") or 0.0)
+        cores = planned_cores(c, c.worker or c.job_host)
         add(totals, "ready", cores)
         if c.job_host is None:
             add(totals, "untargeted", cores)
         for w in worker_states:
+            cores = planned_cores(c, w.name)
             entry = hosts.setdefault(w.host, {"why": {}})
             # A job weighed this tick is not bound yet: the binding pass weighed it where it may run.
             weighed = targets.get(c.job_id)

@@ -324,7 +324,7 @@ The `tick` event gives the dispatcher host's CPU at its top: `busy_cores` (the h
 
 ### Why a host takes no work
 
-A `wait` event gives a shard's reason, as the plan decided it over all hosts; it does not say why a host that stayed empty took none of the waiting shards. The `host_waits` event does, per host, over the tick's ready shards (not those held by `queue hold` or waiting for approval), each counted as `[shards, declared cores]`:
+A `wait` event gives a shard's reason, as the plan decided it over all hosts; it does not say why a host that stayed empty took none of the waiting shards. The `host_waits` event does, per host, over the tick's ready shards (not those held by `queue hold` or waiting for approval), each counted as `[shards, estimated cores]`. Cores are in the scheduler's own units: the history estimate it planned with on that host, with the declaration only where the plan has no estimate.
 
 - `ready`: all of them; `untargeted`: those without a host to start on this tick (their job is not bound and was not weighed onto a host, e.g. at the job cap).
 - `hosts.<host>` (the dispatcher host under its name): `eligible`, those it could take (its job bound to it, or not bound and allowed there whatever the load); `target`, those whose job is bound to it or was weighed onto it this tick; `started`, those the plan starts there; and `why`, every other one by the reason it did not start there.
@@ -346,7 +346,7 @@ The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree
 | `worker_publish_at` | The worker's first state write that carried it (taken just before that write) | the worker's |
 | `dispatcher_at` | The dispatcher's tick took the receipt (the event's `t` is the tick's start) | the dispatcher's |
 
-The two `worker_*` keys are absent on the dispatcher host; a receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only `worker_publish_at` and `dispatcher_at`. A difference across hosts includes their clock skew. Cost: one object of at most six numbers, at most about 200 bytes, per consuming event.
+The two `worker_*` keys are absent on the dispatcher host; a receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only `worker_publish_at` and `dispatcher_at`. The `times` of an attempt come from different hosts' clocks: compare only differences taken on one host, or state the skew. Cost: one object of at most six numbers, at most about 200 bytes, per consuming event.
 
 ## Queue settings
 

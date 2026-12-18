@@ -65,10 +65,11 @@ def _running(jid: str, worker: str, *, cores: float = 2.0, mem_gib: float = 1.0,
                             started_at=NOW - 10.0, expected_s=10.0 + ends_in_s, worker=worker)
 
 
-def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], cfg: QueueConfig | None = None) -> PlanResult:
+def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], cfg: QueueConfig | None = None,
+          history: History | None = None) -> PlanResult:
     return plan(jobs=jobs, running=[r for w in workers for r in w.running], cores_effective=16.0,
-                outside_busy_cores=0.0, mem_headroom_gib=24.0, accounts=Accounts(), history=History(),
-                cfg=cfg or QueueConfig(max_starts_per_tick=8), now=NOW, workers=workers)
+                outside_busy_cores=0.0, mem_headroom_gib=24.0, accounts=Accounts(),
+                history=history or History(), cfg=cfg or QueueConfig(max_starts_per_tick=8), now=NOW, workers=workers)
 
 
 def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueConfig]:
@@ -175,6 +176,16 @@ class TestHostWaitsSummary(unittest.TestCase):
         self.assertEqual(hw["hosts"]["mac2"], {
             "eligible": [1, 1.0], "target": [1, 1.0], "started": [1, 1.0],
             "why": {"bound-to-other-host": [1, 8.0], "home-only": [1, 2.0], "needs:torch": [1, 2.0]}})
+
+    def test_counts_the_history_estimate_instead_of_the_declaration(self) -> None:
+        spec = _spec("s", cores=8)
+        history = History([{"key_exact": "cmd:s", "key_family": "fam:s", "anon_gib": 1.0,
+                            "mean_gib": None, "mean_cores": 2.0, "wall_s": 30.0,
+                            "exit_code": 0, "recorded_at": 0.0}])
+        res = _plan([_job("j", [spec])], [_view(LOCAL_WORKER_NAME)], history=history)
+        self.assertEqual(res.host_waits["ready"], [1, 2.0])
+        self.assertEqual(res.host_waits["hosts"][LOCAL_HOST], {
+            "eligible": [1, 2.0], "target": [1, 2.0], "started": [1, 2.0], "why": {}})
 
     def test_a_job_not_weighed_has_no_target(self) -> None:
         # At the job cap nothing new is weighed: the waiting job has no host to start on.
