@@ -84,7 +84,7 @@ section.none { display: none; }
 .colgrip:hover, .colgrip.on { background: color-mix(in srgb, var(--accent) 35%, transparent); }
 .colgrip[hidden] { display: none; }
 main section > h2 { cursor: grab; }
-main section.dragsrc { opacity: .45; }
+main section.dragsrc, main .mcol > li.dragsrc { opacity: .45; }
 body.layoutdrag, body.layoutdrag * { cursor: grabbing !important; user-select: none; -webkit-user-select: none; }
 #layoutline { position: fixed; z-index: 5; height: 4px; border-radius: 2px; background: var(--accent); pointer-events: none; }
 #layoutline[hidden] { display: none; }
@@ -182,6 +182,8 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .kids > li::after { content: ""; position: absolute; left: 0; top: 12px; bottom: 0; border-left: 1px solid var(--branch); }
 .kids > li:last-child::after { display: none; }
 .member { padding: 2px 0 3px; }
+/* The Team section's member columns while it spans page columns (renderRoster). */
+.mcols { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); column-gap: 14px; align-items: start; }
 .member .line { display: flex; align-items: center; gap: 6px; min-height: 20px; }
 .member .rolename { font-size: 11px; color: var(--faint); }
 .member .cli { font-family: var(--mono); font-size: 11px; color: var(--faint); }
@@ -844,7 +846,7 @@ const HIST = 180;
 let LIST_MAX = 20;  // messages shown, after filtering: [web] list_max
 const more = n => n > 0 ? el("div", { class: "more faint", text: `+${n} more` }) : null;
 const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
-  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
+  modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set(), memberCols: {} };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -863,6 +865,8 @@ try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopi
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
 // The managed teams whose asleep members this browser shows (by topic); the others' are folded.
 try { ui.openAsleep = new Set(JSON.parse(localStorage.getItem("dasteam-roster-asleep") || "[]")); } catch (e) {}
+// The member columns this browser moved members to, by team and member key (rosterMove).
+try { ui.memberCols = JSON.parse(localStorage.getItem("dasteam-roster-cols") || "{}") || {}; } catch (e) {}
 
 // Settings from [web] in config.toml, sent with every snapshot.
 let applied = "";
@@ -899,46 +903,59 @@ function applySettings(cfg) {
 // columns' gap and its own padding (both sides).
 const LAYOUT_SECTIONS = { queue: [520, 3], team: [340, 2], messages: [340, 2], prs: [340, 1], tasks: [340, 1], alerts: [340, 1] };
 // The Team section of a managed team carries its terminals: as wide as 80 terminal columns and the
-// row's frame, the terminals' weight added to its own, and first in the first column.
-const LAYOUT_TEAM_TERMINALS = [660, 5];
+// row's frame, the terminals' weight added to its own, and first in the first column. Its span: on a
+// page with room, it spans that many columns, one column of members each (renderRoster).
+const LAYOUT_TEAM_TERMINALS = [660, 5, 2];
 const LAYOUT_FILE_MIN = 480, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The width columns of these sections need: each column its widest section's minimum (an empty one none), and the gaps.
 function layoutNeed(cols) {
   return cols.reduce((w, c) => w + Math.max(0, ...c.map(s => s.min)), 0) + (cols.length - 1) * LAYOUT_GAP + LAYOUT_PAD;
 }
 const layoutWeight = c => c.reduce((w, s) => w + s.weight, 0);
-// Columns fit a width when none is empty and their minimums fit.
-function layoutFits(width, cols) { return cols.every(c => c.length) && layoutNeed(cols) <= width; }
+// The page columns a section spans, and a column: its widest section's. The column count `n` counts them.
+const layoutSpan = s => s.span || 1;
+const layoutColSpan = c => Math.max(1, ...c.map(layoutSpan));
+const layoutCount = cols => cols.reduce((n, c) => n + layoutColSpan(c), 0);
+// Columns fit a width when none is empty, a section that spans has its column to itself, and their
+// minimums fit.
+function layoutFits(width, cols) {
+  return cols.every(c => c.length && (c.length === 1 || layoutColSpan(c) === 1)) && layoutNeed(cols) <= width;
+}
 // A section into the column with the least weight that stays wide enough for it (the leftmost of
-// equals); when none does, into the lightest, and the columns will not fit.
+// equals), never a spanning section's; when none does, into the lightest, and the columns will not fit.
 function layoutPlace(width, cols, s) {
   let pick = -1;
+  const open = cols.map(c => layoutColSpan(c) === 1);
   cols.forEach((c, i) => {
-    const wide = layoutNeed(cols.map((d, j) => j === i ? [...d, s] : d)) <= width;
+    const wide = open[i] && layoutNeed(cols.map((d, j) => j === i ? [...d, s] : d)) <= width;
     if (wide && (pick < 0 || layoutWeight(c) < layoutWeight(cols[pick]))) pick = i;
   });
   if (pick < 0) pick = cols.reduce((p, c, i) => layoutWeight(c) < layoutWeight(cols[p]) ? i : p, 0);
   cols[pick].push(s);
 }
-// The arrangement for `n` columns ({ cols: sections by column, fr: fractions or null }): the saved
-// one, else the automatic one. Saved: the sections not shown are left out, and those it lacks are
-// added as in the automatic one; one that leaves a column empty is not used. Automatic: a section
-// marked `first` (Team with terminals) first in the first column, then the others in the configured
-// order (`sections`), by `layoutPlace`.
+// The arrangement for `n` columns ({ cols: sections by column, fr: fractions or null }), or null when
+// the sections' spans leave no column for `n`: the saved one, else the automatic one. A spanning
+// section counts its span in `n`, so its column stands for that many. Saved: the sections not shown
+// are left out, and those it lacks are added as in the automatic one; one that leaves a column empty,
+// or whose columns do not count `n`, is not used. Automatic: a section marked `first` (Team with
+// terminals) first in the first column, then the others in the configured order (`sections`), by
+// `layoutPlace`.
 function layoutArrange(n, width, sections, saved) {
+  const m = n - sections.reduce((a, s) => a + layoutSpan(s) - 1, 0);
+  if (m < 1) return null;
   const by = new Map(sections.map(s => [s.name, s])), seen = new Set();
-  const used = Boolean(saved && Array.isArray(saved.cols) && saved.cols.length === n);
+  const used = Boolean(saved && Array.isArray(saved.cols) && saved.cols.length === m);
   let cols, fr = null;
   if (used) {
     cols = saved.cols.map(names => (Array.isArray(names) ? names : [])
       .filter(name => by.has(name) && !seen.has(name) && seen.add(name)).map(name => by.get(name)));
     fr = saved.fr || null;
-  } else cols = Array.from({ length: n }, () => []);
+  } else cols = Array.from({ length: m }, () => []);
   for (const s of sections) {
     if (seen.has(s.name)) continue;
     if (s.first) cols[0].unshift(s); else layoutPlace(width, cols, s);
   }
-  if (used && !cols.every(c => c.length)) return layoutArrange(n, width, sections, null);
+  if (used && (!cols.every(c => c.length) || layoutCount(cols) !== n)) return layoutArrange(n, width, sections, null);
   return { cols, fr };
 }
 // The columns' widths in px. Automatic: each its minimum, and the rest of the width by weight.
@@ -966,21 +983,28 @@ function layoutWidths(width, cols, fr) {
 // while open, as `file` with its width); `saved` the arrangements by column count. `n` is the
 // largest count whose arrangement fits in the page less the file panel, which is the last column
 // (one column narrower than its minimum when nothing fits: the terminal stays beside the panel).
+// A section with a span (Team with terminals) spans when some count fits with it spanning, its
+// minimum then that many of its own and the gaps between them, and the others in the remaining
+// columns; else no section spans. So it spans from a width on, whatever the count. The plan's
+// sections (`secs`) are those it was made with.
 function layoutPlan(width, sections, saved) {
   const file = sections.find(s => s.name === "file"), shown = sections.filter(s => s.name !== "file");
+  const spanned = shown.map(s => layoutSpan(s) > 1 ? { ...s, min: layoutSpan(s) * s.min + (layoutSpan(s) - 1) * LAYOUT_GAP } : s);
+  const variants = shown.some(s => layoutSpan(s) > 1) ? [spanned, shown.map(s => ({ ...s, span: 1 }))] : [shown];
   const best = w => {
-    for (let n = Math.max(1, shown.length); n >= 1; n--) {
-      const a = layoutArrange(n, w, shown, saved[n]);
-      if (layoutFits(w, a.cols)) return { n, w, a };
-    }
+    for (const v of variants)
+      for (let n = Math.max(1, v.reduce((a, s) => a + layoutSpan(s), 0)); n >= 1; n--) {
+        const a = layoutArrange(n, w, v, saved[n]);
+        if (a && layoutFits(w, a.cols)) return { n, w, a, v };
+      }
     return null;
   };
-  const w = file ? width - file.min : width;
-  const found = best(w) || { n: 1, w, a: layoutArrange(1, w, shown, saved[1]) };
+  const w = file ? width - file.min : width, last = variants[variants.length - 1];
+  const found = best(w) || { n: 1, w, a: layoutArrange(1, w, last, saved[1]), v: last };
   const widths = layoutWidths(found.w, found.a.cols, found.a.fr);
-  return { n: found.n, width: found.w, fr: found.a.fr, file: file ? "column" : null,
+  return { n: found.n, width: found.w, fr: found.a.fr, file: file ? "column" : null, secs: found.v,
            cols: found.a.cols.map((c, i) => ({ names: c.map(s => s.name), min: Math.max(0, ...c.map(s => s.min)),
-                                               weight: layoutWeight(c), width: widths[i] })) };
+                                               weight: layoutWeight(c), width: widths[i], span: layoutColSpan(c) })) };
 }
 // [web] pr_links: one choice for all, or per repository (`name` or `owner/name`).
 function prHref(url) {
@@ -1826,8 +1850,9 @@ function managedEntry(c, r, fold, kids) {
   return c.box;
 }
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
-// member's item at the top level, by key.
-const rosterView = { tree: null, teams: new Map(), items: new Map(), asleep: new Set() };
+// member's item at the top level, by key; the member columns (`span`, from the layout: rosterSpan),
+// and each top-level member's column in the last render (`col`, made for `colSpan` columns).
+const rosterView = { tree: null, teams: new Map(), items: new Map(), asleep: new Set(), span: 1, col: new Map(), colSpan: 1 };
 // The roster as a tree: team, its members (by role, then name), their sub-agents. When the shown
 // team is managed (`term.team`), each of its members' entries is its terminal's row, and a member
 // that is not on the roster (stopped, or never joined) has one too, after the others. A managed
@@ -1836,6 +1861,11 @@ const rosterView = { tree: null, teams: new Map(), items: new Map(), asleep: new
 // re-render keeps each team's node and each member's top-level item, and moves only those whose
 // place changed, so an open terminal keeps its node, its connection and the keyboard focus: a row
 // with its terminal open stays on the side of the fold it was on, and stays shown when folded.
+// While the Team section spans columns (rosterView.span), each team's top-level entries are in as many
+// member columns, each entry whole (its sub-agents and terminal in its row): in the column this
+// browser moved it to (ui.memberCols), else by team order, alternating. Each column folds its own
+// asleep members at its end, so falling asleep or waking moves nobody to another column. Nothing
+// depends on a height: an open terminal keeps the column it had while the columns stay.
 function renderRoster(s) {
   const team = term.team;
   const rs = s.roster.filter(r => rosterInTopic(r) && matches(r.agent, r.status, r.role, ...(r.topics || [])));
@@ -1849,7 +1879,7 @@ function renderRoster(s) {
   setText("rcount", String(rs.length));
   const box = document.getElementById("roster");
   if (!rs.length) {
-    rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear(); rosterView.asleep.clear();
+    rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear(); rosterView.asleep.clear(); rosterView.col.clear();
     return box.replaceChildren(el("div", { class: "empty", text: "nobody here" }));
   }
   const teams = new Map(), nodes = new Map();
@@ -1895,6 +1925,7 @@ function renderRoster(s) {
   const li = n => {
     const it = kept(rosterView.items, n.r.agent_key, () => ({ node: el("li", {}) }));
     setChildren(it.node, item(n));
+    Object.assign(it.node, { _key: n.r.agent_key, _idx: n.i, _asleep: asleepNow.has(n.r.agent_key) });  // for rosterDragStart
     return it.node;
   };
   // Which side of the fold a managed member's row is on: asleep or not, unless its terminal is
@@ -1907,30 +1938,74 @@ function renderRoster(s) {
     if (now) asleepNow.add(n.r.agent_key);
     return now;
   };
+  // A top-level entry's member column (of `k`): the one this browser moved it to, else by team order
+  // (`i`), alternating; an open terminal keeps the one it had while there are as many columns.
+  const k = rosterView.span || 1, colNow = new Map();
+  const column = (t, n, i) => {
+    if (k < 2) return 0;
+    const key = n.r.agent_key, c = team && !n.r.parent ? term.cards.get(key) : null;
+    if (c && c.open && rosterView.colSpan === k && rosterView.col.has(key)) return rosterView.col.get(key);
+    const want = ((ui.memberCols || {})[t] || {})[key];
+    return Number.isInteger(want) && want >= 0 ? Math.min(want, k - 1) : i % k;
+  };
   setChildren(tree, [...teams].map(([t, list]) => {
-    const tn = kept(rosterView.teams, t, () => ({ node: el("div", { class: "teamnode" }, el("div", { class: "team", text: t || "(no team)" }),
-                                                        el("ul", { class: "kids" })) }));
-    const sleepers = list.filter(asleep), awake = list.filter(n => !asleepNow.has(n.r.agent_key));
-    let fold = [];
-    if (sleepers.length) {
-      const key = "asleep:" + t, open = ui.openAsleep.has(t), words = `${sleepers.length} asleep`;
-      const b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
-        title: open ? "fold the members whose CLI does not run" : "show the members whose CLI does not run",
-        onclick: ev => { ev.stopPropagation(); toggleAsleep(t); } }, (open ? "▾ " : "▸ ") + words);
-      b._fold = key;
-      toggles.set(key, b);
-      const it = kept(rosterView.items, "\u0000" + key, () => ({ node: el("li", {}) }));
-      setChildren(it.node, [el("div", { class: "member asleepfold" }, el("div", { class: "line" }, b))]);
-      const shown = open ? sleepers : sleepers.filter(n => term.cards.get(n.r.agent_key).open);
-      fold = [it.node, ...shown.map(li)];
-    }
-    setChildren(tn.node.lastElementChild, [...awake.map(li), ...fold]);
+    const tn = kept(rosterView.teams, t, () => {
+      const label = el("div", { class: "team", text: t || "(no team)" });
+      return { node: el("div", { class: "teamnode" }, label), label, lists: [], grid: null };
+    });
+    while (tn.lists.length < k) tn.lists.push(el("ul", { class: "kids" }));
+    const cols = tn.lists.slice(0, k).map(() => ({ awake: [], sleepers: [] }));
+    list.forEach((n, i) => {
+      const j = column(t, n, i);
+      n.i = i; colNow.set(n.r.agent_key, j);
+      (asleep(n) ? cols[j].sleepers : cols[j].awake).push(n);
+    });
+    cols.forEach(({ awake, sleepers }, j) => {
+      let fold = [];
+      if (sleepers.length) {
+        const key = "asleep:" + t + (j ? "#" + j : ""), open = ui.openAsleep.has(t), words = `${sleepers.length} asleep`;
+        const b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
+          title: open ? "fold the members whose CLI does not run" : "show the members whose CLI does not run",
+          onclick: ev => { ev.stopPropagation(); toggleAsleep(t); } }, (open ? "▾ " : "▸ ") + words);
+        b._fold = key;
+        toggles.set(key, b);
+        const it = kept(rosterView.items, "\u0000" + key, () => ({ node: el("li", {}) }));
+        setChildren(it.node, [el("div", { class: "member asleepfold" }, el("div", { class: "line" }, b))]);
+        const shown = open ? sleepers : sleepers.filter(n => term.cards.get(n.r.agent_key).open);
+        fold = [it.node, ...shown.map(li)];
+      }
+      const ul = tn.lists[j];
+      Object.assign(ul, { className: k > 1 ? "kids mcol" : "kids", _team: t, _col: j });
+      setChildren(ul, [...awake.map(li), ...fold]);
+    });
+    if (k > 1) setChildren(tn.grid ||= el("div", { class: "mcols" }), tn.lists.slice(0, k));
+    setChildren(tn.node, [tn.label, k > 1 ? tn.grid : tn.lists[0]]);
     return tn.node;
   }));
   rosterView.asleep = asleepNow;
+  rosterView.col = colNow; rosterView.colSpan = k;
   for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
   setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
+}
+// The Team section's member columns, as many as the page columns it spans (applyLayout): a change
+// lays the roster out again.
+function rosterSpan(k) {
+  if (k === rosterView.span) return;
+  rosterView.span = k;
+  if (snap) { delete memo.roster; renderRoster(snap); }
+}
+// A member to another member column, kept in this browser for the managed teams there are now and
+// their members. The user moved it: an open terminal goes too.
+function rosterMove(topic, key, col) {
+  const all = ui.memberCols, mine = all[topic] = { ...(all[topic] || {}), [key]: col };
+  const managed = snap ? snap.managed || [] : [], team = managed.find(t => t.topic === topic);
+  const here = new Set([...(snap ? snap.roster : []).map(r => r.agent_key), ...(team ? team.members : []).map(m => m.name.toLowerCase())]);
+  for (const t of Object.keys(all)) if (!managed.some(m => m.topic === t)) delete all[t];
+  for (const m of Object.keys(mine)) if (!here.has(m)) delete mine[m];
+  rosterView.col.set(key, col);
+  try { localStorage.setItem("dasteam-roster-cols", JSON.stringify(all)); } catch (e) {}
+  render();
 }
 // Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
 // those of members on the roster now, so the list does not grow with members that left.
@@ -2645,13 +2720,13 @@ function layoutSave(n, arrangement) {
   layoutUpdate();
 }
 // The sections shown. Team carries the terminals while the shown team is managed (`term.team`), and
-// is then shown even when `[web] layout` leaves it out, as the terminals always are.
+// is then shown even when `[web] layout` leaves it out, as the terminals always are; it may span.
 function layoutSections() {
   const terminals = Boolean(term.team);
   const names = layoutConf.order.filter(n => layoutHas.has(n) && LAYOUT_SECTIONS[n]);
   if (terminals && !names.includes("team")) names.unshift("team");
   const out = names.map(name => name === "team" && terminals
-    ? { name, min: LAYOUT_TEAM_TERMINALS[0], weight: LAYOUT_TEAM_TERMINALS[1], first: true }
+    ? { name, min: LAYOUT_TEAM_TERMINALS[0], weight: LAYOUT_TEAM_TERMINALS[1], span: LAYOUT_TEAM_TERMINALS[2], first: true }
     : { name, min: LAYOUT_SECTIONS[name][0], weight: LAYOUT_SECTIONS[name][1] });
   if (fileView.open) out.push({ name: "file", min: Math.max(LAYOUT_FILE_MIN, fileSideWidth()), weight: 0 });
   return out;
@@ -2703,23 +2778,26 @@ function layoutColumn() {
             el("div", { class: "col" }));
 }
 function applyLayout(plan) {
-  const main = document.querySelector("main"), wraps = [...main.children];
-  const key = JSON.stringify([plan.cols.map(c => c.names), plan.file, Boolean(plan.phone)]);
+  const main = document.querySelector("main"), wraps = [...main.children], m = plan.cols.length;
+  const key = JSON.stringify([plan.cols.map(c => [c.names, c.span || 1]), plan.file, Boolean(plan.phone)]);
   if (key !== layoutState.key) {
     layoutState.key = key;
-    while (wraps.length < plan.n) { const w = layoutColumn(); main.append(w); wraps.push(w); }
+    while (wraps.length < m) { const w = layoutColumn(); main.append(w); wraps.push(w); }
     const boxes = wraps.map(w => w.lastElementChild), sec = name => document.getElementById("sec-" + name);
     const shown = new Set(plan.cols.flatMap(c => c.names)), hidden = document.getElementById("area-hidden");
     // Each section into its column (only those whose column changed), those not shown out of the columns.
     plan.cols.forEach((c, i) => { for (const name of c.names) if (sec(name).parentNode !== boxes[i]) boxes[i].append(sec(name)); });
     for (const box of boxes) for (const s of [...box.children]) if (!shown.has(s.id.slice(4))) hidden.append(s);
-    for (const w of wraps.splice(plan.n)) w.remove();
+    for (const w of wraps.splice(m)) w.remove();
     plan.cols.forEach((c, i) => layoutOrder(boxes[i], c.names.map(sec)));
-    wraps.forEach((w, i) => { w.firstElementChild.hidden = i === plan.n - 1; });
+    wraps.forEach((w, i) => { w.firstElementChild.hidden = i === m - 1; });
     document.body.classList.toggle("filecol", plan.file === "column");
   }
   document.getElementById("layoutreset").hidden = Boolean(plan.phone) || !layoutState.saved[plan.n];
   layoutState.plan = plan;
+  // The Team section's member columns: as many as the columns it spans.
+  const team = plan.cols.find(c => c.names.includes("team"));
+  rosterSpan(team ? team.span || 1 : 1);
   if (layoutState.resizing) return;  // the grip sets the widths until it is let go
   wraps.forEach((w, i) => {
     const flex = `${Math.round(plan.cols[i].width * 10) / 10} 1 0px`;
@@ -2736,7 +2814,7 @@ function layoutSaveWidths(plan, w) {
 function layoutGrip(ev) {
   const grip = ev.target.closest(".colgrip"), plan = layoutState.plan;
   const wraps = [...document.querySelector("main").children], i = wraps.indexOf(grip.parentNode);
-  if (!plan || i < 0 || i + 1 >= plan.n) return null;
+  if (!plan || i < 0 || i + 1 >= plan.cols.length) return null;
   return { grip, plan, wraps, i };
 }
 function layoutResizeStart(ev) {
@@ -2770,7 +2848,7 @@ function layoutResizeAuto(ev) {
 // or between two sections; a line shows where it lands, or why it cannot. A drop that leaves a
 // column empty, or the columns wider than the page, is refused.
 function layoutTarget(d, x, y) {
-  const plan = layoutState.plan, wraps = [...document.querySelector("main").children].slice(0, plan.n);
+  const plan = layoutState.plan, wraps = [...document.querySelector("main").children].slice(0, plan.cols.length);
   let i = wraps.findIndex(w => x <= w.getBoundingClientRect().right + LAYOUT_GAP / 2);
   if (i < 0) i = wraps.length - 1;
   const box = wraps[i].lastElementChild, others = [...box.children].filter(s => s !== d.sec);
@@ -2778,14 +2856,20 @@ function layoutTarget(d, x, y) {
   const name = d.sec.id.slice(4), cols = plan.cols.map(c => c.names.filter(x => x !== name));
   const at = before ? cols[i].indexOf(before.id.slice(4)) : cols[i].length;
   cols[i].splice(at, 0, name);
-  const by = new Map(layoutSections().map(s => [s.name, s]));
+  const by = new Map(plan.secs.map(s => [s.name, s])), secs = cols.map(c => c.map(x => by.get(x)).filter(Boolean));
+  const spanned = secs.find(c => c.length > 1 && layoutColSpan(c) > 1);
   const why = !cols.every(c => c.length) ? "a column would be empty"
-    : !layoutFits(plan.width, cols.map(c => c.map(x => by.get(x)).filter(Boolean)))
-      ? `no room: ${d.title} needs ${LAYOUT_SECTIONS[name][0]} px` : "";
+    : spanned ? `${layoutTitle(spanned.find(s => layoutSpan(s) > 1).name)} spans ${layoutColSpan(spanned)} columns alone`
+    : !layoutFits(plan.width, secs) ? `no room: ${d.title} needs ${by.get(name).min} px` : "";
   const br = box.getBoundingClientRect(), r = before ? before.getBoundingClientRect() : null;
   const last = others.length ? others[others.length - 1].getBoundingClientRect() : null;
   const top = r ? r.top - LAYOUT_GAP / 2 : last ? last.bottom + LAYOUT_GAP / 2 : br.top;
   return { cols, why, same: JSON.stringify(cols) === JSON.stringify(plan.cols.map(c => c.names)), left: br.left, width: br.width, top };
+}
+// A section's title: its header's first text.
+function layoutTitle(name) {
+  const h = document.getElementById("sec-" + name).firstElementChild;
+  return h && h.firstChild ? h.firstChild.textContent.trim() : name;
 }
 function layoutDragShow(d, x, y) {
   const t = d.target = layoutTarget(d, x, y), line = document.getElementById("layoutline");
@@ -2823,8 +2907,55 @@ function layoutDragStart(ev) {
   layoutState.drag = d;
   window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
 }
+// Moving a member to another member column of the Team section: its line drags it (on a touch screen
+// after a long press), as a section's header does; a line shows where it lands, by team order in its
+// column. Only the column is the user's (rosterMove).
+function rosterDragStart(ev) {
+  const line = ev.target.closest(".mcol > li > .member > .line"), plan = layoutState.plan;
+  if (!line || !plan || plan.phone || ev.button !== 0 || ev.target.closest("button, a, input, select, textarea, label")) return;
+  const item = line.parentNode.parentNode, from = item.parentNode, mark = document.getElementById("layoutline");
+  const touch = ev.pointerType === "touch", x0 = ev.clientX, y0 = ev.clientY;
+  const d = { id: ev.pointerId, active: false, to: null };
+  if (!touch) ev.preventDefault();  // no text selection, and the terminal keeps the keys
+  const show = x => {
+    const cols = [...from.parentNode.children], to = d.to = cols.find(u => x <= u.getBoundingClientRect().right + LAYOUT_GAP / 2) || cols[cols.length - 1];
+    const others = [...to.children].filter(c => c !== item && c._idx != null && c._asleep === item._asleep);
+    const before = others.find(c => c._idx > item._idx), br = to.getBoundingClientRect();
+    const top = before ? before.getBoundingClientRect().top - LAYOUT_GAP / 2
+      : others.length ? others[others.length - 1].getBoundingClientRect().bottom + LAYOUT_GAP / 2 : br.top;
+    mark.hidden = false; mark.classList.remove("no"); mark.firstElementChild.textContent = "";
+    Object.assign(mark.style, { left: br.left + "px", width: br.width + "px", top: (top - 2) + "px" });
+  };
+  const begin = x => { d.active = true; item.classList.add("dragsrc"); document.body.classList.add("layoutdrag"); show(x); };
+  const timer = touch ? setTimeout(() => { if (layoutState.drag === d) begin(x0); }, LONG_PRESS_MS) : null;
+  const move = e => {
+    if (e.pointerId !== d.id) return;
+    if (!d.active) {
+      if (Math.hypot(e.clientX - x0, e.clientY - y0) <= PRESS_SLOP_PX) return;
+      if (touch) return end(null);  // a scroll, not a press
+      begin(e.clientX);
+    } else show(e.clientX);
+  };
+  const end = e => {
+    if (e && e.pointerId !== d.id) return;
+    clearTimeout(timer);
+    for (const [k, f] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) window.removeEventListener(k, f);
+    layoutState.drag = null;
+    item.classList.remove("dragsrc"); document.body.classList.remove("layoutdrag"); mark.hidden = true;
+    if (!d.active) return;
+    // The click that ends a drag does not open or close the terminal.
+    const swallow = c => c.stopPropagation();
+    window.addEventListener("click", swallow, { capture: true, once: true });
+    setTimeout(() => window.removeEventListener("click", swallow, { capture: true }), 0);
+    if (e && e.type === "pointerup" && d.to && d.to !== from) rosterMove(from._team, item._key, d.to._col);
+  };
+  layoutState.drag = d;
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", end); window.addEventListener("pointercancel", end);
+}
 document.querySelector("main").addEventListener("pointerdown", ev => {
-  if (ev.target.closest(".colgrip")) layoutResizeStart(ev); else layoutDragStart(ev);
+  if (ev.target.closest(".colgrip")) layoutResizeStart(ev);
+  else if (ev.target.closest(".mcol")) rosterDragStart(ev);
+  else layoutDragStart(ev);
 });
 document.querySelector("main").addEventListener("dblclick", ev => { if (ev.target.closest(".colgrip")) layoutResizeAuto(ev); });
 // While a section is dragged on a touch screen, the finger moves it and does not scroll the page.
@@ -3258,7 +3389,7 @@ function render() {
   termSync(s);  // before the roster, whose managed members' entries are their terminal rows
   // A row's side of the asleep fold depends on whether its terminal is open (renderRoster).
   const managed = term.team && term.team.members.map(m => [m.name, m.role, m.cli, m.model, memberAsleep(m), !!term.cards.get(m.name.toLowerCase())?.open]);
-  section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
+  section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed, rosterView.span, ui.memberCols], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));

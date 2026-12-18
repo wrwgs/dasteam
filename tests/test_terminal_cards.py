@@ -53,15 +53,17 @@ const addCard = () => ({ box: new Node("add") });
 eval(pick(/^const term = .*$/m) + "\n" + pick(/^const rosterView = .*$/m) + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
         "renderRoster", "termCard", "termSync"].map(fn).join("\n")
-     + "\nglobalThis.T = { term, renderRoster, termSync };");
+     + "\nglobalThis.T = { term, renderRoster, termSync, rosterView };");
 const row = (agent, extra) => ({ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening", cli: "claude",
                                  topics: ["t"], age_s: 5, ...extra });
 const member = name => ({ name, cli: "claude", role: "developer", state_known: true, session: { running: true, activity: 1 } });
 const snap = (roster, members) => ({ token: "k", t: 10, roster, managed: [{ topic: "t", host: "h", online: true, members }] });
 const render = s => { T.termSync(s); T.renderRoster(s); };
 const items = () => ids.roster.firstElementChild.children[0].lastElementChild.children;  // the team's member items
-const names = () => items().map(li => li.children[0].tag === "div" && li.children[0].className.includes("tmember")
-  ? "T:" + li.children[0].children[0].children[0].children[0].textContent : li.children[0].children[0].children[0].textContent);
+const nameOf = li => li.children[0].tag === "div" && li.children[0].className.includes("tmember")
+  ? "T:" + li.children[0].children[0].children[0].children[0].textContent : li.children[0].children[0].children[0].textContent;
+const names = () => items().map(nameOf);
+const columns = () => items().map(ul => ul.children.map(nameOf));  // while the team has member columns
 
 """
 
@@ -172,6 +174,67 @@ assert.ok(!bob.box.className.split(" ").includes("asleep"));
 bob.open = false;
 render(snap(roster, members(running)));
 assert.deepEqual(names(), ["T:Ada", "T:Bob", "Plain", "T:Dee", "▸ 1 asleep"]);
+""", str(PAGE)], check=True)
+
+    def test_member_columns_while_the_team_spans(self) -> None:
+        subprocess.run(["node", "-e", ROSTER + r"""
+// Team spans two page columns (the layout's rosterSpan): two member columns, by team order
+// alternating; each column folds its own asleep members. Eve's CLI does not run.
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
+const asleep = name => ({ ...member(name), session: null });
+const team = (dee = member("Dee")) => [member("Ada"), member("Bob"), member("Cy"), dee, asleep("Eve")];
+const roster = [row("Ada"), row("Bob"), row("Cy"), row("Dee"), row("Bob.sub", { parent: "bob" })];
+let s = snap(roster, team());
+ui.memberCols = {};  // nothing moved in this browser
+T.rosterView.span = 2;
+render(s);
+assert.deepEqual(columns(), [["T:Ada", "T:Cy", "▸ 1 asleep"], ["T:Bob", "T:Dee"]]);
+render(s = snap(roster, team(asleep("Dee"))));
+assert.deepEqual(columns(), [["T:Ada", "T:Cy", "▸ 1 asleep"], ["T:Bob", "▸ 1 asleep"]]);
+ui.openAsleep.add("t");
+render(s);
+assert.deepEqual(columns(), [["T:Ada", "T:Cy", "▾ 1 asleep", "T:Eve"], ["T:Bob", "▾ 1 asleep", "T:Dee"]]);
+ui.openAsleep.delete("t");
+render(s = snap(roster, team()));
+
+// A member dragged to the other column stays there across refreshes and page loads (this browser).
+let current = s;
+const move = (topic, key, col) => {
+  const snap = current, rosterView = T.rosterView, render = () => T.renderRoster(current);
+  eval(fn("rosterMove") + "\nrosterMove(topic, key, col);");
+};
+move("t", "cy", 1);
+assert.deepEqual(columns(), [["T:Ada", "▸ 1 asleep"], ["T:Bob", "T:Cy", "T:Dee"]]);
+assert.deepEqual(JSON.parse(stored["dasteam-roster-cols"]), { t: { cy: 1 } });
+render(s); render(s);
+assert.deepEqual(columns(), [["T:Ada", "▸ 1 asleep"], ["T:Bob", "T:Cy", "T:Dee"]]);
+ui.memberCols = {};
+eval(pick(/^try \{ ui\.memberCols = .*$/m));
+render(s);
+assert.deepEqual(columns(), [["T:Ada", "▸ 1 asleep"], ["T:Bob", "T:Cy", "T:Dee"]]);
+
+// An open terminal does not move when another member's row grows (Bob's sub-agents unfold, Dee's
+// status gets long), nor when a new member (Abe, first in team order) shifts the alternation, which
+// the closed rows follow; closed, it takes its column.
+const ada = T.term.cards.get("ada");
+ada.open = true;
+const chain = n => { const out = []; for (; n; n = n.parentNode) out.push(n); return out; };
+const before = chain(ada.box);
+moved.length = 0;
+ui.openKids.add("bob");
+const grown = roster.map(r => r.agent === "Dee" ? { ...r, status: "x".repeat(2000) } : r);
+render(s = snap([row("Abe"), ...grown], [member("Abe"), ...team()]));
+assert.deepEqual(columns(), [["T:Abe", "T:Ada", "T:Bob", "T:Dee"], ["T:Cy", "▸ 1 asleep"]]);
+assert.deepEqual(chain(ada.box), before);
+assert.ok(!moved.some(n => before.includes(n)), "an ancestor of the open terminal moved");
+ada.open = false;
+render(s);
+assert.deepEqual(columns(), [["T:Abe", "T:Bob", "T:Dee"], ["T:Ada", "T:Cy", "▸ 1 asleep"]]);
+
+// One column again (a narrower page): as before, the fold at the end.
+T.rosterView.span = 1;
+render(s);
+assert.deepEqual(names(), ["T:Abe", "T:Ada", "T:Bob", "T:Cy", "T:Dee", "▸ 1 asleep"]);
 """, str(PAGE)], check=True)
 
     def test_the_open_asleep_folds_are_kept_in_this_browser(self) -> None:

@@ -17,7 +17,8 @@ const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
-eval(pick(/^const LAYOUT_SECTIONS = .*$/m) + "\n" + pick(/^const LAYOUT_TEAM_TERMINALS = .*$/m) + "\n" + pick(/^const LAYOUT_FILE_MIN = .*$/m) + "\n" + pick(/^const layoutWeight = .*$/m) + "\n"
+eval(["LAYOUT_SECTIONS", "LAYOUT_TEAM_TERMINALS", "LAYOUT_FILE_MIN", "layoutWeight", "layoutSpan", "layoutColSpan", "layoutCount"]
+       .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutNeed", "layoutFits", "layoutPlace", "layoutArrange", "layoutWidths", "layoutPlan"].map(fn).join("\n")
      + "\nglobalThis.L = { layoutPlan, LAYOUT_SECTIONS, LAYOUT_TEAM_TERMINALS, LAYOUT_GAP, LAYOUT_PAD };");
 const sections = (...names) => names.map(name => ({ name, min: L.LAYOUT_SECTIONS[name][0], weight: L.LAYOUT_SECTIONS[name][1] }));
@@ -30,7 +31,7 @@ const cols = p => p.cols.map(c => c.names);
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
 // The widths fill the width the plan was made for, and no column is below its minimum.
 const filled = p => {
-  near(p.cols.reduce((w, c) => w + c.width, 0) + (p.n - 1) * L.LAYOUT_GAP + L.LAYOUT_PAD, p.width);
+  near(p.cols.reduce((w, c) => w + c.width, 0) + (p.cols.length - 1) * L.LAYOUT_GAP + L.LAYOUT_PAD, p.width);
   for (const c of p.cols) assert.ok(c.width >= c.min - 1e-6, JSON.stringify(c));
 };
 """
@@ -69,6 +70,40 @@ assert.equal(L.layoutPlan(1000, OTHERS, TWO).n, 2);
 assert.deepEqual(cols(L.layoutPlan(1500, [], {})), [[]]);
 // Without [web] layout's arrangement two columns are automatic too.
 assert.deepEqual(cols(L.layoutPlan(1000, OTHERS, {})), [["team", "queue"], ["prs", "tasks", "alerts", "messages"]]);
+""")
+
+    def test_team_spans_two_columns_on_a_wide_page(self) -> None:
+        self.node(r"""
+// Team with the terminals as layoutSections gives it: with its span.
+const SPAN = [{ ...TEAM_TERMINALS, span: L.LAYOUT_TEAM_TERMINALS[2] }, ...ALL.slice(1)];
+const spans = p => p.cols.map(c => c.span);
+// Team spans once two member columns fit in what it can take beside the others, which need one
+// column: 2 * 660 + 14, then the Queue's 520, the gap and the padding. Below that, as without the span.
+let p = L.layoutPlan(1899, SPAN, TWO);
+assert.deepEqual(spans(p), [1, 1, 1]);
+assert.deepEqual(cols(p), cols(L.layoutPlan(1899, ALL, TWO)));
+p = L.layoutPlan(1900, SPAN, TWO);
+assert.deepEqual(spans(p), [2, 1]);
+assert.equal(p.n, 3);  // Team's column counts two
+assert.deepEqual(cols(p), [["team"], ["prs", "tasks", "queue", "alerts", "messages"]]);
+near(p.cols[0].width, 2 * 660 + 14);
+filled(p);
+// Wider, it keeps spanning, and the others take more columns as without it; all are placed.
+p = L.layoutPlan(2254, SPAN, TWO);
+assert.equal(p.n, 4);
+assert.deepEqual(cols(p), [["team"], ["prs", "queue"], ["tasks", "alerts", "messages"]]);
+filled(p);
+p = L.layoutPlan(5000, SPAN, TWO);
+assert.deepEqual(spans(p), [2, 1, 1, 1, 1, 1]);
+assert.deepEqual(cols(p).flat().sort(), ["alerts", "messages", "prs", "queue", "tasks", "team"]);
+// Narrow: one column as today; with [web] layout's two columns, two.
+assert.deepEqual(spans(L.layoutPlan(1000, SPAN, TWO)), [1]);
+assert.deepEqual(cols(L.layoutPlan(1300, SPAN, TWO)), TWO[2].cols);
+// A saved arrangement with Team spanning counts its two: it is the one for three columns.
+const saved = { 3: { cols: [["team"], ["queue", "prs", "tasks", "alerts", "messages"]], fr: [0.7, 0.3] } };
+p = L.layoutPlan(2200, SPAN, saved);
+assert.deepEqual(cols(p), saved[3].cols);
+near(p.cols[0].width, (2200 - 32 - 14) * 0.7);
 """)
 
     def test_saved_arrangements_and_their_repair(self) -> None:
@@ -140,6 +175,7 @@ for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages"]) secs["s
 const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.className = attrs.class; n.append(...kids); return n; };
 const document = { querySelector: () => main, getElementById: id => secs[id] || { "area-hidden": hidden, layoutreset: reset }[id],
                    body: { classList: { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); } } } };
+const spans = [], rosterSpan = k => spans.push(k);  // the Team section's member columns, from each plan applied
 eval(pick(/^const layoutState = .*$/m) + "\n" + ["layoutOrder", "layoutColumn", "applyLayout"].map(
   n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n") + "\nglobalThis.apply = applyLayout; globalThis.layoutState = layoutState;");
 const plan = (...cs) => ({ n: cs.length, file: null, fr: null, cols: cs.map(names => ({ names, min: 0, weight: 1, width: 100 })) });

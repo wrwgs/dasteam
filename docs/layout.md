@@ -25,6 +25,17 @@ For each `n`, in this order:
 
 On a wide page, this puts the Queue to the right of the terminals. On a page with room for two columns, it gives the layout of today.
 
+## The Team span
+
+On a wide page the Team section with terminals spans two adjacent columns, and its members are in two member columns, so twice as many terminals are in view.
+
+- **When.** A section may have a **span** (Team with terminals: 2). Spanning, its minimum is that many of its own and the gaps between them (2 × 660 + 14 px), and it counts as that many columns in `n`. The plan first looks for a count at which the arrangement fits with the section spanning, and with no other section in its column; only when none fits does it plan without the span, as before. So Team spans exactly when two member columns fit in what is left of the page beside the other sections in one column (with the Queue shown: from 1900 px), and keeps spanning on any wider page; the other sections fill the remaining columns as before. Width only: nothing is measured.
+- **Arrangements.** A saved arrangement for `n` is used with the span when it has one column fewer than `n` (the spanning column stands for two), without it when it has `n`. A drop that would put another section into the spanning column is refused, and the line says so.
+- **Member columns.** Inside Team, each top-level roster entry is in one member column, whole: its sub-agents, its terminal and its Start button stay in its row. By default the entries alternate in team order (the first left, the second right, ...). Dragging an entry's line to the other member column moves it there; the choice is kept per browser (`localStorage`, `dasteam-roster-cols`, by team and member) and applies whenever the team spans again.
+- **Asleep members.** Each member column folds its own asleep members at its end, under its own `▸ N asleep` toggle; the toggles open and close together, as the team's one choice ([docs/managed.md](managed.md#terminals-on-the-web-page)). A member's column does not depend on whether it is asleep, so falling asleep or waking moves nobody to the other column.
+- **Stability.** A member column is never rebalanced by height. A refresh keeps every node of the roster (keyed rendering: `setChildren`, `layoutOrder`); a member whose terminal is open keeps the member column it had, even when a new member changes the alternation, and takes its own column when its terminal closes. Only a change of the span (the page's width) or the user's drag moves an open terminal, as a section move does, keeping its node.
+- **Narrow pages.** Below the span's width, one member column as before; the phone layout is unchanged.
+
 ## The file panel
 
 The open file panel (at least 480 px) is the last column: the page narrows beside it, and the sections are laid out in the rest of the width, so a terminal stays visible and usable while a file is shown. When the rest is narrower than one column's minimum, it is one column below its minimum rather than hidden behind the panel. Its resize handle sets its width (kept per browser), and the layout follows it. On a phone it stays a bottom sheet.
@@ -48,7 +59,7 @@ The lists in order (`top`, `left`, `right`) are also the configured order of ste
 ## Implementation
 
 - **`layoutPlan(width, sections, saved)`**, a pure function in the page, returns `n`, each column's sections and width, and where the file panel goes. It takes the page's width, the shown sections with their minimum widths and weights (Team with terminals marked `first`; the open file panel with its width), and the arrangements by `n` (the saved ones, `[web] layout`'s for two columns, and the one applied, as above). A Node test drives it, as the other page tests do: the column count across widths, the automatic arrangement, saved arrangements and their repair, and the file panel's column.
-- **`applyLayout(plan)`** builds the column elements of `main` and moves sections into them. It moves only the sections whose column or position changed (within a column, the longest run already in order stays: `layoutOrder`, which the keyed roster uses for its rows too). A column's width is its `flex` grow, so the columns keep their proportions while the browser's width differs from the plan's by a scrollbar. A Node test drives it with a small DOM.
+- **`applyLayout(plan)`** builds the column elements of `main` (one per plan column; a spanning column is one element) and moves sections into them, and gives the Team section's span to the roster (`rosterSpan`). It moves only the sections whose column or position changed (within a column, the longest run already in order stays: `layoutOrder`, which the keyed roster uses for its rows too). A column's width is its `flex` grow, so the columns keep their proportions while the browser's width differs from the plan's by a scrollbar. A Node test drives it with a small DOM.
 - **Resize and drag** use pointer events, as the file panel's resize handle does, and save through one function (`layoutSave`). A long press on touch takes the job menu's `LONG_PRESS_MS` and `PRESS_SLOP_PX`; while a section is dragged, the finger does not scroll the page.
 - **Recomputation** runs from a `ResizeObserver` on the page, at most once per animation frame, and also when a section is shown or hidden.
 
@@ -60,4 +71,4 @@ Computing the plan is linear in sections times columns, and it runs once per cha
 
 - Moving sections when their height changes (owner, 12-17: width only for now).
 - Arrangements kept on the server or shared between browsers.
-- Terminals in several columns, for example one member's terminal per column on a very wide page.
+- More member columns than two, or member columns for a Team section without terminals.

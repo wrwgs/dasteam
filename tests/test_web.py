@@ -152,7 +152,7 @@ eval([fn("el"), fn("matches"), fn("age"), line("replace"), line("setText"), fn("
       fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"),
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
-      "globalThis.renderRoster = renderRoster; globalThis.section = section;"].join("\n"));
+      "globalThis.renderRoster = renderRoster; globalThis.section = section; globalThis.rosterView = rosterView;"].join("\n"));
 const load = page.match(/^try \{ ui\.openKids = .*$/m)[0];
 const rosterLine = page.match(/^  section\("roster", .*$/m)[0];
 const managedLine = page.match(/^  const managed = term\.team .*$/m)[0];  // the managed team's members: none here
