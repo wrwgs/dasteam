@@ -767,6 +767,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tbtns label { font-size: 12px; color: var(--muted); }
 .tnote { padding: 0 12px 6px; font-size: 12px; color: var(--muted); }
 .tnote.bad { color: var(--red); }
+.tcopy { position: fixed; left: -9999px; top: 0; opacity: 0; }
 .tterm { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-sizing: border-box; }
 .taddform { display: grid; grid-template-columns: max-content 1fr; gap: 6px 10px; padding: 8px 12px 10px; align-items: center; }
 .taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
@@ -2536,7 +2537,7 @@ document.getElementById("qmodal").addEventListener("click", e => { if (e.target.
 // attaches a terminal through this server (`term/<team>/<NAME>`), which relays to the bridge on the
 // team's host; closing detaches. Cards persist across snapshots (an open terminal must survive a
 // refresh); only their texts change. `team` is the managed team shown, or null.
-const term = { topic: null, team: null, cards: new Map(), add: null, xterm: null };
+const term = { topic: null, team: null, cards: new Map(), add: null, xterm: null, selected: null };
 function loadScript(src) {
   return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
 }
@@ -3116,6 +3117,45 @@ function termLinkClicks(c) {
     }, true);
   }
 }
+// Copying a terminal's selection: Cmd-C on a Mac, Ctrl-Shift-C elsewhere (Ctrl-C is the CLI's),
+// whatever has the focus. xterm.js copies only through a copy event on its own element, which a click
+// elsewhere on the page takes away; so one handler on the page takes the chord.
+const TERM_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || "");
+function termCopyChord(ev, mac) {
+  if (ev.type !== "keydown" || ev.altKey || (ev.key || "").toLowerCase() !== "c") return false;
+  return mac ? ev.metaKey && !ev.ctrlKey && !ev.shiftKey : ev.ctrlKey && ev.shiftKey && !ev.metaKey;
+}
+// The terminal card whose selection the chord copies: the one with the focus, else the one selected
+// last; none while a field has the focus or the page has a text selection of its own (the browser's
+// copy then).
+function termCopySource(cards, active, last, pageText) {
+  const selected = cards.filter(c => c.xt && c.xt.hasSelection());
+  const focused = selected.find(c => active && c.box.contains(active));
+  if (focused) return focused;
+  if (pageText || (active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName))) return null;
+  return selected.includes(last) ? last : null;
+}
+// The text onto the clipboard: the Clipboard API where the page has it (a secure context), else
+// (plain http to a LAN host) `fallback`, within the key's event; also when the API refuses.
+function termCopy(text, clipboard, fallback) {
+  if (clipboard && clipboard.writeText) { clipboard.writeText(text).catch(() => fallback(text)); return "clipboard"; }
+  fallback(text);
+  return "fallback";
+}
+function termCopyField(text) {
+  const a = document.activeElement, f = el("textarea", { class: "tcopy", "aria-hidden": "true" });
+  f.value = text; document.body.append(f); f.select();
+  try { document.execCommand("copy"); } catch (e) {}
+  f.remove();
+  if (a && a.focus) a.focus();
+}
+document.addEventListener("keydown", ev => {
+  if (!termCopyChord(ev, TERM_MAC)) return;
+  const c = termCopySource([...term.cards.values()], document.activeElement, term.selected, String(window.getSelection() || ""));
+  if (!c) return;
+  ev.preventDefault(); ev.stopPropagation();
+  termCopy(c.xt.getSelection(), window.isSecureContext ? navigator.clipboard : null, termCopyField);
+}, true);
 // A member's terminal card (docs/layout.md): its header has the member's name, the session state,
 // its last activity, Files, the lifecycle buttons and the x that closes it; the terminal fills its
 // body. Its roster entry (managedEntry) has the session state too, and Start while it is asleep.
@@ -3180,6 +3220,7 @@ async function termAttach(c) {
   c.fit = new FitAddon.FitAddon(); c.xt.loadAddon(c.fit);
   c.xt.loadAddon(new WebLinksAddon.WebLinksAddon(openLink, { hover: (_ev, uri) => over(uri)(), leave: off }));
   c.xt.registerLinkProvider(termFileLinks(c));
+  c.xt.onSelectionChange(() => { if (c.xt && c.xt.hasSelection()) term.selected = c; });
   termLinkClicks(c);
   c.xt.open(c.host); c.fit.fit();
   const ws = new WebSocket(termUrl(c.topic, c.name, c.xt.cols, c.xt.rows));
@@ -3199,6 +3240,7 @@ function termDetach(c) {
   if (c.ws) { const ws = c.ws; c.ws = null; ws.close(); }
   if (c.resize) { c.resize.disconnect(); c.resize = null; }
   if (c.xt) { c.xt.dispose(); c.xt = c.fit = null; }
+  if (term.selected === c) term.selected = null;
   c.host.replaceChildren();
   termNote(c, "");
 }

@@ -1,7 +1,8 @@
 """The terminals of a managed team: the Team roster is a navigator, whose managed members' entries
 open their terminal cards (none holds a terminal); the roster is keyed, so a snapshot leaves its
-nodes where they are; the open terminal cards are saved by team and member; a terminal takes the
-page's light or dark colours and follows a change."""
+nodes where they are; the open terminal cards are saved by team and member; a terminal's selection
+copies with Cmd-C (Ctrl-Shift-C) whatever has the focus; a terminal takes the page's light or dark
+colours and follows a change."""
 
 from __future__ import annotations
 
@@ -190,6 +191,47 @@ assert.equal(renders, 3);
 const line = pick(/^try \{ ui\.openAsleep = .*$/m);
 ui.openAsleep = new Set(); eval(line);
 assert.deepEqual([...ui.openAsleep], ["u"]);
+""", str(PAGE)], check=True)
+
+    def test_copy_a_terminal_selection(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+eval(["termCopyChord", "termCopySource", "termCopy"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+(async () => {
+// The chord: Cmd-C on a Mac, Ctrl-Shift-C elsewhere; Ctrl-C stays the CLI's; only the key going down.
+const key = (k, mods) => ({ type: "keydown", key: k, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, ...mods });
+assert.equal(termCopyChord(key("c", { metaKey: true }), true), true);
+assert.equal(termCopyChord(key("c", { ctrlKey: true }), true), false);
+assert.equal(termCopyChord(key("C", { ctrlKey: true, shiftKey: true }), false), true);
+assert.equal(termCopyChord(key("c", { ctrlKey: true }), false), false);
+assert.equal(termCopyChord(key("c", { metaKey: true }), false), false);
+assert.equal(termCopyChord(key("c", { metaKey: true, altKey: true }), true), false);
+assert.equal(termCopyChord({ ...key("c", { metaKey: true }), type: "keyup" }, true), false);
+// The source: the focused card with a selection, else the one selected last, whatever the focus;
+// none while a field has the focus or the page has its own text selection.
+const card = sel => { const box = { kids: new Set(), contains: n => box.kids.has(n) }; return { box, xt: { hasSelection: () => sel } }; };
+const a = card(true), b = card(true), none = card(false), inA = { tagName: "TEXTAREA" }, body = { tagName: "BODY" };
+a.box.kids.add(inA);
+assert.equal(termCopySource([a, b], inA, b, ""), a);
+assert.equal(termCopySource([a, b], body, b, ""), b);
+assert.equal(termCopySource([a, b], null, b, ""), b);
+assert.equal(termCopySource([a, none], body, none, ""), null);  // the last one's selection is gone
+assert.equal(termCopySource([a, b], { tagName: "INPUT" }, b, ""), null);
+assert.equal(termCopySource([a, b], body, b, "some page text"), null);
+assert.equal(termCopySource([{ ...a, xt: null }], inA, a, ""), null);  // a closed card
+// The copy: through the Clipboard API where the page has it, else the fallback within the event;
+// the fallback too when the API refuses.
+const copied = [], fallback = t => copied.push("field:" + t);
+const api = { writeText: t => { copied.push("api:" + t); return Promise.resolve(); } };
+assert.equal(termCopy("x", api, fallback), "clipboard");
+assert.equal(termCopy("y", null, fallback), "fallback");
+assert.equal(termCopy("z", {}, fallback), "fallback");
+assert.equal(termCopy("w", { writeText: () => Promise.reject(new Error("denied")) }, fallback), "clipboard");
+await new Promise(r => setTimeout(r, 0));
+assert.deepEqual(copied, ["api:x", "field:y", "field:z", "field:w"]);
+})().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
     def test_terminals_follow_the_page_theme(self) -> None:
