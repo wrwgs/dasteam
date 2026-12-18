@@ -8,6 +8,7 @@ colours and follows a change."""
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import unittest
@@ -459,6 +460,12 @@ assert.deepEqual(writes, ["hello", "retry:hello"]);
                        "@supports not selector(::-webkit-scrollbar) { .tterm .xterm-viewport { scrollbar-width: thin;"):
             self.assertIn(needle, page)
 
+    def test_the_frame_around_a_terminal_has_the_terminals_background(self) -> None:
+        # The card's frame (4px padding) must not show the card colour around the terminal's `--term`.
+        rule = re.search(r"^\.tterm \{([^}]*)\}", PAGE.read_text(), re.MULTILINE)
+        self.assertIsNotNone(rule)
+        self.assertIn("background: var(--term);", rule.group(1))
+
     def test_terminals_follow_the_page_theme(self) -> None:
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
@@ -467,8 +474,8 @@ const pick = re => page.match(re)[0];
 let scheme = "light";
 // A palette variable holds `light-dark(day, night)`: read as a custom property it is that text, and
 // only an element that uses it as a colour gets the colour in force (as `rgb(r, g, b)`).
-const vars = { light: { "--bg": "#f6f7f9", "--panel": "#ffffff", "--text": "#1d2330", "--accent": "#3563e9" },
-               dark: { "--bg": "#0f1218", "--panel": "#171b23", "--text": "#e3e7ef", "--accent": "#7aa2ff" } };
+const vars = { light: { "--bg": "#f6f7f9", "--panel": "#ffffff", "--text": "#1d2330", "--accent": "#3563e9", "--term": "#ffffff" },
+               dark: { "--bg": "#0f1218", "--panel": "#171b23", "--text": "#e3e7ef", "--accent": "#7aa2ff", "--term": "#0b0e13" } };
 const rgb = hex => "rgb(" + [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(", ") + ")";
 const metas = [{ content: "" }, { content: "" }];
 const document = { documentElement: { dataset: { theme: "light", palette: "default" } },
@@ -496,7 +503,7 @@ for (const palette of PALETTE_NAMES) for (const mode of ["day", "night"]) {
   assert.equal(Object.keys(expected).length, 17);
   // The page colours are the ones in force, not the `light-dark(...)` text of the variable.
   assert.deepEqual([t.background, t.foreground, t.cursor, t.cursorAccent],
-                   [vars[scheme]["--panel"], vars[scheme]["--text"], vars[scheme]["--text"], vars[scheme]["--panel"]]);
+                   [vars[scheme]["--term"], vars[scheme]["--text"], vars[scheme]["--text"], vars[scheme]["--term"]]);
   for (const [name, colour] of Object.entries(expected)) assert.equal(t[name], colour, `${palette} ${mode} ${name}`);
 }
 assert.equal(TERM_PALETTES.solarized.day.blue, "#268bd2");
