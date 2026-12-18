@@ -945,16 +945,20 @@ function layoutHide(rec, id) {
   rec.places[id] = { col: col.id, at: at[1], h: card.h };
 }
 // A card into the arrangement (in place): back at its last place, at its last height, when its
-// column is still there; else a terminal card at the end of the column right of the roster's (the
-// roster's own when it is the last), and any other card at the end of the shortest column
+// column is still there; else a terminal card in the roster's column, directly below the roster card
+// and the terminal cards directly below it (so they stack in the order they opened), and any other
+// card, or a terminal card while the roster is not placed, at the end of the shortest column
 // (`height(column id)` in px; the leftmost of equals); a new column when there is none.
 function layoutShow(rec, id, height) {
   const p = rec.places[id];
   delete rec.places[id];
   let col = p ? rec.cols.find(c => c.id === p.col) : null;
-  const at = col ? Math.min(p.at, col.cards.length) : null;
+  let at = col ? Math.min(p.at, col.cards.length) : null;
   const team = !col && id.startsWith("term:") ? layoutFind(rec, "team") : null;
-  if (team) col = rec.cols[Math.min(team[0] + 1, rec.cols.length - 1)];
+  if (team) {
+    col = rec.cols[team[0]];
+    for (at = team[1] + 1; at < col.cards.length && col.cards[at].id.startsWith("term:"); at++);
+  }
   if (!col && rec.cols.length) col = rec.cols.reduce((a, c) => height(c.id) < height(a.id) ? c : a);
   if (!col) rec.cols.push(col = { id: rec.next++, w: LAYOUT_COL_W, cards: [] });
   col.cards.splice(at == null ? col.cards.length : at, 0, { id, h: p ? p.h : null });
