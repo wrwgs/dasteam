@@ -268,6 +268,7 @@ class Bridge:
 
         reader = threading.Thread(target=out, name=f"attach-{session}", daemon=True)
         reader.start()
+        websocket.keepalive(ws)  # a dashboard gone silent ends this client too
         try:
             while (msg := ws.recv()) is not None:
                 opcode, payload = msg

@@ -1,6 +1,7 @@
 """The subset of WebSocket (RFC 6455) the terminal bridge and the dashboard need, on the standard
 library: the opening handshake on both sides, whole messages in and out (binary for terminal
-bytes, text for JSON control messages), ping and close. No extensions, no subprotocols."""
+bytes, text for JSON control messages), ping and close, and the liveness of a link (`keepalive`).
+No extensions, no subprotocols."""
 
 from __future__ import annotations
 
@@ -10,12 +11,19 @@ import os
 import socket
 import struct
 import threading
+import time
 import urllib.parse
 from typing import Any, BinaryIO
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0x0, 0x1, 0x2, 0x8, 0x9, 0xA
 MAX_MESSAGE = 1 << 20  # a terminal message is small; anything larger is refused
+# A link pings its peer this often; one that heard nothing (a pong, a message) for SILENT_S is dead,
+# half-open after a sleep or a network change, and is ended. The dashboard also sends the page
+# HEARTBEAT this often, since a page cannot see pings: the page ends a link it does not hear from.
+PING_S = 10.0
+SILENT_S = 30.0
+HEARTBEAT = '{"alive":true}'
 
 
 class WebSocketError(Exception):
@@ -56,6 +64,8 @@ class WebSocket:
         self.client = client
         self.sock = sock
         self.closed = False
+        self.heard = time.monotonic()  # when the last frame came in
+        self.ended = threading.Event()  # set once the connection is closed or shut down
         self._lock = threading.Lock()
 
     def send(self, opcode: int, payload: bytes = b"") -> None:
@@ -113,6 +123,7 @@ class WebSocket:
         try:
             while True:
                 fin, opcode, payload = self._frame()
+                self.heard = time.monotonic()
                 if opcode == OP_PING:
                     self.send(OP_PONG, payload)
                     continue
@@ -134,6 +145,7 @@ class WebSocket:
                     return first, b"".join(parts)
         except (EOFError, OSError, ValueError):
             self.closed = True
+            self.ended.set()
             return None
 
     def close(self, code: bytes = b"") -> None:
@@ -142,6 +154,7 @@ class WebSocket:
             if self.closed:
                 return
             self.closed = True
+            self.ended.set()
         try:
             self.send(OP_CLOSE, code or struct.pack(">H", 1000))
         except OSError:
@@ -161,8 +174,9 @@ class WebSocket:
                 self.sock.close()
 
     def shutdown(self) -> None:
-        """End the stream without a close frame, waking the thread in `recv`."""
+        """End the stream without a close frame, waking the thread in `recv` (and one blocked in a send)."""
         self.closed = True
+        self.ended.set()
         if self.sock is not None:
             try:
                 self.sock.shutdown(socket.SHUT_RDWR)
@@ -234,8 +248,35 @@ class _SocketWriter:
         self.sock.sendall(data)
 
 
-def relay(a: WebSocket, b: WebSocket) -> None:
-    """Pass messages both ways between `a` and `b` until either closes; then close both."""
+def keepalive(ws: WebSocket, *, interval: float = PING_S, silent: float = SILENT_S, beat: str | None = None) -> None:
+    """Keep `ws` known alive while it is open: a ping every `interval`, with `beat` (a text message)
+    for a page, which answers pings without seeing them; when nothing came in for `silent`, end it,
+    which wakes its reader and a sender blocked on it. The watch never sends, so a send blocked on a
+    dead link cannot hold it up."""
+    def ping() -> None:
+        try:
+            while not ws.ended.wait(interval):
+                ws.send(OP_PING)
+                if beat is not None:
+                    ws.send_text(beat)
+        except OSError:
+            ws.shutdown()
+
+    def watch() -> None:
+        while not ws.ended.wait(min(interval, silent) / 2):
+            if time.monotonic() - ws.heard > silent:
+                ws.shutdown()
+
+    for f in (ping, watch):
+        threading.Thread(target=f, name="ws-keepalive", daemon=True).start()
+
+
+def relay(a: WebSocket, b: WebSocket, *, beat: str | None = None, interval: float = PING_S,
+          silent: float = SILENT_S) -> None:
+    """Pass messages both ways between `a` and `b` until either closes or falls silent (`keepalive`,
+    `beat` to `a`); then close both."""
+    keepalive(a, interval=interval, silent=silent, beat=beat)
+    keepalive(b, interval=interval, silent=silent)
     def pump(src: WebSocket, dst: WebSocket) -> None:
         try:
             while (m := src.recv()) is not None:
