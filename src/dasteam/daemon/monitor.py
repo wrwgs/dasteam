@@ -51,10 +51,11 @@ class TeamMonitor:
     """Deterministic Python monitor that wakes managers ONLY when an SLA actually trips.
 
     One monitor serves every team on the mailbox: an alert about a team's members, tasks or jobs
-    goes to that team's active managers (and a task's assigner), in the team's topic; a
-    machine-wide alert goes to the managers of every live team. The monitor's own `manager` (in
-    its `topic`) gets what would otherwise reach nobody. Alerts deduplicate across monitors, so
-    an extra monitor does no harm."""
+    goes to that team's active managers or to the member who answers for it, in the team's topic
+    (who gets which kind: docs/monitor.md, "Alerts"); a machine-wide alert goes to the managers
+    of every live team. Routine alerts never go to an architect; only `member_down` of a manager
+    does. The monitor's own `manager` (in its `topic`) gets what would otherwise reach nobody.
+    Alerts deduplicate across monitors, so an extra monitor does no harm."""
 
     def __init__(
         self,
@@ -215,19 +216,21 @@ class TeamMonitor:
         teams: list[str] | None = None,
         agent: str | None = None,
         owner: str | None = None,
+        managers: bool = False,
         items: list[str] | None = None,
     ) -> dict[str, Any]:
         """Record an alert about `teams` (filed under the first; none: machine-wide). The first
-        time it fires, wake its `owner` (else each team's managers), as resolved now (see
-        `route_recipients`); a machine-wide alert, the managers of every active team. When none of
-        them is there, the monitor's own manager; when nobody is, say so on stderr."""
+        time it fires, wake its `owner` (with `managers`, also each team's managers; without an
+        owner, each team's managers), as resolved now (see `route_recipients`); a machine-wide
+        alert, the managers of every active team. When none of them is there, the monitor's own
+        manager; when nobody is, say so on stderr."""
         teams = list(dict.fromkeys(t for t in (teams or []) if t))
         alert = self.store.create_alert(kind=kind, dedup_key=dedup_key, detail=detail,
                                         topic=teams[0] if teams else None, agent=agent, owner=owner,
                                         items=items)
         if alert.get("deduplicated"):
             return alert
-        self._notify(kind, detail, teams, owner=owner, agent=agent)
+        self._notify(kind, detail, teams, owner=owner, managers=managers, agent=agent)
         return alert
 
     def _manager_name(self, key: str) -> str | None:
@@ -237,9 +240,10 @@ class TeamMonitor:
 
     def _notify_about_manager(self, label: str, detail: str, teams: list[str], manager: str) -> None:
         """Mail about manager `manager` (its name) who has no listener, so cannot act on it: in
-        each of its teams to the architects, or without one to the owner (`[web] as`), with kind
-        `block`, which reaches a low-traffic member; the team's other managers get it as any alert.
-        A team with nobody else to tell mails the manager, who reads it when it listens again."""
+        each of its teams to the owner (`[web] as`), with kind `block`, which reaches a low-traffic
+        member, and to the team's other managers as any alert; never to an architect, for whom it
+        is routine. A team with nobody else to tell mails the manager, who reads it when it
+        listens again."""
         try:
             owner = owner_name(self.config.web["as"]) if self.config.web.get("as") else None
         except UsageError:
@@ -248,21 +252,23 @@ class TeamMonitor:
             def others(names: list[str]) -> list[str]:
                 return [n for n in names if n.lower() != manager.lower()]
 
-            above = others(self.store.team_architects(topic=team)) or others([owner] if owner else [])
+            above = others([owner] if owner else [])
             peers = others(self.store.route_recipients(topic=team, agents=[], managers=True)["to"])
             sent = self._send_alert(team, above, label, detail, mail_kind="block")
             sent |= self._send_alert(team, peers, label, detail)
             if not sent:
-                print(f"dasteam monitor: manager {manager} of {team} has no listener, the team has no architect and "
-                      f"[web] as names no owner: {detail[:160]}", file=sys.stderr, flush=True)
+                print(f"dasteam monitor: manager {manager} of {team} has no listener, the team has no other manager "
+                      f"and [web] as names no owner: {detail[:160]}", file=sys.stderr, flush=True)
                 self._send_alert(team, [manager], label, detail)
 
     def _notify(self, kind: str, detail: str, teams: list[str], *, owner: str | None = None,
-                agent: str | None = None, subject_kind: str | None = None) -> None:
+                managers: bool = False, agent: str | None = None, subject_kind: str | None = None) -> None:
         """Mail an alert to its `owner` in each team (or the owner's stand-in, see
-        `route_recipients`), else to each team's managers; without teams, the managers of every
-        active team; when none of them is there, the monitor's own manager. `agent`: who the alert
-        is about; a manager without a listener is reported above itself."""
+        `route_recipients`), with `managers` also to each team's managers, and without an owner
+        to each team's managers; without teams, the managers of every active team; when none of
+        them is there, the monitor's own manager. `agent`: who the alert is about; a manager
+        without a listener is reported to the owner and the other managers
+        (`_notify_about_manager`)."""
         live = False
         label = subject_kind or kind
         manager = self._manager_name(agent) if kind == "listener_dead" and agent and teams else None
@@ -270,18 +276,14 @@ class TeamMonitor:
             self._notify_about_manager(label, detail, teams, manager)
             return
         owner = owner if teams else None  # a machine-wide alert has no team to find its owner in
-        def others(names: list[str]) -> list[str]:
-            if kind == "member_capacity" and agent:  # a manager's free slots are not its own to answer
-                return [n for n in names if n.lower() != agent.lower()]
-            return names
-
         for team in teams or self._active_teams():
-            route = self.store.route_recipients(topic=team, agents=[owner] if owner else [], managers=not owner)
-            if self._send_alert(team, others(route["to"]), label, detail):
+            route = self.store.route_recipients(topic=team, agents=[owner] if owner else [],
+                                                managers=managers or not owner)
+            if self._send_alert(team, route["to"], label, detail):
                 live |= route["live"]
         if not live and self.manager and self.topic:
             route = self.store.route_recipients(topic=self.topic, agents=[self.manager])
-            if self._send_alert(self.topic, others(route["to"]), label, detail):
+            if self._send_alert(self.topic, route["to"], label, detail):
                 live = route["live"]
         if not live:
             print(f"dasteam monitor: alert {kind} reached nobody who is there: {detail[:160]}", file=sys.stderr, flush=True)
@@ -589,8 +591,8 @@ class TeamMonitor:
         # 3d1. Spare capacity: a member has free slots (`msg status --free L6=1`) and no manager has
         # answered, by assigning it work or telling it to stand by. Tells their team's managers,
         # naming the free levels; escalates like any open alert. New free slots are a new alert.
-        # A manager's own free slots are answered by the architect of its team (never by itself;
-        # without one, by the team's other managers).
+        # A manager's own free slots go to that manager, who finds itself work: they are routine,
+        # not the architect's.
         capacity_keys: set[str] = set()
         for m in everyone:
             if m.get("parent") or m["state"] not in LIVE_STATES or m.get("role") in CAPACITY_EXEMPT_ROLES:
@@ -613,7 +615,7 @@ class TeamMonitor:
                     ),
                     teams=m["topics"],
                     agent=key,
-                    owner=self._team_architect(m, everyone, down_members) if m.get("role") == "manager" else None,
+                    owner=m["agent"] if m.get("role") == "manager" else None,
                 )
             )
 
@@ -646,7 +648,9 @@ class TeamMonitor:
                 )
 
         # 3e. Tasks in progress, blocked or acked without any change for task_stuck_s: tell the
-        # assigner, with what the owner should do. Any change of the task resolves it.
+        # task's owner and the team's managers, with what the owner should do; not the assigner as
+        # such (an architect who assigned it gets no routine alert). Any change of the task
+        # resolves it.
         stuck_keys: set[str] = set()
         if self.task_stuck_s > 0:
             for t in self.store.list_tasks(states=list(STUCK_TASK_STATES)):
@@ -661,7 +665,8 @@ class TeamMonitor:
                         detail=self._stuck_detail(t, ts - float(t["updated_at"])),
                         teams=[t["topic"]],
                         agent=t["owner"],
-                        owner=t["assigner_disp"],
+                        owner=t["owner_disp"],
+                        managers=True,
                     )
                 )
 

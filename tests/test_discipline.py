@@ -572,7 +572,31 @@ class TestDiscipline(unittest.TestCase):
         self.monitor().check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
 
-    def test_stuck_task_alerts_the_assigner(self) -> None:
+    def stuck_mail(self) -> list[list[str]]:
+        return [sorted(m["to"]) for m in self.store.recent_messages(topics=["team-t"])
+                if m["kind"] == "alert" and m["subject"].startswith("[monitor:task_stuck]")]
+
+    def test_stuck_task_goes_to_its_owner_and_the_managers_never_to_an_architect_who_assigned_it(self) -> None:
+        self.store.join_session(session_id="a-sid", agent="Ada", topics=["team-t"], role="architect", status="ruling")
+        t = self.store.add_task(topic="team-t", title="Fix parser", owner="Hector", assigner="Ada", notify=False)
+        self.store.update_task(task_id=t["id"], state="in_progress", actor="Hector")
+        self.sql("UPDATE tasks SET updated_at = updated_at - 5 * 3600")
+        self.monitor().check_once()
+        [alert] = [a for a in self.store.list_alerts() if a["kind"] == "task_stuck"]
+        self.assertEqual(alert["owner"], "Hector")
+        self.assertEqual(self.stuck_mail(), [["Hector", "Priam"]])
+        self.assertEqual([m for m in self.store.recent_messages(topics=["team-t"]) if m["sender_disp"] == "dasteam.monitor" and "Ada" in m["to"]], [])
+        # A task the manager owns: the manager is simply one of the recipients, once.
+        self.sql("DELETE FROM alerts")
+        self.sql("DELETE FROM messages")
+        self.store.update_task(task_id=t["id"], owner="Priam", actor="Ada")
+        self.store.update_task(task_id=t["id"], state="in_progress", actor="Priam")
+        self.sql("UPDATE tasks SET updated_at = updated_at - 5 * 3600")
+        self.monitor().check_once()
+        self.assertEqual(self.stuck_mail(), [["Priam"]])
+        self.assertEqual([m for m in self.store.recent_messages(topics=["team-t"]) if m["sender_disp"] == "dasteam.monitor" and "Ada" in m["to"]], [])
+
+    def test_stuck_task_alerts_its_owner(self) -> None:
         t = self.store.add_task(topic="team-t", title="Fix parser", owner="Hector", assigner="Priam", notify=False)
         self.store.update_task(task_id=t["id"], state="in_progress", actor="Hector")
         self.monitor().check_once()
@@ -585,7 +609,7 @@ class TestDiscipline(unittest.TestCase):
         self.monitor().check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "task_stuck"], [])
 
-    def test_stale_blocked_and_acked_tasks_alert_the_assigner_with_what_to_do(self) -> None:
+    def test_stale_blocked_and_acked_tasks_alert_the_owner_with_what_to_do(self) -> None:
         blocked = self.store.add_task(topic="team-t", title="Port walker", owner="Hector", assigner="Priam", notify=False)
         self.store.update_task(task_id=blocked["id"], state="blocked", actor="Hector")
         acked = self.store.add_task(topic="team-t", title="Fix CFG", owner="Hector", assigner="Priam", notify=False)
@@ -601,7 +625,7 @@ class TestDiscipline(unittest.TestCase):
         self.assertIn(f"or hands it on (`msg task update {blocked['id']} --owner NAME`)", b["detail"])
         self.assertIn(f"has been acked without an update for 5h: Hector starts it (`msg task update {acked['id']} "
                       f"--state in_progress`) or gives it back (`msg task update {acked['id']} --owner Priam`)", a["detail"])
-        self.assertEqual({x["owner"] for x in alerts.values()}, {"Priam"})
+        self.assertEqual({x["owner"] for x in alerts.values()}, {"Hector"})
         # A summary saying what it waits on, or starting the task, resolves its alert.
         self.store.update_task(task_id=blocked["id"], summary="waiting on Ada's ruling", actor="Hector")
         self.store.update_task(task_id=acked["id"], state="in_progress", actor="Hector")

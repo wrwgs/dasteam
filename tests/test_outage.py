@@ -213,6 +213,8 @@ class TestMemberDown(unittest.TestCase):
         [alert] = self.down_alerts()
         self.assertEqual(alert["owner"], "Nestor")
         self.assertIn("It needs the owner to continue, log in", alert["detail"])
+        mail = [m["to"] for m in self.store.recent_messages(topics=["t"]) if m["sender_disp"] == "dasteam.monitor"]
+        self.assertEqual(mail, [["Nestor"]])
 
     def test_takeover_hands_tasks_and_trees_on(self) -> None:
         t1 = self.store.add_task(topic="t", title="walker", owner="Hector", assigner="Priam")

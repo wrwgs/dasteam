@@ -1,7 +1,7 @@
 """A manager declares its free slots like a member (architects, which run no sub-agents, do not):
 `msg wait` and `msg check --status` ask for `--free`, its sub-agents move its slots, its spare
-capacity is answered by the architect of its team (never by itself), and the managers' Stop hook
-leaves a manager's slots to that architect."""
+capacity alert goes to that manager (never to an architect: it is routine), and the managers' Stop
+hook leaves a manager's slots to that alert."""
 
 from __future__ import annotations
 
@@ -71,6 +71,10 @@ class TestManagerCapacity(unittest.TestCase):
     def alert_mail(self) -> list[list[str]]:
         return [m["to"] for m in self.store.recent_messages(topics=["team-t"]) if m["kind"] == "alert"]
 
+    def architect_mail(self) -> list[dict]:
+        return [m for m in self.store.recent_messages(topics=["team-t"])
+                if m["sender_disp"] == "dasteam.monitor" and "Ada" in m["to"]]
+
     def test_who_declares_capacity(self) -> None:
         self.architect()
         roles = {r["agent"]: declares_capacity(r) for r in self.store.who(topic="team-t")}
@@ -100,15 +104,17 @@ class TestManagerCapacity(unittest.TestCase):
         self.store.leave_session(session_id="s-Priam.c")
         self.assertEqual(self.free("Priam"), {6: 2})
 
-    def test_a_managers_slots_alert_its_architect_not_itself(self) -> None:
+    def test_a_managers_slots_alert_itself_not_its_architect(self) -> None:
         self.architect()
         self.msg("status", "--free", "L6=1", "a slot")
         self.monitor().check_once()
         [alert] = self.capacity_alerts()
-        self.assertEqual((alert["agent"], alert["dedup_key"]), ("priam", "member_capacity:priam:L6=1"))
-        self.assertEqual(self.alert_mail(), [["Ada"]])
+        self.assertEqual((alert["agent"], alert["dedup_key"], alert["owner"]),
+                         ("priam", "member_capacity:priam:L6=1", "Priam"))
+        self.assertEqual(self.alert_mail(), [["Priam"]])
+        self.assertEqual(self.architect_mail(), [])
         self.assertIn("Priam has free slots L6=1", self.store.recent_messages(topics=["team-t"])[-1]["body"])
-        # The architect answers as for a member: a stand-by resolves it and tells the manager.
+        # An architect may still answer as for a member: a stand-by resolves it and tells the manager.
         rc, _, err = self.msg("standby", "Priam", session="a-sid")
         self.assertEqual(rc, 0, err)
         self.assertEqual(self.capacity_alerts(), [])
@@ -116,25 +122,28 @@ class TestManagerCapacity(unittest.TestCase):
         self.assertEqual((row["standby"], row["standby_by"]), (True, "Ada"))
         self.assertIn("[free L6=1, standby] a slot", self.msg("who")[1])
 
-    def test_without_an_architect_the_other_managers_hear_of_it_never_the_manager_itself(self) -> None:
+    def test_a_managers_slots_go_to_itself_and_escalate_to_the_teams_managers(self) -> None:
+        self.architect()
         self.store.join_session(session_id="q-sid", agent="Quinn", topics=["team-t"], role="manager", status="managing")
         self.msg("status", "--free", "L6=1", "a slot")
         mon = self.monitor()
         mon.escalate_s = 60.0
         mon.check_once()
-        self.assertEqual(self.alert_mail(), [["Quinn"]])
-        # Escalated, it reaches the team's managers except the one whose slots they are.
+        self.assertEqual(self.alert_mail(), [["Priam"]])
+        # Escalated, it reaches the team's managers, the one whose slots they are included.
         later = float(self.capacity_alerts()[0]["created_at"]) + 3600
         mon._escalate(later)
-        self.assertEqual(self.alert_mail(), [["Quinn"], ["Quinn"]])
-        # A lone manager has nobody to tell.
+        self.assertEqual([sorted(to) for to in self.alert_mail()], [["Priam"], ["Priam", "Quinn"]])
+        self.assertEqual(self.architect_mail(), [])
+        # A lone manager is told itself.
         self.store.leave_session(session_id="q-sid")
         self.sql("DELETE FROM alerts")
         self.sql("DELETE FROM messages")
         with redirect_stderr(io.StringIO()) as err:
             self.monitor().check_once()
-        self.assertIn("alert member_capacity reached nobody who is there: Priam has free slots", err.getvalue())
-        self.assertEqual(self.alert_mail(), [])
+        self.assertEqual(err.getvalue(), "")
+        self.assertEqual(self.alert_mail(), [["Priam"]])
+        self.assertEqual(self.architect_mail(), [])
 
     def test_an_architect_raises_no_capacity_alert_and_a_member_still_does(self) -> None:
         self.architect()
@@ -143,8 +152,9 @@ class TestManagerCapacity(unittest.TestCase):
         self.monitor().check_once()
         self.assertEqual([a["agent"] for a in self.capacity_alerts()], ["hector"])
         self.assertEqual(self.alert_mail(), [["Priam"]])
+        self.assertEqual(self.architect_mail(), [])
 
-    def test_the_stop_hook_asks_a_manager_to_declare_but_leaves_its_slots_to_the_architect(self) -> None:
+    def test_the_stop_hook_asks_a_manager_to_declare_but_leaves_its_slots_to_its_alert(self) -> None:
         self.architect()
         self.store.register_listener(listener_id="lp", agent="Priam", topics=["team-t"], session_id="p-sid",
                                      pid=os.getpid(), mode="manager")

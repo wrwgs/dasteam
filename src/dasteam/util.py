@@ -56,7 +56,7 @@ VALID_ROLES = ("member", "manager", "architect", "developer", "reviewer", "opera
 # Roles that staff others rather than take assigned work.
 STAFFING_ROLES = ("manager", "architect")
 # Roles that declare no spare capacity: architects run no sub-agents. A manager declares its free
-# slots like a member (its capacity alert goes to the architect of its team, not to itself).
+# slots like a member (its capacity alert goes to itself).
 CAPACITY_EXEMPT_ROLES = ("architect",)
 
 

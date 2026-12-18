@@ -16,13 +16,13 @@ Each pass (every 30 s) checks the conditions below. An alert is deduplicated: wh
 
 | Kind | Raised when | Goes to |
 |---|---|---|
-| `ack_overdue` | an assigned task is not acked by its deadline (`--ack-min`) | the team's managers |
-| `task_stuck` | a task stays in progress, blocked or acked without change for 4 h | its assigner, with what the owner should do |
-| `listener_dead` | a member's listener is gone past the grace (120 s) | its managers (a manager's own: its architect, else the owner) |
+| `ack_overdue` | an assigned task is not acked by its deadline (`--ack-min`) | its assigner |
+| `task_stuck` | a task stays in progress, blocked or acked without change for 4 h | the task's owner and the team's managers, with what the owner should do |
+| `listener_dead` | a member's listener is gone past the grace (120 s) | its managers (a manager's own: the owner, `[web] as`, and the team's other managers) |
 | `member_idle` | a member has had no activity, status change, job or sub-agent for 30 min and is not on standby; a status starting "waiting", "blocked on" or "standing by" holds while it waits on something the monitor can see | its managers |
 | `member_unresponsive` | a member got 3 `msg wait` deliveries without a turn end, reply, ack, check or status change (a session stuck in a loop) | its managers |
-| `member_capacity` | a member declared free slots and no manager assigned work or answered `msg standby` | its managers (a manager's own: its architect) |
-| `member_down` | a member's CLI stopped on a failure it does not recover from (usage limit, login, API) | its managers, with what the member holds |
+| `member_capacity` | a member declared free slots and no manager assigned work or answered `msg standby` | its managers (a manager's own: that manager) |
+| `member_down` | a member's CLI stopped on a failure it does not recover from (usage limit, login, API) | its managers, with what the member holds (a manager's own: its team's architect) |
 | `managed_session_exited` | a managed team member's CLI exited (its pane shows the status) while the member has not retired | its team's managers |
 | `stop_hook_giveup` | the Stop hook held a turn end three times for the same unread mail | the member's managers |
 | `scratch_orphans` | trees of an ended owner are left for 30 min | who answers for them |
@@ -43,10 +43,10 @@ The monitor also removes a leftover sub-agent after an hour without listener, jo
 
 ## Who gets an alert
 
-- An alert about a team's members, tasks or jobs goes to that team's managers (and to a task's assigner), as they are when it fires: those who are there, else those still joined. One about a member goes to the managers of every team the member is in.
+- The table above is the one statement of who gets which alert. An alert about a team's members, tasks or jobs goes to that team's managers, as they are when it fires: those who are there, else those still joined. One about a member goes to the managers of every team the member is in.
 - An alert about something a member answers for (a stalled shard's job, a task it assigned, scratch trees it inherits) goes to that member first, or to its stand-in when it is away.
 - A machine-wide alert (memory, disk, dispatcher, GitHub) goes to the managers of every active team.
-- A manager cannot act on its own `listener_dead`: that alert goes, as kind `block`, to the team's architects, else to the owner (`[web] as`), and to the other managers.
+- Routine alerts never go to an architect: only `member_down` of a manager does. A manager cannot act on its own `listener_dead`: that alert goes, as kind `block`, to the owner (`[web] as`), and to the team's other managers; with neither, to the manager itself.
 - The monitor's own `manager` (in `[monitor] topic`) gets what would reach nobody. A finished team's leftover tasks alert nobody.
 
 ## Dismissal, resolution and escalation
