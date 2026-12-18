@@ -62,8 +62,10 @@ DEFAULT_UI: dict[str, Any] = {
     "team": None,            # the team filter a browser starts with (until it picks one)
     "theme": "system",       # light | dark | system, until a browser picks one
     "palette": "default",    # default | solarized | nord | contrast, until a browser picks one
-    "terminal_night": 25,    # percent from the panel toward black for a terminal at night
-    "terminal_day": 50,      # percent from the panel toward white for a terminal by day
+    "terminal_night": 40,    # percent from the panel toward terminal_night_tint for a terminal at night
+    "terminal_day": 40,      # percent from the panel toward terminal_day_tint for a terminal by day
+    "terminal_night_tint": "#0e0803",  # terminal mix target at night: #rgb or #rrggbb
+    "terminal_day_tint": "#fff3e0",    # terminal mix target by day: #rgb or #rrggbb
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
     "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "alerts", "messages"]},
     "as": None,              # the name the person at the page mails the team as; None: no mail dialog
@@ -107,6 +109,13 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
                 bad(key, "a number from 0 to 100")
             else:
                 ui[key] = depth
+    for key in ("terminal_night_tint", "terminal_day_tint"):
+        if key in web:
+            tint = web[key]
+            if isinstance(tint, str) and re.fullmatch(r"#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?", tint):
+                ui[key] = tint
+            else:
+                bad(key, "a #rgb or #rrggbb colour")
     # `pr_links = "graphite"` for every repository, or `{ myrepo = "graphite" }` per repository
     # (`name` or `owner/name`; the others open on GitHub).
     links = web.get("pr_links")
