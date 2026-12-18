@@ -454,6 +454,33 @@ class TestDiscipline(unittest.TestCase):
         self.assertIn("- Result to: Priam", out)
         self.assertNotIn("## Start", out)
 
+    def test_a_task_text_over_its_limit_is_refused_not_cut(self) -> None:
+        # At its limit a field is stored whole; one character over, the task is refused with the
+        # route for a longer text, and nothing is stored.
+        rc, _, _ = self.msg("task", "add", "--to", "Hector.scout", "--title", "t" * 200, "--summary", "s" * 200,
+                            "--goal", "g" * 600, "--done", "d" * 600)
+        self.assertEqual(rc, 0)
+        t = self.store.get_task(task_id=1)
+        self.assertEqual((t["title"], t["summary"], t["brief"]["goal"], t["brief"]["done"]),
+                         ("t" * 200, "s" * 200, "g" * 600, "d" * 600))
+        for option, limit in (("--goal", 600), ("--done", 600), ("--tree", 600), ("--checks", 600),
+                              ("--title", 200), ("--summary", 200)):
+            field = option[2:]
+            args = {"--title": "t", option: "x" * (limit + 1)}
+            rc, _, err = self.msg("task", "add", "--to", "Hector.scout", *[a for kv in args.items() for a in kv])
+            self.assertEqual(rc, EX_USAGE, option)
+            self.assertIn(f"the task's {field} is {limit + 1} characters, over its limit of {limit}", err)
+            self.assertIn("name the file in the", err)
+            rc, _, err = self.msg("task", "update", "1", option, "x" * (limit + 1))
+            self.assertEqual(rc, EX_USAGE, option)
+            self.assertIn(f"over its limit of {limit}", err)
+        self.assertEqual(len(self.store.list_tasks()), 1)
+        self.assertEqual(self.store.get_task(task_id=1)["brief"]["goal"], "g" * 600)
+        # The title of a task created with a mail is the same field.
+        rc, _, err = self.msg("send", "--to", "Priam", "--kind", "request", "--new-task", "x" * 201, "do it")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("the task's title is 201 characters", err)
+
     def test_standby_is_the_managers_and_silences_the_idle_alert(self) -> None:
         rc, _, err = self.msg("standby", "Priam")
         self.assertEqual(rc, EX_USAGE)
