@@ -1,7 +1,9 @@
-"""Review control for host trees (#2416, kept for one host per job, #2555): a shard of a job placed
-on a worker, whose tree is gone after a shard of the job finished in it (lost, removed, a failed
-disk), must not run in a freshly synced tree that holds none of the job's builds. Its attempt
-exits TREE_UNUSABLE_EXIT, the job moves home, its build runs again here, and the job ends done."""
+"""Review control for host trees (#2416, kept for one host per job, #2555, and for build outputs
+per host): a shard of a job placed on a worker, whose tree is gone after a build of the job
+finished in it (lost, removed, a failed disk), must not run in a freshly synced tree that holds
+none of the job's builds. Its attempt exits TREE_UNUSABLE_EXIT, the job runs no more shards in a
+tree on that worker and its outputs there are dropped, its build runs again here, and the job
+ends done."""
 
 from __future__ import annotations
 
@@ -41,12 +43,13 @@ class TestLostHostTree(base.TestEndToEndJobTree):
             mirror.remove_tree(jdir)
             job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job")
         events = [json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()]
-        self.assertEqual((job["state"], job["host"]), ("done", LOCAL_HOST))
-        b, t1 = self.row(job, "B"), self.row(job, "T1")
-        self.assertEqual((b["tree"], t1["tree"]), ("home", "home"))
+        self.assertEqual((job["state"], job["tree_unusable"]), ("done", ["mac2"]))
+        inst, t1 = self.row(job, f"B@{LOCAL_HOST}"), self.row(job, "T1")
+        self.assertEqual((inst["state"], inst["tree"], t1["tree"]), ("done", "home", "home"))
         log = Path(t1["log_path"]).read_text()
         self.assertIn(f"read built from v1 in {self.ws}\n", log)  # B's output, built again at home
-        self.assertEqual([e["why"] for e in events if e["ev"] == "job_moved"], ["tree unusable"])
+        self.assertEqual([(e["host"], e["why"]) for e in events if e["ev"] == "build_outputs_lost"],
+                         [("mac2", "tree unusable")])
         self.assertTrue(any(e["ev"] == "tree_unusable" and e["shard"] == "T1" for e in events))
 
 

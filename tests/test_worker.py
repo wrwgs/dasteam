@@ -735,7 +735,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     bsh = next(s for s in job["shards"] if s["shard_id"] == "build1")
                     tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
                     self.assertEqual((job["host"], bsh["attempt_host"], tsh["attempt_host"]),
-                                     ("mac2", f"{REMOTE_HOST_PREFIX}mac2", f"{REMOTE_HOST_PREFIX}mac2"))
+                                     (None, f"{REMOTE_HOST_PREFIX}mac2", f"{REMOTE_HOST_PREFIX}mac2"))
                     self.assertTrue(saw_remote_running)
                     self.assertTrue(saw_cpu_used)
                     # mac2 delivered (unrated: the commands have no standards yet)

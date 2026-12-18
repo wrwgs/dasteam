@@ -359,6 +359,45 @@ class TestSchema(TempDirCase):
     def test_upgrade_from_28_drops_the_placement_estimates(self) -> None:
         self.upgraded(28)
 
+    def test_upgrade_from_42_adds_the_build_outputs_per_host(self) -> None:
+        """A store at 42 (without `build_hosts` and `jobs.tree_unusable`) migrates: a job's rows of
+        the table, its instance rows and its unusable trees are written with its shards and read
+        back with the job; deleting the job deletes its rows."""
+        cfg = load_config(home=self.tmp / "home42")
+        LocalStore(cfg).close()
+        conn = sqlite3.connect(cfg.db_path)
+        conn.execute("DROP TABLE build_hosts")
+        conn.execute("ALTER TABLE jobs DROP COLUMN tree_unusable")
+        conn.execute("PRAGMA user_version = 42")
+        conn.commit()
+        conn.close()
+        store = LocalStore(cfg)  # migrates
+        try:
+            self.assertEqual(store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+            manifest = {"workspace": "/w", "shards": [{"id": "B", "kind": "build", "cmd": "x"}]}
+            store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
+                             label="x", manifest=manifest)
+            self.assertEqual((store.get_job("j1")["build_hosts"], store.get_job("j1")["tree_unusable"]), ([], []))
+            store.update_job_state(
+                job_id="j1", instances=[{"shard_id": "B@mac2", "instance_of": "B"}],
+                shards=[{"shard_id": "B@mac2", "state": "ready", "ready_at": 1.0}],
+                build_hosts=[{"build_id": "B", "host": "__local__", "state": "done", "run": "B", "tree": "home"},
+                             {"build_id": "B", "host": "mac2", "state": "pending", "run": "B@mac2"}],
+                tree_unusable=["w3"])
+            job = store.get_job("j1")
+            self.assertEqual([(s["shard_id"], s["state"], s["instance_of"]) for s in job["shards"]],
+                             [("B", "ready", None), ("B@mac2", "ready", "B")])
+            self.assertEqual([(r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]],
+                             [("B", "__local__", "done", "B"), ("B", "mac2", "pending", "B@mac2")])
+            self.assertEqual(job["tree_unusable"], ["w3"])
+            store.update_job_state(job_id="j1", build_hosts=[{"build_id": "B", "host": "mac2", "state": None}])
+            self.assertEqual([r["host"] for r in store.get_job("j1")["build_hosts"]], ["__local__"])
+            with store._tx(write=True) as c:
+                c.execute("DELETE FROM jobs WHERE id = 'j1'")
+            self.assertEqual(store.query_sql("SELECT COUNT(*) AS n FROM build_hosts")[0]["n"], 0)
+        finally:
+            store.close()
+
 
 # ------------------------------------------------------------------
 # End to end: a job placed on a worker with host trees runs there whole
@@ -380,7 +419,7 @@ TASK = (
 
 
 class TestEndToEndJobTree(TempDirCase):
-    """A job of a build B and tasks T1, T2 after it, placed on mac2: all three run in mac2's
+    """A job of a build B and tasks T1, T2 after it, each placed on mac2: all three run in mac2's
     copy of the workspace, one snapshot of it; the home workspace is not touched."""
 
     def setUp(self) -> None:
@@ -455,7 +494,10 @@ class TestEndToEndJobTree(TempDirCase):
                 mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit()
-            self.tick_until(lambda j: j["host"] == "__local__", "move home")
+            job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job")
+        # B could not use a tree on mac2: the job runs no shard in a tree there any more, all at home
+        self.assertEqual((job["state"], job["tree_unusable"]), ("done", ["mac2"]))
+        self.assertEqual({self.row(job, s)["tree"] for s in ("B", "T1", "T2")}, {"home"})
         events = self.events()
         prep = [e for e in events if e.get("ev") == "tree_preparation" and e.get("ok") is False]
         self.assertEqual(len(prep), 1)
@@ -479,7 +521,7 @@ class TestEndToEndJobTree(TempDirCase):
             job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job")
             self.disp.tick()
             self.worker.tick()  # the job ended: the worker removes its tree
-        self.assertEqual((job["state"], job["host"]), ("done", "mac2"))
+        self.assertEqual((job["state"], job["host"]), ("done", None))
         tree = mirror.job_tree_path(self.trees, "j-ht", str(self.ws))
         for sid in ("B", "T1", "T2"):
             r = self.row(job, sid)
@@ -494,9 +536,8 @@ class TestEndToEndJobTree(TempDirCase):
         self.assertFalse((self.ws / "out").exists())  # nothing ran in the home workspace
         starts = {e["shard"]: e for e in self.events() if e["ev"] == "start"}
         self.assertEqual({starts[s]["snapshot"] for s in ("T1", "T2")} - {None}, {starts["T2"]["snapshot"]})
-        [placed] = [e for e in self.events() if e["ev"] == "job_placed"]
-        self.assertEqual((placed["job"], placed["host"]), ("j-ht", "mac2"))
-        self.assertLess(placed["finish_s"]["mac2"], placed["finish_s"][self.cfg.queue_local_name])
+        placed = starts["B"]["placed"]  # 30 s on both: a tie, to mac2 (more free cores)
+        self.assertEqual((placed["host"], placed["finish_s"]), ("mac2", {"mac2": 30.0, self.cfg.queue_local_name: 30.0}))
         self.assertFalse(mirror.job_trees_dir(self.trees, "j-ht").exists())
 
 

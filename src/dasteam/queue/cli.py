@@ -551,7 +551,7 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
 
 def _format_job_oneline(job: dict[str, Any], local_name: str | None = None) -> str:
     """The job's line; `@host`: the host it is placed on (`local_name` for the dispatcher's)."""
-    shards = [s for s in job["shards"] if not s.get("instance_of")]  # nor instance rows from before #2555
+    shards = [s for s in job["shards"] if not s.get("instance_of")]  # nor instance rows (a build run again elsewhere)
     total = len(shards)
     done_n = sum(1 for s in shards if s["state"] == "done")
     run_n = sum(1 for s in shards if s["state"] == "running")

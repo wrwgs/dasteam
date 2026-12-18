@@ -45,7 +45,7 @@ from ..queue.scheduler import MEMORY_KILL_EXIT
 from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 42
+SCHEMA_VERSION = 43
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -130,7 +130,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     ended_at    REAL,
     archived    INTEGER NOT NULL DEFAULT 0,
     host        TEXT,
-    submitted   TEXT
+    submitted   TEXT,
+    tree_unusable TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_queue_state ON jobs(queue_name, state, archived);
 
@@ -155,6 +156,25 @@ CREATE TABLE IF NOT EXISTS shards (
     instance_of TEXT,
     tree        TEXT,
     PRIMARY KEY (job_id, shard_id)
+);
+
+-- Where a job's build outputs are: one row per (job, build shard, host) that has them, builds
+-- them or was asked to (docs/queue.md, "Build outputs per host"). `host`: `__local__` (the
+-- dispatcher's host) or a worker's name; `run`: the shard row that builds them there, the build
+-- itself or its instance `<build>@<host>`; `state`: pending (asked for, not started), running,
+-- done, failed; `tree`: where it ran (`home`, the workspace, or `host`, the worker's copy of it).
+-- A row of a host whose outputs were lost (its worker went away, its tree was unusable) is
+-- deleted. Written only by the dispatcher, with the shard rows in one transaction.
+CREATE TABLE IF NOT EXISTS build_hosts (
+    job_id      TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+    build_id    TEXT NOT NULL,
+    host        TEXT NOT NULL,
+    state       TEXT NOT NULL,
+    run         TEXT NOT NULL,
+    tree        TEXT,
+    started_at  REAL,
+    ended_at    REAL,
+    PRIMARY KEY (job_id, build_id, host)
 );
 
 CREATE TABLE IF NOT EXISTS shard_history (
@@ -770,10 +790,15 @@ class LocalStore:
         on the runs that did not end by a memory path (a memory path records `MEMORY_KILL_EXIT`),
         which a writer before it marked censored for any non-zero exit; the change counts in
         `shard_history_rewrites`, so a reader of the runs reads them again; version 41 adds the
-        nullable `managed_members.proxy`; version 42 adds the nullable `managed_teams.reset_template`.
+        nullable `managed_members.proxy`; version 42 adds the nullable `managed_teams.reset_template`;
+        version 43 adds the `build_hosts` table (created by the schema script; where a job's build
+        outputs are, per host), the nullable `jobs.tree_unusable` (the workers whose copy of the
+        job's workspace could not be used, a JSON list; null: none) and writes `shards.instance_of`
+        again: an instance row `B@H` runs build `B` on host `H` when a shard placed there needs its
+        outputs.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
-        schema only and rewrites no row. Since version 28 nothing writes
-        `shards.instance_of`: it marks the instance rows of jobs from before, which nothing runs.
+        schema only and rewrites no row. From version 28 to 42 nothing wrote
+        `shards.instance_of`: the instance rows of jobs from before 28 belong to jobs that ended.
         Processes from before it name their insert columns and read
         rows by name, so the column is invisible to them. The check and the
         change run in one write transaction, so concurrent openers apply it once.
@@ -887,6 +912,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE jobs DROP COLUMN placed_core_s")
             if "submitted" not in jcols:  # version 30
                 conn.execute("ALTER TABLE jobs ADD COLUMN submitted TEXT")
+            if "tree_unusable" not in jcols:  # version 43
+                conn.execute("ALTER TABLE jobs ADD COLUMN tree_unusable TEXT")
             conn.execute("DROP TABLE IF EXISTS job_submits")  # version 30
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_messages_origin ON messages(origin_topic, created_at) "
@@ -4627,6 +4654,7 @@ class LocalStore:
             d = dict(row)
             d.pop("submitted", None)  # for audit only
             d["manifest"] = json.loads(d["manifest"])
+            d["tree_unusable"] = json.loads(d["tree_unusable"] or "[]")
             d["cancel_shards"] = json.loads(d.pop("cancel_shards_json", "[]"))
             d["cancel_requested"] = bool(d["cancel_requested"])
             d["archived"] = bool(d["archived"])
@@ -4634,6 +4662,9 @@ class LocalStore:
                 "SELECT * FROM shards WHERE job_id = ? ORDER BY rowid ASC", (job_id,)
             ).fetchall()
             d["shards"] = [dict(s) for s in shards]
+            d["build_hosts"] = [dict(r) for r in conn.execute(
+                "SELECT build_id, host, state, run, tree, started_at, ended_at FROM build_hosts "
+                "WHERE job_id = ? ORDER BY build_id, host", (job_id,)).fetchall()]
             return d
 
     def active_queue_names(self) -> list[str]:
@@ -4765,15 +4796,40 @@ class LocalStore:
         archived: bool | None = None,
         shards: list[dict[str, Any]] | None = None,
         host: str | None = None,
+        instances: list[dict[str, Any]] | None = None,
+        build_hosts: list[dict[str, Any]] | None = None,
+        tree_unusable: list[str] | None = None,
     ) -> None:
         """Update a job and its shards in one transaction. `host`: the host the job is bound to
-        (written with its first start, or when it moves home)."""
+        (written with its first start, or when it moves home); nothing writes it since build
+        outputs are kept per host. `instances`: instance rows to add before `shards` updates them
+        (`shard_id` `B@H`, `instance_of` `B`; one that exists already is left to `shards`).
+        `build_hosts`: rows of the `build_hosts` table to write (`build_id`, `host`, and `state`,
+        `run`, `tree`, `started_at`, `ended_at`), or to delete (`state` None). `tree_unusable`: the
+        workers whose copy of the job's workspace could not be used (the whole list)."""
         with self._tx(write=True) as conn:
+            for inst in instances or []:
+                conn.execute(
+                    "INSERT OR IGNORE INTO shards(job_id, shard_id, state, instance_of) VALUES (?, ?, 'pending', ?)",
+                    (job_id, str(inst["shard_id"]), str(inst["instance_of"])))
+            for b in build_hosts or []:
+                if b.get("state") is None:
+                    conn.execute("DELETE FROM build_hosts WHERE job_id = ? AND build_id = ? AND host = ?",
+                                 (job_id, b["build_id"], b["host"]))
+                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO build_hosts(job_id, build_id, host, state, run, tree, started_at, "
+                        "ended_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                        (job_id, b["build_id"], b["host"], b["state"], b["run"], b.get("tree"),
+                         b.get("started_at"), b.get("ended_at")))
             sets: list[str] = []
             params: list[Any] = []
             if host is not None:
                 sets.append("host = ?")
                 params.append(host)
+            if tree_unusable is not None:
+                sets.append("tree_unusable = ?")
+                params.append(json.dumps(sorted(set(tree_unusable))))
             if state is not None:
                 sets.append("state = ?")
                 params.append(state)
