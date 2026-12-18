@@ -7,6 +7,7 @@ colours and follows a change."""
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import unittest
@@ -406,6 +407,12 @@ assert.deepEqual(writes, ["hello", "retry:hello"]);
                        ".tterm .xterm-viewport::-webkit-scrollbar-thumb {",
                        "@supports not selector(::-webkit-scrollbar) { .tterm .xterm-viewport { scrollbar-width: thin;"):
             self.assertIn(needle, page)
+
+    def test_the_frame_around_a_terminal_has_the_terminals_background(self) -> None:
+        # The card's frame (4px padding) must not show the card colour around the terminal's `--term`.
+        rule = re.search(r"^\.tterm \{([^}]*)\}", PAGE.read_text(), re.MULTILINE)
+        self.assertIsNotNone(rule)
+        self.assertIn("background: var(--term);", rule.group(1))
 
     def test_terminals_follow_the_page_theme(self) -> None:
         subprocess.run(["node", "-e", r"""
