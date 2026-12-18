@@ -237,7 +237,6 @@ class Bridge:
                 os.close(fd)
                 fd = next_fd
             entries: list[str] = []
-            truncated = False
             with os.scandir(fd) as found:
                 for entry in found:
                     try:
@@ -245,13 +244,10 @@ class Bridge:
                             continue
                     except OSError:  # one removed meanwhile does not end the listing
                         continue
-                    if len(entries) == DIR_LIST_MAX:
-                        truncated = True
-                        break
                     entries.append(entry.name)
             entries.sort(key=str.casefold)
             return {"path": str(p), "parent": None if p.parent == p else str(p.parent),
-                    "entries": entries, "truncated": truncated}
+                    "entries": entries[:DIR_LIST_MAX], "truncated": len(entries) > DIR_LIST_MAX}
         except OSError as e:
             if e.errno in (errno.ENOTDIR, errno.ELOOP):
                 raise UsageError(f"{p} is not a directory without symbolic links") from e

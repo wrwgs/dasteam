@@ -216,10 +216,13 @@ class TestDirectoryBridge(unittest.TestCase):
 
         crowded = self.root / "crowded"
         crowded.mkdir()
-        for i in range(201):
+        for i in reversed(range(250)):
             (crowded / f"d{i:03}").mkdir()
-        code, res = self.dirs(str(crowded))
-        self.assertEqual((code, len(res["entries"]), res["truncated"]), (200, 200, True))
+        code, first = self.dirs(str(crowded))
+        code_again, second = self.dirs(str(crowded))
+        expected = [f"d{i:03}" for i in range(200)]
+        self.assertEqual((code, first["entries"], first["truncated"]), (200, expected, True))
+        self.assertEqual((code_again, second), (code, first))
 
 
 class TestDirectoryDashboardRelay(unittest.TestCase):
