@@ -409,6 +409,10 @@ The `worker_received_at` and `worker_launch_at` keys are present only for a run 
 | `tree_prepare_timeout_s` | 600 | Separate remote host-tree preparation ceiling in seconds |
 | `tree_max_files` | 60000 | Maximum regular files in a remote host-tree snapshot |
 | `persistent_tree_limit` | 0 | Host-tree generations a worker keeps for `persistent_tree` jobs, unless started with `--persistent-trees` ([machines.md](machines.md#persistent-generations)) |
+| `git_root` | unset | Directory of the git server's bare repositories on the dispatcher's host; set, a job is submitted as a commit ([machines.md](machines.md#git-server-and-checkouts)) |
+| `submit_untracked_max_mib` | 50 | Largest untracked file a job's commit takes; a larger one refuses the submit |
+| `submit_untracked_total_mib` | 500 | Most the untracked, not ignored files together may total in a job's commit; more refuses the submit |
+| `checkout_limit` | 4 | Ready checkouts a worker with `--git-url` keeps, unless started with `--checkout-limit` |
 | `max_starts_per_tick` | auto | Start pacing |
 | `job_cap` | none | Running jobs at once |
 | `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |

@@ -825,6 +825,33 @@ def remove_tree(path: str | Path) -> None:
         _remove_tree(p)
 
 
+def rewrite_run_spec(spec: dict[str, Any], workspace: str, tree: str) -> dict[str, Any]:
+    """`spec` for a run in the host tree `tree`: the workspace prefix, as given and as its real path,
+    replaced by the tree's path (at path boundaries, `rewrite_prefix`) in its `cwd`, its env
+    values and its command. A run that would still name a path in the workspace (`path_residue`)
+    is refused (`MirrorError`): in the tree it would read or write the workspace the home build is
+    building, so it runs on the home build instead."""
+    forms = [os.path.normpath(workspace)]
+    real = os.path.realpath(workspace)
+    if real not in forms:
+        forms.append(real)
+
+    def rw(v: str) -> str:
+        for form in forms:
+            v = rewrite_prefix(v, form, tree)
+        left = next((f for f in forms if path_residue(v.replace(tree, ""), f)), None)
+        if left is not None:
+            raise MirrorError(f"{v!r} still names a path in the workspace {left}")
+        return v
+
+    out = dict(spec)
+    out["cwd"] = rw(str(spec.get("cwd") or ""))
+    out["env"] = {str(k): rw(str(v)) for k, v in (spec.get("env") or {}).items()}
+    cmd = spec.get("cmd")
+    out["cmd"] = rw(cmd) if isinstance(cmd, str) else [rw(str(c)) for c in cmd or []]
+    return out
+
+
 def rewrite_prefix(value: str, old: str, new: str) -> str:
     """`value` with each occurrence of the path `old` that stands at path boundaries replaced by
     `new`: preceded by the start or a delimiter (blank, quote, `=`, `:`, ...), and followed by the
