@@ -293,6 +293,15 @@ assert.deepEqual(copied, ["api:x", "field:y", "field:z", "field:w"]);
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
+    def test_a_terminals_scrollbar_is_always_visible(self) -> None:
+        # A scrollbar styled by the page is drawn by the page, so it does not hide until a scroll as the
+        # system's overlay scrollbars do; where the engine has no styled scrollbar, the standard properties.
+        page = PAGE.read_text()
+        for needle in (".tterm .xterm-viewport::-webkit-scrollbar { width: 10px; }",
+                       ".tterm .xterm-viewport::-webkit-scrollbar-thumb {",
+                       "@supports not selector(::-webkit-scrollbar) { .tterm .xterm-viewport { scrollbar-width: thin;"):
+            self.assertIn(needle, page)
+
     def test_terminals_follow_the_page_theme(self) -> None:
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
