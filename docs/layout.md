@@ -50,7 +50,7 @@ The Team card lists the members and leads to their terminals; it holds no termin
 A terminal card is a view of a member's tmux session ([managed.md](managed.md#terminals-on-the-web-page)): opening and closing it never starts or ends the member.
 
 1. **Open.** A click on the member's roster row adds its terminal card at the end of the column right of the roster card, or of the roster's own column when it is the last. A terminal card closed before reopens in its last place, at its last size. The card attaches to the session and takes the keyboard.
-2. **Header.** The member's name and session state, its last activity, **Files**, the lifecycle buttons (**Start**, **Stop**, **Restart**, with **fresh**), and the **×**.
+2. **Header.** The member's name and session state, its last activity, **Files**, the lifecycle buttons (**Start**, **Stop**, **Restart**, with **fresh**, and **Reset**), and the **×**.
 3. **Size.** The terminal's columns and rows follow the card's size: resizing the card or its column resizes the terminal.
 4. **Close.** The **×** detaches and removes the card. The member's session keeps running, and other viewers stay attached.
 5. **Exited session.** The card stays, shows the exit status, and offers **Start**.

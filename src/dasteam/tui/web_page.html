@@ -2587,10 +2587,21 @@ async function termPost(path, body) {
   if (!r.ok) throw new Error(res.error || r.statusText);
   return res;
 }
+// The lifecycle controls of a terminal card (docs/managed.md), each with its button's tooltip; `fresh`
+// is of Start and Restart. Reset ends the CLI and starts a new conversation with the reset prompt.
+const TERM_CONTROLS = { start: null, stop: null, restart: null, reset: "stop the CLI, then a new conversation with the team's reset prompt" };
+// What a control asks of the server, and what the card says once it is done (`res`, the answer).
+function termControlBody(action, fresh) {
+  return { action, fresh: (action === "start" || action === "restart") && fresh };
+}
+function termControlDone(action, fresh, res) {
+  if (action === "stop") return res.stopped ? "stopped" : res.why || "";
+  return action === "reset" ? "started (reset: a new conversation with the reset prompt)" : `started (${fresh ? "fresh" : "resuming"})`;
+}
 // A lifecycle button (`b`: the card's, or the roster entry's Start).
 async function termControl(c, action, b = c.buttons[action]) {
   if (c.busy) return;
-  if (action !== "start" && !b.classList.contains("armed")) {  // Stop and Restart ask once more in the card
+  if (action !== "start" && !b.classList.contains("armed")) {  // Stop, Restart and Reset ask once more in the card
     b.classList.add("armed"); b.textContent = `confirm ${action}`;
     setTimeout(() => { b.classList.remove("armed"); b.textContent = action[0].toUpperCase() + action.slice(1); }, 5000);
     return;
@@ -2600,9 +2611,10 @@ async function termControl(c, action, b = c.buttons[action]) {
   c.busy = true; for (const x of all) x.disabled = true;
   termNote(c, `${action}…`);
   try {
+    const fresh = c.fresh.checked;
     const res = await termPost(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/control`,
-                               { action, fresh: action !== "stop" && c.fresh.checked });
-    termNote(c, action === "stop" ? (res.stopped ? "stopped" : res.why || "") : `started (${c.fresh.checked ? "fresh" : "resuming"})`);
+                               termControlBody(action, fresh));
+    termNote(c, termControlDone(action, fresh, res));
   } catch (e) { termNote(c, String(e.message || e), true); }
   c.busy = false; for (const x of all) x.disabled = false;
 }
@@ -3196,8 +3208,8 @@ function termCard(topic, name) {
               asleep: false, sess: ["", "none"] };
   c.fields = { sess: el("span", { class: "tsess" }), act: el("span", { class: "num faint", title: "last activity" }) };
   c.buttons = {};
-  for (const a of ["start", "stop", "restart"])
-    c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), onclick: () => termControl(c, a) });
+  for (const [a, title] of Object.entries(TERM_CONTROLS))
+    c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), title, onclick: () => termControl(c, a) });
   c.rowStart = el("button", { type: "button", class: "tstart", text: "Start", title: "start the member's CLI",
                               onclick: ev => { ev.stopPropagation(); termControl(c, "start", c.rowStart); } });
   c.fresh = el("input", { type: "checkbox", title: "a new conversation with the first prompt" });
@@ -3207,7 +3219,7 @@ function termCard(topic, name) {
   c.host = el("div", { class: "tterm" });
   c.box = el("section", { class: "tcard", "aria-label": "terminal of " + name },
     el("h2", {}, el("span", { class: "tname", text: name }), c.fields.sess, c.fields.act,
-      el("span", { class: "tbtns" }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart,
+      el("span", { class: "tbtns" }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset,
         el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
     el("div", { class: "cbody" }, c.note, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));

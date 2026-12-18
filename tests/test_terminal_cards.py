@@ -56,7 +56,7 @@ const controls = [], termControl = (c, action, b) => controls.push([c.name, acti
 const attached = [], termAttach = c => { c.open = true; attached.push(c.name); };
 let renders = 0; const render = () => { renders++; };
 const openDir = () => {}, addCard = () => ({ box: new Node("add") });
-eval(["term", "rosterView", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState"]
+eval(["term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
         "renderRoster", "termCard", "termShow", "termClose", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
@@ -192,6 +192,50 @@ assert.equal(renders, 3);
 const line = pick(/^try \{ ui\.openAsleep = .*$/m);
 ui.openAsleep = new Set(); eval(line);
 assert.deepEqual([...ui.openAsleep], ["u"]);
+""", str(PAGE)], check=True)
+
+    def test_reset_asks_for_a_confirm_and_starts_a_new_conversation(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const timers = [], setTimeout = f => timers.push(f);
+const posted = [], notes = [];
+let reply = {};
+const termPost = async (path, body) => { posted.push([path, body]); return reply; };
+const termNote = (c, text, bad) => notes.push([text, Boolean(bad)]);
+class Button {
+  constructor(text) { this.textContent = text; this.disabled = false; const on = new Set();
+                      this.classList = { add: k => on.add(k), remove: k => on.delete(k), contains: k => on.has(k) }; }
+}
+eval(pick(/^const TERM_CONTROLS = .*$/m).replace("const", "var") + "\n"
+     + ["termControlBody", "termControlDone", "termControl"].map(n => pick(new RegExp("^async function " + n + "\\(.*?^}|^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+(async () => {
+// A terminal card's buttons: Start, Stop, Restart and Reset, Reset with a tooltip saying what it does.
+assert.deepEqual(Object.keys(TERM_CONTROLS), ["start", "stop", "restart", "reset"]);
+assert.match(TERM_CONTROLS.reset, /reset prompt/);
+const c = { topic: "t", name: "Ada", busy: false, fresh: { checked: true }, rowStart: new Button("Start"), buttons: {} };
+for (const a of Object.keys(TERM_CONTROLS)) c.buttons[a] = new Button(a[0].toUpperCase() + a.slice(1));
+// The first click asks for a confirm, as Stop and Restart do; unconfirmed, the button comes back.
+await termControl(c, "reset");
+assert.deepEqual([posted, c.buttons.reset.textContent, c.buttons.reset.classList.contains("armed")], [[], "confirm reset", true]);
+timers.pop()();
+assert.deepEqual([c.buttons.reset.textContent, c.buttons.reset.classList.contains("armed")], ["Reset", false]);
+// Confirmed: a reset, never fresh (a reset is a new conversation with the reset prompt), and the card says so.
+reply = { name: "Ada", started: true };
+await termControl(c, "reset");
+await termControl(c, "reset");
+assert.deepEqual(posted, [["term/t/Ada/control", { action: "reset", fresh: false }]]);
+assert.deepEqual(notes.slice(-2), [["reset…", false], ["started (reset: a new conversation with the reset prompt)", false]]);
+assert.deepEqual([c.buttons.reset.textContent, c.busy, [...Object.values(c.buttons), c.rowStart].some(b => b.disabled)], ["Reset", false, false]);
+// The others as before: Start without a confirm, fresh with Start and Restart only.
+posted.length = 0;
+await termControl(c, "start");
+assert.deepEqual(posted, [["term/t/Ada/control", { action: "start", fresh: true }]]);
+assert.deepEqual([termControlBody("stop", true), termControlBody("restart", true)], [{ action: "stop", fresh: false }, { action: "restart", fresh: true }]);
+assert.deepEqual([termControlDone("restart", false, {}), termControlDone("stop", false, { stopped: false, why: "not running" })],
+                 ["started (resuming)", "not running"]);
+})().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
     def test_a_terminal_link_reattaches_by_itself(self) -> None:
