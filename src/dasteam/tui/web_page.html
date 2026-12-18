@@ -811,8 +811,16 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .taddform { display: grid; grid-template-columns: max-content 1fr; gap: 6px 10px; padding: 8px 12px 10px; align-items: center; }
 .taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
   background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 6px; min-width: 0; }
-.taddform textarea { min-height: 4.5em; resize: vertical; }
+.taddform textarea { min-height: 4.5em; resize: vertical; width: 100%; }
 .taddform .tactions { grid-column: 2; display: flex; gap: 8px; align-items: center; }
+.taddform .tcwd { display: flex; gap: 6px; align-items: center; }
+.taddform .tcwd input { flex: 1; }
+.taddform .tprompt { display: flex; flex-direction: column; gap: 5px; align-items: flex-start; }
+.tdirpicker { display: grid; gap: 5px; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
+.tdirpicker[hidden] { display: none; }
+.tdirbar { display: flex; gap: 6px; align-items: center; min-width: 0; }
+.tdirbar .mono { flex: 1; overflow-wrap: anywhere; }
+.tdirlist { display: flex; flex-wrap: wrap; gap: 4px; max-height: 150px; overflow: auto; }
 </style>
 </head>
 <body>
@@ -2677,6 +2685,12 @@ async function termPost(path, body) {
   if (!r.ok) throw new Error(res.error || r.statusText);
   return res;
 }
+async function termGet(path, params) {
+  const r = await fetch(`${path}?${new URLSearchParams(params)}`, { headers: { "X-Dasteam-Token": snap.token } });
+  const res = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(res.error || r.statusText);
+  return res;
+}
 // The lifecycle controls of a terminal card (docs/managed.md), each with its button's tooltip; `fresh`
 // is of Start and Restart. Reset ends the CLI and starts a new conversation with the reset prompt.
 const TERM_CONTROLS = { start: null, stop: null, restart: null, reset: "stop the CLI, then a new conversation with the team's reset prompt" };
@@ -3561,6 +3575,25 @@ function termDetach(c) {
   c.host.replaceChildren();
   termNote(c, "");
 }
+// The add form's two remembered values are per team and stay in this browser. No page or bridge
+// credential is part of this record; the prompt still goes to the host only as part of an add.
+function addRead() {
+  try {
+    const all = JSON.parse(localStorage.getItem("dasteam-add-member") || "{}");
+    return all && typeof all === "object" && !Array.isArray(all) ? all : {};
+  } catch (e) { return {}; }
+}
+function addSaved(team) {
+  const all = addRead(), s = Object.prototype.hasOwnProperty.call(all, team.topic) ? all[team.topic] : null;
+  return s && typeof s === "object" ? { cwd: typeof s.cwd === "string" ? s.cwd : "",
+                                        prompt: typeof s.prompt === "string" ? s.prompt : null }
+                                      : { cwd: "", prompt: null };
+}
+function addWrite(topic, saved) {
+  const all = Object.assign(Object.create(null), addRead());
+  all[topic] = saved;
+  try { localStorage.setItem("dasteam-add-member", JSON.stringify(all)); } catch (e) {}
+}
 function addCard(team) {
   const f = {};
   const input = (name, attrs) => (f[name] = el("input", { name, ...attrs }));
@@ -3570,21 +3603,64 @@ function addCard(team) {
     ...(team.proxies || []).map(x => el("option", { value: x, text: x }))]);
   const proxyable = () => { f.proxy.disabled = !(team.proxy_clis || []).includes(f.cli.value); if (f.proxy.disabled) f.proxy.value = ""; };
   f.cli.addEventListener("change", proxyable); proxyable();
+  const saved = addSaved(team), template = team.prompt_template || "";
   f.prompt = el("textarea", { name: "prompt" });
-  f.prompt.value = team.prompt_template || "";
-  const a = { team, f, template: team.prompt_template || "" };
+  f.prompt.value = saved.prompt === null ? template : saved.prompt;
+  f.cwd = input("cwd", { required: "", placeholder: `absolute, on ${team.host}`, value: saved.cwd });
+  const a = { team, f, template, saved, dirGeneration: 0, dirParent: null, cwdPath: null };
+  a.reset = el("button", { type: "button", text: "Reset to team template", onclick: () => {
+    f.prompt.value = template;
+    a.saved = { cwd: a.saved.cwd, prompt: null };
+    addWrite(team.topic, a.saved);
+  } });
+  a.browse = el("button", { type: "button", text: "Browse…", title: "choose a directory on the team's host",
+                            onclick: () => addBrowse(a) });
+  a.dirUp = el("button", { type: "button", text: "Up", disabled: true, onclick: () => a.dirParent ? addBrowse(a, a.dirParent) : null });
+  a.dirSelect = el("button", { type: "button", text: "Select", disabled: true, onclick: () => {
+    if (!a.cwdPath) return;
+    f.cwd.value = a.cwdPath;
+    a.picker.hidden = true;
+  } });
+  a.dirPath = el("span", { class: "mono" });
+  a.dirList = el("div", { class: "tdirlist" });
+  a.dirNote = el("span", { class: "muted" });
+  a.picker = el("div", { class: "tdirpicker" },
+    el("div", { class: "tdirbar" }, a.dirUp, a.dirPath, a.dirSelect), a.dirList, a.dirNote);
+  a.picker.hidden = true;
   a.note = el("span", { class: "muted" });
   a.button = el("button", { type: "submit", text: "Add member" });
   const row = (label, field) => [el("label", { text: label }), field];
   a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } },
     row("name", input("name", { required: "", pattern: "[A-Za-z0-9][A-Za-z0-9_-]*" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
-    row("working directory", input("cwd", { required: "", placeholder: `absolute, on ${team.host}` })),
+    row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), el("span"), a.picker,
     row("model", input("model", { placeholder: "the CLI's default" })), row("LLM gateway", f.proxy),
-    row("first prompt", f.prompt), row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
+    row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset)),
+    row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
     el("div", { class: "tactions" }, a.button, a.note));
   a.box = a.form;
   return a;
+}
+async function addBrowse(a, path = null) {
+  if (path === null && !a.picker.hidden) { a.picker.hidden = true; return; }
+  a.picker.hidden = false;
+  const generation = ++a.dirGeneration;
+  a.dirList.replaceChildren(); a.dirNote.textContent = "loading…";
+  a.dirSelect.disabled = true; a.dirUp.disabled = true;
+  try {
+    const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/dirs`, { path: path === null ? a.saved.cwd : path });
+    if (generation !== a.dirGeneration) return;
+    a.cwdPath = res.path; a.dirParent = res.parent;
+    a.dirPath.textContent = res.path;
+    a.dirUp.disabled = !res.parent; a.dirSelect.disabled = false;
+    for (const name of res.entries) {
+      const to = (res.path === "/" ? "" : res.path) + "/" + name;
+      a.dirList.append(el("button", { type: "button", class: "tdirent", text: name, onclick: () => addBrowse(a, to) }));
+    }
+    a.dirNote.textContent = res.truncated ? "more directories are not shown" : "";
+  } catch (e) {
+    if (generation === a.dirGeneration) { a.dirPath.textContent = ""; a.dirNote.textContent = String(e.message || e); }
+  }
 }
 async function submitAdd(a) {
   const f = a.f, prompt = f.prompt.value.trim();
@@ -3596,6 +3672,8 @@ async function submitAdd(a) {
   a.button.disabled = true; a.note.className = "muted"; a.note.textContent = "adding… (moving a running member waits for its turn to end)";
   try {
     const res = await termPost(`term/${encodeURIComponent(a.team.topic)}/add`, body);
+    a.saved = { cwd: body.cwd, prompt: body.prompt };
+    addWrite(a.team.topic, a.saved);
     a.note.textContent = "";
     f.name.value = ""; f.model.value = ""; f.args.value = "";
     if (activePopup === "addmember") setPopup(null);

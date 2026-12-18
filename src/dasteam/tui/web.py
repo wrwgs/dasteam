@@ -688,6 +688,23 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                         self.send_header(k, v)
                     self.end_headers()
                     self.wfile.write(body)
+                elif m := re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/dirs", path):
+                    # The add-member picker predates a member: list only directory names on the host.
+                    params = urllib.parse.parse_qs(query)
+                    given = self.headers.get("X-Dasteam-Token") or ""
+                    if not secrets.compare_digest(given, dash.token):
+                        self._json({"error": "stale page: reload it"}, 403)
+                        return
+                    if not self._origin_ok(required=False):
+                        self._json({"error": "forbidden origin"}, 403)
+                        return
+                    q = urllib.parse.urlencode({"path": (params.get("path") or [""])[0]})
+                    try:
+                        code, res = dash.bridge_call(m.group(1).lower(), f"/dirs?{q}", None, timeout=30.0)
+                        self._json(res, code)
+                    except (NotFound, Conflict) as e:
+                        self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
+                    return
                 elif (m := TERM_RE.fullmatch(path)) and websocket.is_upgrade(self.headers):
                     self.close_connection = True
                     self._terminal(m.group(1).lower(), m.group(2), query)
