@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .. import scratch
+from .. import scratch, scratch_report
 from ..adapters.base import detect_cli_session
 from ..adapters.grok import session_model as grok_session_model
 from ..adapters.launch import ADAPTERS
@@ -145,6 +145,34 @@ def _takeover(store: Any, config: DasteamConfig, *, topic: str, manager: str, me
                               subject=f"Takeover: {member_disp}'s work is yours", body="\n".join(lines))
     return {"member": member_disp, "successor": succ_disp, "tasks": [t["id"] for t in tasks], "trees": trees,
             "jobs": [j["id"] for j in jobs], "message_id": sent.get("id"), "over_limit": handed["over_limit"]}
+
+
+def _scratch_report(store: Any, config: DasteamConfig, args: argparse.Namespace) -> int:
+    """`msg scratch report`: the rows of the snapshot, verdicts decided now (owners, in use)."""
+    root = config.scratch_root
+    if root is None:
+        raise UsageError("msg scratch needs `[scratch] root` in config.toml")
+    if args.fresh is not None:
+        names = None if args.fresh == "*" else _split_csv([args.fresh])
+        if names is not None and (missing := [n for n in names if n not in set(scratch.entries(root))]):
+            raise UsageError(f"--fresh {','.join(missing)}: not a scratch tree under {root}")
+        try:
+            scratch_report.refresh(config, names)
+        except scratch_report.WalkBusy:
+            print(f"msg: another walk of {root} is running; run again when it ends", file=sys.stderr)
+            return EX_TEMPFAIL
+    snap = scratch_report.load_snapshot(config)
+    if snap is None:
+        raise UsageError(f"no snapshot of {root} yet: `msg scratch report --fresh` walks it")
+    rows = scratch_report.rows(snap, config, store.agent_states(), scratch_report.in_use_now(store, root),
+                               owner=args.owner)
+    if args.json:
+        _emit_json({"root": str(root), "walked_at": snap.get("walked_at"), "host": snap.get("host"),
+                    "cap_sys_admin": snap.get("cap_sys_admin"), "answerer": config.scratch_answerer,
+                    "notes": snap.get("notes") or [], "trees": rows})
+    else:
+        print(scratch_report.render(snap, rows, config, now_ts()))
+    return 0
 
 
 def _warn_over_limit(over: list[dict[str, Any]] | None) -> None:
@@ -539,6 +567,14 @@ def build_parser() -> StrictParser:
     pto = sub.add_parser("takeover", help="manager: hand a member's open tasks and scratch trees to a successor")
     pto.add_argument("member")
     pto.add_argument("--to", required=True, dest="successor", help="the member who takes the work on")
+
+    # scratch
+    psc = sub.add_parser("scratch", help="scratch trees: a sized report (nothing is removed)")
+    psc_sub = psc.add_subparsers(dest="scratch_cmd", required=True)
+    pscr = psc_sub.add_parser("report", help="one row per scratch tree: sizes, git state, verdict (from the snapshot)")
+    pscr.add_argument("--owner", help="only the trees of this agent (and its sub-agents)")
+    pscr.add_argument("--fresh", nargs="?", const="*", metavar="TREE,...",
+                      help="walk first: every tree (no value) or the trees named, then report")
 
     # standby
     psb = sub.add_parser("standby", help="manager: no work for a member's spare capacity now (clears its alert)")
@@ -935,6 +971,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                     cap = f" [free {res['free']}{', standing by' if res.get('standby') else ''}]"
                 print(f"status {res['agent']}:{cap} {res['status']}")
             return 0
+
+        if cmd == "scratch":
+            return _scratch_report(store, config, args)
 
         if cmd == "takeover":
             agent, topics, _, role = _resolve_identity(

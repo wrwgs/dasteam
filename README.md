@@ -150,6 +150,7 @@ dasteam managed restore                  # after a host or container restart
 |---|---|
 | [DESIGN.md](DESIGN.md) | Goals, the problems that drove them, the architecture and the decisions with their reasons |
 | [docs/team.md](docs/team.md) | The mailbox: roles, listeners and recovery per CLI, routing, tasks and briefs, sub-agents, levels and free slots, scratch trees, the team channel |
+| [docs/scratch.md](docs/scratch.md) | The scratch report: classes, hardlink- and reflink-aware sizes, git state and landed rules, identifiers, verdicts, cost |
 | [docs/queue.md](docs/queue.md) | Manifests and `queue.toml`, priorities and approval, `after`, `requires`, placement, admission control, memory protection, containment, services |
 | [docs/prediction.md](docs/prediction.md) | Learned history, memory reservation (typical peak, spread, floor, order-statistic bound), the predictor, the model and its trainer |
 | [docs/machines.md](docs/machines.md) | Remote workers, host trees, local mirrors, Lake cache pruning, deployment topologies, shared installs |

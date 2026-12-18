@@ -125,6 +125,8 @@ With `[scratch] root = "~/work/scratch"` in `config.toml`, each directory there 
 
 dasteam never deletes a tree; it makes ending without deciding impossible to miss. A sub-agent that finishes with trees left is held once by the SubagentStop hook and asked to remove them or name the kept ones in its report. `msg retire`, `msg leave --done` and a `[DONE]` status refuse while the agent owns trees not named in `--keep A,B` (or `--keep-all`). Trees whose owner ended 30 minutes ago are reported as `scratch_orphans` to whoever answers for them (a finished sub-agent's parent, a retired member's managers).
 
+`msg scratch report` lists every tree with its sizes (what removing it alone frees, hardlink- and reflink-aware), its git state and a verdict (`in-use`, `unlanded-work`, `unknown`, `landed`, `build-output-only`); see [scratch.md](scratch.md).
+
 ## Teams and the team channel
 
 A team is a topic; its managers are its active, non-sub-agent sessions joined with `--role manager`. Keep at least one joined while the team runs.

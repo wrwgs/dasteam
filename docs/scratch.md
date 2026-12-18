@@ -1,0 +1,115 @@
+# Scratch report
+
+`msg scratch report [--owner X] [--json] [--fresh [TREE,...]]` lists the scratch trees under
+`[scratch] root` ([team.md](team.md#scratch-trees)), one row per tree: owner, kind, sizes, age,
+git state and a verdict. It removes, moves and renames nothing; git runs with
+`--no-optional-locks`.
+
+The report reads a snapshot (`$DASTEAM_HOME/scratch-snapshot.json`). `--fresh` walks every tree
+first, `--fresh A,B` only those (the others keep their facts); without a snapshot the report asks
+for `--fresh`. One walk runs at a time per home: a second exits 75 (run again). The verdicts are
+decided at report time, with the owners' states and the in-use set as they are then; sizes and
+git state are as of the walk. A nightly walk is the next step (a scheduled queue job); today a
+walk runs on `--fresh` only.
+
+## Classes
+
+Inside a tree every entry is sorted by rule, never by a tree's or owner's name:
+
+- **checkout**: a directory at depth ≤ 3 with `.git` (a file: `worktree`; a directory: `clone`),
+  or one holding the marker of a configured identifier (below);
+- **build output**: a directory holding a `CACHEDIR.TAG` with the standard signature (Cargo writes
+  one into every target directory); or a directory named by `[[scratch.build]]` beside one of its
+  sibling manifests: by default `.lake` beside `lakefile.toml`/`lakefile.lean`, `target` beside
+  `Cargo.toml`, `node_modules` beside `package.json`, `__pycache__` anywhere. A `.lake` without a
+  lakefile or a `target` without either marker is not build output;
+- **metadata**: what an identifier names as its own;
+- **sources**: the rest of a checkout (its `.git` included);
+- **other**: everything else (logs, results, patches, notes, evidence).
+
+A tree's kind: the kind of the checkout at its top, else `container` (checkouts inside), else
+`plain`.
+
+## Sizes
+
+One `lstat` pass per tree, no `du`. `apparent` counts each link's allocated blocks. `frees>=` is
+what removing the tree alone returns, a lower bound:
+
+1. an inode counts only when all its links are inside the tree; otherwise (a build cache's link,
+   another tree's) it survives the removal and its bytes are `linked elsewhere`;
+2. of a counted inode's extents (FIEMAP, unprivileged, once per inode) only those not marked
+   shared count; shared extents (`shared`, reflinked copies) are freed with their last referrer,
+   which only btrfs `LOGICAL_INO` (`CAP_SYS_ADMIN`) can count: the report says so. A file without
+   an extent map (a filesystem without FIEMAP) counts by the inode rule alone (`unmapped`).
+
+Sums over trees are lower bounds of removing them together. `age` is the time since the newest
+mtime of a non-build file (build churn does not make a tree young).
+
+## Git state and landed
+
+Per checkout: tracked changes, untracked files, ignored entries that are not build output by the
+rule above, commits on `HEAD` (worktree) or on any local branch (clone) not reachable from a
+remote-tracking ref, a stash (clone only), and the linked worktrees a clone hosts in other trees.
+`HEAD` is **landed** when it is an ancestor of a remote's default branch
+(`refs/remotes/<r>/HEAD`, so no branch name is built in); or it is the head of a merged pull
+request of a GitHub remote (squash merges; one `gh pr list --state merged --limit 1000` per
+repository per walk); or, for a clean checkout, its tree is the tree of a commit on the default
+branch.
+
+## Identifiers
+
+dasteam knows no checkout tool. A checkout without `.git` (a copy) is recognised by a marker:
+
+```toml
+[[scratch.identifier]]
+marker = ".seed/seed.json"
+kind = "pair"
+command = "/path/to/seed-tree identify --json {dir}"
+```
+
+`{dir}` is the directory holding the marker. The command answers JSON on stdout: a list of
+sides, or `{"sides": [...], "metadata": [...]}`; each side `{"path", "commit", "exact", "landed",
+"metadata"}`, paths relative to `{dir}` or absolute and inside it. A side is landed when it is
+`exact` and `landed`; a side that is also a git checkout is decided by its git state. A failing
+command or a malformed answer makes the directory `unlanded-work` with the reason. Without a
+configured identifier such a directory is plain files (`unknown`).
+
+## Verdicts
+
+First match wins:
+
+1. `in-use`: a queued or running job's manifest names a path in the tree, or a process of this
+   host has its cwd or an open file under it;
+2. `unlanded-work`: some checkout has any of the git findings above, a `HEAD` that is not landed,
+   hosts worktrees of other trees, or an identified side that is not exactly a landed commit;
+3. `unknown`: every checkout is landed and clean, but the tree holds other files (their count,
+   bytes and largest paths are shown); only the owner decides;
+4. `landed`: at least one checkout, all landed and clean, nothing else but build output and
+   metadata;
+5. `build-output-only`: no checkout, nothing but build output (and empty directories).
+
+The owner state is a column: `active`, `ended` (retired, or a finished sub-agent), `left` (gone
+to come back), `none` (named after no agent). The answerer is who answers for the tree: the owner
+while active, else its parent while active, else `[scratch] answerer` (for trees whose owner
+chain has ended). The report only shows it.
+
+## Cost
+
+The walk is one `lstat` per entry and one FIEMAP per inode with blocks, so it is linear in the
+entries of the trees walked and reads no file contents. Git runs `status` (which does not
+descend into ignored directories) and a few ref queries per checkout; the git state and an
+identifier's answer are reused from the previous snapshot while their keys are unchanged
+(`HEAD`, the index's mtime, the repository's `FETCH_HEAD`/`packed-refs` mtimes, and the newest
+ctime of the checkout's non-build entries; for an identifier its marker's mtime and that ctime),
+so a repeated walk runs git and identifiers only for changed checkouts. Merged pull request
+heads cost one `gh` call per GitHub repository per walk. The report itself reads the snapshot,
+the job list and this host's `/proc`: no walk. Run whole-root walks at idle priority (`nice -n
+19 ionice -c3`, or as a queue job).
+
+## Not shown
+
+- Exact freed bytes of shared extents, and the bytes a set of trees frees together (both need the
+  referrers of shared extents);
+- processes of other hosts (each host's process record in the store is not built yet): the
+  in-use column covers job manifests and this host's processes;
+- removal: tiers and plans are later increments.

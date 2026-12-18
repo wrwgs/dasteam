@@ -242,6 +242,55 @@ def _scratch_root(raw: Any) -> Path | None:
     return Path(str(root)).expanduser() if root else None
 
 
+# Build output by rule (`dasteam.scratch_report`): a directory of this name beside one of these
+# files (none: anywhere) is reproducible from its sibling manifest. A directory holding a
+# `CACHEDIR.TAG` with the standard signature is build output whatever its name.
+DEFAULT_SCRATCH_BUILD: list[tuple[str, tuple[str, ...]]] = [
+    (".lake", ("lakefile.toml", "lakefile.lean")),
+    ("target", ("Cargo.toml",)),
+    ("node_modules", ("package.json",)),
+    ("__pycache__", ()),
+]
+
+
+@dataclass
+class ScratchIdentifier:
+    """`[[scratch.identifier]]`: a directory holding `marker` (a relative path) is a checkout
+    without `.git`, which `command` (`{dir}` is replaced by the directory) identifies, answering
+    JSON (see `dasteam.scratch_report.identify`). `kind` names such trees in the report."""
+
+    marker: str
+    command: str
+    kind: str = "identified"
+
+
+def _scratch_build(raw: Any) -> list[tuple[str, tuple[str, ...]]]:
+    rules = raw.get("build") if isinstance(raw, dict) else None
+    if not isinstance(rules, list):
+        return list(DEFAULT_SCRATCH_BUILD)
+    out: list[tuple[str, tuple[str, ...]]] = []
+    for r in rules:
+        if isinstance(r, dict) and str(r.get("name") or "").strip():
+            beside = r.get("beside") or []
+            out.append((str(r["name"]), tuple(str(b) for b in ([beside] if isinstance(beside, str) else beside))))
+    return out
+
+
+def _scratch_identifiers(raw: Any) -> list[ScratchIdentifier]:
+    rules = raw.get("identifier") if isinstance(raw, dict) else None
+    out: list[ScratchIdentifier] = []
+    for r in rules if isinstance(rules, list) else []:
+        if isinstance(r, dict) and r.get("marker") and r.get("command"):
+            out.append(ScratchIdentifier(marker=str(r["marker"]), command=str(r["command"]),
+                                         kind=str(r.get("kind") or "identified")))
+    return out
+
+
+def _scratch_answerer(raw: Any) -> str | None:
+    who = raw.get("answerer") if isinstance(raw, dict) else None
+    return str(who).strip() or None if who else None
+
+
 def default_local_name() -> str:
     """This machine's short host name (without its domain)."""
     return socket.gethostname().split(".", 1)[0] or "local"
@@ -268,6 +317,12 @@ class DasteamConfig:
     # `[scratch] root`: the directory agents create their scratch trees in, each named after its
     # owner (see `dasteam.scratch`); None turns the scratch checks off.
     scratch_root: Path | None = None
+    # `[scratch] answerer`: who answers for trees whose owner chain has ended (no active owner or
+    # parent); `[[scratch.build]]` (name, beside) and `[[scratch.identifier]]` (marker, command):
+    # the rules of `msg scratch report` (see `dasteam.scratch_report`).
+    scratch_answerer: str | None = None
+    scratch_build: list[tuple[str, tuple[str, ...]]] = field(default_factory=lambda: list(DEFAULT_SCRATCH_BUILD))
+    scratch_identifiers: list[ScratchIdentifier] = field(default_factory=list)
     # `[brief] cards`: project files appended to every `msg brief` (project rules for sub-agents).
     brief_cards: list[Path] = field(default_factory=list)
     # `[monitor]`: defaults for `dasteam monitor` (`manager`, `topic`), so `dasteam_ctrl` needs no flags.
@@ -562,6 +617,9 @@ def load_config(
         queues=queues,
         local=_local_cfg(merged.get("local"), home_raw.get("local")),
         scratch_root=_scratch_root(merged.get("scratch")),
+        scratch_answerer=_scratch_answerer(merged.get("scratch")),
+        scratch_build=_scratch_build(merged.get("scratch")),
+        scratch_identifiers=_scratch_identifiers(merged.get("scratch")),
         brief_cards=[Path(str(p)).expanduser() for p in ((merged.get("brief") or {}).get("cards") or [])]
         if isinstance(merged.get("brief"), dict) else [],
         monitor=dict(merged["monitor"]) if isinstance(merged.get("monitor"), dict) else {},
