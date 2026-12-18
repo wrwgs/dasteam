@@ -50,6 +50,17 @@ class CliAdapter:
     # their terminal clients' threads: Codex's `codex app-server`. The server runs the hooks and
     # tool commands of every session, so it is no session's CLI: ending it ends all of them.
     shared_server: str | None = None
+    # How a session of this CLI arms its listener, as the team skill gives it for the CLI: `{name}`
+    # and `{team}` are the member's, `{manager}` is " --manager" for a manager, `{free}` is the
+    # `--free` option it declares (none for an architect) and empty otherwise.
+    listener: str = 'background `msg wait --status "..."{free}{manager}`'
+
+    def listener_for(self, name: str, team: str, *, manager: bool, architect: bool, free: str | None) -> str:
+        """The command text that arms a listener for `name` of `team` in this CLI. An architect
+        declares no free slots; the others declare theirs, `free` as last recorded (`L6=1,L5=2`,
+        `0` when none), else a placeholder for what they have."""
+        declared = "" if architect else f" --free {free or '<your free slots>'}"
+        return self.listener.format(name=name, team=team, manager=" --manager" if manager else "", free=declared)
     # The options that connect a client to that server (`codex --remote unix://SOCKET`). Without
     # them a client given a model or an effort starts a server of its own, and its thread is then
     # not on the shared server's control socket, where hooks, watchers and recovery reach it.
@@ -110,12 +121,16 @@ ADAPTERS: dict[str, CliAdapter] = {
     "claude": CliAdapter("claude", "claude", "--model", ("--resume",)),
     "codex": CliAdapter("codex", "codex", "--model", ("resume",), resume_id_last=True,
                         resume_fields=("thread_id", "session_id"), shared_server="app-server",
+                        listener="background `dasteam watch --cli codex --as {name} --topic {team}{manager}`; "
+                                 "when it wakes you, run `msg check --status \"...\"{free}`",
                         connect=lambda: ["--remote", f"unix://{default_codex_socket()}"]),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.
     "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",)),
     # Grok Build runs its hooks and tool commands in its agent host, a `node` process it starts
     # under a `sh` supervisor: `grok` -> `sh` -> `node` -> the command's shell.
-    "grok": CliAdapter("grok", "grok", "--model", ("--resume",), proxy=False, helpers=frozenset({"node"})),
+    "grok": CliAdapter("grok", "grok", "--model", ("--resume",), proxy=False, helpers=frozenset({"node"}),
+                    listener='`msg wait --status "..."{free}{manager}` as a Shell background task with '
+                             '`block_until_ms` 0'),
 }
 # The CLIs a managed team runs: those whose launch and resume lines have been verified.
 MANAGED_CLIS = tuple(ADAPTERS)
