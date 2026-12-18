@@ -393,6 +393,11 @@ assert.deepEqual(writes, ["hello", "retry:hello"]);
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
+    def test_tmux_sends_its_copies_but_takes_no_clipboard_from_a_program(self) -> None:
+        conf = (PAGE.parents[2] / "dasteam/managed/tmux.conf").read_text()
+        values = [ln.split()[-1] for ln in conf.splitlines() if ln.startswith("set -s set-clipboard ")]
+        self.assertEqual(values, ["external"])  # `on` would also pass a program's OSC 52 on to the page
+
     def test_a_terminals_scrollbar_is_always_visible(self) -> None:
         # A scrollbar styled by the page is drawn by the page, so it does not hide until a scroll as the
         # system's overlay scrollbars do; where the engine has no styled scrollbar, the standard properties.

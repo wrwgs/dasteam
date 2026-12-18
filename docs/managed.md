@@ -74,7 +74,7 @@ The topic must exist (`msg topic create`), as today: `create` never creates a to
   - `history-limit 50000`;
   - `status off`: no status line, since the member's row names it and a terminal attaches to one session;
   - colours whatever shell started the server: `NO_COLOR` and `FORCE_COLOR` unset and `COLORTERM=truecolor` in the global environment the panes inherit (an agent's tool shell sets `NO_COLOR` and a dumb `TERM`), and 24-bit colour to the clients (`xterm-256color:RGB`);
-  - links (`hyperlinks`) and clipboard (`set-clipboard on`). A terminal opens a web link in a new tab: a URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, passed through by tmux). Files open in the file card ([Terminals on the web page](#terminals-on-the-web-page)).
+  - links (`hyperlinks`) and clipboard (`set-clipboard external`: tmux's own copies reach the system clipboard, a program's OSC 52 does not). A terminal opens a web link in a new tab: a URL in the output (web-links add-on) or a hyperlink the CLI writes (OSC 8, passed through by tmux). Files open in the file card ([Terminals on the web page](#terminals-on-the-web-page)).
 
 ## A member's session
 
