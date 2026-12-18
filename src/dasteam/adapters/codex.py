@@ -169,3 +169,12 @@ def wake_codex_thread(
         return {"ok": True, "thread_id": thread_id, "result": res}
     finally:
         sock.close()
+
+
+def thread_status(thread_id: str, *, socket_path: Path | None = None, timeout_s: float = 10.0) -> str | None:
+    """The status type of `thread_id` in the host's shared Codex server (`idle`, `active`, ...), read
+    through its control socket; None when the server reports none. Raises `OSError`, `EOFError`,
+    `RuntimeError` or `TimeoutError` when the socket cannot be reached or the server refuses."""
+    res = wake_codex_thread(thread_id=thread_id, prompt="", socket_path=socket_path, check_only=True,
+                            timeout_s=timeout_s)
+    return res.get("status")

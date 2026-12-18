@@ -449,7 +449,8 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(self.next_argv(),
                          ["resume", "--model", "m", "--no-alt-screen", "THREAD", "Welcome back, Hermes of alpha."])
 
-    def running_member(self, *, host: str | None = None, cli: str = "claude", by_turn: bool = True) -> int:
+    def running_member(self, *, host: str | None = None, cli: str = "claude", by_turn: bool = True,
+                       thread_id: str | None = None) -> int:
         """Hermes, running outside any session: a CLI process and its session, which records the
         process at a turn end (`by_turn`) or not yet."""
         # Not a child of this process (a CLI started elsewhere), so nothing here has to reap it.
@@ -458,7 +459,7 @@ class TestLifecycle(unittest.TestCase):
         pid = int(out.strip())
         self.addCleanup(lambda: pid_alive(pid) and os.kill(pid, signal.SIGKILL))
         self.h.store.join_session(session_id="RUN-1", agent="Hermes", topics=["alpha"], cli=cli,
-                                  host=host or socket.gethostname())
+                                  host=host or socket.gethostname(), thread_id=thread_id)
         if by_turn:
             self.h.store.touch_turn(session_id="RUN-1", cli_pid=pid)
         return pid
@@ -561,6 +562,149 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(self.next_argv(), ["--resume", "RUN-1", RESUME_PROMPT])
 
 
+    # -- a Codex member: a thread in the host's shared server ------------------------------------
+
+    SERVER_ARGV = ["codex", "app-server", "--listen", "unix://", "--managed-daemon"]
+
+    def shared(self, *pids: int) -> Any:
+        """Process `pids` run `codex app-server`, the shared server; others as they are."""
+        real = process.cmdline
+        return mock.patch("dasteam.adapters.launch.cmdline",
+                          side_effect=lambda pid: list(self.SERVER_ARGV) if pid in pids else real(pid))
+
+    def record_kills(self) -> list[tuple[int, int]]:
+        """Every signal sent (not an existence check) from here on, as (pid, signal); sent for real."""
+        kills: list[tuple[int, int]] = []
+        real = os.kill
+
+        def kill(pid: int, sig: int) -> None:
+            if sig != 0:
+                kills.append((pid, sig))
+            real(pid, sig)
+
+        patcher = mock.patch("dasteam.managed.team.os.kill", side_effect=kill)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return kills
+
+    def codex_add(self, **kw: Any) -> dict[str, Any]:
+        self.argv = self.h.out / "codex-Hermes.argv"
+        return self.mg.add("Hermes", cli="codex", role="developer", cwd=str(self.h.work), **kw)
+
+    def statuses(self, *seq: str | Exception) -> list[str]:
+        """The thread's status as the control socket reports it: `seq` in order, then the last."""
+        asked: list[str] = []
+
+        def status(thread: str) -> str | None:
+            asked.append(thread)
+            item = seq[min(len(asked), len(seq)) - 1]
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        self.mg.thread_status = status
+        return asked
+
+    def test_stop_never_signals_the_shared_server_an_older_registration_recorded(self) -> None:
+        self.codex_add(prompt="P")
+        self.next_argv()
+        daemon = self.running_member(cli="codex", thread_id="THREAD")  # an older registration's cli_pid
+        pane_pid = self.pane().pid
+        kills = self.record_kills()
+        # The server was started by the pane's client: it descends from the pane.
+        with self.shared(daemon), mock.patch("dasteam.managed.team.descends_from", return_value=True):
+            self.assertEqual(self.mg.stop("Hermes"), {"name": "Hermes", "stopped": True})
+        self.assertNotIn(daemon, [pid for pid, _ in kills])
+        self.assertTrue(pid_alive(daemon))
+        self.assertEqual({pid for pid, _ in kills}, {pane_pid})  # the client in the pane is what stops
+
+    def test_ending_a_shared_server_is_refused_before_any_signal(self) -> None:
+        daemon = self.running_member(cli="codex", thread_id="THREAD")
+        kills = self.record_kills()
+        with self.shared(daemon):
+            with self.assertRaisesRegex(UsageError, "shared codex server of all its sessions"):
+                self.mg._end_process(daemon, signal.SIGHUP, lambda: False, "codex")
+        self.assertEqual(kills, [])
+        self.assertTrue(pid_alive(daemon))
+
+    def test_moving_a_codex_member_attaches_it_when_its_thread_is_idle(self) -> None:
+        # Its hooks and tool commands ran in the shared server: no process of its own is recorded.
+        daemon = self.running_member(cli="codex", by_turn=False, thread_id="THREAD")
+        kills = self.record_kills()
+        asked = self.statuses("active", "active", "idle")
+        said: list[str] = []
+        m = self.codex_add(wait_s=5.0, say=said.append)
+        self.assertTrue(m["moved"])
+        self.assertEqual(asked, ["THREAD"] * 3)  # waited for idle
+        self.assertEqual(kills, [])
+        self.assertTrue(pid_alive(daemon))
+        self.assertEqual(self.next_argv(), ["resume", "THREAD", RESUME_PROMPT])  # the pane resumes the thread
+        self.assertIn("close its old terminal", " ".join(said))
+        self.assertNotIn("ending its running CLI", " ".join(said))
+
+    def test_moving_a_codex_member_never_signals_the_shared_server_it_recorded(self) -> None:
+        daemon = self.running_member(cli="codex", thread_id="THREAD")  # an older registration's cli_pid
+        self.h.store.end_turn(session_id="RUN-1")
+        kills = self.record_kills()
+        self.statuses("idle")
+        said: list[str] = []
+        with self.shared(daemon):
+            m = self.codex_add(wait_s=5.0, say=said.append)
+        self.assertTrue(m["moved"])
+        self.assertEqual(kills, [])
+        self.assertTrue(pid_alive(daemon))
+        self.assertEqual(self.next_argv(), ["resume", "THREAD", RESUME_PROMPT])
+        self.assertIn("close its old terminal", " ".join(said))
+
+    def test_attaching_gives_up_when_the_thread_does_not_come_idle(self) -> None:
+        daemon = self.running_member(cli="codex", by_turn=False, thread_id="THREAD")
+        kills = self.record_kills()
+        self.statuses("active")
+        with self.assertRaisesRegex(UsageError, r"thread THREAD did not come idle in 0s \(its status: active\)"):
+            self.codex_add(wait_s=0.3)
+        self.assertEqual(kills, [])
+        self.assertTrue(pid_alive(daemon))
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.h.tmux.panes())
+
+    def test_attaching_through_an_unreachable_or_refusing_socket_says_to_leave_and_add_again(self) -> None:
+        daemon = self.running_member(cli="codex", by_turn=False, thread_id="THREAD")
+        kills = self.record_kills()
+        for error in (ConnectionRefusedError("no socket"), RuntimeError("codex RPC thread/read error: no rollout found")):
+            self.statuses(error)
+            with self.assertRaisesRegex(UsageError, r"nothing was signalled: leave \(`msg retire --as Hermes`.*add` it again"):
+                self.codex_add(wait_s=5.0)
+            self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertEqual(kills, [])
+        self.assertTrue(pid_alive(daemon))
+
+    def test_attaching_a_proxy_member_is_refused_at_once_because_its_server_is_its_own(self) -> None:
+        daemon = self.running_member(cli="codex", by_turn=False, thread_id="THREAD")
+        kills = self.record_kills()
+        asked = self.statuses("idle")
+        with self.assertRaisesRegex(UsageError, r"added with --proxy=prod.*own server \(`--no-daemon`\).*nothing was signalled"):
+            self.codex_add(wait_s=5.0, proxy="prod")
+        self.assertEqual(asked, [])  # not even the thread is asked about
+        self.assertEqual(kills, [])
+        self.assertTrue(pid_alive(daemon))
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.h.tmux.panes())
+
+    def test_a_codex_member_is_movable_by_its_thread_without_a_process(self) -> None:
+        self.running_member(cli="codex", by_turn=False)  # no thread id, no process
+        running = self.h.store.get_session(agent="Hermes")
+        with self.assertRaisesRegex(UsageError, "Hermes's CLI process is not known yet"):
+            self.mg._check_movable(running, "codex")
+        self.h.store.join_session(session_id="RUN-1", agent="Hermes", topics=["alpha"], cli="codex",
+                                  host=socket.gethostname(), thread_id="THREAD")
+        self.mg._check_movable(self.h.store.get_session(agent="Hermes"), "codex")
+        # Another CLI has no shared server: its process is required, thread or not.
+        self.h.store.join_session(session_id="RUN-2", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname(), thread_id="THREAD")
+        with self.assertRaisesRegex(UsageError, "Hermes's CLI process is not known yet"):
+            self.mg._check_movable(self.h.store.get_session(agent="Hermes"), "claude")
+
+
 class TestCliProcess(unittest.TestCase):
     """The CLI process a hook or a tool command records: past shells, Python and the CLI's helpers."""
 
@@ -572,6 +716,60 @@ class TestCliProcess(unittest.TestCase):
             self.assertEqual(process.cli_process(), 20)  # Grok's agent host, not Grok
             self.assertEqual(adapter("grok").own_process(), 10)
             self.assertEqual(adapter("claude").own_process(), 20)
+
+    # A Codex session's tool commands run in the host's one shared server, which no session owns.
+    SERVER_TREE = {40: (30, "python3"), 30: (20, "bash"), 20: (1, "codex")}
+
+    def test_the_shared_server_is_no_sessions_cli(self) -> None:
+        argv = {20: ["codex", "app-server", "--listen", "unix://", "--managed-daemon"]}
+        with mock.patch("dasteam.platform.process.parent_and_name", side_effect=self.SERVER_TREE.get), \
+                mock.patch("dasteam.adapters.launch.cmdline", side_effect=argv.get), \
+                mock.patch("os.getppid", return_value=30):
+            self.assertIsNone(adapter("codex").own_process())  # recorded as nothing, not as the server
+            self.assertEqual(adapter("claude").own_process(), 20)  # no such server: a Claude chain records its CLI
+            self.assertEqual(process.cli_process(), 20)
+
+    def test_a_codex_client_that_runs_its_own_commands_is_recorded(self) -> None:
+        argv = {20: ["/usr/bin/codex", "resume", "THREAD"]}
+        with mock.patch("dasteam.platform.process.parent_and_name", side_effect=self.SERVER_TREE.get), \
+                mock.patch("dasteam.adapters.launch.cmdline", side_effect=argv.get), \
+                mock.patch("os.getppid", return_value=30):
+            self.assertEqual(adapter("codex").own_process(), 20)
+
+    def test_the_shared_server_predicate(self) -> None:
+        codex, claude = adapter("codex"), adapter("claude")
+        cases = {1: (["codex", "app-server", "--managed-daemon"], True), 2: (["/opt/bin/codex", "app-server"], True),
+                 3: (["codex", "resume", "THREAD"], False), 4: (["node", "app-server"], False),
+                 5: (["claude", "app-server"], False), 6: (["codex"], False)}
+        with mock.patch("dasteam.adapters.launch.cmdline", side_effect=lambda pid: cases[pid][0] if pid in cases else None):
+            for pid, (_, shared) in cases.items():
+                self.assertEqual(codex.is_shared_server(pid), shared, cases[pid][0])
+            self.assertFalse(codex.is_shared_server(99))  # gone
+            self.assertFalse(claude.is_shared_server(1))  # a CLI without a shared server
+
+    def test_cmdline_reads_a_running_process_and_none_for_a_gone_one(self) -> None:
+        proc = subprocess.Popen(["bash", "-c", 'exec -a codex python3 -c "import time; time.sleep(60)" app-server'])
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        deadline = time.monotonic() + 5.0
+        while (process.cmdline(proc.pid) or [""])[0] != "codex" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(process.cmdline(proc.pid), ["codex", "-c", "import time; time.sleep(60)", "app-server"])
+        self.assertTrue(adapter("codex").is_shared_server(proc.pid))
+        proc.kill()
+        proc.wait()
+        self.assertIsNone(process.cmdline(proc.pid))
+
+    def test_cmdline_falls_back_to_ps(self) -> None:
+        done = subprocess.CompletedProcess([], 0, stdout="/usr/bin/codex app-server --managed-daemon\n")
+        with mock.patch("dasteam.platform.process.sys.platform", "darwin"), \
+                mock.patch("dasteam.platform.process.subprocess.run", return_value=done) as run:
+            self.assertEqual(process.cmdline(7), ["/usr/bin/codex", "app-server", "--managed-daemon"])
+        self.assertEqual(run.call_args.args[0], ["ps", "-o", "args=", "-p", "7"])
+        with mock.patch("dasteam.platform.process.sys.platform", "darwin"), \
+                mock.patch("dasteam.platform.process.subprocess.run",
+                           return_value=subprocess.CompletedProcess([], 1, stdout="")):
+            self.assertIsNone(process.cmdline(7))
 
     def test_join_and_wait_record_the_cli_they_run_in(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
