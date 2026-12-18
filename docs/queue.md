@@ -259,6 +259,16 @@ A job is bound to a host when its first shard starts, and every shard of the job
 
 `queue status`, `queue list` and the dashboard show a job's host (`@host`).
 
+### Spreading
+
+Spreading would run some of a bound job's remaining tasks on a second host, which first builds the job's build closure in a host tree of its own. The dispatcher does not spread yet; this is the rule a spread is decided by (`queue/spread.py`), off by default (`spread_jobs = false`).
+
+- **Eligible jobs.** Placeable off the dispatcher's host (no exclusive shard, no build outside the workspace), with builds that run after builds only, at least one task, and no task that writes into the workspace (such outputs stay in the tree of the host that ran it, unseen by a later shard on the other host; writes outside the workspace are where they are for a job on one remote host too).
+- **Cost.** The p90 (nearest rank) of the second host's recorded build-closure times (`build_closure` events whose builds all ran on that host) for the job's build closure, identified by its build shards' history keys. Below `spread_min_samples` recorded jobs the p90 is unknown and the job is not eligible; no other figure stands in for it. Host-tree preparation is not a cost term: a sync and each use of a persistent generation take seconds.
+- **Rule.** Spread when the estimated saving (the job's finish on its host less its finish when spread, the rebuild included) exceeds `spread_rebuild_factor` x p90 + `spread_margin_s` (2 x p90 + 60 s by default).
+
+`python3 -m dasteam.queue.spread_replay --db <state.db> --logs <event logs>` replays the rule over the last 24 hours of recorded closures, read-only, with the estimate its docstring states.
+
 ## Admission control
 
 Off by default. With `[queues.<q>] busy_core_h = 8` (and optionally `room_core_h`, by default half), each tick sums the work the admitted jobs have not started (expected seconds times cores, by the scheduler's estimates). Above `busy_core_h` the queue is busy until the work is at or below `room_core_h`, so one crossing makes one episode.
@@ -342,6 +352,8 @@ Each tick also publishes a summary to the store (`last_tick`): per host the runn
 | `tree_prepare_timeout_s` | 600 | Separate remote host-tree preparation ceiling in seconds |
 | `tree_max_files` | 60000 | Maximum regular files in a remote host-tree snapshot |
 | `persistent_tree_limit` | 0 | Host-tree generations a worker keeps for `persistent_tree` jobs, unless started with `--persistent-trees` ([machines.md](machines.md#persistent-generations)) |
+| `spread_jobs` | false | The spread rule ([Spreading](#spreading)); the dispatcher does not spread yet |
+| `spread_rebuild_factor`, `spread_margin_s`, `spread_min_samples` | 2, 60, 5 | Spread when the saving exceeds factor x the second host's build-closure p90 + margin; fewer recorded closures: not eligible |
 | `max_starts_per_tick` | auto | Start pacing |
 | `job_cap` | none | Running jobs at once |
 | `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |

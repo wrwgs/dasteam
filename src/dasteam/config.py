@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import socket
@@ -95,6 +96,13 @@ class QueueConfig:
     tree_prepare_timeout_s: float = 600.0  # separate limit for remote host-tree preparation
     tree_max_files: int = 60000  # regular-file limit for host-tree preparation
     persistent_tree_limit: int = 0  # persistent host-tree generations a worker keeps (0: none)
+    # The spread rule (`queue/spread.py`, docs/queue.md "Spreading"): spread a bound job to a second
+    # host only when the saving exceeds `spread_rebuild_factor` x the p90 of that host's recorded
+    # build-closure time + `spread_margin_s`; below `spread_min_samples` closures, not eligible.
+    spread_jobs: bool = False
+    spread_rebuild_factor: float = 2.0
+    spread_margin_s: float = 60.0
+    spread_min_samples: int = 5
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
@@ -394,6 +402,9 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "tree_prepare_timeout_s",
         "tree_max_files",
         "persistent_tree_limit",
+        "spread_rebuild_factor",
+        "spread_margin_s",
+        "spread_min_samples",
         "ramp_s",
         "delivered_window_s",
         "log_archive_gib",
@@ -414,6 +425,14 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.tree_max_files must be positive")
     if qc.persistent_tree_limit < 0:
         raise ValueError(f"queues.{name}.persistent_tree_limit must not be negative")
+    if "spread_jobs" in raw:
+        qc.spread_jobs = _bool(name, "spread_jobs", raw["spread_jobs"])
+    if not (math.isfinite(qc.spread_rebuild_factor) and qc.spread_rebuild_factor >= 0):
+        raise ValueError(f"queues.{name}.spread_rebuild_factor must be a finite number >= 0")
+    if not (math.isfinite(qc.spread_margin_s) and qc.spread_margin_s >= 0):
+        raise ValueError(f"queues.{name}.spread_margin_s must be a finite number of seconds >= 0")
+    if qc.spread_min_samples < 1:
+        raise ValueError(f"queues.{name}.spread_min_samples must be at least 1")
     qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}
     if "max_starts_per_tick" in raw:
         qc.max_starts_per_tick = int(raw["max_starts_per_tick"])

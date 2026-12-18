@@ -89,7 +89,7 @@ src/dasteam/
                      dispatcher.py, worker.py, runner.py, mem_spread.py, predictor.py, calibration.py,
                      shadow.py, model_weights.py, model_status.py, train_status.py, runrecord.py,
                      runstore.py, rundata.py, capabilities.py, blocked.py, delivered.py, eventlog.py,
-                     queue_cpu.py, mirror.py, cache_prune.py
+                     queue_cpu.py, mirror.py, cache_prune.py, spread.py (the spread rule), spread_replay.py
   train/             the trainer (PyTorch): model.py, init.py, serve.py, holdout.py
   daemon/            server.py (HTTP/UDS bridge), monitor.py, github.py, watch.py, recovery.py
   adapters/          base.py, codex.py, grok.py, claude_channel.py, stop_hook.py, subagent_hook.py,
