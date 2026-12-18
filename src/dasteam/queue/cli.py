@@ -34,7 +34,7 @@ from ..util import (
     now_ts,
     wait_slice_s,
 )
-from . import blocked, cache_prune, capabilities, checks
+from . import blocked, cache_prune, capabilities, checks, source
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
@@ -458,6 +458,14 @@ def _submit_manifest(
     if reasons:
         manifest["reasons"] = reasons
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
+    snap = None
+    if qcfg.git_root:  # the job's commit on the git server (`queue/source.py`), before the job exists
+        snap, why = source.snapshot(manifest["workspace"], qcfg.git_root,
+                                    max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20))
+        if snap is not None:
+            manifest["source"] = snap.manifest_source()
+        else:
+            notes.append(f"no commit for this job ({why}): it runs from your tree as before")
     job = store.submit_job(
         queue_name=queue_name,
         who=who,
@@ -474,6 +482,11 @@ def _submit_manifest(
         busy_admission=busy_admission,
     )
     jid = job["id"]  # the store assigns the id
+    if snap is not None:
+        try:
+            source.promote(qcfg.git_root, snap, jid)
+        except source.GitError as e:  # the incoming ref keeps the commit until the sweep
+            notes.append(f"the job's commit stays under {snap.incoming}: {e}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:
