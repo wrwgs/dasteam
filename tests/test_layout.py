@@ -32,6 +32,33 @@ const ids = rec => rec.cols.map(c => c.id);
 const flat = () => 0;  // every column equally high
 """
 
+# A minimal DOM for the page's functions that place the cards, with the page's text (`page`, `pick`).
+DOM = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+// A minimal DOM that counts every move of a node that already has a parent, by its id.
+const moved = [];
+class Node {
+  constructor(tag, id) { this.tag = tag; this.id = id || ""; this.children = []; this.parentNode = null; this.hidden = false; this.style = {}; this.className = "";
+                         this.classList = { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); }, contains(c) { return this.on.has(c); } }; }
+  detach() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); moved.push(this.id); } }
+  append(...kids) { for (const k of kids) { k.detach(); k.parentNode = this; this.children.push(k); } }
+  insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
+}
+const main = new Node("main"), hidden = new Node("div", "area-hidden"), secs = {};
+for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages", "file"]) hidden.append(secs["sec-" + n] = new Node("section", "sec-" + n));
+const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.className = attrs.class; n.append(...kids); return n; };
+// The window: `innerWidth` with its vertical scrollbar, `clientWidth` without (set by a test).
+const resetButton = { addEventListener(type, f) { this.click = f; } };
+const document = { documentElement: { clientWidth: 0 }, querySelector: () => main,
+                   getElementById: id => secs[id] || { "area-hidden": hidden, layoutreset: resetButton }[id] };
+const term = { cards: new Map() };
+const ada = { id: "term:t/ada", box: new Node("section", "term-ada") };
+term.cards.set("ada", ada);
+"""
+
 
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
 class TestCards(unittest.TestCase):
@@ -249,27 +276,7 @@ assert.deepEqual(L.layoutPhone(["queue", "term:t/a"]), ["term:t/a", "queue"]);
 """)
 
     def test_apply_moves_only_changed_cards(self) -> None:
-        subprocess.run(["node", "-e", r"""
-const assert = require("node:assert/strict");
-const page = require("node:fs").readFileSync(process.argv[1], "utf8");
-const pick = re => page.match(re)[0];
-// A minimal DOM that counts every move of a node that already has a parent, by its id.
-const moved = [];
-class Node {
-  constructor(tag, id) { this.tag = tag; this.id = id || ""; this.children = []; this.parentNode = null; this.hidden = false; this.style = {}; this.className = "";
-                         this.classList = { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); }, contains(c) { return this.on.has(c); } }; }
-  detach() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); moved.push(this.id); } }
-  append(...kids) { for (const k of kids) { k.detach(); k.parentNode = this; this.children.push(k); } }
-  insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
-  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
-}
-const main = new Node("main"), hidden = new Node("div", "area-hidden"), secs = {};
-for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages", "file"]) hidden.append(secs["sec-" + n] = new Node("section", "sec-" + n));
-const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.className = attrs.class; n.append(...kids); return n; };
-const document = { querySelector: () => main, getElementById: id => secs[id] || { "area-hidden": hidden }[id] };
-const term = { cards: new Map() };
-const ada = { id: "term:t/ada", box: new Node("section", "term-ada") };
-term.cards.set("ada", ada);
+        subprocess.run(["node", "-e", DOM + r"""
 eval(["CARD_MIN", "cardMin"].map(n => pick(new RegExp("^const " + n + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
      + "\nglobalThis.apply = applyLayout;");
@@ -307,6 +314,37 @@ assert.deepEqual(hidden.children.map(s => s.id).sort(), ["sec-file", "sec-tasks"
 // A phone: one column, no widths, no heights.
 apply({ phone: true, cols: [{ id: -1, width: 0, cards: [{ id: "team", h: null }, { id: "queue", h: 300 }] }] });
 assert.deepEqual([main.children[0].style.width, secs["sec-queue"].style.height, secs["sec-queue"].style.minHeight], ["", "", ""]);
+""", str(PAGE)], check=True)
+
+    def test_the_default_and_reset_fit_the_page(self) -> None:
+        subprocess.run(["node", "-e", DOM + r"""
+// A window 1600 px wide whose vertical scrollbar takes 15 px: the columns' room is 1585 px.
+const innerWidth = 1600;
+document.documentElement.clientWidth = 1585;
+const snap = {}, fileView = { open: false }, layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
+const localStorage = { setItem() {} }, narrowLayout = () => false, layoutHeight = () => 0;
+eval(["CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutState"]
+       .map(n => pick(new RegExp("^const " + n + " = .*$", "m")).replace("const", "var")).join("\n") + "\n"
+     + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutReconcile", "layoutReset", "layoutShown", "layoutRec",
+        "layoutStore", "layoutUpdate", "layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"]
+       .map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
+     + "\n" + pick(/^function layoutChange\(.*$/m) + "\n" + pick(/^document\.getElementById\("layoutreset"\)\.addEventListener.*$/m));
+// What applyLayout set, with the gaps between the columns and main's padding on both sides, as the
+// page's CSS gives them.
+const css = pick(/^main \{[^}]*\}/m), gap = +css.match(/gap: (\d+)px/)[1], side = +css.match(/padding: \d+px (\d+)px/)[1];
+const used = () => main.children.reduce((sum, w) => sum + parseFloat(w.style.width), 0) + (main.children.length - 1) * gap + 2 * side;
+// A new browser's default, and Reset layout after a column was sized: the columns fill the room
+// exactly, neither more (the page would scroll sideways) nor less.
+layoutUpdate();
+const fresh = [main.children.length, used()];
+layoutState.rec.cols[1].w = 900;
+layoutUpdate();
+assert.ok(used() > 1585);
+resetButton.click();
+assert.deepEqual({ fresh, reset: [main.children.length, used()] }, { fresh: [2, 1585], reset: [2, 1585] });
+// The room is the page's without its scrollbar, which the page keeps reserved, so that it does not
+// change when the cards come to need the scrollbar.
+assert.match(pick(/^html \{[^}]*\}/m), /scrollbar-gutter: stable/);
 """, str(PAGE)], check=True)
 
     def test_what_the_width_driven_layout_had_is_gone(self) -> None:

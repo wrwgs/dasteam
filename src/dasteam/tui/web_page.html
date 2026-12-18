@@ -38,6 +38,9 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
+/* The vertical scrollbar's room is kept whether or not the page scrolls, so the width the cards are
+   given (`clientWidth`) does not change when they come to need it. */
+html { scrollbar-gutter: stable; }
 body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
 a { color: inherit; text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -930,12 +933,14 @@ function layoutIds(rec) {
   return [...new Set([...rec.cols.flatMap(c => c.cards.map(x => x.id)), ...Object.keys(rec.places), ...rec.open])];
 }
 // The default arrangement of the cards shown (`shown`, ids): the default columns less the cards not
-// shown, a column left empty dropped, sharing the page's `width`, each at least a new column's.
+// shown, a column left empty dropped, sharing the page's `width` (its width less its scrollbar) to the
+// pixel, each at least a new column's.
 function layoutDefault(shown, width) {
   const cols = LAYOUT_DEFAULT.map(ids => ids.filter(id => shown.includes(id))).filter(ids => ids.length);
-  const each = Math.floor((width - LAYOUT_PAD - (cols.length - 1) * LAYOUT_GAP) / Math.max(1, cols.length));
+  const room = width - LAYOUT_PAD - (cols.length - 1) * LAYOUT_GAP, n = Math.max(1, cols.length);
+  const each = i => Math.floor(room / n) + (i < room % n ? 1 : 0);
   return { v: 2, next: cols.length, places: {}, open: [],
-           cols: cols.map((ids, i) => ({ id: i, w: Math.max(LAYOUT_COL_W, each), cards: ids.map(id => ({ id, h: null })) })) };
+           cols: cols.map((ids, i) => ({ id: i, w: Math.max(LAYOUT_COL_W, each(i)), cards: ids.map(id => ({ id, h: null })) })) };
 }
 // A card out of the arrangement, its place kept (in place).
 function layoutHide(rec, id) {
@@ -2691,7 +2696,7 @@ function layoutShown(rec) {
 }
 // The record, the default one for a browser that has none.
 function layoutRec() {
-  return layoutState.rec ||= layoutDefault(LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), innerWidth);
+  return layoutState.rec ||= layoutDefault(LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), document.documentElement.clientWidth);
 }
 function layoutStore(rec) {
   layoutState.rec = rec;
@@ -2857,7 +2862,7 @@ document.querySelector("main").addEventListener("pointerdown", ev => {
 // While a card is dragged on a touch screen, the finger moves it and does not scroll the page.
 document.addEventListener("touchmove", ev => { if (layoutState.drag && layoutState.drag.active) ev.preventDefault(); }, { passive: false });
 document.getElementById("addcol").addEventListener("click", () => layoutChange(layoutAddColumn));
-document.getElementById("layoutreset").addEventListener("click", () => layoutChange(r => layoutReset(r, layoutShown(r), innerWidth, layoutHeight)));
+document.getElementById("layoutreset").addEventListener("click", () => layoutChange(r => layoutReset(r, layoutShown(r), document.documentElement.clientWidth, layoutHeight)));
 // A phone and a wider page lay the same cards out differently.
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", layoutUpdate);
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);
