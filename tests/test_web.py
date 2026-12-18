@@ -472,7 +472,7 @@ assert.equal(byId.modelbody.children.length, 0);
         from dasteam.tui.web import ui_settings
         ui, errors = ui_settings({"terminal_night": 12.5, "terminal_day": 75})
         self.assertEqual((ui["terminal_night"], ui["terminal_day"], errors), (12.5, 75.0, []))
-        for key, default in (("terminal_night", 25), ("terminal_day", 50)):
+        for key, default in (("terminal_night", 40), ("terminal_day", 40)):
             for valid in (0, 100, "37.5"):
                 self.assertEqual(ui_settings({key: valid}), ({**ui_settings({})[0], key: float(valid)}, []))
             for invalid in (-0.1, 100.1, "dark", None, True, float("nan")):
@@ -481,14 +481,29 @@ assert.equal(byId.modelbody.children.length, 0);
                     self.assertEqual(ui[key], default)
                     self.assertEqual(errors, [f"[web] {key}: a number from 0 to 100; using {default}"])
 
+    def test_terminal_tint_settings(self) -> None:
+        from dasteam.tui.web import DEFAULT_UI, ui_settings
+        for key in ("terminal_night_tint", "terminal_day_tint"):
+            for valid in ("#abc", "#A1b2C3"):
+                with self.subTest(key=key, valid=valid):
+                    self.assertEqual(ui_settings({key: valid}), ({**DEFAULT_UI, key: valid}, []))
+            for invalid in ("abc", "#ab", "#abcd", "#aabbccdd", "#ggg", "", None, True, 0):
+                with self.subTest(key=key, invalid=invalid):
+                    ui, errors = ui_settings({key: invalid})
+                    default = DEFAULT_UI[key]
+                    self.assertEqual(ui[key], default)
+                    self.assertEqual(errors, [f"[web] {key}: a #rgb or #rrggbb colour; using {default!r}"])
+
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
-    def test_terminal_depth_reaches_the_computed_page_colour(self) -> None:
+    def test_terminal_settings_reach_the_computed_page_colour(self) -> None:
         page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
         script = r"""
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const properties = new Map();
+const declarations = new Map([...page.matchAll(/(--terminal-(?:day|night)(?:-tint)?):\s*([^;]+);/g)].map(m => [m[1], m[2]]));
+const value = name => properties.get(name) ?? declarations.get(name);
 const root = { dataset: { palette: "nord", theme: "dark" },
                style: { setProperty: (key, value) => properties.set(key, value) } };
 const nodes = {};
@@ -503,37 +518,47 @@ let applied = "", ownTheme = "dark", ownPalette = "nord", ownTopic = true;
 let activePopup = null, layoutHas = new Set();
 const setPalette = () => {}, setPopup = () => {}, setText = () => {};
 // A light-dark() or color-mix() custom property remains text until it is used as an element's color.
-// Resolve the Nord terminal just as the browser would when cssColor asks for that computed color.
+// Resolve var(--terminal-*-tint), including #rgb, just as the browser does before returning RGB.
 function getComputedStyle(probe) {
   assert.equal(probe.style.color, "var(--term)");
   const night = root.dataset.theme === "dark";
   const panel = night ? [59, 66, 82] : [236, 239, 244];
-  const depth = parseFloat(properties.get(night ? "--terminal-night" : "--terminal-day") || "0") / 100;
-  const channels = panel.map(channel => channel + ((night ? 0 : 255) - channel) * depth);
+  const depth = parseFloat(value(night ? "--terminal-night" : "--terminal-day")) / 100;
+  const hex = value(night ? "--terminal-night-tint" : "--terminal-day-tint");
+  const digits = hex.slice(1);
+  assert.ok(/^([0-9a-f]{3}|[0-9a-f]{6})$/i.test(digits));
+  const expanded = digits.length === 3 ? [...digits].map(c => c + c).join("") : digits;
+  const tint = [0, 2, 4].map(i => parseInt(expanded.slice(i, i + 2), 16));
+  const channels = panel.map((channel, i) => channel + (tint[i] - channel) * depth);
   return { color: `rgb(${channels.join(",")})` };
 }
 eval(pick("applySettings") + "\n" + pick("cssColor"));
-applySettings({ theme: "dark", palette: "default", terminal_night: 12.5, terminal_day: 20, layout: {} });
+applySettings({ theme: "dark", palette: "default", terminal_night: 12.5, terminal_day: 20,
+                terminal_night_tint: "#123", terminal_day_tint: "#a1b2c3", layout: {} });
 assert.equal(properties.get("--terminal-night"), "12.5%");
 assert.equal(properties.get("--terminal-day"), "20%");
-assert.equal(cssColor("--term"), "#343a48");
+assert.equal(properties.get("--terminal-night-tint"), "#123");
+assert.equal(cssColor("--term"), "#363e4e");
 ownTheme = null;
-applySettings({ theme: "light", palette: "default", terminal_night: 12.5, terminal_day: 37.5, layout: {} });
+applySettings({ theme: "light", palette: "default", terminal_night: 12.5, terminal_day: 37.5,
+                terminal_night_tint: "#123", terminal_day_tint: "#a1b2c3", layout: {} });
 assert.equal(properties.get("--terminal-day"), "37.5%");
-assert.equal(cssColor("--term"), "#f3f5f8");
+assert.equal(properties.get("--terminal-day-tint"), "#a1b2c3");
+assert.equal(cssColor("--term"), "#d0d8e2");
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
     def test_settings_reach_the_page_and_reload(self) -> None:
         self.dash.next_payload(0, 5.0)
         self.assertEqual(json.loads(self.get("/api/snapshot")[1])["ui"]["pr_links"], "github")
-        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\npr_links = "graphite"\ntheme = "dark"\npalette = "nord"\nterminal_night = 12.5\nterminal_day = 75\n', encoding="utf-8")
+        (self.home / "config.toml").write_text('[web]\nlisten = "127.0.0.1:0"\npr_links = "graphite"\ntheme = "dark"\npalette = "nord"\nterminal_night = 12.5\nterminal_day = 75\nterminal_night_tint = "#123"\nterminal_day_tint = "#a1b2c3"\n', encoding="utf-8")
         os.utime(self.home / "config.toml", (time.time() + 5, time.time() + 5))
         version, _ = self.dash.next_payload(self.dash.version, 5.0)
         version, _ = self.dash.next_payload(version, 5.0)
         ui = json.loads(self.get("/api/snapshot")[1])["ui"]
         self.assertEqual((ui["pr_links"], ui["theme"], ui["palette"], ui["errors"]), ("graphite", "dark", "nord", []))
         self.assertEqual((ui["terminal_night"], ui["terminal_day"]), (12.5, 75.0))
+        self.assertEqual((ui["terminal_night_tint"], ui["terminal_day_tint"]), ("#123", "#a1b2c3"))
         self.assertNotIn("list_max", ui)  # no cut: Messages, Tasks and Alerts scroll in their cards
 
     def test_listen_spec(self) -> None:

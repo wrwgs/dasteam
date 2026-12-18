@@ -16,9 +16,10 @@
 /* Each variable carries its day and night values once. light-dark() follows the system's color scheme
    until the existing theme button forces light or dark; no night palette is repeated for data-theme. */
 :root { color-scheme: light dark; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --terminal-night: 25%; --terminal-day: 50%;
-  --term: light-dark(color-mix(in srgb, var(--panel-day) calc(100% - var(--terminal-day)), white),
-                     color-mix(in srgb, var(--panel-night) calc(100% - var(--terminal-night)), black));
+  --terminal-night: 40%; --terminal-day: 40%;
+  --terminal-night-tint: #0e0803; --terminal-day-tint: #fff3e0;
+  --term: light-dark(color-mix(in srgb, var(--panel-day) calc(100% - var(--terminal-day)), var(--terminal-day-tint)),
+                     color-mix(in srgb, var(--panel-night) calc(100% - var(--terminal-night)), var(--terminal-night-tint)));
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -920,8 +921,10 @@ function applySettings(cfg) {
   const first = !applied;
   applied = key;
   const rootStyle = document.documentElement.style;
-  rootStyle.setProperty("--terminal-night", `${cfg.terminal_night ?? 25}%`);
-  rootStyle.setProperty("--terminal-day", `${cfg.terminal_day ?? 50}%`);
+  rootStyle.setProperty("--terminal-night", `${cfg.terminal_night ?? 40}%`);
+  rootStyle.setProperty("--terminal-day", `${cfg.terminal_day ?? 40}%`);
+  rootStyle.setProperty("--terminal-night-tint", cfg.terminal_night_tint ?? "#0e0803");
+  rootStyle.setProperty("--terminal-day-tint", cfg.terminal_day_tint ?? "#fff3e0");
   if (!ownTheme) { if (cfg.theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = cfg.theme; }
   if (!ownPalette) setPalette(cfg.palette || "default");
   if (first && !ownTopic && cfg.team) ui.topic = cfg.team;
