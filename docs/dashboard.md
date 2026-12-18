@@ -7,6 +7,7 @@ The team, the queue and the machine on one live page, without waking an agent. `
 - [The web page](#the-web-page)
   - [The machine card](#the-machine-card)
 - [Settings (`[web]`)](#settings-web)
+- [Speech input in a terminal card](#speech-input-in-a-terminal-card)
 - [Remote access and security](#remote-access-and-security)
 - [Mail from the page](#mail-from-the-page)
 - [Owner questions](#owner-questions)
@@ -62,12 +63,19 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 # as = "Ada"                # your name for mail from the page (one no agent uses); unset: no Mail panel
 # layout = { left = ["team", "prs", "tasks"], right = ["queue", "alerts", "messages"] }  # also `top`: the cards shown;
 #                           # omit one to hide it (its place is the user's: layout.md)
+# speech_lang = "en-US"     # the language of a terminal's microphone button (BCP 47); unset: the browser's
 # allowed_hosts = ["*.ts.net"]  # extra Host/Origin names the page answers (exact names or *.suffix)
 ```
 
 `[queue] local_name` sets what the page calls the dispatcher's host (default: its short host name).
 
 Theme and palette are independent choices: **theme** leaves day/night following the system in `system`, or forces one in `light`/`dark`, while the adjacent palette selector chooses the `default`, `solarized`, `nord` or `contrast` day/night pair. The initial values come from `[web] theme` and `[web] palette`; a browser's own choices are kept in `localStorage` as `dasteam-theme` and `dasteam-palette`, and terminals follow both choices. A terminal's background (`--term`) is set apart from the cards: `[web] terminal_night` and `[web] terminal_day` set how far it goes from the panel toward `[web] terminal_night_tint` or `[web] terminal_day_tint`, as percentages from 0 (the panel colour) to 100 (the tint). Each tint is a `#rgb` or `#rrggbb` colour; the defaults are a dark warm brown at night and a warm white by day.
+
+## Speech input in a terminal card
+
+Each terminal card has a microphone button, push-to-talk: hold it (the pointer, or Space or Enter on the focused button) and speak; release it to stop. While it listens the card shows the words as they are heard in a line above the terminal, and nothing goes to the terminal. On release the final text is pasted into that card's terminal (as a bracketed paste when the program asks for one) without a newline: you read it and press Enter. Only one card listens at a time; starting another stops the first, and a card that closes stops listening. A failure (the microphone refused, nothing heard, no network, no microphone, the service not allowed) is said in that line.
+
+The page uses the browser's own `SpeechRecognition`; dasteam stores and sends no audio. Chrome sends the audio to Google's speech service and Safari to Apple's. The browser needs a secure context: `https` (a `tailscale serve` HTTPS name) or `localhost`; over plain `http` to another name the button is disabled and its title says so. Firefox has no speech recognition, so there the button is disabled and says so. `[web] speech_lang` sets the language as a BCP 47 tag (`"de-DE"`); unset, the browser's language is used. A bad value keeps the default and is reported.
 
 ## Remote access and security
 

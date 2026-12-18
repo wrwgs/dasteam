@@ -795,11 +795,14 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
 .tbtns button, .taddform button, .tmember .tstart { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 2px 8px; font: inherit; font-size: 12px; cursor: pointer; }
+.tbtns button.tmic { user-select: none; -webkit-user-select: none; touch-action: none; }
+.tbtns button.tmic.listening { border-color: var(--red); color: var(--red); }
 .tbtns button.armed { border-color: var(--red); color: var(--red); }
 .tbtns button:disabled, .tmember .tstart:disabled { opacity: .5; cursor: default; }
 .tbtns label { font-size: 12px; color: var(--muted); }
 .tnote { padding: 0 12px 6px; font-size: 12px; color: var(--muted); }
 .tnote.bad { color: var(--red); }
+.tspeech { font-style: italic; }
 .tcopy { position: fixed; left: -9999px; top: 0; opacity: 0; }
 .tterm { background: var(--term); border: 1px solid var(--line); border-radius: 6px; padding: 4px; box-sizing: border-box; }
 /* A terminal's scrollbar is always visible, also where the system draws scrollbars that hide until
@@ -937,6 +940,7 @@ function applySettings(cfg) {
   document.getElementById("msgsbtn").hidden = !placed.has("messages");
   if (!placed.has("alerts")) document.getElementById("alertsbtn").hidden = true;
   if (activePopup && activePopup !== "filter" && !placed.has(activePopup)) setPopup(null);
+  speechLang = cfg.speech_lang || null;
   setText("err", (cfg.errors || []).join(" · "));
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
 }
@@ -2670,6 +2674,101 @@ function memberState(s, name, topic) {
 }
 // A note from a member's controls, in its terminal card and under its roster entry.
 function termNote(c, text, bad) { for (const n of [c.note, c.rowNote]) { n.textContent = text || ""; n.className = "tnote" + (bad ? " bad" : ""); } }
+// Speech input (docs/dashboard.md): a card's microphone button is push-to-talk with the browser's own
+// SpeechRecognition. The words heard show in the card's line (`c.heard`) and go nowhere else; on
+// release the final text is pasted into that card's terminal, without a newline. One card listens at
+// a time (`speechCard`); `speechLang` is `[web] speech_lang`, null: the browser's language.
+let speechLang = null, speechCard = null;
+const SPEECH_ERRORS = {
+  "not-allowed": "the microphone is blocked: allow it for this page in the browser's site settings",
+  "no-speech": "nothing was heard",
+  "network": "the browser's speech service could not be reached (network)",
+  "audio-capture": "no microphone was found",
+  "service-not-allowed": "the browser does not allow its speech service for this page",
+  "language-not-supported": "this language is not supported; check [web] speech_lang",
+};
+const SPEECH_STOP_MS = 3000;  // how long a stopped recogniser may take to end before it is cut off
+// The recogniser this browser offers and, when it offers none, why the button is disabled.
+function speechSupport() {
+  const Rec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!Rec) return { Rec: null, why: "speech input needs Chrome or Safari: this browser has no speech recognition" };
+  if (!window.isSecureContext) return { Rec: null, why: "speech input needs https or localhost: this page is not a secure context" };
+  return { Rec, why: "" };
+}
+function speechSay(c, text, bad) { c.heard.textContent = text || ""; c.heard.className = "tnote tspeech" + (bad ? " bad" : ""); }
+// The card's button: hold it (the pointer, or Space or Enter) to listen, release it to paste.
+function speechMic(c) {
+  const { why } = speechSupport();
+  const b = el("button", { type: "button", class: "tmic", text: "Mic",
+    title: why || "hold to speak, release to paste the text into the terminal (no Enter)",
+    onpointerdown: ev => { ev.preventDefault(); if (b.setPointerCapture) try { b.setPointerCapture(ev.pointerId); } catch (e) {} speechStart(c); },
+    onpointerup: () => speechStop(c), onpointercancel: () => speechStop(c),
+    onkeydown: ev => { if (ev.key === " " || ev.key === "Enter") { ev.preventDefault(); speechStart(c); } },
+    onkeyup: ev => { if (ev.key === " " || ev.key === "Enter") speechStop(c); },
+    onblur: () => speechStop(c), oncontextmenu: ev => ev.preventDefault() });
+  if (why) b.disabled = true;
+  return b;
+}
+function speechStart(c) {
+  if (c.speech) return;  // listening (a key repeat) or still ending
+  const { Rec, why } = speechSupport();
+  if (!Rec) { speechSay(c, why, true); return; }
+  if (!c.xt) { speechSay(c, "the terminal is not attached", true); return; }
+  if (speechCard && speechCard !== c) speechStop(speechCard);
+  const rec = new Rec(), s = { rec, final: "", failed: false, stopping: false, cancelled: false, timer: null };
+  rec.interimResults = true; rec.continuous = true;
+  if (speechLang) rec.lang = speechLang;
+  rec.onresult = ev => {
+    let fin = "", interim = "";
+    for (let i = 0; i < ev.results.length; i++) {
+      const r = ev.results[i];
+      if (r.isFinal) fin += r[0].transcript; else interim += r[0].transcript;
+    }
+    s.final = fin;
+    speechSay(c, (fin + interim).trim());
+  };
+  rec.onerror = ev => { s.failed = true; speechSay(c, SPEECH_ERRORS[ev.error] || `speech recognition failed (${ev.error})`, true); };
+  rec.onend = () => speechEnd(c, s);
+  c.speech = s; speechCard = c;
+  speechSay(c, "");
+  try { rec.start(); } catch (e) {
+    speechSay(c, `speech recognition did not start (${e.message || e})`, true);
+    c.speech = null; speechCard = null;
+    return;
+  }
+  c.mic.className = "tmic listening";
+}
+// The button is released (or the card or the page lost the focus): the recogniser finishes what it heard.
+function speechStop(c) {
+  const s = c.speech;
+  if (!s || s.stopping) return;
+  s.stopping = true;
+  try { s.rec.stop(); } catch (e) {}
+  s.timer = setTimeout(() => { try { s.rec.abort(); } catch (e) {} speechEnd(c, s); }, SPEECH_STOP_MS);
+}
+// The recogniser ended: the final text, if any, is pasted into the card's terminal.
+function speechEnd(c, s) {
+  if (c.speech !== s) return;
+  clearTimeout(s.timer);
+  c.speech = null;
+  if (speechCard === c) speechCard = null;
+  c.mic.className = "tmic";
+  const text = s.final.trim();
+  if (text && c.xt && !s.cancelled) c.xt.paste(text);
+  if (!s.failed) speechSay(c, text || s.cancelled ? "" : "nothing was recognised", !text && !s.cancelled);
+}
+// The card closes: its recogniser is dropped, with nothing pasted.
+function speechCancel(c) {
+  const s = c.speech;
+  if (!s) return;
+  s.cancelled = true;
+  s.rec.onresult = s.rec.onerror = s.rec.onend = null;
+  try { s.rec.abort(); } catch (e) {}
+  speechEnd(c, s);
+  speechSay(c, "");
+}
+function speechBlur() { if (speechCard) speechStop(speechCard); }
+window.addEventListener("blur", speechBlur);
 async function termPost(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
                                 body: JSON.stringify(body) });
@@ -3451,13 +3550,15 @@ function termCard(topic, name) {
   c.filesBtn = el("button", { type: "button", text: "Files", title: "browse the member's working directory", onclick: () => openDir(c, "", {}) });
   c.note = el("div", { class: "tnote" });
   c.rowNote = el("div", { class: "tnote" });
+  c.heard = el("div", { class: "tnote tspeech" });
+  c.mic = speechMic(c);
   c.host = el("div", { class: "tterm" });
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
     el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.sess, c.fields.act,
-      el("span", { class: "tbtns" }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset,
+      el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset,
         el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
-    el("div", { class: "cbody" }, c.note, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
+    el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
   for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
   return c;
 }
@@ -3551,6 +3652,7 @@ function termLink(c, ev) {
 }
 function termDetach(c) {
   c.open = false;
+  speechCancel(c);
   termClearHeldCopy(c);
   clearInterval(c.tick);
   if (c.link) c.link = termLinkStep(c.link, "user-close", Date.now());
