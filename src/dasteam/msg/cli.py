@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .. import scratch, scratch_report
+from .. import scratch, scratch_clean, scratch_report
 from ..adapters.base import detect_cli_session
 from ..adapters.grok import session_model as grok_session_model
 from ..adapters.launch import ADAPTERS
@@ -147,7 +147,51 @@ def _takeover(store: Any, config: DasteamConfig, *, topic: str, manager: str, me
             "jobs": [j["id"] for j in jobs], "message_id": sent.get("id"), "over_limit": handed["over_limit"]}
 
 
+def _scratch_plan(store: Any, config: DasteamConfig, args: argparse.Namespace) -> int:
+    caller = getattr(args, "agent", None)
+    if not caller:
+        raise UsageError("--as NAME is required for `msg scratch plan`")
+    if config.scratch_root is None:
+        raise UsageError("msg scratch needs `[scratch] root` in config.toml")
+    snap = scratch_report.load_snapshot(config)
+    if snap is None:
+        raise UsageError(f"no snapshot of {config.scratch_root} yet: `msg scratch report --fresh` walks it")
+    try:
+        age = parse_duration(args.min_age)
+        rows = scratch_report.rows(snap, config, store.agent_states(), scratch_report.in_use_now(store, config.scratch_root),
+                                   owner=args.owner)
+        plan = scratch_clean.make_plan(config, rows, caller, tier=args.tier, min_age_s=age)
+    except (ValueError, PermissionError) as e:
+        raise UsageError(str(e)) from None
+    out = Path(args.out) if args.out else config.home / "scratch-tier1-plan.json"
+    scratch_clean.write_plan(plan, out)
+    if args.json:
+        _emit_json({"out": str(out), "plan": plan})
+    else:
+        print(f"Plan written by {caller}: {out}")
+        print(scratch_clean.render_plan(plan))
+    return 0
+
+
+def _scratch_apply(store: Any, config: DasteamConfig, args: argparse.Namespace) -> int:
+    caller = getattr(args, "agent", None)
+    if not caller:
+        raise UsageError("--as NAME is required for `msg scratch apply`")
+    try:
+        plan = json.loads(Path(args.plan_file).read_text(encoding="utf-8"))
+        results = scratch_clean.apply_plan(config, plan, caller, store.agent_states(), store)
+    except (OSError, ValueError, PermissionError) as e:
+        raise UsageError(str(e)) from None
+    if args.json:
+        _emit_json(results)
+    return 0
+
+
 def _scratch_report(store: Any, config: DasteamConfig, args: argparse.Namespace) -> int:
+    if args.scratch_cmd == "plan":
+        return _scratch_plan(store, config, args)
+    if args.scratch_cmd == "apply":
+        return _scratch_apply(store, config, args)
     """`msg scratch report`: the rows of the snapshot, verdicts decided now (owners, in use)."""
     root = config.scratch_root
     if root is None:
@@ -569,12 +613,20 @@ def build_parser() -> StrictParser:
     pto.add_argument("--to", required=True, dest="successor", help="the member who takes the work on")
 
     # scratch
-    psc = sub.add_parser("scratch", help="scratch trees: a sized report (nothing is removed)")
+    psc = sub.add_parser("scratch", help="scratch trees: sized reports and guarded build-output cleanup")
     psc_sub = psc.add_subparsers(dest="scratch_cmd", required=True)
     pscr = psc_sub.add_parser("report", help="one row per scratch tree: sizes, git state, verdict (from the snapshot)")
     pscr.add_argument("--owner", help="only the trees of this agent (and its sub-agents)")
     pscr.add_argument("--fresh", nargs="?", const="*", metavar="TREE,...",
                       help="walk first: every tree (no value) or the trees named, then report")
+    pscp = psc_sub.add_parser("plan", help="write a dry-run plan for guarded tier-1 build-output removal")
+    pscp.add_argument("--tier", type=int, choices=[1], default=1)
+    pscp.add_argument("--owner", help="only consider trees of this agent (and its sub-agents)")
+    pscp.add_argument("--out", help="plan JSON to write (default: $DASTEAM_HOME/scratch-tier1-plan.json)")
+    pscp.add_argument("--min-age", default="24h", metavar="DURATION",
+                      help="newest mtime/ctime in each build directory must be at least this old (default: 24h)")
+    psca = psc_sub.add_parser("apply", help="revalidate and apply a caller-written tier-1 plan item by item")
+    psca.add_argument("plan_file", help="the plan JSON written by this same --as caller")
 
     # standby
     psb = sub.add_parser("standby", help="manager: no work for a member's spare capacity now (clears its alert)")

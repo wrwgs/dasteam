@@ -125,6 +125,20 @@ class BuildRules:
         except OSError:
             return False
 
+    def matching_rule(self, path: str) -> str | None:
+        """The rule that makes this directory build output, or None."""
+        if self.tagged(path):
+            return "CACHEDIR.TAG"
+        parent, name = os.path.dirname(path), os.path.basename(path)
+        try:
+            siblings = set(os.listdir(parent))
+        except OSError:
+            return None
+        for rule_name, beside in self.rules:
+            if name == rule_name and (not beside or any(b in siblings for b in beside)):
+                return name + (f" beside {'/'.join(beside)}" if beside else "")
+        return None
+
     def is_build_path(self, path: str, top: str) -> bool:
         """Whether `path` (below `top`) is build output or inside build output by rule."""
         rel = os.path.relpath(path.rstrip("/"), top)
@@ -383,8 +397,17 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
     links: dict[tuple[int, int], list[Any]] = {}  # (dev, ino) -> [seen, nlink, blocks, build?]
     largest: list[tuple[int, str]] = []  # min-heap of other (or pending) files
     checkouts: list[_Checkout] = []
+    build_outputs: list[dict[str, Any]] = []
 
-    def sized(st: os.stat_result, p: str, build: bool) -> None:
+    def new_build(st: os.stat_result, rel: str, rule: str) -> int:
+        build_outputs.append({
+            "path": rel, "device": st.st_dev, "inode": st.st_ino, "rule": rule,
+            "newest_mtime": st.st_mtime, "newest_ctime": st.st_ctime,
+            "apparent": 0, "frees": 0, "shared": 0, "linked_elsewhere": 0, "unmapped": 0,
+        })
+        return len(build_outputs) - 1
+
+    def sized(st: os.stat_result, p: str, build: bool, build_idx: int | None = None) -> None:
         nonlocal shared, unmapped
         b = st.st_blocks * 512
         if not b:
@@ -392,21 +415,42 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
         bucket = "build" if build else "rest"
         ext = extents(p) if stat.S_ISREG(st.st_mode) else []
         if ext is None:
+            free, sh = b, 0
             unmapped += b
-            frees[bucket] += b
-            return
-        total = sum(ln for ln, _ in ext)
-        sh = sum(ln for ln, s in ext if s)
-        if total:  # scale extent lengths to allocated blocks (tails, compression)
-            shared += b * sh // total
-            frees[bucket] += b - b * sh // total
-        else:  # inline data: freed with the inode
-            frees[bucket] += b
+            if build_idx is not None:
+                build_outputs[build_idx]["unmapped"] += b
+        else:
+            total = sum(ln for ln, _ in ext)
+            shared_bytes = sum(ln for ln, s in ext if s)
+            # Scale extent lengths to allocated blocks (tails, compression). Inline data goes with the inode.
+            sh = b * shared_bytes // total if total else 0
+            free = b - sh
+            shared += sh
+            if build_idx is not None:
+                build_outputs[build_idx]["shared"] += sh
+        frees[bucket] += free
+        if build_idx is not None:
+            build_outputs[build_idx]["frees"] += free
 
-    # stack items: (dir, rel, cls, checkout index or -1, depth); cls: build | sources | other | pending
-    stack: list[tuple[str, str, str, int, int]] = [(top, ".", "other", -1, 0)]
+    # Stack items: (dir, rel, class, checkout index, depth, build-root index).
+    initial_cls, initial_build = "other", None
+    try:
+        top_st = os.lstat(top)
+        top_rule = rules.matching_rule(top) if stat.S_ISDIR(top_st.st_mode) else None
+    except OSError:
+        top_st = top_rule = None
+    if top_st is not None and top_rule is not None:
+        initial_cls = "build"
+        initial_build = new_build(top_st, ".", top_rule)
+        b = top_st.st_blocks * 512
+        apparent["build"] += b
+        build_outputs[initial_build]["apparent"] += b
+        sized(top_st, top, True, initial_build)
+
+    stack: list[tuple[str, str, str, int, int, int | None]] = [
+        (top, ".", initial_cls, -1, 0, initial_build)]
     while stack:
-        d, rel, cls, co, depth = stack.pop()
+        d, rel, cls, co, depth, build_idx = stack.pop()
         if cls != "build" and depth <= CHECKOUT_DEPTH and cls != "git":
             found = None
             if os.path.lexists(os.path.join(d, ".git")):
@@ -427,8 +471,6 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
             unreadable += 1
             continue
         names = {e.name for e in ents}
-        if cls not in ("build", "git") and "CACHEDIR.TAG" in names and rules.tagged(d):
-            cls = "build"
         build_names = rules.names(names) if cls != "build" else set()
         for e in ents:
             try:
@@ -438,23 +480,35 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
                 continue
             erel = e.name if rel == "." else os.path.join(rel, e.name)
             ecls = cls
-            if cls not in ("build",) and e.name in build_names:
-                ecls = "build"
-            elif cls == "sources" and e.name == ".git":
+            ebuild = build_idx
+            is_dir = stat.S_ISDIR(st.st_mode)
+            if cls == "sources" and e.name == ".git":
                 ecls = "git"
+                ebuild = None
+            elif cls != "build" and is_dir and cls != "git":
+                rule = rules.matching_rule(e.path) if e.name in build_names else (
+                    "CACHEDIR.TAG" if rules.tagged(e.path) else None)
+                if rule is not None:
+                    ecls = "build"
+                    ebuild = new_build(st, erel, rule)
             build = ecls == "build"
+            if ebuild is not None:
+                rec = build_outputs[ebuild]
+                rec["newest_mtime"] = max(rec["newest_mtime"], st.st_mtime)
+                rec["newest_ctime"] = max(rec["newest_ctime"], st.st_ctime)
             if not build and co >= 0 and ecls != "git":
                 c = checkouts[co]
                 c.newest_ctime = max(c.newest_ctime, st.st_ctime)
-            if stat.S_ISDIR(st.st_mode):
+            if is_dir:
                 b = st.st_blocks * 512
-                if b:
-                    if ecls == "pending":
-                        checkouts[co].agg.setdefault(_agg_key(erel, checkouts[co].rel), [0, 0])[0] += b
-                    else:
-                        apparent[_bucket(ecls)] += b
-                    sized(st, e.path, build)
-                stack.append((e.path, erel, ecls, co, depth + 1))
+                if ecls == "pending":
+                    checkouts[co].agg.setdefault(_agg_key(erel, checkouts[co].rel), [0, 0])[0] += b
+                else:
+                    apparent[_bucket(ecls)] += b
+                if ebuild is not None:
+                    build_outputs[ebuild]["apparent"] += b
+                sized(st, e.path, build, ebuild)
+                stack.append((e.path, erel, ecls, co, depth + 1, ebuild))
                 continue
             files += 1
             b = st.st_blocks * 512
@@ -471,6 +525,8 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
                 apparent["other"] += b
             else:
                 apparent[_bucket(ecls)] += b
+            if ebuild is not None:
+                build_outputs[ebuild]["apparent"] += b
             if ecls in ("other", "pending") and b:
                 item = (b, erel)
                 if len(largest) < LARGEST_KEPT:
@@ -482,15 +538,24 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
                 seen = links.get(k)
                 if seen is not None:
                     seen[0] += 1
+                    seen[4].add(ebuild)
                     continue
-                links[k] = [1, st, build, e.path]
+                links[k] = [1, st, build, e.path, {ebuild}]
                 continue
-            sized(st, e.path, build)
-    for seen, st, build, p in links.values():
-        if seen >= st.st_nlink:  # every link inside the tree: the inode goes with it
-            sized(st, p, build)
+            sized(st, e.path, build, ebuild)
+    for seen, st, build, p, where in links.values():
+        all_inside = seen >= st.st_nlink
+        build_ids = {b for b in where if b is not None}
+        sole_build = next(iter(build_ids)) if all_inside and len(where) == 1 and len(build_ids) == 1 else None
+        if all_inside:
+            # The whole-tree figure counts an inode whose every link is in this tree. A single build
+            # directory's figure counts it only when every link is in that directory alone.
+            sized(st, p, build, sole_build)
         else:
             linked_elsewhere += st.st_blocks * 512
+        if sole_build is None:
+            for build_idx in build_ids:
+                build_outputs[build_idx]["linked_elsewhere"] += st.st_blocks * 512
 
     prev_cos = {(c.get("path"), c.get("kind")): c for c in (previous or {}).get("checkouts") or []}
     out_cos: list[dict[str, Any]] = []
@@ -548,6 +613,7 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
         "shared": shared, "linked_elsewhere": linked_elsewhere, "unmapped": unmapped,
         "newest_mtime": newest_mtime, "other_files": other_files + unreadable, "unreadable": unreadable,
         "other_largest": [[p, b] for b, p in shown], "checkouts": out_cos,
+        "build_outputs": sorted(build_outputs, key=lambda b: b["path"]),
     }
 
 
