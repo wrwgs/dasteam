@@ -3631,7 +3631,8 @@ function addCard(team) {
   a.button = el("button", { type: "submit", text: "Add member" });
   const row = (label, field) => [el("label", { text: label }), field];
   a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } },
-    row("name", input("name", { required: "", pattern: "[A-Za-z0-9][A-Za-z0-9_-]*" })), row("CLI", f.cli),
+    // Blank: the CLI's model names the member in the theme of the team's names (docs/managed.md).
+    row("name", input("name", { pattern: "[A-Za-z0-9][A-Za-z0-9_-]*", placeholder: "blank: the model picks one in the team's theme" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
     row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), el("span"), a.picker,
     row("model", input("model", { placeholder: "the CLI's default" })), row("LLM gateway", f.proxy),
@@ -3664,12 +3665,14 @@ async function addBrowse(a, path = null) {
 }
 async function submitAdd(a) {
   const f = a.f, prompt = f.prompt.value.trim();
-  const body = { name: f.name.value.trim(), cli: f.cli.value, role: f.role.value.trim(), cwd: f.cwd.value.trim(),
+  const body = { name: f.name.value.trim() || null, cli: f.cli.value, role: f.role.value.trim(), cwd: f.cwd.value.trim(),
                  model: f.model.value.trim() || null, args: f.args.value.split(/\s+/).filter(Boolean),
                  proxy: f.proxy.value || null,
                  // the template unchanged: the team's own, filled in on the host
                  prompt: prompt && prompt !== a.template.trim() ? prompt : null };
-  a.button.disabled = true; a.note.className = "muted"; a.note.textContent = "adding… (moving a running member waits for its turn to end)";
+  a.button.disabled = true; a.note.className = "muted";
+  a.note.textContent = body.name ? "adding… (moving a running member waits for its turn to end)"
+                                 : "adding… (asking the model for a name in the team's theme)";
   try {
     const res = await termPost(`term/${encodeURIComponent(a.team.topic)}/add`, body);
     a.saved = { cwd: body.cwd, prompt: body.prompt };

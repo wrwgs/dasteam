@@ -5,7 +5,8 @@ An adapter knows its CLI's command line for a first prompt and for resuming a co
 signal that asks it to exit as when its terminal closes (`exit_signal`), the processes between
 it and its hooks and tool commands (`helpers`), which `cli_process` passes on its way to the CLI,
 and the shared server its sessions run in, if it has one (`shared_server`), which is no session's
-CLI and is never recorded or signalled.
+CLI and is never recorded or signalled. It also knows how the CLI asks its model one prompt
+non-interactively (`ask_argv`), which names a member added without a name.
 """
 
 from __future__ import annotations
@@ -34,6 +35,10 @@ class CliAdapter:
     resume_prefix: tuple[str, ...]
     # Between the options and the first prompt (for a CLI that takes it as an option's value).
     prompt_flag: tuple[str, ...] = ()
+    # How the CLI runs one prompt non-interactively and prints the answer (`ask_argv`): what precedes
+    # the options (a subcommand), and what precedes the prompt.
+    print_args: tuple[str, ...] = ()
+    print_flag: tuple[str, ...] = ("-p",)
     # Whether the resume id follows the options, as a subcommand's argument.
     resume_id_last: bool = False
     # The session row field the CLI's conversation id is in, first choice first.
@@ -96,6 +101,12 @@ class CliAdapter:
             return [*head, *self.resume_prefix, resume_id, *opts, *first_input]
         return [*head, *opts, *first_input]
 
+    def ask_argv(self, prompt: str, *, model: str | None = None, proxy: str | None = None) -> list[str]:
+        """The command line that asks the CLI's model `prompt` once, non-interactively, and prints its
+        answer: through the same launcher and gateway as `launch_argv`."""
+        return [self.executable, *self.proxy_argv(proxy), *self.print_args,
+                *([self.model_flag, model] if model else []), *self.print_flag, prompt]
+
     def proxy_argv(self, proxy: str | None) -> list[str]:
         """The launcher's gateway argument; refused for a gateway the launcher does not take."""
         if proxy is None:
@@ -119,13 +130,17 @@ class CliAdapter:
 
 ADAPTERS: dict[str, CliAdapter] = {
     "claude": CliAdapter("claude", "claude", "--model", ("--resume",)),
+    # `codex exec` prints the final answer on stdout; outside a repository and nothing kept or run.
     "codex": CliAdapter("codex", "codex", "--model", ("resume",), resume_id_last=True,
+                        print_args=("exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only"),
+                        print_flag=(),
                         resume_fields=("thread_id", "session_id"), shared_server="app-server",
                         listener="background `dasteam watch --cli codex --as {name} --topic {team}{manager}`; "
                                  "when it wakes you, run `msg check --status \"...\"{free}`",
                         connect=lambda: ["--remote", f"unix://{default_codex_socket()}"]),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.
-    "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",)),
+    "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",),
+                      print_flag=("--print",)),
     # Grok Build runs its hooks and tool commands in its agent host, a `node` process it starts
     # under a `sh` supervisor: `grok` -> `sh` -> `node` -> the command's shell.
     "grok": CliAdapter("grok", "grok", "--model", ("--resume",), proxy=False, helpers=frozenset({"node"}),

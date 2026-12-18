@@ -107,6 +107,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "add_managed_member",
     "managed_member",
     "list_managed_members",
+    "team_member_names",
     "remove_managed_member",
     "current_services",
     "resolve_alert",
