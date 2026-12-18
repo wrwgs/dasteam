@@ -2,17 +2,20 @@
 
 An adapter knows its CLI's command line for a first prompt and for resuming a conversation
 (`launch_argv`), which of the ids a session row records its CLI resumes by (`resume_id`), the
-signal that asks it to exit as when its terminal closes (`exit_signal`), and the processes between
-it and its hooks and tool commands (`helpers`), which `cli_process` passes on its way to the CLI.
+signal that asks it to exit as when its terminal closes (`exit_signal`), the processes between
+it and its hooks and tool commands (`helpers`), which `cli_process` passes on its way to the CLI,
+and the shared server its sessions run in, if it has one (`shared_server`), which is no session's
+CLI and is never recorded or signalled.
 """
 
 from __future__ import annotations
 
+import os
 import signal
 from dataclasses import dataclass
 from typing import Any
 
-from ..platform.process import cli_process
+from ..platform.process import cli_process, cmdline
 from .base import SUPPORTED_CLIS
 
 # The LLM gateways the launcher of `claude`, `codex` and `agy` (dev-config's `agent-dispatch`)
@@ -41,10 +44,23 @@ class CliAdapter:
     # The command names of the processes the CLI runs its hooks and tool commands in, below it and
     # above their shells: not the CLI, though they descend from it. Ending one leaves the CLI running.
     helpers: frozenset[str] = frozenset()
+    # The argument of the command line of the one server per host that its sessions run in, as
+    # their terminal clients' threads: Codex's `codex app-server`. The server runs the hooks and
+    # tool commands of every session, so it is no session's CLI: ending it ends all of them.
+    shared_server: str | None = None
+
+    def is_shared_server(self, pid: int) -> bool:
+        """THE predicate of a process shared by sessions: whether `pid` runs this CLI's executable
+        with its `shared_server` argument. Nothing records or signals such a process. False for a
+        CLI without one, and for a process that is gone."""
+        if self.shared_server is None or (argv := cmdline(pid)) is None:
+            return False
+        return os.path.basename(argv[0]) == self.executable and self.shared_server in argv[1:]
 
     def own_process(self) -> int | None:
-        """The process of this CLI that runs this process, a hook or a tool command (`msg wait`)."""
-        return cli_process(helpers=self.helpers)
+        """The process of this CLI that runs this process, a hook or a tool command (`msg wait`);
+        None when that is its shared server."""
+        return cli_process(helpers=self.helpers, shared=self.is_shared_server)
 
     def launch_argv(
         self, prompt: str | None, resume_id: str | None, *, model: str | None = None, args: list[str] | tuple[str, ...] = (),
@@ -85,7 +101,7 @@ class CliAdapter:
 ADAPTERS: dict[str, CliAdapter] = {
     "claude": CliAdapter("claude", "claude", "--model", ("--resume",)),
     "codex": CliAdapter("codex", "codex", "--model", ("resume",), resume_id_last=True,
-                        resume_fields=("thread_id", "session_id")),
+                        resume_fields=("thread_id", "session_id"), shared_server="app-server"),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.
     "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",)),
     # Grok Build runs its hooks and tool commands in its agent host, a `node` process it starts

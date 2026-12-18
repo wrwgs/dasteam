@@ -15,10 +15,11 @@ import signal
 import socket
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from ..adapters import codex
 from ..adapters.base import AGENT_IDENTITY_ENV, SUPPORTED_CLIS, without_agent_identity
 from ..adapters.launch import MANAGED_CLIS, adapter
 from ..adapters.transcript import session_outage
@@ -132,8 +133,11 @@ class Managed:
 
     def __init__(self, store: Any, config: DasteamConfig, *, tmux: Tmux | None = None, host: str | None = None,
                  dasteam: list[str] | None = None, env: Mapping[str, str] | None = None,
-                 grace_s: float = STOP_GRACE_S, poll_s: float = 1.0) -> None:
+                 grace_s: float = STOP_GRACE_S, poll_s: float = 1.0,
+                 thread_status: Callable[[str], str | None] | None = None) -> None:
         self.store = store
+        # Reads the status of a thread in the host's shared server (Codex's control socket).
+        self.thread_status = thread_status or codex.thread_status
         self.grace_s = grace_s
         self.poll_s = poll_s
         self.config = config
@@ -279,7 +283,7 @@ class Managed:
         if running.get("cli") != cli:
             raise UsageError(f"{name} runs on {running.get('cli')}, not {cli}: add it with --cli {running.get('cli')}, "
                              f"or end it first")
-        if not running.get("cli_pid"):
+        if not running.get("cli_pid") and not (adapter(cli).shared_server and running.get("thread_id")):
             raise UsageError(f"{name}'s CLI process is not known yet (its Stop hook records it at a turn end, "
                              f"`msg wait` and `msg join` when they run in it); try again once it armed its listener")
 
@@ -311,8 +315,15 @@ class Managed:
     def _move(self, team: dict[str, Any], member: dict[str, Any], running: dict[str, Any], *, wait_s: float,
               say: Any) -> None:
         """Create the member's session without its CLI, wait until the running CLI is between
-        turns, end it, and start the CLI in the session resuming its conversation."""
+        turns, end it, and start the CLI in the session resuming its conversation. A CLI that
+        runs in a shared server (see `CliAdapter.shared_server`) has no process to end: the move
+        attaches (`_attach`)."""
         name = member["name"]
+        ad = adapter(member["cli"])
+        recorded = int(running.get("cli_pid") or 0)
+        if ad.shared_server and (not recorded or ad.is_shared_server(recorded)):
+            self._attach(team, member, running, wait_s=wait_s, say=say)
+            return
         note = f"{name}: waiting for the running CLI (pid {running['cli_pid']}) to be between turns, to move it here"
         self.tmux.new_session(name, member["cwd"], [sys.executable, "-c", f"print({note!r})"])
         say(note)
@@ -333,11 +344,47 @@ class Managed:
             say(f"{name}: its CLI (pid {pid}) is gone already")
         else:
             say(f"{name}: ending its running CLI (pid {pid})")
-            if not self._end_process(pid, adapter(member["cli"]).exit_signal, lambda: not pid_alive(pid)):
+            if not self._end_process(pid, ad.exit_signal, lambda: not pid_alive(pid), member["cli"]):
                 raise UsageError(f"{name}'s running CLI (pid {pid}) did not exit after SIGTERM")
         self._wait_pane_ended(name)
         self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False))
         say(f"{name}: started in its session, resuming its conversation")
+
+    def _attach(self, team: dict[str, Any], member: dict[str, Any], running: dict[str, Any], *, wait_s: float,
+                say: Any) -> None:
+        """Move a member whose CLI is a client of a shared server, as a thread in it: nothing is
+        signalled, since ending the server's process would end every session in it. Wait until
+        its thread is idle (read through the server's control socket), then start the CLI in the
+        session resuming that thread, which connects to the same server. The old terminal client
+        still shows the thread: its owner closes it."""
+        name = member["name"]
+        if member.get("proxy"):
+            raise UsageError(f"{name} is added with --proxy={member['proxy']}: the launcher starts a gateway session in its "
+                             f"own server (`--no-daemon`), which cannot see its thread {running.get('thread_id')} in the "
+                             f"shared server; nothing was signalled: leave (`msg retire --as {name}`, then close its "
+                             f"terminal) and `dasteam managed add` it again")
+        thread = str(running.get("thread_id") or "")
+        note = f"{name}: waiting for its thread {thread} to be idle, to attach it here (no process is ended)"
+        self.tmux.new_session(name, member["cwd"], [sys.executable, "-c", f"print({note!r})"])
+        say(note)
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                status = self.thread_status(thread)
+            except (OSError, EOFError, RuntimeError, ValueError) as e:
+                raise UsageError(f"{name}: the thread {thread} cannot be read through the shared server's control "
+                                 f"socket ({e}); nothing was signalled: leave (`msg retire --as {name}`, then close "
+                                 f"its terminal) and `dasteam managed add` it again") from None
+            if status == "idle":
+                break
+            if time.monotonic() >= deadline:
+                raise UsageError(f"{name}'s thread {thread} did not come idle in {wait_s:.0f}s "
+                                 f"(its status: {status or '(none)'})")
+            time.sleep(self.poll_s)
+        self._wait_pane_ended(name)
+        self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False))
+        say(f"{name}: attached in its session, resuming its thread; its old terminal client still shows the "
+            f"thread: close its old terminal")
 
     def _wait_pane_ended(self, name: str) -> None:
         """Until the process of session `name`'s pane (the note `_move` made it show) has ended, as
@@ -350,8 +397,12 @@ class Managed:
                 return
             time.sleep(0.05)
 
-    def _end_process(self, pid: int, first: int, ended: Any) -> bool:
-        """Send `first`, then `SIGTERM` after the grace period, until `ended()`; whether it did."""
+    def _end_process(self, pid: int, first: int, ended: Any, cli: str) -> bool:
+        """Send `first`, then `SIGTERM` after the grace period, until `ended()`; whether it did.
+        Never to the shared server of `cli`'s sessions (also when an older registration recorded it
+        as a session's CLI): ending it ends them all."""
+        if adapter(cli).is_shared_server(pid):
+            raise UsageError(f"process {pid} is the shared {cli} server of all its sessions: refusing to signal it")
         for sig in (first, signal.SIGTERM):
             try:
                 os.kill(pid, sig)
@@ -398,18 +449,21 @@ class Managed:
             now = self.tmux.panes().get(session)
             return (now is None or now.dead) and not pid_alive(pid)
 
-        if not self._end_process(pid, adapter(m["cli"]).exit_signal, ended):
+        if not self._end_process(pid, adapter(m["cli"]).exit_signal, ended, m["cli"]):
             raise UsageError(f"{m['name']}'s CLI (pid {pid}) did not exit after SIGTERM")
         return {"name": m["name"], "stopped": True}
 
     def cli_pid(self, m: dict[str, Any], pane_pid: int) -> int:
         """The process of member `m`'s CLI in its pane, whose pane process is `pane_pid`: the one
-        its Stop hook recorded when it runs in the pane, else the pane's process. A launcher that
+        its Stop hook recorded when it runs in the pane (never a shared server, which an older
+        registration may have recorded), else the pane's process. A launcher that
         runs the CLI as its child (`agent-dispatch` runs agy so) is the pane's process, and its
         exit signal would end the launcher before the CLI."""
         last = self.store.cli_session(agent=m["name"], cli=m["cli"])
         pid = int((last or {}).get("cli_pid") or 0)
-        return pid if pid > 1 and descends_from(pid, pane_pid) else pane_pid
+        if pid > 1 and descends_from(pid, pane_pid) and not adapter(m["cli"]).is_shared_server(pid):
+            return pid
+        return pane_pid
 
     def restart(self, name: str, *, fresh: bool = False, start_server: bool = True) -> dict[str, Any]:
         self.stop(name)

@@ -1,10 +1,11 @@
-"""A process's parent and name, on Linux (`/proc`) and macOS (`ps`)."""
+"""A process's parent, name and command line, on Linux (`/proc`) and macOS (`ps`)."""
 
 from __future__ import annotations
 
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 # Interpreters a hook command line passes through on its way from the CLI to dasteam.
@@ -36,11 +37,32 @@ def parent_and_name(pid: int) -> tuple[int, str] | None:
         return None
 
 
-def cli_process(start: int | None = None, *, helpers: frozenset[str] = frozenset(), depth: int = 6) -> int | None:
+def cmdline(pid: int) -> list[str] | None:
+    """The command line (argv) of process `pid`; None when it is gone or unreadable."""
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return None
+        args = raw.decode("utf-8", errors="replace").split("\0")
+        if args and args[-1] == "":
+            args.pop()
+        return args or None
+    try:
+        out = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=2).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.split() or None
+
+
+def cli_process(start: int | None = None, *, helpers: frozenset[str] = frozenset(), depth: int = 6,
+                shared: Callable[[int], bool] | None = None) -> int | None:
     """The agent CLI process that runs this process, a hook or a tool command such as `msg wait`:
     the first ancestor from `start` (default this process's parent) that is not a shell, Python
     (the hook's launcher) or one of the CLI's `helpers`, the processes it runs its hooks and tool
-    commands in (see `CliAdapter.helpers`)."""
+    commands in (see `CliAdapter.helpers`). None when that process is `shared` (see
+    `CliAdapter.is_shared_server`): a server many sessions run in is not the CLI of this one."""
     pid = start if start is not None else os.getppid()
     for _ in range(depth):
         if pid <= 1:
@@ -51,6 +73,6 @@ def cli_process(start: int | None = None, *, helpers: frozenset[str] = frozenset
         ppid, name = info
         base = name.lower()
         if base not in SHELLS and base not in helpers and not base.startswith("python"):
-            return pid
+            return None if shared is not None and shared(pid) else pid
         pid = ppid
     return None
