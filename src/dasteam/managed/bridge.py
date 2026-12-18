@@ -33,7 +33,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..util import Conflict, NotFound, StoreBusy, UsageError
 from . import websocket
-from .team import MOVE_WAIT_S, STATE_INTERVAL_S, Managed
+from .team import CONTROLS, MOVE_WAIT_S, STATE_INTERVAL_S, Managed
 from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
@@ -142,15 +142,18 @@ class Bridge:
             return self._controls.setdefault(name.lower(), threading.Lock())
 
     def control(self, name: str, action: str, fresh: bool) -> dict[str, Any]:
-        """Start, stop or restart a member, one control at a time per member."""
-        if action not in ("start", "stop", "restart"):
-            raise UsageError(f"unknown control {action!r} (start, stop or restart)")
+        """Start, stop, restart or reset a member, one control at a time per member (`fresh`: of
+        start and restart)."""
+        if action not in CONTROLS:
+            raise UsageError(f"unknown control {action!r} ({', '.join(CONTROLS)})")
         lock = self.control_lock(name)
         if not lock.acquire(blocking=False):
             raise Conflict(f"a control of {name} is running")
         try:
             if action == "stop":
                 return self.mg.stop(name)
+            if action == "reset":
+                return self.mg.reset(name, start_server=False)
             return getattr(self.mg, action)(name, fresh=fresh, start_server=False)
         finally:
             lock.release()

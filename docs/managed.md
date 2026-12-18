@@ -48,12 +48,13 @@ All run on the team's host, except `list`, which runs anywhere.
 
 | Command | What it does |
 |---|---|
-| `dasteam managed create --team T [--prompt-template FILE] [--resume-template FILE]` | Bind topic `T` to this host, store the team's prompt templates, start the team's tmux server; refuses when this host has a managed team or `T` is managed elsewhere |
-| `dasteam managed template show [--resume]\|set FILE [--resume]` | Show or replace the team's prompt template selected by `--resume` (fresh prompt by default) |
+| `dasteam managed create --team T [--prompt-template FILE] [--resume-template FILE] [--reset-template FILE]` | Bind topic `T` to this host, store the team's prompt templates, start the team's tmux server; refuses when this host has a managed team or `T` is managed elsewhere |
+| `dasteam managed template show [--resume\|--reset]\|set FILE [--resume\|--reset]` | Show or replace the team's prompt template selected by `--resume` or `--reset` (the first prompt by default) |
 | `dasteam managed add NAME --cli claude\|codex\|agy\|grok --role R --cwd DIR [--model M] [--prompt TEXT] [--proxy[=prod\|staging]] [-- ARGS...]` | Register a member and create its session, which starts its CLI with the first prompt: the team's template filled in, or `--prompt` for this member. `--proxy` runs the CLI through the LLM gateway ([The LLM gateway](#the-llm-gateway)). A member already running outside a session is moved ([Moving a running member](#moving-a-running-member)) |
 | `dasteam managed start NAME [--fresh]` | Start the member's CLI in its session if it is not running; resumes the CLI's last conversation unless `--fresh` |
 | `dasteam managed stop NAME` | Ask the CLI to exit (its own exit sequence, then `SIGTERM` after a grace period); the session stays, showing that it ended |
 | `dasteam managed restart NAME [--fresh]` | `stop`, then `start` |
+| `dasteam managed reset NAME` | `stop` (when the CLI runs), then start a new conversation with the team's reset prompt ([The reset prompt](#the-reset-prompt)) |
 | `dasteam managed attach NAME` | `tmux -L dasteam attach -t NAME`; the name is matched case-insensitively |
 | `dasteam managed restore` | After a host or container restart: recreate the server and every member's session, and resume each CLI |
 | `dasteam managed remove NAME [--force]` | End the session and unregister the member; refuses while the member is not retired, unless `--force` |
@@ -83,15 +84,23 @@ The topic must exist (`msg topic create`), as today: `create` never creates a to
 2. sets `DASTEAM_MANAGED=<topic>/<NAME>` and the dasteam environment of the host;
 3. execs the CLI through its adapter. The adapter gains one method, `launch_argv(prompt, resume_id)`: the CLI's command line for a first prompt, or for resuming a conversation (`claude --resume <id>`, `codex resume <id>`, `agy --conversation <id>`, `grok --resume <id>`; for a CLI without resume, a fresh start with the first prompt).
 
-The **resume id** is the CLI session id the Stop hook already records for the member. `start` and `restore` resume by default, so a member keeps its conversation across a crash, a `stop`, or a host restart; `--fresh` starts a new conversation with the first prompt.
+The **resume id** is the CLI session id the Stop hook already records for the member. `start` and `restore` resume by default, so a member keeps its conversation across a crash, a `stop`, or a host restart; `--fresh` starts a new conversation with the first prompt, and `reset` a new one with the reset prompt (the pane runs `dasteam managed run NAME --team T` with `--fresh` or `--reset`).
 
 When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status. `start` respawns the pane (`respawn-pane`) in the same session.
 
 ### The first prompt
 
-Each managed team stores one **first-prompt template** (`create --prompt-template`, `template set`). `add` fills in `{name}`, `{role}`, `{team}`, `{host}` and `{cwd}`, so a team says once what every new member does first: which skills to load, which handover to read, how to join. `--prompt` replaces it for one member. Without a template, the default is: join `{team}` as `{name}` with role `{role}` and follow the team skill.
+Each managed team stores one **first-prompt template** (`create --prompt-template`, `template set`). `add` fills in `{name}`, `{role}`, `{team}`, `{host}`, `{cwd}`, `{level}` and `{free}` (below), so a team says once what every new member does first: which skills to load, which handover to read, how to join. `--prompt` replaces it for one member. Without a template, the default is: join `{team}` as `{name}` with role `{role}` and follow the team skill.
 
 A resumed CLI keeps its conversation and gets the team's resume prompt as its first input. The default is “Your session was restarted: re-arm your listener with msg wait and continue.” Configure it with `create --resume-template FILE` or `template set FILE --resume`. The resume template supports the same placeholders as the first-prompt template.
+
+`{level}` and `{free}` are the member's level and free slots as its newest session of its CLI recorded them (`cli_session`, the session a resume continues): the level as the roster shows it (the level table's for its model and effort, else the level it declared with `msg join --level`, as `L6`), and the free slots as it last declared them (`L6=1,L5=2`, `0` for none). What that session did not record, or everything when there is none, reads `not recorded`: a prompt never states a guessed level.
+
+### The reset prompt
+
+`dasteam managed reset NAME`, and **Reset** on the member's terminal card, end the member's CLI as `stop` does (its exit signal, then `SIGTERM` after the grace period, so a hung CLI ends too) and start a new conversation, its context cleared, with the team's **reset prompt** as its first input. A member whose CLI does not run is only started so. The member recovers from what it recorded, not from its context. The default is “Your session was reset: a new conversation, your earlier context is gone. Rejoin {team} as {name} with role {role} (`msg join --as {name} --topic {team} --role {role}`), level {level}, free slots {free} as last recorded; then follow the team skill's restart reference to restore your work from your status, tasks, mail and scratch trees, and continue.” Configure it with `create --reset-template FILE` or `template set FILE --reset`; it supports the same placeholders.
+
+A reset differs from `restart --fresh`, which starts a new conversation with the first prompt: the one a new member gets.
 
 ### The LLM gateway
 
@@ -116,7 +125,7 @@ This works when the running CLI is on the team's host, where its process and its
 
 Two tables, written only by the `dasteam managed` commands:
 
-- `managed_teams(host PRIMARY KEY, topic UNIQUE, socket, prompt_template, resume_template, bridge_token, bridge_url, created_at)`;
+- `managed_teams(host PRIMARY KEY, topic UNIQUE, socket, prompt_template, resume_template, reset_template, bridge_token, bridge_url, created_at)`;
 - `managed_members(topic, name, cli, role, cwd, model, args, prompt, created_at, proxy, PRIMARY KEY(topic, name))`.
 
 The live state, meaning sessions present, panes alive or dead with exit status, and last activity, is not stored as rows. The bridge publishes it as `managed:<host>:state` every 2 s, as queue workers publish theirs. A host's state older than 30 s means the host is offline. The tables go through `RemoteStore` like the rest, so a managed host other than the store's host works over `DASTEAM_URL`.
@@ -172,7 +181,7 @@ The protocol is WebSocket: binary frames carry terminal bytes, and text frames c
 - **Keys.** Keys go only to the focused terminal. The browser keeps a few shortcuts (Ctrl/Cmd-W, Ctrl-T); the terminal says so once.
 - **Copy.** Cmd-C on a Mac, Ctrl-Shift-C elsewhere (Ctrl-C is the CLI's), copies a terminal's selection, whatever has the focus: the focused terminal's, else the one selected last; while a field has the focus or the page has a text selection of its own, the browser copies that. The page writes the clipboard through the Clipboard API where it has it (a secure context: localhost, https), else through a hidden text field within the key's event (plain http to a LAN host).
 - **Adding a member.** The Team card's **+ Add member** button, shown while the team is managed, opens a popup, since adding is seldom done: name, CLI, role, working directory, model, the LLM gateway (none, `prod` or `staging`; only for a CLI its launcher starts), an optional first prompt (prefilled from the team's template, editable), and extra CLI arguments. Submitting it runs `dasteam managed add` on the team's host through the bridge, with the same checks and outcomes as the command, including moving a member that already runs on that host. Its new row and card appear once the bridge publishes the session. The popup closes on success; errors (name taken, invalid name, directory missing on the host, member running on another host) show in it. Removing a member stays on the command line, since it ends the member for good.
-- **Lifecycle buttons.** Every member's terminal card has **Start**, **Stop** and **Restart**, and an asleep member's row has **Start**. Start and Restart resume the conversation by default; a **fresh** checkbox in the card starts a new one with the first prompt. Stop and Restart ask for confirmation in the card, and only one of them runs at a time per member; their notes show in the card and under the row. The page sends them to the dashboard server (`/term/<topic>/<NAME>/control`, with the page's token and origin checks), and the dashboard server relays them to the bridge.
+- **Lifecycle buttons.** Every member's terminal card has **Start**, **Stop**, **Restart** and **Reset**, and an asleep member's row has **Start**. Start and Restart resume the conversation by default; a **fresh** checkbox in the card starts a new one with the first prompt. Reset starts a new one with the reset prompt ([The reset prompt](#the-reset-prompt)), whatever **fresh** says. Stop, Restart and Reset ask for confirmation in the card, and only one of them runs at a time per member; their notes show in the card and under the row. The page sends them to the dashboard server (`/term/<topic>/<NAME>/control`, with the page's token and origin checks), and the dashboard server relays them to the bridge.
 
 ## Security
 
@@ -220,7 +229,7 @@ The monitor gains one alert: `managed_session_exited`, sent to the team's manage
 
 | Part | Where |
 |---|---|
-| Store tables and methods (`create_managed_team`, `add_managed_member`, `cli_session`, `end_turn`, ...), schema versions 37, 38, 39 and 41 | `store/db.py` |
+| Store tables and methods (`create_managed_team`, `add_managed_member`, `cli_session`, `end_turn`, ...), schema versions 37, 38, 39, 41 and 42 | `store/db.py` |
 | The commands, moving a running member, the first prompt, join enforcement (`join_refusal`, called by `msg join`) | `managed/team.py`, `managed/cli.py` |
 | The tmux server and its configuration | `managed/tmux.py`, `managed/tmux.conf` |
 | The CLIs' command lines (`launch_argv`, `resume_id`, `exit_signal`, the gateway `PROXIES`) | `adapters/launch.py` |
@@ -238,7 +247,7 @@ Details the design left open, as built:
 - **Exact targets.** tmux matches a target by prefix (`-t Her` finds `Hermes`), so every command names a session as `=NAME` after matching its name without case.
 - **The pane's command.** `dasteam managed run NAME --team T` with the store's `--home` (and `--url`); it names its team, so it does not depend on the host name of whoever runs it. It strips every other agent's identity from the environment, sets `DASTEAM_MANAGED`, `DASTEAM_HOME` and `DASTEAM_URL`, and execs the CLI, so the pane's process is the CLI's.
 - **Resume.** The resume id is that of the newest top-level session of the member on its CLI (`cli_session`): for Codex its thread id, else its session id (agy: `ANTIGRAVITY_CONVERSATION_ID`; Grok Build: `GROK_SESSION_ID`); a session `msg` made up (`local-...`) or recorded on another host is not resumed. Resume command lines: `claude --resume ID ... PROMPT`, `codex resume ... ID PROMPT`, `agy --conversation ID ... --prompt-interactive PROMPT` and `grok --resume ID ... PROMPT`. Fresh starts pass the first prompt as the last argument (agy: as `--prompt-interactive PROMPT`, its option for a first prompt that keeps the session). The model flag is `--model` for all four. With a gateway, `--proxy=<gateway>` comes first.
-- **The first prompt.** Only the five placeholders are filled (a regular expression, not `str.format`), so a template may contain other braces. The Add member popup sends a prompt only when it was edited away from the template.
+- **The first prompt.** Only the seven placeholders are filled (a regular expression, not `str.format`), so a template may contain other braces. The Add member popup sends a prompt only when it was edited away from the template.
 - **Exit.** Every CLI's exit signal is `SIGHUP` (its terminal hanging up), then `SIGTERM` after 10 s; a CLI still running 10 s later is reported, not killed. Each exits on it in about a second at most, keeping its conversation for resume (Claude Code with status 129, agy and Grok Build with 0). The signal goes to the CLI's process: `stop` sends it to the process the Stop hook recorded when that runs in the member's pane, else to the pane's process. A launcher that runs the CLI as its child, as `agent-dispatch` runs agy, is the pane's process; hung up itself, it would end before the CLI and skip its own step after it (agy's state backup).
 - **Between turns.** The Stop hook records the CLI's process (the first ancestor of the hook that is not a shell or Python) at each turn end, and the time of each turn end it lets happen (`turn_end_at`; not when it continues the turn). A member is between turns when it has a live listener that started no later than that time: a listener armed after it belongs to a turn in progress. A member whose recorded CLI process, on this host, no longer exists is between turns too, whatever ended it (by hand, a crash): no turn runs, so none can be cut off, and `add` skips ending the process and resumes the conversation (no `msg leave` needed first). `add` polls this once a second; when it gives up, it unregisters the member and removes the session it made, so nothing starts the conversation twice.
 - **Retired.** `remove` refuses while the member has an active session in `msg` in the team's topic (`get_session`); a member that never joined counts as retired.

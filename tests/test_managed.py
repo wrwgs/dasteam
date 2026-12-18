@@ -28,7 +28,8 @@ from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.cli import run_cli
 from dasteam.config import load_config
-from dasteam.managed.team import DEFAULT_PROMPT, MANAGED_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name
+from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, MANAGED_ENV, Managed, fill_prompt, join_refusal,
+                                  pid_alive, state_name)
 from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
 from dasteam.managed.cli import run_managed
@@ -134,6 +135,25 @@ class TestStore(unittest.TestCase):
         self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
         self.assertEqual(self.store.managed_member(topic="alpha", name="Iris")["proxy"], None)
 
+    def test_a_team_keeps_its_reset_template_and_older_stores_gain_the_column(self) -> None:
+        self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t",
+                                       reset_template="Back, {name}.")
+        self.assertEqual(self.store.managed_team(host="h1")["reset_template"], "Back, {name}.")
+        self.store.update_managed_team(host="h1", reset_template="Again, {name}.")
+        self.assertEqual(self.store.rehost_managed_team(old="h1", host="h2")["reset_template"], "Again, {name}.")
+        cfg = self.store.config
+        self.store.close()
+        conn = sqlite3.connect(cfg.db_path)  # a store of version 41, before the column
+        conn.execute("ALTER TABLE managed_teams DROP COLUMN reset_template")
+        conn.execute("PRAGMA user_version = 41")
+        conn.commit()
+        conn.close()
+        self.store = LocalStore(cfg)  # migrates
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
+        self.assertEqual(SCHEMA_VERSION, 42)
+        self.assertIsNone(self.store.managed_team(host="h2")["reset_template"])
+        self.assertEqual(self.store.update_managed_team(host="h2", reset_template="R")["reset_template"], "R")
+
     def test_one_team_per_host_and_one_host_per_topic(self) -> None:
         self.store.create_managed_team(host="h1", topic="alpha", socket="dasteam", bridge_token="t")
         with self.assertRaisesRegex(Conflict, "h1 already has a managed team: alpha"):
@@ -193,9 +213,10 @@ class TestCliArgs(unittest.TestCase):
 
 class TestPromptAndLaunch(unittest.TestCase):
     def test_template_fills_only_its_placeholders(self) -> None:
-        values = {"name": "Hermes", "role": "developer", "team": "alpha", "host": "h1", "cwd": "/w"}
-        self.assertEqual(fill_prompt("{name}@{host} in {team} {cwd} as {role}; {other} {\"a\": 1}", values),
-                         "Hermes@h1 in alpha /w as developer; {other} {\"a\": 1}")
+        values = {"name": "Hermes", "role": "developer", "team": "alpha", "host": "h1", "cwd": "/w", "level": "L6",
+                  "free": "L5=1"}
+        self.assertEqual(fill_prompt("{name}@{host} in {team} {cwd} as {role} at {level}, {free}; {other} {\"a\": 1}", values),
+                         "Hermes@h1 in alpha /w as developer at L6, L5=1; {other} {\"a\": 1}")
         self.assertIn("msg join --as Hermes --topic alpha --role developer", fill_prompt(DEFAULT_PROMPT, values))
 
     def test_launch_argv(self) -> None:
@@ -354,6 +375,23 @@ class TestManagedTmux(unittest.TestCase):
         self.assertEqual(json.loads(out)[0]["members"][0]["name"], "Hermes")
         rc, out = run("managed", "list")
         self.assertIn("Hermes (claude, developer): running", out)
+        # The reset template is shown and set like the resume template; `reset` restarts with it.
+        rc, out = run("managed", "template", "show", "--reset")
+        self.assertEqual(out.strip(), DEFAULT_RESET_TEMPLATE)
+        (self.h.work / "reset.txt").write_text("Reset {name} ({level}).")
+        rc, out = run("managed", "template", "set", "--reset", str(self.h.work / "reset.txt"))
+        self.assertEqual(rc, 0, out)
+        rc, out = run("managed", "template", "show", "--reset")
+        self.assertEqual(out.strip(), "Reset {name} ({level}).")
+        with self.assertRaises(SystemExit) as cm:  # one template at a time
+            run("managed", "template", "show", "--reset", "--resume")
+        self.assertEqual(cm.exception.code, EX_USAGE)
+        (self.h.out / "claude-Hermes.argv").unlink()
+        rc, out = run("managed", "reset", "Hermes")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Hermes: started (reset", out)
+        self.assertEqual(self.h.wait_file(self.h.out / "claude-Hermes.argv").splitlines(),
+                         ["--dangerous", "-x", "Reset Hermes (not recorded)."])
         rc, out = run("managed", "destroy")
         self.assertEqual(rc, 64)
         self.assertIn("still run: Hermes", out)
@@ -414,6 +452,61 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(res["members"], [{"name": "Hermes", "action": "created"}])
         self.assertEqual(self.next_argv(), ["--resume", "CONV-3", RESUME_PROMPT])
         self.assertEqual(self.mg.restore()["members"], [{"name": "Hermes", "action": "running"}])
+
+    def test_reset_starts_a_new_conversation_with_the_reset_prompt(self) -> None:
+        self.add()
+        self.next_argv()
+        # Nothing recorded yet: the prompt says so, it guesses no level.
+        self.argv.unlink()
+        self.assertEqual(self.mg.reset("Hermes"), {"name": "Hermes", "started": True, "session_created": False})
+        self.assertEqual(self.next_argv(), [fill_prompt(DEFAULT_RESET_TEMPLATE, {
+            "name": "Hermes", "role": "developer", "team": "alpha", "host": "h1", "cwd": str(self.h.work),
+            "level": "not recorded", "free": "not recorded"})])
+        # Its CLI joins at L6 and declares free slots: a reset says them, and resumes nothing.
+        self.h.store.join_session(session_id="CONV-1", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname(), level=6)
+        self.h.store.declare_free(agent="Hermes", free={6: 1, 5: 2})
+        self.argv.unlink()
+        self.mg.reset("Hermes")
+        argv = self.next_argv()
+        self.assertEqual(len(argv), 1, argv)  # the prompt alone: no --resume
+        self.assertIn("Rejoin alpha as Hermes with role developer (`msg join --as Hermes --topic alpha --role developer`), level L6, free slots L6=1,L5=2 as last recorded", argv[0])
+        # The team's reset template, with any placeholder; restart --fresh still gives the first prompt,
+        # and a plain restart resumes.
+        self.mg.set_template("Reset {name} at {level} ({free}) on {host}.", reset=True)
+        self.argv.unlink()
+        self.mg.reset("Hermes")
+        self.assertEqual(self.next_argv(), ["Reset Hermes at L6 (L6=1,L5=2) on h1."])
+        self.argv.unlink()
+        self.mg.restart("Hermes", fresh=True)
+        self.assertIn("Join alpha as Hermes", self.next_argv()[0])
+        self.argv.unlink()
+        self.mg.restart("Hermes")
+        self.assertEqual(self.next_argv(), ["--resume", "CONV-1", RESUME_PROMPT])
+        # A member whose CLI does not run: reset only starts it.
+        self.mg.stop("Hermes")
+        self.argv.unlink()
+        kills = self.record_kills()
+        self.mg.reset("Hermes")
+        self.assertEqual(self.next_argv(), ["Reset Hermes at L6 (L6=1,L5=2) on h1."])
+        self.assertEqual(kills, [])
+
+    def test_reset_ends_a_hung_cli_by_sigterm(self) -> None:
+        # A CLI that ignores its exit signal: the reset ends it by SIGTERM after the grace period.
+        (self.h.bin / "claude").write_text(FAKE_CLI.replace("trap 'echo bye; exit 0' HUP", "trap '' HUP\ntrap 'exit 0' TERM"))
+        mg = Managed(self.h.store, self.h.config, tmux=self.h.tmux, host="h1", env=self.h.env, grace_s=2.0, poll_s=0.05)
+        self.add()
+        self.next_argv()
+        pid = int(self.h.wait_file(self.h.out / "claude-Hermes.pid"))
+        self.h.store.join_session(session_id="CONV-1", agent="Hermes", topics=["alpha"], cli="claude",
+                                  host=socket.gethostname())
+        self.h.store.touch_turn(session_id="CONV-1", cli_pid=pid)
+        kills = self.record_kills()
+        self.argv.unlink()
+        mg.reset("Hermes")
+        self.assertEqual([k for k in kills if k[0] == pid], [(pid, signal.SIGHUP), (pid, signal.SIGTERM)])
+        self.assertFalse(pid_alive(pid))
+        self.assertIn("Rejoin alpha as Hermes", self.next_argv()[0])
 
     def test_stop_ends_the_cli_a_launcher_runs_as_its_child(self) -> None:
         # As dev-config's `agent-dispatch` runs agy: a child, then its own step after the CLI exits.
@@ -920,6 +1013,13 @@ class TestBridge(unittest.TestCase):
         code, res = http_json(self.url, "POST", "/control/Nobody", {"action": "start"}, token=self.token)
         self.assertEqual(code, 400)
         self.assertIn("Nobody is not a member", res["error"])
+        # Reset: the CLI ends and a new conversation starts with the reset prompt.
+        (self.h.out / "claude-Hermes.argv").unlink()
+        code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "reset"}, token=self.token)
+        self.assertEqual((code, res.get("started")), (200, True), res)
+        self.assertIn("Rejoin alpha as Hermes", self.h.wait_file(self.h.out / "claude-Hermes.argv"))
+        code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "explode"}, token=self.token)
+        self.assertEqual((code, res["error"]), (400, "unknown control 'explode' (start, stop, restart, reset)"))
 
         code, res = http_json(self.url, "POST", "/add", {"name": "Ares", "cli": "codex", "role": "developer",
                                                          "cwd": str(self.h.work), "prompt": "Hi Ares"}, token=self.token)
@@ -1196,6 +1296,8 @@ class TestDashboardRelay(unittest.TestCase):
         self.assertTrue(self.h.tmux.panes()["Hermes"].dead)
         code, res = post("/term/alpha/Hermes/control", {"action": "explode"}, self.dash.token)
         self.assertEqual(code, 400)
+        code, res = post("/term/alpha/Hermes/control", {"action": "reset"}, self.dash.token)  # the card's Reset
+        self.assertEqual((code, res.get("started")), (200, True), res)
         code, res = post("/term/alpha/add", {"name": "Ares", "cli": "codex", "role": "developer", "cwd": str(self.h.work)},
                          self.dash.token)
         self.assertEqual((code, res.get("name")), (200, "Ares"), res)

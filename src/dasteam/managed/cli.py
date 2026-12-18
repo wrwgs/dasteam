@@ -16,7 +16,7 @@ from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
 from ..platform import singleton
 from .bridge import DEFAULT_LISTEN, configured_listen, serve_bridge
 from .bridge import lock_name as bridge_lock_name
-from .team import DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed
+from .team import DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed
 from .tmux import TmuxError
 
 
@@ -28,13 +28,16 @@ def add_parser(sub: Any) -> None:
     pc.add_argument("--team", required=True, help="the topic (it must exist: `msg topic create`)")
     pc.add_argument("--prompt-template", metavar="FILE", help="the team's first prompt for new members")
     pc.add_argument("--resume-template", metavar="FILE", help="the team's first prompt on resume")
+    pc.add_argument("--reset-template", metavar="FILE", help="the team's first prompt on reset")
     pt = ms.add_parser("template", help="show or replace the team's prompt templates")
     pt_sub = pt.add_subparsers(dest="template_cmd", required=True)
     show = pt_sub.add_parser("show")
-    show.add_argument("--resume", action="store_true", help="show the resume prompt template")
     pts = pt_sub.add_parser("set")
     pts.add_argument("file")
-    pts.add_argument("--resume", action="store_true", help="replace the resume prompt template")
+    for p, verb in ((show, "show"), (pts, "replace")):
+        which = p.add_mutually_exclusive_group()
+        which.add_argument("--resume", action="store_true", help=f"{verb} the resume prompt template")
+        which.add_argument("--reset", action="store_true", help=f"{verb} the reset prompt template")
     pa = ms.add_parser("add", help="register a member and start its CLI in its session",
                        usage="%(prog)s NAME --cli CLI --role ROLE --cwd DIR [options] [-- ARGS...]",
                        epilog="ARGS: extra arguments of the CLI, after -- (taken apart before parsing, see split_cli_args)")
@@ -51,10 +54,11 @@ def add_parser(sub: Any) -> None:
                     help="moving a running member: how long to wait for it to be between turns (default: %(default)g)")
     for cmd, what in (("start", "start a member's CLI in its session (resuming its conversation)"),
                       ("stop", "ask a member's CLI to exit; its session stays"),
-                      ("restart", "stop, then start a member's CLI (resuming its conversation)")):
+                      ("restart", "stop, then start a member's CLI (resuming its conversation)"),
+                      ("reset", "stop a member's CLI, then start a new conversation with the reset prompt")):
         px = ms.add_parser(cmd, help=what)
         px.add_argument("name")
-        if cmd != "stop":
+        if cmd in ("start", "restart"):
             px.add_argument("--fresh", action="store_true", help="a new conversation with the first prompt")
     ms.add_parser("restore", help="after a host restart: recreate the server and every session, resume each CLI")
     pat = ms.add_parser("attach", help="attach this terminal to a member's session")
@@ -73,7 +77,9 @@ def add_parser(sub: Any) -> None:
     prun = ms.add_parser("run", help="(in a member's session) start its CLI")
     prun.add_argument("name")
     prun.add_argument("--team", required=True)
-    prun.add_argument("--fresh", action="store_true")
+    how = prun.add_mutually_exclusive_group()
+    how.add_argument("--fresh", action="store_true")
+    how.add_argument("--reset", action="store_true")
 
 
 # `dasteam`'s options before its command that take a value.
@@ -110,7 +116,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
     cmd = args.managed_cmd
     try:
         if cmd == "run":
-            return mg.run(args.team, args.name, fresh=args.fresh)
+            return mg.run(args.team, args.name, fresh=args.fresh, reset=args.reset)
         if cmd == "serve":
             listen = args.listen or configured_listen(config.managed, mg.host)
             try:  # one bridge per host
@@ -125,7 +131,8 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
         if cmd == "create":
             template = Path(args.prompt_template).read_text(encoding="utf-8") if args.prompt_template else None
             resume_template = Path(args.resume_template).read_text(encoding="utf-8") if args.resume_template else None
-            team = mg.create(args.team, template, resume_template=resume_template)
+            reset_template = Path(args.reset_template).read_text(encoding="utf-8") if args.reset_template else None
+            team = mg.create(args.team, template, resume_template=resume_template, reset_template=reset_template)
             out: Any = team
             text = (f"{team['topic']} is managed on {team['host']}: tmux -L {team['socket']} "
                     f"({'started' if team['server_started'] else 'already running'})")
@@ -133,10 +140,11 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             if args.template_cmd == "show":
                 team = mg.team()
                 template = ((team.get("resume_template") or DEFAULT_RESUME_TEMPLATE) if args.resume
+                            else (team.get("reset_template") or DEFAULT_RESET_TEMPLATE) if args.reset
                             else (team.get("prompt_template") or ""))
                 print(template, end="" if template.endswith("\n") else "\n")
                 return 0
-            team = mg.set_template(Path(args.file).read_text(encoding="utf-8"), resume=args.resume)
+            team = mg.set_template(Path(args.file).read_text(encoding="utf-8"), resume=args.resume, reset=args.reset)
             out, text = team, f"template of {team['topic']} replaced"
         elif cmd == "add":
             m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
@@ -147,6 +155,9 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
         elif cmd in ("start", "restart"):
             res = getattr(mg, cmd)(args.name, fresh=args.fresh)
             out, text = res, f"{res['name']}: started ({'fresh' if args.fresh else 'resuming'})"
+        elif cmd == "reset":
+            res = mg.reset(args.name)
+            out, text = res, f"{res['name']}: started (reset: a new conversation with the reset prompt)"
         elif cmd == "stop":
             res = mg.stop(args.name)
             out, text = res, f"{res['name']}: {'stopped' if res['stopped'] else res.get('why')}"
