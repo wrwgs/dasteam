@@ -70,6 +70,18 @@ TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
 # The local host (the dispatcher's) in the plan's worker list and in a job's placement (`jobs.host`).
 LOCAL_HOST = "__local__"
+# A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name; one on
+# the dispatcher's host is that host's own name.
+REMOTE_HOST_PREFIX = "worker:"
+
+
+def run_host(attempt_host: str | None) -> str:
+    """The host a shard row's attempt runs or ran on, from its `attempt_host`: LOCAL_HOST or a
+    worker's name."""
+    h = str(attempt_host or "")
+    return h[len(REMOTE_HOST_PREFIX):] if h.startswith(REMOTE_HOST_PREFIX) else LOCAL_HOST
+
+
 MEMORY_KILL_EXIT = 3
 TIMEOUT_EXIT = 124
 # An attempt that could not use its host tree (the sync failed, the tree is gone, a path into the

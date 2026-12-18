@@ -47,6 +47,7 @@ from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from .graph import QueueGraph
 from .scheduler import (
     MEMORY_KILL_EXIT,
+    REMOTE_HOST_PREFIX,
     TERMINAL_SHARD_STATES,
     TREE_UNUSABLE_EXIT,
     Accounts,
@@ -72,6 +73,7 @@ from .scheduler import (
     own_host_tree,
     running_charge,
     reclaim_thrashing,
+    run_host,
     planning_spec,
     shard_mem_cap_gib,
     shard_specs,
@@ -85,7 +87,6 @@ EST_ALERT_MS = 1000.0
 # The `host_waits` event is logged when it differs from the last one logged, at most once per this
 # many ticks (docs/queue.md, "Why a host takes no work").
 HOST_WAITS_EVERY_TICKS = 6
-REMOTE_HOST_PREFIX = "worker:"
 
 
 def _combined_view_fields(est: PlanEstimate) -> dict[str, Any]:
@@ -1332,8 +1333,7 @@ class Dispatcher:
     @staticmethod
     def _run_host(sh: dict[str, Any]) -> str:
         """The host a shard row's attempt runs or ran on: LOCAL_HOST or a worker's name."""
-        h = str(sh.get("attempt_host") or "")
-        return h[len(REMOTE_HOST_PREFIX):] if h.startswith(REMOTE_HOST_PREFIX) else LOCAL_HOST
+        return run_host(sh.get("attempt_host"))
 
     def _outputs_lost(self, job: dict[str, Any], host: str, why: str, now: float) -> list[dict[str, Any]]:
         """The build outputs of `job` on `host` are gone (its worker is lost, or its tree could not
