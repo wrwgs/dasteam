@@ -285,7 +285,7 @@ class TestEndToEndGenerations(ht.TempDirCase):
         self.disp.tick()
         self.worker.tick()  # the job ended: its generation is ready again
         unusable = [ln for ln in self.disp.events.path.read_text().splitlines() if "tree_unusable" in ln]
-        self.assertEqual((job["state"], job["host"], unusable), ("done", "mac2", []))
+        self.assertEqual((job["state"], job["shards"][0]["attempt_host"], unusable), ("done", "worker:mac2", []))
         return Path(job["shards"][0]["log_path"]).read_text()
 
     def test_the_next_job_finds_the_outputs(self) -> None:

@@ -24,9 +24,13 @@ Core invariants:
   it starts. `home_reasons` keeps a shard on the local host: a build outside the workspace, in a
   job with builds a task that declares writes, and the shards after those. On a remote worker a
   job with builds runs in that worker's per-job copy of the workspace (its host tree); a job that
-  names no build runs in the shared workspace. While build outputs cannot reach a second host
-  (`plan(host_builds=None)`), a job with builds is placed as one unit by the same rule and bound
-  to its host at its first start (`jobs.host`)
+  names no build runs in the shared workspace.
+- Build outputs per host (`plan(host_builds=...)`, the dispatcher's `build_hosts`): a shard placed
+  where the outputs of the builds before it are not waits (`host-build`) while they are built
+  there; `PlanResult.host_builds` asks for each once per (job, build, host), and the build's
+  instance row `B@H` (`instance_of`), bound to H, runs it there like any shard. Without
+  `host_builds` (outputs cannot reach a second host) a job with builds is placed as one unit by
+  the same rule and bound to its host at its first start (`jobs.host`)
 - Capabilities: a shard is placed only on a host whose capabilities (the installed software its
   probes found, `capabilities.py`) hold every name it `requires` (a job placed as one unit: every
   name its shards require); while no online host has them, it waits with the reason
@@ -66,6 +70,18 @@ TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
 # The local host (the dispatcher's) in the plan's worker list and in a job's placement (`jobs.host`).
 LOCAL_HOST = "__local__"
+# A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name; one on
+# the dispatcher's host is that host's own name.
+REMOTE_HOST_PREFIX = "worker:"
+
+
+def run_host(attempt_host: str | None) -> str:
+    """The host a shard row's attempt runs or ran on, from its `attempt_host`: LOCAL_HOST or a
+    worker's name."""
+    h = str(attempt_host or "")
+    return h[len(REMOTE_HOST_PREFIX):] if h.startswith(REMOTE_HOST_PREFIX) else LOCAL_HOST
+
+
 MEMORY_KILL_EXIT = 3
 TIMEOUT_EXIT = 124
 # An attempt that could not use its host tree (the sync failed, the tree is gone, a path into the
@@ -972,10 +988,41 @@ def busy_after(active: bool, waiting_core_h: float, cfg: QueueConfig) -> bool:
 # Job placement: one host per job
 # ------------------------------------------------------------------
 
+def instance_id(build: str, host: str) -> str:
+    """The shard row that runs build `build` again on `host` (LOCAL_HOST or a worker's name) for a
+    shard placed there: `B@H` (`@` is in no shard id and no worker name)."""
+    return f"{build}@{host}"
+
+
+def instance_host(shard_id: str) -> str:
+    """The host an instance row's id names."""
+    return shard_id.rsplit("@", 1)[1]
+
+
+def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
+    """The builds shard `sid` comes after, directly or through other shards of any kind (`specs`:
+    `shard_specs`): the outputs it needs."""
+    acc: set[str] = set()
+    todo = list(specs[sid].get("after") or [])
+    while todo:
+        d = todo.pop()
+        if d in acc or d not in specs:
+            continue
+        if specs[d].get("kind") == "build":
+            acc.add(d)
+        todo.extend(specs[d].get("after") or [])
+    return frozenset(acc)
+
+
 def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    """Each of the job's shards by id, as its manifest gives it. Instance rows of jobs submitted
-    before placement per job (`instance_of`) have no spec: nothing runs them."""
-    return {s["id"]: s for s in job["manifest"]["shards"]}
+    """Each of the job's shards by id: the manifest's, and the spec of each instance row `B@H`
+    (`instance_of` `B`): build `B`'s, run on host `H` after the same builds (`after`)."""
+    specs = {s["id"]: s for s in job["manifest"]["shards"]}
+    for sh in job["shards"]:
+        base = sh.get("instance_of")
+        if base and base in specs and specs[base].get("kind") == "build":
+            specs[sh["shard_id"]] = {**specs[base], "id": sh["shard_id"], "instance_of": base}
+    return specs
 
 
 def planning_spec(spec: dict[str, Any], workspace: str) -> dict[str, Any]:
@@ -1052,9 +1099,12 @@ def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
 
 def job_terminal_state(job: dict[str, Any]) -> str | None:
     """Return terminal job state if all shards are terminal, else None. Only the manifest's own
-    shards decide a job's state (instance rows of jobs submitted before placement per job do not)."""
+    shards decide a job's state; an instance row (a build run again on a second host) does not,
+    but a job ends only once none of them runs (the dispatcher stops them when the rest ended)."""
     states = [s["state"] for s in job["shards"] if not s.get("instance_of")]
     if not all(s in TERMINAL_SHARD_STATES for s in states):
+        return None
+    if any(s.get("instance_of") and s["state"] == "running" for s in job["shards"]):
         return None
     if any(s == "failed" for s in states):
         return "failed"
@@ -1487,6 +1537,8 @@ class CandidateShard:
     in_tree: bool = True
     # The capabilities it requires (its `requires`): it runs only on a host that has every one.
     requires: frozenset[str] = frozenset()
+    # The workers whose copy of its job's workspace could not be used (`jobs.tree_unusable`).
+    tree_unusable: frozenset[str] = frozenset()
     # The placement pass's choice for it, for the start event: host, predicted start, run and
     # finish there, and each eligible host's predicted finish.
     placed: dict[str, Any] | None = field(default=None, repr=False, compare=False)
@@ -1597,6 +1649,9 @@ class PlanResult:
     # The builds this tick's placements need on a host that has not got their outputs and is not
     # building them (only with `plan(host_builds=...)`): each `(job id, build shard id, host)` once.
     host_builds: list[tuple[str, str, str]] = field(default_factory=list)
+    # The ready shards that can never start: a build they need failed on every host that may run
+    # them (`host_builds` "failed"); each `(job id, shard id)`, its reason `host-build-failed`.
+    build_failed: list[tuple[str, str]] = field(default_factory=list)
     # Each ready shard placed this tick: (job id, shard id) -> its placement (`CandidateShard.placed`,
     # or its unit's for a job placed as one unit).
     placed: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
@@ -1899,6 +1954,8 @@ class _WorkerState:
         # that cannot enforce the file limit.
         if cand.in_tree and not self.is_local and not self.host_trees:
             return "no-host-trees"
+        if cand.in_tree and not self.is_local and self.host in cand.tree_unusable:
+            return "tree-unusable"
         if not cand.requires <= self.capabilities:  # one set inclusion
             return "needs:" + ",".join(sorted(cand.requires - self.capabilities))
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
@@ -2020,10 +2077,11 @@ def plan(
     measured peak a started shard's kill cap is set from (containment, not planning).
     `capabilities`: the local host's, when `workers` is omitted (else each view's own).
     `host_builds`: where a job's build outputs are, `(job id, build shard id, host)` -> `("done",
-    0.0)`, `("running", its remaining seconds)` or None (not there); given, a second host may build
-    them (`ready_s`), each shard is placed on its own and `PlanResult.host_builds` names the builds
-    a placement needs on a host. None: build outputs cannot reach a second host, so a job with
-    builds is placed as one unit."""
+    0.0)`, `("running", its remaining seconds)`, `("pending", None)` (asked for there, not started:
+    its predicted duration there after its own builds), `("failed", None)` (it failed there: never)
+    or None (not there); given, a second host may build them (`ready_s`), each shard is placed on
+    its own and `PlanResult.host_builds` names the builds a placement needs on a host. None: build
+    outputs cannot reach a second host, so a job with builds is placed as one unit."""
     worker_states: list[_WorkerState] = []
     if workers is None:
         cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
@@ -2153,10 +2211,12 @@ def plan(
                     need_cores=est.cores,
                     expected_s=est.expected_s,
                     est=est if estimate is None else None,
-                    target=job_host,
+                    # An instance row runs its build on the host it names.
+                    target=instance_host(sid) if spec.get("instance_of") else job_host,
                     home=home.get(sid),
                     in_tree=in_tree,
                     requires=frozenset(spec.get("requires") or ()),
+                    tree_unusable=frozenset(job.get("tree_unusable") or ()),
                 )
             )
 
@@ -2179,9 +2239,13 @@ def plan(
     # other workers, and a strictly higher class starts anywhere. Without a host that may run the
     # lead no worker drains, else the drain would never end.
     drain_lead: CandidateShard | None = None
+    lead_builds: frozenset[str] = frozenset()  # the instance rows of the builds the lead needs
     excl = [c for c in candidates if (c.spec.get("pools") or {}).get("exclusive", 0) > 0]
     if excl:
         drain_lead = min(excl, key=lambda c: (PRIO_RANK[c.prio], c.ready_at))
+        lead_specs = shard_specs(jobs_by_id[drain_lead.job_id])
+        before = builds_before(lead_specs, drain_lead.shard_id)
+        lead_builds = frozenset(sid for sid, sp in lead_specs.items() if sp.get("instance_of") in before)
         for w in worker_states:
             w.draining = w.allow_exclusive and w.eligible(drain_lead)
         res.draining = [w.name for w in worker_states if w.draining]
@@ -2195,6 +2259,7 @@ def plan(
             w.draining
             and drain_lead is not None
             and c is not drain_lead
+            and not (c.job_id == drain_lead.job_id and c.shard_id in lead_builds)  # the lead waits for them
             and PRIO_RANK[c.prio] >= PRIO_RANK[drain_lead.prio]
         )
 
@@ -2272,6 +2337,8 @@ def plan(
     shard_cands: dict[tuple[str, str], CandidateShard] = {(c.job_id, c.shard_id): c for c in candidates}
     not_started: dict[str, list[CandidateShard]] = {}
     in_flight: dict[tuple[str, str, str], float] = {}  # builds requested in this pass, by when done
+    home_waiting: dict[str, float] = {}  # per job: its waiting work that runs only home (`_home_waiting`)
+    before_memo: dict[tuple[str, str], frozenset[str]] = {}  # (`_builds_before`)
     job_facts: dict[str, tuple[dict[str, dict[str, Any]], dict[str, str], frozenset[str]]] = {}
 
     def _facts(job_id: str) -> tuple[dict[str, dict[str, Any]], dict[str, str], frozenset[str]]:
@@ -2297,7 +2364,8 @@ def plan(
                 prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
                 expected_s=0.0, est=default_plan_estimate(history, spec) if estimate is None else None,
                 home=home.get(sid), in_tree=not no_build_job(job["manifest"]["shards"]),
-                requires=frozenset(spec.get("requires") or ()))
+                requires=frozenset(spec.get("requires") or ()),
+                tree_unusable=frozenset(job.get("tree_unusable") or ()))
             if estimate is not None:
                 got.estimator = functools.partial(estimate, got)
         return got
@@ -2393,8 +2461,32 @@ def plan(
                         shards = _not_started(job["id"])
                         if shards:
                             got += _duration(shards, w)[1]
+            elif w.is_local:  # the work that runs only here and waits for its `after` (`_home_waiting`)
+                got += sum(_home_waiting(job["id"], w) for job in jobs)
             ahead[w.host] = got
         return got
+
+    def _home_waiting(job_id: str, w: _WorkerState) -> float:
+        """The core-seconds of the job's shards that run only on the local host `w`
+        (`home_reasons`) and wait for their `after` (`pending`): work bound there, as a bound
+        job's is. A shard does not count its own job's (they wait for it, or for its builds)."""
+        got = home_waiting.get(job_id)
+        if got is None:
+            job = jobs_by_id[job_id]
+            home = _facts(job_id)[1]
+            got = 0.0
+            if job["state"] in ("queued", "running") and not job.get("cancel_requested") and home:
+                cancel_shards = set(job.get("cancel_shards") or [])
+                pending = [_shard_cand(job_id, sh["shard_id"]) for sh in job["shards"]
+                           if sh["state"] == "pending" and sh["shard_id"] in home and sh["shard_id"] not in cancel_shards]
+                got = _duration(pending, w)[1] if pending else 0.0
+            home_waiting[job_id] = got
+        return got
+
+    def _drain_s(w: _WorkerState, c: CandidateShard) -> float:
+        """The work ahead of `c` on `w` over its cores (`_ahead`), less its own job's waiting there."""
+        own = _home_waiting(c.job_id, w) if host_builds is not None and w.is_local else 0.0
+        return max(0.0, _ahead(w) - own) / w.cpu_budget
 
     def _floor_s(w: _WorkerState, c: CandidateShard) -> float:
         """The earliest start admission allows `c` on `w` (above)."""
@@ -2409,46 +2501,80 @@ def plan(
             return max(not_before, max(ends, default=0.0) + drain_lead.est_on(w.name).expected_s)
         return not_before
 
+    def _builds_before(job_id: str, sid: str) -> frozenset[str]:
+        """The builds shard `sid` comes after, directly or through other shards of any kind: the
+        outputs it needs (a task after a task after a build needs that build's outputs too)."""
+        got = before_memo.get((job_id, sid))
+        if got is None:
+            specs, _, builds = _facts(job_id)
+            acc: set[str] = set()
+            for d in specs[sid].get("after") or []:
+                if d in specs:
+                    acc |= _builds_before(job_id, d) | ({d} if d in builds else set())
+            got = before_memo[(job_id, sid)] = frozenset(acc)
+        return got
+
     def _ready_s(c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, float]]:
-        """When the outputs of the builds `c` needs (its `after`, through builds) are on `w`, and
-        each build `w` lacks and is not running with its own finish time: 0 for those it has, the
-        remaining time of one it runs, else its predicted duration there after its own builds there
-        (a second host builds them). Without `host_builds` the plan places a job with builds as one
-        unit: 0."""
+        """When the outputs of the builds `c` needs (`_builds_before`) are on `w`, and each build
+        `w` lacks and is not building with its own finish time: 0 for those it has, the remaining
+        time of one it runs, never for one that failed there, else its predicted duration there
+        after the builds before it there (a second host builds them). Without `host_builds` the
+        plan places a job with builds as one unit: 0."""
         if host_builds is None:
             return 0.0, {}
-        specs, _, builds = _facts(c.job_id)
-        need: list[str] = []
-        todo = [d for d in c.spec.get("after") or [] if d in builds]
-        while todo:
-            b = todo.pop()
-            if b not in need:
-                need.append(b)
-                todo.extend(d for d in specs[b].get("after") or [] if d in builds)
+        need = sorted(_builds_before(c.job_id, c.shard_id), key=lambda b: (len(_builds_before(c.job_id, b)), b))
         done_at: dict[str, float] = {}
         missing: dict[str, float] = {}
-        for o in _dag_order([_shard_cand(c.job_id, b) for b in need]):
-            b = o.shard_id
+        for b in need:  # each after the builds before it
+            o = _shard_cand(c.job_id, b)
             state = host_builds(c.job_id, b, w.host)
-            if state is not None and state[0] == "done":
+            got = None if state is None else state[0]
+            if got == "done":
                 done_at[b] = 0.0
-            elif state is not None and state[0] == "running":
+            elif got == "running" and state is not None and state[1] is not None:
                 done_at[b] = max(0.0, float(state[1]))
+            elif got == "failed":
+                done_at[b] = math.inf
             elif (c.job_id, b, w.host) in in_flight:
                 done_at[b] = in_flight[(c.job_id, b, w.host)]
-            else:
+            else:  # not there: built after its own builds there (asked for already, or now)
                 done_at[b] = o.est_on(w.name).expected_s + max(
-                    (done_at[d] for d in specs[b].get("after") or [] if d in done_at), default=0.0)
-                missing[b] = done_at[b]
+                    (done_at[d] for d in _builds_before(c.job_id, b)), default=0.0)
+                if got is None:
+                    missing[b] = done_at[b]
         return max(done_at.values(), default=0.0), missing
 
     def _best(hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
         return min(hosts, key=lambda w: (finish[w.host], -w.cpu_avail, not w.is_local))
 
+    def _ask(c: CandidateShard, host: str, missing: dict[str, float]) -> None:
+        """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
+        per (job, build, host) in this pass, which the placements after it see in flight."""
+        for b, done_at in missing.items():
+            in_flight[(c.job_id, b, host)] = done_at
+            res.host_builds.append((c.job_id, b, host))
+
     unplaceable: set[tuple[str, str]] = set()
     for c in sorted(pool_cands, key=_fair_order):
         key = (c.job_id, c.shard_id)
-        if c.target is not None or key in targets:
+        if key in targets:
+            continue
+        if c.target is not None:
+            # Bound to its host (an instance row): its work holds that host from here in this
+            # order, and it waits there for the builds it needs (an instance's builds before it).
+            bound = next((w for w in worker_states if w.host == c.target), None)
+            if host_builds is not None and bound is not None and bound.ineligible_reason(c, c.target) is None:
+                e = c.est_on(bound.name)
+                ahead[bound.host] = _ahead(bound) + e.cores * e.expected_s
+                ready_s, missing = _ready_s(c, bound)
+                _ask(c, bound.host, missing)
+                if math.isinf(ready_s):
+                    res.build_failed.append(key)
+                    res.blocked_reasons[key] = "host-build-failed"
+                    unplaceable.add(key)
+                elif ready_s > 0:
+                    targets[key] = {"host": bound.host, "ready_s": _secs(ready_s)}
+                    c.placed = targets[key]
             continue
         if c.in_tree and host_builds is None:  # a job with builds, placed as one unit
             shards = _not_started(c.job_id)
@@ -2481,17 +2607,20 @@ def plan(
             run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, cfg) else math.inf
             ready_s, missing = _ready_s(c, w)
             options[w.host] = (
-                max(_ahead(w) / w.cpu_budget, ready_s, _floor_s(w, c), _memory_s(w, c)),
+                max(_drain_s(w, c), ready_s, _floor_s(w, c), _memory_s(w, c)),
                 run_s, ready_s, missing,
             )
+        if all(math.isinf(v[2]) for v in options.values()):
+            res.build_failed.append(key)
+            res.blocked_reasons[key] = "host-build-failed"
+            unplaceable.add(key)
+            continue
         best = _best(hosts, {h: v[0] + v[1] for h, v in options.items()})
         start_s, run_s, ready_s, missing = options[best.host]
         e = c.est_on(best.name)
         ahead[best.host] = _ahead(best) + e.cores * e.expected_s
         _record_end(best, c, start_s, run_s)
-        for b, done_at in missing.items():
-            in_flight[(c.job_id, b, best.host)] = done_at
-            res.host_builds.append((c.job_id, b, best.host))
+        _ask(c, best.host, missing)
         c.target = best.host
         c.placed = targets[key] = {
             "host": best.host, "start_s": _secs(start_s), "run_s": _secs(run_s),
@@ -2500,7 +2629,7 @@ def plan(
     res.placed = targets
     # A shard placed on a host its build outputs have not reached waits there for them.
     for c in pool_cands:
-        if c.placed is not None and c.placed.get("ready_s"):
+        if c.placed is not None and "ready_s" in c.placed:  # None: never (it failed there)
             res.blocked_reasons[(c.job_id, c.shard_id)] = "host-build"
             unplaceable.add((c.job_id, c.shard_id))
     if unplaceable:
