@@ -17,7 +17,8 @@ const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^function " + name + "\\(.*?^}", "ms"));
-eval(pick(/^const LAYOUT_SECTIONS = .*$/m) + "\n" + pick(/^const LAYOUT_TEAM_TERMINALS = .*$/m) + "\n" + pick(/^const LAYOUT_FILE_MIN = .*$/m) + "\n" + pick(/^const layoutWeight = .*$/m) + "\n"
+eval(["LAYOUT_SECTIONS", "LAYOUT_TEAM_TERMINALS", "LAYOUT_FILE_MIN", "layoutWeight", "layoutSpan", "layoutColSpan", "layoutCount"]
+       .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutNeed", "layoutFits", "layoutPlace", "layoutArrange", "layoutWidths", "layoutPlan"].map(fn).join("\n")
      + "\nglobalThis.L = { layoutPlan, LAYOUT_SECTIONS, LAYOUT_TEAM_TERMINALS, LAYOUT_GAP, LAYOUT_PAD };");
 const sections = (...names) => names.map(name => ({ name, min: L.LAYOUT_SECTIONS[name][0], weight: L.LAYOUT_SECTIONS[name][1] }));
@@ -30,7 +31,7 @@ const cols = p => p.cols.map(c => c.names);
 const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} != ${b}`);
 // The widths fill the width the plan was made for, and no column is below its minimum.
 const filled = p => {
-  near(p.cols.reduce((w, c) => w + c.width, 0) + (p.n - 1) * L.LAYOUT_GAP + L.LAYOUT_PAD, p.width);
+  near(p.cols.reduce((w, c) => w + c.width, 0) + (p.cols.length - 1) * L.LAYOUT_GAP + L.LAYOUT_PAD, p.width);
   for (const c of p.cols) assert.ok(c.width >= c.min - 1e-6, JSON.stringify(c));
 };
 """
@@ -70,6 +71,131 @@ assert.deepEqual(cols(L.layoutPlan(1500, [], {})), [[]]);
 // Without [web] layout's arrangement two columns are automatic too.
 assert.deepEqual(cols(L.layoutPlan(1000, OTHERS, {})), [["team", "queue"], ["prs", "tasks", "alerts", "messages"]]);
 """)
+
+    def test_team_spans_two_columns_on_a_wide_page(self) -> None:
+        self.node(r"""
+// Team with the terminals as layoutSections gives it: with its span.
+const SPAN = [{ ...TEAM_TERMINALS, span: L.LAYOUT_TEAM_TERMINALS[2] }, ...ALL.slice(1)];
+const spans = p => p.cols.map(c => c.span);
+// Team spans once two member columns fit in what it can take beside the others, which need one
+// column: 2 * 660 + 14, then the Queue's 520, the gap and the padding. Below that, as without the span.
+let p = L.layoutPlan(1899, SPAN, TWO);
+assert.deepEqual(spans(p), [1, 1, 1]);
+assert.deepEqual(cols(p), cols(L.layoutPlan(1899, ALL, TWO)));
+p = L.layoutPlan(1900, SPAN, TWO);
+assert.deepEqual(spans(p), [2, 1]);
+assert.equal(p.n, 3);  // Team's column counts two
+assert.deepEqual(cols(p), [["team"], ["prs", "tasks", "queue", "alerts", "messages"]]);
+near(p.cols[0].width, 2 * 660 + 14);
+filled(p);
+// Wider, it keeps spanning, and the others take more columns as without it; all are placed.
+p = L.layoutPlan(2254, SPAN, TWO);
+assert.equal(p.n, 4);
+assert.deepEqual(cols(p), [["team"], ["prs", "queue"], ["tasks", "alerts", "messages"]]);
+filled(p);
+p = L.layoutPlan(5000, SPAN, TWO);
+assert.deepEqual(spans(p), [2, 1, 1, 1, 1, 1]);
+assert.deepEqual(cols(p).flat().sort(), ["alerts", "messages", "prs", "queue", "tasks", "team"]);
+// Narrow: one column as today; with [web] layout's two columns, two.
+assert.deepEqual(spans(L.layoutPlan(1000, SPAN, TWO)), [1]);
+assert.deepEqual(cols(L.layoutPlan(1300, SPAN, TWO)), TWO[2].cols);
+// A saved arrangement with Team spanning counts its two: it is the one for three columns.
+const saved = { 3: { cols: [["team"], ["queue", "prs", "tasks", "alerts", "messages"]], fr: [0.7, 0.3] } };
+p = L.layoutPlan(2200, SPAN, saved);
+assert.deepEqual(cols(p), saved[3].cols);
+near(p.cols[0].width, (2200 - 32 - 14) * 0.7);
+""")
+
+    def test_the_users_column_count(self) -> None:
+        self.node(r"""
+// Without the user's count, the width's (ruling 5): four columns fit at 1934.
+const three = { 3: { cols: [["team"], ["prs", "queue"], ["tasks", "alerts", "messages"]], fr: null } };
+assert.equal(L.layoutPlan(1934, ALL, three).n, 4);
+// The user's count is taken while it fits, though the width allows more (ruling 1).
+let p = L.layoutPlan(1934, ALL, three, 3);
+assert.deepEqual(cols(p), three[3].cols);
+assert.equal(L.layoutPlan(5000, ALL, three, 3).n, 3);
+// Narrower than it needs: the width's count with its own saved arrangement; the user's comes back
+// when the width allows it again (ruling 4).
+const both = { ...three, 2: { cols: [["team", "queue"], ["prs", "tasks", "alerts", "messages"]], fr: null } };
+p = L.layoutPlan(1300, ALL, both, 3);
+assert.deepEqual(cols(p), both[2].cols);
+assert.deepEqual(cols(L.layoutPlan(1000, ALL, both, 3)), [["team", "prs", "tasks", "queue", "alerts", "messages"]]);
+assert.deepEqual(cols(L.layoutPlan(1580, ALL, both, 3)), three[3].cols);
+// Team spanning counts two: the user's three is Team spanning and one column, though four fit.
+const SPAN = [{ ...TEAM_TERMINALS, span: L.LAYOUT_TEAM_TERMINALS[2] }, ...ALL.slice(1)];
+const spanned = { 3: { cols: [["team"], ["prs", "tasks", "queue", "alerts", "messages"]], fr: null } };
+assert.equal(L.layoutPlan(2300, SPAN, spanned).n, 4);
+p = L.layoutPlan(2300, SPAN, spanned, 3);
+assert.deepEqual([cols(p), p.cols.map(c => c.span)], [spanned[3].cols, [2, 1]]);
+// The user's three without the span is taken as saved, where Team could span.
+assert.deepEqual(cols(L.layoutPlan(2300, SPAN, three, 3)), three[3].cols);
+""")
+
+    def test_drops_remove_and_add_columns(self) -> None:
+        subprocess.run(["node", "-e", PLAN + r"""
+// The drag's targets on a small DOM: columns 400 px apart, sections 100 px apart; the page's
+// layoutSave with its storage.
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null, removeItem: k => { delete stored[k]; } };
+const rect = (left, top, w, h) => ({ left, top, right: left + w, bottom: top + h, width: w, height: h });
+const secs = {};
+const sec = name => secs[name] ||= { id: "sec-" + name, firstElementChild: { firstChild: { textContent: name } } };
+const main = { children: [] };
+const document = { querySelector: () => main, getElementById: id => secs[id.slice(4)] };
+let layoutUpdate = () => {};
+eval(["LAYOUT_SECTIONS", "LAYOUT_TEAM_TERMINALS", "LAYOUT_FILE_MIN", "layoutWeight", "layoutSpan", "layoutColSpan", "layoutCount", "layoutState"]
+       .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
+     + ["layoutNeed", "layoutFits", "layoutPlace", "layoutArrange", "layoutWidths", "layoutPlan", "layoutSave", "layoutTarget", "layoutResult",
+        "layoutZone", "layoutDrop", "layoutTitle"].map(fn).join("\n")
+     + "\nObject.assign(globalThis, { S: layoutState, plan: layoutPlan, save: layoutSave, target: layoutTarget, zone: layoutZone, drop: layoutDrop });");
+// The page at `width` as the plan for it lays it out.
+const show = width => {
+  const p = S.plan = plan(width, OTHERS, S.saved, S.saved[S.count] ? S.count : 0);
+  main.children = p.cols.map((c, i) => ({ getBoundingClientRect: () => rect(i * 400, 0, 390, 1000),
+    lastElementChild: { getBoundingClientRect: () => rect(i * 400, 0, 390, 1000),
+      children: c.names.map((n, j) => Object.assign(sec(n), { getBoundingClientRect: () => rect(i * 400, j * 100, 390, 90) })) } }));
+  main.getBoundingClientRect = () => rect(0, 0, p.cols.length * 400 + 16, 1000);
+  return cols(p);
+};
+const drag = name => ({ sec: sec(name), title: name });
+S.saved = { 3: { cols: [["team", "prs"], ["queue"], ["tasks", "alerts", "messages"]], fr: [0.3, 0.3, 0.4] } };
+S.count = 3;
+assert.deepEqual(show(1600), S.saved[3].cols);
+// Ruling 2: the Queue, alone in its column, dropped below the Prs: its column is removed, the one
+// to its right shifts left keeping its fraction, and the result is saved for two columns, the user's.
+let d = drag("queue"), t = target(d, 100, 950);
+assert.deepEqual([t.cols, t.why, t.n], [[["team", "prs", "queue"], ["tasks", "alerts", "messages"]], "", 2]);
+near(t.fr[0], 0.3 / 0.7);
+drop(t);
+assert.deepEqual(S.saved[2].cols, t.cols);
+assert.deepEqual([S.count, stored["dasteam-layout-count"]], [2, "2"]);
+assert.deepEqual(JSON.parse(stored["dasteam-layout"])[2].cols, t.cols);
+assert.deepEqual(show(1600), t.cols);  // two columns, though three fit
+// Ruling 3: one more column fits, so the zone at the right edge is there; Messages dropped in it
+// makes a third column, the user's count again.
+d = drag("messages"); d.zone = zone(d);
+assert.ok(d.zone);
+assert.equal(d.zone.left, 2 * 400 + 16 - 32);
+t = target(d, 800, 300);
+assert.deepEqual([t.zone, t.cols, t.n, t.why], [true, [["team", "prs", "queue"], ["tasks", "alerts"], ["messages"]], 3, ""]);
+assert.equal(target(d, 700, 300).zone, undefined);  // left of the zone: the last column
+drop(t);
+assert.equal(S.count, 3);
+assert.deepEqual(show(1600), t.cols);
+// Where one more column does not fit, there is no zone.
+assert.deepEqual(show(1200), [["team", "prs", "queue"], ["tasks", "alerts", "messages"]]);  // the width's two
+assert.equal(zone(drag("alerts")), null);
+// Ruling 4: a change at a count the width forced is saved for that count, and the user's three
+// comes back with the width.
+t = target(drag("alerts"), 100, 950);
+drop(t);
+assert.deepEqual(S.saved[2].cols, [["team", "prs", "queue", "alerts"], ["tasks", "messages"]]);
+assert.equal(S.count, 3);
+assert.deepEqual(show(1600), [["team", "prs", "queue"], ["tasks", "alerts"], ["messages"]]);
+// Reset layout of the user's count: the width's count again.
+save(3, null);
+assert.deepEqual([S.count, stored["dasteam-layout-count"]], [0, undefined]);
+""", str(PAGE)], check=True)
 
     def test_saved_arrangements_and_their_repair(self) -> None:
         self.node(r"""
@@ -140,6 +266,7 @@ for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages"]) secs["s
 const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.className = attrs.class; n.append(...kids); return n; };
 const document = { querySelector: () => main, getElementById: id => secs[id] || { "area-hidden": hidden, layoutreset: reset }[id],
                    body: { classList: { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); } } } };
+const spans = [], rosterSpan = k => spans.push(k);  // the Team section's member columns, from each plan applied
 eval(pick(/^const layoutState = .*$/m) + "\n" + ["layoutOrder", "layoutColumn", "applyLayout"].map(
   n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n") + "\nglobalThis.apply = applyLayout; globalThis.layoutState = layoutState;");
 const plan = (...cs) => ({ n: cs.length, file: null, fr: null, cols: cs.map(names => ({ names, min: 0, weight: 1, width: 100 })) });
