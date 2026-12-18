@@ -243,6 +243,18 @@ class TestGit(_Base):
         third = self.scan("Hector-cache", previous=first)
         self.assertEqual(third["checkouts"][0]["untracked"], 1)
 
+    def test_a_push_moves_a_commit_off_on_no_remote(self) -> None:
+        wt = self.worktree("Hector-push", branch="hector/push")
+        _write(wt / "pushed.txt", 5)
+        _git(wt, "add", "pushed.txt")
+        _git(wt, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "work")
+        first = self.scan("Hector-push")
+        self.assertEqual(first["checkouts"][0]["unpushed"], 1)
+        # a push writes the loose remote-tracking ref and touches neither FETCH_HEAD nor packed-refs
+        _git(wt, "push", "-q", "origin", "hector/push")
+        again = self.scan("Hector-push", previous=first)
+        self.assertEqual(again["checkouts"][0]["unpushed"], 0)
+
 
 class TestIdentifier(_Base):
     def identifier(self, answer: dict[str, Any]) -> Path:

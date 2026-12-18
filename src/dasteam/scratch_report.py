@@ -28,6 +28,7 @@ are unchanged; merged pull request heads are looked up once per repository per w
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import heapq
 import json
 import os
@@ -175,15 +176,19 @@ class RunCache:
 
 
 def git_key(d: str, newest_ctime: float) -> list[Any] | None:
-    """The key under which a checkout's git state is reused: HEAD, the index's mtime, the fetch
-    state of its repository, and the newest ctime of its non-build entries (from the walk)."""
-    rc, out = _git(d, "rev-parse", "HEAD", "--git-dir", "--git-common-dir")
+    """The key under which a checkout's git state is reused: HEAD, the index's mtime, the remote-tracking
+    refs of its repository (a digest of their names and objects: a push moves one without touching
+    FETCH_HEAD or packed-refs, and pushing is what moves a commit off "on no remote"), and the
+    newest ctime of its non-build entries (from the walk)."""
+    rc, out = _git(d, "rev-parse", "HEAD", "--git-dir")
     lines = out.split()
-    if rc != 0 or len(lines) < 3:
+    if rc != 0 or len(lines) < 2:
         return None
-    head, gdir, common = lines[0], os.path.join(d, lines[1]), os.path.join(d, lines[2])
-    return [head, _mtime(os.path.join(gdir, "index")), _mtime(os.path.join(common, "FETCH_HEAD")),
-            _mtime(os.path.join(common, "packed-refs")), newest_ctime]
+    head, gdir = lines[0], os.path.join(d, lines[1])
+    rc, refs = _git(d, "for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes")
+    if rc != 0:
+        return None
+    return [head, _mtime(os.path.join(gdir, "index")), hashlib.sha256(refs.encode()).hexdigest(), newest_ctime]
 
 
 def git_state(d: str, kind: str, top: str, rules: BuildRules, cache: RunCache) -> dict[str, Any]:
