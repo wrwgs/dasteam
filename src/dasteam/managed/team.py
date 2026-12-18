@@ -358,6 +358,11 @@ class Managed:
         session resuming that thread, which connects to the same server. The old terminal client
         still shows the thread: its owner closes it."""
         name = member["name"]
+        if member.get("proxy"):
+            raise UsageError(f"{name} is added with --proxy={member['proxy']}: the launcher starts a gateway session in its "
+                             f"own server (`--no-daemon`), which cannot see its thread {running.get('thread_id')} in the "
+                             f"shared server; nothing was signalled: leave (`msg retire --as {name}`, then close its "
+                             f"terminal) and `dasteam managed add` it again")
         thread = str(running.get("thread_id") or "")
         note = f"{name}: waiting for its thread {thread} to be idle, to attach it here (no process is ended)"
         self.tmux.new_session(name, member["cwd"], [sys.executable, "-c", f"print({note!r})"])

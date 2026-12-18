@@ -678,6 +678,18 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(kills, [])
         self.assertTrue(pid_alive(daemon))
 
+    def test_attaching_a_proxy_member_is_refused_at_once_because_its_server_is_its_own(self) -> None:
+        daemon = self.running_member(cli="codex", by_turn=False, thread_id="THREAD")
+        kills = self.record_kills()
+        asked = self.statuses("idle")
+        with self.assertRaisesRegex(UsageError, r"added with --proxy=prod.*own server \(`--no-daemon`\).*nothing was signalled"):
+            self.codex_add(wait_s=5.0, proxy="prod")
+        self.assertEqual(asked, [])  # not even the thread is asked about
+        self.assertEqual(kills, [])
+        self.assertTrue(pid_alive(daemon))
+        self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
+        self.assertNotIn("Hermes", self.h.tmux.panes())
+
     def test_a_codex_member_is_movable_by_its_thread_without_a_process(self) -> None:
         self.running_member(cli="codex", by_turn=False)  # no thread id, no process
         running = self.h.store.get_session(agent="Hermes")
