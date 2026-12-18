@@ -163,7 +163,7 @@ def _scratch_plan(store: Any, config: DasteamConfig, args: argparse.Namespace) -
         plan = scratch_clean.make_plan(config, rows, caller, tier=args.tier, min_age_s=age)
     except (ValueError, PermissionError) as e:
         raise UsageError(str(e)) from None
-    out = Path(args.out) if args.out else config.home / "scratch-tier1-plan.json"
+    out = Path(args.out) if args.out else config.home / f"scratch-tier{args.tier}-plan.json"
     scratch_clean.write_plan(plan, out)
     if args.json:
         _emit_json({"out": str(out), "plan": plan})
@@ -613,19 +613,19 @@ def build_parser() -> StrictParser:
     pto.add_argument("--to", required=True, dest="successor", help="the member who takes the work on")
 
     # scratch
-    psc = sub.add_parser("scratch", help="scratch trees: sized reports and guarded build-output cleanup")
+    psc = sub.add_parser("scratch", help="scratch trees: sized reports and guarded cleanup")
     psc_sub = psc.add_subparsers(dest="scratch_cmd", required=True)
     pscr = psc_sub.add_parser("report", help="one row per scratch tree: sizes, git state, verdict (from the snapshot)")
     pscr.add_argument("--owner", help="only the trees of this agent (and its sub-agents)")
     pscr.add_argument("--fresh", nargs="?", const="*", metavar="TREE,...",
                       help="walk first: every tree (no value) or the trees named, then report")
-    pscp = psc_sub.add_parser("plan", help="write a dry-run plan for guarded tier-1 build-output removal")
-    pscp.add_argument("--tier", type=int, choices=[1], default=1)
+    pscp = psc_sub.add_parser("plan", help="write a dry-run plan for guarded build-output or whole-tree removal")
+    pscp.add_argument("--tier", type=int, choices=[1, 2], default=1)
     pscp.add_argument("--owner", help="only consider trees of this agent (and its sub-agents)")
-    pscp.add_argument("--out", help="plan JSON to write (default: $DASTEAM_HOME/scratch-tier1-plan.json)")
+    pscp.add_argument("--out", help="plan JSON to write (default: $DASTEAM_HOME/scratch-tierN-plan.json)")
     pscp.add_argument("--min-age", default="24h", metavar="DURATION",
-                      help="newest mtime/ctime in each build directory must be at least this old (default: 24h)")
-    psca = psc_sub.add_parser("apply", help="revalidate and apply a caller-written tier-1 plan item by item")
+                      help="newest age-counted mtime (tier 2: hardlinks and git packs excluded) must be this old")
+    psca = psc_sub.add_parser("apply", help="revalidate and apply a caller-written tier-1 or tier-2 plan")
     psca.add_argument("plan_file", help="the plan JSON written by this same --as caller")
 
     # standby

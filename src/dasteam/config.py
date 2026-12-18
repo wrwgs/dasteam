@@ -293,6 +293,11 @@ def _scratch_identifiers(raw: Any) -> list[ScratchIdentifier]:
     return out
 
 
+def _scratch_archive(raw: Any) -> Path | None:
+    path = raw.get("archive") if isinstance(raw, dict) else None
+    return Path(str(path)).expanduser() if path else None
+
+
 def _scratch_answerer(raw: Any) -> str | None:
     who = raw.get("answerer") if isinstance(raw, dict) else None
     return str(who).strip() or None if who else None
@@ -328,6 +333,8 @@ class DasteamConfig:
     # parent); `[[scratch.build]]` (name, beside) and `[[scratch.identifier]]` (marker, command):
     # the rules of `msg scratch report` (see `dasteam.scratch_report`).
     scratch_answerer: str | None = None
+    # `[scratch] archive`: where tier 2 writes and restore-verifies bundles of unpreserved commits.
+    scratch_archive: Path | None = None
     scratch_build: list[tuple[str, tuple[str, ...]]] = field(default_factory=lambda: list(DEFAULT_SCRATCH_BUILD))
     scratch_identifiers: list[ScratchIdentifier] = field(default_factory=list)
     # `[brief] cards`: project files appended to every `msg brief` (project rules for sub-agents).
@@ -636,6 +643,7 @@ def load_config(
         local=_local_cfg(merged.get("local"), home_raw.get("local")),
         scratch_root=_scratch_root(merged.get("scratch")),
         scratch_answerer=_scratch_answerer(merged.get("scratch")),
+        scratch_archive=_scratch_archive(merged.get("scratch")),
         scratch_build=_scratch_build(merged.get("scratch")),
         scratch_identifiers=_scratch_identifiers(merged.get("scratch")),
         brief_cards=[Path(str(p)).expanduser() for p in ((merged.get("brief") or {}).get("cards") or [])]
