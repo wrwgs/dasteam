@@ -622,7 +622,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 self._json({"error": str(e)}, e.status or 400)
                 return
             try:
-                websocket.relay(browser, upstream)
+                websocket.relay(browser, upstream, beat=websocket.HEARTBEAT)  # the page hears the link alive
             finally:
                 upstream.release()
 

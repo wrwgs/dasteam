@@ -3117,6 +3117,28 @@ function termLinkClicks(c) {
     }, true);
   }
 }
+// A terminal card's link (docs/managed.md): "connecting" while its WebSocket opens, "attached" while
+// it is open and heard from (output, or the server's heartbeat) within TERM_SILENT_MS, "detached" once
+// it closed or fell silent, until its next try (`at`), after a delay that doubles with each try since
+// the link last carried a message (TERM_RETRY_MS, at most TERM_RETRY_MAX_MS); "closed" once the card
+// closed, which never connects again. An event ("connect", "open", "message", "close", "tick",
+// "user-close") at `now` gives the next link, with what to do (`action`): "connect" a new WebSocket,
+// "drop" the current one, or null.
+const TERM_SILENT_MS = 30000, TERM_RETRY_MS = 1000, TERM_RETRY_MAX_MS = 30000;
+function termLinkStep(link, ev, now) {
+  const l = { ...link, action: null };
+  if (l.state === "closed") return l;
+  const live = l.state === "attached" || l.state === "connecting";
+  const detach = () => { l.tries++; l.state = "detached"; l.at = now + Math.min(TERM_RETRY_MS * 2 ** (l.tries - 1), TERM_RETRY_MAX_MS); };
+  if (ev === "user-close") { l.state = "closed"; l.action = "drop"; }
+  else if (ev === "connect") { l.state = "connecting"; l.heard = now; l.action = "connect"; }
+  else if (ev === "open" && l.state === "connecting") { l.state = "attached"; l.heard = now; }
+  else if (ev === "message" && live) { l.heard = now; l.tries = 0; }
+  else if (ev === "close" && live) detach();
+  else if (ev === "tick" && live && now - l.heard > TERM_SILENT_MS) { detach(); l.action = "drop"; }
+  else if (ev === "tick" && l.state === "detached" && now >= l.at) { l.state = "connecting"; l.heard = now; l.action = "connect"; }
+  return l;
+}
 // Copying a terminal's selection: Cmd-C on a Mac, Ctrl-Shift-C elsewhere (Ctrl-C is the CLI's),
 // whatever has the focus. xterm.js copies only through a copy event on its own element, which a click
 // elsewhere on the page takes away; so one handler on the page takes the chord.
@@ -3223,21 +3245,51 @@ async function termAttach(c) {
   c.xt.onSelectionChange(() => { if (c.xt && c.xt.hasSelection()) term.selected = c; });
   termLinkClicks(c);
   c.xt.open(c.host); c.fit.fit();
-  const ws = new WebSocket(termUrl(c.topic, c.name, c.xt.cols, c.xt.rows));
-  ws.binaryType = "arraybuffer"; c.ws = ws;
-  const enc = new TextEncoder();
-  ws.onmessage = e => { if (c.xt) c.xt.write(typeof e.data === "string" ? e.data : new Uint8Array(e.data)); };
-  ws.onclose = () => { if (c.ws === ws) { c.ws = null; if (c.open) termNote(c, "detached: close the card and open it again to attach"); } };
-  c.xt.onData(d => { if (ws.readyState === 1) ws.send(enc.encode(d)); });
-  c.xt.onBinary(d => { if (ws.readyState === 1) ws.send(Uint8Array.from(d, ch => ch.charCodeAt(0))); });
-  c.xt.onResize(({ cols, rows }) => { if (ws.readyState === 1) ws.send(JSON.stringify({ resize: [cols, rows] })); });
+  const enc = new TextEncoder(), send = data => { if (c.ws && c.ws.readyState === 1) c.ws.send(data); };
+  c.xt.onData(d => send(enc.encode(d)));
+  c.xt.onBinary(d => send(Uint8Array.from(d, ch => ch.charCodeAt(0))));
+  c.xt.onResize(({ cols, rows }) => send(JSON.stringify({ resize: [cols, rows] })));
   // The terminal's columns and rows follow the card's size: the card's height, its column's width.
   c.resize = new ResizeObserver(() => { if (c.fit) c.fit.fit(); }); c.resize.observe(c.host);
+  c.link = { state: "idle", tries: 0, heard: 0, at: 0 };
+  termLink(c, "connect");
+  c.tick = setInterval(() => termLink(c, "tick"), 1000);
   c.xt.focus();
+}
+// A terminal card's link to its session: a WebSocket through this server, which relays to the
+// bridge (`termLinkStep` says when to connect and when to drop it). Terminal bytes come binary; a
+// text message is the server's heartbeat, which only says the link is alive.
+function termConnect(c) {
+  const ws = new WebSocket(termUrl(c.topic, c.name, c.xt.cols, c.xt.rows));
+  ws.binaryType = "arraybuffer"; c.ws = ws;
+  ws.onopen = () => { if (c.ws === ws) termLink(c, "open"); };
+  ws.onmessage = e => {
+    if (c.ws !== ws) return;
+    termLink(c, "message");
+    if (typeof e.data !== "string" && c.xt) c.xt.write(new Uint8Array(e.data));
+  };
+  ws.onclose = () => { if (c.ws === ws) { c.ws = null; termLink(c, "close"); } };
+}
+function termDrop(c) {
+  const ws = c.ws;
+  c.ws = null;
+  if (ws) try { ws.close(); } catch (e) {}
+}
+// An event of a card's link, and what it calls for; the card says while it is detached.
+function termLink(c, ev) {
+  const was = c.link.state;
+  c.link = termLinkStep(c.link, ev, Date.now());
+  if (c.link.action === "drop") termDrop(c);
+  if (c.link.action === "connect") termConnect(c);
+  if (c.link.state === "detached" && was !== "detached")
+    termNote(c, `detached: attaching again in ${Math.round((c.link.at - Date.now()) / 1000)} s`, true);
+  if (c.link.state === "attached" && was !== "attached" && c.link.tries) termNote(c, "");
 }
 function termDetach(c) {
   c.open = false;
-  if (c.ws) { const ws = c.ws; c.ws = null; ws.close(); }
+  clearInterval(c.tick);
+  if (c.link) c.link = termLinkStep(c.link, "user-close", Date.now());
+  termDrop(c);
   if (c.resize) { c.resize.disconnect(); c.resize = null; }
   if (c.xt) { c.xt.dispose(); c.xt = c.fit = null; }
   if (term.selected === c) term.selected = null;

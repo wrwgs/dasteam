@@ -1,6 +1,7 @@
 """The terminals of a managed team: the Team roster is a navigator, whose managed members' entries
 open their terminal cards (none holds a terminal); the roster is keyed, so a snapshot leaves its
-nodes where they are; the open terminal cards are saved by team and member; a terminal's selection
+nodes where they are; the open terminal cards are saved by team and member; a card's link that
+closes or falls silent reattaches by itself; a terminal's selection
 copies with Cmd-C (Ctrl-Shift-C) whatever has the focus; a terminal takes the page's light or dark
 colours and follows a change."""
 
@@ -58,7 +59,7 @@ const openDir = () => {}, addCard = () => ({ box: new Node("add") });
 eval(["term", "rosterView", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "termCard", "termShow", "termClose", "termDetach", "termSync", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "termCard", "termShow", "termClose", "termDetach", "termDrop", "termSync", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore"].map(fn).join("\n") + "\n" + line("termNote")
      + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
 const row = (agent, extra) => ({ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening", cli: "claude",
@@ -191,6 +192,64 @@ assert.equal(renders, 3);
 const line = pick(/^try \{ ui\.openAsleep = .*$/m);
 ui.openAsleep = new Set(); eval(line);
 assert.deepEqual([...ui.openAsleep], ["u"]);
+""", str(PAGE)], check=True)
+
+    def test_a_terminal_link_reattaches_by_itself(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+eval(pick(/^const TERM_SILENT_MS = .*$/m).replace("const", "var") + "\n" + ["termLinkStep", "termConnect", "termDrop", "termLink"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+// The state machine: attached while heard from; silent past TERM_SILENT_MS, detached and dropped;
+// a try after a delay that doubles, up to its cap; a message resets it; a closed card stays closed.
+const S = TERM_SILENT_MS;
+let l = termLinkStep({ state: "idle", tries: 0, heard: 0, at: 0 }, "connect", 0);
+assert.deepEqual([l.state, l.action], ["connecting", "connect"]);
+l = termLinkStep(l, "open", 100);
+assert.deepEqual([l.state, l.action, l.heard], ["attached", null, 100]);
+l = termLinkStep(l, "message", 5000);
+assert.equal(termLinkStep(l, "tick", 5000 + S).action, null);   // heard within the window
+l = termLinkStep(l, "tick", 5001 + S);                             // a half-open link: silent
+assert.deepEqual([l.state, l.action, l.tries, l.at], ["detached", "drop", 1, 5001 + S + 1000]);
+assert.equal(termLinkStep(l, "close", 5002 + S).state, "detached");  // the dropped socket's late close
+assert.equal(termLinkStep(l, "tick", 5000 + S + 1000).action, null);
+l = termLinkStep(l, "tick", 5001 + S + 1000);
+assert.deepEqual([l.state, l.action], ["connecting", "connect"]);
+l = termLinkStep(l, "close", 7000 + S);                              // the try failed: twice as long
+assert.deepEqual([l.state, l.tries, l.at], ["detached", 2, 7000 + S + 2000]);
+let t = l.at;
+for (let i = 0; i < 8; i++) { l = termLinkStep(termLinkStep(l, "tick", t), "close", t); t = l.at; }
+l = termLinkStep(termLinkStep(l, "tick", t), "close", t);
+assert.deepEqual([l.tries, l.at - t], [11, 30000]);  // capped
+t = l.at;
+l = termLinkStep(termLinkStep(termLinkStep(l, "tick", t), "open", t), "message", t);
+assert.deepEqual([l.state, l.tries], ["attached", 0]);
+l = termLinkStep(l, "close", t);
+l = termLinkStep(l, "tick", l.at);                                   // a try that hangs is dropped too
+t = l.at;
+l = termLinkStep(l, "tick", t + S + 1);
+assert.deepEqual([l.state, l.action], ["detached", "drop"]);
+l = termLinkStep(l, "user-close", t + S + 2);
+assert.deepEqual([l.state, l.action], ["closed", "drop"]);
+for (const ev of ["tick", "close", "open", "message"]) assert.deepEqual([termLinkStep(l, ev, t + 10 * S).state, termLinkStep(l, ev, t + 10 * S).action], ["closed", null]);
+// A card's link on a fake WebSocket: output written, the heartbeat not; a close detaches it with a
+// note, and the next try opens a new socket.
+const sockets = [];
+class WebSocket { constructor(url) { this.url = url; this.readyState = 0; sockets.push(this); } close() { this.closed = true; } }
+const termUrl = () => "ws://x", notes = [], termNote = (c, t) => notes.push(t);
+const written = [], c = { topic: "t", name: "Ada", xt: { cols: 80, rows: 24, write: d => written.push([...d]) }, link: { state: "idle", tries: 0, heard: 0, at: 0 } };
+termLink(c, "connect");
+const ws = sockets[0];
+ws.onopen(); ws.onmessage({ data: new Uint8Array([104, 105]).buffer }); ws.onmessage({ data: '{"alive":true}' });
+assert.deepEqual([c.link.state, written], ["attached", [[104, 105]]]);
+ws.onclose();
+assert.deepEqual([c.link.state, c.ws, notes.pop().startsWith("detached")], ["detached", null, true]);
+c.link.at = 0; termLink(c, "tick");
+assert.equal(sockets.length, 2);
+sockets[1].onopen();
+assert.deepEqual([c.link.state, notes.pop()], ["attached", ""]);
+ws.onmessage({ data: new Uint8Array([1]).buffer });  // the old socket is no longer heard
+assert.equal(written.length, 1);
 """, str(PAGE)], check=True)
 
     def test_copy_a_terminal_selection(self) -> None:
