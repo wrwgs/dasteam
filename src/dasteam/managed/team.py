@@ -232,12 +232,13 @@ class Managed:
         record, or when there is none."""
         last = self.store.cli_session(agent=member["name"], cli=member["cli"]) or {}
         level = session_level(self.config.levels, last) if last else None
+        free = (format_free(load_free(last["free_levels"])) if last.get("free_levels") is not None else None)
         return {"name": member["name"], "role": member["role"], "team": team["topic"], "host": team["host"],
                 "cwd": member["cwd"], "level": level_name(level) if level is not None else NOT_RECORDED,
-                "free": format_free(load_free(last["free_levels"])) if last.get("free_levels") is not None
-                else NOT_RECORDED,
-                "listener": adapter(member["cli"]).listener_for(member["name"], team["topic"],
-                                                                manager=member["role"] == "manager")}
+                "free": free or NOT_RECORDED,
+                "listener": adapter(member["cli"]).listener_for(
+                    member["name"], team["topic"], manager=member["role"] == "manager",
+                    architect=member["role"] == "architect", free=free)}
 
     def render_prompt(self, template: str, team: dict[str, Any], member: dict[str, Any]) -> str:
         return fill_prompt(template, self.prompt_values(team, member))

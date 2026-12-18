@@ -43,11 +43,11 @@ from dasteam.store.client import RemoteStore
 from dasteam.util import EX_USAGE, Conflict, NotFound, UnknownMethod, UsageError
 from http.server import BaseHTTPRequestHandler
 
-RESUME_PROMPT = ('Your session was restarted: re-arm your listener (background `msg wait --status "..." --free L6=1`) '
+RESUME_PROMPT = ('Your session was restarted: re-arm your listener (background `msg wait --status "..." --free <your free slots>`) '
                  "and continue.")
 # Codex arms its listener with `dasteam watch`, not `msg wait` (the team skill's table).
 CODEX_RESUME_PROMPT = ("Your session was restarted: re-arm your listener (background `dasteam watch --cli codex --as "
-                       'Hermes --topic alpha`; when it wakes you, run `msg check --status "..." --free L6=1`) and continue.')
+                       'Hermes --topic alpha`; when it wakes you, run `msg check --status "..." --free <your free slots>`) and continue.')
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_TMUX = shutil.which("tmux") is not None
@@ -224,15 +224,22 @@ class TestPromptAndLaunch(unittest.TestCase):
         self.assertIn("msg join --as Hermes --topic alpha --role developer", fill_prompt(DEFAULT_PROMPT, values))
 
     def test_each_cli_arms_its_listener_as_the_team_skill_gives_it(self) -> None:
-        # A resume prompt names the listener of the member's CLI: Codex has `dasteam watch`, not `msg wait`.
-        listener = lambda cli, manager=False: adapter(cli).listener_for("Cedar", "perf", manager=manager)
-        self.assertEqual(listener("claude"), 'background `msg wait --status "..." --free L6=1`')
-        self.assertEqual(listener("claude", True), 'background `msg wait --status "..." --free L6=1 --manager`')
+        # A resume prompt names the listener of the member's CLI: Codex has `dasteam watch`, not `msg wait`;
+        # the member declares the free slots it last recorded, an architect none.
+        def listener(cli: str, *, manager: bool = False, architect: bool = False, free: str | None = "L6=1,L5=2") -> str:
+            return adapter(cli).listener_for("Cedar", "perf", manager=manager, architect=architect, free=free)
+        self.assertEqual(listener("claude"), 'background `msg wait --status "..." --free L6=1,L5=2`')
+        self.assertEqual(listener("claude", manager=True, free="0"), 'background `msg wait --status "..." --free 0 --manager`')
+        self.assertEqual(listener("claude", architect=True), 'background `msg wait --status "..."`')
+        self.assertEqual(listener("claude", free=None), 'background `msg wait --status "..." --free <your free slots>`')
         self.assertEqual(listener("agy"), listener("claude"))
-        self.assertEqual(listener("codex", True),
+        self.assertEqual(listener("codex", manager=True),
                          'background `dasteam watch --cli codex --as Cedar --topic perf --manager`; '
-                         'when it wakes you, run `msg check --status "..." --free L6=1`')
-        self.assertEqual(listener("grok"), '`msg wait --status "..." --free L6=1` as a Shell background task with '
+                         'when it wakes you, run `msg check --status "..." --free L6=1,L5=2`')
+        self.assertEqual(listener("codex", architect=True),
+                         'background `dasteam watch --cli codex --as Cedar --topic perf`; '
+                         'when it wakes you, run `msg check --status "..."`')
+        self.assertEqual(listener("grok"), '`msg wait --status "..." --free L6=1,L5=2` as a Shell background task with '
                                            '`block_until_ms` 0')
         self.assertEqual(fill_prompt(DEFAULT_RESUME_TEMPLATE, {"listener": "L"}),
                          "Your session was restarted: re-arm your listener (L) and continue.")
@@ -500,7 +507,8 @@ class TestLifecycle(unittest.TestCase):
         self.assertIn("Join alpha as Hermes", self.next_argv()[0])
         self.argv.unlink()
         self.mg.restart("Hermes")
-        self.assertEqual(self.next_argv(), ["--resume", "CONV-1", RESUME_PROMPT])
+        # The resume prompt arms the listener with the free slots it recorded.
+        self.assertEqual(self.next_argv(), ["--resume", "CONV-1", RESUME_PROMPT.replace("<your free slots>", "L6=1,L5=2")])
         # A member whose CLI does not run: reset only starts it.
         self.mg.stop("Hermes")
         self.argv.unlink()
