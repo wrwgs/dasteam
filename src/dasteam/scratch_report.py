@@ -48,7 +48,7 @@ from . import scratch
 from .config import DasteamConfig, ScratchIdentifier
 from .util import fmt_ts
 
-SNAPSHOT_VERSION = 1
+SNAPSHOT_VERSION = 2
 CHECKOUT_DEPTH = 3
 CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 LARGEST_KEPT = 50
@@ -363,6 +363,89 @@ def identify(ident: ScratchIdentifier, d: str) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------------------------
+# References which make build output a dependency of another directory
+
+
+def _is_alternates(path: str) -> bool:
+    return os.path.basename(path) == "alternates" and os.path.basename(os.path.dirname(path)) == "info" \
+        and os.path.basename(os.path.dirname(os.path.dirname(path))) == "objects"
+
+
+def entry_references(path: str, rel: str, st: os.stat_result) -> tuple[list[dict[str, str]], str | None]:
+    """Resolved targets named by a symlink or Git alternates file; never traverse through either."""
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            os.readlink(path)
+            return [{"path": rel, "kind": "symlink", "target": os.path.realpath(path)}], None
+        except OSError:
+            return [], rel
+    if stat.S_ISREG(st.st_mode) and _is_alternates(path):
+        refs = []
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(fd, "rb") as f:
+                for raw in f:
+                    entry = os.fsdecode(raw.rstrip(b"\r\n"))
+                    if not entry:
+                        continue
+                    # Git resolves a relative alternate against its object database (objects/), not info/.
+                    object_dir = os.path.dirname(os.path.dirname(path))
+                    refs.append({"path": rel, "kind": "alternates", "entry": entry,
+                                 "target": os.path.realpath(os.path.join(object_dir, entry))})
+        except OSError:
+            return [], rel
+        return refs, None
+    return [], None
+
+
+def dependent_reason(ref: dict[str, Any]) -> str:
+    where = f"{ref['tree']}/{ref['path']}"
+    if ref.get("kind") == "unreadable":
+        return f"dependent scan could not inspect {where}"
+    entry = f" entry {ref['entry']}" if ref.get("kind") == "alternates" else ""
+    return f"dependent {where}{entry} resolves into the build directory ({ref['target']})"
+
+
+def annotate_dependents(root: Path, trees: dict[str, dict[str, Any]]) -> None:
+    """Match the references retained by every tree walk against every snapshotted build directory."""
+    real_root = os.path.realpath(root)
+    builds: dict[str, tuple[str, dict[str, Any]]] = {}
+    errors: list[dict[str, str]] = []
+    entries = 0
+    for tree, facts in trees.items():
+        entries += int(facts.get("walk_entries") or 0)
+        errors.extend({"tree": tree, "path": p, "kind": "unreadable", "target": ""}
+                      for p in facts.get("dependent_scan_errors") or [])
+        for build in facts.get("build_outputs") or []:
+            build["dependents"] = []
+            real = os.path.realpath(root / tree / build["path"])
+            builds[real] = (tree, build)
+    for (tree, build) in builds.values():
+        build["dependents"].extend(errors)
+    for tree, facts in trees.items():
+        for ref in facts.get("references") or []:
+            target = ref["target"]
+            if target != real_root and not target.startswith(real_root + os.sep):
+                continue
+            current = target
+            while current != real_root and current.startswith(real_root + os.sep):
+                found = builds.get(current)
+                if found is not None:
+                    build_tree, build = found
+                    if tree != build_tree or not _within(ref["path"], build["path"]):
+                        build["dependents"].append({"tree": tree, **ref})
+                parent = os.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
+    for facts in trees.values():
+        facts["dependent_scan_entries"] = entries
+        for build in facts.get("build_outputs") or []:
+            build["dependents"] = sorted(build["dependents"],
+                                         key=lambda r: (r["tree"], r["path"], r.get("entry") or ""))
+
+
+# ---------------------------------------------------------------------------------------------
 # The walk
 
 
@@ -398,6 +481,9 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
     largest: list[tuple[int, str]] = []  # min-heap of other (or pending) files
     checkouts: list[_Checkout] = []
     build_outputs: list[dict[str, Any]] = []
+    references: list[dict[str, str]] = []
+    dependent_scan_errors: list[str] = []
+    walk_entries = 0
 
     def new_build(st: os.stat_result, rel: str, rule: str) -> int:
         build_outputs.append({
@@ -469,16 +555,23 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
                 ents = list(it)
         except OSError:
             unreadable += 1
+            dependent_scan_errors.append(rel)
             continue
         names = {e.name for e in ents}
         build_names = rules.names(names) if cls != "build" else set()
         for e in ents:
+            walk_entries += 1
+            erel = e.name if rel == "." else os.path.join(rel, e.name)
             try:
                 st = e.stat(follow_symlinks=False)
             except OSError:
                 unreadable += 1
+                dependent_scan_errors.append(erel)
                 continue
-            erel = e.name if rel == "." else os.path.join(rel, e.name)
+            refs, error = entry_references(e.path, erel, st)
+            references.extend(refs)
+            if error is not None:
+                dependent_scan_errors.append(error)
             ecls = cls
             ebuild = build_idx
             is_dir = stat.S_ISDIR(st.st_mode)
@@ -614,6 +707,8 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
         "newest_mtime": newest_mtime, "other_files": other_files + unreadable, "unreadable": unreadable,
         "other_largest": [[p, b] for b, p in shown], "checkouts": out_cos,
         "build_outputs": sorted(build_outputs, key=lambda b: b["path"]),
+        "references": references, "dependent_scan_errors": sorted(dependent_scan_errors),
+        "walk_entries": walk_entries, "dependent_scan_entries": walk_entries,
     }
 
 
@@ -675,6 +770,7 @@ def refresh(config: DasteamConfig, trees: Iterable[str] | None = None,
             snap["trees"][name] = scan_tree(root / name, config, snap["trees"].get(name), cache, heads_of)
         if trees is None:
             snap["trees"] = {n: snap["trees"][n] for n in names}
+        annotate_dependents(root, snap["trees"])
         snap.update({"host": socket.gethostname().split(".", 1)[0], "walked_at": time.time(),
                      "walk_seconds": round(time.time() - t0, 1), "walked": len(names),
                      "cap_sys_admin": has_cap_sys_admin(), "notes": cache.notes})

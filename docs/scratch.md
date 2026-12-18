@@ -100,9 +100,18 @@ It reads the snapshot's per-build-directory facts and writes a plan; it does not
 again or remove anything. Each planned item names its tree and directory, the matching build rule,
 device and inode, apparent bytes, the exclusive-extent `frees >=` estimate, and the plan time. The
 minimum age applies to the newest mtime **or ctime** anywhere in that directory (24 hours by
-default). Trees in use, younger directories, and directories the caller may not clean are listed as
-excluded with their reasons. A snapshot without per-directory facts needs `msg scratch report
---fresh` first.
+default). Here ctime is inode-change time, not creation time: it catches metadata and replacement
+changes which an old or backdated mtime misses. Trees in use, younger directories, and directories
+the caller may not clean are listed as excluded with their reasons. A snapshot without
+per-directory facts needs `msg scratch report --fresh` first.
+
+The walk also records every symlink and every `objects/info/alternates` entry with its resolved
+target. Planning reuses those records across all snapshotted trees (including a partial refresh's
+retained trees), with no extra walk. A resolved target in a planned build directory excludes it and
+names the dependent; this includes a reference elsewhere in the same tree, but not one inside the
+build directory itself. The plan reports the number of walked entries represented by the snapshot.
+Because a new external reference changes that tree's metadata, not the build directory's mtime or
+ctime, the age check is not a substitute for this dependency check.
 
 The owner may plan and apply its own trees. For an ended owner, the answerer shown by the report
 (the active parent, else `[scratch] answerer`) may do so; with no answerer configured, removal is
@@ -113,8 +122,13 @@ listed but never planned. Apply requires the same explicit `--as NAME` that wrot
 directory at a time, and prints progress. Immediately before each removal it checks live that the
 path is still inside its planned tree and is not a symlink, has the planned device and inode, still
 matches a build rule, is old enough, is not in a tree used by a job or process, and has no open file
-below it. Authorization and ownership are checked again too. A failed check skips that item with a
-reason; there is no `--force`. An already absent item is an idempotent skip.
+below it. One fresh, bounded `lstat`/`readlink` walk of the scratch root then rejects any symlink or
+Git alternates dependent into that build directory, including one outside the directory in the same
+tree; the skip names it and each result records the walked entry count. The walk covers
+build directories too (one build may depend on another), ignores only references inside their own
+build directory, and never follows a symlink object. Authorization and ownership are checked again
+too. A failed check skips that item with a reason; there is no `--force`. An already absent item is
+an idempotent skip.
 
 Removal uses `O_NOFOLLOW` directory file descriptors, unlinks rather than follows symlinks, and
 refuses to enter a directory on another device. Sources and non-build files stay. Every item is
@@ -125,8 +139,11 @@ interrupted by an I/O error is not presented as complete.
 ## Cost
 
 The walk is one `lstat` per entry and one FIEMAP per inode with blocks, so it is linear in the
-entries of the trees walked and reads no file contents. Git runs `status` (which does not
-descend into ignored directories) and a few ref queries per checkout; the git state and an
+entries of the trees walked and reads no ordinary file contents (it does read Git alternates paths).
+Dependency records are part of that same pass; planning and partial snapshot reuse add no walk.
+Each apply adds one whole-root dependency walk for all of its candidates, linear in entries under
+the root. Git runs `status` (which does not descend into ignored directories) and a few ref queries
+per checkout; the git state and an
 identifier's answer are reused from the previous snapshot while their keys are unchanged
 (`HEAD`, the index's mtime, the repository's `FETCH_HEAD`/`packed-refs` mtimes, and the newest
 ctime of the checkout's non-build entries; for an identifier its marker's mtime and that ctime),
@@ -141,4 +158,7 @@ the job list and this host's `/proc`: no walk. Run whole-root walks at idle prio
   referrers of shared extents);
 - processes of other hosts (each host's process record in the store is not built yet): the
   in-use column covers job manifests and this host's processes;
+- dependents outside the scratch root, including Git object directories reached only through a
+  redirected `.git` file outside it. The live walk is a point-in-time guard, not a lock against a
+  dependent created after its directory was visited;
 - tiers 2 (whole landed trees) and 3 (the answerer's disposition of remaining files) are later increments.

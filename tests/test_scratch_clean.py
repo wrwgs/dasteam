@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from dasteam import scratch_clean, scratch_report
@@ -195,6 +196,63 @@ class TestScratchClean(unittest.TestCase):
         self.assertIn("not Hector", err)
         [result] = self.apply(plan)
         self.assertEqual(result["status"], "removed")
+        self.assertTrue(outside.exists())
+
+    def assert_dependent_blocks(self, tree: str, add: Any, remove: Any, dependent: str) -> None:
+        add()
+        blocked = self.plan(owner="Priam", age="24h")
+        self.assertEqual(blocked["items"], [])
+        self.assertIn(dependent, blocked["excluded"][0]["reason"])
+        self.assertGreater(blocked["dependent_scan"]["entries"], 0)
+        self.assertEqual(blocked["dependent_scan"]["source"], "snapshot")
+
+        remove()
+        planned = self.plan(owner="Priam")
+        self.assertEqual([(i["tree"], i["path"]) for i in planned["items"]], [(tree, ".lake")])
+        add()
+        [result] = self.apply(planned)
+        self.assertEqual(result["status"], "skipped")
+        self.assertIn(dependent, result["reason"])
+        self.assertGreater(result["dependent_scan_entries"], 0)
+        self.assertTrue((self.root / tree / ".lake" / "build" / "a.olean").exists())
+
+    def test_cross_tree_symlink_blocks_plan_and_live_apply(self) -> None:
+        build = self.lake("Priam-target")
+        _write(self.root / "Hector-dependent" / "keep")
+        link = self.root / "Hector-dependent" / "build-link"
+        self.assert_dependent_blocks(
+            "Priam-target", lambda: os.symlink(build, link), link.unlink,
+            "dependent Hector-dependent/build-link")
+
+    def test_alternates_blocks_plan_and_live_apply(self) -> None:
+        build = self.lake("Priam-target")
+        alternates = _write(self.root / "Hector-dependent" / ".git" / "objects" / "info" / "alternates", 0)
+        self.assert_dependent_blocks(
+            "Priam-target", lambda: alternates.write_text(str(build / "objects") + "\n"), lambda: alternates.write_text(""),
+            "dependent Hector-dependent/.git/objects/info/alternates")
+
+    def test_same_tree_symlink_outside_build_blocks_plan_and_live_apply(self) -> None:
+        build = self.lake("Priam-target")
+        link = self.root / "Priam-target" / "build-link"
+        self.assert_dependent_blocks(
+            "Priam-target", lambda: os.symlink(build, link), link.unlink,
+            "dependent Priam-target/build-link")
+
+    def test_unrelated_symlink_does_not_block_and_scan_is_counted(self) -> None:
+        build = self.lake("Priam-target")
+        other = self.lake("Priam-other")
+        outside = _write(self.root / "Hector-dependent" / "outside")
+        os.symlink(outside, self.root / "Hector-dependent" / "unrelated-link")
+        plan = self.plan(owner="Priam")
+        self.assertEqual(plan["dependent_scan"]["source"], "snapshot")
+        self.assertGreater(plan["dependent_scan"]["entries"], 0)
+        with mock.patch.object(scratch_clean, "live_dependents", wraps=scratch_clean.live_dependents) as scan:
+            results = self.apply(plan)
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual([r["status"] for r in results], ["removed", "removed"])
+        self.assertTrue(all(r["dependent_scan_entries"] > 0 for r in results))
+        self.assertFalse(build.exists())
+        self.assertFalse(other.exists())
         self.assertTrue(outside.exists())
 
     def test_device_change_is_a_skip_and_an_escaping_plan_path_is_invalid(self) -> None:

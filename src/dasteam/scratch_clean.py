@@ -73,6 +73,8 @@ def make_plan(config: DasteamConfig, rows: list[dict[str, Any]], caller: str, *,
         for build in facts["build_outputs"]:
             why = reason
             newest = max(float(build.get("newest_mtime") or 0), float(build.get("newest_ctime") or 0))
+            if why is None and (dependents := build.get("dependents") or []):
+                why = scratch_report.dependent_reason(dependents[0])
             if why is None and now - newest < min_age_s:
                 why = f"younger than the minimum age ({newest:.3f} newest mtime/ctime)"
             base = {"tree": tree, "path": build["path"], "owner": row.get("owner"),
@@ -88,9 +90,10 @@ def make_plan(config: DasteamConfig, rows: list[dict[str, Any]], caller: str, *,
             total["directories"] += 1
             total["bytes"] += item["bytes"]
             total["frees"] += item["frees"]
+    scan_entries = max((int((r.get("facts") or {}).get("dependent_scan_entries") or 0) for r in rows), default=0)
     return {"version": PLAN_VERSION, "tier": 1, "root": str(config.scratch_root), "caller": caller,
             "created_at": now, "min_age_s": min_age_s, "items": items, "excluded": excluded,
-            "totals": totals}
+            "totals": totals, "dependent_scan": {"entries": scan_entries, "source": "snapshot"}}
 
 
 def write_plan(plan: dict[str, Any], path: Path) -> None:
@@ -124,6 +127,9 @@ def render_plan(plan: dict[str, Any]) -> str:
     lines.append(f"Planned: {len(plan['items'])} directories, "
                  f"{fmt_size(sum(i['bytes'] for i in plan['items']))} apparent, "
                  f"frees >= {fmt_size(sum(i['frees'] for i in plan['items']))}")
+    scan = plan.get("dependent_scan") or {}
+    lines.append(f"Dependent scan: {int(scan.get('entries') or 0)} entries from the snapshot; "
+                 "no extra walk at plan")
     for owner, total in sorted(plan["totals"].items()):
         lines.append(f"  {owner}: {total['directories']} directories, {fmt_size(total['bytes'])} apparent, "
                      f"frees >= {fmt_size(total['frees'])}")
@@ -172,6 +178,62 @@ def _live_directory_state(path: Path, device: int) -> tuple[float, float, tuple[
         except OSError as e:
             raise GuardSkip(f"cannot revalidate directory: {e.strerror}") from e
     return newest_mtime, newest_ctime, (root_st.st_mtime, root_st.st_ctime)
+
+
+def live_dependents(root: Path, targets: list[tuple[str, str]]) -> tuple[dict[tuple[str, str], dict[str, Any]], int]:
+    """One bounded whole-root lstat/readlink walk for every planned build directory."""
+    try:
+        root_st = os.lstat(root)
+    except OSError as e:
+        raise GuardSkip(f"dependent scan could not inspect the scratch root: {e.strerror}") from e
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise GuardSkip("dependent scan root is a symlink or not a directory")
+    real_root = os.path.realpath(root)
+    builds = {os.path.realpath(root / tree / path): (tree, path) for tree, path in targets}
+    matches: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    entries = 0
+    stack = [(str(root), "")]
+    while stack:
+        directory, rel = stack.pop()
+        try:
+            with os.scandir(directory) as it:
+                found = list(it)
+        except OSError as e:
+            where = rel or "."
+            raise GuardSkip(f"dependent scan could not inspect {where}: {e.strerror}") from e
+        for entry in found:
+            entries += 1
+            erel = entry.name if not rel else os.path.join(rel, entry.name)
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError as e:
+                raise GuardSkip(f"dependent scan could not inspect {erel}: {e.strerror}") from e
+            refs, error = scratch_report.entry_references(entry.path, erel, st)
+            if error is not None:
+                raise GuardSkip(f"dependent scan could not inspect {error}")
+            ref_tree, _, ref_path = erel.partition(os.sep)
+            ref_path = ref_path or "."
+            for ref in refs:
+                current = ref["target"]
+                if current != real_root and not current.startswith(real_root + os.sep):
+                    continue
+                while current != real_root and current.startswith(real_root + os.sep):
+                    found_build = builds.get(current)
+                    if found_build is not None:
+                        build_tree, build_path = found_build
+                        inside_own = build_path == "." or ref_path == build_path \
+                            or ref_path.startswith(build_path + os.sep)
+                        if ref_tree != build_tree or not inside_own:
+                            matches.setdefault((build_tree, build_path), []).append(
+                                {"tree": ref_tree, **ref, "path": ref_path})
+                    parent = os.path.dirname(current)
+                    if parent == current:
+                        break
+                    current = parent
+            if stat.S_ISDIR(st.st_mode):
+                stack.append((entry.path, erel))
+    return ({key: sorted(rs, key=lambda r: (r["tree"], r["path"], r.get("entry") or ""))[0]
+             for key, rs in matches.items()}, entries)
 
 
 def open_files_below(path: Path, proc: Path = Path("/proc")) -> list[str]:
@@ -287,9 +349,24 @@ def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states:
     items = plan.get("items")
     if not isinstance(items, list):
         raise ValueError("plan items are not a list")
+    targets: list[tuple[str, str]] = []
+    for item in items:
+        try:
+            _item_path(root, item)
+            targets.append((str(item["tree"]), str(item["path"])))
+        except (GuardSkip, KeyError, TypeError):
+            pass  # the item's ordinary validation below reports its invalid plan entry
+    dependents: dict[tuple[str, str], dict[str, Any]] = {}
+    dependent_entries = 0
+    dependent_error = None
+    if targets:
+        try:
+            dependents, dependent_entries = live_dependents(root, targets)
+        except GuardSkip as e:
+            dependent_error = str(e)
     for number, item in enumerate(items, 1):
         result = {"time": time.time(), "caller": caller, "tree": item.get("tree"), "path": item.get("path"),
-                  "status": "skipped", "bytes_freed": 0}
+                  "status": "skipped", "bytes_freed": 0, "dependent_scan_entries": dependent_entries}
         try:
             path, rel = _item_path(root, item)
             st = os.lstat(path)
@@ -313,6 +390,11 @@ def apply_plan(config: DasteamConfig, plan: dict[str, Any], caller: str, states:
                 raise GuardSkip("tree is in use: " + why)
             if held := open_files_below(path):
                 raise GuardSkip(held[0])
+            if dependent_error is not None:
+                raise GuardSkip(dependent_error)
+            dependent = dependents.get((str(item["tree"]), str(item["path"])))
+            if dependent is not None:
+                raise GuardSkip(scratch_report.dependent_reason(dependent))
             _remove_secure(root, rel, device, inode, root_times)
             result.update({"status": "removed", "reason": "", "bytes_freed": int(item.get("frees") or 0)})
         except FileNotFoundError:
