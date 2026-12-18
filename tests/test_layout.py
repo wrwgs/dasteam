@@ -1,7 +1,7 @@
 """The dashboard's cards (docs/layout.md): the user's columns of cards, one saved record per browser.
 A card has a minimum size; a move goes anywhere and removes the columns it leaves empty, a column
 added with the button stays until the next move ends; a card shown for the first time goes to the
-end of the shortest column, a terminal card to the column right of the roster's, and a card shown
+end of the shortest column, a terminal card below the roster and its terminals, and a card shown
 again to its last place; terminal cards are saved by team and member; Reset gives the default; a
 phone has one column; applying an arrangement moves only the cards whose place changed."""
 
@@ -30,6 +30,33 @@ const BASE = ["team", "queue", "prs", "messages", "tasks", "alerts"];
 const cols = rec => rec.cols.map(c => c.cards.map(x => x.id));
 const ids = rec => rec.cols.map(c => c.id);
 const flat = () => 0;  // every column equally high
+"""
+
+# A minimal DOM for the page's functions that place the cards, with the page's text (`page`, `pick`).
+DOM = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+// A minimal DOM that counts every move of a node that already has a parent, by its id.
+const moved = [];
+class Node {
+  constructor(tag, id) { this.tag = tag; this.id = id || ""; this.children = []; this.parentNode = null; this.hidden = false; this.style = {}; this.className = "";
+                         this.classList = { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); }, contains(c) { return this.on.has(c); } }; }
+  detach() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); moved.push(this.id); } }
+  append(...kids) { for (const k of kids) { k.detach(); k.parentNode = this; this.children.push(k); } }
+  insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
+  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
+}
+const main = new Node("main"), hidden = new Node("div", "area-hidden"), secs = {};
+for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages", "file"]) hidden.append(secs["sec-" + n] = new Node("section", "sec-" + n));
+const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.className = attrs.class; n.append(...kids); return n; };
+// The window: `innerWidth` with its vertical scrollbar, `clientWidth` without (set by a test).
+const resetButton = { addEventListener(type, f) { this.click = f; } };
+const document = { documentElement: { clientWidth: 0 }, querySelector: () => main,
+                   getElementById: id => secs[id] || { "area-hidden": hidden, layoutreset: resetButton }[id] };
+const term = { cards: new Map() };
+const ada = { id: "term:t/ada", box: new Node("section", "term-ada") };
+term.cards.set("ada", ada);
 """
 
 
@@ -142,9 +169,9 @@ assert.deepEqual([ids(rec), cols(rec)[2], cols(rec)[3]], [[0, 1, 2, 3], [ada], [
 // the button stays, a close elsewhere being no move.
 rec = close(rec, ada, BASE);
 assert.deepEqual([ids(rec), cols(rec)[2], rec.places[ada]], [[0, 1, 3], [], { col: 2, at: 0, h: null }]);
-// Reopened, its column gone: by the rule, the column right of the roster's.
+// Reopened, its column gone: by the rule, below the roster.
 rec = open(rec, ada, [...BASE, ada]);
-assert.deepEqual([ids(rec), cols(rec)[1]], [[0, 1, 3], ["messages", "tasks", "alerts", ada]]);
+assert.deepEqual([ids(rec), cols(rec)[0]], [[0, 1, 3], ["team", ada, "queue", "prs"]]);
 // Saved and read back, the column added with the button is still kept; the next move ends: it goes.
 assert.deepEqual(L.layoutLoad(JSON.stringify(rec)), rec);
 rec = L.layoutMove(rec, "team", 0, 0);
@@ -165,30 +192,55 @@ const saved = { v: 2, next: 3, places: {}, open: [], cols: [{ id: 0, w: 400, car
 assert.deepEqual(ids(L.layoutLoad(JSON.stringify(saved))), [0, 2]);
 """)
 
+    def test_a_new_terminal_card_goes_below_the_roster(self) -> None:
+        self.node(r"""
+const ada = "term:t/ada", bob = "term:t/bob", cy = "term:t/cy", dan = "term:t/dan";
+const open = (rec, id, shown) => L.layoutReconcile(L.layoutOpen(rec, id, true), shown, flat);
+// Opened from the roster: in the roster's own column, directly below the roster card, after the
+// terminal cards already directly below it, so they stack in the order they opened.
+let rec = open(L.layoutDefault(BASE, 1600), ada, [...BASE, ada]);
+assert.deepEqual(cols(rec), [["team", ada, "queue", "prs"], ["messages", "tasks", "alerts"]]);
+rec = open(rec, bob, [...BASE, ada, bob]);
+assert.deepEqual(cols(rec)[0], ["team", ada, bob, "queue", "prs"]);
+// Only those directly below count: one moved away, the next goes after those still there.
+rec = open(L.layoutMove(rec, ada, 1, 3), cy, [...BASE, ada, bob, cy]);
+assert.deepEqual(cols(rec), [["team", bob, cy, "queue", "prs"], ["messages", "tasks", "alerts", ada]]);
+// The roster moved: the next one follows it, into its new column, wherever the roster is in it.
+rec = open(L.layoutMove(rec, "team", 1, 1), dan, [...BASE, ada, bob, cy, dan]);
+assert.deepEqual(cols(rec), [[bob, cy, "queue", "prs"], ["messages", "team", dan, "tasks", "alerts", ada]]);
+// Several shown at once with no place (a reload in a new browser): below the roster, in order.
+const two = L.layoutReconcile({ ...L.layoutDefault(BASE, 1600), open: [ada, bob] }, [...BASE, ada, bob], flat);
+assert.deepEqual(cols(two)[0], ["team", ada, bob, "queue", "prs"]);
+// A card closed reopens at its last place while its column is there.
+rec = L.layoutReconcile(L.layoutOpen(rec, ada, false), [...BASE, bob, cy, dan], flat);
+rec = open(rec, ada, [...BASE, ada, bob, cy, dan]);
+assert.deepEqual(cols(rec)[1], ["messages", "team", dan, "tasks", "alerts", ada]);
+// The roster not placed: the end of the shortest column, as for any other card.
+const none = BASE.filter(id => id !== "team");
+assert.deepEqual(cols(open(L.layoutDefault(none, 1600), ada, [...none, ada])), [["queue", "prs", ada], ["messages", "tasks", "alerts"]]);
+""")
+
     def test_terminal_cards(self) -> None:
         self.node(r"""
 const ada = "term:t/ada", bob = "term:t/bob", eve = "term:u/eve";
 let rec = L.layoutDefault(BASE, 1600);
-// Opened from the roster: at the end of the column right of the roster card's.
+// Opened from the roster: below the roster card (test_a_new_terminal_card_goes_below_the_roster).
 rec = L.layoutOpen(rec, ada, true);
 assert.deepEqual(rec.open, [ada]);
 rec = L.layoutReconcile(rec, [...BASE, ada], flat);
-assert.deepEqual(cols(rec)[1], ["messages", "tasks", "alerts", ada]);
-// The roster in the last column: its own column.
-let r2 = L.layoutReconcile(L.layoutMove(L.layoutOpen(rec, bob, true), "team", 1, 0), [...BASE, ada, bob], flat);
-assert.deepEqual(cols(r2), [["queue", "prs"], ["team", "messages", "tasks", "alerts", ada, bob]]);
+assert.deepEqual(cols(rec)[0], ["team", ada, "queue", "prs"]);
 // Sized, moved and closed: it reopens at its last place and height.
-rec = L.layoutSizeCard(L.layoutMove(rec, ada, 0, 1), ada, 500);
+rec = L.layoutSizeCard(L.layoutMove(rec, ada, 1, 1), ada, 500);
 rec = L.layoutReconcile(L.layoutOpen(rec, ada, false), BASE, flat);
-assert.deepEqual([rec.open, cols(rec)[0], rec.places[ada]], [[], ["team", "queue", "prs"], { col: 0, at: 1, h: 500 }]);
+assert.deepEqual([rec.open, cols(rec)[1], rec.places[ada]], [[], ["messages", "tasks", "alerts"], { col: 1, at: 1, h: 500 }]);
 rec = L.layoutReconcile(L.layoutOpen(rec, ada, true), [...BASE, ada], flat);
-assert.deepEqual([cols(rec)[0], rec.cols[0].cards[1]], [["team", ada, "queue", "prs"], { id: ada, h: 500 }]);
+assert.deepEqual([cols(rec)[1], rec.cols[1].cards[1]], [["messages", ada, "tasks", "alerts"], { id: ada, h: 500 }]);
 // Saved by team and member: another team shown, this team's open cards leave and stay open; shown
 // again, they are back in their places.
 rec = L.layoutReconcile(L.layoutOpen(rec, eve, true), [...BASE, eve], flat);
-assert.deepEqual([rec.open, cols(rec)], [[ada, eve], [["team", "queue", "prs"], ["messages", "tasks", "alerts", eve]]]);
+assert.deepEqual([rec.open, cols(rec)], [[ada, eve], [["team", eve, "queue", "prs"], ["messages", "tasks", "alerts"]]]);
 rec = L.layoutReconcile(rec, [...BASE, ada], flat);
-assert.deepEqual(cols(rec)[0], ["team", ada, "queue", "prs"]);
+assert.deepEqual(cols(rec), [["team", "queue", "prs"], ["messages", ada, "tasks", "alerts"]]);
 // A member removed: its card goes, with its place and its being open.
 rec = L.layoutForget(rec, [ada, eve]);
 assert.deepEqual([rec.open, rec.places, L.layoutIds(rec).filter(id => id.startsWith("term:"))], [[], {}, []]);
@@ -211,7 +263,7 @@ assert.deepEqual(L.layoutLoad(JSON.stringify(bad)), { v: 2, next: 5, cols: [{ id
 // Reset layout: the default arrangement of the cards shown, the open terminal cards kept and placed
 // as when they open; no place of a closed card is kept.
 const reset = L.layoutReset(rec, [...BASE.filter(id => id !== "alerts"), "term:t/ada"], 1600, flat);
-assert.deepEqual(cols(reset), [["team", "queue", "prs"], ["messages", "tasks", "term:t/ada"]]);
+assert.deepEqual(cols(reset), [["team", "term:t/ada", "queue", "prs"], ["messages", "tasks"]]);
 assert.deepEqual([reset.open, reset.places], [["term:t/ada"], {}]);
 assert.ok(reset.cols.every(c => c.cards.every(x => x.h === null)));
 """)
@@ -224,27 +276,7 @@ assert.deepEqual(L.layoutPhone(["queue", "term:t/a"]), ["term:t/a", "queue"]);
 """)
 
     def test_apply_moves_only_changed_cards(self) -> None:
-        subprocess.run(["node", "-e", r"""
-const assert = require("node:assert/strict");
-const page = require("node:fs").readFileSync(process.argv[1], "utf8");
-const pick = re => page.match(re)[0];
-// A minimal DOM that counts every move of a node that already has a parent, by its id.
-const moved = [];
-class Node {
-  constructor(tag, id) { this.tag = tag; this.id = id || ""; this.children = []; this.parentNode = null; this.hidden = false; this.style = {}; this.className = "";
-                         this.classList = { on: new Set(), toggle(c, v) { v ? this.on.add(c) : this.on.delete(c); }, contains(c) { return this.on.has(c); } }; }
-  detach() { if (this.parentNode) { this.parentNode.children = this.parentNode.children.filter(x => x !== this); moved.push(this.id); } }
-  append(...kids) { for (const k of kids) { k.detach(); k.parentNode = this; this.children.push(k); } }
-  insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
-  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
-}
-const main = new Node("main"), hidden = new Node("div", "area-hidden"), secs = {};
-for (const n of ["team", "prs", "tasks", "queue", "alerts", "messages", "file"]) hidden.append(secs["sec-" + n] = new Node("section", "sec-" + n));
-const el = (tag, attrs, ...kids) => { const n = new Node(tag); n.className = attrs.class; n.append(...kids); return n; };
-const document = { querySelector: () => main, getElementById: id => secs[id] || { "area-hidden": hidden }[id] };
-const term = { cards: new Map() };
-const ada = { id: "term:t/ada", box: new Node("section", "term-ada") };
-term.cards.set("ada", ada);
+        subprocess.run(["node", "-e", DOM + r"""
 eval(["CARD_MIN", "cardMin"].map(n => pick(new RegExp("^const " + n + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
      + "\nglobalThis.apply = applyLayout;");
@@ -282,6 +314,37 @@ assert.deepEqual(hidden.children.map(s => s.id).sort(), ["sec-file", "sec-tasks"
 // A phone: one column, no widths, no heights.
 apply({ phone: true, cols: [{ id: -1, width: 0, cards: [{ id: "team", h: null }, { id: "queue", h: 300 }] }] });
 assert.deepEqual([main.children[0].style.width, secs["sec-queue"].style.height, secs["sec-queue"].style.minHeight], ["", "", ""]);
+""", str(PAGE)], check=True)
+
+    def test_the_default_and_reset_fit_the_page(self) -> None:
+        subprocess.run(["node", "-e", DOM + r"""
+// A window 1600 px wide whose vertical scrollbar takes 15 px: the columns' room is 1585 px.
+const innerWidth = 1600;
+document.documentElement.clientWidth = 1585;
+const snap = {}, fileView = { open: false }, layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
+const localStorage = { setItem() {} }, narrowLayout = () => false, layoutHeight = () => 0;
+eval(["CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "layoutCopy", "layoutColMin", "layoutColWidth", "layoutState"]
+       .map(n => pick(new RegExp("^const " + n + " = .*$", "m")).replace("const", "var")).join("\n") + "\n"
+     + ["layoutTidy", "layoutFind", "layoutDefault", "layoutHide", "layoutShow", "layoutReconcile", "layoutReset", "layoutShown", "layoutRec",
+        "layoutStore", "layoutUpdate", "layoutOrder", "setChildren", "layoutColumn", "cardNode", "applyLayout"]
+       .map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n")
+     + "\n" + pick(/^function layoutChange\(.*$/m) + "\n" + pick(/^document\.getElementById\("layoutreset"\)\.addEventListener.*$/m));
+// What applyLayout set, with the gaps between the columns and main's padding on both sides, as the
+// page's CSS gives them.
+const css = pick(/^main \{[^}]*\}/m), gap = +css.match(/gap: (\d+)px/)[1], side = +css.match(/padding: \d+px (\d+)px/)[1];
+const used = () => main.children.reduce((sum, w) => sum + parseFloat(w.style.width), 0) + (main.children.length - 1) * gap + 2 * side;
+// A new browser's default, and Reset layout after a column was sized: the columns fill the room
+// exactly, neither more (the page would scroll sideways) nor less.
+layoutUpdate();
+const fresh = [main.children.length, used()];
+layoutState.rec.cols[1].w = 900;
+layoutUpdate();
+assert.ok(used() > 1585);
+resetButton.click();
+assert.deepEqual({ fresh, reset: [main.children.length, used()] }, { fresh: [2, 1585], reset: [2, 1585] });
+// The room is the page's without its scrollbar, which the page keeps reserved, so that it does not
+// change when the cards come to need the scrollbar.
+assert.match(pick(/^html \{[^}]*\}/m), /scrollbar-gutter: stable/);
 """, str(PAGE)], check=True)
 
     def test_what_the_width_driven_layout_had_is_gone(self) -> None:

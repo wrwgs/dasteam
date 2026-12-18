@@ -32,7 +32,7 @@ The user places every card.
 - **Adding a column.** The **+ Column** button in the page's header adds an empty column, 340 px wide, at the right end. While empty it shows a drop zone saying "drop a card here".
 - **Empty columns.** An empty column disappears, and the columns to its right shift left. A column that becomes empty goes at once, whatever emptied it: a move, a card's **×**, the file card closing, a card `[web] layout` no longer names, a terminal card removed with its member. Only a column added with **+ Column** stays while it is empty, until a card lands in it or the next move ends.
 - **Hidden cards.** `[web] layout` names the cards shown ([dashboard.md](dashboard.md#settings-web)); a card not shown is not placed.
-- **A card shown again** (a card `[web] layout` names again, a terminal or file card opened again) goes back to its last column and position, at its last height. When that column is gone, or the card was never placed in this browser, it goes to the end of the shortest column (the leftmost of equals); a terminal card to the end of the column right of the roster card's ([Terminal cards](#terminal-cards)).
+- **A card shown again** (a card `[web] layout` names again, a terminal or file card opened again) goes back to its last column and position, at its last height. When that column is gone, or the card was never placed in this browser, it goes to the end of the shortest column (the leftmost of equals); a terminal card goes below the roster card ([Terminal cards](#terminal-cards)).
 
 ## Team roster as a navigator
 
@@ -49,7 +49,7 @@ The Team card lists the members and leads to their terminals; it holds no termin
 
 A terminal card is a view of a member's tmux session ([managed.md](managed.md#terminals-on-the-web-page)): opening and closing it never starts or ends the member.
 
-1. **Open.** A click on the member's roster row adds its terminal card at the end of the column right of the roster card, or of the roster's own column when it is the last. A terminal card closed before reopens in its last place, at its last size. The card attaches to the session and takes the keyboard.
+1. **Open.** A click on the member's roster row adds its terminal card in the roster's own column, directly below the roster card, after the terminal cards already directly below it, so they stack in the order they opened. When the Team card is not shown, the card goes to the end of the shortest column, like any other card. A terminal card closed before reopens in its last place, at its last size, while that column is there. The card attaches to the session and takes the keyboard.
 2. **Header.** The member's name and session state, its last activity, **Files**, the lifecycle buttons (**Start**, **Stop**, **Restart**, with **fresh**, and **Reset**), and the **×**.
 3. **Size.** The terminal's columns and rows follow the card's size: resizing the card or its column resizes the terminal.
 4. **Close.** The **×** detaches and removes the card. The member's session keeps running, and other viewers stay attached.
@@ -68,7 +68,7 @@ The whole arrangement is one record per browser (`localStorage`, `dasteam-layout
 
 A record of another form (an older page's) is not used: the browser starts from the default.
 
-- **Default.** For a new browser: two columns sharing the window's width, the first with Team, Queue and PRs, the second with Messages, Tasks and Alerts, less the cards `[web] layout` does not name. No terminal card is open.
+- **Default.** For a new browser: two columns sharing the window's width to the pixel, less the vertical scrollbar (whose room the page keeps, scrolling or not), so the page does not scroll sideways unless a card's minimum width needs more (the Queue's 520 px, a terminal's 660 px); the first with Team, Queue and PRs, the second with Messages, Tasks and Alerts, less the cards `[web] layout` does not name. No terminal card is open.
 - **Reset layout**, in the filter row beside the theme button, restores the default arrangement; the open terminal cards stay open, placed as when they open.
 
 ## Phone

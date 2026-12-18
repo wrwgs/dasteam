@@ -38,6 +38,9 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
+/* The vertical scrollbar's room is kept whether or not the page scrolls, so the width the cards are
+   given (`clientWidth`) does not change when they come to need it. */
+html { scrollbar-gutter: stable; }
 body { font: 13px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
 a { color: inherit; text-decoration: none; }
 a:hover { text-decoration: underline; }
@@ -930,12 +933,14 @@ function layoutIds(rec) {
   return [...new Set([...rec.cols.flatMap(c => c.cards.map(x => x.id)), ...Object.keys(rec.places), ...rec.open])];
 }
 // The default arrangement of the cards shown (`shown`, ids): the default columns less the cards not
-// shown, a column left empty dropped, sharing the page's `width`, each at least a new column's.
+// shown, a column left empty dropped, sharing the page's `width` (its width less its scrollbar) to the
+// pixel, each at least a new column's.
 function layoutDefault(shown, width) {
   const cols = LAYOUT_DEFAULT.map(ids => ids.filter(id => shown.includes(id))).filter(ids => ids.length);
-  const each = Math.floor((width - LAYOUT_PAD - (cols.length - 1) * LAYOUT_GAP) / Math.max(1, cols.length));
+  const room = width - LAYOUT_PAD - (cols.length - 1) * LAYOUT_GAP, n = Math.max(1, cols.length);
+  const each = i => Math.floor(room / n) + (i < room % n ? 1 : 0);
   return { v: 2, next: cols.length, places: {}, open: [],
-           cols: cols.map((ids, i) => ({ id: i, w: Math.max(LAYOUT_COL_W, each), cards: ids.map(id => ({ id, h: null })) })) };
+           cols: cols.map((ids, i) => ({ id: i, w: Math.max(LAYOUT_COL_W, each(i)), cards: ids.map(id => ({ id, h: null })) })) };
 }
 // A card out of the arrangement, its place kept (in place).
 function layoutHide(rec, id) {
@@ -945,16 +950,20 @@ function layoutHide(rec, id) {
   rec.places[id] = { col: col.id, at: at[1], h: card.h };
 }
 // A card into the arrangement (in place): back at its last place, at its last height, when its
-// column is still there; else a terminal card at the end of the column right of the roster's (the
-// roster's own when it is the last), and any other card at the end of the shortest column
+// column is still there; else a terminal card in the roster's column, directly below the roster card
+// and the terminal cards directly below it (so they stack in the order they opened), and any other
+// card, or a terminal card while the roster is not placed, at the end of the shortest column
 // (`height(column id)` in px; the leftmost of equals); a new column when there is none.
 function layoutShow(rec, id, height) {
   const p = rec.places[id];
   delete rec.places[id];
   let col = p ? rec.cols.find(c => c.id === p.col) : null;
-  const at = col ? Math.min(p.at, col.cards.length) : null;
+  let at = col ? Math.min(p.at, col.cards.length) : null;
   const team = !col && id.startsWith("term:") ? layoutFind(rec, "team") : null;
-  if (team) col = rec.cols[Math.min(team[0] + 1, rec.cols.length - 1)];
+  if (team) {
+    col = rec.cols[team[0]];
+    for (at = team[1] + 1; at < col.cards.length && col.cards[at].id.startsWith("term:"); at++);
+  }
   if (!col && rec.cols.length) col = rec.cols.reduce((a, c) => height(c.id) < height(a.id) ? c : a);
   if (!col) rec.cols.push(col = { id: rec.next++, w: LAYOUT_COL_W, cards: [] });
   col.cards.splice(at == null ? col.cards.length : at, 0, { id, h: p ? p.h : null });
@@ -2699,7 +2708,7 @@ function layoutShown(rec) {
 }
 // The record, the default one for a browser that has none.
 function layoutRec() {
-  return layoutState.rec ||= layoutDefault(LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), innerWidth);
+  return layoutState.rec ||= layoutDefault(LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), document.documentElement.clientWidth);
 }
 function layoutStore(rec) {
   layoutState.rec = rec;
@@ -2865,7 +2874,7 @@ document.querySelector("main").addEventListener("pointerdown", ev => {
 // While a card is dragged on a touch screen, the finger moves it and does not scroll the page.
 document.addEventListener("touchmove", ev => { if (layoutState.drag && layoutState.drag.active) ev.preventDefault(); }, { passive: false });
 document.getElementById("addcol").addEventListener("click", () => layoutChange(layoutAddColumn));
-document.getElementById("layoutreset").addEventListener("click", () => layoutChange(r => layoutReset(r, layoutShown(r), innerWidth, layoutHeight)));
+document.getElementById("layoutreset").addEventListener("click", () => layoutChange(r => layoutReset(r, layoutShown(r), document.documentElement.clientWidth, layoutHeight)));
 // A phone and a wider page lay the same cards out differently.
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", layoutUpdate);
 const isMarkdown = p => /\.(md|markdown)$/i.test(p);

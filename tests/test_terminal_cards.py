@@ -37,7 +37,7 @@ class Node {
   all() { return [this, ...this.children.flatMap(c => c.all())]; }
 }
 const ids = { roster: new Node("div"), addbody: new Node("div"), termaddbtn: new Node("button") };
-const document = { getElementById: id => ids[id] || (ids[id] = new Node("x")), activeElement: null };
+const document = { getElementById: id => ids[id] || (ids[id] = new Node("x")), activeElement: null, documentElement: { clientWidth: 1600 } };
 const el = (tag, attrs, ...kids) => {
   const n = new Node(tag); attrs = attrs || {};
   n.className = attrs.class || ""; n.textContent = attrs.text || ""; n.title = attrs.title || "";
@@ -51,7 +51,7 @@ const texts = {}, setText = (id, t) => { texts[id] = t; };
 const shortModel = x => x, age = x => String(x), matches = () => true, memberCard = () => null, toggleKids = () => {}, toggleAsleep = () => {};
 const rosterInTopic = r => (r.topics || []).includes(ui.topic);
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
-const layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]), innerWidth = 1600;
+const layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
 const controls = [], termControl = (c, action, b) => controls.push([c.name, action, b === c.rowStart]);
 const attached = [], termAttach = c => { c.open = true; attached.push(c.name); };
 let renders = 0; const render = () => { renders++; };
