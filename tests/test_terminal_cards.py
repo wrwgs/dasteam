@@ -32,6 +32,7 @@ class Node {
   append(...kids) { for (const k of kids) { k.detach(); k.parentNode = this; this.children.push(k); } }
   insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
+  addEventListener(kind, f) { this.on[kind] = f; }
   replaceChildren(...kids) { for (const k of this.children) k.parentNode = null; this.children = []; this.append(...kids); }
   scrollIntoView() { this.views++; }
   all() { return [this, ...this.children.flatMap(c => c.all())]; }
@@ -59,7 +60,7 @@ const openDir = () => {}, addCard = () => ({ box: new Node("add") });
 eval(["term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "termCard", "termShow", "termClose", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore"].map(fn).join("\n") + "\n" + line("termNote")
      + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
 const row = (agent, extra) => ({ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening", cli: "claude",
@@ -336,6 +337,66 @@ await new Promise(r => setTimeout(r, 0));
 assert.deepEqual(copied, ["api:x", "field:y", "field:z", "field:w"]);
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
+
+    def test_osc52_copy_parser(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+eval(pick(/^const TERM_OSC52_MAX_BYTES = .*$/m).replace("const ", "var ") + "\n" + pick(/^function termOsc52\(.*?^}/ms));
+// Clipboard selections can be empty or combined; the payload is base64-encoded UTF-8.
+assert.equal(termOsc52("c;aGVsbG8="), "hello");
+assert.equal(termOsc52(";aGVsbG8="), "hello");
+assert.equal(termOsc52("cps;" + Buffer.from("Grüße, 世界").toString("base64")), "Grüße, 世界");
+assert.equal(termOsc52("c;"), "");
+// A query is not a copy and is never answered; malformed and oversized data are ignored.
+assert.equal(termOsc52("c;?"), null);
+assert.equal(termOsc52("aGVsbG8="), null);
+assert.equal(termOsc52("c;not base64!"), null);
+assert.equal(termOsc52("c;YQ==="), null);
+assert.equal(termOsc52("c;/w=="), null);  // invalid UTF-8
+assert.equal(termOsc52("c;" + Buffer.alloc(TERM_OSC52_MAX_BYTES + 1).toString("base64")), null);
+""", str(PAGE)], check=True)
+
+    def test_osc52_copy_is_retried_after_browser_refusal(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const window = { isSecureContext: true };
+const writes = [];
+const navigator = { clipboard: { writeText: t => { writes.push(t); return Promise.reject(new Error("denied")); } } };
+const termCopyField = () => false;
+const termNote = (c, text) => { c.note.textContent = text; };
+let nextTimer = 0;
+const timers = new Map();
+const setTimeout = (f, ms) => { timers.set(++nextTimer, f); return nextTimer; };
+const clearTimeout = id => timers.delete(id);
+eval(pick(/^const TERM_COPY_BLOCKED = .*$/m).replace("const ", "var ") + "\n"
+     + ["termCopy", "termClearHeldCopy", "termHoldCopy", "termCardCopy", "termRetryCopy"]
+       .map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+const c = { note: { textContent: "" }, heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
+(async () => {
+termCardCopy(c, "hello");
+await new Promise(r => setImmediate(r));
+assert.equal(c.heldCopy, "hello");
+assert.equal(c.note.textContent, TERM_COPY_BLOCKED);
+assert.equal(timers.size, 1);
+// The next gesture retries the held text; success clears the note and cancels its timeout.
+navigator.clipboard.writeText = t => { writes.push("retry:" + t); return Promise.resolve(); };
+termRetryCopy(c);
+await new Promise(r => setImmediate(r));
+assert.equal(c.heldCopy, null);
+assert.equal(c.note.textContent, "");
+assert.equal(timers.size, 0);
+assert.deepEqual(writes, ["hello", "retry:hello"]);
+})().catch(e => { console.error(e); process.exit(1); });
+""", str(PAGE)], check=True)
+
+    def test_tmux_sends_its_copies_but_takes_no_clipboard_from_a_program(self) -> None:
+        conf = (PAGE.parents[2] / "dasteam/managed/tmux.conf").read_text()
+        values = [ln.split()[-1] for ln in conf.splitlines() if ln.startswith("set -s set-clipboard ")]
+        self.assertEqual(values, ["external"])  # `on` would also pass a program's OSC 52 on to the page
 
     def test_a_terminals_scrollbar_is_always_visible(self) -> None:
         # A scrollbar styled by the page is drawn by the page, so it does not hide until a scroll as the
