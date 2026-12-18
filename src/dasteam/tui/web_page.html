@@ -782,6 +782,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 /* A terminal card: the member's name and session state, Files, the lifecycle buttons and its x;
    the terminal fills the card (420 px high until the card is sized). */
 .tcard .tname { font-weight: 650; }
+.tcard .tteam:empty { display: none; }
 .tcard .cbody { display: flex; flex-direction: column; padding: 4px 8px 8px; }
 .tcard .tnote { padding: 0 0 4px; }
 .tcard:not(.sized) .tterm { height: 420px; }
@@ -1963,23 +1964,30 @@ function managedEntry(c, r, fold) {
 // The nodes the roster keeps across renders (renderRoster): its tree, each team's node, and each
 // member's item at the top level, by key.
 const rosterView = { tree: null, teams: new Map(), items: new Map() };
-// The roster as a tree, a navigator: team, its members (by role, then name), their sub-agents. When
-// the shown team is managed (`term.team`), its members' entries lead to their terminal cards
-// (managedEntry), and a member that is not on the roster (stopped, or never joined) has one too,
-// after the others. A managed member whose CLI does not run (`memberAsleep`) is dimmed and folded
-// with the team's others at the end of the team, under a toggle that this browser opens
-// (ui.openAsleep). The tree is keyed: a re-render keeps each team's node and each member's top-level
-// item, and moves only those whose place changed, so nothing flickers.
+// The roster as a tree, a navigator: team, its members (by role, then name), their sub-agents. The
+// members of the managed teams shown (`term.teams`) lead to their terminal cards (managedEntry): a
+// root entry to its member's card in the first of its teams that is one of them, and a member that
+// no entry leads to (stopped, or never joined) has an entry of its own, after the others. A managed
+// member whose CLI does not run (`memberAsleep`) is dimmed and folded with the team's others at the
+// end of the team, under a toggle that this browser opens (ui.openAsleep). The tree is keyed: a
+// re-render keeps each team's node and each member's top-level item, and moves only those whose place
+// changed, so nothing flickers.
 function renderRoster(s) {
-  const team = term.team;
   const rs = s.roster.filter(r => rosterInTopic(r) && matches(r.agent, r.status, r.role, ...(r.topics || [])));
-  if (team) {
-    const listed = new Set(rs.filter(r => !r.parent).map(r => r.agent_key));
-    for (const m of team.members)
-      if (!listed.has(m.name.toLowerCase()) && matches(m.name, m.role))
-        rs.push({ agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name), cli: m.cli,
-                  model: m.model, topics: [team.topic] });
+  const cardOf = new Map();  // a root entry's terminal card
+  for (const r of rs) if (!r.parent) {
+    const c = (r.topics || []).map(t => term.cards.get(termId(t, r.agent_key))).find(Boolean);
+    if (c) cardOf.set(r, c);
   }
+  const listed = new Set(cardOf.values());
+  for (const t of term.teams)
+    for (const m of t.members) {
+      const c = term.cards.get(termId(t.topic, m.name.toLowerCase()));
+      if (listed.has(c) || !matches(m.name, m.role)) continue;
+      const r = { agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name, t.topic), cli: m.cli,
+                  model: m.model, topics: [t.topic] };
+      rs.push(r); cardOf.set(r, c);
+    }
   setText("rcount", String(rs.length));
   const box = document.getElementById("roster");
   if (!rs.length) {
@@ -2002,7 +2010,7 @@ function renderRoster(s) {
   // sub-agent with sub-agents of its own has its own toggle.
   const size = n => n.size ??= n.kids.reduce((a, k) => a + 1 + size(k), 0);  // once per node
   const toggles = new Map();
-  const card = n => team && !n.r.parent ? term.cards.get(n.r.agent_key) : null;
+  const card = n => cardOf.get(n.r) || null;
   // A member's nodes in its item: its entry and its sub-agents' branch.
   const item = n => {
     const key = n.r.agent_key, c = card(n);
@@ -2026,8 +2034,10 @@ function renderRoster(s) {
   const kept = (map, key, make) => { if (!map.has(key)) map.set(key, make()); const x = map.get(key); x.used = true; return x; };
   for (const map of [rosterView.teams, rosterView.items]) for (const x of map.values()) x.used = false;
   const tree = rosterView.tree ||= el("div", { class: "tree" });
+  // An item is kept by its member's key; a managed member's by its card's id, as two teams shown may
+  // have members of the same name.
   const li = n => {
-    const it = kept(rosterView.items, n.r.agent_key, () => ({ node: el("li", {}) }));
+    const it = kept(rosterView.items, card(n) ? card(n).id : n.r.agent_key, () => ({ node: el("li", {}) }));
     setChildren(it.node, item(n));
     return it.node;
   };
@@ -2611,12 +2621,13 @@ document.getElementById("qmodalclose").addEventListener("click", () => setQuesti
 document.getElementById("qmodal").addEventListener("click", e => { if (e.target.id === "qmodal") setQuestionsOpen(false); });
 
 
-// Terminals of a managed team (docs/managed.md): a terminal card per root member (`termCard`), which
-// its roster entry opens, and the Add member popup. A closed card holds no connection; opening it
+// Terminals of the managed teams shown (docs/managed.md): a terminal card per root member (`termCard`),
+// which its roster entry opens, and the Add member popup. A closed card holds no connection; opening it
 // attaches a terminal through this server (`term/<team>/<NAME>`), which relays to the bridge on the
 // team's host; closing detaches. Cards persist across snapshots (an open terminal must survive a
-// refresh); only their texts change. `team` is the managed team shown, or null.
-const term = { topic: null, team: null, cards: new Map(), add: null, xterm: null, selected: null };
+// refresh); only their texts change. `teams` are the managed teams shown, `cards` their members'
+// cards by id (`termId`: team and member), `add` the Add member form of the selected team.
+const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null };
 function loadScript(src) {
   return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
 }
@@ -2643,8 +2654,8 @@ function sessionText(m) {
   if (!x) return ["no session", "none"];
   return x.running ? ["running", "running"] : [`exited (${x.exit_status})`, "exited"];
 }
-function memberState(s, name) {
-  const r = (s.roster || []).find(r => !r.parent && r.agent_key === name.toLowerCase());
+function memberState(s, name, topic) {
+  const r = (s.roster || []).find(r => !r.parent && r.agent_key === name.toLowerCase() && (r.topics || []).includes(topic));
   return r ? r.state : "not joined";
 }
 // A note from a member's controls, in its terminal card and under its roster entry.
@@ -2821,7 +2832,7 @@ function setFileOpen(on) {
 const layoutState = { rec: null, saved: null, drag: null };
 try { const text = localStorage.getItem("dasteam-layout"); layoutState.rec = layoutLoad(text); layoutState.saved = text; } catch (e) {}
 // The cards shown: those `[web] layout` names in the default order, the open terminal cards of the
-// managed team shown, and the file card while it is open.
+// managed teams shown, and the file card while it is open.
 function layoutShown(rec) {
   const open = new Set(rec.open);
   return [...LAYOUT_DEFAULT.flat().filter(id => layoutHas.has(id)), ...[...term.cards.values()].map(c => c.id).filter(id => open.has(id)),
@@ -2877,11 +2888,11 @@ function layoutColumn(id) {
                el("div", { class: "colempty", text: "drop a card here" }));
   return Object.assign(w, { _col: id, _grip: w.children[0], _box: w.children[1], _empty: w.children[2] });
 }
-// A card's element: a section of the page, or a terminal card of the managed team shown.
+// A card's element: a section of the page, or a terminal card of a managed team shown.
 function cardNode(id) {
   if (!id.startsWith("term:")) return document.getElementById("sec-" + id);
-  const c = term.cards.get(id.slice(id.indexOf("/") + 1));
-  return c && c.id === id ? c.box : null;
+  const c = term.cards.get(id);
+  return c ? c.box : null;
 }
 // The plan on the page: `cols`, each with its id, width and cards ({ id, h }); `phone`. Each card
 // moves only when its column or its place in it changed; a card no longer placed waits in the hidden
@@ -3393,13 +3404,15 @@ document.addEventListener("keydown", ev => {
   ev.preventDefault(); ev.stopPropagation();
   termCopy(c.xt.getSelection(), window.isSecureContext ? navigator.clipboard : null, termCopyField);
 }, true);
-// A member's terminal card (docs/layout.md): its header has the member's name, the session state,
-// its last activity, Files, the lifecycle buttons and the x that closes it; the terminal fills its
-// body. Its roster entry (managedEntry) has the session state too, and Start while it is asleep.
+// A member's terminal card (docs/layout.md): its header has the member's name, its team in the
+// all-teams view (termSync), the session state, its last activity, Files, the lifecycle buttons and
+// the x that closes it; the terminal fills its body. Its roster entry (managedEntry) has the session
+// state too, and Start while it is asleep.
 function termCard(topic, name) {
   const c = { topic, name, id: termId(topic, name.toLowerCase()), open: false, ws: null, xt: null, fit: null, busy: false,
               asleep: false, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
-  c.fields = { sess: el("span", { class: "tsess" }), act: el("span", { class: "num faint", title: "last activity" }) };
+  c.fields = { team: el("span", { class: "tteam faint", title: "team" }), sess: el("span", { class: "tsess" }),
+               act: el("span", { class: "num faint", title: "last activity" }) };
   c.buttons = {};
   for (const [a, title] of Object.entries(TERM_CONTROLS))
     c.buttons[a] = el("button", { type: "button", text: a[0].toUpperCase() + a.slice(1), title, onclick: () => termControl(c, a) });
@@ -3410,8 +3423,8 @@ function termCard(topic, name) {
   c.note = el("div", { class: "tnote" });
   c.rowNote = el("div", { class: "tnote" });
   c.host = el("div", { class: "tterm" });
-  c.box = el("section", { class: "tcard", "aria-label": "terminal of " + name },
-    el("h2", {}, el("span", { class: "tname", text: name }), c.fields.sess, c.fields.act,
+  c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
+    el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.sess, c.fields.act,
       el("span", { class: "tbtns" }, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset,
         el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
@@ -3559,43 +3572,49 @@ async function submitAdd(a) {
   } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
   a.button.disabled = false;
 }
-// The managed team shown (`term.team`): the selected team when it is managed and the page has the
-// token. This keeps one terminal card per member (by lower-cased name, the roster's key) with its
-// session state and last activity current, and attaches those this browser has open
-// (`dasteam-layout`, by team and member), so they reopen after a reload or when the team is shown
-// again. Another team, or none, detaches them all. A member removed from the team takes its card,
-// and what this browser saved of it, with it.
+// The managed teams shown (`term.teams`), when the page has the token: those the team filter shows,
+// every managed team in the all-teams view. This keeps one terminal card per member of each, by its
+// id (`termId`: team and lower-cased name; two teams may have members of the same name), with its
+// session state and last activity current, and its team in the header in the all-teams view; and
+// attaches those this browser has open (`dasteam-layout`, by team and member), so they reopen after a
+// reload or when their team is shown again. A team no longer shown detaches its cards; those of the
+// teams still shown stay. A member removed from its team takes its card, and what this browser saved
+// of it, with it. Add member and the host label need one team: the selected team, when it is managed;
+// in the all-teams view there is none.
 function termSync(s) {
-  const team = (ui.topic && s.token && (s.managed || []).find(t => t.topic === ui.topic)) || null;
-  if (term.topic !== (team ? team.topic : null)) {
-    for (const c of term.cards.values()) { termDetach(c); c.box.remove(); }
-    term.cards.clear(); term.add = null; term.topic = team ? team.topic : null;
+  const teams = s.token ? (s.managed || []).filter(t => inTopic(t.topic)) : [];
+  const team = ui.topic ? teams[0] || null : null;
+  term.teams = teams;
+  if ((term.add ? term.add.team.topic : null) !== (team ? team.topic : null)) {
+    term.add = null;
     document.getElementById("addbody").replaceChildren();
     if (activePopup === "addmember") setPopup(null);
   }
-  term.team = team;
   document.getElementById("termaddbtn").hidden = !team;
   setText("termhost", team ? `on ${team.host}${team.online ? "" : " (offline)"}` : "");
-  if (!team) return;
-  const seen = new Set();
-  for (const m of team.members) {
-    const key = m.name.toLowerCase();
-    seen.add(key);
-    if (!term.cards.has(key)) term.cards.set(key, termCard(team.topic, m.name));
-    const c = term.cards.get(key), f = c.fields;
-    c.sess = sessionText(m);
-    f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
-    c.asleep = memberAsleep(m);
-    f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
+  const seen = new Set(), rec = layoutRec(), saved = layoutIds(rec), gone = [];
+  for (const t of teams) {
+    const prefix = termId(t.topic, ""), here = new Set();
+    for (const m of t.members) {
+      const id = termId(t.topic, m.name.toLowerCase());
+      here.add(id); seen.add(id);
+      if (!term.cards.has(id)) term.cards.set(id, termCard(t.topic, m.name));
+      const c = term.cards.get(id), f = c.fields;
+      c.sess = sessionText(m);
+      f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
+      f.team.textContent = ui.topic ? "" : t.topic;
+      c.asleep = memberAsleep(m);
+      f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
+    }
+    // the team's saved cards: its prefix and a member's key, which has no "/"
+    gone.push(...saved.filter(id => id.startsWith(prefix) && !id.slice(prefix.length).includes("/") && !here.has(id)));
   }
-  for (const [k, c] of term.cards) if (!seen.has(k)) { termDetach(c); c.box.remove(); term.cards.delete(k); }
-  const prefix = termId(team.topic, ""), rec = layoutRec();
-  const gone = layoutIds(rec).filter(id => id.startsWith(prefix) && !seen.has(id.slice(prefix.length)));
+  for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); term.cards.delete(id); }
   if (gone.length) layoutStore(layoutForget(rec, gone));
   const open = new Set(layoutRec().open);
   for (const c of term.cards.values()) if (!c.open && open.has(c.id)) termAttach(c);
   // Add member is a popup (the Team header's button): its form is built once per team.
-  if (!term.add) {
+  if (team && !term.add) {
     term.add = addCard(team);
     document.getElementById("addbody").replaceChildren(term.add.box);
     setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
@@ -3611,7 +3630,8 @@ function render() {
   section("prs", s.prs, () => renderPRs(s));
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
   // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.
-  const managed = term.team && term.team.members.map(m => [m.name, m.role, m.cli, m.model, sessionText(m), memberAsleep(m), !!term.cards.get(m.name.toLowerCase())?.open]);
+  const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, sessionText(m), memberAsleep(m),
+    !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open])]);
   section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));

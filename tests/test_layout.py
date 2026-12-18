@@ -56,7 +56,7 @@ const document = { documentElement: { clientWidth: 0 }, querySelector: () => mai
                    getElementById: id => secs[id] || { "area-hidden": hidden, layoutreset: resetButton }[id] };
 const term = { cards: new Map() };
 const ada = { id: "term:t/ada", box: new Node("section", "term-ada") };
-term.cards.set("ada", ada);
+term.cards.set(ada.id, ada);
 """
 
 
