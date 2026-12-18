@@ -470,7 +470,7 @@ class TestLifecycle(unittest.TestCase):
         self.mg.reset("Hermes")
         argv = self.next_argv()
         self.assertEqual(len(argv), 1, argv)  # the prompt alone: no --resume
-        self.assertIn("rejoin alpha as Hermes, role developer, level L6 and free slots L6=1,L5=2 as last recorded", argv[0])
+        self.assertIn("Rejoin alpha as Hermes with role developer, level L6, free slots L6=1,L5=2 as last recorded", argv[0])
         # The team's reset template, with any placeholder; restart --fresh still gives the first prompt,
         # and a plain restart resumes.
         self.mg.set_template("Reset {name} at {level} ({free}) on {host}.", reset=True)
@@ -506,7 +506,7 @@ class TestLifecycle(unittest.TestCase):
         mg.reset("Hermes")
         self.assertEqual([k for k in kills if k[0] == pid], [(pid, signal.SIGHUP), (pid, signal.SIGTERM)])
         self.assertFalse(pid_alive(pid))
-        self.assertIn("rejoin alpha as Hermes", self.next_argv()[0])
+        self.assertIn("Rejoin alpha as Hermes", self.next_argv()[0])
 
     def test_stop_ends_the_cli_a_launcher_runs_as_its_child(self) -> None:
         # As dev-config's `agent-dispatch` runs agy: a child, then its own step after the CLI exits.
@@ -1017,7 +1017,7 @@ class TestBridge(unittest.TestCase):
         (self.h.out / "claude-Hermes.argv").unlink()
         code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "reset"}, token=self.token)
         self.assertEqual((code, res.get("started")), (200, True), res)
-        self.assertIn("rejoin alpha as Hermes", self.h.wait_file(self.h.out / "claude-Hermes.argv"))
+        self.assertIn("Rejoin alpha as Hermes", self.h.wait_file(self.h.out / "claude-Hermes.argv"))
         code, res = http_json(self.url, "POST", "/control/Hermes", {"action": "explode"}, token=self.token)
         self.assertEqual((code, res["error"]), (400, "unknown control 'explode' (start, stop, restart, reset)"))
 
