@@ -16,9 +16,10 @@ from ..levels import format_free, normalize_free
 from ..managed.team import state_name as managed_state_name
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..queue import cache_prune
+from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
-from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, now_ts, owner_name
+from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, now_ts
 from .github import GitHubWatcher
 
 
@@ -219,74 +220,28 @@ class TeamMonitor:
         managers: bool = False,
         items: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Record an alert about `teams` (filed under the first; none: machine-wide). The first
-        time it fires, wake its `owner` (with `managers`, also each team's managers; without an
-        owner, each team's managers), as resolved now (see `route_recipients`); a machine-wide
-        alert, the managers of every active team. When none of them is there, the monitor's own
-        manager; when nobody is, say so on stderr."""
+        """Record an alert; `create_alert` gives a new one its documented immediate route."""
         teams = list(dict.fromkeys(t for t in (teams or []) if t))
-        alert = self.store.create_alert(kind=kind, dedup_key=dedup_key, detail=detail,
-                                        topic=teams[0] if teams else None, agent=agent, owner=owner,
-                                        items=items)
-        if alert.get("deduplicated"):
-            return alert
-        self._notify(kind, detail, teams, owner=owner, managers=managers, agent=agent)
-        return alert
-
-    def _manager_name(self, key: str) -> str | None:
-        """The name of member `key` if it is a manager, else None."""
-        return next((str(r["agent"]) for r in self.store.who(topic=None, include_all=False)
-                     if r["agent_key"] == key and r.get("role") == "manager"), None)
-
-    def _notify_about_manager(self, label: str, detail: str, teams: list[str], manager: str) -> None:
-        """Mail about manager `manager` (its name) who has no listener, so cannot act on it: in
-        each of its teams to the owner (`[web] as`), with kind `block`, which reaches a low-traffic
-        member, and to the team's other managers as any alert; not to an architect as such, for whom it
-        is routine. A team with nobody else to tell mails the manager, who reads it when it
-        listens again."""
-        try:
-            owner = owner_name(self.config.web["as"]) if self.config.web.get("as") else None
-        except UsageError:
-            owner = None  # `ui_settings` reports the bad value when the dashboard starts
-        for team in teams:
-            def others(names: list[str]) -> list[str]:
-                return [n for n in names if n.lower() != manager.lower()]
-
-            above = others([owner] if owner else [])
-            peers = others(self.store.route_recipients(topic=team, agents=[], managers=True)["to"])
-            sent = self._send_alert(team, above, label, detail, mail_kind="block")
-            sent |= self._send_alert(team, peers, label, detail)
-            if not sent:
-                print(f"dasteam monitor: manager {manager} of {team} has no listener, the team has no other manager "
-                      f"and [web] as names no owner: {detail[:160]}", file=sys.stderr, flush=True)
-                self._send_alert(team, [manager], label, detail)
+        return self.store.create_alert(
+            kind=kind,
+            dedup_key=dedup_key,
+            detail=detail,
+            topic=teams[0] if teams else None,
+            agent=agent,
+            owner=owner,
+            items=items,
+            teams=teams,
+            managers=managers,
+            fallback_manager=self.manager,
+            fallback_topic=self.topic,
+        )
 
     def _notify(self, kind: str, detail: str, teams: list[str], *, owner: str | None = None,
                 managers: bool = False, agent: str | None = None, subject_kind: str | None = None) -> None:
-        """Mail an alert to its `owner` in each team (or the owner's stand-in, see
-        `route_recipients`), with `managers` also to each team's managers, and without an owner
-        to each team's managers; without teams, the managers of every active team; when none of
-        them is there, the monitor's own manager. `agent`: who the alert is about; a manager
-        without a listener is reported to the owner and the other managers
-        (`_notify_about_manager`)."""
-        live = False
-        label = subject_kind or kind
-        manager = self._manager_name(agent) if kind == "listener_dead" and agent and teams else None
-        if manager:
-            self._notify_about_manager(label, detail, teams, manager)
-            return
-        owner = owner if teams else None  # a machine-wide alert has no team to find its owner in
-        for team in teams or self._active_teams():
-            route = self.store.route_recipients(topic=team, agents=[owner] if owner else [],
-                                                managers=managers or not owner)
-            if self._send_alert(team, route["to"], label, detail):
-                live |= route["live"]
-        if not live and self.manager and self.topic:
-            route = self.store.route_recipients(topic=self.topic, agents=[self.manager])
-            if self._send_alert(self.topic, route["to"], label, detail):
-                live = route["live"]
-        if not live:
-            print(f"dasteam monitor: alert {kind} reached nobody who is there: {detail[:160]}", file=sys.stderr, flush=True)
+        """Escalations use the same recipient router as immediate delivery."""
+        AlertRouter(self.store, manager=self.manager, topic=self.topic).notify(
+            kind, detail, teams, owner=owner, managers=managers, agent=agent, subject_kind=subject_kind,
+        )
 
     def _escalate(self, ts: float) -> None:
         """Mail the team's managers about each alert that is still open and not dismissed after
@@ -317,24 +272,6 @@ class TeamMonitor:
             if r["state"] not in ("done", "retired") for t in (r.get("topics") or [])
         })
 
-    def _send_alert(self, topic: str, to: list[str], kind: str, detail: str, *, mail_kind: str = "alert") -> bool:
-        if not to:
-            return False
-        try:
-            self.store.send_message(
-                topic=topic,
-                sender="dasteam.monitor",
-                to=to,
-                kind=mail_kind,
-                priority="urgent",
-                subject=f"[monitor:{kind}] {detail[:100]}",
-                body=detail,
-            )
-            return True
-        except Exception as e:
-            print(f"dasteam monitor: alert {kind} to {', '.join(to)} in {topic} not sent: {e}", file=sys.stderr, flush=True)
-            return False
-
     def check_once(self) -> list[dict[str, Any]]:
         fired: list[dict[str, Any]] = []
         ts = now_ts()
@@ -344,18 +281,8 @@ class TeamMonitor:
         for event in self.store.list_alerts(open_only=True, limit=10000):
             if event.get("kind") != "queue_memory_event":
                 continue
-            alert = self.store.create_alert(kind="queue_memory", detail=event["detail"],
-                                            dedup_key=f"queue_memory:{event['id']}")
-            if not alert.get("deduplicated"):
-                topic = self.config.monitor.get("queue_memory_topic")
-                recipients = self.config.monitor.get("queue_memory_to")
-                if topic and isinstance(recipients, list) and recipients:
-                    sent = self._send_alert(str(topic), recipients, "queue_memory", event["detail"],
-                                            mail_kind="block")
-                    if not sent:
-                        self._notify("queue_memory", event["detail"], [])
-                else:
-                    self._notify("queue_memory", event["detail"], [])
+            alert = self._emit_alert(kind="queue_memory", detail=event["detail"],
+                                     dedup_key=f"queue_memory:{event['id']}")
             self.store.resolve_alert(event["id"])
             fired.append(alert)
 
@@ -779,7 +706,7 @@ class TeamMonitor:
                 errors = [f"{type(e).__name__}: {e}"]
             if errors:
                 fired.append(
-                    self.store.create_alert(
+                    self._emit_alert(
                         kind="github_unavailable",
                         dedup_key="github_unavailable",
                         detail=f"pull request watches cannot reach GitHub: {errors[0]}"

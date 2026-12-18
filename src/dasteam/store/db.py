@@ -42,6 +42,7 @@ from ..util import (
 )
 from ..queue.eventlog import QueueEventLog
 from ..queue.scheduler import MEMORY_KILL_EXIT
+from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
 SCHEMA_VERSION = 42
@@ -4244,34 +4245,60 @@ class LocalStore:
         dedup_key: str | None = None,
         owner: str | None = None,
         items: list[str] | None = None,
+        teams: list[str] | None = None,
+        managers: bool = False,
+        fallback_manager: str | None = None,
+        fallback_topic: str | None = None,
+        mail_priority: str = "urgent",
+        mail_detail: str | None = None,
     ) -> dict[str, Any]:
-        """Record an alert unless one with `dedup_key` is open. `owner`: the member who answers
-        for it first (display name); escalation goes to the team's managers. `items`: what the
+        """Record an alert unless one with `dedup_key` is open, and mail a new alert immediately.
+
+        `owner`: the member who answers for it first (display name); escalation goes to the team's
+        managers. `teams` preserves every team's route when the alert is filed under the first;
+        `AlertRouter` applies the per-kind recipient controls in docs/monitor.md. `items`: what the
         alert is about (say, scratch trees); while one with the key is open, an alert that adds
         items to those it covered replaces it (and alerts again, even after a dismissal), and one
-        with the same or fewer items is the open one."""
+        with the same or fewer items is the open one.
+        """
         ts = now_ts()
         with self._tx(write=True) as conn:
+            alert: dict[str, Any] | None = None
             if dedup_key:
                 existing = conn.execute(
                     "SELECT * FROM alerts WHERE dedup_key = ? AND resolved_at IS NULL",
                     (dedup_key,),
                 ).fetchone()
                 if existing:
-                    d = self._alert_dict(existing)
-                    if items is None or set(items) <= set(d["items"] or []):
-                        d["deduplicated"] = True
-                        return d
-                    conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (ts, d["id"]))
-            cur = conn.execute(
-                "INSERT INTO alerts(topic, agent, kind, dedup_key, detail, created_at, owner, items) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (topic, agent, kind, dedup_key, flatten_one_line(detail, 500), ts, owner,
-                 json.dumps(sorted(set(items))) if items is not None else None),
+                    alert = self._alert_dict(existing)
+                    if items is None or set(items) <= set(alert["items"] or []):
+                        alert["deduplicated"] = True
+                    else:
+                        conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (ts, alert["id"]))
+                        alert = None
+            if alert is None:
+                cur = conn.execute(
+                    "INSERT INTO alerts(topic, agent, kind, dedup_key, detail, created_at, owner, items) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (topic, agent, kind, dedup_key, flatten_one_line(detail, 500), ts, owner,
+                     json.dumps(sorted(set(items))) if items is not None else None),
+                )
+                alert = self._alert_dict(
+                    conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone()
+                )
+                alert["deduplicated"] = False
+        if not alert["deduplicated"]:
+            route_teams = list(dict.fromkeys(team for team in (teams or ([topic] if topic else [])) if team))
+            AlertRouter(self, manager=fallback_manager, topic=fallback_topic).notify(
+                kind,
+                mail_detail or detail,
+                route_teams,
+                owner=owner,
+                managers=managers,
+                agent=agent,
+                priority=mail_priority,
             )
-            row = self._alert_dict(conn.execute("SELECT * FROM alerts WHERE id = ?", (cur.lastrowid,)).fetchone())
-            row["deduplicated"] = False
-            return row
+        return alert
 
     @staticmethod
     def _alert_dict(row: Any) -> dict[str, Any]:

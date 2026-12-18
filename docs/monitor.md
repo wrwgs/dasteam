@@ -44,9 +44,9 @@ The monitor also removes a leftover sub-agent after an hour without listener, jo
 ## Who gets an alert
 
 - The table above is the one statement of who gets which alert. An alert about a team's members, tasks or jobs goes to that team's managers, as they are when it fires: those who are there, else those still joined. One about a member goes to the managers of every team the member is in.
-- An alert about something a member answers for (a stalled shard's job, scratch trees it inherits) goes to that member first, or to its stand-in when it is away.
+- An alert about something a member answers for (scratch trees it inherits) goes to that member first, or to its stand-in when it is away.
 - A machine-wide alert (memory, disk, dispatcher, GitHub) goes to the managers of every active team.
-- Routine alerts are not routed to an architect as such: only `member_down` of a manager is. An architect still gets what names him: a task or job he owns, or an owner configured in `[web] as` or `queue_memory_to`. A manager cannot act on its own `listener_dead`: that alert goes, as kind `block`, to the owner (`[web] as`), and to the team's other managers; with neither, to the manager itself.
+- Routine alerts are not routed to an architect as such: only `member_down` of a manager is. An architect still gets what names him: a task he owns, or an owner configured in `[web] as` or `queue_memory_to`. A manager cannot act on its own `listener_dead`: that alert goes, as kind `block`, to the owner (`[web] as`), and to the team's other managers; with neither, to the manager itself.
 - The monitor's own `manager` (in `[monitor] topic`) gets what would reach nobody. A finished team's leftover tasks alert nobody.
 
 ## Dismissal, resolution and escalation

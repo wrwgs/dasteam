@@ -147,24 +147,11 @@ class LocalServerGuard:
             dedup_key=f"local_stopped:{self.host}:{root}",
             detail=detail,
             agent=owner["agent"] if owner else None,
+            owner=owner["agent_disp"] if owner else None,
             topic=topic,
+            mail_priority="fyi" if idle else "normal",
+            mail_detail=detail + ". Start it again when you need it, and stop it yourself when idle.",
         )
-        if owner and topic:
-            try:
-                to = self.store.route_recipients(topic=topic, agents=[owner["agent_disp"]])["to"]
-                if not to:
-                    return
-                self.store.send_message(
-                    topic=topic,
-                    sender=self.sender,
-                    to=to,
-                    kind="alert",
-                    priority="fyi" if idle else "normal",
-                    subject=detail[:160],
-                    body=detail + ". Start it again when you need it, and stop it yourself when idle.",
-                )
-            except Exception as e:
-                print(f"dasteam: could not tell {owner['agent_disp']} that {name} was stopped: {e}", file=sys.stderr, flush=True)
 
 
 def _signal_all(pids: set[int], sig: int) -> None:
