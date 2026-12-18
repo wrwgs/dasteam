@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -42,6 +43,7 @@ from ..platform.metrics import (
     named_tree_private_gib,
     process_table,
 )
+from ..store.client import RemoteStore
 from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from .graph import QueueGraph
@@ -293,6 +295,14 @@ class Dispatcher:
         # Runners this dispatcher started -> the read end of each one's exit pipe, until it is
         # found at its end (see `_rest`).
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
+        # Remote workers advertise their daemon's HTTP endpoint. Commands written through it
+        # generate the worker's SSE event; its receipt-notification events wake this dispatcher.
+        self._event_stores: dict[str, RemoteStore] = {}
+        self._worker_event_stores: dict[str, RemoteStore] = {}
+        self._event_threads: dict[str, threading.Thread] = {}
+        self._wake = threading.Event()
+        self._wake_read: int | None = None
+        self._wake_write: int | None = None
         self._live_cpu_prev: dict[tuple[str, str], tuple[float, float, dict[int, float] | None]] = {}
         self._live_cpu_ema: dict[tuple[str, str], float] = {}
         # Each local running shard's measured CPU rate (an EMA of its CPU deltas, absent until it
@@ -631,6 +641,71 @@ class Dispatcher:
             },
         )
 
+    def _wake_serve(self) -> None:
+        """Wake the dispatcher for a remote receipt, or its own shutdown."""
+        self._wake.set()
+        if self._wake_write is not None:
+            try:
+                os.write(self._wake_write, b"w")
+            except (BlockingIOError, OSError):
+                pass
+
+    def _event_store(self, url: str) -> RemoteStore:
+        client = self._event_stores.get(url)
+        if client is None:
+            config = dataclasses.replace(self.config, url=url)
+            client = self._event_stores[url] = RemoteStore(config, url)
+        return client
+
+    def _sync_worker_events(self, workers: dict[str, dict[str, Any]]) -> None:
+        """Track each online worker's event daemon and subscribe once per distinct endpoint."""
+        current: dict[str, RemoteStore] = {}
+        for wname, state in workers.items():
+            url = state.get("events_url")
+            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+                continue
+            client = self._event_store(url)
+            current[wname] = client
+            if url in self._event_threads:
+                continue
+
+            def _watch(remote: RemoteStore = client) -> None:
+                while not self._stop:
+                    try:
+                        # Connecting also reconciles durable receipts whose event preceded the
+                        # subscription; a receipt-bearing next tick is never missed on reconnect.
+                        for ev in remote.stream_events(timeout=20.0, on_connect=self._wake_serve):
+                            if self._stop:
+                                return
+                            key = ev.get("key")
+                            if (ev.get("method") == "set_queue_meta" and isinstance(key, str)
+                                    and ev.get("queue_name") in (None, self.queue_name)
+                                    and key.startswith(REMOTE_HOST_PREFIX) and key.endswith(":receipt")):
+                                self._wake_serve()
+                    except Exception:
+                        pass
+                    if not self._stop:
+                        time.sleep(2.0)
+
+            thread = threading.Thread(target=_watch, name=f"dispatcher-receipts-{len(self._event_threads)}", daemon=True)
+            self._event_threads[url] = thread
+            thread.start()
+        self._worker_event_stores = current
+
+    def _set_worker_cmd(self, wname: str, cmd: dict[str, Any]) -> None:
+        """Persist and announce a command through its worker's daemon when one is advertised."""
+        event_store = self._worker_event_stores.get(wname)
+        if event_store is not None:
+            try:
+                event_store.set_queue_meta(queue_name=self.queue_name, key=worker_cmd_key(wname), value=cmd)
+                return
+            except (StoreBusy, RuntimeError, OSError):
+                # The ordinary state write remains authoritative if event delivery is unavailable;
+                # the worker's heartbeat still reconciles it. Repeating the same value is idempotent
+                # if the daemon wrote it but its response was lost.
+                pass
+        self.store.set_queue_meta(queue_name=self.queue_name, key=worker_cmd_key(wname), value=cmd)
+
     def _reap_runners(self) -> None:
         """Forget runners that exited (reaping them), closing their exit pipes."""
         for p, exit_fd in list(self._runner_procs.items()):
@@ -640,20 +715,38 @@ class Dispatcher:
                 del self._runner_procs[p]
 
     def _rest(self, interval_s: float) -> None:
-        """Wait for the next tick: `interval_s`, or only `MIN_REST_S` once a runner this
-        dispatcher started exits, so the shards that can take a finished one's place start
-        without waiting out the interval. A runner exits right after writing its receipt; it
-        holds the only write end of its exit pipe, so the read end then reads end-of-file."""
+        """Wait for a local runner exit, a remote receipt event, or the tick fallback."""
         start = time.monotonic()
+        if self._wake_read is None:
+            read_fd, write_fd = os.pipe()
+            os.set_blocking(read_fd, False)
+            os.set_blocking(write_fd, False)
+            self._wake_read, self._wake_write = read_fd, write_fd
+            if self._wake.is_set():
+                self._wake_serve()
+        wake_read = self._wake_read
         with selectors.DefaultSelector() as sel:
+            sel.register(wake_read, selectors.EVENT_READ)
             for p, exit_fd in self._runner_procs.items():
                 if exit_fd is not None:
                     sel.register(exit_fd, selectors.EVENT_READ, p)
             ended = sel.select(max(MIN_REST_S, interval_s))
-        for key, _ in ended:  # each runner's end wakes the dispatcher once
-            os.close(key.fd)
-            self._runner_procs[key.data] = None
-        if ended:
+        local_ended = False
+        for key, _ in ended:
+            if key.data is None:
+                try:
+                    while os.read(wake_read, 4096):
+                        pass
+                except (BlockingIOError, OSError):
+                    pass
+                self._wake.clear()
+                continue
+            local_ended = True
+            exit_fd = self._runner_procs.get(key.data)
+            if exit_fd is not None:
+                os.close(exit_fd)
+                self._runner_procs[key.data] = None
+        if local_ended:
             time.sleep(max(0.0, MIN_REST_S - (time.monotonic() - start)))
 
     def _release_lock(self) -> None:
@@ -2951,10 +3044,8 @@ class Dispatcher:
                 self._hold_workload_shadow(key, attempt_n, machine, default.get("workload_model"))
                 accounts.aged_dispatches += 1
                 started_n += 1
-        busy = self._admission(
-            active_jobs, history, set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
-
         limit_acks = self._worker_limits_restored(worker_states, now)
+        self._sync_worker_events(online_workers)
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)
         all_cmd_workers = set(worker_states.keys()) | set(prev_cmds.keys()) | set(next_runs.keys()) | set(next_kills.keys()) | set(next_acks.keys())
         for wname in sorted(all_cmd_workers):
@@ -2985,7 +3076,10 @@ class Dispatcher:
                 }
                 if new_trees is not None:
                     new_cmd["tree_jobs"] = new_trees
-                self.store.set_queue_meta(self.queue_name, worker_cmd_key(wname), new_cmd)
+                self._set_worker_cmd(wname, new_cmd)
+
+        busy = self._admission(
+            active_jobs, history, set() if skip_starts else {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
 
         # Each host for the dashboard: its measured CPU (`cpu_meas`, the sum of its shards' in
         # `job_cpu_by_host`) beside the scheduler's counted cores (`cpu_used`), and whether an
@@ -3189,6 +3283,7 @@ class Dispatcher:
 
         def _on_sig(_s: int, _f: Any) -> None:
             self._stop = True
+            self._wake_serve()
 
         prev_term = signal.getsignal(signal.SIGTERM)
         prev_int = signal.getsignal(signal.SIGINT)
@@ -3216,6 +3311,8 @@ class Dispatcher:
                 self._rest(interval_s)
             return 0
         finally:
+            self._stop = True
+            self._wake_serve()
             try:
                 signal.signal(signal.SIGTERM, prev_term)
                 signal.signal(signal.SIGINT, prev_int)

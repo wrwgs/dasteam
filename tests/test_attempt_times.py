@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -25,7 +27,8 @@ from dasteam.store.db import LocalStore
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
-RUNNER_KEYS = ["exit_at", "reap_end_at", "receipt_at"]
+WORKER_START_KEYS = ["worker_received_at", "worker_launch_at"]
+RUNNER_KEYS = ["runner_start_at", "exec_at", "exit_at", "reap_end_at", "receipt_at"]
 
 
 def _metrics(*, swap_out_mib_s: float = 0.0) -> HostMetrics:
@@ -128,8 +131,51 @@ class TestRemoteAttemptTimes(_Case):
         (end,) = _events(self.disp, "end")
         self.assertEqual(end["worker"], "mac2")
         # One clock in this test; across hosts the clocks differ by their skew.
-        self.assert_ordered(end["times"], [*RUNNER_KEYS, "worker_read_at", "worker_publish_at", "dispatcher_at"])
+        self.assert_ordered(end["times"], [*WORKER_START_KEYS, *RUNNER_KEYS, "worker_read_at", "worker_publish_at", "dispatcher_at"])
         self.assertEqual({k: end["times"][k] for k in first}, first)
+
+
+class TestWorkerRunnerWake(unittest.TestCase):
+    def test_runner_exit_wakes_a_long_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            worker = QueueWorker(store, cfg, name="mac2", queue_name="default", accepts={"task"},
+                                 qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                                 containment=PosixPgidBackend(), work_home=Path(td) / "w")
+            read_fd, write_fd = os.pipe()
+            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.1)"],
+                                    pass_fds=(write_fd,), close_fds=True)
+            os.close(write_fd)
+            worker._runner_procs[proc] = read_fd
+            try:
+                start = time.monotonic()
+                worker._rest(30.0)
+                self.assertLess(time.monotonic() - start, 1.0)
+                self.assertIsNone(worker._runner_procs[proc])
+            finally:
+                proc.wait(timeout=10.0)
+                fd = worker._runner_procs.get(proc)
+                if fd is not None:
+                    os.close(fd)
+                store.close()
+
+    def test_command_event_wakes_a_long_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            worker = QueueWorker(store, cfg, name="mac2", queue_name="default", accepts={"task"},
+                                 qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                                 containment=PosixPgidBackend(), work_home=Path(td) / "w")
+            timer = threading.Timer(0.1, worker._wake_serve)
+            timer.start()
+            try:
+                start = time.monotonic()
+                worker._rest(30.0)
+                self.assertLess(time.monotonic() - start, 1.0)
+            finally:
+                timer.join(timeout=2.0)
+                store.close()
 
 
 if __name__ == "__main__":
