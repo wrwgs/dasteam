@@ -79,6 +79,9 @@ from .worker import WORKER_STALE_S, worker_cmd_key
 LOCAL_WORKER_NAME = LOCAL_HOST
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
+# The `host_waits` event is logged when it differs from the last one logged, at most once per this
+# many ticks (docs/queue.md, "Why a host takes no work").
+HOST_WAITS_EVERY_TICKS = 6
 REMOTE_HOST_PREFIX = "worker:"
 
 
@@ -314,6 +317,9 @@ class Dispatcher:
         self._reclaim_admission_streak = 0
         self._last_thrash_evict_t: float = 0.0
         self._thrash_streak = 0
+        # The last `host_waits` logged, and the ticks since.
+        self._host_waits_logged: dict[str, Any] | None = None
+        self._host_waits_ticks = HOST_WAITS_EVERY_TICKS
         self._stop = False
         self._protected_prev: tuple[float, float] | None = None  # (time, protected_cpu_s)
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
@@ -3095,6 +3101,7 @@ class Dispatcher:
         delivered = self._delivered.trailing(now)
         tick_ev["delivered"] = delivered
         self.events.event("tick", now, **tick_ev)
+        self._log_host_waits(now, plan_res.host_waits, local_name)
 
         # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
         # can be attributed afterwards; a shard that starts ends its wait with the `start` event.
@@ -3151,6 +3158,17 @@ class Dispatcher:
             del self._idle_since[k]
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
         return tick_summary
+
+    def _log_host_waits(self, now: float, host_waits: dict[str, Any], local_name: str) -> None:
+        """Log the plan's `host_waits` (the local host under its name) when it differs from the
+        last one logged and at least `HOST_WAITS_EVERY_TICKS` ticks have passed since."""
+        self._host_waits_ticks += 1
+        got = {**host_waits, "hosts": {local_name if h == LOCAL_WORKER_NAME else h: e
+                                       for h, e in (host_waits.get("hosts") or {}).items()}}
+        if got != self._host_waits_logged and self._host_waits_ticks >= HOST_WAITS_EVERY_TICKS:
+            self.events.event("host_waits", now, **got)
+            self._host_waits_logged = got
+            self._host_waits_ticks = 0
 
     def serve(self, *, interval_s: float = 5.0, once: bool = False, drain: bool = False, take_over: bool = False) -> int:
         self._acquire_lock()

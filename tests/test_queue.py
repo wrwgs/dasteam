@@ -1207,8 +1207,9 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             # Each change of a shard's wait reason is logged once.
             waits = [(e["job"], e["shard"], e["old"], e["new"]) for e in evs if e["ev"] == "wait"]
             self.assertEqual(waits, [("job-slab", "s", None, "mem")])
-            # The job is bound to a host only when a shard of it starts: not while it waits.
-            self.assertEqual([e["ev"] for e in evs], ["tick", "wait", "tick"])
+            # The job is bound to a host only when a shard of it starts: not while it waits. Why the
+            # host took none is logged at the first tick, not again while it is unchanged.
+            self.assertEqual([e["ev"] for e in evs], ["tick", "host_waits", "wait", "tick"])
 
     def test_memory_kill_floor_does_not_count_reclaimable_slab(self) -> None:
         # A running shard; then 48 GiB "available" of which 46 GiB is reclaimable slab: headroom
