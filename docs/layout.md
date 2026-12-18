@@ -18,7 +18,7 @@ A card is a section of the page with a header, a body and a size. Its width is i
 | File | 480 px | 240 px | the file viewer |
 
 - **Sizing.** A column's width is dragged at its right edge, a card's height at its bottom edge. Neither goes below the minimum.
-- **Natural height.** A card the user has not sized takes its content's height, up to the window's height (a terminal card: 420 px). Once dragged, its height is fixed and saved.
+- **Natural height.** A card the user has not sized takes its content's height, up to the window's height (a terminal card: 420 px). The minimums in the table are the lower bound of dragging a card's bottom edge, or the content's own height when that is less: a short list is never held open with empty space below it. Once dragged, its height is fixed and saved.
 - **Scrolling inside.** A card whose content is larger than the card scrolls inside, vertically and, for wide content (the queue's job table), horizontally. Its header stays in place.
 - **Scrolling the page.** The page scrolls when the columns' widths together exceed the window, or a column's cards together exceed its height. The scrollbars appear only then.
 - **Full lists.** Messages, Tasks and Alerts show every entry the filters leave; the list scrolls in its card.
