@@ -478,7 +478,7 @@ let scheme = "light";
 // A palette variable holds `light-dark(day, night)`: read as a custom property it is that text, and
 // only an element that uses it as a colour gets the colour in force (as `rgb(r, g, b)`).
 const vars = { light: { "--bg": "#f6f7f9", "--panel": "#ffffff", "--text": "#1d2330", "--accent": "#3563e9", "--term": "#ffffff" },
-               dark: { "--bg": "#0f1218", "--panel": "#171b23", "--text": "#e3e7ef", "--accent": "#7aa2ff", "--term": "#0b0e13" } };
+               dark: { "--bg": "#0f1218", "--panel": "#171b23", "--text": "#e3e7ef", "--accent": "#7aa2ff", "--term": "#11141b" } };
 const rgb = hex => "rgb(" + [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(", ") + ")";
 const metas = [{ content: "" }, { content: "" }];
 const document = { documentElement: { dataset: { theme: "light", palette: "default" } },
