@@ -37,6 +37,7 @@ The tool refuses the entries marked ✗.
 |---|---|---|
 | Waiting for a queue job | Nothing: the result is mailed to you. To block on one job, one `queue wait <id>` (Claude Code: in the background) | `queue show`/`list` on a running job, `sleep`, a loop, a timed wait, a polling Monitor |
 | Waiting for a PR or a workflow run | `msg pr watch <PR URL>`, `msg run watch <run URL>`: you are mailed | `gh pr checks`, `gh run watch`, `gh run view` in a loop |
+| Writing a shell call | One purpose per call; a longer sequence goes in a script file (`cat > file <<'EOF'`, then run it); compute a value in one call and paste it into the next | `rm`, a heredoc and `queue submit` chained with `&&` in one call, nested `$(...)`, `||` inside a substitution: the harness cannot be sure it reads the command as the shell will, and stops for the owner's confirmation even in bypass mode |
 | Listener armed and nothing new | Continue your work, or end your turn | `msg check` again; refreshing a true "waiting on X" status with a timer |
 | You accept a request | `msg ack <msg-id> "plan"` (wakes no one) | A mail saying "received", "thanks", "noted" ✗ |
 | You ask someone for work | `msg send --kind request --to <Name> --new-task "<title>"`, or `--task <id>` | A request without a task ✗ |
