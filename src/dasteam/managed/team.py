@@ -288,17 +288,25 @@ class Managed:
         hook let happen (a listener armed since then belongs to a turn in progress, the one that
         armed it, or a CLI that cannot end it: nothing recorded tells the two apart), or its CLI
         stopped on a failure it does not recover from by itself, a usage limit (`session_outage`,
-        read from its transcript now): its last turn ended there, without its Stop hook. Also its
-        session as read now."""
+        read from its transcript now): its last turn ended there, without its Stop hook. Or its
+        CLI process, recorded on this host, is gone: a process that does not exist runs no turn,
+        however it ended (by hand, a crash). Also its session as read now."""
         sess = self.store.get_session(agent=agent)
         if sess is None:
             return False, sess
+        if self._cli_gone(sess):
+            return True, sess
         if sess.get("turn_end_at") is not None:
             ended = float(sess["turn_end_at"])
             if any(float(l.get("started_at") or 0.0) <= ended for l in self.store.active_listeners(agent=agent)):
                 return True, sess
         transcript = sess.get("transcript_path")
         return bool(transcript and session_outage(str(sess.get("cli") or ""), str(transcript))), sess
+
+    def _cli_gone(self, sess: dict[str, Any]) -> bool:
+        """Whether `sess` recorded its CLI process on this host and that process no longer exists."""
+        pid = int(sess.get("cli_pid") or 0)
+        return pid > 1 and sess.get("host") == socket.gethostname() and not pid_alive(pid)
 
     def _move(self, team: dict[str, Any], member: dict[str, Any], running: dict[str, Any], *, wait_s: float,
               say: Any) -> None:
@@ -321,11 +329,26 @@ class Managed:
                                  f"its status: {sess.get('status') or '(none)'}")
             time.sleep(self.poll_s)
         pid = int(sess.get("cli_pid") or running["cli_pid"])
-        say(f"{name}: ending its running CLI (pid {pid})")
-        if not self._end_process(pid, adapter(member["cli"]).exit_signal, lambda: not pid_alive(pid)):
-            raise UsageError(f"{name}'s running CLI (pid {pid}) did not exit after SIGTERM")
+        if self._cli_gone(sess):
+            say(f"{name}: its CLI (pid {pid}) is gone already")
+        else:
+            say(f"{name}: ending its running CLI (pid {pid})")
+            if not self._end_process(pid, adapter(member["cli"]).exit_signal, lambda: not pid_alive(pid)):
+                raise UsageError(f"{name}'s running CLI (pid {pid}) did not exit after SIGTERM")
+        self._wait_pane_ended(name)
         self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False))
         say(f"{name}: started in its session, resuming its conversation")
+
+    def _wait_pane_ended(self, name: str) -> None:
+        """Until the process of session `name`'s pane (the note `_move` made it show) has ended, as
+        `respawn` needs; its end is not ordered before that of the CLI that was running, so
+        when that was gone before the move began, nothing else has waited for it."""
+        deadline = time.monotonic() + self.grace_s
+        while time.monotonic() < deadline:
+            pane = self.tmux.panes().get(name)
+            if pane is None or pane.dead:
+                return
+            time.sleep(0.05)
 
     def _end_process(self, pid: int, first: int, ended: Any) -> bool:
         """Send `first`, then `SIGTERM` after the grace period, until `ended()`; whether it did."""

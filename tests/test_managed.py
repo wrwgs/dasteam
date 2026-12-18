@@ -513,6 +513,27 @@ class TestLifecycle(unittest.TestCase):
         self.assertFalse(pid_alive(proc))
         self.assertEqual(self.next_argv(), ["--resume", "RUN-1", RESUME_PROMPT])
 
+    def test_moving_a_member_whose_cli_is_gone_resumes_it(self) -> None:
+        # The CLI ended by hand or crashed: no turn runs, so none can be cut off, and there is
+        # no process to end. No listener, no turn end: only the recorded process is known.
+        proc = self.running_member()
+        os.kill(proc, signal.SIGKILL)
+        deadline = time.monotonic() + 5.0
+        while pid_alive(proc) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertFalse(pid_alive(proc))
+        said: list[str] = []
+        m = self.add(wait_s=5.0, say=said.append)
+        self.assertTrue(m["moved"])
+        self.assertEqual(self.next_argv(), ["--resume", "RUN-1", RESUME_PROMPT])
+        self.assertIn("is gone already", " ".join(said))
+        self.assertNotIn("ending its running CLI", " ".join(said))
+
+    def test_a_live_cli_without_a_turn_end_is_not_between_turns(self) -> None:
+        proc = self.running_member()
+        self.assertEqual(self.mg.between_turns("Hermes")[0], False)
+        self.assertTrue(pid_alive(proc))
+
     def test_moving_a_member_stopped_on_a_usage_limit(self) -> None:
         proc = self.running_member(by_turn=False)
         transcript = self.h.out / "RUN-1.jsonl"
