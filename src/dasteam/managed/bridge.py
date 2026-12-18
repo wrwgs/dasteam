@@ -25,6 +25,7 @@ import termios
 import threading
 import pty
 import urllib.parse
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -58,15 +59,34 @@ def lock_name(host: str) -> str:
     return f"managed-{host}.lock"
 
 
-def parse_listen(spec: str) -> tuple[str, int]:
+def parse_listen(spec: str, source: str = "[managed] listen") -> tuple[str, int]:
+    """The address and port `spec` names; `source` is where it was given, for the error."""
     m = re.fullmatch(r"(?:\[([^\]]+)\]|([^:]*)):(\d+)|(\d+)", spec.strip())
     if not m:
-        raise UsageError(f"[managed] listen takes PORT or HOST:PORT, not {spec!r}")
+        raise UsageError(f"{source} takes PORT or HOST:PORT, not {spec!r}")
     host = m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else "127.0.0.1")
     if host in WILDCARD_HOSTS:
-        raise UsageError("the bridge listens on localhost or one address (the host's tailnet address), "
-                         "never on all interfaces")
+        raise UsageError(f"{source}: the bridge listens on localhost or one address (the host's tailnet "
+                         "address), never on all interfaces")
     return host, int(m.group(3) or m.group(4))
+
+
+def configured_listen(managed: Mapping[str, Any], host: str) -> str:
+    """Where the bridge of `host` (its managed host key) listens: `[managed.hosts.<host>] listen`,
+    else `[managed] listen`, else DEFAULT_LISTEN. The address taken is checked here, so a bad one
+    is a config error naming its table; entries of other hosts are not read."""
+    hosts = managed.get("hosts", {})
+    if not isinstance(hosts, Mapping):
+        raise UsageError("[managed.hosts] must be a table of host tables")
+    entry = hosts.get(host, {})
+    if not isinstance(entry, Mapping):
+        raise UsageError(f"[managed.hosts.{host}] must be a table")
+    for source, value in ((f"[managed.hosts.{host}] listen", entry.get("listen")),
+                          ("[managed] listen", managed.get("listen"))):
+        if value is not None and str(value) != "":
+            parse_listen(str(value), source)
+            return str(value)
+    return DEFAULT_LISTEN
 
 
 def set_size(fd: int, cols: int, rows: int) -> None:
@@ -409,4 +429,4 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str) -> int:
     return 0
 
 
-__all__ = ["Bridge", "DEFAULT_LISTEN", "lock_name", "make_server", "serve_bridge"]
+__all__ = ["Bridge", "DEFAULT_LISTEN", "configured_listen", "lock_name", "make_server", "serve_bridge"]

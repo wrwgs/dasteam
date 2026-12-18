@@ -124,7 +124,22 @@ startup starts it whenever the configured store registers a managed team on this
 Use `dasteam_ctrl up managed` to start just the bridge or set `enabled = false` under
 `[managed]` to leave it out. Each host's bridge has its own service lock.
 
-- **Listens** on `[managed] listen` (default `127.0.0.1:8767`; on a tailnet, the host's tailnet address) and records the address as `bridge_url`.
+Configuration (`config.toml`):
+
+```toml
+[managed]
+enabled = true                  # false: dasteam_ctrl leaves the bridge out
+listen = "100.64.0.1:8767"      # every host's bridge, unless its host has an entry
+
+[managed.hosts.box2]            # <host>: the host key, $DASTEAM_HOST_NAME, else the host name
+listen = "100.64.0.2:8767"      # only the bridge of box2
+```
+
+Containers that share a config each need their own address: give each its `[managed.hosts.<host>]`
+entry. A bridge reads only its own host's entry; an entry it cannot parse, or one on all
+interfaces, stops it with a configuration error, as `[managed] listen` does.
+
+- **Listens** on its host's `[managed.hosts.<host>] listen`, else `[managed] listen`, else `127.0.0.1:8767` (on a tailnet, the host's tailnet address), and records the address as `bridge_url`. `--listen` overrides all three.
 - **Controls.** `POST /control/<NAME>` with `start`, `stop` or `restart` (each with an optional `fresh`), and `POST /add` with the fields of `dasteam managed add`, run the same code as the `dasteam managed` commands of those names. The bridge only respawns panes in the existing server; it never starts the server (see [The tmux server](#the-tmux-server)).
 - **Files.** `GET /file/<NAME>?path=...` returns a text file a member's terminal names, read-only: an absolute path, one from `~`, or one relative to the member's working directory. It returns at most the first MiB, refuses directories and binary files, and reads nothing the member's own shell could not, so no further root confines it.
 - **Directories.** `GET /list/<NAME>?path=...` returns a directory's entries for the file explorer (directories first, a file's size, at most 5000), the member's working directory when `path` is empty; paths resolve as for files.

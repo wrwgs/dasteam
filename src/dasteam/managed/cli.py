@@ -14,7 +14,7 @@ from ..adapters.launch import PROXIES
 from ..config import DasteamConfig
 from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts
 from ..platform import singleton
-from .bridge import DEFAULT_LISTEN, serve_bridge
+from .bridge import DEFAULT_LISTEN, configured_listen, serve_bridge
 from .bridge import lock_name as bridge_lock_name
 from .team import DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed
 from .tmux import TmuxError
@@ -69,7 +69,7 @@ def add_parser(sub: Any) -> None:
     pd = ms.add_parser("destroy", help="unbind this host's team and stop its tmux server")
     pd.add_argument("--force", action="store_true", help="also while sessions run")
     psv = ms.add_parser("serve", help="the terminal bridge of this host's team (run by dasteam_ctrl)")
-    psv.add_argument("--listen", metavar="[HOST:]PORT", help=f"default: [managed] listen, else {DEFAULT_LISTEN}")
+    psv.add_argument("--listen", metavar="[HOST:]PORT", help=f"default: [managed.hosts.<host>] listen, then [managed] listen, else {DEFAULT_LISTEN}")
     prun = ms.add_parser("run", help="(in a member's session) start its CLI")
     prun.add_argument("name")
     prun.add_argument("--team", required=True)
@@ -112,13 +112,14 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
         if cmd == "run":
             return mg.run(args.team, args.name, fresh=args.fresh)
         if cmd == "serve":
+            listen = args.listen or configured_listen(config.managed, mg.host)
             try:  # one bridge per host
                 lock = singleton.acquire(config.home / bridge_lock_name(mg.host))  # held until exit
             except singleton.AlreadyRunning as e:
                 print(f"dasteam managed serve: {e}", file=sys.stderr)
                 return 1
             try:
-                return serve_bridge(store, config, args.listen or str(config.managed.get("listen") or DEFAULT_LISTEN))
+                return serve_bridge(store, config, listen)
             finally:
                 singleton.release(lock)
         if cmd == "create":
