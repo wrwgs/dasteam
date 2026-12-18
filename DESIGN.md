@@ -172,6 +172,8 @@ Details: [docs/queue.md](docs/queue.md), [docs/prediction.md](docs/prediction.md
 
 **5.16 Network workspaces: mirrors and host trees.** A remote worker reading the workspace over NFS pays a round trip per file open. `dasteam mirror` gives a tool a validated local mirror of the directories in its search paths, once per job and host; a worker with host trees runs a job with builds whole in a local per-job copy of the workspace. Both store each content once and publish snapshots as hard-link trees that never change.
 
+**5.17 A job is a commit.** With a git server (`git_root`), submit turns the workspace, dirty or not, into a commit through a temporary index, never writing the submitter's repository, and pushes it to a bare repository per project on the dispatcher's host under `refs/queue/<job>`. A worker with a git URL runs such a job in a checkout of that commit, leased from a pool per project and reused from job to job, so ignored build outputs stay and builds are incremental; only the job's own repository is replaced, paths outside it are reached as before. A large untracked file refuses the submit rather than slowing it.
+
 ---
 
 ## 6. Decisions: monitor, GitHub and dashboard

@@ -8,6 +8,7 @@ How dasteam runs across containers and hosts: where the state lives, how a secon
 - [Shared installs](#shared-installs)
 - [Remote workers](#remote-workers)
 - [Host trees](#host-trees)
+- [Git server and checkouts](#git-server-and-checkouts)
 - [Local mirrors of network directories](#local-mirrors-of-network-directories)
 - [Lake cache pruning](#lake-cache-pruning)
 - [Platform metrics](#platform-metrics)
@@ -78,6 +79,20 @@ A worker started with `--persistent-trees N`, else whose queue config sets `pers
 - The first shard refreshes the generation from the workspace: only changed files are written (copies, with the sync time as their mtime), entries the workspace no longer has are removed, and `.lake` and `target` are kept. Later shards of the job reuse it as for an ordinary tree.
 - When the job ends, its generation goes back to `ready` where an ordinary tree would be removed, across worker restarts alike. A refresh that failed evicts it; an interrupted one is redone by the next lease.
 - The pool is `DIR/.generations.json`, the trees are under `DIR/.generations/`. `queue workers` shows ready/all/limit and the measured size of the ready ones.
+
+## Git server and checkouts
+
+With `[queues.<q>] git_root` set, a job is a commit: submit turns the Git checkout holding the job's workspace into one commit on the queue's git server, and a worker started with `--git-url` runs the job there in a checkout of that commit instead of a host tree. The dispatcher's host still runs from the submitter's tree, and a job without builds still runs in the shared workspace on a remote host.
+
+- **The git server** is one bare repository per project under `git_root` on the dispatcher's host. A project is named by the smallest root commit of its history, so every clone and worktree of one repository shares one object store and a submit sends only the objects the server lacks.
+- **Submit records the tree as it is**: tracked changes, untracked files and deletions, with the checkout's own ignore rules (ignored files such as build outputs are not inputs). The commit is made through a temporary index and a temporary object directory, with the checkout's objects as alternates, so the submitter's index, `HEAD`, branch and object store are never written. The temporary index is a copy of the submitter's that keeps its mtime, so git's stat cache spares hashing unchanged files and its check of racily clean entries still sees an edit that kept a file's size and time. The commit's parent is `HEAD`.
+- **Refs.** The commit is pushed to `refs/queue/incoming/<time>-<nonce>` before the job is inserted, so no job names a commit the server lacks, and moved to `refs/queue/<job>` once the store has assigned the id. Every hour the dispatcher deletes the refs of jobs no longer queued or running and incoming refs older than a day; git's garbage collection takes the objects.
+- **Size limit.** An untracked file larger than `submit_untracked_max_mib` (default 50) refuses the submit, naming the file, its size and the limit: add it to `.gitignore` or commit it.
+- **No commit.** A workspace outside a Git checkout, a `HEAD` without a commit, unmerged index entries, a gitlink in the tree (a submodule or an embedded repository, whose content would not be in the commit) or a failure of git or the server leave the job without a commit; submit says why on stderr and the job runs as before.
+- **Checkouts.** Under `--host-trees DIR/.checkouts/` the worker keeps per project a bare mirror fetched from `<git-url>/<project>.git` and a pool of worktrees of it (table `DIR/.checkouts.json`). The job's first shard on the host fetches the commit (only the objects the mirror lacks) and leases the ready checkout of the project with the fewest files differing from it (ties: the most recently used), else adds one; it is switched with `checkout --force` and cleaned with `clean -ffd`, which removes the last job's tracked and untracked writes and keeps ignored files, so `.lake` and `target` stay and the next build is incremental. Later shards of the job reuse it; the checkout root takes the place of the submitter's repository root in the shard's working directory, environment and command, and `QUEUE_SOURCE_TREE` is the commit's tree. Paths outside the repository (toolchains, artifacts, a paired aptos-core through `APTOS_CORE_ROOT`) are read and written where a host-tree run reaches them.
+- **Pool size.** As many checkouts of a project are leased as jobs of it run on the host at once. When a job ends its checkout goes back to ready; ready ones over `--checkout-limit` (else the queue's `checkout_limit`, default 4) go, least recently used first, and so does one whose preparation never finished.
+- **Failures.** A checkout that cannot be fetched or prepared exits 69, as an unusable host tree does: the job runs no more shards in a tree on that worker and its builds run home.
+- **What a checkout loses**: git keeps the executable bit and symbolic links, not other modes, owners, empty directories or extended attributes.
 
 ## Local mirrors of network directories
 
