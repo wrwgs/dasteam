@@ -29,6 +29,7 @@ from dasteam.queue.shadow import ShadowRecorder
 from dasteam.queue.scheduler import (
     Accounts,
     History,
+    PlanResult,
     RunningShardView,
     WorkerView,
     extract_error_lines,
@@ -392,7 +393,37 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt", "mac2")])
         self.assertEqual(res.blocked_reasons[("jb", "b1")], "reclaim")
 
-        # Aged high-prio build waiting for local RAM must not block a task shard on remote mac2
+        # Aged high-prio build waiting for local RAM must not block a task shard on remote mac2. The
+        # task (5 GiB) does not fit beside j_old in the 4 GiB room here, nor beside the build once
+        # j_old ends (150 s), so it cannot backfill here before the build: it runs on mac2.
+        res2 = self._plan_aged_hold(task_mem_gib=5.0)
+        self.assertEqual(res2.aged_hold_for, ("jb_aged", "b_aged"))
+        self.assertEqual([(c.job_id, c.worker) for c in res2.starts], [("jt2", "mac2")])
+
+    def test_a_task_that_ends_before_the_aged_builds_start_backfills_locally(self) -> None:
+        # The aged build is predicted to start here when j_old ends (150 s) and holds this host
+        # only from then: the task (2 GiB, 60 s) fits here before it and ends by then, as soon as
+        # on mac2 (a tie goes to this host), and backfills beside the hold.
+        res = self._plan_aged_hold(task_mem_gib=2.0)
+        self.assertEqual(res.aged_hold_for, ("jb_aged", "b_aged"))
+        self.assertEqual(res.shadow_s, 150.0)
+        self.assertEqual(res.placements["jt2"]["finish_s"], {LOCAL_WORKER_NAME: 60.0, "mac2": 60.0})
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt2", LOCAL_WORKER_NAME)])
+
+    def _plan_aged_hold(self, *, task_mem_gib: float) -> PlanResult:
+        """The dispatcher host runs j_old (8 GiB, 4 cores, ending in 150 s) with 4 GiB of room
+        beside it; a high-prio build (10 GiB, here only) has aged into a hold waiting for that
+        room; a low-prio task (2 cores, 60 s, `task_mem_gib`) is new; mac2 is empty."""
+        cfg = QueueConfig(aging_s=100.0, max_starts_per_tick=4)
+        remote_ok = WorkerView(
+            name="mac2",
+            accepts=frozenset({"task"}),
+            allow_exclusive=False,
+            is_local=False,
+            cpu_budget=16.0,
+            cpu_used=0.0,
+            avail_room_gib=20.0,
+        )
         local_busy = RunningShardView(
             job_id="j_old", shard_id="o1", who="bob", team="default", prio="medium",
             writes=[], pools={}, bound_gib=8.0, mem_gib=8.0, counted_cores=4.0,
@@ -408,12 +439,12 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             avail_room_gib=4.0,
             running=[local_busy],
         )
-        jobs2 = [
+        jobs = [
             self._make_job("jb_aged", "b_aged", kind="build", cores=2, mem_gib=10.0, prio="high", ready_at=10.0),
-            self._make_job("jt2", "t2", kind="task", cores=2, mem_gib=2.0, prio="low", ready_at=200.0),
+            self._make_job("jt2", "t2", kind="task", cores=2, mem_gib=task_mem_gib, prio="low", ready_at=200.0),
         ]
-        res2 = plan(
-            jobs=jobs2,
+        return plan(
+            jobs=jobs,
             running=[local_busy],
             cores_effective=16.0,
             outside_busy_cores=0.0,
@@ -424,8 +455,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             now=250.0,
             workers=[local_tight, remote_ok],
         )
-        self.assertEqual(res2.aged_hold_for, ("jb_aged", "b_aged"))
-        self.assertEqual([(c.job_id, c.worker) for c in res2.starts], [("jt2", "mac2")])
 
 
 class TestWorkerMemoryPressure(unittest.TestCase):
