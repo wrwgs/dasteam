@@ -13,10 +13,12 @@ from __future__ import annotations
 import os
 import signal
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any
 
 from ..platform.process import cli_process, cmdline
 from .base import SUPPORTED_CLIS
+from .codex import default_codex_socket
 
 # The LLM gateways the launcher of `claude`, `codex` and `agy` (dev-config's `agent-dispatch`)
 # takes as `--proxy=<gateway>`, its first argument only.
@@ -59,6 +61,11 @@ class CliAdapter:
         `0` when none), else a placeholder for what they have."""
         declared = "" if architect else f" --free {free or '<your free slots>'}"
         return self.listener.format(name=name, team=team, manager=" --manager" if manager else "", free=declared)
+    # The options that connect a client to that server (`codex --remote unix://SOCKET`). Without
+    # them a client given a model or an effort starts a server of its own, and its thread is then
+    # not on the shared server's control socket, where hooks, watchers and recovery reach it.
+    # Not for a gateway session (`--proxy`): its launcher runs it without the shared server.
+    connect: Callable[[], list[str]] | None = None
 
     def is_shared_server(self, pid: int) -> bool:
         """THE predicate of a process shared by sessions: whether `pid` runs this CLI's executable
@@ -80,7 +87,8 @@ class CliAdapter:
         """The CLI's command line, with the first prompt for the resumed or fresh conversation, and
         `proxy` (a gateway of `PROXIES`) as the launcher's first argument."""
         head = [self.executable, *self.proxy_argv(proxy)]
-        opts = [*([self.model_flag, model] if model else []), *args]
+        connect = self.connect() if self.connect and proxy is None else []
+        opts = [*connect, *([self.model_flag, model] if model else []), *args]
         first_input = [*self.prompt_flag, prompt] if prompt else []
         if resume_id:
             if self.resume_id_last:
@@ -114,7 +122,8 @@ ADAPTERS: dict[str, CliAdapter] = {
     "codex": CliAdapter("codex", "codex", "--model", ("resume",), resume_id_last=True,
                         resume_fields=("thread_id", "session_id"), shared_server="app-server",
                         listener="background `dasteam watch --cli codex --as {name} --topic {team}{manager}`; "
-                                 "when it wakes you, run `msg check --status \"...\"{free}`"),
+                                 "when it wakes you, run `msg check --status \"...\"{free}`",
+                        connect=lambda: ["--remote", f"unix://{default_codex_socket()}"]),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.
     "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",)),
     # Grok Build runs its hooks and tool commands in its agent host, a `node` process it starts
