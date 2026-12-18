@@ -1568,6 +1568,9 @@ class PlanResult:
     # The jobs bound this tick (a shard of theirs starts in it): job id -> {"host", "wait_s" and
     # "run_s" (its predicted wait for room and duration there), "finish_s" (each eligible host's)}.
     placements: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # For the log only (no decision reads it): per host, the ready shards it could take, and why
+    # each of the others did not start there (`_host_waits_summary`).
+    host_waits: dict[str, Any] = field(default_factory=dict)
 
 
 def _pool_conflict(
@@ -1848,29 +1851,34 @@ class _WorkerState:
         return LOCAL_HOST if self.is_local else str(self.name)
 
     def eligible(self, cand: CandidateShard) -> bool:
+        return self.ineligible_reason(cand, cand.job_host) is None
+
+    def ineligible_reason(self, cand: CandidateShard, job_host: str | None) -> str | None:
+        """Why `cand`, its job bound to `job_host` (None: not bound), may not start here whatever
+        the load, None when it may (the reasons `PlanResult.host_waits` counts)."""
         # Even a bound job cannot start a host-tree shard on an old worker
         # that cannot enforce the file limit.
         if cand.in_tree and not self.is_local and not self.host_trees:
-            return False
+            return "no-host-trees"
         if not cand.requires <= self.capabilities:  # one set inclusion
-            return False
+            return "needs:" + ",".join(sorted(cand.requires - self.capabilities))
         if (cand.spec.get("pools") or {}).get("exclusive", 0) > 0 and not self.allow_exclusive:
-            return False
-        if cand.job_host is not None:
-            return self.host == cand.job_host  # all of a job's shards run on its host
-        return self.may_host(cand)
+            return "no-exclusive"
+        if job_host is not None:
+            return None if self.host == job_host else "bound-to-other-host"  # all of a job's shards run on its host
+        return self.placement_reason(cand)
 
-    def may_host(self, cand: CandidateShard) -> bool:
-        """Whether `cand`'s job, not placed yet, may be placed here: the local host takes any job;
-        a remote worker takes one with builds only into its host trees, one that names no build only
-        if it accepts its shards' kind (they run in the shared workspace)."""
+    def placement_reason(self, cand: CandidateShard) -> str | None:
+        """Why `cand`'s job, not placed yet, may not be placed here, None when it may: the local
+        host takes any job; a remote worker takes one with builds only into its host trees, one that
+        names no build only if it accepts its shards' kind (they run in the shared workspace)."""
         if self.is_local or self.accepts_any:
-            return True
+            return None
         if cand.home_only:
-            return False
+            return "home-only"
         if cand.in_tree:
-            return self.host_trees
-        return str(cand.spec.get("kind") or "task") in self.accepts
+            return None if self.host_trees else "no-host-trees"
+        return None if str(cand.spec.get("kind") or "task") in self.accepts else "kind-not-accepted"
 
 
 def _exclusive_units(running: list[RunningShardView]) -> int:
@@ -2291,7 +2299,11 @@ def plan(
                 )
             )
 
+    ready_cands = list(candidates)
+    # Each candidate's reason per host from its last admission check (`_pick_worker`), for the log.
+    host_why: dict[tuple[str, str], dict[str, str]] = {}
     if not candidates:
+        res.host_waits = _host_waits_summary(ready_cands, worker_states, res, {}, host_why, lambda w, c: True)
         return res
     if estimate is not None:
         for c in candidates:
@@ -2525,6 +2537,7 @@ def plan(
         held_shadow: float = 0.0,
     ) -> tuple[_WorkerState | None, str | None]:
         """Choose the best usable worker that can admit `cand`, or return `(None, block_why)`."""
+        noted = host_why[(cand.job_id, cand.shard_id)] = {}  # this check's reasons per host
         cand_pools = cand.spec.get("pools") or {}
         pool_why = _pool_conflict(cand_pools, running_pools, cfg)
         if pool_why:
@@ -2532,7 +2545,7 @@ def plan(
         # Per-host exclusive conflicts rank with the pools: before writes, and before each host's
         # backpressure, pacing and holds.
         elig = [w for w in worker_states if _usable(w, cand)]
-        host_why = [
+        excl_whys = [
             _pool_conflict(
                 cand_pools,
                 running_pools,
@@ -2542,8 +2555,8 @@ def plan(
             )
             for w in elig
         ]
-        if elig and all(host_why):
-            return None, host_why[0]
+        if elig and all(excl_whys):
+            return None, excl_whys[0]
         if cand.spec.get("writes"):
             for ws in active_writes:
                 if write_sets_overlap(cand.spec["writes"], ws):
@@ -2553,15 +2566,20 @@ def plan(
 
         admitting: list[_WorkerState] = []
         reasons: list[str] = []
-        for w, excl_why in zip(elig, host_why):
+
+        def refuse(w: _WorkerState, why: str) -> None:
+            reasons.append(why)
+            noted[w.host] = why
+
+        for w, excl_why in zip(elig, excl_whys):
             if excl_why:
-                reasons.append(excl_why)
+                refuse(w, excl_why)
                 continue
             if w.backpressure is not None:
-                reasons.append(w.backpressure)
+                refuse(w, w.backpressure)
                 continue
             if w.max_starts > 0 and w.starts >= w.max_starts:
-                reasons.append("pace")
+                refuse(w, "pace")
                 continue
             # Priority-scoped EASY backfill check only applies on workers also eligible for `held_cand`.
             if (
@@ -2588,7 +2606,7 @@ def plan(
                         held_cand, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
                 )
             ):
-                reasons.append("aged-hold")
+                refuse(w, "aged-hold")
                 continue
             why = _check_admission(
                 cand,
@@ -2609,7 +2627,7 @@ def plan(
             if why is None:
                 admitting.append(w)
             else:
-                reasons.append(why)
+                refuse(w, why)
 
         if admitting:
             best = max(admitting, key=lambda w: _worker_headroom_score(w, cand, cfg))
@@ -2712,6 +2730,7 @@ def plan(
         for c in remaining:
             if _at_job_cap(running_jobs, cfg) and c.job_id not in running_jobs:
                 res.blocked_reasons[(c.job_id, c.shard_id)] = "jobcap"
+                host_why.pop((c.job_id, c.shard_id), None)
                 continue
             # Global writes conflict with an aged hold blocks same-or-lower priority across all workers.
             if (
@@ -2722,6 +2741,7 @@ def plan(
                 held_writes = held.spec.get("writes") or []
                 if held_writes and write_sets_overlap(c.spec.get("writes") or [], held_writes):
                     res.blocked_reasons[(c.job_id, c.shard_id)] = "aged-hold-writes"
+                    host_why.pop((c.job_id, c.shard_id), None)
                     continue
             chosen, why = _pick_worker(c, held_cand=held, held_shadow=shadow_time)
             if chosen is not None:
@@ -2741,7 +2761,76 @@ def plan(
     for c in res.starts:
         if c.job_id in targets:
             res.placements.setdefault(c.job_id, targets[c.job_id])
+    res.host_waits = _host_waits_summary(ready_cands, worker_states, res, targets, host_why, _usable)
     return res
+
+
+def _host_waits_summary(
+    cands: list[CandidateShard],
+    worker_states: list[_WorkerState],
+    res: PlanResult,
+    targets: dict[str, dict[str, Any]],
+    host_why: dict[tuple[str, str], dict[str, str]],
+    usable: Callable[[_WorkerState, CandidateShard], bool],
+) -> dict[str, Any]:
+    """`PlanResult.host_waits`, for the log only: over the plan's ready candidates (not held, not
+    waiting for approval), each as `[count, estimated cores]`: the plan's `PlanEstimate.cores`
+    on the relevant host where it has one, else the declared cores. `ready` counts all of them,
+    `untargeted` those without a host to start on this tick (their job is not bound and was not
+    weighed onto one); and per host (`LOCAL_HOST` or a worker's name), `eligible` those it could take (bound
+    to it, or not bound and allowed here whatever the load), `target` those whose job is bound or
+    was weighed onto it, `started` those planned to start there, and `why` every other one by the
+    reason it did not start there: why it could not run there whatever the load
+    (`ineligible_reason`), else `target-other-host` when its job was weighed onto another host
+    this tick, else this host's last admission check of it (`_pick_worker`), else
+    `drain-for-exclusive`, else its wait reason."""
+    def add(into: dict[str, Any], key: str, cores: float) -> None:
+        n, sum_cores = into.get(key, (0, 0.0))
+        into[key] = [n + 1, sum_cores + cores]
+
+    def planned_cores(c: CandidateShard, worker: str | None) -> float:
+        """The estimate the plan already holds on `worker`; never ask for a new one for the log."""
+        est = c.est if c.estimator is None else c._on.get(worker)
+        return est.cores if est is not None else float(c.spec.get("cores") or 0.0)
+
+    started = {(c.job_id, c.shard_id): c.worker for c in res.starts}
+    totals: dict[str, Any] = {"ready": [0, 0.0], "untargeted": [0, 0.0]}
+    hosts: dict[str, dict[str, Any]] = {}
+    for c in cands:
+        key = (c.job_id, c.shard_id)
+        cores = planned_cores(c, c.worker or c.job_host)
+        add(totals, "ready", cores)
+        if c.job_host is None:
+            add(totals, "untargeted", cores)
+        for w in worker_states:
+            cores = planned_cores(c, w.name)
+            entry = hosts.setdefault(w.host, {"why": {}})
+            # A job weighed this tick is not bound yet: the binding pass weighed it where it may run.
+            weighed = targets.get(c.job_id)
+            why = w.ineligible_reason(c, None if weighed is not None else c.job_host)
+            if why is None and weighed is not None and weighed["host"] != w.host:
+                why = "target-other-host"
+            if why is None or why == "target-other-host":
+                add(entry, "eligible", cores)
+            if why is None:
+                if c.job_host == w.host:
+                    add(entry, "target", cores)
+                if key in started and started[key] == w.name:
+                    add(entry, "started", cores)
+                    continue
+                why = (host_why.get(key, {}).get(w.host)
+                       or (None if usable(w, c) else "drain-for-exclusive")
+                       or res.blocked_reasons.get(key) or "no-worker")
+            add(entry["why"], why, cores)
+
+    def rounded(counts: dict[str, Any]) -> dict[str, Any]:
+        return {k: [v[0], round(v[1], 2)] for k, v in sorted(counts.items())}
+
+    return {
+        **rounded(totals),
+        "hosts": {h: {**rounded({k: v for k, v in e.items() if k != "why"}), "why": rounded(e["why"])}
+                  for h, e in sorted(hosts.items())},
+    }
 
 
 def extract_error_lines(log_path: str | Path | None, *, max_lines: int = 8, max_chars: int = 140) -> list[str]:

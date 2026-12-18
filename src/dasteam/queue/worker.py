@@ -113,6 +113,14 @@ def _read_log_tail(path: Path, max_bytes: int = MAX_LOG_TAIL_BYTES) -> str:
         return ""
 
 
+def note_time(rec: dict[str, Any], key: str, t: float) -> None:
+    """Add `key` at `t` to a receipt's `times` (`docs/queue.md`, "Attempt times")."""
+    times = rec.get("times")
+    if not isinstance(times, dict):
+        times = rec["times"] = {}
+    times[key] = round(t, 3)
+
+
 class QueueWorker:
     """Remote shard execution daemon driven by a dispatcher's `worker:<name>:cmd` state."""
 
@@ -200,6 +208,8 @@ class QueueWorker:
         self._units: dict[str, dict[str, Any]] = {}
         # token -> unacknowledged receipt dict
         self._receipts: dict[str, dict[str, Any]] = {}
+        # the receipts a state write carried: the first such write is their `worker_publish_at`
+        self._receipts_published: set[str] = set()
         # token -> attempt control files to clean up once dispatcher acks the receipt
         self._receipt_files: dict[str, list[Path]] = {}
         # tokens we already handled (killed or acked) so stale cmd entries never re-launch
@@ -560,6 +570,7 @@ class QueueWorker:
                         self._unlink_quiet(ctrl_files)
                         continue
                     rec = json.loads(src_receipt.read_text(encoding="utf-8"))
+                    note_time(rec, "worker_read_at", now_ts())
                     if not shared_io and "log_tail" not in rec:
                         rec["log_tail"] = _read_log_tail(log_p)
                     self._receipts[token] = rec
@@ -698,6 +709,8 @@ class QueueWorker:
                     rec = json.loads(receipt_p.read_text(encoding="utf-8"))
                 except Exception:
                     rec = {"token": tok, "exit_code": 1, "wall_s": 1.0, "peak_gib": 0.0, "cpu_s": 0.0}
+                # Then the worker's own reap (`kill_unit`), before its next state write publishes it.
+                note_time(rec, "worker_read_at", now_ts())
                 # What it used since it was last seen (all of it if it never was)
                 self._queue_cpu.add(float(rec.get("cpu_s") or 0.0) - self._cpu_used.get(tok, 0.0))
                 be.kill_unit(unit, pid=pid, pgid=pgid, grace_s=float(entry.get("reap_grace_s", 5.0)))
@@ -948,6 +961,7 @@ class QueueWorker:
             "containment": self.containment.name,
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
+            "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
             "queue_busy_cores": round(queue_busy_cores, 2),
             "throttled_cores": round(throttled_cores, 2),
@@ -984,7 +998,13 @@ class QueueWorker:
             probed = self._prober.result()
             if probed is not None:  # absent while the probes run: the empty set
                 state["capabilities"] = probed.to_dict()
+        self._receipts_published.intersection_update(self._receipts)
+        publish_at = now_ts()
+        for tok, rec in self._receipts.items():
+            if tok not in self._receipts_published:
+                note_time(rec, "worker_publish_at", publish_at)
         self.store.set_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name), value=state)
+        self._receipts_published.update(self._receipts)
         return state
 
     def _remove_job_trees(self, keep_jobs: set[str]) -> None:

@@ -79,6 +79,9 @@ from .worker import WORKER_STALE_S, worker_cmd_key
 LOCAL_WORKER_NAME = LOCAL_HOST
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
+# The `host_waits` event is logged when it differs from the last one logged, at most once per this
+# many ticks (docs/queue.md, "Why a host takes no work").
+HOST_WAITS_EVERY_TICKS = 6
 REMOTE_HOST_PREFIX = "worker:"
 
 
@@ -150,6 +153,26 @@ def _nfs_fields(rec: dict[str, Any]) -> dict[str, Any]:
     """A receipt's NFS metadata figures for the run's host (`runner.run_attempt`), for its `end`
     event and series line; empty when the host had no NFS metadata ops during the run."""
     return {k: rec[k] for k in ("nfs_meta_ops_s", "nfs_meta_exec_ms") if rec.get(k) is not None}
+
+
+# Each worker's host CPU in the tick event (its `workers` entry), by the names the tick event gives
+# the dispatcher host's, from the worker state's keys.
+WORKER_CPU_FIELDS = (
+    ("busy_cores", "busy_cores"),
+    ("queue_busy", "queue_busy_cores"),
+    ("outside_busy", "outside_busy_cores"),
+    ("cpu_throttled_cores", "throttled_cores"),
+)
+
+
+def _receipt_times(rec: dict[str, Any]) -> dict[str, float]:
+    """The attempt's times its receipt carries (the runner's, and a worker's), with `dispatcher_at`:
+    when this tick took the receipt; logged as `times` by the event that consumes the receipt
+    (`docs/queue.md`, "Attempt times")."""
+    times = rec.get("times")
+    got = {str(k): v for k, v in times.items() if isinstance(v, (int, float))} if isinstance(times, dict) else {}
+    got["dispatcher_at"] = round(now_ts(), 3)
+    return got
 
 
 def track_idle(
@@ -294,6 +317,9 @@ class Dispatcher:
         self._reclaim_admission_streak = 0
         self._last_thrash_evict_t: float = 0.0
         self._thrash_streak = 0
+        # The last `host_waits` logged, and the ticks since.
+        self._host_waits_logged: dict[str, Any] | None = None
+        self._host_waits_ticks = HOST_WAITS_EVERY_TICKS
         self._stop = False
         self._protected_prev: tuple[float, float] | None = None  # (time, protected_cpu_s)
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
@@ -1629,6 +1655,7 @@ class Dispatcher:
                     if tok and tok in w_receipts:
                         rec = w_receipts[tok]
                         next_acks.setdefault(wname, set()).add(tok)
+                        times = _receipt_times(rec)
                         prep = rec.get("tree_preparation")
                         if isinstance(prep, dict):
                             self.events.event("tree_preparation", now, worker=wname, job=job["id"], shard=sid,
@@ -1662,7 +1689,7 @@ class Dispatcher:
                             self.events.event(
                                 "kill", now, reason="cap", worker=wname, job=job["id"], shard=sid, attempt=att_n,
                                 who=job["who"], mem_gib=round(peak_gib, 2), cap_gib=round(cap_gib, 2),
-                                bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1),
+                                bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1), times=times,
                                 **self._workload_fields(spec),
                             )
                             self._record_shard_history(spec, now,
@@ -1703,7 +1730,7 @@ class Dispatcher:
                             # runs again there. Never a failure of the shard or the job.
                             self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
                                               attempt=att_n, reason=(prep or {}).get("reason", "tree unusable"),
-                                              **self._workload_fields(spec))
+                                              times=times, **self._workload_fields(spec))
                             if job.get("host") != LOCAL_HOST:
                                 shard_updates.extend(self._move_home(job, "tree unusable", now))
                                 moved_home = True
@@ -1739,7 +1766,7 @@ class Dispatcher:
                             self.events.event(
                                 "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
                                 attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
-                                bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
+                                bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1), times=times,
                                 **self._build_completion_fields(spec, rec, success=False),
                                 **self._workload_fields(spec),
                             )
@@ -1777,7 +1804,8 @@ class Dispatcher:
                             mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                             queue_oom=is_queue_oom,
-                            backend=str((wstate or {}).get("containment") or "remote"), **_nfs_fields(rec),
+                            backend=str((wstate or {}).get("containment") or "remote"), times=times,
+                            **_nfs_fields(rec),
                             **self._build_completion_fields(
                                 spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
                             **self._workload_fields(spec),
@@ -2024,6 +2052,7 @@ class Dispatcher:
                         rec = json.loads(receipt_p.read_text(encoding="utf-8"))
                     except Exception:
                         rec = {"exit_code": 1, "wall_s": 1.0, "peak_gib": 0.0, "cpu_s": 0.0}
+                    times = _receipt_times(rec)
                     rc = int(rec.get("exit_code", 1))
                     wall_s = max(0.1, float(rec.get("wall_s", 1.0)))
                     peak_gib = float(rec.get("peak_gib", 0.0))
@@ -2068,7 +2097,7 @@ class Dispatcher:
                         self.events.event(
                             "preempt", now, reason="cgroup_oom", requeued=True, job=job["id"], shard=sid,
                             attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
-                            bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1),
+                            bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1), times=times,
                             **self._build_completion_fields(spec, rec, success=False),
                             **self._workload_fields(spec),
                         )
@@ -2108,7 +2137,7 @@ class Dispatcher:
                         mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         queue_oom=is_queue_oom,
-                        backend=unit.get("backend", "posix"), **_nfs_fields(rec),
+                        backend=unit.get("backend", "posix"), times=times, **_nfs_fields(rec),
                         **self._build_completion_fields(
                                 spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
                         **self._workload_fields(spec),
@@ -3013,6 +3042,11 @@ class Dispatcher:
             }
             if wstate.get("nfs"):
                 workers_summary[wname]["nfs"] = wstate["nfs"]
+            # Its host's CPU as the worker measured it, under the names of the local host's in the
+            # tick event; absent what a worker of an earlier version does not report.
+            for key, wkey in WORKER_CPU_FIELDS:
+                if wstate.get(wkey) is not None:
+                    workers_summary[wname][key] = wstate[wkey]
 
         tick_ev: dict[str, Any] = {
             "running": len(running_views),
@@ -3067,6 +3101,7 @@ class Dispatcher:
         delivered = self._delivered.trailing(now)
         tick_ev["delivered"] = delivered
         self.events.event("tick", now, **tick_ev)
+        self._log_host_waits(now, plan_res.host_waits, local_name)
 
         # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
         # can be attributed afterwards; a shard that starts ends its wait with the `start` event.
@@ -3123,6 +3158,17 @@ class Dispatcher:
             del self._idle_since[k]
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
         return tick_summary
+
+    def _log_host_waits(self, now: float, host_waits: dict[str, Any], local_name: str) -> None:
+        """Log the plan's `host_waits` (the local host under its name) when it differs from the
+        last one logged and at least `HOST_WAITS_EVERY_TICKS` ticks have passed since."""
+        self._host_waits_ticks += 1
+        got = {**host_waits, "hosts": {local_name if h == LOCAL_WORKER_NAME else h: e
+                                       for h, e in (host_waits.get("hosts") or {}).items()}}
+        if got != self._host_waits_logged and self._host_waits_ticks >= HOST_WAITS_EVERY_TICKS:
+            self.events.event("host_waits", now, **got)
+            self._host_waits_logged = got
+            self._host_waits_ticks = 0
 
     def serve(self, *, interval_s: float = 5.0, once: bool = False, drain: bool = False, take_over: bool = False) -> int:
         self._acquire_lock()

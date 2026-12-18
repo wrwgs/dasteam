@@ -378,6 +378,9 @@ def run_attempt(token_path: str | Path) -> int:
             time.sleep(0.25)
     finally:
         wall_s = max(0.01, time.monotonic() - start_mono)
+        # When the command's exit was seen (by the poll above, every 0.25 s, or after a kill): the
+        # final reap starts here too (only `getrusage` lies between), so it has no time of its own.
+        exit_at = now_ts()
         private_peak_gib = peak_gib
         rss_available = False
         try:
@@ -399,6 +402,7 @@ def run_attempt(token_path: str | Path) -> int:
         backend.kill_unit(unit, pid=child.pid, pgid=pgid, grace_s=float(spec.get("reap_grace_s", 10.0)))
         unit_oom, oom_killed = backend.unit_oom_events(unit)
         backend.cleanup_unit(unit)
+        reap_end_at = now_ts()
 
         sampled_s = last_sample - start_mono
         outcome: dict[str, Any] = {}
@@ -447,6 +451,10 @@ def run_attempt(token_path: str | Path) -> int:
         series_json = series.to_json()
         if series_json is not None:
             receipt["series"] = series_json
+        # The attempt's end, by this host's clock (`docs/queue.md`, "Attempt times"); the worker
+        # and the dispatcher add theirs.
+        receipt["times"] = {"exit_at": round(exit_at, 3), "reap_end_at": round(reap_end_at, 3),
+                            "receipt_at": round(now_ts(), 3)}
         atomic_write_text(receipt_path, json.dumps(receipt))
 
     return 0

@@ -310,13 +310,43 @@ All in `$DASTEAM_HOME/logs` unless noted:
 
 | File | What |
 |---|---|
-| `queue-<name>.jsonl` | Event log: `tick`, `start`, `end`, `wait`, `preempt`, `cancel`, `lost`, `kill`, `window`, `busy`, `room`, `prio`, `job_placed`, `job_moved`, `limits_restored`, ... (rotated at 64 MiB) |
+| `queue-<name>.jsonl` | Event log: `tick`, `start`, `end`, `wait`, `host_waits`, `preempt`, `cancel`, `lost`, `kill`, `window`, `busy`, `room`, `prio`, `job_placed`, `job_moved`, `limits_restored`, ... (rotated at 64 MiB) |
 | `queue-<name>-series.jsonl` | Each run's memory and CPU per time slot, for modeling (rotated at 256 MiB) |
 | `queue-<name>-shadow.jsonl` | Shadow predictions beside outcomes ([prediction.md](prediction.md#shadow-predictions-and-calibration)) |
 | `archive/` | Rotated logs, compressed, oldest removed past `log_archive_gib` (2) |
 | `$DASTEAM_HOME/queue-<name>-runs.bin` | Run-data file: per command its 16 newest runs with their series and the runs that overlapped them (`queue run-data show\|rebuild`) |
 
 Each tick also publishes a summary to the store (`last_tick`): per host the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows). On Linux it logs NFS latency per mount (logged only; admission does not use it).
+
+### Host CPU in the tick event
+
+The `tick` event gives the dispatcher host's CPU at its top: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval included), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget) and `cpu_throttled_cores` (logged only above 0). Each entry of its `workers` has the same four keys for that worker's host, as the worker measured them (`cpu_throttled_cores` also at 0); a key is absent when the worker does not report it (an earlier version has no `busy_cores`). Cost: about 90 bytes per worker and tick.
+
+### Why a host takes no work
+
+A `wait` event gives a shard's reason, as the plan decided it over all hosts; it does not say why a host that stayed empty took none of the waiting shards. The `host_waits` event does, per host, over the tick's ready shards (not those held by `queue hold` or waiting for approval), each counted as `[shards, estimated cores]`. Cores are in the scheduler's own units: the history estimate it planned with on that host, with the declaration only where the plan has no estimate.
+
+- `ready`: all of them; `untargeted`: those without a host to start on this tick (their job is not bound and was not weighed onto a host, e.g. at the job cap).
+- `hosts.<host>` (the dispatcher host under its name): `eligible`, those it could take (its job bound to it, or not bound and allowed there whatever the load); `target`, those whose job is bound to it or was weighed onto it this tick; `started`, those the plan starts there; and `why`, every other one by the reason it did not start there.
+
+The reason is, in this order: why it may not run there whatever the load (`needs:<capabilities>` this host lacks, `home-only` (a job with an exclusive shard or a build outside the workspace), `no-host-trees` (a build on a worker without host trees), `kind-not-accepted`, `no-exclusive` (an exclusive shard on a worker), `bound-to-other-host`); else `target-other-host`, its job weighed onto another host this tick (by earliest predicted finish, [above](#placement-one-host-per-job)); else this host's last admission check of it (`cpu`, `mem`, `writes`, `pace`, `aged-hold`, `pool:<name>`, or the host's backpressure: `cpu_throttled`, `reclaim`, `swap_out`, `preempted`); else `drain-for-exclusive`; else its `wait` reason (`jobcap`, `drain-for-higher-prio`, `aged-hold-writes`, ...).
+
+It is logged at a tick when it differs from the last one logged and at least 6 ticks have passed since that one (the first tick of a dispatcher logs it), so it holds from its `t` until the next, except for changes that lasted under 6 ticks. Cost: its size grows with the hosts and the distinct reasons, not with the shards (about 300 to 500 bytes for two hosts); at most one per 6 ticks, about 80 bytes per tick at most beside the tick event's 1.5 KB. Logging only: no decision reads it.
+
+### Attempt times
+
+The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree_unusable` where one does) logs `times`, the epoch seconds of each step from the command's exit to the dispatcher, so the time a shard held its slot after its command ended can be split. Readers ignore keys they do not know; events from before carry no `times`.
+
+| Key | When | Clock |
+|---|---|---|
+| `exit_at` | The runner saw the command exit (it polls every 0.25 s), or a timeout's kill ended it. Its final reap (`kill_unit`, up to `reap_grace_s`) starts here; it has no time of its own | the shard's host |
+| `reap_end_at` | The runner's final reap and the unit's cleanup ended | the shard's host |
+| `receipt_at` | The runner wrote the receipt (on the dispatcher host the dispatcher reads this file itself) | the shard's host |
+| `worker_read_at` | A worker read the receipt; its own reap of the unit follows | the worker's |
+| `worker_publish_at` | The worker's first state write that carried it (taken just before that write) | the worker's |
+| `dispatcher_at` | The dispatcher's tick took the receipt (the event's `t` is the tick's start) | the dispatcher's |
+
+The two `worker_*` keys are absent on the dispatcher host; a receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only `worker_publish_at` and `dispatcher_at`. The `times` of an attempt come from different hosts' clocks: compare only differences taken on one host, or state the skew. Cost: one object of at most six numbers, at most about 200 bytes, per consuming event.
 
 ## Queue settings
 
