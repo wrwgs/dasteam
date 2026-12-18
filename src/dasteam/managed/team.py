@@ -43,7 +43,8 @@ DEFAULT_RESUME_TEMPLATE = "Your session was restarted: re-arm your listener with
 CONTROLS = ("start", "stop", "restart", "reset")
 DEFAULT_RESET_TEMPLATE = (
     "Your session was reset: a new conversation, your earlier context is gone. Rejoin {team} as {name} with role "
-    "{role}, level {level}, free slots {free} as last recorded; then follow the team skill's restart reference "
+    "{role} (`msg join --as {name} --topic {team} --role {role}`), level {level}, free slots {free} as last "
+    "recorded; then follow the team skill's restart reference "
     "to restore your work from your status, tasks, mail and scratch trees, and continue.")
 ROOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
 # How long a CLI has to exit after its exit signal, and again after SIGTERM.

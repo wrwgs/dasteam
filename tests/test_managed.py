@@ -470,7 +470,7 @@ class TestLifecycle(unittest.TestCase):
         self.mg.reset("Hermes")
         argv = self.next_argv()
         self.assertEqual(len(argv), 1, argv)  # the prompt alone: no --resume
-        self.assertIn("Rejoin alpha as Hermes with role developer, level L6, free slots L6=1,L5=2 as last recorded", argv[0])
+        self.assertIn("Rejoin alpha as Hermes with role developer (`msg join --as Hermes --topic alpha --role developer`), level L6, free slots L6=1,L5=2 as last recorded", argv[0])
         # The team's reset template, with any placeholder; restart --fresh still gives the first prompt,
         # and a plain restart resumes.
         self.mg.set_template("Reset {name} at {level} ({free}) on {host}.", reset=True)
