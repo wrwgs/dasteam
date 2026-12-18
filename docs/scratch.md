@@ -164,10 +164,14 @@ directory. Branches are never deleted: a worktree's branch lives in its common g
 owner's own repository outside the scratch root, where it is tracked and where it keeps the commits,
 so apply removes the worktree, prunes its entry and leaves the branch ref.
 
-Preservation is decided per commit tip, never from HEAD alone. Every tip of a checkout (HEAD of a
-worktree, **every local branch** of a clone) must be an ancestor of a remote default branch, or be
-confirmed on a server. A clone whose HEAD is landed but which holds one unpushed side branch is
-therefore not preserved: it needs a bundle of all its branches, or it stays excluded. A stash in a
+Preservation is decided per commit tip, never from HEAD alone, and by the same rule whatever the
+tree's verdict. Every tip of a checkout (HEAD of a worktree, **every local branch** of a clone)
+other than a HEAD that is landed or a merged pull request's head must be an ancestor of a remote
+default branch, or be confirmed on a server. A clone whose HEAD is landed but which holds one
+unpushed side branch is therefore not preserved: it needs a bundle of all its branches, or it stays
+excluded. The verdict `landed` does not settle this, because its `unpushed == 0` reads the local
+tracking refs: a landed clone whose side branch was deleted or force-pushed on the server since the
+last fetch is checked like any other. A stash in a
 clone excludes it (a bundle cannot hold it). The remote-tracking refs are not trusted for the
 confirmation, because they go stale: at plan and again at apply, `git ls-remote` asks the server
 whether it still has a branch at exactly the commit of a tracking ref that contains the tip. If the
@@ -189,7 +193,8 @@ The walk is one `lstat` per entry and one FIEMAP per inode with blocks, so it is
 entries of the trees walked. It reads no source contents; dependency records do read Git alternates,
 linked-worktree metadata, and local remote URLs in Git config. Dependency records are part of that
 same pass; planning and partial snapshot reuse add no walk.
-A tier-2 plan or apply runs one `git ls-remote` per remote branch a remote-preserved checkout rests on.
+A tier-2 plan or apply runs one `git ls-remote` per remote branch a remote-preserved checkout rests on,
+and none for a checkout whose tips are all a landed HEAD or ancestors of a remote default branch.
 Each apply adds one whole-root dependency walk for all of its candidates, linear in entries under
 the root. Tier 2 also re-walks each candidate and clones every required bundle into a temporary
 restore directory; those checks are linear in the candidate and preserved Git objects. Git runs `status` (which does not descend into ignored directories) and a few ref queries
