@@ -413,18 +413,25 @@ const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 let scheme = "light";
-const vars = { light: { "--bg": "#f6f7f9", "--panel": "#ffffff", "--text": "#1d2330" },
-               dark: { "--bg": "#0f1218", "--panel": "#171b23", "--text": "#e3e7ef" } };
+// A palette variable holds `light-dark(day, night)`: read as a custom property it is that text, and
+// only an element that uses it as a colour gets the colour in force (as `rgb(r, g, b)`).
+const vars = { light: { "--bg": "#f6f7f9", "--panel": "#ffffff", "--text": "#1d2330", "--accent": "#3563e9" },
+               dark: { "--bg": "#0f1218", "--panel": "#171b23", "--text": "#e3e7ef", "--accent": "#7aa2ff" } };
+const rgb = hex => "rgb(" + [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(", ") + ")";
 const metas = [{ content: "" }, { content: "" }];
 const document = { documentElement: { dataset: { theme: "light", palette: "default" } },
+                   body: { append() {} },
+                   createElement: () => ({ style: {}, remove() {} }),
                    querySelectorAll: q => { assert.equal(q, 'meta[name="theme-color"]'); return metas; } };
-const getComputedStyle = () => ({ getPropertyValue: n => " " + vars[scheme][n] });
+const getComputedStyle = el => ({
+  getPropertyValue: n => `light-dark(${vars.light[n]}, ${vars.dark[n]})`,
+  get color() { return rgb(vars[scheme][el.style.color.match(/^var\((--[a-z]+)\)$/)[1]]); } });
 const observed = [], media = [];
 function MutationObserver(f) { this.observe = (node, opts) => observed.push([f, opts]); }
 const matchMedia = q => ({ matches: scheme === "dark", addEventListener: (ev, f) => media.push([q, ev, f]) });
 const term = { cards: new Map() };
 eval(pick(/^const PALETTE_NAMES = .*$/m).replace("const", "var") + pick(/^const TERM_PALETTES = \{.*?^\};/ms).replace("const", "var")
-     + pick(/^function termTheme\(\) \{.*?^\}/ms) + pick(/^function termRetheme\(\) \{.*?^\}/ms)
+     + pick(/^function cssColor\(name\) \{.*?^\}/ms) + pick(/^function termTheme\(\) \{.*?^\}/ms) + pick(/^function termRetheme\(\) \{.*?^\}/ms)
      + pick(/^function updateThemeColor\(\) \{.*?^\}/ms) + pick(/^function appearanceChanged\(\) .*$/m)
      + pick(/^new MutationObserver\(appearanceChanged\).*?\n[^\n]*$/ms) + pick(/^matchMedia\("\(prefers-color-scheme: dark\)"\).*$/m)
      + pick(/^updateThemeColor\(\);$/m));
@@ -435,6 +442,9 @@ for (const palette of PALETTE_NAMES) for (const mode of ["day", "night"]) {
   Object.assign(document.documentElement.dataset, { theme: scheme, palette });
   const t = termTheme(), expected = TERM_PALETTES[palette][mode];
   assert.equal(Object.keys(expected).length, 17);
+  // The page colours are the ones in force, not the `light-dark(...)` text of the variable.
+  assert.deepEqual([t.background, t.foreground, t.cursor, t.cursorAccent],
+                   [vars[scheme]["--panel"], vars[scheme]["--text"], vars[scheme]["--text"], vars[scheme]["--panel"]]);
   for (const [name, colour] of Object.entries(expected)) assert.equal(t[name], colour, `${palette} ${mode} ${name}`);
 }
 assert.equal(TERM_PALETTES.solarized.day.blue, "#268bd2");
