@@ -168,21 +168,27 @@ class Bridge:
         if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
             raise UsageError("args is a list of strings")
         fields = {k: req.get(k) for k in ("name", "cli", "role", "cwd", "model", "prompt", "proxy")}
-        if not all(isinstance(fields[k], str) and fields[k] for k in ("name", "cli", "role", "cwd")):
-            raise UsageError("name, cli, role and cwd are required")
-        if any(fields[k] is not None and not isinstance(fields[k], str) for k in ("model", "prompt", "proxy")):
-            raise UsageError("model, prompt and proxy are strings")
+        if not all(isinstance(fields[k], str) and fields[k] for k in ("cli", "role", "cwd")):
+            raise UsageError("cli, role and cwd are required")
+        if any(fields[k] is not None and not isinstance(fields[k], str) for k in ("name", "model", "prompt", "proxy")):
+            raise UsageError("name, model, prompt and proxy are strings")
         wait = req.get("wait_s", MOVE_WAIT_S)
         if not isinstance(wait, (int, float)) or not 0 <= wait <= MOVE_WAIT_S * 6:
             raise UsageError("wait_s is a number of seconds")
-        name = str(fields["name"])
+
+        def add(name: str | None) -> dict[str, Any]:
+            return self.mg.add(name, cli=str(fields["cli"]), role=str(fields["role"]), cwd=str(fields["cwd"]),
+                               model=fields["model"] or None, prompt=fields["prompt"] or None, args=args,
+                               proxy=fields["proxy"] or None, start_server=False, wait_s=float(wait))
+
+        name = str(fields["name"] or "").strip()
+        if not name:  # the model names it: a new name, which no control can be running on
+            return add(None)
         lock = self.control_lock(name)
         if not lock.acquire(blocking=False):
             raise Conflict(f"a control of {name} is running")
         try:
-            return self.mg.add(name, cli=str(fields["cli"]), role=str(fields["role"]), cwd=str(fields["cwd"]),
-                               model=fields["model"] or None, prompt=fields["prompt"] or None, args=args,
-                               proxy=fields["proxy"] or None, start_server=False, wait_s=float(wait))
+            return add(name)
         finally:
             lock.release()
 

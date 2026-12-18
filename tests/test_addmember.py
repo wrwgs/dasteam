@@ -138,6 +138,16 @@ await first.dirSelect.on.click();
 assert.equal(first.f.cwd.value, "/work/t/src");
 assert.equal(first.picker.hidden, true);
 
+// The name is optional: left blank, the add asks the model for one (sent as null), an explicit one is sent as typed.
+assert.equal(first.f.name.attrs.required, undefined);
+assert.match(first.f.name.attrs.placeholder, /blank: the model picks one in the team's theme/);
+fill(first, "/work/t", first.template); first.f.name.value = "  ";
+await submitAdd(first);
+assert.equal(posted.at(-1)[1].name, null);
+fill(first, "/work/t", first.template);
+await submitAdd(first);
+assert.equal(posted.at(-1)[1].name, "NewMember");
+
 // With no remembered directory the bridge starts at the host user's home (the empty path).
 const home = addCard(team("home", "Home template"));
 await home.browse.on.click();

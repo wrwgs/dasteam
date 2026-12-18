@@ -13,7 +13,9 @@ import secrets
 import shutil
 import signal
 import socket
+import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -26,7 +28,7 @@ from ..adapters.transcript import session_outage
 from ..platform.process import parent_and_name
 from ..config import DasteamConfig
 from ..levels import format_free, level_name, load_free, session_level
-from ..util import UsageError, now_ts, validate_agent
+from ..util import Conflict, UsageError, now_ts, validate_agent
 from .tmux import SOCKET, Tmux
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
@@ -56,6 +58,48 @@ MOVE_WAIT_S = 600.0
 # STATE_FRESH_S means the host is offline.
 STATE_INTERVAL_S = 2.0
 STATE_FRESH_S = 30.0
+
+
+# A blank add's name (`Managed.propose_name`): how long one call of the model may take, how many
+# calls it makes, and how long a name may be.
+NAME_TIMEOUT_S = 120.0
+NAME_ATTEMPTS = 3
+NAME_MAX = 32
+
+
+def run_model(argv: list[str], env: Mapping[str, str], cwd: str, timeout_s: float) -> str:
+    """Run a CLI's non-interactive model call (`CliAdapter.ask_argv`) and return its output. A CLI
+    that does not answer in `timeout_s` is ended with its process group (a launcher's children
+    too); a timeout, a failure to start or a non-zero exit is a UsageError."""
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, env=dict(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, start_new_session=True)
+    except OSError as e:
+        raise UsageError(f"cannot run {argv[0]}: {e}") from None
+    try:
+        out, err = proc.communicate(timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise UsageError(f"{argv[0]} did not answer in {timeout_s:.0f}s") from None
+    if proc.returncode != 0:
+        last = (err or out).strip().splitlines()[-1:] or ["no output"]
+        raise UsageError(f"{argv[0]} failed (exit {proc.returncode}): {last[0][:200]}")
+    return out
+
+
+def name_prompt(topic: str, names: list[str], rejected: list[str]) -> str:
+    """What a blank add asks the model: a new name in the theme of the team's `names`, after the
+    answers already `rejected` (each with its reason)."""
+    text = (f"The members of team {topic} are named: {', '.join(names)}. These names follow a theme. Answer with "
+            f"one new name in the same theme, not one of these, and nothing else: one word of letters, digits, "
+            f"'-' or '_', at most {NAME_MAX} characters.")
+    if rejected:
+        text += f" Not these either, they were rejected: {', '.join(rejected)}."
+    return text
 
 
 def managed_host(env: Mapping[str, str]) -> str:
@@ -146,8 +190,11 @@ class Managed:
     def __init__(self, store: Any, config: DasteamConfig, *, tmux: Tmux | None = None, host: str | None = None,
                  dasteam: list[str] | None = None, env: Mapping[str, str] | None = None,
                  grace_s: float = STOP_GRACE_S, poll_s: float = 1.0,
-                 thread_status: Callable[[str], str | None] | None = None) -> None:
+                 thread_status: Callable[[str], str | None] | None = None,
+                 ask_model: Callable[[list[str], Mapping[str, str], str, float], str] | None = None) -> None:
         self.store = store
+        # Runs a CLI's one-prompt model call (`run_model`): the name of a blank add.
+        self.ask_model = ask_model or run_model
         # Reads the status of a thread in the host's shared server (Codex's control socket).
         self.thread_status = thread_status or codex.thread_status
         self.grace_s = grace_s
@@ -257,13 +304,14 @@ class Managed:
             raise UsageError("the team's tmux server does not run: run `dasteam managed restore` on the host")
         self.tmux.start_server()
 
-    def add(self, name: str, *, cli: str, role: str, cwd: str, model: str | None = None,
+    def add(self, name: str | None, *, cli: str, role: str, cwd: str, model: str | None = None,
             prompt: str | None = None, args: list[str] | None = None, proxy: str | None = None,
             start_server: bool = True, wait_s: float = MOVE_WAIT_S, say: Any = lambda text: None) -> dict[str, Any]:
         """Register a member and create its session, which starts its CLI with its first prompt.
         A member running outside a session on this host is moved into it with its conversation
-        (see `_move`); `say` reports each step of a move."""
-        name = root_name(name)
+        (see `_move`); `say` reports each step of a move. A blank `name` (None or empty): the
+        model of `cli` names the new member in the theme of the team's names (`_register_proposed`)."""
+        name = root_name(name) if (name or "").strip() else None
         if cli not in SUPPORTED_CLIS:
             raise UsageError(f"unknown CLI {cli!r} (expected {'|'.join(SUPPORTED_CLIS)})")
         if cli not in MANAGED_CLIS:
@@ -279,16 +327,20 @@ class Managed:
             raise UsageError(f"--cwd {cwd}: no such directory on {self.host}")
         team = self.team()
         self._need_server(start_server)
-        if (taken := self.tmux.session_name(name)) is not None:
-            raise UsageError(f"the team's server already has a session {taken}")
-        running = self.store.get_session(agent=name)
-        if running is not None and running.get("parent_agent"):
-            running = None
-        if running is not None:
-            self._check_movable(running, cli)
-        member = self.store.add_managed_member(topic=team["topic"], name=name, cli=cli, role=role, cwd=str(path),
-                                               model=model or None, args=list(args or []), prompt=prompt or None,
-                                               proxy=proxy or None)
+        fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
+                                  "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None}
+        running = None
+        if name is None:
+            member = self._register_proposed(team, fields, say)
+        else:
+            if (taken := self.tmux.session_name(name)) is not None:
+                raise UsageError(f"the team's server already has a session {taken}")
+            running = self.store.get_session(agent=name)
+            if running is not None and running.get("parent_agent"):
+                running = None
+            if running is not None:
+                self._check_movable(running, cli)
+            member = self.store.add_managed_member(topic=team["topic"], name=name, **fields)
         try:
             if running is None:
                 self.tmux.new_session(member["name"], member["cwd"],
@@ -299,7 +351,50 @@ class Managed:
             self.tmux.kill_session(member["name"])
             self.store.remove_managed_member(topic=team["topic"], name=member["name"])
             raise
-        return {**member, "moved": running is not None}
+        return {**member, "moved": running is not None, "named": name is None}
+
+    # -- naming a member --------------------------------------------------------------------
+
+    def _register_proposed(self, team: dict[str, Any], fields: dict[str, Any], say: Any) -> dict[str, Any]:
+        """Register a member under a name the model proposes from the team's names. An answer that
+        is not a name, or a name taken (by the team, the team's server, or, checked in the
+        registration's transaction, any member or session), is asked again with the rejected
+        answers listed, NAME_ATTEMPTS calls at most. No name is ever chosen here: without the
+        team's names, or without a usable answer, the add fails."""
+        topic = team["topic"]
+        names = self.store.team_member_names(topic=topic)
+        if not names:
+            raise UsageError(f"team {topic} has no member names to take a theme from: give the new member a name")
+        known = {n.lower() for n in names}
+        rejected: list[str] = []
+        for _ in range(NAME_ATTEMPTS):
+            say(f"asking {fields['cli']} for a name in the theme of {topic}'s names")
+            answer = self.propose_name(topic, names, rejected, cli=fields["cli"], model=fields["model"],
+                                       proxy=fields["proxy"]).strip()
+            ok = len(answer) <= NAME_MAX and ROOT_NAME_RE.fullmatch(answer) is not None
+            why = None if ok else "not a name"
+            if ok and (answer.lower() in known or self.tmux.session_name(answer) is not None):
+                why = "taken"
+            if why is None:
+                try:
+                    return self.store.add_managed_member(topic=topic, name=answer, unused=True, **fields)
+                except Conflict:
+                    why = "taken"
+            rejected.append(f"{answer if ok else repr(answer[:40])} ({why})")
+            if ok:
+                known.add(answer.lower())
+        raise UsageError(f"{fields['cli']} gave no usable name in {NAME_ATTEMPTS} answers ({', '.join(rejected)}): "
+                         f"give the new member a name")
+
+    def propose_name(self, topic: str, names: list[str], rejected: list[str], *, cli: str, model: str | None,
+                     proxy: str | None) -> str:
+        """One answer of `cli`'s model to `name_prompt`, called as the member's launch would call
+        the CLI (its gateway and model), non-interactively, in an empty directory (no project's
+        instructions), acting as no agent and no member."""
+        argv = adapter(cli).ask_argv(name_prompt(topic, names, rejected), model=model, proxy=proxy)
+        env = {k: v for k, v in without_agent_identity(self.env).items() if k != MANAGED_ENV}
+        with tempfile.TemporaryDirectory(prefix="dasteam-name-") as cwd:
+            return self.ask_model(argv, env, cwd, NAME_TIMEOUT_S)
 
     # -- moving a running member ------------------------------------------------------------
 
@@ -636,4 +731,4 @@ class Managed:
         return 0  # not reached
 
 
-__all__ = ["CONTROLS", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE", "MANAGED_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "root_name"]
+__all__ = ["CONTROLS", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE", "MANAGED_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "name_prompt", "root_name", "run_model"]
