@@ -3194,19 +3194,70 @@ function termCopySource(cards, active, last, pageText) {
   if (pageText || (active && /^(INPUT|TEXTAREA|SELECT)$/.test(active.tagName))) return null;
   return selected.includes(last) ? last : null;
 }
+// An OSC 52 copy carries a selection and a base64 UTF-8 payload. Queries are never answered: a
+// program must not read the user's clipboard. The cap is on decoded bytes, not encoded characters.
+const TERM_OSC52_MAX_BYTES = 1024 * 1024;
+function termOsc52(data) {
+  const separator = data.indexOf(";");
+  if (separator < 0 || !/^[cpqs0-7]*$/.test(data.slice(0, separator))) return null;
+  const payload = data.slice(separator + 1);
+  if (payload === "?" || payload.length > 4 * Math.ceil(TERM_OSC52_MAX_BYTES / 3) ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(payload)) return null;
+  try {
+    const binary = atob(payload);
+    if (binary.length > TERM_OSC52_MAX_BYTES) return null;
+    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(binary, ch => ch.charCodeAt(0)));
+  } catch (e) { return null; }
+}
 // The text onto the clipboard: the Clipboard API where the page has it (a secure context), else
 // (plain http to a LAN host) `fallback`, within the key's event; also when the API refuses.
-function termCopy(text, clipboard, fallback) {
-  if (clipboard && clipboard.writeText) { clipboard.writeText(text).catch(() => fallback(text)); return "clipboard"; }
-  fallback(text);
+function termCopy(text, clipboard, fallback, blocked) {
+  const deny = () => { if (fallback(text) === false && blocked) blocked(); };
+  if (clipboard && clipboard.writeText) { clipboard.writeText(text).catch(deny); return "clipboard"; }
+  deny();
   return "fallback";
 }
 function termCopyField(text) {
   const a = document.activeElement, f = el("textarea", { class: "tcopy", "aria-hidden": "true" });
   f.value = text; document.body.append(f); f.select();
-  try { document.execCommand("copy"); } catch (e) {}
+  let copied = false;
+  try { copied = document.execCommand("copy") === true; } catch (e) {}
   f.remove();
   if (a && a.focus) a.focus();
+  return copied;
+}
+// The browser can refuse a clipboard write that follows the activating mouse release. Keep an OSC 52
+// copy until the card's next key or mouse gesture instead of silently losing it. Older attempts must
+// not replace a newer held copy when their promises settle late.
+const TERM_COPY_BLOCKED = "copy blocked by the browser: press Cmd/Ctrl-C";
+function termClearHeldCopy(c) {
+  c.copyAttempt++;
+  c.heldCopy = null;
+  if (c.copyTimer) { clearTimeout(c.copyTimer); c.copyTimer = null; }
+  if (c.copyNote) {
+    c.copyNote = false;
+    if (c.note.textContent === TERM_COPY_BLOCKED) termNote(c, "");
+  }
+}
+function termHoldCopy(c, text) {
+  c.heldCopy = text;
+  c.copyNote = true;
+  termNote(c, TERM_COPY_BLOCKED, true);
+  if (c.copyTimer) clearTimeout(c.copyTimer);
+  c.copyTimer = setTimeout(() => {
+    c.copyTimer = null;
+    c.copyNote = false;
+    if (c.note.textContent === TERM_COPY_BLOCKED) termNote(c, "");
+  }, 5000);
+}
+function termCardCopy(c, text) {
+  termClearHeldCopy(c);
+  const attempt = c.copyAttempt;
+  termCopy(text, window.isSecureContext ? navigator.clipboard : null, termCopyField,
+           () => { if (c.copyAttempt === attempt) termHoldCopy(c, text); });
+}
+function termRetryCopy(c) {
+  if (c.heldCopy !== null) termCardCopy(c, c.heldCopy);
 }
 document.addEventListener("keydown", ev => {
   if (!termCopyChord(ev, TERM_MAC)) return;
@@ -3220,7 +3271,7 @@ document.addEventListener("keydown", ev => {
 // body. Its roster entry (managedEntry) has the session state too, and Start while it is asleep.
 function termCard(topic, name) {
   const c = { topic, name, id: termId(topic, name.toLowerCase()), open: false, ws: null, xt: null, fit: null, busy: false,
-              asleep: false, sess: ["", "none"] };
+              asleep: false, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
   c.fields = { sess: el("span", { class: "tsess" }), act: el("span", { class: "num faint", title: "last activity" }) };
   c.buttons = {};
   for (const [a, title] of Object.entries(TERM_CONTROLS))
@@ -3238,6 +3289,7 @@ function termCard(topic, name) {
         el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
     el("div", { class: "cbody" }, c.note, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
+  for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
   return c;
 }
 // A click on a managed member's roster entry: its terminal card opens (layoutShow places it), or,
@@ -3276,6 +3328,11 @@ async function termAttach(c) {
   c.xt = new Terminal({ cursorBlink: true, fontSize: 13, scrollback: 5000, theme: termTheme(),
                         linkHandler: { activate: openLink, allowNonHttpProtocols: true, hover: (_ev, uri) => over(uri)(), leave: off },
                         fontFamily: getComputedStyle(document.body).getPropertyValue("--mono") });
+  c.xt.parser.registerOscHandler(52, data => {
+    const text = termOsc52(data);
+    if (text !== null) termCardCopy(c, text);
+    return true;
+  });
   c.fit = new FitAddon.FitAddon(); c.xt.loadAddon(c.fit);
   c.xt.loadAddon(new WebLinksAddon.WebLinksAddon(openLink, { hover: (_ev, uri) => over(uri)(), leave: off }));
   c.xt.registerLinkProvider(termFileLinks(c));
@@ -3324,6 +3381,7 @@ function termLink(c, ev) {
 }
 function termDetach(c) {
   c.open = false;
+  termClearHeldCopy(c);
   clearInterval(c.tick);
   if (c.link) c.link = termLinkStep(c.link, "user-close", Date.now());
   termDrop(c);
