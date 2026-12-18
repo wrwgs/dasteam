@@ -152,6 +152,16 @@ def _nfs_fields(rec: dict[str, Any]) -> dict[str, Any]:
     return {k: rec[k] for k in ("nfs_meta_ops_s", "nfs_meta_exec_ms") if rec.get(k) is not None}
 
 
+# Each worker's host CPU in the tick event (its `workers` entry), by the names the tick event gives
+# the dispatcher host's, from the worker state's keys.
+WORKER_CPU_FIELDS = (
+    ("busy_cores", "busy_cores"),
+    ("queue_busy", "queue_busy_cores"),
+    ("outside_busy", "outside_busy_cores"),
+    ("cpu_throttled_cores", "throttled_cores"),
+)
+
+
 def _receipt_times(rec: dict[str, Any]) -> dict[str, float]:
     """The attempt's times its receipt carries (the runner's, and a worker's), with `dispatcher_at`:
     when this tick took the receipt; logged as `times` by the event that consumes the receipt
@@ -3026,6 +3036,11 @@ class Dispatcher:
             }
             if wstate.get("nfs"):
                 workers_summary[wname]["nfs"] = wstate["nfs"]
+            # Its host's CPU as the worker measured it, under the names of the local host's in the
+            # tick event; absent what a worker of an earlier version does not report.
+            for key, wkey in WORKER_CPU_FIELDS:
+                if wstate.get(wkey) is not None:
+                    workers_summary[wname][key] = wstate[wkey]
 
         tick_ev: dict[str, Any] = {
             "running": len(running_views),

@@ -318,6 +318,10 @@ All in `$DASTEAM_HOME/logs` unless noted:
 
 Each tick also publishes a summary to the store (`last_tick`): per host the running shards, measured CPU and budget, memory, and delivered work (standard shard-seconds credited per running shard, summed over 5-minute windows). On Linux it logs NFS latency per mount (logged only; admission does not use it).
 
+### Host CPU in the tick event
+
+The `tick` event gives the dispatcher host's CPU at its top: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval included), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget) and `cpu_throttled_cores` (logged only above 0). Each entry of its `workers` has the same four keys for that worker's host, as the worker measured them (`cpu_throttled_cores` also at 0); a key is absent when the worker does not report it (an earlier version has no `busy_cores`). Cost: about 90 bytes per worker and tick.
+
 ### Attempt times
 
 The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree_unusable` where one does) logs `times`, the epoch seconds of each step from the command's exit to the dispatcher, so the time a shard held its slot after its command ended can be split. Readers ignore keys they do not know; events from before carry no `times`.

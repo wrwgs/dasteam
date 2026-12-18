@@ -961,6 +961,7 @@ class QueueWorker:
             "containment": self.containment.name,
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
+            "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
             "queue_busy_cores": round(queue_busy_cores, 2),
             "throttled_cores": round(throttled_cores, 2),
