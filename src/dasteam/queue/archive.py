@@ -235,7 +235,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root", required=True)
     ap.add_argument("--built-from", default=None, help="pack: the source identity its build ran with")
     ap.add_argument("outputs", nargs="*")
-    a = ap.parse_args(argv)
+    # Intermixed: the outputs come after the options (`pack ... -- <outputs>`), which `parse_args`
+    # of Python 3.11 refuses once the action has taken the positionals (`*` matched none there).
+    a = ap.parse_intermixed_args(argv)
     ident = os.environ.get(IDENT_ENV) or None
     if a.action == "pack":
         ok, what = pack(a.dir, a.key, a.root, a.outputs, ident, a.built_from)
