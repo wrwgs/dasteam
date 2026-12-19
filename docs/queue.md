@@ -224,12 +224,15 @@ There is no sharing of builds between jobs: a job that needs a build names one o
 
 ## `requires`: capabilities of a host
 
-A shard that needs installed software only some hosts have states `requires` (`"requires": ["torch"]`; single command: `--requires torch`). The names are defined once, in the dispatcher's `config.toml`, each with a probe command:
+A shard that needs installed software only some hosts have states `requires` (`"requires": ["torch"]`, or `["torch", "node"]` for more than one; single command: `--requires torch`, repeated for each name). The names are defined once, in the dispatcher's `config.toml`, each with a probe command:
 
 ```toml
 [capabilities]
 torch = "python3 -c 'import torch'"   # exit 0: present
+node = "node --version"
 ```
+
+A test that skips when its software is missing passes on a host without it, so a shard that runs it states the name too: otherwise it may land on such a host and the test does not run.
 
 Each host runs the probes at its start (the dispatcher for its own host; each worker the dispatcher's probes, which it receives with its commands), each under a 60 s timeout on a thread of its own, and publishes the set it has (`queue workers`, the dashboard). A host that has not finished probing has none. A shard is placed only on a host that has every name it requires; while no online host has them it waits (`queue show`: `needs torch: no online host has it`, glyph `⚙`). A name the config does not define is refused at submit. A manifest never names a host.
 
