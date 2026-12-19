@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from dasteam.queue.runner import run_attempt
 from dasteam.queue.scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
@@ -50,7 +52,17 @@ class TreePreparationTests(unittest.TestCase):
             return receipt, log
 
     def test_preparation_time_does_not_consume_command_timeout(self):
-        receipt, log = self._run_with_locked_tree(1.2, 5, 0.8)
+        real_popen = subprocess.Popen
+
+        def delay_gate_release(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            # Let the lock expire while the child is still gated. The preparation clock must
+            # include this startup interval instead of losing the whole lock wait.
+            time.sleep(1.5)
+            return child
+
+        with mock.patch("dasteam.queue.runner.subprocess.Popen", side_effect=delay_gate_release):
+            receipt, log = self._run_with_locked_tree(1.2, 5, 0.8)
         self.assertEqual(receipt["exit_code"], 0)
         self.assertFalse(receipt["timed_out"])
         self.assertGreater(receipt["tree_preparation"]["duration_s"], 0.8)
