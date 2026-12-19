@@ -34,7 +34,6 @@ from dasteam.queue.scheduler import (
     home_reasons,
     _WorkerState,
     job_terminal_state,
-    needs_checkout,
     shard_specs,
     writes_home_wait,
 )
@@ -447,15 +446,14 @@ class TestPlacement(unittest.TestCase):
         self.assertEqual(home_reasons(_job(SHARDS, source_writes=False)),
                          {"W": "writes", "S": "writes", "O": "writes", "P": "writes"})
 
-    def test_a_worker_without_checkouts_takes_no_writer_nor_a_shard_after_one(self) -> None:
+    def test_a_worker_without_checkouts_takes_no_shard(self) -> None:
         job = _job(SHARDS)
         specs = shard_specs(job)
-        self.assertEqual([s for s in ("B", "W", "S") if needs_checkout(job, specs, s)], ["W", "S"])
         cand = CandidateShard(job_id="j1", shard_id="S", who="a", team="t", prio="medium", spec=specs["S"],
-                              ready_at=0.0, bound_gib=0.5, need_cores=1.0, expected_s=1.0, needs_checkout=True)
-        base = dict(name="m2", accepts=frozenset(), accepts_any=False, allow_exclusive=False, is_local=False,
+                              ready_at=0.0, bound_gib=0.5, need_cores=1.0, expected_s=1.0, has_commit=True)
+        base = dict(name="m2", allow_exclusive=False, is_local=False,
                     cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=10.0, active_mem_items=[],
-                    running=[], running_count=0, backpressure=None, max_starts=4, host_trees=True)
+                    running=[], running_count=0, backpressure=None, max_starts=4)
         self.assertEqual(_WorkerState(**base, checkouts=False).ineligible_reason(cand, None), "no-checkouts")
         self.assertIsNone(_WorkerState(**base, checkouts=True).ineligible_reason(cand, None))
 
@@ -501,9 +499,8 @@ class _ResultsCase(_Case):
         self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
         worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)))
         self.workers = {name: QueueWorker(
-            self.store, worker_cfg, name=name, queue_name="default", accepts={"task"},
-            qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
-            work_home=self.tmp / f"home-{name}", host_trees=self.tmp / f"trees-{name}",
+            self.store, worker_cfg, name=name, queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
+            work_home=self.tmp / f"home-{name}", checkouts_dir=self.tmp / f"checkouts-{name}",
             mirror_root=str(self.tmp / f"mirror-{name}")) for name in ("m2", "m3")}
         self.metrics = {"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)}
 
@@ -694,7 +691,7 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertEqual(self.row(job, "S")["attempt_host"], f"{REMOTE_HOST_PREFIX}m3")
         sees = "sees new from v1 | b changed | False | new.txt | True | False\n"
         self.assertIn(sees, self.log(job, "S"))  # in m3's checkout, without the undeclared write
-        self.assertIn("trees-m3/.checkouts/", self.log(job, "S"))
+        self.assertIn("checkouts-m3/.checkouts/", self.log(job, "S"))
         self.assertEqual(self.row(job, "H")["tree"], "home")
         self.assertIn(sees, self.log(job, "H"))
         self.assertGreaterEqual(float(self.row(job, "H")["started_at"]),

@@ -80,7 +80,6 @@ from .scheduler import (
     pick_memory_victim,
     plan,
     mem_model_summary,
-    own_host_tree,
     running_charge,
     reclaim_thrashing,
     run_host,
@@ -1007,7 +1006,6 @@ class Dispatcher:
             "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
-            "tree_max_files": self.qcfg.tree_max_files,
             **self._archive_fields(job, cand.spec),
             **self._writes_back_fields(job, cand.spec, attempt_n, home=True),
             "reap_grace_s": self.qcfg.reap_grace_s,
@@ -1135,7 +1133,6 @@ class Dispatcher:
             "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
-            "tree_max_files": self.qcfg.tree_max_files,
             **self._archive_fields(job, cand.spec),
             "reap_grace_s": self.qcfg.reap_grace_s,
             "cap_gib": cap_gib,
@@ -1149,27 +1146,22 @@ class Dispatcher:
         }
         snapshot = None
         if cand.tree == "host":
-            # The worker runs it in its copy of the workspace (`workspace` mapped to its host tree).
+            # The worker runs it in a checkout of the job's commit (`checkouts`; placement puts no
+            # shard of a job without one on a worker).
             run_spec["tree"] = "host"
             run_spec["workspace"] = str(job["manifest"].get("workspace") or "")
             snapshot = (worker_state.get("trees") or {}).get(job["id"])
-            # One snapshot per job and host: the tree is synced (or reused, `mirror.ensure_tree`)
-            # until a build of the job has finished in it (`build_hosts`: its outputs are there);
-            # after that a shard uses that tree and snapshot or none (a lost tree is never synced
-            # afresh under the outputs recorded there: the attempt exits TREE_UNUSABLE_EXIT, the
-            # outputs there are dropped, and the next build there syncs it again).
+            # One checkout per job and host: it is leased and prepared until a build of the job
+            # has finished in it (`build_hosts`: its outputs are there); after that a shard uses
+            # that checkout or none (a lost one is never prepared afresh under the outputs
+            # recorded there: the attempt exits TREE_UNUSABLE_EXIT, the outputs there are dropped,
+            # and the next build there prepares it again).
             run_spec["tree_sync"] = not any(
                 r["state"] == "done" and r["host"] == worker_name for r in job.get("build_hosts") or [])
             run_spec["snapshot"] = snapshot
-            if isinstance(job["manifest"].get("source"), dict):  # a worker with a git URL runs it in a checkout
-                run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
-                                      if k in ("project", "commit", "tree", "root")}
-                run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n, home=False))
-            if job["manifest"].get("persistent_tree"):  # the worker may run it in a generation (`generations`)
-                run_spec["persistent_tree"] = {
-                    "packages": sorted({str(s["cwd"]) for s in job["manifest"]["shards"] if s.get("kind") == "build"}),
-                    "queue_env": [v for v in DEFAULT_THREAD_ENV_VARS if v not in (cand.spec.get("env") or {})],
-                }
+            run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
+                                  if k in ("project", "commit", "tree", "root")}
+            run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n, home=False))
 
         self._check_collection_at_start(default)
         self.events.event(
@@ -1635,8 +1627,7 @@ class Dispatcher:
         writes (`job_paths`: what is no undeclared write). An apply row: the result it applies.
         Nothing for a job without results, nor at home for a shard that is no writer."""
         src = job["manifest"].get("source")
-        if (not isinstance(src, dict) or not isinstance(src.get("writes"), dict) or not self.qcfg.git_root
-                or no_build_job(job["manifest"].get("shards") or [])):
+        if not isinstance(src, dict) or not isinstance(src.get("writes"), dict) or not self.qcfg.git_root:
             return {}
         writers = result_writers(job)
         bare = str(source.bare_path(self.qcfg.git_root, str(src["project"])))
@@ -2141,8 +2132,8 @@ class Dispatcher:
         # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
         credits: dict[str, list[float]] = {DELIVERED_LOCAL: [0.0, 0.0]}
 
-        # Per worker with host trees: the jobs whose trees it keeps (`tree_jobs` of its command).
-        tree_jobs: dict[str, set[str]] = {w: set() for w, st in online_workers.items() if st.get("host_trees")}
+        # Per worker: the jobs whose checkouts it keeps (`tree_jobs` of its command).
+        tree_jobs: dict[str, set[str]] = {w: set() for w in online_workers}
 
         # 1. Reconcile running shards, receipts, cancellations, and runaway caps (local & remote workers)
         running_seen = 0
@@ -2194,11 +2185,6 @@ class Dispatcher:
                     wname = sh_host[len(REMOTE_HOST_PREFIX) :]
                     tok = str(sh.get("attempt_token") or "")
                     wstate = worker_states.get(wname)
-                    remote_private = own_host_tree(
-                        is_local=False,
-                        in_tree=not no_build_job(job["manifest"]["shards"]),
-                        host_trees=bool(wstate.get("host_trees")) if isinstance(wstate, dict) else False,
-                    )
                     w_online = wname in online_workers
                     w_receipts = (wstate.get("receipts") or {}) if isinstance(wstate, dict) else {}
                     w_units = (wstate.get("units") or {}) if isinstance(wstate, dict) else {}
@@ -2279,8 +2265,8 @@ class Dispatcher:
 
                         if (rc == TREE_UNUSABLE_EXIT and sh.get("tree") == "host"
                                 and not (cancel_all or sid in cancel_shards)):
-                            # Its host tree could not be used: the job runs no more shards in a
-                            # copy of its workspace on that worker (`jobs.tree_unusable`), its build
+                            # Its checkout could not be used: the job runs no more shards on that
+                            # worker (`jobs.tree_unusable`), its build
                             # outputs there are lost, and the shard is placed again (an instance
                             # there ends). Never a failure of the shard or the job.
                             self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
@@ -2485,7 +2471,7 @@ class Dispatcher:
                                 worker=wname,
                                 tree=str(sh.get("tree") or "home"),
                                 **_mapped_fields(
-                                    est, job["id"], private_copy=remote_private,
+                                    est, job["id"], private_copy=True,
                                     resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
                                 ),
                             )
@@ -2527,7 +2513,7 @@ class Dispatcher:
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
                                 tree=str(sh.get("tree") or "home"),
-                                **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
+                                **_mapped_fields(est, job["id"], private_copy=True, resident=0.0),
                             )
                         )
                         continue
@@ -2593,7 +2579,7 @@ class Dispatcher:
                                 idempotent=bool(spec.get("idempotent")),
                                 worker=wname,
                                 tree=str(sh.get("tree") or "home"),
-                                **_mapped_fields(est, job["id"], private_copy=remote_private, resident=0.0),
+                                **_mapped_fields(est, job["id"], private_copy=True, resident=0.0),
                             )
                         )
                     continue
@@ -3408,7 +3394,6 @@ class Dispatcher:
         worker_views: list[WorkerView] = [
             WorkerView(
                 name=LOCAL_WORKER_NAME,
-                accepts=frozenset({"build", "task"}),
                 allow_exclusive=True,
                 is_local=True,
                 cpu_budget=local_cpu_budget,
@@ -3427,10 +3412,8 @@ class Dispatcher:
             worker_views.append(
                 WorkerView(
                     name=wname,
-                    accepts=frozenset(wstate.get("accepts") or ["task"]),
                     allow_exclusive=False,
                     is_local=False,
-                    host_trees=bool(wstate.get("host_trees") and wstate.get("tree_file_limit")),
                     checkouts=bool((wstate.get("checkouts") or {}).get("url")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),
                     cpu_used=sum(r.counted_cores for r in w_running),
@@ -3595,7 +3578,7 @@ class Dispatcher:
             new_kill = sorted(next_kills.get(wname, set()))
             new_ack = sorted(next_acks.get(wname, set()))
             new_limit_ack = limit_acks.get(wname, [])
-            # A worker with host trees removes the trees of jobs not listed (and not running there).
+            # A worker releases the checkouts of jobs not listed (and not running there).
             new_trees = sorted(tree_jobs[wname]) if wname in tree_jobs else None
             pcmd = prev_cmds.get(wname) or {}
             if (
@@ -3670,7 +3653,6 @@ class Dispatcher:
                 "queue_working_set_v1_gib": wstate.get("queue_working_set_v1_gib"),
                 "queue_priv_gib": wstate.get("queue_priv_gib"),
                 "mapped_v1_by_tree": wstate.get("mapped_v1_by_tree"),
-                "accepts": wstate.get("accepts") or ["task"],
                 "containment": wstate.get("containment"),
                 "backpressure": wstate.get("backpressure"),
                 "refault_mib_s": wstate.get("refault_mib_s"),

@@ -89,8 +89,8 @@ the snapshot id, and `<dest>.lock` serializes the shards that sync one tree: the
 ones reuse the tree and see the outputs of earlier ones. A tree is a snapshot taken when it is
 first synced: a later change to the workspace is not seen there. The read-only snapshot tree under
 `srcs/` is published as for any source, so collection keeps the objects and identities of a tree
-in use like those of a mirror. Job trees live under a worker's host-trees directory
-(`job_tree_path`) and are removed at job end by the worker.
+in use like those of a mirror. Such trees are made by hand (`dasteam tree sync`): a worker runs
+every shard in a checkout of its job's commit (`checkouts`).
 
 A Lake cache on the same volume (restored outputs are hard links into it) is pruned under a cap
 by `cache_prune`, not here.
@@ -508,109 +508,6 @@ class MirrorStore:
             _remove_tree(tmp)
             raise
 
-    def refresh_tree(self, workspace: str | Path, dest: str | Path, prev: dict[str, list[Any]],
-                     exclude: frozenset[str] = TREE_EXCLUDE, *, max_files: int | None = None,
-                     metrics: dict[str, int] | None = None) -> tuple[str, int, dict[str, list[Any]]]:
-        """Bring the writable tree `dest` (a persistent generation) to a snapshot of `workspace` in
-        place: made as `sync_tree` makes a tree when it does not exist, else only what changed is
-        written, a changed file as a copy with the sync time as its mtime, and every entry the
-        snapshot does not have is removed except the names in `exclude` (build outputs, kept).
-        `prev`: each file as the last refresh left it ([object, inode, mtime_ns]); a file is
-        unchanged when its object, inode and mtime are as recorded. Returns the snapshot id, the
-        regular-file count and the new record of the files."""
-        src = os.path.realpath(workspace)
-        if not os.path.isdir(src):
-            raise MirrorError(f"workspace {workspace} is not a directory")
-        dest_p = Path(os.path.abspath(dest))
-        self.prepare()
-        with self.resolving():  # objects found now stay until the tree links or copies them
-            sdir = self.srcs / _hash(json.dumps([src, sorted(exclude)]))
-            sdir.mkdir(parents=True, exist_ok=True)
-            copied_sizes: list[int] = []
-            snapshot_sizes: list[int] = []
-            with self._flock(sdir / "lock", fcntl.LOCK_EX):
-                tree, listing = self._snapshot(src, sdir, exclude, max_files=max_files,
-                                               copied_sizes=copied_sizes, snapshot_sizes=snapshot_sizes)
-            os.utime(tree)
-            if dest_p.is_dir() and not dest_p.is_symlink():
-                files, changed = self._update(listing, dest_p, prev, exclude)
-            else:
-                if os.path.lexists(dest_p):
-                    os.unlink(dest_p)
-                self._materialize(listing, dest_p)
-                files = {}
-                for rel, obj in listing["files"].items():
-                    st = os.lstat(dest_p / rel)
-                    files[rel] = [obj, st.st_ino, st.st_mtime_ns]
-                changed = len(files)
-            if metrics is not None:
-                metrics.update(source_bytes_copied=sum(copied_sizes), snapshot_bytes=snapshot_sizes[0],
-                               changed_files=changed)
-        return tree.name, len(listing["files"]), files
-
-    def _update(self, listing: dict[str, Any], dest: Path, prev: dict[str, list[Any]],
-                exclude: frozenset[str]) -> tuple[dict[str, list[Any]], int]:
-        """`refresh_tree` on an existing tree: returns the record of its files and how many
-        files were written."""
-        sync_ns = time.time_ns()
-        dirs, want, links = set(listing["dirs"]), listing["files"], listing["links"]
-        for dp, dns, fns in os.walk(dest):  # remove what the snapshot no longer has
-            base = os.path.relpath(dp, dest)
-            prefix = "" if base == "." else f"{base}/"
-            keep = []
-            for n in dns:
-                p, rel = os.path.join(dp, n), prefix + n
-                if n in exclude:
-                    continue
-                if os.path.islink(p):
-                    if rel not in links:
-                        os.unlink(p)
-                elif rel in dirs:
-                    keep.append(n)
-                else:
-                    _remove_tree(Path(p))
-            dns[:] = keep
-            for n in fns:
-                rel = prefix + n
-                if n not in exclude and rel not in want and rel not in links:
-                    os.unlink(os.path.join(dp, n))
-        for rel in listing["dirs"]:  # parents first
-            p = dest / rel
-            if p.is_symlink() or (os.path.lexists(p) and not p.is_dir()):
-                os.unlink(p)
-            if not os.path.lexists(p):
-                os.mkdir(p)
-        files: dict[str, list[Any]] = {}
-        changed = 0
-        for rel, obj in want.items():
-            p = dest / rel
-            old = prev.get(rel)
-            try:
-                st = os.lstat(p)
-            except FileNotFoundError:
-                st = None
-            if (old is not None and old[0] == obj and st is not None and stat.S_ISREG(st.st_mode)
-                    and [st.st_ino, st.st_mtime_ns] == list(old[1:])):
-                files[rel] = old
-                continue
-            src = self.objects / obj[:2] / obj
-            tmp = p.parent / f".tmp-{p.name}-{uuid.uuid4().hex}"
-            shutil.copyfile(src, tmp)
-            os.chmod(tmp, os.stat(src).st_mode & 0o777)
-            os.utime(tmp, ns=(sync_ns, sync_ns))
-            os.replace(tmp, p)
-            st = os.lstat(p)
-            files[rel] = [obj, st.st_ino, st.st_mtime_ns]
-            changed += 1
-        for rel, target in links.items():
-            p = dest / rel
-            if p.is_symlink() and os.readlink(p) == target:
-                continue
-            if os.path.lexists(p):
-                os.unlink(p)
-            os.symlink(target, p)
-        return files, changed
-
     # ---- collection ----
 
     def collect_due(self) -> bool:
@@ -699,20 +596,8 @@ class MirrorStore:
         return out
 
 
-def job_trees_dir(host_trees: str | Path, job: str) -> Path:
-    """The directory of job `job`'s trees under a worker's host-trees directory."""
-    return Path(host_trees) / _safe_name(job)
-
-
-def job_tree_path(host_trees: str | Path, job: str, workspace: str) -> Path:
-    """Where a worker keeps job `job`'s writable tree of `workspace`: `<host_trees>/<job>/<key>`,
-    the key naming the workspace (its basename and a hash of its path)."""
-    ws = os.path.normpath(workspace)
-    return job_trees_dir(host_trees, job) / f"{_safe_name(os.path.basename(ws) or 'root')}-{_hash(ws, 12)}"
-
-
 def source_tree_id(value: object) -> str | None:
-    """Accept a full Git tree object name from a host-tree record."""
+    """Accept a full Git tree object name from a tree's record."""
     if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
         return value
     return None
@@ -761,13 +646,10 @@ def tree_record(dest: str | Path) -> dict[str, Any] | None:
 
 
 def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, job: str | None = None,
-                max_files: int | None = None, generation: bool = False,
-                source_identity: bool = False) -> dict[str, Any]:
-    """The writable tree `dest` of `workspace`: synced from the store under `root` by the first
-    caller, reused by later ones (module docstring, Writable trees). Returns its record with
-    `reused`: whether it existed. `generation`: `dest` is a persistent generation leased to `job`
-    (`generations`): the first caller of the job refreshes it in place (`refresh_tree`, its files
-    recorded in `<dest>.files.json`) and a failed refresh is recorded as `failed`. `source_identity`:
+                max_files: int | None = None, source_identity: bool = False) -> dict[str, Any]:
+    """The writable tree `dest` of `workspace` (`dasteam tree sync`): synced from the store under
+    `root` by the first caller, reused by later ones (module docstring, Writable trees). Returns
+    its record with `reused`: whether it existed. `source_identity`:
     the sync also records the source identity of the workspace's checkout as it is
     (`gittree.identity`) as `source_ident` when it is the same before and after the sync, else the
     reason as `source_ident_reason` (archive transfer)."""
@@ -779,8 +661,7 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         rec = tree_record(dest_p)
-        if (rec is not None and rec.get("source") == src and dest_p.is_dir() and "failed" not in rec
-                and (not generation or rec.get("job") == job)):
+        if rec is not None and rec.get("source") == src and dest_p.is_dir() and "failed" not in rec:
             if "file_count" not in rec:
                 # Markers written by older workers have no count. Exclude generated trees just
                 # as the source snapshot does, and retain the result for subsequent shards.
@@ -791,26 +672,12 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
                 rec["file_count"] = count
                 atomic_write_text(marker, json.dumps(rec))
             return {**rec, "reused": True, "source_bytes_copied": 0}
-        if not generation and os.path.lexists(dest_p):
+        if os.path.lexists(dest_p):
             _remove_tree(dest_p)  # an interrupted sync, or the tree of another source
         before, before_reason = _clean_git_tree(src)
         ident_before = gittree.identity(src) if source_identity else None
         metrics: dict[str, int] = {}
-        if generation:
-            files_p = dest_p.parent / f"{dest_p.name}.files.json"
-            try:
-                prev = json.loads(files_p.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                prev = {}
-            try:
-                snap, file_count, files = MirrorStore(root).refresh_tree(
-                    src, dest_p, prev if isinstance(prev, dict) else {}, max_files=max_files, metrics=metrics)
-            except Exception as e:
-                atomic_write_text(marker, json.dumps({"source": src, "job": job, "failed": str(e)}))
-                raise
-            atomic_write_text(files_p, json.dumps(files))
-        else:
-            snap, file_count = MirrorStore(root).sync_tree(src, dest_p, max_files=max_files, metrics=metrics)
+        snap, file_count = MirrorStore(root).sync_tree(src, dest_p, max_files=max_files, metrics=metrics)
         rec = {"source": src, "snapshot": snap, "job": job, "synced_at": round(time.time(), 3),
                "file_count": file_count, **metrics}
         after, after_reason = _clean_git_tree(src)
@@ -830,16 +697,9 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
         os.close(fd)
 
 
-def remove_tree(path: str | Path) -> None:
-    """Remove a job's directory of trees (whatever a build left in it)."""
-    p = Path(path)
-    if p.is_dir() and not p.is_symlink():
-        _remove_tree(p)
-
-
 def rewrite_run_spec(spec: dict[str, Any], workspace: str, tree: str) -> dict[str, Any]:
-    """`spec` for a run in the host tree `tree`: the workspace prefix, as given and as its real path,
-    replaced by the tree's path (at path boundaries, `rewrite_prefix`) in its `cwd`, its env
+    """`spec` for a run in the tree `tree` (a checkout, `checkouts`): the workspace prefix, as
+    given and as its real path, replaced by the tree's path (at path boundaries, `rewrite_prefix`) in its `cwd`, its env
     values and its command. A run that would still name a path in the workspace (`path_residue`)
     is refused (`MirrorError`): in the tree it would read or write the workspace the home build is
     building, so it runs on the home build instead."""

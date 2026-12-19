@@ -185,74 +185,41 @@ def run_gate(argv: list[str]) -> int:
         prep_started_at = (float(claim_data["started_at"]) if claim_data is not None and "started_at" in claim_data
                            else now_ts())
         prep_path = Path(str(spec["receipt_path"]) + ".tree-prep")
-        # A shard of a job placed on this worker runs in its per-job copy of the workspace, or in a
-        # checkout of its commit. Until a shard of the job has finished in it, a shard syncs it or
-        # reuses it; after that it must be the tree its job's shards ran in, with the snapshot
-        # (or commit) they saw.
-        if tree.get("checkout"):
-            # A job with a commit: its checkout (`checkouts`), the checkout root mapped into the run.
-            got = _checkout_run(tree, spec)
-            if isinstance(got, str):
-                print(f"dasteam tree: cannot use a checkout of {(tree.get('source') or {}).get('commit')}: {got}",
-                      flush=True)
-                atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
-                                  "file_count": None, "reason": got, "ok": False}))
-                return TREE_UNUSABLE_EXIT
-            spec, rec, how = got
-            wb = spec.get("writes_back")
-            why = _checkout_before(tree, spec, wb, rec["path"]) if isinstance(wb, dict) else None
-            if why is not None:
-                print(f"dasteam tree: cannot bring the results before {spec.get('shard_id')} into "
-                      f"{rec['path']}: {why}", flush=True)
-                atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
-                                  "file_count": None, "reason": why, "ok": False}))
-                return TREE_UNUSABLE_EXIT
-        elif tree.get("sync"):
-            try:
-                rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
-                                         max_files=int(spec.get("tree_max_files", 60000)),
-                                         generation=bool(tree.get("generation")),
-                                         source_identity=bool(spec.get("source_identity")))
-            except Exception as e:
-                print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
-                atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
-                                  "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
-                                  "file_count": None, "reason": str(e), "ok": False}))
-                return TREE_UNUSABLE_EXIT
-            how = "reused" if rec["reused"] else "synced"
-        else:
-            rec = mirror.tree_record(tree["path"]) or {}
-            want = tree.get("snapshot")
-            if not os.path.isdir(tree["path"]) or not rec or (want and rec.get("snapshot") != want):
-                print(f"dasteam tree: {tree['path']} is not the tree its job's shards ran in "
-                      f"(snapshot {rec.get('snapshot')}, expected {want})", flush=True)
-                atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
-                                  "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
-                                  "file_count": None, "reason": "expected host tree unavailable", "ok": False}))
-                return TREE_UNUSABLE_EXIT
-            how = "used"
+        # A shard of a job placed on this worker runs in a checkout of its commit (`checkouts`),
+        # the checkout root mapped into the run. Until a shard of the job has finished in it, a
+        # shard leases and prepares it; after that it must be the checkout its job's shards ran in.
+        got = _checkout_run(tree, spec)
+        if isinstance(got, str):
+            print(f"dasteam tree: cannot use a checkout of {(tree.get('source') or {}).get('commit')}: {got}",
+                  flush=True)
+            atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                              "file_count": None, "reason": got, "ok": False}))
+            return TREE_UNUSABLE_EXIT
+        spec, rec, how = got
+        wb = spec.get("writes_back")
+        why = _checkout_before(tree, spec, wb, rec["path"]) if isinstance(wb, dict) else None
+        if why is not None:
+            print(f"dasteam tree: cannot bring the results before {spec.get('shard_id')} into "
+                  f"{rec['path']}: {why}", flush=True)
+            atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                              "file_count": None, "reason": why, "ok": False}))
+            return TREE_UNUSABLE_EXIT
         source_tree = mirror.source_tree_id(rec.get("source_tree"))
         print(f"dasteam tree: {rec.get('path') or tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
         tree_prep_record = {"duration_s": round(time.monotonic() - prep_start, 3),
                             "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
                             "file_count": rec.get("file_count"), "action": how, "ok": True,
-                            "snapshot_bytes": rec.get("snapshot_bytes"),
-                            "source_bytes_copied": rec.get("source_bytes_copied") if how == "synced" else 0}
-        if tree.get("checkout"):
-            tree_prep_record.update(path=rec["path"], snapshot=rec["snapshot"])
+                            "snapshot_bytes": rec.get("snapshot_bytes"), "source_bytes_copied": 0,
+                            "path": rec["path"], "snapshot": rec["snapshot"]}
 
     # The source identity of the tree it runs in, for archive transfer (`archive`, `gittree`): a
     # checkout's is its job's commit tree (the same Git tree of the whole workspace, taken at
-    # submit); a host tree's is from its sync (its sources are read-only links, so it holds for the
-    # tree's life); the workspace's is as it is now. Recorded beside the receipt (`run_attempt`).
+    # submit); the workspace's is as it is now. Recorded beside the receipt (`run_attempt`).
     ident: str | None = None
     if spec.get("source_identity"):
-        if tree and tree.get("checkout"):
+        if tree:
             got = (tree.get("source") or {}).get("tree")
             ident = got if isinstance(got, str) and got else None
-        elif tree:
-            got = rec.get("source_ident")
-            ident = got if isinstance(got, str) else None
         else:
             ident, why = gittree.identity(str(spec.get("source_root") or spec.get("cwd") or os.getcwd()))
             if ident is None:
@@ -309,7 +276,7 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
     the commit, `source_tree`) and how it was had (`checkouts.CheckoutPool.prepare`); or why
     there is none."""
     src = tree.get("source") or {}
-    pool = checkouts.CheckoutPool(tree["host_trees"], str(tree["url"]), int(tree.get("limit") or 0))
+    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
     try:
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
                                  sync=bool(tree.get("sync")))
@@ -326,7 +293,7 @@ def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, A
     the partial writes of the one before). The shard's start is recorded on the lease. None, or
     why it could not be done."""
     src = tree.get("source") or {}
-    pool = checkouts.CheckoutPool(tree["host_trees"], str(tree["url"]), int(tree.get("limit") or 0))
+    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
     try:
         with pool.job_lock(str(tree["job"])) as cid:
             done = set(pool.lease_record(cid).get("applied") or [])
@@ -351,13 +318,13 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
     tree = spec.get("tree") or {}
     in_checkout = bool(tree.get("checkout"))
     if not in_checkout and not wb.get("home"):
-        return  # a host tree: placement runs no shard that needs it there (`no-checkouts`)
+        return
     top = str((prep or {}).get("path") or "") if in_checkout else str(wb.get("root") or "")
     paths = [str(p) for p in wb.get("paths") or []]
     note: list[str] = []
     pool = None
     if in_checkout:
-        pool = checkouts.CheckoutPool(tree["host_trees"], str(tree["url"]), int(tree.get("limit") or 0))
+        pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
         url = source.project_url(pool.url, str((tree.get("source") or {}).get("project")))
         alternates: list[str] = []
     else:

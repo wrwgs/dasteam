@@ -57,6 +57,8 @@ REMOVED_QUEUE_KEYS = {
     "mem_tail_k": "removed: each reservation is its command's peak quantile at 1 - mem_exceed_target "
                   "and the tails add with factor 1; set mem_exceed_target instead",
     "workers": "removed: each machine names the git server in its own [machine] remote",
+    "tree_max_files": "removed: a worker runs every shard in a checkout of its job's commit, not a host tree",
+    "persistent_tree_limit": "removed: a worker's checkouts are kept from job to job (checkout_limit)",
 }
 
 
@@ -98,9 +100,7 @@ class QueueConfig:
     shard_cap_margin: float = 1.25
     long_step_s: float = 300.0
     max_shard_s: float = 1800.0  # hard ceiling; no manifest field lifts it
-    tree_prepare_timeout_s: float = 600.0  # separate limit for remote host-tree preparation
-    tree_max_files: int = 60000  # regular-file limit for host-tree preparation
-    persistent_tree_limit: int = 0  # persistent host-tree generations a worker keeps (0: none)
+    tree_prepare_timeout_s: float = 600.0  # separate limit for a run's checkout preparation on a worker
     # The git server (`queue/source.py`): the directory of the bare repositories on the
     # coordinator (None: it keeps none, and jobs carry no commit), and the largest untracked file and the
     # total of the untracked files a job's commit takes; more refuses the submit.
@@ -494,8 +494,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "long_step_s",
         "max_shard_s",
         "tree_prepare_timeout_s",
-        "tree_max_files",
-        "persistent_tree_limit",
         "submit_untracked_max_mib",
         "submit_untracked_total_mib",
         "checkout_limit",
@@ -516,10 +514,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.mem_exceed_target must be a share in (0, 0.5), not {qc.mem_exceed_target!r}")
     if qc.tree_prepare_timeout_s <= 0:
         raise ValueError(f"queues.{name}.tree_prepare_timeout_s must be positive")
-    if qc.tree_max_files <= 0:
-        raise ValueError(f"queues.{name}.tree_max_files must be positive")
-    if qc.persistent_tree_limit < 0:
-        raise ValueError(f"queues.{name}.persistent_tree_limit must not be negative")
     if qc.checkout_limit < 0:
         raise ValueError(f"queues.{name}.checkout_limit must not be negative")
     if qc.submit_untracked_max_mib <= 0:

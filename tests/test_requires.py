@@ -27,7 +27,8 @@ from dasteam.queue.scheduler import LOCAL_HOST, Accounts, History, PlanEstimate,
 from dasteam.queue.worker import QueueWorker, worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
-from test_job_placement import BUILD_JOB, NO_BUILD_JOB, PASS, QUEUE, FakeTreeWorker, _Case
+from test_git_source import worker_config
+from test_job_placement import BUILD_JOB, NO_BUILD_JOB, PASS, QUEUE, FakeTreeWorker, _Case, commit_of
 
 TORCH = {"torch": "exit 0"}  # the probe's command; replaced per host in these tests
 
@@ -156,7 +157,7 @@ class TestNoRequiresPlacesAsBefore(unittest.TestCase):
 
         def job(jid: str, specs: list[dict], created: float) -> dict:
             return {"id": jid, "state": "queued", "prio": "medium", "who": "alice", "team": "default",
-                    "created_at": created, "manifest": {"workspace": "/w", "shards": specs},
+                    "created_at": created, "manifest": {"workspace": "/w", "source": commit_of("/w"), "shards": specs},
                     "shards": [{"shard_id": s["id"], "state": "pending" if s["after"] else "ready", "ready_at": created}
                                for s in specs]}
 
@@ -166,9 +167,9 @@ class TestNoRequiresPlacesAsBefore(unittest.TestCase):
             def est(cand: Any, worker: str | None) -> PlanEstimate:
                 return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=float(cand.spec["cores"]),
                                     expected_s=60.0 * (0.5 if worker == "mac2" else 1.0))
-            workers = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
+            workers = [WorkerView(name=LOCAL_HOST, allow_exclusive=True,
                                   is_local=True, cpu_budget=4.0, avail_room_gib=20.0, capabilities=caps),
-                       WorkerView(name="mac2", accepts=frozenset({"task"}), host_trees=True, cpu_budget=6.0,
+                       WorkerView(name="mac2", checkouts=True, cpu_budget=6.0,
                                   avail_room_gib=20.0, capabilities=caps)]
             res = plan(jobs=json.loads(json.dumps(jobs)), running=[], cores_effective=16.0, outside_busy_cores=0.0,
                        mem_headroom_gib=20.0, accounts=Accounts(), history=History(),
@@ -258,8 +259,8 @@ class TestSubmit(_SubmitCase):
 
 class TestProbes(_SubmitCase):
     def worker(self) -> QueueWorker:
-        w = QueueWorker(self.store, self.cfg, name="mac2", queue_name=QUEUE, containment=PosixPgidBackend(),
-                        work_home=self.home)
+        w = QueueWorker(self.store, worker_config(self.cfg), name="mac2", queue_name=QUEUE, containment=PosixPgidBackend(),
+                        work_home=self.home, checkouts_dir=self.home / "checkouts")
         self.addCleanup(w._release_lock)
         return w
 

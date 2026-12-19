@@ -18,6 +18,7 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.db import LocalStore
+from test_git_source import worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -45,8 +46,8 @@ class TestWorkerHostCpuInTick(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_worker_entry_of_the_tick_event_has_its_host_cpu(self) -> None:
-        worker = QueueWorker(self.store, self.cfg, name="w1", queue_name="q", qcfg_override=self.qcfg,
-                             containment=PosixPgidBackend(), work_home=self.root / "w1")
+        worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
+                             containment=PosixPgidBackend(), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
         with mock.patch.object(worker.sampler, "sample", return_value=_metrics(5.0)), \
                 mock.patch.object(worker, "_cpu_throttled_cores", return_value=1.5):
             state = worker.tick()
@@ -63,8 +64,8 @@ class TestWorkerHostCpuInTick(unittest.TestCase):
         self.assertEqual(_last_tick(disp)["busy_cores"], 1.0)
 
     def test_a_worker_that_does_not_report_them_has_none(self) -> None:
-        worker = QueueWorker(self.store, self.cfg, name="w1", queue_name="q", qcfg_override=self.qcfg,
-                             containment=PosixPgidBackend(), work_home=self.root / "w1")
+        worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
+                             containment=PosixPgidBackend(), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
         with mock.patch.object(worker.sampler, "sample", return_value=_metrics(5.0)):
             worker.tick()
         # A worker of an earlier version: its state has no host total.
