@@ -29,8 +29,8 @@ from dasteam.adapters.stop_hook import evaluate_stop_hook
 from dasteam.daemon.monitor import TeamMonitor
 from dasteam.cli import run_cli
 from dasteam.config import load_config
-from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MANAGED_ENV, Managed, fill_prompt, join_refusal,
-                                  pid_alive, state_name)
+from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MANAGED_ENV,
+                                  MANAGED_START_ENV, Managed, fill_prompt, join_refusal, pid_alive, state_name)
 from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
 from dasteam.managed.cli import run_managed
@@ -337,6 +337,8 @@ class TestManagedTmux(unittest.TestCase):
         self.assertEqual(self.h.wait_file(self.h.out / "codex-Ares.argv").splitlines(), [*remote(self.h.env["HOME"]), "Only for Ares"])
         env = dict(line.split("=", 1) for line in self.h.wait_file(self.h.out / "claude-Hermes.env").splitlines() if "=" in line)
         self.assertEqual(env[MANAGED_ENV], "alpha/Hermes")
+        self.assertEqual(env[MANAGED_START_ENV],
+                         self.h.store.managed_member(topic="alpha", name="Hermes")["start_token"])
         self.assertEqual(env["DASTEAM_HOME"], str(self.h.home))
         self.assertTrue(env["TMUX"].startswith(str(self.h.tmux.socket_path())))
         # The member's CLI may join its team from its session, and from nowhere else.

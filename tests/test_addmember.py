@@ -60,7 +60,7 @@ const snap = { token: "page-secret-not-for-storage" };
 let activePopup = "addmember";
 const setPopup = x => { activePopup = x; };
 eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "submitAdd", "addBrowse", "termGet", "termPost"].map(fn).join("\n"));
-const team = (topic, template) => ({ topic, host: "host", clis: ["claude"], proxies: [], proxy_clis: ["claude"], prompt_template: template });
+const team = (topic, template) => ({ topic, host: "host", clis: ["claude"], proxies: [], proxy_clis: ["claude"], ssh_hosts: ["box"], prompt_template: template });
 const calls = [], posted = [];
 const listings = {
   "": { path: "/home/user", parent: null, entries: ["work"], truncated: false },
@@ -83,33 +83,38 @@ const fill = (a, cwd, prompt) => {
 };
 const button = (root, text) => root.all().find(n => n.tag === "button" && text.test(n.textContent));
 (async () => {
-// A successful add remembers only this team's cwd and edited prompt, never the page credential.
+// A successful add remembers only this team's cwd, host and edited prompt, never the page credential.
 const t = team("t", "Template for {name}");
 const first = addCard(t);
 assert.equal(first.f.prompt.value, "Template for {name}");
+assert.deepEqual(first.f.host.children.map(o => o.value), ["", "box"]);
+assert.equal(first.f.host.value, "");  // default: this machine
 fill(first, "/work/t", "Edited first prompt");
+first.f.host.value = "box";
 await submitAdd(first);
-assert.deepEqual(posted[0][1].prompt, "Edited first prompt");
+assert.deepEqual([posted[0][1].prompt, posted[0][1].host], ["Edited first prompt", "box"]);
 assert.equal(posted[0][0], "term/t/add");
 const saved = () => JSON.parse(stored.get("dasteam-add-member") || "{}");
-assert.deepEqual(saved().t, { cwd: "/work/t", prompt: "Edited first prompt" });
+assert.deepEqual(saved().t, { cwd: "/work/t", prompt: "Edited first prompt", host: "box" });
 assert.ok(![...stored.values()].some(v => v.includes(snap.token)));
 
-// Reopening the popup and a fresh page (a new form over the same storage) prefill both fields.
+// Reopening the popup and a fresh page (a new form over the same storage) prefill all three fields.
 for (const reloaded of [addCard(t), addCard(t)]) {
   assert.equal(reloaded.f.cwd.value, "/work/t");
   assert.equal(reloaded.f.prompt.value, "Edited first prompt");
+  assert.equal(reloaded.f.host.value, "box");
 }
 
 // Another team has independent state, and saving it does not overwrite the first team's record.
 const u = team("u", "U template");
 const other = addCard(u);
-assert.deepEqual([other.f.cwd.value, other.f.prompt.value], ["", "U template"]);
+assert.deepEqual([other.f.cwd.value, other.f.prompt.value, other.f.host.value], ["", "U template", ""]);
 fill(other, "/work/u", "U edited");
 await submitAdd(other);
-assert.deepEqual(saved().t, { cwd: "/work/t", prompt: "Edited first prompt" });
-assert.deepEqual(saved().u, { cwd: "/work/u", prompt: "U edited" });
-assert.deepEqual([addCard(t).f.cwd.value, addCard(u).f.cwd.value], ["/work/t", "/work/u"]);
+assert.equal(posted.at(-1)[1].host, null);
+assert.deepEqual(saved().t, { cwd: "/work/t", prompt: "Edited first prompt", host: "box" });
+assert.deepEqual(saved().u, { cwd: "/work/u", prompt: "U edited", host: null });
+assert.deepEqual([addCard(t).f.cwd.value, addCard(u).f.cwd.value, addCard(u).f.host.value], ["/work/t", "/work/u", ""]);
 
 // Reset immediately restores and remembers the team template. An unchanged template stays add-only:
 // the bridge fills it on the host, exactly as before remembered prompts were introduced.
@@ -117,7 +122,7 @@ const reset = button(first.form, /reset.*team.*template/i);
 assert.ok(reset, "the prompt has a visible reset-to-template control");
 await reset.on.click();
 assert.equal(first.f.prompt.value, "Template for {name}");
-assert.deepEqual(saved().t, { cwd: "/work/t", prompt: null });
+assert.deepEqual(saved().t, { cwd: "/work/t", prompt: null, host: "box" });
 assert.equal(addCard(t).f.prompt.value, "Template for {name}");
 fill(first, "/work/t", first.template);
 await submitAdd(first);

@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import socket
@@ -33,6 +34,7 @@ from .tmux import SOCKET, Tmux
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
 MANAGED_ENV = "DASTEAM_MANAGED"
+MANAGED_START_ENV = "DASTEAM_MANAGED_START"  # the credential of the registration's latest pane start
 HOST_NAME_ENV = "DASTEAM_HOST_NAME"  # what a host is called (a container's name), else its host name
 # The placeholders of the prompt templates (first, resume, reset). `level` and `free` are the
 # member's as its last session of its CLI recorded them, `listener` the command that arms a
@@ -50,6 +52,10 @@ DEFAULT_RESET_TEMPLATE = (
     "recorded; then follow the team skill's restart reference "
     "to restore your work from your status, tasks, mail and scratch trees, and continue.")
 ROOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+# SSH host names or aliases only: no user@host, options, whitespace, or shell punctuation. Every
+# remote host must also occur in the managed configuration, not merely match this grammar.
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,252}[A-Za-z0-9])?$")
+SSH_OPTIONS = ("BatchMode=yes", "NumberOfPasswordPrompts=0", "ServerAliveInterval=30")
 # How long a CLI has to exit after its exit signal, and again after SIGTERM.
 STOP_GRACE_S = 10.0
 # How long `add` waits for a running member to come between turns before it gives up.
@@ -149,6 +155,12 @@ def root_name(name: str) -> str:
     return disp
 
 
+def external_member(member: dict[str, Any]) -> dict[str, Any]:
+    """The one member-registration serialization for CLI, bridge and web clients. Launch and join
+    authorization read the credential from the store; no external member representation carries it."""
+    return {key: value for key, value in member.items() if key != "start_token"}
+
+
 def dasteam_argv() -> list[str]:
     """How to run this dasteam: the checkout's launcher, else the installed command."""
     launcher = Path(__file__).resolve().parents[3] / "bin" / "dasteam"
@@ -164,9 +176,10 @@ def _tmux_socket(tmux_env: str | None) -> str | None:
 
 
 def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, str]) -> str | None:
-    """Why root member `agent` may not join `topics` here: a managed team's root member joins
-    only from its own session in the team's server (`DASTEAM_MANAGED` and `$TMUX`, as `dasteam
-    managed run` sets them). None when it may."""
+    """Why root member `agent` may not join `topics` here: a local managed member joins only from
+    its own session in the team's server (`DASTEAM_MANAGED` and `$TMUX`, as `dasteam managed run`
+    sets them). A member with an execution host instead proves this registration's latest start by
+    presenting its current `DASTEAM_MANAGED_START`. None when it may join."""
     for topic in topics:
         team = store.managed_team(topic=topic)
         if team is None:
@@ -174,8 +187,14 @@ def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, st
         member = store.managed_member(topic=team["topic"], name=agent)
         mine = (env.get(MANAGED_ENV) or "").lower() == f"{team['topic']}/{agent}".lower()
         sock = _tmux_socket(env.get("TMUX"))
-        if member is not None and mine and sock is not None and Path(sock).name == team["socket"]:
-            continue
+        if member is not None and mine:
+            if member.get("host"):
+                stored = member.get("start_token")
+                supplied = env.get(MANAGED_START_ENV)
+                if stored and supplied and secrets.compare_digest(stored, supplied):
+                    continue
+            elif sock is not None and Path(sock).name == team["socket"]:
+                continue
         where = f"`dasteam managed attach {member['name']}` on {team['host']}" if member else \
             f"`dasteam managed add {agent} --cli ... --role ... --cwd ...` on {team['host']}"
         return (f"{team['topic']} is a managed team: its member {agent} joins from its own session ({where}), "
@@ -290,12 +309,59 @@ class Managed:
     def render_prompt(self, template: str, team: dict[str, Any], member: dict[str, Any]) -> str:
         return fill_prompt(template, self.prompt_values(team, member))
 
-    def run_argv(self, topic: str, name: str, *, fresh: bool, reset: bool = False) -> list[str]:
-        """The command a member's pane runs: `dasteam managed run NAME --team T`, on this store,
-        with `--fresh` or `--reset` (see `run`)."""
-        store_args = ["--home", str(self.config.home)] + (["--url", self.config.url] if self.config.url else [])
+    def ssh_hosts(self, topic: str) -> list[str]:
+        """The configured SSH host choices for `topic`: its team's override, else `[managed]
+        ssh_hosts`. The local choice is separate and needs no entry. Configuration is validated
+        here too, so no configured string can become an SSH option or shell syntax."""
+        cfg = self.config.managed
+        raw = cfg.get("ssh_hosts", [])
+        teams = cfg.get("teams", {})
+        if not isinstance(teams, dict):
+            raise UsageError("[managed] teams must be a table of per-team settings")
+        team = teams.get(topic)
+        if team is not None:
+            if not isinstance(team, dict):
+                raise UsageError(f"[managed.teams.{topic}] must be a table")
+            raw = team.get("ssh_hosts", [])
+        if not isinstance(raw, list):
+            raise UsageError("[managed] ssh_hosts (or its per-team override) must be a list of host names")
+        hosts = []
+        for host in raw:
+            if not isinstance(host, str) or not SSH_HOST_RE.fullmatch(host):
+                raise UsageError(f"invalid SSH host {host!r} in the managed configuration")
+            if host not in hosts:
+                hosts.append(host)
+        return hosts
+
+    def remote_host(self, topic: str, host: str) -> str:
+        """Validate one execution host by grammar and the team's configured choices."""
+        if not isinstance(host, str) or not SSH_HOST_RE.fullmatch(host):
+            raise UsageError(f"invalid SSH host {host!r}: use letters, digits, '.', '_' or '-', with no spaces")
+        if host not in self.ssh_hosts(topic):
+            raise UsageError(f"{host!r} is not a configured SSH host for {topic}")
+        return host
+
+    def run_argv(self, topic: str, name: str, *, fresh: bool, reset: bool = False,
+                 host: str | None = None, cwd: str | None = None, start_token: str) -> list[str]:
+        """The command a member's local pane runs. A local member runs `dasteam managed run` as
+        before; a remote member runs one quoted remote command through fixed SSH options. The
+        remote command is the plain `dasteam` on that host's PATH: DASTEAM_MANAGED and this start's
+        credential are set inline, and the remote environment and store are already configured."""
         how = ["--reset"] if reset else ["--fresh"] if fresh else []
-        return [*self.dasteam, *store_args, "managed", "run", name, "--team", topic, *how]
+        if host is None:
+            store_args = ["--home", str(self.config.home)] + (["--url", self.config.url] if self.config.url else [])
+            return [*self.dasteam, *store_args, "managed", "run", name, "--team", topic, *how]
+        remote = self.remote_host(topic, host)
+        argv = ["dasteam", "managed", "run", name, "--team", topic, *how]
+        command = shlex.join(["env", f"{MANAGED_ENV}={topic}/{name}", f"{MANAGED_START_ENV}={start_token}", *argv])
+        if cwd is not None:
+            command = f"cd -- {shlex.quote(cwd)} && exec {command}"
+        options = [opt for value in SSH_OPTIONS for opt in ("-o", value)]
+        return ["ssh", "-t", *options, remote, command]
+
+    def _pane_env(self, member: dict[str, Any]) -> dict[str, str] | None:
+        """A local pane carries its start credential in its environment; SSH carries it inline."""
+        return None if member.get("host") else {MANAGED_START_ENV: member["start_token"]}
 
     def _need_server(self, start: bool) -> None:
         if self.tmux.running():
@@ -306,7 +372,8 @@ class Managed:
 
     def add(self, name: str | None, *, cli: str, role: str, cwd: str, model: str | None = None,
             prompt: str | None = None, args: list[str] | None = None, proxy: str | None = None,
-            start_server: bool = True, wait_s: float = MOVE_WAIT_S, say: Any = lambda text: None) -> dict[str, Any]:
+            host: str | None = None, start_server: bool = True, wait_s: float = MOVE_WAIT_S,
+            say: Any = lambda text: None) -> dict[str, Any]:
         """Register a member and create its session, which starts its CLI with its first prompt.
         A member running outside a session on this host is moved into it with its conversation
         (see `_move`); `say` reports each step of a move. A blank `name` (None or empty): the
@@ -326,9 +393,11 @@ class Managed:
         if not path.is_dir():
             raise UsageError(f"--cwd {cwd}: no such directory on {self.host}")
         team = self.team()
+        host = self.remote_host(team["topic"], host) if host is not None else None
         self._need_server(start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
-                                  "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None}
+                                  "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
+                                  "host": host, "start_token": secrets.token_urlsafe(24)}
         running = None
         if name is None:
             member = self._register_proposed(team, fields, say)
@@ -338,20 +407,25 @@ class Managed:
             running = self.store.get_session(agent=name)
             if running is not None and running.get("parent_agent"):
                 running = None
+            if running is not None and host is not None:
+                raise UsageError(f"{name} is running: a conversation does not move to another execution host; "
+                                 f"end it there (`msg retire`, then exit its CLI), then `add` starts it fresh on {host}")
             if running is not None:
                 self._check_movable(running, cli)
             member = self.store.add_managed_member(topic=team["topic"], name=name, **fields)
         try:
             if running is None:
                 self.tmux.new_session(member["name"], member["cwd"],
-                                      self.run_argv(team["topic"], member["name"], fresh=True))
+                                      self.run_argv(team["topic"], member["name"], fresh=True, host=member.get("host"),
+                                                    cwd=member["cwd"], start_token=member["start_token"]),
+                                      env=self._pane_env(member))
             else:
                 self._move(team, member, running, wait_s=wait_s, say=say)
         except BaseException:
             self.tmux.kill_session(member["name"])
             self.store.remove_managed_member(topic=team["topic"], name=member["name"])
             raise
-        return {**member, "moved": running is not None, "named": name is None}
+        return {**external_member(member), "moved": running is not None, "named": name is None}
 
     # -- naming a member --------------------------------------------------------------------
 
@@ -472,7 +546,10 @@ class Managed:
             if not self._end_process(pid, ad.exit_signal, lambda: not pid_alive(pid), member["cli"]):
                 raise UsageError(f"{name}'s running CLI (pid {pid}) did not exit after SIGTERM")
         self._wait_pane_ended(name)
-        self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False))
+        self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False,
+                                                             host=member.get("host"), cwd=member["cwd"],
+                                                             start_token=member["start_token"]),
+                          env=self._pane_env(member))
         say(f"{name}: started in its session, resuming its conversation")
 
     def _attach(self, team: dict[str, Any], member: dict[str, Any], running: dict[str, Any], *, wait_s: float,
@@ -507,7 +584,10 @@ class Managed:
                                  f"(its status: {status or '(none)'})")
             time.sleep(self.poll_s)
         self._wait_pane_ended(name)
-        self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False))
+        self.tmux.respawn(name, member["cwd"], self.run_argv(team["topic"], name, fresh=False,
+                                                             host=member.get("host"), cwd=member["cwd"],
+                                                             start_token=member["start_token"]),
+                          env=self._pane_env(member))
         say(f"{name}: attached in its session, resuming its thread; its old terminal client still shows the "
             f"thread: close its old terminal")
 
@@ -550,14 +630,17 @@ class Managed:
         m = self.member(name)
         self._need_server(start_server)
         session = self.tmux.session_name(m["name"])
-        argv = self.run_argv(team["topic"], m["name"], fresh=fresh, reset=reset)
-        if session is None:
-            self.tmux.new_session(m["name"], m["cwd"], argv)
-            return {"name": m["name"], "started": True, "session_created": True}
-        pane = self.tmux.panes().get(session)
+        pane = self.tmux.panes().get(session) if session else None
         if pane is not None and not pane.dead:
             raise UsageError(f"{m['name']} is running (pid {pane.pid})")
-        self.tmux.respawn(session, m["cwd"], argv)
+        m = self.store.update_managed_member_start_token(topic=team["topic"], name=m["name"],
+                                                        start_token=secrets.token_urlsafe(24))
+        argv = self.run_argv(team["topic"], m["name"], fresh=fresh, reset=reset, host=m.get("host"), cwd=m["cwd"],
+                             start_token=m["start_token"])
+        if session is None:
+            self.tmux.new_session(m["name"], m["cwd"], argv, env=self._pane_env(m))
+            return {"name": m["name"], "started": True, "session_created": True}
+        self.tmux.respawn(session, m["cwd"], argv, env=self._pane_env(m))
         return {"name": m["name"], "started": True, "session_created": False}
 
     def stop(self, name: str) -> dict[str, Any]:
@@ -584,8 +667,11 @@ class Managed:
         its Stop hook recorded when it runs in the pane (never a shared server, which an older
         registration may have recorded), else the pane's process. A launcher that
         runs the CLI as its child (`agent-dispatch` runs agy so) is the pane's process, and its
-        exit signal would end the launcher before the CLI."""
+        exit signal would end the launcher before the CLI. For a remote registration the local
+        pane process is `ssh`, never the remote CLI's recorded process id."""
         last = self.store.cli_session(agent=m["name"], cli=m["cli"])
+        if m.get("host"):  # the recorded CLI pid belongs to the remote host; the local pane process is ssh
+            return pane_pid
         pid = int((last or {}).get("cli_pid") or 0)
         if pid > 1 and descends_from(pid, pane_pid) and not adapter(m["cli"]).is_shared_server(pid):
             return pid
@@ -615,12 +701,15 @@ class Managed:
             if pane is not None and not pane.dead:
                 out.append({"name": m["name"], "action": "running"})
                 continue
-            argv = self.run_argv(team["topic"], m["name"], fresh=False)
+            m = self.store.update_managed_member_start_token(topic=team["topic"], name=m["name"],
+                                                            start_token=secrets.token_urlsafe(24))
+            argv = self.run_argv(team["topic"], m["name"], fresh=False, host=m.get("host"), cwd=m["cwd"],
+                                 start_token=m["start_token"])
             if session is None:
-                self.tmux.new_session(m["name"], m["cwd"], argv)
+                self.tmux.new_session(m["name"], m["cwd"], argv, env=self._pane_env(m))
                 out.append({"name": m["name"], "action": "created"})
             else:
-                self.tmux.respawn(session, m["cwd"], argv)
+                self.tmux.respawn(session, m["cwd"], argv, env=self._pane_env(m))
                 out.append({"name": m["name"], "action": "respawned"})
         return {"topic": team["topic"], "server_started": started, "members": out}
 
@@ -633,7 +722,7 @@ class Managed:
         if live is not None and team["topic"] in (live.get("topics") or []) and not force:
             raise UsageError(f"{m['name']} has not retired (`msg retire --as {m['name']}`, or `remove --force`)")
         self.tmux.kill_session(self.tmux.session_name(m["name"]) or m["name"])
-        return self.store.remove_managed_member(topic=team["topic"], name=m["name"])
+        return external_member(self.store.remove_managed_member(topic=team["topic"], name=m["name"]))
 
     def attach_argv(self, name: str) -> tuple[list[str], dict[str, str]]:
         """The command that attaches this terminal to the member's session, and its environment:
@@ -682,7 +771,7 @@ class Managed:
             sessions = {k.lower(): v for k, v in ((state or {}).get("sessions") or {}).items()}
             members = []
             for m in self.store.list_managed_members(topic=team["topic"]):
-                members.append({**m, "session": sessions.get(m["name"].lower()), "state_known": state is not None})
+                members.append({**external_member(m), "session": sessions.get(m["name"].lower()), "state_known": state is not None})
             out.append({"topic": team["topic"], "host": team["host"], "bridge_url": team.get("bridge_url"),
                         "online": state is not None, "server": (state or {}).get("server"), "members": members})
         return out
@@ -731,4 +820,6 @@ class Managed:
         return 0  # not reached
 
 
-__all__ = ["CONTROLS", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE", "MANAGED_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "name_prompt", "root_name", "run_model"]
+__all__ = ["CONTROLS", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE", "MANAGED_ENV",
+           "MANAGED_START_ENV", "Managed", "SOCKET", "fill_prompt", "join_refusal", "name_prompt", "root_name",
+           "run_model"]
