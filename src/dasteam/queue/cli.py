@@ -531,7 +531,7 @@ def _submit_manifest(
             except source.GitError as e:
                 notes.append(f"its writers run on this host: cannot tell which writes are ignored ({e})")
         else:
-            notes.append(f"no commit for this job ({why}): it runs without one, in host trees spread per shard")
+            notes.append(f"no commit for this job ({why}): it runs only on the dispatcher's host")
     job = store.submit_job(
         queue_name=queue_name,
         who=who,
@@ -1033,7 +1033,6 @@ def build_parser() -> StrictQueueParser:
     # worker / workers
     pwk = sub.add_parser("worker", help="run headless remote queue worker (connects via DASTEAM_URL)")
     pwk.add_argument("--name", help="worker name (default: hostname)")
-    pwk.add_argument("--accepts", default="task", help="comma-separated shard kinds to accept (default: task)")
     pwk.add_argument("--target-cpu", type=float, dest="target_cpu", help="override target CPU utilization fraction")
     pwk.add_argument("--cpu-limit", type=float, dest="cpu_limit", help="override cgroup CPU core ceiling")
     pwk.add_argument("--mem-limit", type=float, dest="mem_limit", help="override cgroup memory ceiling in GiB")
@@ -1046,22 +1045,19 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--stop-shards", action="store_true", help="kill running shards on worker exit")
     pwk.add_argument("--host-cgroups", dest="host_cgroups", action="store_true",
                      help="this worker owns its host's queue cgroups (as `[local] host_cgroups = true` in its home's config)")
-    pwk.add_argument("--host-trees", dest="host_trees", metavar="DIR",
-                     help="run instances of the jobs' host builds, and the shards that use them, in per-job copies of "
-                          "the workspace under DIR (on the mirror store's filesystem)")
+    pwk.add_argument("--checkouts", dest="checkouts_dir", metavar="DIR",
+                     help="where the checkouts live: every shard runs in a checkout of its job's commit, fetched from "
+                          "the git server of this machine's [machine] remote")
     pwk.add_argument("--mirror-root", dest="mirror_root", metavar="DIR",
-                     help="with --host-trees: the mirror store (default: $DASTEAM_MIRROR_ROOT)")
+                     help="the mirror store of `dasteam mirror`, which the worker collects (default: $DASTEAM_MIRROR_ROOT)")
     pwk.add_argument("--cache-dir", dest="cache_dirs", action="append", default=[], metavar="DIR",
                      help="a Lake cache of this host, pruned every 10 minutes under --cache-cap (repeatable)")
     pwk.add_argument("--cache-cap", dest="cache_cap", type=float, default=cache_prune.DEFAULT_CAP_GIB, metavar="GIB",
                      help="size cap of each --cache-dir's artifacts in GiB (default: %(default)s)")
     pwk.add_argument("--tree-env", dest="tree_env", action="append", default=[], metavar="NAME=VALUE",
-                     help="with --host-trees: an environment variable set only for runs in a host tree (repeatable)")
-    pwk.add_argument("--persistent-trees", dest="persistent_trees", type=int, metavar="N",
-                     help="with --host-trees: host trees kept from one job to the next for persistent_tree jobs "
-                          "(default: the queue config's persistent_tree_limit, else 0)")
+                     help="an environment variable set for the runs in checkouts (repeatable)")
     pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
-                     help="with --host-trees and the git server of this machine's [machine] remote: ready checkouts kept from one job to the next "
+                     help="ready checkouts kept from one job to the next "
                           "(default: the queue config's checkout_limit)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
@@ -1488,7 +1484,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return 1
 
         if args.cmd == "worker":
-            accepts = [x.strip() for x in (args.accepts or "").split(",") if x.strip()]
             wcfg = replace(qcfg)
             if args.target_cpu is not None:
                 wcfg.target_cpu = float(args.target_cpu)
@@ -1509,16 +1504,14 @@ def run_cli(argv: list[str] | None = None) -> int:
                 config,
                 name=args.name,
                 queue_name=queue_name,
-                accepts=accepts,
                 qcfg_override=wcfg,
                 stop_shards_on_exit=bool(args.stop_shards),
-                host_trees=args.host_trees,
+                checkouts_dir=args.checkouts_dir,
                 mirror_root=args.mirror_root,
                 cache_dirs=args.cache_dirs,
                 cache_cap_gib=args.cache_cap,
                 tree_env=_parse_tree_env(args.tree_env),
                 host_cgroups=bool(args.host_cgroups),
-                persistent_trees=args.persistent_trees,
                 checkout_limit=args.checkout_limit,
             )
             try:
@@ -1548,7 +1541,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     "online": online,
                     "age_s": round(age_s, 1),
                     "host": val.get("host"),
-                    "accepts": val.get("accepts") or ["task"],
                     "containment": val.get("containment"),
                     "running": len(val.get("units") or {}),
                     "cpu_budget": val.get("cpu_budget"),
@@ -1559,8 +1551,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     "pressure_reason": val.get("pressure_reason"),
                     "capabilities": val.get("capabilities"),
                 })
-                if isinstance(val.get("persistent_pool"), dict):
-                    items[-1]["persistent_pool"] = val["persistent_pool"]
                 if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
                     items[-1]["checkouts"] = val["checkouts"]
             if args.json:
@@ -1576,21 +1566,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                 return 0
             for it in items:
                 st = "online" if it["online"] else f"stale({fmt_age(it['age_s'])})"
-                acc = ",".join(it["accepts"])
                 bp = f" [{it['backpressure']}]" if it.get("backpressure") else ""
                 pr = f" [PRESSURE:{it['pressure_reason']}]" if it.get("pressure_reason") else ""
-                pool = it.get("persistent_pool") or {}
-                gens = (f" generations={pool.get('ready', 0)}/{pool.get('generations', 0)}/{pool.get('limit', 0)} ready"
-                        f" ({float(pool.get('ready_bytes') or 0) / 2**30:.1f}G, {pool.get('ready_size_unknown', 0)}"
-                        f" unmeasured)") if pool else ""
                 co = it.get("checkouts") or {}
                 cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
                        f" from {co.get('url')}") if co.get("url") else ""
                 print(
-                    f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
+                    f"{it['name']:<14} {st:<12} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
                     f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{gens}{cos}"
+                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{cos}"
                 )
             return 0
 

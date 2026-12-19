@@ -22,6 +22,7 @@ from dasteam.queue import cache_prune
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
+from test_git_source import worker_config
 
 KIND = cache_prune.ALERT_KIND
 
@@ -255,9 +256,8 @@ class TestWorkerPrunesItsCache(CacheCase):
         self.cfg = load_config(home=self.tmp / "home")
         self.store = LocalStore(self.cfg)
         self.worker = QueueWorker(
-            self.store, self.cfg, name="mac2", queue_name="default", accepts={"task"},
-            qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
-            work_home=self.tmp / "wh", cache_dirs=[str(self.cache)], cache_cap_gib=150 / cache_prune.GIB,
+            self.store, worker_config(self.cfg), name="mac2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
+            work_home=self.tmp / "wh", checkouts_dir=self.tmp / "wh" / "checkouts", cache_dirs=[str(self.cache)], cache_cap_gib=150 / cache_prune.GIB,
         )
         assert self.worker.cache_pruner is not None
         self.worker.cache_pruner.clock = lambda: self.now

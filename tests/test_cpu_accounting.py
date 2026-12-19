@@ -21,6 +21,7 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.queue_cpu import QueueCpuMeter
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
+from test_git_source import worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -117,8 +118,8 @@ class TestOutsideBusy(unittest.TestCase):
         qdir.mkdir(parents=True)
         stat = qdir / "cpu.stat"
         stat.write_text("usage_usec 0\n")
-        worker = QueueWorker(self.store, self.cfg, name="w1", queue_name="q", qcfg_override=self.qcfg,
-                             containment=CgroupV2Backend(qdir), work_home=self.root / "w1")
+        worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
+                             containment=CgroupV2Backend(qdir), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
         calls: list[float] = []
 
         def sample(_interval: float = 0.0) -> HostMetrics:

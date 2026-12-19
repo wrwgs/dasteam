@@ -21,7 +21,7 @@ from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import worker_state_key
 from dasteam.util import EX_USAGE, UsageError
-from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, _Case
+from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, _Case, with_commit
 from test_requires import _CapCase, _SubmitCase
 
 WHY = "dasteam's own placement test"
@@ -38,7 +38,7 @@ class _PinCase(_Case):
                                         base_dir=self.ws, queue_cfg=pinning(self.cfg.queue_config(QUEUE)),
                                         check_paths=False, team="default")
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
-                              label=job_id, manifest=manifest)
+                              label=job_id, manifest=with_commit(manifest, self.ws))
 
     def show(self, job_id: str) -> str:
         out = io.StringIO()
@@ -99,7 +99,7 @@ class TestPinnedHostMayNotRunIt(_CapCase):
                                         base_dir=self.ws, queue_cfg=pinning(self.cfg.queue_config(QUEUE)),
                                         check_paths=False, team="default")
         self.store.submit_job(job_id="j", queue_name=QUEUE, who="Hector", team="default", prio="medium",
-                              label="j", manifest=manifest)
+                              label="j", manifest=with_commit(manifest, self.ws))
         self.until(lambda: self.rows(self.store.get_job("j"))["t2"]["state"] == "done")
         self.rounds(2)
         rows = self.rows(self.store.get_job("j"))

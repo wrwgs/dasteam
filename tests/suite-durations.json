@@ -104,10 +104,6 @@
       "seconds": 0.938982,
       "tests": 6
     },
-    "test_generations": {
-      "seconds": 1.109037,
-      "tests": 9
-    },
     "test_git_source": {
       "seconds": 1.134868,
       "tests": 23
@@ -126,14 +122,6 @@
     },
     "test_history_kept": {
       "seconds": 1.023828,
-      "tests": 3
-    },
-    "test_host_tree_lost_review": {
-      "seconds": 4.913904,
-      "tests": 3
-    },
-    "test_host_tree_rewrite_review": {
-      "seconds": 0.00059,
       "tests": 3
     },
     "test_host_trees": {

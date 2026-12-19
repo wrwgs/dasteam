@@ -154,7 +154,7 @@ dasteam managed restore                  # after a host or container restart
 | [docs/scratch.md](docs/scratch.md) | The scratch report: classes, hardlink- and reflink-aware sizes, git state and landed rules, identifiers, verdicts, cost |
 | [docs/queue.md](docs/queue.md) | Manifests and `queue.toml`, priorities and approval, `after`, `requires`, placement, admission control, memory protection, containment, services |
 | [docs/prediction.md](docs/prediction.md) | Learned history, memory reservation (typical peak, spread, floor, order-statistic bound), the predictor, the model and its trainer |
-| [docs/machines.md](docs/machines.md) | Remote workers, host trees, local mirrors, Lake cache pruning, deployment topologies, shared installs |
+| [docs/machines.md](docs/machines.md) | Remote workers, checkouts, local mirrors, Lake cache pruning, deployment topologies, shared installs |
 | [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, `[web]` settings, Tailscale access, mail and owner questions |
 | [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminal cards of the dashboard |
 | [docs/github.md](docs/github.md) | Pull request and workflow run watches, the GitHub quota |

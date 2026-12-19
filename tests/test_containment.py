@@ -19,6 +19,7 @@ from dasteam.queue.cli import build_parser as queue_parser
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
+from test_git_source import worker_config
 
 
 class TestContainment(unittest.TestCase):
@@ -51,14 +52,14 @@ class TestContainment(unittest.TestCase):
             store = LocalStore(cfg)
             try:
                 Dispatcher(store, cfg, queue_name="q")
-                QueueWorker(store, cfg, name="w", queue_name="q", work_home=self.mount / "w")
+                QueueWorker(store, worker_config(cfg), name="w", queue_name="q", work_home=self.mount / "w", checkouts_dir=self.mount / "w" / "checkouts")
             finally:
                 store.close()
             detect.assert_not_called()
             # A worker may be told so on its command line (`queue worker --host-cgroups`) ...
             store = LocalStore(cfg)
             try:
-                QueueWorker(store, cfg, name="w", queue_name="q", work_home=self.mount / "w", host_cgroups=True)
+                QueueWorker(store, worker_config(cfg), name="w", queue_name="q", work_home=self.mount / "w", checkouts_dir=self.mount / "w" / "checkouts", host_cgroups=True)
             finally:
                 store.close()
             self.assertEqual(detect.call_count, 1)

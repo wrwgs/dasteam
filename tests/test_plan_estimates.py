@@ -28,6 +28,7 @@ from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, bucket, write_weights
 from dasteam.queue.predictor import default_estimate, weights_path
+from test_job_placement import with_commit
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
@@ -59,12 +60,12 @@ def params(dims: Dims, seed: int) -> list[float]:
 class FakeWorker:
     """A remote `queue worker` driven by a script: an attempt of a shard runs (an alive unit) for
     `ticks` of the worker's ticks after the one that started it, then ends with its receipt (None:
-    until killed); `script(shard, attempt)` gives `(ticks, receipt)`. With `trees` it keeps host
-    trees (the job's snapshot `snap-1`), so builds `per_host` get an instance on it."""
+    until killed); `script(shard, attempt)` gives `(ticks, receipt)`. It runs the shards in
+    checkouts (the job's snapshot `snap-1`), as every worker does."""
 
     def __init__(self, store: LocalStore, name: str, script: Callable[[str, int], tuple[int, dict | None]], *,
-                 trees: bool = False, cpu_budget: float = 8.0, room_gib: float = 20.0, max_starts: int = 4) -> None:
-        self.store, self.name, self.script, self.trees = store, name, script, trees
+                 cpu_budget: float = 8.0, room_gib: float = 20.0, max_starts: int = 4) -> None:
+        self.store, self.name, self.script = store, name, script
         self.cpu_budget, self.room_gib, self.max_starts = cpu_budget, room_gib, max_starts
         self.units: dict[str, dict[str, Any]] = {}
         self.receipts: dict[str, dict[str, Any]] = {}
@@ -99,15 +100,13 @@ class FakeWorker:
             self.units[tok] = {"shard": sid, "left": ticks, "receipt": receipt}
             self.started.append(sid)
         state: dict[str, Any] = {
-            "name": self.name, "t": time.time(), "seen_cmd_t": float(cmd.get("t") or 0.0), "accepts": ["task"],
+            "name": self.name, "t": time.time(), "seen_cmd_t": float(cmd.get("t") or 0.0),
             "containment": "fake", "cpu_budget": self.cpu_budget, "mem_avail_gib": self.room_gib,
             "avail_room_gib": self.room_gib, "backpressure": None, "max_starts_per_tick": self.max_starts,
             "units": {tok: {"alive": True, "mem_gib": 0.1, "cpu_s": 0.5, "ema_cores": 1.0} for tok in self.units},
-            "receipts": dict(self.receipts),
+            "receipts": dict(self.receipts), "checkouts": {"url": "ssh://coordinator/git"},
+            "trees": {job: "snap-1" for job in Harness.JOBS},
         }
-        if self.trees:
-            state.update(host_trees=f"/trees/{self.name}", tree_file_limit=True,
-                         trees={job: "snap-1" for job in Harness.JOBS})
         self.store.set_queue_meta(QUEUE, worker_state_key(self.name), state)
 
 
@@ -143,7 +142,7 @@ class Harness:
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
                                         queue_cfg=self.cfg.queue_config(QUEUE))
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who=who, team="default", prio=prio,
-                              label=job_id, manifest=manifest)
+                              label=job_id, manifest=with_commit(manifest, self.ws))
 
     def _spy_plan(self, fn: Callable) -> Callable:
         @functools.wraps(fn)
@@ -232,7 +231,7 @@ def mixed_trace(root: Path, detail: list[Any] | None = None) -> list[Any]:
         for name in ("w1", "w2"):
             h.workers[name] = FakeWorker(
                 h.store, name, lambda sid, n: ((1 if sid in ("X0", "X1") else 3), X_RECEIPT) if sid.startswith("X") else (1, {}),
-                trees=True, cpu_budget=32.0, max_starts=2)
+                cpu_budget=32.0, max_starts=2)
         for w in h.workers.values():
             w.tick()
         build = [sys.executable, "-c", "pass"]
@@ -395,7 +394,7 @@ def model_harness(root: Path, predictor: str, markers: dict[str, dict[int, float
 def filled(h: Harness, *, room_gib: float = 20.0) -> None:
     """Worker w1 (20 GiB of room) running filler F (1 GiB declared) until the end; the dispatcher's
     host has room only for shards declaring less than 0.6 GiB."""
-    h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (10**6, None), room_gib=room_gib, trees=True)
+    h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (10**6, None), room_gib=room_gib)
     h.workers["w1"].tick()
     h.submit("j-f", [{"after": [], "id": "F", "kind": "task", "cmd": cmd("filler"), "cores": 1, "expected_s": 240, "mem_gib": 1.0}])
     h.tick()
@@ -603,7 +602,7 @@ class TestEveryKind(unittest.TestCase):
     def test_7_a_remote_worker_and_a_job_placed_there(self) -> None:
         h = self.harness()
         # More free cores than the dispatcher's host: the job is placed on w1, whole
-        h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, {}), trees=True, cpu_budget=64.0)
+        h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, {}), cpu_budget=64.0)
         h.workers["w1"].tick()
         h.submit("j-b", [
             {"id": "B", "kind": "build", "idempotent": True, "outputs": ["out"],

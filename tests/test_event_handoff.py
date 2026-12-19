@@ -25,6 +25,7 @@ from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
+from test_git_source import submit_commit, worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"
 
@@ -98,8 +99,7 @@ class TestEventHandoff(unittest.TestCase):
             remote_cfg = dataclasses.replace(cfg, url=url)
             remote_store = RemoteStore(remote_cfg, url)
             store = LocalStore(cfg)
-            worker = QueueWorker(remote_store, remote_cfg, name="mac2", queue_name="default", accepts={"task"},
-                                 qcfg_override=qcfg, containment=PosixPgidBackend(), work_home=root / "worker")
+            worker = QueueWorker(remote_store, worker_config(remote_cfg, root / "git"), name="mac2", queue_name="default", qcfg_override=qcfg, containment=PosixPgidBackend(), work_home=root / "worker", checkouts_dir=root / "worker" / "checkouts")
             disp = Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
             worker_thread = threading.Thread(target=worker.serve, kwargs={"interval_s": 30.0}, daemon=True)
             disp_thread = threading.Thread(target=disp.serve, kwargs={"interval_s": 30.0}, daemon=True)
@@ -119,8 +119,8 @@ class TestEventHandoff(unittest.TestCase):
                         single_shard_manifest(cmd=[sys.executable, "-c", "pass"], cwd=str(ws), cores=1,
                                               mem_gib=0.5, no_writes=True, after=[]),
                         base_dir=ws, queue_cfg=qcfg)
-                    store.submit_job(job_id="event", queue_name="default", who="alice", team="default", prio="medium",
-                                     label="event", manifest=manifest)
+                    submit_commit(store, root / "git", manifest, job_id="event", queue_name="default", who="alice",
+                                  team="default", prio="medium", label="event")
                     with mock.patch.object(disp.sampler, "sample", return_value=_metrics(swap_out_mib_s=8.0)):
                         disp_thread.start()
                         started_threads.append(disp_thread)

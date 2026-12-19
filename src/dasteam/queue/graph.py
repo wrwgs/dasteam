@@ -193,7 +193,7 @@ class QueueGraph:
             gen_name = rec.get("generator")
             if rec.get("label"):
                 label = str(rec["label"])
-            if "persistent_tree" in rec:
+            if "persistent_tree" in rec:  # retired: the manifest refuses it with the reason
                 extra["persistent_tree"] = rec["persistent_tree"]
         elif target in self.generators:
             gen_name = target

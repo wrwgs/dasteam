@@ -46,6 +46,7 @@ from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import collect as collect_snapshot
 from dasteam.tui.top import Style, render_frame
 from dasteam.util import now_ts
+from test_git_source import submit_commit, worker_config
 
 
 def _fake_metrics(
@@ -165,7 +166,9 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "who": "alice",
             "team": "default",
             "created_at": ready_at,
-            "manifest": {"shards": [spec]},
+            # Its commit, as submit records it: a worker runs a shard only in a checkout of one.
+            "manifest": {"shards": [spec], "source": {"project": "ws", "commit": "0" * 40, "tree": "1" * 40,
+                                                      "root": "/ws"}},
             "shards": [{"shard_id": sid, "state": "ready", "ready_at": ready_at}],
         }
 
@@ -173,7 +176,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         cfg = QueueConfig(max_starts_per_tick=4)
         local = WorkerView(
             name=LOCAL_WORKER_NAME,
-            accepts=frozenset({"build", "task"}),
             allow_exclusive=True,
             is_local=True,
             cpu_budget=10.0,
@@ -182,9 +184,9 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         )
         remote = WorkerView(
             name="mac2",
-            accepts=frozenset({"task"}),
             allow_exclusive=False,
             is_local=False,
+            checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
             avail_room_gib=24.0,
@@ -213,7 +215,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         running = running or []
         args = dict(
             name=LOCAL_WORKER_NAME,
-            accepts=frozenset({"build", "task"}),
             allow_exclusive=True,
             is_local=True,
             cpu_budget=16.0,
@@ -228,9 +229,9 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         running = running or []
         args = dict(
             name="mac2",
-            accepts=frozenset({"task"}),
             allow_exclusive=False,
             is_local=False,
+            checkouts=True,
             cpu_budget=16.0,
             cpu_used=sum(r.counted_cores for r in running),
             avail_room_gib=24.0,
@@ -245,6 +246,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             job_id=jid, shard_id="r", who="bob", team="default", prio="medium",
             writes=writes or [], pools=pools or {}, bound_gib=2.0, mem_gib=1.0, counted_cores=2.0,
             started_at=90.0, expected_s=60.0, worker=worker,
+            tree="home" if worker in (None, LOCAL_WORKER_NAME) else "host",  # a worker runs it in a checkout
         )
 
     def _plan(self, jobs: list[dict], running: list[RunningShardView], workers: list[WorkerView] | None):
@@ -261,7 +263,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             workers=workers,
         )
 
-    def test_writes_are_global_and_exclusive_is_per_host(self) -> None:
+    def test_writes_in_a_checkout_hold_only_it_and_exclusive_is_per_host(self) -> None:
         remote_running = self._running("j0", "mac2", writes=["/tmp/shared_out"])
         workers = [self._local(), self._remote([remote_running])]
         jobs = [
@@ -274,11 +276,13 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         # does not hold it back, and the drain of the local host leaves the remote worker running.
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
         self.assertEqual(placed, {("j_ex", "ex1"): LOCAL_WORKER_NAME, ("j_ok", "ok1"): "mac2"})
-        # The write lock held on the remote worker blocks globally.
-        self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "writes")
+        # The writer, whose writes do not come back as a result, runs home: there it waits for the
+        # exclusive shard.
+        self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "drain-for-exclusive")
+        # The write lock j0 holds in its checkout on mac2 does not hold the workspace's writer.
         res = self._plan(jobs[1:], [remote_running], [self._local(), self._remote([remote_running])])
-        self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_ok", "ok1")])
-        self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "writes")
+        self.assertEqual({(c.job_id, c.shard_id): c.worker for c in res.starts},
+                         {("j_wr", "wr1"): LOCAL_WORKER_NAME, ("j_ok", "ok1"): "mac2"})
 
     def test_waiting_exclusive_drains_only_its_host(self) -> None:
         local_busy = self._running("j0", LOCAL_WORKER_NAME)
@@ -359,7 +363,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         # Local has backpressure -> build waits on reclaim, task runs on healthy remote
         local_bp = WorkerView(
             name=LOCAL_WORKER_NAME,
-            accepts=frozenset({"build", "task"}),
             allow_exclusive=True,
             is_local=True,
             cpu_budget=16.0,
@@ -369,9 +372,9 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         )
         remote_ok = WorkerView(
             name="mac2",
-            accepts=frozenset({"task"}),
             allow_exclusive=False,
             is_local=False,
+            checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
             avail_room_gib=20.0,
@@ -419,9 +422,9 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         cfg = QueueConfig(aging_s=100.0, max_starts_per_tick=4)
         remote_ok = WorkerView(
             name="mac2",
-            accepts=frozenset({"task"}),
             allow_exclusive=False,
             is_local=False,
+            checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
             avail_room_gib=20.0,
@@ -433,7 +436,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         )
         local_tight = WorkerView(
             name=LOCAL_WORKER_NAME,
-            accepts=frozenset({"build", "task"}),
             allow_exclusive=True,
             is_local=True,
             cpu_budget=16.0,
@@ -476,8 +478,8 @@ class TestWorkerMemoryPressure(unittest.TestCase):
             cfg = load_config(home=home, allow_unsafe_fs=True)
             qcfg = QueueConfig(mem_reserve_gib=3.0, mem_kill_gib=2.0, mem_cgroup_reserve_gib=6.0)
             fake = FakeContainment()
-            worker = QueueWorker(LocalStore(cfg), cfg, name="mac2", qcfg_override=qcfg,
-                                 containment=fake, work_home=home)
+            worker = QueueWorker(LocalStore(cfg), worker_config(cfg), name="mac2", qcfg_override=qcfg,
+                                 containment=fake, work_home=home, checkouts_dir=home / "checkouts")
             worker.sampler = SimpleNamespace(sample=lambda interval_s=0.0: _fake_metrics())  # type: ignore[assignment]
             rates = [(20.0, 0.0)]
             worker._reclaim_rates = lambda now: rates[0]  # type: ignore[method-assign]
@@ -520,7 +522,7 @@ class TestWorkerMemoryPressure(unittest.TestCase):
             qcfg = QueueConfig(mem_reserve_gib=3.0, mem_kill_gib=2.0, mem_cgroup_reserve_gib=6.0)
             fake_cg = FakeReclaimContainment()
             worker = QueueWorker(
-                LocalStore(cfg), cfg, name="mac2", qcfg_override=qcfg, containment=fake_cg, work_home=home,
+                LocalStore(cfg), worker_config(cfg), name="mac2", qcfg_override=qcfg, containment=fake_cg, work_home=home, checkouts_dir=home / "checkouts",
             )
             worker.sampler = SimpleNamespace(sample=lambda interval_s=0.0: _fake_metrics())  # type: ignore[assignment]
 
@@ -614,14 +616,13 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
                 worker = QueueWorker(
                     rstore,
-                    cfg2,
+                    worker_config(cfg2, root / "git"),
                     name="mac2",
                     queue_name="default",
-                    accepts={"task"},
                     qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
                     containment=PosixPgidBackend(),
                     work_home=home2,
-                    host_trees=root / "trees",
+                    checkouts_dir=root / "checkouts",
                     mirror_root=str(root / "mirror"),
                 )
 
@@ -695,14 +696,14 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     manifest, _ = validate_manifest(raw, base_dir=work_dir, queue_cfg=cfg1.queue_config("default"))
                     size_inputs(manifest)
                     task_spec = next(s for s in manifest["shards"] if s["id"] == "task1")
-                    rstore.submit_job(
+                    submit_commit(
+                        rstore, root / "git", manifest,
                         job_id="j-e2e",
                         queue_name="default",
                         who="alice",
                         team="default",
                         prio="medium",
                         label="build-then-task",
-                        manifest=manifest,
                     )
 
                     # Tick until job completes
@@ -759,7 +760,10 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
 
                     job = store1.get_job("j-e2e")
                     assert job is not None
-                    self.assertEqual(job["state"], "done")
+                    self.assertEqual(job["state"], "done", json.dumps(
+                        [job["shards"], job.get("tree_unusable"),
+                         [e for e in map(json.loads, disp.events.path.read_text().splitlines())
+                          if e.get("ev") in ("tree_unusable", "tree_preparation", "end", "lost", "start")]]))
                     bsh = next(s for s in job["shards"] if s["shard_id"] == "build1")
                     tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
                     self.assertEqual((bsh["attempt_host"], tsh["attempt_host"]),
@@ -798,7 +802,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     [tree_prep] = [event for event in events if event.get("shard") == "build1"
                                    and event["ev"] == "tree_preparation"]
                     self.assertTrue(tree_prep["ok"])
-                    self.assertEqual(tree_prep["file_count"], 1)
+                    # task1, which runs after nothing, may have prepared mac2's checkout first.
+                    self.assertIn(tree_prep["action"], {"added", "reused"})
                     self.assertGreaterEqual(tree_prep["duration_s"], 0)
                     [start, end] = [event for event in events if event.get("shard") == "task1"
                                     and event["ev"] in {"start", "end"}]
@@ -874,7 +879,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
 
     def test_remote_fallback_log_tail_cancel_preempt_and_stale_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
+            root = Path(os.path.realpath(td))
             home1 = root / "home1"
             home2 = root / "home2"
             work_dir = root / "repo"
@@ -887,13 +892,12 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
             worker = QueueWorker(
                 store1,
-                cfg1,
+                worker_config(cfg1, root / "git"),
                 name="mac2",
                 queue_name="default",
-                accepts={"task"},
                 qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
                 containment=PosixPgidBackend(),
-                work_home=home2,
+                work_home=home2, checkouts_dir=home2 / "checkouts",
             )
 
             # Force all task shards onto mac2 by putting local under swap_out backpressure
@@ -918,7 +922,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     base_dir=work_dir,
                     queue_cfg=cfg1.queue_config("default"),
                 )
-                store1.submit_job(job_id="j-fail", queue_name="default", who="alice", team="default", prio="medium", label="fail", manifest=m_fail)
+                submit_commit(store1, root / "git", m_fail, job_id="j-fail", queue_name="default", who="alice", team="default", prio="medium", label="fail")
                 deadline = time.time() + 10.0
                 while time.time() < deadline:
                     disp.tick()
@@ -948,7 +952,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     base_dir=work_dir,
                     queue_cfg=cfg1.queue_config("default"),
                 )
-                store1.submit_job(job_id="j-can", queue_name="default", who="alice", team="default", prio="medium", label="can", manifest=m_sleep)
+                submit_commit(store1, root / "git", m_sleep, job_id="j-can", queue_name="default", who="alice", team="default", prio="medium", label="can")
                 disp.tick()
                 worker.tick()
                 time.sleep(0.25)
@@ -976,7 +980,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     base_dir=work_dir,
                     queue_cfg=cfg1.queue_config("default"),
                 )
-                store1.submit_job(job_id="j-pre", queue_name="default", who="alice", team="default", prio="low", label="pre", manifest=m_idemp)
+                submit_commit(store1, root / "git", m_idemp, job_id="j-pre", queue_name="default", who="alice", team="default", prio="low", label="pre")
                 disp.tick()
                 worker.tick()
                 time.sleep(0.25)

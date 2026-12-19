@@ -23,6 +23,7 @@ from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import collect
 from dasteam.tui.top import Style, _format_workers_line, _job_worker_tag, fmt_cores, render_frame
+from test_git_source import submit_commit, worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -130,11 +131,12 @@ class TestSnapshot(unittest.TestCase):
 class _QueueCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(os.path.realpath(self.tmp.name))
         self.cfg = load_config(home=self.root / "home", allow_unsafe_fs=True)
         self.cfg.queue_local_name = "presto"
         self.ws = self.root / "ws"
         self.ws.mkdir()
+        self.git_root = self.root / "git"
         self.store = LocalStore(self.cfg)
 
     def tearDown(self) -> None:
@@ -145,8 +147,8 @@ class _QueueCase(unittest.TestCase):
         shard = {"id": "s", "kind": "task", "cmd": SLEEP, "cores": cores, "no_writes": True, "after": [], **spec}
         m, _ = validate_manifest({"version": 2, "workspace": str(self.ws), "shards": [shard]},
                                  queue_cfg=self.cfg.queue_config("q"))
-        self.store.submit_job(job_id=job_id, queue_name="q", who="Alice", team="default", prio="medium",
-                              label=job_id, manifest=m)
+        submit_commit(self.store, self.git_root, m, job_id=job_id, queue_name="q", who="Alice", team="default",
+                      prio="medium", label=job_id)
 
     def tick(self) -> dict[str, Any]:
         self.disp.tick()
@@ -259,9 +261,8 @@ class TestRemoteShardCpu(_QueueCase):
         self.cfg.queues["q"] = QueueConfig(name="q", mem_reserve_gib=1.0, mem_kill_gib=0.0)
         self.disp = Dispatcher(self.store, self.cfg, queue_name="q", containment=PosixPgidBackend())
         self.disp.sampler = _sampler(_metrics(8, avail_gib=0.5))
-        self.worker = QueueWorker(self.store, self.cfg, name="moderato", queue_name="q", accepts={"task"},
-                                  qcfg_override=QueueConfig(name="q", mem_reserve_gib=0.0, mem_kill_gib=0.0),
-                                  containment=PosixPgidBackend(), work_home=self.root / "w")
+        self.worker = QueueWorker(self.store, worker_config(self.cfg, self.git_root), name="moderato", queue_name="q", qcfg_override=QueueConfig(name="q", mem_reserve_gib=0.0, mem_kill_gib=0.0),
+                                  containment=PosixPgidBackend(), work_home=self.root / "w", checkouts_dir=self.root / "w" / "checkouts")
         self.worker.sampler = _sampler(_metrics(16))
 
     def units(self) -> dict[str, dict[str, Any]]:

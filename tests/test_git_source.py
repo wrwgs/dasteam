@@ -4,6 +4,7 @@ for untracked files, and refs per job and their sweep."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -18,8 +19,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam.config import load_config
-from dasteam.queue import source
+from dasteam.config import DasteamConfig, MachineConfig, load_config
+from dasteam.queue import results, source
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UnknownMethod
@@ -101,6 +102,36 @@ def coordinator(git_root: Path) -> Any:
     def ensure(project: str) -> None:
         source.ensure_bare(source.bare_path(git_root, project))
     return ensure
+
+
+def worker_config(cfg: DasteamConfig, remote: str | Path = "ssh://coordinator/git") -> DasteamConfig:
+    """`cfg` on a worker's machine, whose `[machine] remote` names the git server `remote` (a
+    worker needs one, and a directory for its checkouts)."""
+    return dataclasses.replace(cfg, machine=MachineConfig(remote=str(remote)))
+
+
+def commit_workspace(ws: Path, git_root: Path, manifest: dict[str, Any]) -> source.Snapshot:
+    """Record in `manifest`, as submit does, the commit of the workspace `ws` on the git server
+    `git_root` (a worker runs a shard only in a checkout of one); `ws` is made a Git checkout of
+    its files first when it is none. Promote it with `source.promote` once the job exists."""
+    if not (ws / ".git").exists():
+        _git(ws, "init", "--quiet", "-b", "main")
+        _git(ws, "add", "-A")
+        _git(ws, "commit", "--quiet", "--allow-empty", "-m", "c1")
+    snap, why = source.snapshot(ws, git_root, ensure_project=coordinator(git_root),
+                                max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+    assert snap is not None, why
+    manifest["source"] = snap.manifest_source()
+    results.classify_writes(manifest, snap.root)
+    return snap
+
+
+def submit_commit(store: LocalStore, git_root: Path, manifest: dict[str, Any], **job: Any) -> None:
+    """Submit the job `job` of `manifest` with the commit of its workspace on the git server
+    `git_root` (`commit_workspace`), and promote that commit to the job, as submit does."""
+    snap = commit_workspace(Path(manifest["workspace"]), git_root, manifest)
+    store.submit_job(manifest=manifest, **job)
+    source.promote(git_root, snap, str(job["job_id"]))
 
 
 FAKE_SSH = """#!{python}
@@ -666,7 +697,7 @@ class TestSubmitCli(_Case):
         rc, err = self.submit()
         self.assertEqual(rc, 0)
         self.assertIn("no commit for this job (the tree holds a submodule (gitlink)): "
-                      "it runs without one, in host trees spread per shard", err)
+                      "it runs only on the dispatcher's host", err)
         [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
         self.assertNotIn("source", job["manifest"])
 
