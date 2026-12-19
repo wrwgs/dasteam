@@ -197,6 +197,9 @@ class _JsonlLog:
         self.path = path
         self.archive = archive
         self.observer = observer
+        # The dispatcher's tick and its background threads (the git server sweep) append to the same
+        # log: the rotation (size check, archive, replace) and the write are one step.
+        self._append_lock = threading.Lock()
 
     def _rotate_bytes(self) -> int:
         raise NotImplementedError
@@ -204,17 +207,18 @@ class _JsonlLog:
     def _append(self, record: dict[str, Any]) -> dict[str, Any]:
         line = json.dumps(record, separators=(",", ":"), default=str) + "\n"
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                if self.path.stat().st_size + len(line) > self._rotate_bytes():
-                    prev = self.path.with_name(self.path.name + ".1")
-                    if self.archive is not None and prev.exists():
-                        self.archive.add(prev)
-                    os.replace(self.path, prev)
-            except FileNotFoundError:
-                pass
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(line)
+            with self._append_lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if self.path.stat().st_size + len(line) > self._rotate_bytes():
+                        prev = self.path.with_name(self.path.name + ".1")
+                        if self.archive is not None and prev.exists():
+                            self.archive.add(prev)
+                        os.replace(self.path, prev)
+                except FileNotFoundError:
+                    pass
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(line)
         except OSError:
             pass
         if self.observer is not None:

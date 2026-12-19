@@ -8,9 +8,11 @@ import dataclasses
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -21,12 +23,28 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import checkouts, runner, source
 from dasteam.queue import worker as worker_module
-from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, SOURCE_SWEEP_S, Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
 from test_git_source import _Case, _git, _repo, _transfer_counts
+
+
+def _loose(repo: Path) -> int:
+    """The number of loose objects of the repository `repo`."""
+    out = dict(line.split(": ", 1) for line in _git(repo, "count-objects", "-v").splitlines())
+    return int(out["count"])
+
+
+def _unpack(repo: Path) -> None:
+    """Turn the packs of the repository `repo` into loose objects (as a push of fewer objects than
+    `receive.unpackLimit` leaves them), whatever the host's git kept of a push."""
+    for pack in sorted((repo / "objects" / "pack").glob("*.pack")):
+        data = pack.read_bytes()
+        for f in pack.parent.glob(f"{pack.stem}.*"):
+            f.unlink()
+        subprocess.run(["git", "--git-dir", str(repo), "unpack-objects", "-q"], input=data, check=True)
 
 
 def _metrics() -> HostMetrics:
@@ -182,6 +200,116 @@ class TestCheckoutPool(_Case):
         self.assertIsInstance(got, str)
         self.assertIn("git fetch: fatal:", str(got))
 
+    def failing_fetches(self, n: int):
+        """`checkouts.git` whose first `n` fetches fail as a fetch over NFS fails when the server's
+        gc replaced a pack it read; the fetches tried are counted in the returned list."""
+        real_git = checkouts.git
+        tried: list[int] = []
+
+        def git(*args: str, **kwargs) -> bytes:
+            if "fetch" in args:
+                tried.append(1)
+                if len(tried) <= n:
+                    raise checkouts.GitError("git fetch: error: packfile pack-0.pack cannot be accessed: "
+                                             "Stale file handle fatal: unable to read")
+            return real_git(*args, **kwargs)
+
+        return mock.patch.object(checkouts, "git", git), tried
+
+    def test_a_fetch_that_fails_once_is_run_again_and_counts_as_fetched(self) -> None:
+        snap = self.commit(**{"src.txt": "v2"})
+        patch, tried = self.failing_fetches(1)
+        with patch:
+            path, how = self.prepare("j1", snap)
+        self.assertEqual((len(tried), how), (2, "added"))
+        self.assertEqual((path / "src.txt").read_text(), "v2")
+
+    def test_a_fetch_that_fails_twice_leaves_the_checkout_unusable(self) -> None:
+        snap = self.commit(**{"src.txt": "v2"})
+        patch, tried = self.failing_fetches(2)
+        tree = {"checkout": True, "host_trees": str(self.trees), "url": self.pool.url, "limit": 2, "job": "j1",
+                "sync": True, "source": snap.manifest_source()}
+        with patch:
+            got = runner._checkout_run(tree, {"cwd": str(self.ws), "cmd": ["true"], "env": {}})
+        self.assertEqual(len(tried), 2)
+        self.assertIsInstance(got, str)
+        self.assertIn("Stale file handle", str(got))
+
+    def many_loose(self) -> tuple[source.Snapshot, Path]:
+        """A commit of 1200 new files, to be fetched into its mirror loose (`fetch.unpackLimit`
+        raised), with `gc.auto=1` in the mirror: `gc --auto` estimates the loose objects from
+        `objects/17`, which these blobs alone give 3, over the threshold of 1."""
+        for i in range(1200):
+            (self.ws / "many" / f"{i}").parent.mkdir(exist_ok=True)
+            (self.ws / "many" / f"{i}").write_text(f"file {i}\n")
+        snap = self.commit()
+        mirror = self.pool.mirror(snap.project)
+        _git(mirror, "config", "fetch.unpackLimit", "100000")
+        _git(mirror, "config", "gc.auto", "1")
+        return snap, mirror
+
+    def test_the_mirrors_gc_packs_its_loose_objects_and_leaves_no_lock_behind(self) -> None:
+        snap, mirror = self.many_loose()
+        path, _ = self.prepare("j1", snap)
+        self.assertGreater(len(list((mirror / "objects" / "17").iterdir())), 1)
+        self.assertGreater(_loose(mirror), 1200)
+        lines: list[str] = []
+
+        self.pool.gc(lines.append)
+
+        self.assertEqual(_loose(mirror), 0)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertRegex(lines[0], rf"^git gc --auto of {re.escape(str(mirror))}: ok in \d+\.\d s$")
+        self.assertEqual([n for n in ("gc.pid", "gc.log", "objects/maintenance.lock") if (mirror / n).exists()], [])
+        self.assertEqual(_git(path, "status", "--porcelain").strip(), "")  # the checkout still reads its objects
+        self.assertEqual(_git(mirror, "rev-parse", f"{snap.commit}^{{commit}}").strip(), snap.commit)
+
+    def test_a_fetch_during_the_mirrors_gc_waits_for_it_and_succeeds(self) -> None:
+        snap, mirror = self.many_loose()
+        self.prepare("j1", snap)
+        later = self.commit(**{"src.txt": "later"})
+        fetched: list[object] = []
+        fetch = threading.Thread(target=lambda: fetched.append(self.pool.fetch(later.project, later.commit)))
+        real_gc_auto = checkouts.gc_auto
+
+        def gc_auto_with_a_fetch(git_dir: Path) -> str:
+            fetch.start()
+            fetch.join(0.5)
+            fetched.append(fetch.is_alive())  # the fetch waits on the lock while gc runs
+            return real_gc_auto(git_dir)
+
+        with mock.patch.object(checkouts, "gc_auto", gc_auto_with_a_fetch):
+            lines: list[str] = []
+            self.pool.gc(lines.append)
+        fetch.join(30.0)
+
+        self.assertEqual(fetched, [True, mirror])
+        self.assertIn(": ok in ", lines[0])
+        self.assertEqual(_git(mirror, "rev-parse", f"{later.commit}^{{commit}}").strip(), later.commit)
+        self.assertLessEqual(_loose(mirror), 4)  # packed; loose: the later fetch's commit, tree and blob
+
+    def test_the_worker_runs_the_mirrors_gc_on_its_collection_thread(self) -> None:
+        snap, mirror = self.many_loose()
+        self.prepare("j1", snap)
+        self.pool.release(set(), time.time())
+        cfg = load_config(home=self.tmp / "home")
+        store = LocalStore(cfg)
+        w = QueueWorker(store, cfg, name="mac2", queue_name="default", accepts={"task"},
+                        qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                        containment=PosixPgidBackend(), work_home=self.tmp / "home2", host_trees=self.trees,
+                        mirror_root=str(self.tmp / "mirror"), git_url=str(self.git_root))
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                w._collect_host_volume(time.time())
+                assert w._gc_thread is not None
+                w._gc_thread.join(60.0)
+            self.assertEqual(_loose(mirror), 0)
+            self.assertRegex(err.getvalue(), rf"queue worker mac2: git gc --auto of {re.escape(str(mirror))}: ok in ")
+        finally:
+            w._release_lock()
+            store.close()
+
     def test_the_run_is_mapped_into_the_checkout_and_paths_outside_the_repository_stay(self) -> None:
         snap = self.commit(**{"src.txt": "v2"})
         outside = self.tmp / "aptos-core"
@@ -262,6 +390,8 @@ class _CheckoutJobCase(_Case):
             self.worker._trash_thread.join(30.0)
         if self.worker is not None:
             self.worker._release_lock()
+        if self.disp._source_sweep_thread is not None:
+            self.disp._source_sweep_thread.join(60.0)
         self.disp._release_lock()
         self.store.close()
         super().tearDown()
@@ -300,6 +430,126 @@ class _CheckoutJobCase(_Case):
                 return job
             time.sleep(0.05)
         self.fail(f"timed out: {json.dumps(self.store.get_job(job_id)['shards'])}")
+
+class TestGitServerGc(_CheckoutJobCase):
+    """The dispatcher's sweep of the git server, on a thread of its own: it deletes the refs of
+    ended jobs, then runs git's gc of each bare repository in the foreground."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # 1200 committed files: the history the first submit pushes, made loose (`_unpack`), which
+        # `gc.auto=1` (estimated from `objects/17`, which these blobs alone give 3) finds over its
+        # threshold.
+        self.ws = _repo(self.tmp / "big", {f"many/{i}": f"file {i}\n" for i in range(1200)})
+        self.bare = source.ensure_bare(source.bare_path(self.git_root, source.project_of(str(self.ws))))
+        _git(self.bare, "config", "gc.auto", "1")
+
+    def snapshot(self, text: str) -> source.Snapshot:
+        (self.ws / "many" / "0").write_text(text)
+        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                                    max_untracked_total_bytes=2**30)
+        assert snap is not None, why
+        return snap
+
+    def sweep(self, now: float) -> str:
+        """One run of the dispatcher's sweep at `now`, waited for; its stderr."""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.disp._sweep_sources(now)
+            assert self.disp._source_sweep_thread is not None
+            self.disp._source_sweep_thread.join(60.0)
+            self.assertFalse(self.disp._source_sweep_thread.is_alive())
+        return err.getvalue()
+
+    def test_after_the_refs_of_ended_jobs_go_the_sweeps_gc_removes_their_loose_objects(self) -> None:
+        snaps = [self.snapshot(f"v{i}") for i in range(3)]
+        for i, snap in enumerate(snaps):
+            source.promote(self.git_root, snap, f"j{i}")  # no such job in the store: ended
+        parent = _git(self.ws, "rev-parse", "HEAD").strip()
+        _unpack(self.bare)
+        self.assertGreater(len(list((self.bare / "objects" / "17").iterdir())), 1)
+        before = _loose(self.bare)
+        self.assertGreater(before, 1200)
+        for loose in (self.bare / "objects").glob("??/*"):  # older than git's default expiry (two weeks)
+            os.utime(loose, (time.time() - 15 * 86400,) * 2)
+
+        out = self.sweep(time.time())
+
+        self.assertEqual(_git(self.bare, "for-each-ref", "--format=%(refname)").split(), [f"refs/queue/base/{parent}"])
+        self.assertEqual(_loose(self.bare), 0)
+        self.assertEqual(_git(self.bare, "cat-file", "-t", parent).strip(), "commit")  # history stays
+        for snap in snaps:
+            with self.assertRaises(subprocess.CalledProcessError):
+                _git(self.bare, "cat-file", "-e", snap.commit)
+        self.assertRegex(out, rf"(?m)^queue: git gc --auto of {re.escape(str(self.bare))}: ok in \d+\.\d s$")
+        self.assertEqual(out.count("git gc --auto of"), 1, out)
+        self.assertEqual([n for n in ("gc.pid", "gc.log", "objects/maintenance.lock") if (self.bare / n).exists()], [])
+
+    def test_a_sweep_runs_once_an_interval_and_one_at_a_time_off_the_tick(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        runs: list[float] = []
+
+        def slow_sweep(git_root: str, is_active, now: float) -> dict[str, int]:
+            runs.append(now)
+            started.set()
+            release.wait(30.0)
+            return {}
+
+        with mock.patch.object(source, "sweep", slow_sweep), mock.patch.object(source, "gc", lambda root, log: None):
+            t0 = time.time()
+            self.disp._sweep_sources(t0)
+            self.assertTrue(started.wait(30.0))  # returned while the sweep runs
+            self.disp._sweep_sources(t0 + SOURCE_SWEEP_S + 1)  # due, but the first still runs: none
+            release.set()
+            self.disp._source_sweep_thread.join(30.0)
+            self.disp._sweep_sources(t0 + SOURCE_SWEEP_S / 2)  # within the interval of the first: none
+            self.assertEqual(runs, [t0])
+            self.disp._sweep_sources(t0 + SOURCE_SWEEP_S + 1)
+            self.disp._source_sweep_thread.join(30.0)
+        self.assertEqual(runs, [t0, t0 + SOURCE_SWEEP_S + 1])
+
+    def test_pushes_and_fetches_during_the_gc_succeed(self) -> None:
+        first = self.snapshot("v0")
+        source.promote(self.git_root, first, "j0")
+        _unpack(self.bare)
+        for loose in (self.bare / "objects").glob("??/*"):
+            os.utime(loose, (time.time() - 15 * 86400,) * 2)
+        # What the fetches read is the job's real-history base, which its base ref keeps reachable;
+        # the job's own commit goes unreachable when the sweep deletes its ref, and git's gc may
+        # then prune it (it is older than the expiry), which a fetch of it must not be held to.
+        base = _git(self.bare, "rev-parse", f"{first.commit}^").strip()
+        real_gc_auto = source.gc_auto
+        outcomes: list[tuple[bool, str]] = []
+
+        def gc_auto_beside_pushes_and_fetches(bare: Path) -> str:
+            done: list[str] = []
+            gc = threading.Thread(target=lambda: done.append(real_gc_auto(bare)))
+            gc.start()
+            i = 0
+            while gc.is_alive() or i == 0:
+                during = gc.is_alive()
+                snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                                            max_untracked_total_bytes=2**30)
+                mirror = self.tmp / f"fetch{i}.git"
+                _git(self.tmp, "init", "--quiet", "--bare", str(mirror))
+                got = subprocess.run(["git", "--git-dir", str(mirror), "fetch", "--quiet", str(bare), base],
+                                     capture_output=True, check=False)
+                outcomes.append((during, f"{why} / {got.returncode} {got.stderr.decode().strip()}"
+                                 if snap is None or got.returncode else "ok"))
+                (self.ws / "many" / "1").write_text(f"push {i}")
+                i += 1
+            gc.join()
+            return done[0]
+
+        with mock.patch.object(source, "gc_auto", gc_auto_beside_pushes_and_fetches):
+            out = self.sweep(time.time())
+
+        self.assertTrue(outcomes[0][0], "the first push and fetch did not overlap the gc")
+        self.assertEqual([o for _, o in outcomes if o != "ok"], [])
+        self.assertIn(": ok in ", out)
+        self.assertEqual([n for n in ("gc.pid", "gc.log", "objects/maintenance.lock") if (self.bare / n).exists()], [])
+
 
 class TestEndToEndCheckout(_CheckoutJobCase):
     """A job with a commit, a build B and a task T after it, placed on mac2 (a worker with a git
