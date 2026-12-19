@@ -165,6 +165,38 @@ class TestQueuePrio(unittest.TestCase):
         self.assertEqual(self.q("prio", jid, "low", "--who", "Paris")[0], 0)  # the team's manager
         self.assertEqual(self.q("prio", jid, "medium", "--who", "Priam")[0], 0)  # the team's architect
 
+    def test_cancel_records_actor_and_checks_permission(self) -> None:
+        jid = self.submit("Hector")
+        rc, _, err = self.q("cancel", jid, "--who", "Aeneas")
+        self.assertEqual(rc, 64)
+        self.assertIn("only the job's submitter (Hector), or a manager or architect of team t", err)
+        self.assertFalse(self.store.get_job(jid)["cancel_requested"])
+        self.assertEqual(self.events("cancel"), [])
+
+        rc, _, err = self.q("cancel", jid, "--who", "Hector")
+        self.assertEqual(rc, 0, err)
+        self.assertTrue(self.store.get_job(jid)["cancel_requested"])
+        self.assertEqual([(e["job"], e.get("shard"), e["who"], e["by"]) for e in self.events("cancel")],
+                         [(jid, None, "Hector", "Hector")])
+        for who in ("Paris", "Priam"):
+            other = self.submit("Hector")
+            self.assertEqual(self.q("cancel", other, "--who", who)[0], 0)
+            self.assertEqual(self.events("cancel")[-1]["by"], who)
+
+    def test_hold_resume_record_actor_and_show_who(self) -> None:
+        rc, _, err = self.q("hold", "--reason", "deploy", "--who", "Hector")
+        self.assertEqual(rc, 0, err)
+        hold = self.store.get_queue_meta("default", "hold")
+        self.assertEqual(hold["who"], "Hector")
+        self.assertEqual([(e["by"], e["reason"]) for e in self.events("hold")], [("Hector", "deploy")])
+        self.assertIn("[HOLD by Hector: deploy]", self.q("list")[1])
+        self.assertEqual(json.loads(self.q("list", "--json")[1])["hold"]["who"], "Hector")
+
+        rc, _, err = self.q("resume", "--who", "Paris")
+        self.assertEqual(rc, 0, err)
+        self.assertIsNone(self.store.get_queue_meta("default", "hold"))
+        self.assertEqual([(e["by"], e["held_by"]) for e in self.events("resume")], [("Paris", "Hector")])
+
     def test_unclear_cases_are_refused(self) -> None:
         jid = self.submit("Hector")
         self.assertEqual(self.q("prio", jid, "urgent", "--who", "Hector")[0], 64)  # no such class

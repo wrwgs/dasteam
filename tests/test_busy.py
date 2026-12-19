@@ -218,7 +218,8 @@ class TestAdmission(_BusyCase):
                      ("status", jid), ("workers",), ("history",)):
             rc, _, err = self.q(*argv)
             self.assertEqual((rc, err), (0, ""), argv)
-        for argv in (("prio", jid, "low"), ("approve", jid), ("deny", jid, "no"), ("wait", jid)):
+        for argv in (("prio", jid, "low"), ("approve", jid), ("deny", jid, "no"), ("wait", jid),
+                     ("cancel", jid), ("hold", "--reason", "testing"), ("resume",)):
             with mock.patch("dasteam.queue.cli._wait_for_job", return_value=(0, {})) as waited:
                 rc, _, err = self.q(*argv)
             self.assertNotEqual(rc, 0, argv)
@@ -226,6 +227,18 @@ class TestAdmission(_BusyCase):
             self.assertIn("QUEUE_WHO=NAME", err, argv)
             self.assertFalse(waited.called, argv)
         self.assertEqual(self.store.get_job(jid)["prio"], "medium")
+        self.assertFalse(self.store.get_job(jid)["cancel_requested"])
+        self.assertIsNone(self.store.get_queue_meta("default", "hold"))
+
+        os.environ["QUEUE_WHO"] = "Hector.step"
+        self.assertEqual(self.q("cancel", jid)[0], 0)
+        self.assertEqual(self.q("hold", "--reason", "testing")[0], 0)
+        self.assertEqual(self.store.get_queue_meta("default", "hold")["who"], "Hector.step")
+        self.assertEqual(self.q("resume")[0], 0)
+        path = self.cfg.logs_dir / "queue-default.jsonl"
+        events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([(e["ev"], e["by"]) for e in events if e["ev"] in ("cancel", "hold", "resume")],
+                         [("cancel", "Hector.step"), ("hold", "Hector.step"), ("resume", "Hector.step")])
 
     def test_wait_takes_who_and_needs_none_for_an_explicit_slice(self) -> None:
         self.join_subagent()
