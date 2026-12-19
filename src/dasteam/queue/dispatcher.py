@@ -1396,6 +1396,8 @@ class Dispatcher:
                                "private_shadow": self._private_shadow_event(history, cand, bound_gib)}
         if cand.spec.get("key_workload") and cand.spec.get("kind") == "build":
             out["kind"] = "build"
+        if cand.pin is not None:  # its job's pin: the only host it may be placed on
+            out["pin"] = self._host_label(cand.pin)
         if cand.placed is not None:  # the plan's choice of its host (`scheduler.plan`, placement)
             out["placed"] = {**cand.placed, "host": self._host_label(cand.placed["host"]),
                              "finish_s": {self._host_label(h): v for h, v in cand.placed["finish_s"].items()}}
@@ -3328,6 +3330,7 @@ class Dispatcher:
             estimate=estimate,
             host_builds=host_builds,
             fetch_from=self._fetch_from(plan_jobs, remaining),
+            local_name=self.config.queue_local_name,
         )
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
@@ -3431,6 +3434,9 @@ class Dispatcher:
             # A worker with host trees removes the trees of jobs not listed (and not running there).
             new_trees = sorted(tree_jobs[wname]) if wname in tree_jobs else None
             pcmd = prev_cmds.get(wname) or {}
+            # The git server this worker fetches commits from (`[queues.<q>.workers.<name>]
+            # git_url`, else `git_root`); a worker started with `--git-url` keeps its own.
+            git_url = self.qcfg.worker_git_url(wname)
             if (
                 (pcmd.get("run") or {}) != new_run
                 or sorted(pcmd.get("kill") or []) != new_kill
@@ -3438,6 +3444,7 @@ class Dispatcher:
                 or sorted(pcmd.get("ack_limits") or []) != new_limit_ack
                 or pcmd.get("tree_jobs") != new_trees
                 or (pcmd.get("capabilities") or {}) != self._probes
+                or pcmd.get("git_url") != git_url
             ):
                 new_cmd: dict[str, Any] = {
                     "t": now,
@@ -3448,6 +3455,7 @@ class Dispatcher:
                     "ack_limits": new_limit_ack,
                     # The probes of the capabilities, which the worker runs (`capabilities.py`).
                     "capabilities": dict(self._probes),
+                    "git_url": git_url,
                 }
                 if new_trees is not None:
                     new_cmd["tree_jobs"] = new_trees
