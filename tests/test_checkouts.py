@@ -18,17 +18,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dasteam.config import QueueConfig, load_config
+from dasteam.config import DasteamConfig, MachineConfig, QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import checkouts, runner, source
-from dasteam.queue import worker as worker_module
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, SOURCE_SWEEP_S, Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
+from dasteam.util import UsageError
 
-from test_git_source import _Case, _git, _repo, _transfer_counts
+from test_git_source import _Case, _git, _repo, _transfer_counts, coordinator, over_ssh
 
 
 def _loose(repo: Path) -> int:
@@ -67,7 +67,7 @@ class TestCheckoutPool(_Case):
     def commit(self, **files: str) -> source.Snapshot:
         for rel, text in files.items():
             (self.ws / rel).write_text(text)
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         return snap
 
@@ -292,12 +292,13 @@ class TestCheckoutPool(_Case):
         snap, mirror = self.many_loose()
         self.prepare("j1", snap)
         self.pool.release(set(), time.time())
-        cfg = load_config(home=self.tmp / "home")
+        cfg = dataclasses.replace(load_config(home=self.tmp / "home"),
+                                  machine=MachineConfig(remote=str(self.git_root)))
         store = LocalStore(cfg)
-        w = QueueWorker(store, cfg, name="mac2", queue_name="default", accepts={"task"},
+        w = QueueWorker(store, cfg, name="m2", queue_name="default", accepts={"task"},
                         qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
                         containment=PosixPgidBackend(), work_home=self.tmp / "home2", host_trees=self.trees,
-                        mirror_root=str(self.tmp / "mirror"), git_url=str(self.git_root))
+                        mirror_root=str(self.tmp / "mirror"))
         try:
             err = io.StringIO()
             with contextlib.redirect_stderr(err):
@@ -305,7 +306,7 @@ class TestCheckoutPool(_Case):
                 assert w._gc_thread is not None
                 w._gc_thread.join(60.0)
             self.assertEqual(_loose(mirror), 0)
-            self.assertRegex(err.getvalue(), rf"queue worker mac2: git gc --auto of {re.escape(str(mirror))}: ok in ")
+            self.assertRegex(err.getvalue(), rf"queue worker m2: git gc --auto of {re.escape(str(mirror))}: ok in ")
         finally:
             w._release_lock()
             store.close()
@@ -344,12 +345,8 @@ TASK = (
 
 
 class _CheckoutJobCase(_Case):
-    """A dispatcher on a queue with a git server (`git_root`, and `worker_git_urls` per worker) and
-    worker mac2 with host trees, started by `make_worker`; `submit` queues a job with a commit."""
-
-    def worker_git_urls(self) -> dict[str, str]:
-        """The dispatcher's `[queues.default.workers.<name>] git_url` settings."""
-        return {}
+    """A dispatcher on a queue with a git server (`git_root`) and worker m2 with host trees,
+    started by `make_worker`; `submit` queues a job with a commit."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -360,19 +357,18 @@ class _CheckoutJobCase(_Case):
         self.cfg = load_config(home=self.tmp / "home1")
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
                                                  cpu_limit_cores=1.0, git_root=str(self.git_root))
-        self.cfg.queues["default"].worker_git_urls = self.worker_git_urls()
         self.store = LocalStore(self.cfg)
         self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
         self.trees = self.tmp / "trees"
         self.worker: QueueWorker | None = None
 
-    def make_worker(self, git_url: str | None) -> QueueWorker:
-        """Worker mac2, started with `--git-url git_url` (None: without the flag)."""
+    def make_worker(self, remote: str | None) -> QueueWorker:
+        """Worker m2, on a machine whose config names the git server `remote` (None: none)."""
         self.worker = QueueWorker(
-            self.store, self.cfg, name="mac2", queue_name="default", accepts={"task"},
+            self.store, dataclasses.replace(self.cfg, machine=MachineConfig(remote=remote)), name="m2",
+            queue_name="default", accepts={"task"},
             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
             work_home=self.tmp / "home2", host_trees=self.trees, mirror_root=str(self.tmp / "mirror"),
-            git_url=git_url,
         )
         return self.worker
 
@@ -410,7 +406,7 @@ class _CheckoutJobCase(_Case):
         manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
                                         queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
                                                                       cpu_limit_cores=None))
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         manifest["source"] = snap.manifest_source()
         self.store.submit_job(job_id=job_id, queue_name="default", who="alice", team="default", prio="medium",
@@ -446,7 +442,7 @@ class TestGitServerGc(_CheckoutJobCase):
 
     def snapshot(self, text: str) -> source.Snapshot:
         (self.ws / "many" / "0").write_text(text)
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                     max_untracked_total_bytes=2**30)
         assert snap is not None, why
         return snap
@@ -536,7 +532,7 @@ class TestGitServerGc(_CheckoutJobCase):
             i = 0
             while gc.is_alive() or i == 0:
                 during = gc.is_alive()
-                snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                             max_untracked_total_bytes=2**30)
                 mirror = self.tmp / f"fetch{i}.git"
                 _git(self.tmp, "init", "--quiet", "--bare", str(mirror))
@@ -559,7 +555,7 @@ class TestGitServerGc(_CheckoutJobCase):
 
 
 class TestEndToEndCheckout(_CheckoutJobCase):
-    """A job with a commit, a build B and a task T after it, placed on mac2 (a worker with a git
+    """A job with a commit, a build B and a task T after it, placed on m2 (a worker with a git
     URL): both run in one checkout of the job's commit; aptos-core (outside the repository, through
     APTOS_CORE_ROOT) is read where it is, as a host-tree run reads it."""
 
@@ -580,7 +576,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
             self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
             for sid in ("B", "T"):
                 r = next(s for s in job["shards"] if s["shard_id"] == sid)
-                self.assertEqual((r["tree"], r["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}mac2"), sid)
+                self.assertEqual((r["tree"], r["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}m2"), sid)
             log = Path(next(s for s in job["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
             self.assertIn(f"cwd {path}\n", log)
             self.assertIn("src v2\n", log)
@@ -628,7 +624,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
             self.worker.tick()
             self.submit("j-co")
             job = self.run_job("j-co")
-        self.assertEqual((job["state"], job["tree_unusable"]), ("done", ["mac2"]))
+        self.assertEqual((job["state"], job["tree_unusable"]), ("done", ["m2"]))
         self.assertEqual({s["tree"] for s in job["shards"]}, {"home"})
         prep = [e for e in map(json.loads, self.disp.events.path.read_text().splitlines())
                 if e.get("ev") == "tree_preparation" and e.get("ok") is False]
@@ -636,135 +632,75 @@ class TestEndToEndCheckout(_CheckoutJobCase):
 
 
 def _in_checkout(test: unittest.TestCase, job: dict, trees: Path) -> bool:
-    """Whether job's task T ran in a checkout under `trees` (else in a host tree); it ran on mac2."""
+    """Whether job's task T ran in a checkout under `trees` (else in a host tree); it ran on m2."""
     test.assertEqual(job["state"], "done", json.dumps(job["shards"]))
     t = next(s for s in job["shards"] if s["shard_id"] == "T")
-    test.assertEqual((t["tree"], t["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}mac2"))
+    test.assertEqual((t["tree"], t["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}m2"))
     return f"cwd {trees}/.checkouts/" in Path(t["log_path"]).read_text()
 
 
-class TestWorkerGitUrlFromDispatcher(_CheckoutJobCase):
-    """A worker started without `--git-url` takes its git URL from the dispatcher's command:
-    `git_root`, unless its `[queues.<q>.workers.<name>] git_url` names another or none; `--git-url`,
-    when given, wins over both."""
+class TestWorkerRemote(_CheckoutJobCase):
+    """A worker fetches commits from the git server its own machine's config names (`[machine]
+    remote`); the dispatcher's command names none."""
 
-    def test_without_the_flag_the_worker_runs_a_commit_in_a_checkout_from_git_root(self) -> None:
-        self.make_worker(None)
-        self.assertIsNone(self.worker.checkouts)  # nothing until the dispatcher's command
+    def test_a_worker_with_a_remote_runs_a_commit_in_a_checkout_from_it(self) -> None:
+        # The server as m2 reaches it: the same bare repositories under another path.
+        os.symlink(self.git_root, self.tmp / "via-m2", target_is_directory=True)
+        self.make_worker(str(self.tmp / "via-m2"))
         job = self.run_one("j-co")
         self.assertTrue(_in_checkout(self, job, self.trees))
-        self.assertEqual(self.worker.checkouts.url, str(self.git_root))
-        cmd = self.store.get_queue_meta(queue_name="default", key="worker:mac2:cmd")
-        self.assertEqual(cmd["git_url"], str(self.git_root))
-        state = self.store.get_queue_meta(queue_name="default", key="worker:mac2:state")
-        self.assertEqual(state["checkouts"]["url"], str(self.git_root))
+        self.assertEqual(self.worker.checkouts.url, str(self.tmp / "via-m2"))
+        cmd = self.store.get_queue_meta(queue_name="default", key="worker:m2:cmd")
+        self.assertNotIn("git_url", cmd)
+        state = self.store.get_queue_meta(queue_name="default", key="worker:m2:state")
+        self.assertEqual(state["checkouts"]["url"], str(self.tmp / "via-m2"))
 
-    def test_the_explicit_flag_wins_over_git_root(self) -> None:
-        self.make_worker("")  # --git-url "": none, whatever the dispatcher sends
+    def test_a_worker_without_a_remote_runs_the_commit_in_a_host_tree(self) -> None:
+        self.make_worker(None)
         self.assertFalse(_in_checkout(self, self.run_one("j-ht"), self.trees))
         self.assertIsNone(self.worker.checkouts)
 
+    def test_a_remote_without_host_trees_refuses_the_worker(self) -> None:
+        cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)))
+        with self.assertRaisesRegex(UsageError, r"\[machine\] remote needs --host-trees"):
+            QueueWorker(self.store, cfg, name="m2", queue_name="default", accepts={"task"},
+                        qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                        containment=PosixPgidBackend(), work_home=self.tmp / "home2")
 
-class TestWorkerGitUrlOff(_CheckoutJobCase):
-    def worker_git_urls(self) -> dict[str, str]:
-        return {"mac2": ""}  # no checkouts on mac2
 
-    def test_a_per_worker_git_url_off_runs_the_commit_in_a_host_tree(self) -> None:
-        self.make_worker(None)
-        job = self.run_one("j-ht")
-        self.assertFalse(_in_checkout(self, job, self.trees))
-        self.assertIsNone(self.worker.checkouts)
-        cmd = self.store.get_queue_meta(queue_name="default", key="worker:mac2:cmd")
-        self.assertIsNone(cmd["git_url"])
+class TestWorkerOverSsh(_CheckoutJobCase):
+    """The git server over ssh, its directory no path on the worker's machine: the worker fetches
+    the job's commit through the ssh URL of its `[machine] remote`."""
 
-    def test_the_flag_wins_over_the_per_worker_setting(self) -> None:
-        self.make_worker(str(self.git_root))
-        job = self.run_one("j-co")
+    def test_the_worker_fetches_the_jobs_commit_over_ssh(self) -> None:
+        with over_ssh(self.tmp, self.git_root) as (url, ssh_log):
+            self.make_worker(url)
+            job = self.run_one("j-co")
         self.assertTrue(_in_checkout(self, job, self.trees))
+        project = source.project_of(str(self.ws))
+        served = url.removeprefix("ssh://coordinator")
+        self.assertIn(f"coordinator git-upload-pack '{served}/{project}.git'", ssh_log.read_text().splitlines())
 
 
-class TestWorkerGitUrlOverride(_CheckoutJobCase):
-    def worker_git_urls(self) -> dict[str, str]:
-        # The server as mac2 reaches it: the same bare repositories under another path.
-        os.symlink(self.git_root, self.tmp / "via-mac2", target_is_directory=True)
-        return {"mac2": str(self.tmp / "via-mac2")}
-
-    def test_a_per_worker_git_url_replaces_git_root(self) -> None:
-        self.make_worker(None)
-        job = self.run_one("j-co")
-        self.assertTrue(_in_checkout(self, job, self.trees))
-        self.assertEqual(self.worker.checkouts.url, str(self.tmp / "via-mac2"))
-
-
-class TestWorkerGitUrlProbed(_CheckoutJobCase):
-    """The dispatcher's git URL is adopted only when it can be reached: a local path must be a
-    directory. The flag's URL is the operator's word and is not probed."""
-
-    def worker_git_urls(self) -> dict[str, str]:
-        return {"mac2": str(self.tmp / "later")}  # a server directory that does not exist yet
-
-    def beat(self) -> dict:
-        """One heartbeat of the dispatcher and the worker; the worker's state."""
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
-            for _ in range(2):  # registered, then the command that names the URL
-                self.disp.tick()
-                self.worker.tick()
-        return self.store.get_queue_meta(queue_name="default", key="worker:mac2:state")
-
-    def test_a_missing_server_directory_keeps_host_trees_and_is_retried_after_the_interval(self) -> None:
-        url = str(self.tmp / "later")
-        self.make_worker(None)
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            state = self.beat()
-            self.assertIsNone(self.worker.checkouts)
-            self.assertEqual(state["checkouts"], {"unusable": {"url": url, "reason": f"{url} is not a directory on this host"}})
-            (self.tmp / "later").mkdir()  # the server directory appears: not probed again within the interval
-            state = self.beat()
-            self.assertIsNone(self.worker.checkouts)
-            self.assertIn("unusable", state["checkouts"])
-            with mock.patch.object(worker_module, "GIT_URL_RETRY_S", 0.0):
-                state = self.beat()
-        self.assertEqual(err.getvalue().count(f"not using the git server {url}"), 1)  # one line per URL
-        self.assertEqual(self.worker.checkouts.url, url)
-        self.assertEqual(state["checkouts"]["url"], url)
-        self.assertNotIn("unusable", state["checkouts"])
-
-    def test_the_flags_url_is_not_probed(self) -> None:
-        url = str(self.tmp / "never")
-        self.make_worker(url)
-        self.assertEqual(self.worker.checkouts.url, url)
-        self.beat()
-        self.assertEqual(self.worker.checkouts.url, url)
-
-    def test_only_a_local_path_is_probed(self) -> None:
-        self.assertIsNone(checkouts.unreachable(str(self.tmp)))
-        self.assertIsNone(checkouts.unreachable(f"file://{self.tmp}"))
-        self.assertIn("not a directory", checkouts.unreachable(f"file://{self.tmp}/none"))
-        for remote in ("ssh://h/srv/git", "https://h/git", "git://h/git", "alice@h:srv/git"):
-            self.assertIsNone(checkouts.unreachable(remote), remote)
-
-
-class TestWorkerGitUrlConfig(unittest.TestCase):
-    def parse(self, text: str) -> QueueConfig:
+class TestMachineConfig(unittest.TestCase):
+    def load(self, text: str) -> DasteamConfig:
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / "config.toml").write_text(text)
-            return load_config(home=td).queue_config("default")
+            return load_config(home=td)
 
-    def test_precedence_of_the_per_worker_git_url_over_git_root(self) -> None:
-        qc = self.parse('[queues.default]\ngit_root = "/srv/git"\n'
-                        '[queues.default.workers.mac2]\ngit_url = ""\n'
-                        '[queues.default.workers.mac3]\ngit_url = "ssh://h/srv/git"\n'
-                        '[queues.default.workers.mac4]\n')
-        self.assertEqual(qc.worker_git_urls, {"mac2": "", "mac3": "ssh://h/srv/git"})
-        self.assertEqual([qc.worker_git_url(w) for w in ("mac2", "mac3", "mac4", "other")],
-                         [None, "ssh://h/srv/git", "/srv/git", "/srv/git"])
-        self.assertIsNone(self.parse('[queues.default.workers.mac3]\n').worker_git_url("mac3"))
+    def test_the_remote_is_a_url_or_a_directory(self) -> None:
+        self.assertIsNone(self.load("").machine.remote)
+        self.assertEqual(self.load('[machine]\nremote = "ssh://h/srv/git/"\n').machine.remote, "ssh://h/srv/git")
+        self.assertEqual(self.load('[machine]\nremote = "~/git"\n').machine.remote, os.path.expanduser("~/git"))
+        self.assertIsNone(self.load('[machine]\nremote = ""\n').machine.remote)
 
-    def test_a_git_url_that_is_not_a_string_is_refused(self) -> None:
-        with self.assertRaisesRegex(ValueError, "queues.default.workers.mac2.git_url must be"):
-            self.parse('[queues.default.workers.mac2]\ngit_url = false\n')
+    def test_a_remote_that_is_not_a_string_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "machine.remote must be a git URL or a directory"):
+            self.load("[machine]\nremote = false\n")
+
+    def test_the_per_worker_table_of_the_queue_is_no_longer_read(self) -> None:
+        qc = self.load('[queues.default.workers.m2]\ngit_url = "ssh://h/srv/git"\n').queue_config("default")
+        self.assertIn("[machine] remote", qc.ignored["workers"])
 
 
 if __name__ == "__main__":

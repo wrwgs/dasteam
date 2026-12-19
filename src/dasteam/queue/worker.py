@@ -41,7 +41,6 @@ from .scheduler import MEMORY_KILL_EXIT, TREE_UNUSABLE_EXIT, memory_short, recla
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
 MAX_LOG_TAIL_BYTES = 16384
-GIT_URL_RETRY_S = 60.0  # a dispatcher's git URL found unusable is probed again after this long
 
 
 def _mapped_by_tree(units: dict[str, dict[str, Any]]) -> dict[str, float | None]:
@@ -123,17 +122,13 @@ class QueueWorker:
         tree_env: dict[str, str] | None = None,
         host_cgroups: bool = False,
         persistent_trees: int | None = None,
-        git_url: str | None = None,
         checkout_limit: int | None = None,
     ) -> None:
         """`host_cgroups` (`queue worker --host-cgroups`): this worker owns its host's queue
         cgroups, as `[local] host_cgroups` in its home's config says (either suffices).
         `persistent_trees` (`--persistent-trees`): the generations it keeps (`generations`),
-        else its queue config's `persistent_tree_limit`. `git_url` (`--git-url`): the queue's git
-        server as this host reaches it, for checkouts (`checkouts`), "" for none; given, it wins
-        over the git URL the dispatcher's command names (`_adopt_git_url`); `checkout_limit`
-        (`--checkout-limit`): the ready checkouts it keeps, else its queue config's
-        `checkout_limit`."""
+        else its queue config's `persistent_tree_limit`. `checkout_limit` (`--checkout-limit`):
+        the ready checkouts it keeps (`checkouts`), else its queue config's `checkout_limit`."""
         self.store = store
         self.config = config
         self.name = validate_worker_name(name or socket.gethostname())
@@ -168,23 +163,17 @@ class QueueWorker:
             raise UsageError("--persistent-trees takes a count of 0 or more, with --host-trees")
         limit = self.qcfg.persistent_tree_limit if persistent_trees is None else persistent_trees
         self.pool = generations.GenerationPool(self.host_trees, limit) if self.host_trees is not None else None
-        # Checkout pools (`checkouts`): with a git URL, a job that names a commit runs in a checkout
-        # of it where it would run in a host tree; at most `checkout_limit` ready ones are kept.
-        # The URL is `--git-url` when given (`git_url`, "" for none), else the one the dispatcher's
-        # command names (`_adopt_git_url`), from its `[queues.<q>.workers.<name>] git_url` or
-        # `git_root`; this host's own config names none.
-        if git_url and self.host_trees is None:
-            raise UsageError("--git-url needs --host-trees: the checkouts live beside the host trees")
+        # Checkout pools (`checkouts`): with the git server of this machine's config (`[machine]
+        # remote`), a job that names a commit runs in a checkout of it where it would run in a host
+        # tree; at most `checkout_limit` ready ones are kept.
+        remote = config.machine.remote
+        if remote and self.host_trees is None:
+            raise UsageError("[machine] remote needs --host-trees: the checkouts live beside the host trees")
         if checkout_limit is not None and checkout_limit < 0:
             raise UsageError("--checkout-limit takes a count of 0 or more")
-        self._git_url_flag = git_url
-        self._checkout_limit = self.qcfg.checkout_limit if checkout_limit is None else checkout_limit
-        self._git_url_unusable: str | None = None  # a dispatcher's URL this worker said it cannot use
-        # The probe of the dispatcher's URL (`_adopt_git_url`): (url, why it is unusable or None, when).
-        self._git_url_probe: tuple[str, str | None, float] | None = None
-        self.checkouts: checkouts.CheckoutPool | None = None
-        if git_url:
-            self._adopt_git_url(git_url)
+        kept = self.qcfg.checkout_limit if checkout_limit is None else checkout_limit
+        self.checkouts = checkouts.CheckoutPool(self.host_trees, remote, kept) \
+            if remote and self.host_trees is not None else None
         self._measure_thread: threading.Thread | None = None
         # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
@@ -255,35 +244,6 @@ class QueueWorker:
         # host's config), run once on the prober's thread when this worker first sees them, and
         # again only when they change; their result is published in the state (`capabilities`).
         self._prober = Prober()
-
-    def _adopt_git_url(self, url: str | None, *, probe: bool = False) -> None:
-        """Run commits in checkouts fetched from `url` from now on (None or "": in host trees).
-        A changed URL takes effect for the next job's first shard: the runner fetches from the URL
-        its run names, and the checkouts and their table stay where they are. With `probe` (the
-        dispatcher's URL, not `--git-url`, whose word wins unprobed) a URL is adopted only when
-        `checkouts.unreachable` finds no reason against it: a local path that is no directory
-        keeps the worker as it is, with the reason in its state (`unusable`), and is probed again
-        at most every `GIT_URL_RETRY_S`, as is any other change of URL at once."""
-        url = (url or "").rstrip("/") or None
-        if url == (self.checkouts.url if self.checkouts is not None else None):
-            return
-        why = None
-        if url is not None and self.host_trees is None:
-            why = "no --host-trees, where checkouts live"
-        elif url is not None and probe:
-            known = self._git_url_probe
-            if known is None or known[0] != url or (known[1] is not None and time.time() - known[2] >= GIT_URL_RETRY_S):
-                known = self._git_url_probe = (url, checkouts.unreachable(url), time.time())
-            why = known[1]
-        if why is not None:
-            if url != self._git_url_unusable:
-                print(f"queue worker {self.name}: not using the git server {url} the dispatcher names: "
-                      f"{why}", file=sys.stderr, flush=True)
-                self._git_url_unusable = url
-            return
-        self._git_url_unusable = None
-        self.checkouts = checkouts.CheckoutPool(self.host_trees, url, self._checkout_limit) \
-            if url is not None and self.host_trees is not None else None
 
     def _acquire_lock(self) -> None:
         lock_p = self.work_home / f"worker-{self.queue_name}-{self.name}.lock"
@@ -776,8 +736,6 @@ class QueueWorker:
         probes = {str(k): str(v) for k, v in probes.items()} if isinstance(probes, dict) else None
         if probes:
             self._prober.start(probes)
-        if self._git_url_flag is None:  # `--git-url` given wins over the dispatcher's
-            self._adopt_git_url(cmd.get("git_url") if isinstance(cmd.get("git_url"), str) else None, probe=True)
 
         kill_tokens = set(cmd.get("kill") or [])
         for tok in kill_tokens:
@@ -1125,9 +1083,6 @@ class QueueWorker:
                 state["persistent_pool"] = pool
             if self.checkouts is not None:
                 state["checkouts"] = self.checkouts.summary()
-            probed = self._git_url_probe
-            if probed is not None and probed[1] is not None and probed[0] == self._git_url_unusable:
-                state.setdefault("checkouts", {})["unusable"] = {"url": probed[0], "reason": probed[1]}
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}
         elif probes:

@@ -56,6 +56,7 @@ PREDICTORS = ("default", "model")
 REMOVED_QUEUE_KEYS = {
     "mem_tail_k": "removed: each reservation is its command's peak quantile at 1 - mem_exceed_target "
                   "and the tails add with factor 1; set mem_exceed_target instead",
+    "workers": "removed: each machine names the git server in its own [machine] remote",
 }
 
 
@@ -85,7 +86,7 @@ class QueueConfig:
     # Maximum times an idempotent shard is re-queued after aggregate memory pressure preemption.
     max_preemptions: int = 3
     # Optional shared directory path mounted at the same path on dispatcher + remote workers
-    # (e.g. over Thunderbolt NFSv4) for remote shard logs and $QUEUE_OUT.
+    # (e.g. over NFSv4) for remote shard logs and $QUEUE_OUT.
     remote_dir: str | None = None
     # Archive transfer (docs/queue.md, "Archive transfer"): a second host may get a build's
     # outputs as one archive on `remote_dir` instead of building them, when its sources are the
@@ -101,17 +102,12 @@ class QueueConfig:
     tree_max_files: int = 60000  # regular-file limit for host-tree preparation
     persistent_tree_limit: int = 0  # persistent host-tree generations a worker keeps (0: none)
     # The git server (`queue/source.py`): the directory of the bare repositories on the
-    # dispatcher's host (None: jobs carry no commit), and the largest untracked file and the
+    # coordinator (None: it keeps none, and jobs carry no commit), and the largest untracked file and the
     # total of the untracked files a job's commit takes; more refuses the submit.
     git_root: str | None = None
     submit_untracked_max_mib: float = 50.0
     submit_untracked_total_mib: float = 500.0
-    checkout_limit: int = 4  # ready checkouts a worker with a git URL keeps (`queue/checkouts.py`)
-    # Per-worker settings (`[queues.<q>.workers.<name>]`), read by the dispatcher alone and sent in
-    # the worker's command, as the probes of `[capabilities]` are: worker name -> its git URL
-    # (`git_url`), which replaces `git_root` as the git server that worker reaches; "" turns its
-    # checkouts off. A worker absent here is sent `git_root` (`worker_git_url`).
-    worker_git_urls: dict[str, str] = field(default_factory=dict)
+    checkout_limit: int = 4  # ready checkouts a worker with a git server keeps (`queue/checkouts.py`)
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
@@ -211,11 +207,6 @@ class QueueConfig:
         return (self.workload_identity or self.workload_model_collect) and (
             not self.workload_identity_profiles or profile in self.workload_identity_profiles)
 
-    def worker_git_url(self, worker: str) -> str | None:
-        """The git server the dispatcher tells `worker` to fetch commits from: its `git_url`, else
-        `git_root` (a path every worker sees at the dispatcher's path); None: no checkouts."""
-        return self.worker_git_urls.get(worker, self.git_root) or None
-
     def room_threshold_core_h(self) -> float:
         """The waiting work at or below which a busy queue has room again."""
         return self.busy_core_h / 2.0 if self.room_core_h is None else float(self.room_core_h)
@@ -228,6 +219,28 @@ class QueueConfig:
     def shard_timeout_s(self, declared: float | None) -> float:
         """The wall-clock limit of a shard: its declared timeout, never above the ceiling."""
         return self.max_shard_s if declared is None else min(float(declared), self.max_shard_s)
+
+
+@dataclass
+class MachineConfig:
+    """`[machine]`: what this machine's own config says of it. `remote`: the queue's git server
+    (`queue/source.py`) as this machine reaches it, the directory of the projects' bare
+    repositories: an `ssh://` (or any git) URL, or the directory itself where this machine sees it
+    (the fast path). Submit pushes a job's commit there and a worker fetches it from there; None:
+    this machine's jobs carry no commit and its worker runs none in checkouts."""
+
+    remote: str | None = None
+
+
+def _machine_cfg(raw: Any) -> MachineConfig:
+    if raw is None:
+        return MachineConfig()
+    if not isinstance(raw, dict):
+        raise ValueError("machine must be a table [machine]")
+    remote = raw.get("remote")
+    if remote is not None and not isinstance(remote, str):
+        raise ValueError(f"machine.remote must be a git URL or a directory, not {remote!r}")
+    return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None)
 
 
 @dataclass
@@ -345,6 +358,7 @@ class DasteamConfig:
     path_maps: list[tuple[str, str]] = field(default_factory=list)
     queues: dict[str, QueueConfig] = field(default_factory=dict)
     local: LocalConfig = field(default_factory=LocalConfig)
+    machine: MachineConfig = field(default_factory=MachineConfig)
     # `[scratch] root`: the directory agents create their scratch trees in, each named after its
     # owner (see `dasteam.scratch`); None turns the scratch checks off.
     scratch_root: Path | None = None
@@ -451,7 +465,7 @@ def _train_exclude(queue: str, raw: Any) -> dict[str, float | None]:
 
 
 def exclusion_text(exclude: dict[str, float | None]) -> str:
-    """`train_exclude` as one line: `moderato before 2026-12-13T09:03:22Z, mac2 all`."""
+    """`train_exclude` as one line: `m1 before 2026-12-13T09:03:22Z, m2 all`."""
     def bound(t: float | None) -> str:
         if t is None:
             return "all"
@@ -463,22 +477,6 @@ def _bool(queue: str, key: str, value: Any) -> bool:
     if not isinstance(value, bool):
         raise ValueError(f"queues.{queue}.{key} must be true or false, not {value!r}")
     return value
-
-
-def _worker_git_urls(queue: str, raw: Any) -> dict[str, str]:
-    """`[queues.<q>.workers.<name>]` tables: worker name -> its `git_url` ("" for none), for the
-    workers whose table sets one."""
-    if not isinstance(raw, dict) or not all(isinstance(t, dict) for t in raw.values()):
-        raise ValueError(f"queues.{queue}.workers must be tables [queues.{queue}.workers.<worker name>]")
-    urls: dict[str, str] = {}
-    for worker, table in raw.items():
-        if "git_url" not in table:
-            continue
-        if not isinstance(table["git_url"], str):
-            raise ValueError(f'queues.{queue}.workers.{worker}.git_url must be a git URL or path, or "" for none, '
-                             f"not {table['git_url']!r}")
-        urls[str(worker)] = table["git_url"].strip()
-    return urls
 
 
 def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
@@ -598,8 +596,6 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.archive_cache_gib must be >= 0")
     if "git_root" in raw:
         qc.git_root = os.path.expanduser(str(raw["git_root"]).strip()) or None
-    if "workers" in raw:
-        qc.worker_git_urls = _worker_git_urls(name, raw["workers"])
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):
         qc.class_weights = {str(k): float(v) for k, v in raw["class_weights"].items()}
     if "nice_by_prio" in raw and isinstance(raw["nice_by_prio"], dict):
@@ -688,6 +684,7 @@ def load_config(
         path_maps=path_maps,
         queues=queues,
         local=_local_cfg(merged.get("local"), home_raw.get("local")),
+        machine=_machine_cfg(merged.get("machine")),
         scratch_root=_scratch_root(merged.get("scratch")),
         scratch_answerer=_scratch_answerer(merged.get("scratch")),
         scratch_archive=_scratch_archive(merged.get("scratch")),

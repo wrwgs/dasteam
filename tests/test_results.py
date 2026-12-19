@@ -18,7 +18,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from dasteam.config import QueueConfig, load_config
+from dasteam.config import MachineConfig, QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import cli, results, source
@@ -37,7 +37,7 @@ from dasteam.queue.scheduler import (
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
-from test_git_source import _Case, _git, _repo
+from test_git_source import _Case, _git, _repo, coordinator, over_ssh
 
 BINARY = bytes(range(256)) * 4 + b"\0\r\n\xff"
 
@@ -95,7 +95,7 @@ class TestResultFunctions(_Case):
     def setUp(self) -> None:
         super().setUp()
         self.ws = _repo(self.tmp / "ws", _workspace_files())
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         self.snap = snap
         self.bare = str(source.bare_path(self.git_root, snap.project))
@@ -384,7 +384,7 @@ class TestPlacement(unittest.TestCase):
         self.assertEqual([s for s in ("B", "W", "S") if needs_checkout(job, specs, s)], ["W", "S"])
         cand = CandidateShard(job_id="j1", shard_id="S", who="a", team="t", prio="medium", spec=specs["S"],
                               ready_at=0.0, bound_gib=0.5, need_cores=1.0, expected_s=1.0, needs_checkout=True)
-        base = dict(name="mac2", accepts=frozenset(), accepts_any=False, allow_exclusive=False, is_local=False,
+        base = dict(name="m2", accepts=frozenset(), accepts_any=False, allow_exclusive=False, is_local=False,
                     cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=10.0, active_mem_items=[],
                     running=[], running_count=0, backpressure=None, max_starts=4, host_trees=True)
         self.assertEqual(_WorkerState(**base, checkouts=False).ineligible_reason(cand, None), "no-checkouts")
@@ -418,7 +418,7 @@ class TestPlacement(unittest.TestCase):
 
 class _ResultsCase(_Case):
     """A dispatcher on a queue with a git server (one core, so builds go to the workers), and
-    workers mac2 (16 cores, 10 GiB free) and mac3 (8 cores, 40 GiB free), both with checkouts.
+    workers m2 (16 cores, 10 GiB free) and m3 (8 cores, 40 GiB free), both with checkouts.
     A job: build B, writer W after it (declares `res`), and the `extra` shards."""
 
     def setUp(self) -> None:
@@ -430,12 +430,13 @@ class _ResultsCase(_Case):
                                                  submit_untracked_max_mib=1.0)
         self.store = LocalStore(self.cfg)
         self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)))
         self.workers = {name: QueueWorker(
-            self.store, self.cfg, name=name, queue_name="default", accepts={"task"},
+            self.store, worker_cfg, name=name, queue_name="default", accepts={"task"},
             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
             work_home=self.tmp / f"home-{name}", host_trees=self.tmp / f"trees-{name}",
-            mirror_root=str(self.tmp / f"mirror-{name}"), git_url=str(self.git_root)) for name in ("mac2", "mac3")}
-        self.metrics = {"mac2": _metrics(16.0, 10.0), "mac3": _metrics(8.0, 40.0)}
+            mirror_root=str(self.tmp / f"mirror-{name}")) for name in ("m2", "m3")}
+        self.metrics = {"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)}
 
     def tearDown(self) -> None:
         for w in self.workers.values():
@@ -460,7 +461,7 @@ class _ResultsCase(_Case):
         manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
                                         queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
                                                                       cpu_limit_cores=None))
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         manifest["source"] = snap.manifest_source()
         results.classify_writes(manifest, snap.root)
@@ -492,7 +493,7 @@ class _ResultsCase(_Case):
 
     def start(self) -> None:
         self.tick()
-        self.tick()  # registered: the dispatcher's command names the git URL
+        self.tick()  # registered
 
     def row(self, job: dict, sid: str) -> dict:
         return next(s for s in job["shards"] if s["shard_id"] == sid)
@@ -512,7 +513,7 @@ class TestResultsEndToEnd(_ResultsCase):
         job = self.run_job("j1")
         self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
         w = self.row(job, "W")
-        self.assertEqual((w["tree"], w["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}mac2"))
+        self.assertEqual((w["tree"], w["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}m2"))
         self.assertIn("/.checkouts/", self.log(job, "W"))
         self.assertEqual((w["result"]["apply"]["state"], w["result"]["n_files"]), ("applied", 6))
         self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
@@ -531,14 +532,35 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertFalse((self.ws / "res" / "new.txt").exists())  # nothing of it was applied
         self.assertIn("kept: clash in res/b.txt (queue apply j2 --shard W)", "\n".join(results.summaries(job)))
         args = argparse.Namespace(job_id="j2", shard=["W"], force=False, diff=False)
-        qcfg = self.cfg.queue_config("default")
-        out = self._capture(lambda: self.assertEqual(cli._apply_results(self.store, qcfg, args), 1))
+        out = self._capture(lambda: self.assertEqual(cli._apply_results(self.store, str(self.git_root), args), 1))
         self.assertIn("W: still clashes: res/b.txt", out)
         (self.ws / "res" / "b.txt").write_text("b1")  # the edit reverted
-        out = self._capture(lambda: self.assertEqual(cli._apply_results(self.store, qcfg, args), 0))
+        out = self._capture(lambda: self.assertEqual(cli._apply_results(self.store, str(self.git_root), args), 0))
         self.assertIn("W: applied 6 files", out)
         self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
         self.assertEqual(self.row(self.store.get_job("j2"), "W")["result"]["apply"]["state"], "applied")
+
+    def test_queue_apply_fetches_the_result_from_the_remote_of_the_submitters_machine(self) -> None:
+        # The submitter's machine names the git server over ssh, at a path that is no directory
+        # here, and its config has no `git_root`: `queue apply` fetches the result from there.
+        self.start()
+        self.submit("j2s")
+        (self.ws / "res" / "b.txt").write_text("edited after submit")
+        job = self.run_job("j2s")
+        self.assertEqual(self.row(job, "W")["result"]["apply"]["state"], "kept")
+        (self.ws / "res" / "b.txt").write_text("b1")  # the edit reverted
+        before = (_git_state(self.ws), _git(self.ws, "count-objects", "-v"))
+        with over_ssh(self.tmp, self.git_root) as (url, ssh_log):
+            (self.tmp / "home1" / "config.toml").write_text(f'[machine]\nremote = "{url}"\n')
+            out = self._capture(lambda: self.assertEqual(
+                cli.run_cli(["--home", str(self.tmp / "home1"), "apply", "j2s"]), 0))
+        self.assertIn("W: applied 6 files", out)
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
+        project = job["manifest"]["source"]["project"]
+        served = url.removeprefix("ssh://coordinator")
+        self.assertIn(f"coordinator git-upload-pack '{served}/{project}.git'", ssh_log.read_text().splitlines())
+        # The workspace's index, HEAD, branch and object store are as before: only its files changed.
+        self.assertEqual((_git_state(self.ws), _git(self.ws, "count-objects", "-v")), before)
 
     def test_control_2_force_overwrites_the_clashing_files_and_names_them(self) -> None:
         self.start()
@@ -546,7 +568,7 @@ class TestResultsEndToEnd(_ResultsCase):
         (self.ws / "res" / "b.txt").write_text("edited after submit")
         self.run_job("j2f")
         args = argparse.Namespace(job_id="j2f", shard=[], force=True, diff=False)
-        out = self._capture(lambda: cli._apply_results(self.store, self.cfg.queue_config("default"), args))
+        out = self._capture(lambda: cli._apply_results(self.store, str(self.git_root), args))
         self.assertIn("W: applied 6 files; overwritten, their edits lost: res/b.txt", out)
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b changed")
 
@@ -557,7 +579,7 @@ class TestResultsEndToEnd(_ResultsCase):
         job = self.run_job("j11")
         self.assertEqual(self.row(job, "W")["result"]["apply"]["state"], "kept")
         args = argparse.Namespace(job_id="j11", shard=[], force=True, diff=False)
-        self._capture(lambda: cli._apply_results(self.store, self.cfg.queue_config("default"), args))
+        self._capture(lambda: cli._apply_results(self.store, str(self.git_root), args))
         # The apply row's receipt (kept) handled again, late: it holds no claim, so writes nothing.
         job = self.store.get_job("j11")
         updates: list[dict] = []
@@ -571,7 +593,7 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertIsNotNone(self.store.claim_result_apply("j11", "W", owner="one"))
         self.assertIsNone(self.store.claim_result_apply("j11", "W", owner="two"))
         out = self._capture(lambda: self.assertEqual(
-            cli._apply_results(self.store, self.cfg.queue_config("default"), args), 1))
+            cli._apply_results(self.store, str(self.git_root), args), 1))
         self.assertEqual(out, "")
 
     def _capture(self, fn: callable) -> str:
@@ -584,7 +606,7 @@ class TestResultsEndToEnd(_ResultsCase):
 
     def test_control_3_a_shard_after_the_writer_sees_its_writes_on_another_host_and_at_home(self) -> None:
         self.start()
-        # S may not run on mac2 (a test's stand-in for a host that cannot take it): it runs on mac3.
+        # S may not run on m2 (a test's stand-in for a host that cannot take it): it runs on m3.
         # H writes outside the repository: it runs at home, after W's result was applied there.
         self.submit("j3", extra=[
             {"id": "S", "kind": "task", "after": ["W"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
@@ -594,16 +616,16 @@ class TestResultsEndToEnd(_ResultsCase):
         ])
         real = _WorkerState.ineligible_reason
 
-        def not_s_on_mac2(w: _WorkerState, cand: CandidateShard, target: str | None) -> str | None:
-            return "test:not-mac2" if (w.name, cand.shard_id) == ("mac2", "S") else real(w, cand, target)
-        with mock.patch.object(_WorkerState, "ineligible_reason", not_s_on_mac2):
+        def not_s_on_m2(w: _WorkerState, cand: CandidateShard, target: str | None) -> str | None:
+            return "test:not-m2" if (w.name, cand.shard_id) == ("m2", "S") else real(w, cand, target)
+        with mock.patch.object(_WorkerState, "ineligible_reason", not_s_on_m2):
             job = self.run_job("j3")
         self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
-        self.assertEqual(self.row(job, "W")["attempt_host"], f"{REMOTE_HOST_PREFIX}mac2")
-        self.assertEqual(self.row(job, "S")["attempt_host"], f"{REMOTE_HOST_PREFIX}mac3")
+        self.assertEqual(self.row(job, "W")["attempt_host"], f"{REMOTE_HOST_PREFIX}m2")
+        self.assertEqual(self.row(job, "S")["attempt_host"], f"{REMOTE_HOST_PREFIX}m3")
         sees = "sees new from v1 | b changed | False | new.txt | True | False\n"
-        self.assertIn(sees, self.log(job, "S"))  # in mac3's checkout, without the undeclared write
-        self.assertIn("trees-mac3/.checkouts/", self.log(job, "S"))
+        self.assertIn(sees, self.log(job, "S"))  # in m3's checkout, without the undeclared write
+        self.assertIn("trees-m3/.checkouts/", self.log(job, "S"))
         self.assertEqual(self.row(job, "H")["tree"], "home")
         self.assertIn(sees, self.log(job, "H"))
         self.assertGreaterEqual(float(self.row(job, "H")["started_at"]),
@@ -616,7 +638,7 @@ class TestResultsEndToEnd(_ResultsCase):
         real = _WorkerState.ineligible_reason
 
         def placed(w: _WorkerState, cand: CandidateShard, target: str | None) -> str | None:
-            if (cand.shard_id == "W" and not w.is_local) or (cand.shard_id == "S" and w.name != "mac3"):
+            if (cand.shard_id == "W" and not w.is_local) or (cand.shard_id == "S" and w.name != "m3"):
                 return "test:placed"
             return real(w, cand, target)
         with mock.patch.object(_WorkerState, "ineligible_reason", placed):
@@ -628,7 +650,7 @@ class TestResultsEndToEnd(_ResultsCase):
                          (True, "applied", 6))
         self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])  # nothing to apply
         self.assertTrue((self.ws / "stray.txt").exists())  # at home every write lands, as before
-        self.assertEqual(self.row(job, "S")["attempt_host"], f"{REMOTE_HOST_PREFIX}mac3")
+        self.assertEqual(self.row(job, "S")["attempt_host"], f"{REMOTE_HOST_PREFIX}m3")
         self.assertIn("sees new from v1 | b changed | False | new.txt | True | False\n", self.log(job, "S"))
 
     def test_the_diff_of_a_result_and_the_sweep_of_its_refs(self) -> None:
@@ -640,7 +662,7 @@ class TestResultsEndToEnd(_ResultsCase):
         import io
         buf = io.BytesIO()
         with mock.patch.object(sys, "stdout", mock.Mock(buffer=buf, flush=lambda: None)):
-            cli._apply_results(self.store, self.cfg.queue_config("default"), args)
+            cli._apply_results(self.store, str(self.git_root), args)
         self.assertIn(b"diff --git a/res/b.txt b/res/b.txt", buf.getvalue())
         self.assertIn(b"GIT binary patch", buf.getvalue())
         bare = source.bare_path(self.git_root, job["manifest"]["source"]["project"])
@@ -661,7 +683,7 @@ class TestResultsEndToEnd(_ResultsCase):
         self.submit("j8", writer=WRITER + "sys.exit(3)\n")
         job = self.run_job("j8")
         w = self.row(job, "W")
-        self.assertEqual((job["state"], w["state"], w["attempt_host"]), ("failed", "failed", f"{REMOTE_HOST_PREFIX}mac2"))
+        self.assertEqual((job["state"], w["state"], w["attempt_host"]), ("failed", "failed", f"{REMOTE_HOST_PREFIX}m2"))
         self.assertEqual(w["result"]["apply"], {"state": "kept", "clashes": [], "reason": "the shard failed"})
         self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])
         self.assertFalse((self.ws / "res" / "new.txt").exists())
@@ -669,7 +691,7 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertIn("writes of W: kept: the shard failed (queue apply j8 --shard W)", "\n".join(results.summaries(job)))
         args = argparse.Namespace(job_id="j8", shard=[], force=False, diff=False)
         out = self._capture(lambda: self.assertEqual(
-            cli._apply_results(self.store, self.cfg.queue_config("default"), args), 0))
+            cli._apply_results(self.store, str(self.git_root), args), 0))
         self.assertIn("W: applied 6 files", out)  # on request it can still be taken
 
     def test_control_7_a_writer_preempted_once_applies_its_second_attempts_result_without_a_clash(self) -> None:
@@ -683,7 +705,7 @@ class TestResultsEndToEnd(_ResultsCase):
                    "    sys.exit(137)\n")
         manifest = self.submit("j9", writer=partial + WRITER)
         self.assertTrue(next(s for s in manifest["shards"] if s["id"] == "W").get("idempotent"))
-        key = "worker:mac2:state"
+        key = "worker:m2:state"
         tick = self.tick
 
         def oom_first_attempt() -> None:
@@ -735,7 +757,7 @@ class TestResultsEndToEnd(_ResultsCase):
         self.submit("j5")
         job = self.run_job("j5")
         w = self.row(job, "W")
-        self.assertEqual(w["attempt_host"], f"{REMOTE_HOST_PREFIX}mac2")  # through its result, not at home
+        self.assertEqual(w["attempt_host"], f"{REMOTE_HOST_PREFIX}m2")  # through its result, not at home
         self.assertEqual(sorted(w["result"]["files"]), [["A", "res/bin.dat"], ["A", "res/link"], ["A", "res/new.txt"],
                                                         ["D", "res/c.txt"], ["M", "res/b.txt"], ["M", "res/tool.sh"]])
         self.assertEqual(w["result"]["apply"]["state"], "applied")

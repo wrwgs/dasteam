@@ -1,10 +1,9 @@
 """A worker's checkout pools: the trees a job with a commit (`source`) runs in on a remote host.
 
-With a git URL (the dispatcher's `git_root` or its `[queues.<q>.workers.<name>] git_url`, sent in
-the worker's command; `--git-url` wins) and `--host-trees DIR`, a worker runs every shard of a job
-that names a commit, where it would otherwise run in a host tree (`mirror`, Writable trees), in a
-checkout of that commit instead. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
-(`<project>.git`), fetched from `<git-url>/<project>.git`, and a pool of worktrees of that mirror
+With the git server its machine's config names (`[machine] remote`) and `--host-trees DIR`, a
+worker runs every shard of a job that names a commit, where it would otherwise run in a host tree
+(`mirror`, Writable trees), in a checkout of that commit instead. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
+(`<project>.git`), fetched from `<remote>/<project>.git`, and a pool of worktrees of that mirror
 (`<project>/<id>/`). The table `DIR/.checkouts.json` is written under a file lock, by the runner
 that prepares a checkout and by the worker that releases one; per checkout a second lock
 serialises its preparation.
@@ -35,16 +34,15 @@ from __future__ import annotations
 import fcntl
 import json
 import os
-import re
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import unquote, urlsplit
 
 from ..util import atomic_write_text
 from .gittree import GitError, gc_auto, git
+from .source import project_url
 
 DIR = ".checkouts"
 TABLE = ".checkouts.json"
@@ -53,20 +51,6 @@ CHECKOUT_REFS = "refs/dasteam/checkouts/"
 
 class CheckoutError(Exception):
     """A job's checkout cannot be prepared or is not the one its job's shards ran in."""
-
-
-def unreachable(url: str) -> str | None:
-    """Why the git server `url` cannot be used, None when it can or cannot be told: only a local
-    path (or `file://`) is probed, for being a directory. A remote URL (`ssh://`, `https://`,
-    `git://`, `host:path`) is not, since a repository under it can only be named with a project,
-    which a worker does not have before a job names one."""
-    if url.startswith("file://"):
-        path = unquote(urlsplit(url).path)
-    elif "://" in url or re.match(r"[^/]*:", url):
-        return None
-    else:
-        path = url
-    return None if Path(path).is_dir() else f"{path} is not a directory on this host"
 
 
 def _valid_name(value: object, n: int) -> bool:
@@ -130,7 +114,7 @@ class CheckoutPool:
                 git("--git-dir", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}")
             except GitError:
                 fetch = ("--git-dir", str(mirror), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-                         f"{self.url}/{project}.git", commit)
+                         project_url(self.url, project), commit)
                 try:
                     git(*fetch)
                 except GitError:
