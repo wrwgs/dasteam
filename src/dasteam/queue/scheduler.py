@@ -22,11 +22,9 @@ Core invariants:
   tick, in stage 3's order) over the host's cores, ready the time until the build outputs it needs
   are there, and memory the first predicted end at which admission accepts its memory there; an
   exact tie goes to the host with more free cores. It is placed again each tick until
-  it starts. `home_reasons` keeps a shard on the local host: one whose working directory or a
-  write lies outside the job's repositories, a task whose declared writes do not come back as a
-  result, and the shards after those. On a
-  remote worker every shard runs in a checkout of its job's commit; a job without one runs only
-  on the local host.
+  it starts. Every job has a commit and every shard lies in its job's repositories (submit
+  refuses any other, `checks.submit_refusals`); on a remote worker every shard runs in a
+  checkout of its job's commit.
 - Build outputs per host (a job's `build_hosts` rows, `build_outputs`): a shard placed
   where the outputs of the builds before it are not waits (`host-build`) while they are built
   there; `PlanResult.host_builds` asks for each once per (job, build, host), and the build's
@@ -57,7 +55,7 @@ from ..config import QueueConfig
 from .archive import FETCH_FIRST_S, PACK_FIRST_S, build_key, rooted
 from .capabilities import needs_reason
 from .checkout import charge_key
-from .manifest import paths_inside, write_sets_overlap
+from .manifest import write_sets_overlap
 from .mem_spread import W_ALL, Fit, MemSpread, run_id
 
 PRIO_RANK = {"high": 0, "medium": 1, "low": 2}
@@ -1059,16 +1057,14 @@ def apply_spec(base: dict[str, Any], workspace: str) -> dict[str, Any]:
 def result_writers(job: dict[str, Any]) -> dict[str, list[str]]:
     """The shards of a job with a commit whose declared writes come back as a result
     (`results`), each with those writes relative to the repository root: the tasks that declare
-    writes, all inside the repository and none ignored. Empty for a job without a commit, or one
-    submitted before results (no `source["writes"]`)."""
+    writes (submit queues no other, `checks.submit_refusals`). Empty for a job without a commit."""
     manifest = job["manifest"]
     src = manifest.get("source")
     shards = manifest.get("shards") or []
     if not isinstance(src, dict) or not isinstance(src.get("writes"), dict):
         return {}
-    home = src.get("writes_home") or {}
     return {s["id"]: list(src["writes"][s["id"]]) for s in shards
-            if s.get("kind") != "build" and s.get("writes") and s["id"] in src["writes"] and s["id"] not in home}
+            if s.get("kind") != "build" and s.get("writes") and s["id"] in src["writes"]}
 
 
 def after_closure(specs: dict[str, dict[str, Any]], sid: str) -> list[str]:
@@ -1218,63 +1214,6 @@ def planning_spec(spec: dict[str, Any], workspace: str) -> dict[str, Any]:
     if not workspace or spec.get("workspace"):
         return spec
     return {**spec, "workspace": workspace}
-
-
-def outside_repositories(manifest: dict[str, Any]) -> dict[str, str]:
-    """The shards whose working directory or a declared write lies in none of the job's
-    repositories (`job_roots`, and the workspace as given), by id, each with the first such path
-    named: a host's checkouts cannot hold it, so the shard runs where that path is."""
-    roots = [*job_roots(manifest).values(), str(manifest.get("workspace") or "")]
-    roots = [r for r in roots if r]
-    got: dict[str, str] = {}
-    for s in manifest.get("shards") or []:
-        for what, path in [("its working directory", str(s.get("cwd") or manifest.get("workspace") or "")),
-                           *(("a write", str(w)) for w in s.get("writes") or [])]:
-            if not any(paths_inside(path, r) for r in roots):
-                got[s["id"]] = f"{what} {path}"
-                break
-    return got
-
-
-def home_reasons(job: dict[str, Any]) -> dict[str, str]:
-    """The shards of a job that run only on the dispatcher host, by id, each with the reason:
-    every shard of a job without a commit (`no-commit`: no host has a checkout of it, so its work
-    is bound to the dispatcher's host); a shard whose working directory or a declared write lies outside all of the job's repositories
-    (`outside`, `outside_repositories`: a cache or a Cargo target elsewhere, which a
-    per-machine variable replaces, `[machine] env`); a shard that is no build and declares
-    writes whose writes cannot come back as a result (`writes-outside`: a write in a second
-    repository; `writes-ignored`: one the checkout's ignore rules exclude; `writes`: every one
-    of a job submitted before results); and every shard after one of those, directly or through
-    others (its inputs are where that one ran). A writer whose writes come back
-    (`result_writers`) runs on any host with checkouts, and so does every other build: its
-    outputs stay in the host's checkouts of the job's repositories. An exclusive shard is not
-    among them: only hosts that allow exclusive shards take it (`ineligible_reason`)."""
-    manifest = job["manifest"]
-    shards = manifest.get("shards") or []
-    src = manifest.get("source")
-    if not isinstance(src, dict):
-        return {s["id"]: "no-commit" for s in shards}
-    by_result = isinstance(src.get("writes"), dict)
-    writes_home = (src.get("writes_home") or {}) if by_result else {}
-    why: dict[str, str] = {sid: "outside" for sid in outside_repositories(manifest)}
-    for s in shards:
-        if s["id"] not in why and s.get("kind") != "build" and s.get("writes"):
-            if not by_result:
-                why[s["id"]] = "writes"
-            elif s["id"] in writes_home or s["id"] not in src["writes"]:
-                why[s["id"]] = str(writes_home.get(s["id"]) or "writes-outside")
-    by_id = {s["id"]: s for s in shards}
-    changed = True
-    while changed:  # the manifest's `after` is acyclic: the fixpoint is reached
-        changed = False
-        for s in shards:
-            if s["id"] in why:
-                continue
-            dep = next((d for d in s.get("after") or [] if d in why and d in by_id), None)
-            if dep is not None:
-                why[s["id"]] = why[dep]
-                changed = True
-    return why
 
 
 def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
@@ -1762,12 +1701,10 @@ class CandidateShard:
     # The host it may start on (LOCAL_HOST or a worker's name): an instance row's own, else None
     # until the plan's placement pass sets the host it chose this tick.
     target: str | None = None
-    # Why it may run only on the local host (`home_reasons`), or None.
-    home: str | None = None
     # Why it may not start on the local host yet (`writes_home_wait`), or None.
     home_wait: str | None = None
     # Its job names a commit (`manifest["source"]`): on a remote worker it runs in a checkout of
-    # it; a shard of a job without one runs only on the dispatcher's host.
+    # it. Submit queues no job without one; a worker takes none (`no-commit`).
     has_commit: bool = False
     # The capabilities it requires (its `requires`): it runs only on a host that has every one.
     requires: frozenset[str] = frozenset()
@@ -2214,14 +2151,7 @@ class _WorkerState:
             return None if self.host == target else "bound-to-other-host"
         if cand.pin is not None and self.host != cand.pin:
             return "pinned-to-other-host"
-        return self.placement_reason(cand)
-
-    def placement_reason(self, cand: CandidateShard) -> str | None:
-        """Why `cand`, not placed yet, may not be placed here, None when it may: the local host
-        takes any shard; a remote worker takes none that runs only at home (`home_reasons`)."""
-        if self.is_local or cand.home is None:
-            return None
-        return "home-only"
+        return None
 
 
 @dataclass(frozen=True)
@@ -2466,7 +2396,6 @@ def plan(
         spec_by_id = shard_specs(job)
         cancel_shards = set(job.get("cancel_shards") or [])
         has_commit = isinstance(job["manifest"].get("source"), dict)
-        home = home_reasons(job)
         for sh in job["shards"]:
             sid = sh["shard_id"]
             if sid in cancel_shards or sid not in spec_by_id or sh["state"] != "ready":
@@ -2498,7 +2427,6 @@ def plan(
                     est=est if estimate is None else None,
                     # An instance row runs its build on the host it names.
                     target=instance_host(sid) if spec.get("instance_of") else None,
-                    home=home.get(sid),
                     home_wait=writes_home_wait(job, spec_by_id, sid),
                     has_commit=has_commit,
                     requires=frozenset(spec.get("requires") or ()),
@@ -2638,18 +2566,15 @@ def plan(
     shard_cands: dict[tuple[str, str], CandidateShard] = {(c.job_id, c.shard_id): c for c in candidates}
     in_flight: dict[tuple[str, str, str], float] = {}  # builds requested in this pass, by when done
     packs_in_flight: dict[tuple[str, str, str], float] = {}  # packs asked in this pass, by when done
-    home_waiting: dict[str, float] = {}  # per job: its waiting work that runs only home (`_home_waiting`)
     before_memo: dict[tuple[str, str], frozenset[str]] = {}  # (`_builds_before`)
-    job_facts: dict[str, tuple[dict[str, dict[str, Any]], dict[str, str], frozenset[str]]] = {}
+    job_facts: dict[str, tuple[dict[str, dict[str, Any]], frozenset[str]]] = {}
 
-    def _facts(job_id: str) -> tuple[dict[str, dict[str, Any]], dict[str, str], frozenset[str]]:
-        """The job's shard specs by id, its `home_reasons` and its build shards, once per plan."""
+    def _facts(job_id: str) -> tuple[dict[str, dict[str, Any]], frozenset[str]]:
+        """The job's shard specs by id and its build shards, once per plan."""
         got = job_facts.get(job_id)
         if got is None:
-            job = jobs_by_id[job_id]
-            specs = shard_specs(job)
-            got = job_facts[job_id] = (specs, home_reasons(job),
-                                       frozenset(sid for sid, s in specs.items() if s.get("kind") == "build"))
+            specs = shard_specs(jobs_by_id[job_id])
+            got = job_facts[job_id] = (specs, frozenset(sid for sid, s in specs.items() if s.get("kind") == "build"))
         return got
 
     def _shard_cand(job_id: str, sid: str, spec: dict[str, Any] | None = None) -> CandidateShard:
@@ -2659,13 +2584,13 @@ def plan(
         got = shard_cands.get((job_id, sid))
         if got is None:
             job = jobs_by_id[job_id]
-            specs, home, _ = _facts(job_id)
+            specs, _ = _facts(job_id)
             spec = planning_spec(specs[sid] if spec is None else spec, str(job["manifest"].get("workspace") or ""))
             got = shard_cands[(job_id, sid)] = CandidateShard(
                 job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
                 prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
                 expected_s=0.0, est=default_plan_estimate(history, spec) if estimate is None else None,
-                home=home.get(sid), home_wait=writes_home_wait(job, specs, sid),
+                home_wait=writes_home_wait(job, specs, sid),
                 has_commit=isinstance(job["manifest"].get("source"), dict),
                 requires=frozenset(spec.get("requires") or ()),
                 pin=_pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()))
@@ -2724,33 +2649,12 @@ def plan(
         got = ahead.get(w.host)
         if got is None:
             got = sum(r.counted_cores * r.remaining_s(now) for r in w.running)
-            if w.is_local:  # the work that runs only here and waits for its `after` (`_home_waiting`)
-                got += sum(_home_waiting(job["id"], w) for job in jobs)
             ahead[w.host] = got
         return got
 
-    def _home_waiting(job_id: str, w: _WorkerState) -> float:
-        """The core-seconds of the job's shards that run only on the local host `w`
-        (`home_reasons`) and wait for their `after` (`pending`): work bound there. A shard does
-        not count its own job's (they wait for it, or for its builds)."""
-        got = home_waiting.get(job_id)
-        if got is None:
-            job = jobs_by_id[job_id]
-            home = _facts(job_id)[1]
-            got = 0.0
-            if job["state"] in ("queued", "running") and not job.get("cancel_requested") and home:
-                cancel_shards = set(job.get("cancel_shards") or [])
-                for sh in job["shards"]:
-                    if sh["state"] == "pending" and sh["shard_id"] in home and sh["shard_id"] not in cancel_shards:
-                        e = _shard_cand(job_id, sh["shard_id"]).est_on(w.name)
-                        got += e.expected_s * e.cores
-            home_waiting[job_id] = got
-        return got
-
-    def _drain_s(w: _WorkerState, c: CandidateShard) -> float:
-        """The work ahead of `c` on `w` over its cores (`_ahead`), less its own job's waiting there."""
-        own = _home_waiting(c.job_id, w) if w.is_local else 0.0
-        return max(0.0, _ahead(w) - own) / w.cpu_budget
+    def _drain_s(w: _WorkerState) -> float:
+        """The work ahead on `w` over its cores (`_ahead`)."""
+        return _ahead(w) / w.cpu_budget
 
     def _floor_s(w: _WorkerState, c: CandidateShard) -> float:
         """The earliest start admission allows `c` on `w` (above)."""
@@ -2770,7 +2674,7 @@ def plan(
         outputs it needs (a task after a task after a build needs that build's outputs too)."""
         got = before_memo.get((job_id, sid))
         if got is None:
-            specs, _, builds = _facts(job_id)
+            specs, builds = _facts(job_id)
             acc: set[str] = set()
             for d in specs[sid].get("after") or []:
                 if d in specs:
@@ -2901,7 +2805,7 @@ def plan(
             run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, cfg) else math.inf
             ready_s, missing = _ready_s(c, w)
             options[w.host] = (
-                max(_drain_s(w, c), ready_s, _floor_s(w, c), _memory_wait(w, c)),
+                max(_drain_s(w), ready_s, _floor_s(w, c), _memory_wait(w, c)),
                 run_s, ready_s, missing,
             )
         if all(math.isinf(v[2]) for v in options.values()):

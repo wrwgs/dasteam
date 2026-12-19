@@ -15,7 +15,13 @@ having a commit unless (s + j) % 5 == 0: with every job given a commit, 75 scena
 2,064 start and wait entries): 29 have a worker without checkouts, which now takes nothing, and 46
 only workers with them, which now take every kind of shard and no job runs in the shared
 workspace; the commit-less jobs, which only the dispatcher's host takes, then change 33 scenarios
-(51 entries), 3 of them not among the 75: 78 scenarios and 197 entries in all."""
+(51 entries), 3 of them not among the 75: 78 scenarios and 197 entries in all. It was made again
+when no shard came to be bound to the dispatcher's host by where it reads or writes (submit
+refuses a job without a commit, a shard outside the job's repositories and a writer whose writes
+cannot come back): a job with a commit records its writes as submit does, and the draw of a build
+outside the job's repositories is kept but places it inside; 78 scenarios change (313 of 2,064
+start and wait entries), 74 of them with a writing task of a job with a commit, which ran only
+on the dispatcher's host as one of a job from before results, and 4 with only builds."""
 
 from __future__ import annotations
 
@@ -53,12 +59,13 @@ def _spec(sid: str, *, kind: str = "task", cores: int = 2, mem_gib: float = 2.0,
 
 def _job(jid: str, specs: list[dict[str, Any]], *, states: list[str] | None = None, prio: str = "medium",
          ready_at: float = 900.0, running: bool = False, who: str = "alice", commit: bool = True) -> dict[str, Any]:
-    """`commit`: the job's workspace is a commit on the git server, as submit records it (a worker
-    runs a shard only in a checkout of one)."""
+    """`commit`: the job's workspace is a commit on the git server, as submit records it with the
+    shards' writes relative to it (a worker runs a shard only in a checkout of one)."""
     states = states or ["ready"] * len(specs)
     manifest: dict[str, Any] = {"workspace": WS, "shards": specs}
     if commit:
-        manifest["source"] = {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS}
+        manifest["source"] = {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS,
+                              "writes": {s["id"]: list(s["writes"]) for s in specs}}
     return {"id": jid, "state": "running" if running else "queued", "prio": prio, "who": who, "team": "default",
             "created_at": ready_at, "manifest": manifest,
             "shards": [{"shard_id": s["id"], "state": st, "ready_at": ready_at} for s, st in zip(specs, states)]}
@@ -91,7 +98,7 @@ def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], cfg: QueueConfi
 
 def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueConfig]:
     """A seeded plan input over the dispatcher host and up to two workers, mixing what decides
-    where a shard may start: capabilities, home-only builds, writes, the exclusive
+    where a shard may start: capabilities, writes, the exclusive
     pool, backpressure, pacing, aging, job caps, memory and CPU."""
     rng = random.Random(seed)
     names = [LOCAL_WORKER_NAME, *["mac2", "mac3"][: rng.randint(0, 2)]]
@@ -119,12 +126,15 @@ def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueC
         specs = []
         for k in range(n_shards):
             kind = rng.choice(["task", "task", "build"])
-            specs.append(_spec(
-                f"s{k}", kind=kind, cores=rng.choice([1, 2, 4, 8]), mem_gib=rng.choice([0.5, 2.0, 8.0, 16.0]),
-                writes=rng.choice(writes_pool), requires=["torch"] if rng.random() < 0.2 else None,
-                pools={"exclusive": 1} if rng.random() < 0.05 else None,
-                cwd="/elsewhere" if kind == "build" and rng.random() < 0.3 else WS,
-                after=[f"s{k - 1}"] if k and rng.random() < 0.3 else None))
+            cores, mem_gib = rng.choice([1, 2, 4, 8]), rng.choice([0.5, 2.0, 8.0, 16.0])
+            writes, requires = rng.choice(writes_pool), ["torch"] if rng.random() < 0.2 else None
+            pools = {"exclusive": 1} if rng.random() < 0.05 else None
+            # The draw of a build's working directory outside the job's repositories, which submit
+            # now refuses, so that the scenarios stay those of the record.
+            if kind == "build":
+                rng.random()
+            specs.append(_spec(f"s{k}", kind=kind, cores=cores, mem_gib=mem_gib, writes=writes, requires=requires,
+                               pools=pools, after=[f"s{k - 1}"] if k and rng.random() < 0.3 else None))
         states = ["pending" if s["after"] else "ready" for s in specs]
         # Running (it has started) one time in 3 + len(names): the draw that chose the host such a
         # job was bound to before every shard was placed on its own, so the scenarios stay the same.
@@ -169,7 +179,7 @@ class TestPlanDecidesAsBefore(unittest.TestCase):
                 reasons.update(entry["why"])
         # `bound-to-other-host` comes only from an instance row (`B@H`), which the scenarios do not
         # make: `test_each_host_counts_what_it_could_take_and_why_it_took_none` reaches it.
-        for why in ("needs:torch", "home-only", "target-other-host", "cpu", "mem",
+        for why in ("needs:torch", "target-other-host", "cpu", "mem",
                     "writes", "pace", "cpu_throttled", "reclaim", "jobcap", "no-commit", "no-checkouts"):
             self.assertIn(why, reasons)
 
@@ -184,23 +194,23 @@ class TestHostWaitsSummary(unittest.TestCase):
         bound["shards"].append({"shard_id": f"x@{LOCAL_HOST}", "instance_of": "x", "state": "ready", "ready_at": 300.0})
         jobs = [
             _job("torch", [_spec("t", cores=2, requires=["torch"])], ready_at=100.0),
-            _job("outside", [_spec("b", kind="build", cores=2, cwd="/elsewhere")], ready_at=200.0),
+            _job("build", [_spec("b", kind="build", cores=2)], ready_at=200.0),
             bound,
             _job("free", [_spec("f", cores=1)], ready_at=400.0),
         ]
         res = _plan(jobs, [local, mac2])
         started = {(c.job_id, c.worker) for c in res.starts}
-        self.assertEqual(started, {("torch", LOCAL_HOST), ("outside", LOCAL_HOST), ("free", "mac2")})
+        self.assertEqual(started, {("torch", LOCAL_HOST), ("build", "mac2"), ("free", "mac2")})
         self.assertEqual(res.blocked_reasons, {("bound", f"x@{LOCAL_HOST}"): "cpu"})
         hw = res.host_waits
         self.assertEqual(hw["ready"], [4, 13.0])
         self.assertEqual(hw["untargeted"], [0, 0.0])
         self.assertEqual(hw["hosts"][LOCAL_HOST], {
-            "eligible": [4, 13.0], "target": [3, 12.0], "started": [2, 4.0],
-            "why": {"cpu": [1, 8.0], "target-other-host": [1, 1.0]}})
+            "eligible": [4, 13.0], "target": [2, 10.0], "started": [1, 2.0],
+            "why": {"cpu": [1, 8.0], "target-other-host": [2, 3.0]}})
         self.assertEqual(hw["hosts"]["mac2"], {
-            "eligible": [1, 1.0], "target": [1, 1.0], "started": [1, 1.0],
-            "why": {"bound-to-other-host": [1, 8.0], "home-only": [1, 2.0], "needs:torch": [1, 2.0]}})
+            "eligible": [2, 3.0], "target": [2, 3.0], "started": [2, 3.0],
+            "why": {"bound-to-other-host": [1, 8.0], "needs:torch": [1, 2.0]}})
 
     def test_counts_the_history_estimate_instead_of_the_declaration(self) -> None:
         spec = _spec("s", cores=8)

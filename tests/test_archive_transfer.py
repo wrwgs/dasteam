@@ -70,6 +70,7 @@ class TestArchiveTransfer(TempDirCase):
         self.zstd = zstd_on_path()
         self.zstd.__enter__()
         self.cfg = load_config(home=self.tmp / "home1")
+        self.cfg.machine = dataclasses.replace(self.cfg.machine, exclusive=True)  # W's host (mac2's is not)
         # One core here, sixteen on mac2: B goes to mac2.
         self.qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4, cpu_limit_cores=1.0,
                                 remote_dir=str(self.remote), archive_transfer=True)
@@ -99,8 +100,10 @@ class TestArchiveTransfer(TempDirCase):
                 # A build of 10 minutes by its declaration: fetching (60 + 30 s) is sooner.
                 {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": "pkg", "outputs": ["pkg/out"],
                  "cores": 4, "mem_gib": 0.5, "expected_s": 600, "long": "a test build"},
-                # It writes into the workspace: it runs home, and needs B's outputs there.
+                # Exclusive: it runs only on the dispatcher's host, whose machine allows it, and needs
+                # B's outputs there.
                 {"id": "W", "kind": "task", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "outputs": ["result"],
+                 "pools": {"exclusive": 1},
                  "cmd": [sys.executable, "-c", READ]},
             ],
         }

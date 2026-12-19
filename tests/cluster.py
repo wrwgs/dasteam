@@ -9,6 +9,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -23,6 +25,27 @@ from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
 TERMINAL = ("done", "failed", "cancelled")
+GIT_ENV = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
+           "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
+
+
+def git_server_toml(git_root: Path, queue: str = "default", queue_lines: str = "") -> str:
+    """The config (TOML) of a machine that submits to the coordinator's git server `git_root`, on
+    the coordinator itself (`[machine] remote`, `[queues.<queue>] git_root`), with `queue_lines`
+    in the queue's table: a job runs from a commit of its workspace (docs/machines.md)."""
+    return (f'[machine]\nremote = "{git_root}"\n[queues.{queue}]\ngit_root = "{git_root}"\n'
+            + (queue_lines.rstrip("\n") + "\n" if queue_lines else ""))
+
+
+def git_workspace(ws: Path) -> Path:
+    """`ws` made a Git checkout of its files (created when missing), with one commit: submit takes
+    the job's commit from it."""
+    ws.mkdir(parents=True, exist_ok=True)
+    if not (ws / ".git").exists():
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **GIT_ENV}
+        for args in (("init", "--quiet", "-b", "main"), ("add", "-A"), ("commit", "--quiet", "--allow-empty", "-m", "c1")):
+            subprocess.run(["git", "-C", str(ws), *args], env=env, check=True, capture_output=True)
+    return ws
 
 
 def metrics(*, swap_out_mib_s: float = 0.0, headroom_gib: float = 38.0, busy_pct: float = 5.0,

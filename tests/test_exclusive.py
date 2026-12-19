@@ -17,12 +17,15 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.store.db import LocalStore
 from dasteam.tui.top import Style, render_frame
+from cluster import git_server_toml, git_workspace
 
 
 class TestExclusiveApproval(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        (self.home / "config.toml").write_text(git_server_toml(self.home / "git"))
+        self.ws = git_workspace(self.home / "ws")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         for t in ("t", "solo"):
@@ -46,7 +49,7 @@ class TestExclusiveApproval(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def submit(self, who: str, *extra: str) -> tuple[int, str, str]:
-        return self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.home), *extra, "--", "true")
+        return self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.ws), *extra, "--", "true")
 
     def approval_mail(self) -> list[dict]:
         return [m for m in self.store.recent_messages(topics=["t"]) if m["kind"] == "approval"]

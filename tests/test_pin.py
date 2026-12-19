@@ -114,9 +114,7 @@ class TestSubmit(_SubmitCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.home.mkdir(exist_ok=True)
-        teams = "" if self.pin_teams is None else f"pin_teams = {json.dumps(self.pin_teams)}\n"
-        (self.home / "config.toml").write_text(f"[queues.{QUEUE}]\n{teams}")
+        self.write_config("" if self.pin_teams is None else f"pin_teams = {json.dumps(self.pin_teams)}", QUEUE)
         self.dispatcher_defines({})  # the dispatcher published its host's name
         self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
 
@@ -216,7 +214,7 @@ class TestSubmit(_SubmitCase):
         self.assertNotIn("pin", self.stored()["manifest"])
 
     def write_pin_teams(self, teams: list[str]) -> None:
-        (self.home / "config.toml").write_text(f"[queues.{QUEUE}]\npin_teams = {json.dumps(teams)}\n")
+        self.write_config(f"pin_teams = {json.dumps(teams)}", QUEUE)
 
     def test_a_pin_must_be_a_host_name(self) -> None:
         with self.assertRaisesRegex(UsageError, "'pin' must be a host name"):
@@ -233,9 +231,8 @@ class TestSubmitWithoutPinTeams(_SubmitCase):
         self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
 
     def test_every_pin_is_refused(self) -> None:
-        for config in (f"[queues.{QUEUE}]\n", f"[queues.{QUEUE}]\npin_teams = []\n"):
-            self.home.mkdir(exist_ok=True)
-            (self.home / "config.toml").write_text(config)
+        for config in ("", "pin_teams = []"):
+            self.write_config(config, QUEUE)
             rc, err = self.submit("--cwd", str(self.ws), "--no-writes", "--after", "none",
                                   "--pin", "mac2", "--pin-reason", WHY, "--", "true")
             self.assertEqual(rc, EX_USAGE)

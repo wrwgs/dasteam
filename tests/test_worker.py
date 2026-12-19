@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import os
@@ -27,6 +28,7 @@ from dasteam.queue.workload_model import NAMESPACE
 from dasteam.queue.collection_window import arm, permit_path, stop
 from dasteam.queue.shadow import ShadowRecorder
 from dasteam.queue.scheduler import (
+    LOCAL_HOST,
     Accounts,
     History,
     PlanResult,
@@ -149,8 +151,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "id": sid,
             "kind": kind,
             "cmd": ["echo", sid],
-            # A build outside the job's repository (`outside`): only the dispatcher's host runs it.
-            "cwd": "/tmp" if kind == "build" else "/ws",
+            "cwd": "/ws",
             "cores": cores,
             "expected_s": 60.0,
             "mem_gib": mem_gib,
@@ -169,7 +170,9 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "created_at": ready_at,
             # Its commit, as submit records it: a worker runs a shard only in a checkout of one.
             "manifest": {"shards": [spec], "source": {"project": "ws", "commit": "0" * 40, "tree": "1" * 40,
-                                                      "root": "/ws"}},
+                                                      "root": "/ws"},
+                         # A build's job is pinned to the dispatcher's host (its placement name): only it runs it.
+                         **({"pin": {"host": LOCAL_HOST, "reason": "test"}} if kind == "build" else {})},
             "shards": [{"shard_id": sid, "state": "ready", "ready_at": ready_at}],
         }
 
@@ -265,25 +268,20 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         )
 
     def test_writes_in_a_checkout_hold_only_it_and_exclusive_is_per_host(self) -> None:
-        remote_running = self._running("j0", "mac2", writes=["/tmp/shared_out"])
+        remote_running = self._running("j0", "mac2", writes=["/ws/shared_out"])
         workers = [self._local(), self._remote([remote_running])]
         jobs = [
             self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
-            self._make_job("j_wr", "wr1", kind="task", writes=["/tmp/shared_out/file"]),
+            self._make_job("j_wr", "wr1", kind="task", writes=["/ws/shared_out/file"]),
             self._make_job("j_ok", "ok1", kind="task"),
         ]
         res = self._plan(jobs, [remote_running], workers)
         # The exclusive shard needs only its own host empty: a shard running on the remote worker
         # does not hold it back, and the drain of the local host leaves the remote worker running.
+        # The writer runs in its own job's checkout on mac2: the write lock j0 holds in its
+        # checkout there does not hold it.
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
-        self.assertEqual(placed, {("j_ex", "ex1"): LOCAL_WORKER_NAME, ("j_ok", "ok1"): "mac2"})
-        # The writer, whose writes do not come back as a result, runs home: there it waits for the
-        # exclusive shard.
-        self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "drain-for-exclusive")
-        # The write lock j0 holds in its checkout on mac2 does not hold the workspace's writer.
-        res = self._plan(jobs[1:], [remote_running], [self._local(), self._remote([remote_running])])
-        self.assertEqual({(c.job_id, c.shard_id): c.worker for c in res.starts},
-                         {("j_wr", "wr1"): LOCAL_WORKER_NAME, ("j_ok", "ok1"): "mac2"})
+        self.assertEqual(placed, {("j_ex", "ex1"): LOCAL_WORKER_NAME, ("j_wr", "wr1"): "mac2", ("j_ok", "ok1"): "mac2"})
 
     def test_waiting_exclusive_drains_only_its_host(self) -> None:
         local_busy = self._running("j0", LOCAL_WORKER_NAME)
@@ -680,7 +678,9 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         ],
                     }
                     if mixed_build_hosts:
-                        local_build_dir = root / "local-build"
+                        # Exclusive: only the dispatcher's host, whose machine allows it, runs it.
+                        cfg1.machine = dataclasses.replace(cfg1.machine, exclusive=True)
+                        local_build_dir = work_dir / "local-build"
                         local_build_dir.mkdir()
                         raw["shards"].insert(0, {
                             "id": "build_local",
@@ -691,6 +691,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                             "cores": 1,
                             "mem_gib": 0.1,
                             "no_writes": True,
+                            "pools": {"exclusive": 1},
                         })
                         raw["shards"][1]["outputs"] = [str(work_dir / "remote-built")]
                         raw["shards"][1]["no_writes"] = True

@@ -28,6 +28,7 @@ from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import EX_TEMPFAIL, EX_USAGE, WAIT_SLICE_S, now_ts, wait_slice_s
+from cluster import git_server_toml, git_workspace
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -42,6 +43,9 @@ class TestDiscipline(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(git_server_toml(Path(self.tmp.name) / "git"))
+        self.ws = git_workspace(Path(self.tmp.name) / "ws")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         for t in ("team-t", "perf"):
@@ -144,7 +148,7 @@ class TestDiscipline(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(io.StringIO()), \
                     in_session("h-sid"):
-                rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.home),
+                rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.ws),
                                 "--json", *extra, "--", "true"])
             self.assertEqual(rc, 0, out.getvalue())
             jobs = self.store.list_jobs(active_only=False, limit=50)
@@ -1070,7 +1074,7 @@ class TestDiscipline(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(io.StringIO()), \
                 in_session("h-sid"):
-            rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.home),
+            rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.ws),
                             "--json", *extra, "--", "true"])
         self.assertEqual(rc, 0, out.getvalue())
         return json.loads(out.getvalue())

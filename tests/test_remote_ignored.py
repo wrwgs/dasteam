@@ -44,7 +44,9 @@ class _Base(unittest.TestCase):
         git_root = self.root / "git"
         self.home.mkdir()
         (self.home / "config.toml").write_text(
-            f"[machine]\nremote = \"{git_root}\"\n[queues.default]\ngit_root = \"{git_root}\"\n")
+            f"[machine]\nremote = \"{git_root}\"\n[queues.default]\ngit_root = \"{git_root}\"\n"
+            # A queue.toml's nodes go to the queue of its project, named as its directory.
+            f"[queues.ws]\ngit_root = \"{git_root}\"\n")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8,
                                                  git_root=str(git_root))

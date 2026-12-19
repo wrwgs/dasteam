@@ -57,7 +57,7 @@ from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
 from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
-                        outside_repositories, result_writers, shard_specs)
+                        result_writers, shard_specs)
 from .workload_model import NAMESPACE as WORKLOAD_MODEL_NAMESPACE
 from .worker import WORKER_STALE_S, QueueWorker
 
@@ -505,6 +505,9 @@ def _submit_manifest(
     prio = args.prio or outcome.prio or "medium"
     approval, approved_by = _approval(store, reason=args.reason, exclusive_reason=args.exclusive,
                                       manifest=manifest, who=who, team=team, prio=prio)
+    if not remote:
+        raise UsageError("a job runs from a commit of its workspace, and this machine names no git server: "
+                         "set [machine] remote in its config; the job is not queued")
     # Admission control: while the queue is busy only a high job is admitted, at once when approved,
     # else to wait for the decision without starting (`busy_admission`); everything else is refused.
     busy = _busy_now(store, queue_name)
@@ -537,36 +540,34 @@ def _submit_manifest(
     if rules_graph is not None:  # the project's variables as the submitter has them, or absent
         rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
-    snap = None
+    # The job's commit on the git server (`queue/source.py`), before the job exists.
+    snap, why = source.snapshot(manifest["workspace"], remote,
+                                ensure_project=lambda p: _queue_project(store, queue_name, p),
+                                has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
+                                max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
+                                max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
+    named = rules_graph.repositories if rules_graph is not None else {}
     repos: dict[str, source.Snapshot] = {}
-    if remote:  # the job's commit on the git server (`queue/source.py`), before the job exists
-        snap, why = source.snapshot(manifest["workspace"], remote,
-                                    ensure_project=lambda p: _queue_project(store, queue_name, p),
-                                    has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
-                                    max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
-                                    max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
-        named = rules_graph.repositories if rules_graph is not None else {}
-        if snap is not None and named:  # the second repositories' commits (`[repositories]`)
-            got, why = _snapshot_repositories(store, queue_name, qcfg, remote, snap, named, manifest)
-            if got is None:
-                snap = None
-            else:
-                repos = got
-        if snap is not None:
-            manifest["source"] = snap.manifest_source()
-            if repos:
-                manifest["source"]["repositories"] = {
-                    n: {"env": named[n], **r.manifest_source()} for n, r in repos.items()}
-            for sid, where in outside_repositories(manifest).items():
-                notes.append(f"shard {sid} runs only on the dispatcher's host: {where} lies outside the job's "
-                             "repositories (its workspace's and its queue.toml's [repositories]); for a per-machine "
-                             "directory such as a cache, use a variable of the machine's config ([machine] env)")
-            try:  # which writes come back as results (`results`)
-                results.classify_writes(manifest, snap.root)
-            except source.GitError as e:
-                notes.append(f"its writers run on this host: cannot tell which writes are ignored ({e})")
+    if snap is not None and named:  # the second repositories' commits (`[repositories]`)
+        got, why = _snapshot_repositories(store, queue_name, qcfg, remote, snap, named, manifest)
+        if got is None:
+            snap = None
         else:
-            notes.append(f"no commit for this job ({why}): it runs only on the dispatcher's host")
+            repos = got
+    if snap is None:
+        raise UsageError(f"no commit for this job ({why}): a job runs from a commit of its workspace; "
+                         "the job is not queued")
+    manifest["source"] = snap.manifest_source()
+    if repos:
+        manifest["source"]["repositories"] = {n: {"env": named[n], **r.manifest_source()} for n, r in repos.items()}
+    try:  # which writes come back as results (`results`)
+        unreturned = results.classify_writes(manifest, snap.root)
+    except source.GitError as e:
+        raise UsageError(f"cannot tell which of the job's writes come back as results ({e}); "
+                         "the job is not queued") from None
+    refused = checks.submit_refusals(manifest, unreturned)
+    if refused:
+        raise UsageError("; ".join(refused) + "; the job is not queued")
     job = store.submit_job(
         queue_name=queue_name,
         who=who,
@@ -583,14 +584,14 @@ def _submit_manifest(
         busy_admission=busy_admission,
     )
     jid = job["id"]  # the store assigns the id
-    if snap is not None:  # the coordinator names the job's commit (the incoming ref keeps it until the sweep)
-        why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming or "")
+    # The coordinator names the job's commit (the incoming ref keeps it until the sweep).
+    why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming or "")
+    if why is not None:
+        notes.append(f"the job's commit stays under {snap.incoming or snap.commit}: {why}")
+    for name, r in sorted(repos.items()):
+        why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=r.incoming or "", repository=name)
         if why is not None:
-            notes.append(f"the job's commit stays under {snap.incoming or snap.commit}: {why}")
-        for name, r in sorted(repos.items()):
-            why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=r.incoming or "", repository=name)
-            if why is not None:
-                notes.append(f"the commit of repository {name} stays under {r.incoming or r.commit}: {why}")
+            notes.append(f"the commit of repository {name} stays under {r.incoming or r.commit}: {why}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:

@@ -30,7 +30,6 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
     CandidateShard,
     apply_id,
-    home_reasons,
     _WorkerState,
     job_terminal_state,
     shard_specs,
@@ -405,26 +404,24 @@ with mock.patch.object(results.os, "rename", kill_after_rename):
                                 commit=self.snap.commit, overlays=[], paths=["res"], job="j1", shard="W",
                                 max_file_bytes=10, max_total_bytes=2**30)
 
-    def test_classify_writes_keeps_outside_and_ignored_writes_home(self) -> None:
+    def test_classify_writes_names_outside_and_ignored_writes(self) -> None:
         manifest = {"workspace": str(self.ws), "source": self.snap.manifest_source(), "shards": [
             {"id": "W", "kind": "task", "writes": [str(self.ws / "res")]},
             {"id": "O", "kind": "task", "writes": [str(self.tmp / "elsewhere")]},
             {"id": "I", "kind": "task", "writes": [str(self.ws / "out" / "log")]},
             {"id": "B", "kind": "build", "writes": [str(self.ws / "out")]},
         ]}
-        results.classify_writes(manifest, self.snap.root)
+        unreturned = results.classify_writes(manifest, self.snap.root)
         self.assertEqual(manifest["source"]["writes"], {"W": ["res"], "I": ["out/log"], "B": ["out"]})
-        self.assertEqual(manifest["source"]["writes_home"], {"O": "writes-outside", "I": "writes-ignored"})
+        self.assertEqual(unreturned, {"O": "writes-outside", "I": "writes-ignored"})
 
 
 # -- placement -----------------------------------------------------------------------------------
 
-def _job(shards: list[dict], rows: list[dict] | None = None, *, source_writes: bool = True) -> dict:
+def _job(shards: list[dict], rows: list[dict] | None = None) -> dict:
     src = {"project": "p", "commit": "c" * 40, "tree": "t" * 40, "root": "/ws"}
-    if source_writes:
-        src["writes"] = {s["id"]: [os.path.relpath(w, "/ws") for w in s.get("writes") or []] for s in shards
-                         if all(w.startswith("/ws") for w in s.get("writes") or [])}
-        src["writes_home"] = {s["id"]: "writes-outside" for s in shards if s["id"] not in src["writes"]}
+    src["writes"] = {s["id"]: [os.path.relpath(w, "/ws") for w in s.get("writes") or []] for s in shards
+                     if all(w.startswith("/ws") for w in s.get("writes") or [])}
     return {"id": "j1", "manifest": {"workspace": "/ws", "source": src, "shards": shards},
             "shards": rows if rows is not None else [{"shard_id": s["id"], "state": "pending"} for s in shards]}
 
@@ -439,14 +436,6 @@ SHARDS = [
 
 
 class TestPlacement(unittest.TestCase):
-    def test_a_writer_whose_writes_come_back_is_not_bound_home_nor_is_a_shard_after_it(self) -> None:
-        # O writes outside the job's repositories: it runs only on the dispatcher's host (`outside`).
-        self.assertEqual(home_reasons(_job(SHARDS)), {"O": "outside", "P": "outside"})
-
-    def test_a_job_submitted_before_results_keeps_its_writers_home(self) -> None:
-        self.assertEqual(home_reasons(_job(SHARDS, source_writes=False)),
-                         {"W": "writes", "S": "writes", "O": "outside", "P": "outside"})
-
     def test_a_worker_without_checkouts_takes_no_shard(self) -> None:
         job = _job(SHARDS)
         specs = shard_specs(job)
@@ -674,17 +663,19 @@ class TestResultsEndToEnd(_ResultsCase):
     def test_control_3_a_shard_after_the_writer_sees_its_writes_on_another_host_and_at_home(self) -> None:
         self.start()
         # S may not run on m2 (a test's stand-in for a host that cannot take it): it runs on m3.
-        # H writes outside the repository: it runs at home, after W's result was applied there.
+        # H may run only at home (the stand-in again): it runs there after W's result was applied.
         self.submit("j3", extra=[
             {"id": "S", "kind": "task", "after": ["W"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
              "cmd": [sys.executable, "-c", READER]},
-            {"id": "H", "kind": "task", "after": ["W"], "outputs": [str(self.tmp / "outside")], "cores": 1,
-             "mem_gib": 0.5, "expected_s": 30, "cmd": [sys.executable, "-c", READER]},
+            {"id": "H", "kind": "task", "after": ["W"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
+             "cmd": [sys.executable, "-c", READER]},
         ])
         real = _WorkerState.ineligible_reason
 
         def not_s_on_m2(w: _WorkerState, cand: CandidateShard, target: str | None) -> str | None:
-            return "test:not-m2" if (w.name, cand.shard_id) == ("m2", "S") else real(w, cand, target)
+            if (w.name, cand.shard_id) == ("m2", "S") or (cand.shard_id == "H" and not w.is_local):
+                return "test:elsewhere"
+            return real(w, cand, target)
         with mock.patch.object(_WorkerState, "ineligible_reason", not_s_on_m2):
             job = self.run_job("j3")
         self.assertEqual(job["state"], "done", json.dumps(job["shards"]))

@@ -21,9 +21,8 @@ from dasteam.queue import cli as queue_cli
 from dasteam.queue import gittree, source
 from dasteam.queue.checkouts import CheckoutPool
 from dasteam.queue.graph import QueueGraph
-from dasteam.queue.scheduler import home_reasons
 from dasteam.store.db import LocalStore
-from dasteam.util import UsageError
+from dasteam.util import EX_USAGE, UsageError
 from cluster import BUSY, Cluster
 from test_git_source import _git, _repo
 
@@ -114,27 +113,37 @@ class TestSubmit(_Case):
         source.sweep(self.git_root, lambda j: False, time.time())
         self.assertNotIn(ref, _git(bare, "for-each-ref", "--format=%(refname)"))
 
-    def test_a_second_repository_inside_the_workspace_leaves_the_job_without_a_commit(self) -> None:
-        jid, notes = self.submit(self.ws)
-        self.assertNotIn("source", self.job(jid)["manifest"])
-        self.assertIn("repository paired (PAIRED_ROOT=", notes)
-        self.assertIn("it runs only on the dispatcher's host", notes)
+    def assert_refused(self, rc: int, err: str) -> None:
+        self.assertEqual(rc, EX_USAGE, err)
+        self.assertIn("the job is not queued", err)
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
 
-    def test_a_write_or_a_cwd_outside_the_jobs_repositories_keeps_the_shard_home_with_a_note(self) -> None:
+    def test_a_second_repository_inside_the_workspace_refuses_the_submit(self) -> None:
+        rc, _, err = self.try_submit(self.ws)
+        self.assert_refused(rc, err)
+        self.assertIn("repository paired (PAIRED_ROOT=", err)
+        self.assertIn("no commit for this job", err)
+
+    def test_a_write_or_a_cwd_outside_the_jobs_repositories_refuses_the_submit_naming_what_to_change(self) -> None:
         cache = self.root / "cache"
         shard = {"kind": "task", "after": [], "cores": 1, "expected_s": 5, "cmd": ["true"]}
-        jid, notes = self.submit(self.paired, [
+        rc, _, err = self.try_submit(self.paired, [
             {**shard, "id": "w", "outputs": [str(cache)]}, {**shard, "id": "c", "cwd": str(self.root)},
             # In the second repository it is the job's.
             {**shard, "id": "in", "kind": "build", "cwd": str(self.paired), "outputs": [str(self.paired / "target")]}])
-        job = self.job(jid)
-        self.assertIn("source", job["manifest"])
+        self.assert_refused(rc, err)
         for sid, where in (("w", f"a write {cache}"), ("c", f"its working directory {self.root}")):
-            self.assertIn(f"shard {sid} runs only on the dispatcher's host: {where} lies outside the job's "
-                          "repositories", notes)
-        self.assertIn("[machine] env", notes)
-        self.assertNotIn("shard in ", notes)
-        self.assertEqual(home_reasons(job), {"w": "outside", "c": "outside"})
+            self.assertIn(f"shard {sid}: {where} lies outside the job's repositories", err)
+        self.assertIn("[machine] env", err)
+        self.assertIn("queue.toml's [repositories]", err)
+        self.assertNotIn("shard in:", err)
+
+    def test_a_task_writing_in_the_second_repository_refuses_the_submit(self) -> None:
+        shard = {"kind": "task", "after": [], "cores": 1, "expected_s": 5, "cmd": ["true"]}
+        rc, _, err = self.try_submit(self.paired, [{**shard, "id": "w", "outputs": [str(self.paired / "out")]}])
+        self.assert_refused(rc, err)
+        self.assertIn("shard w: it declares a write in a second repository, and results come back only into the "
+                      "job's own repository", err)
 
     def test_a_queue_toml_naming_a_variable_it_does_not_declare_is_refused(self) -> None:
         (self.root / "bad.toml").write_text('[env]\noptional = ["A"]\n[repositories]\npaired = { env = "B" }\n')

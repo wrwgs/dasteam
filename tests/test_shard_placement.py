@@ -26,7 +26,6 @@ from dasteam.queue.scheduler import (
     PlanResult,
     RunningShardView,
     WorkerView,
-    home_reasons,
     plan,
 )
 
@@ -283,16 +282,6 @@ class TestDrain(unittest.TestCase):
         self.assertEqual(res.placed[("j", "T1")]["finish_s"], {LOCAL_HOST: 130.0, "mac2": 80.0})
         self.assertEqual(_started_on(res), {"mac2": 1})
 
-    def test_writes_held_on_another_host_delay_the_start_everywhere(self) -> None:
-        # A running shard on mac2 writes /ws/out for 500 s more: a shard writing it starts nowhere
-        # before then, and waits.
-        r = _running("mac2", 1, ends_in_s=500.0)[0]
-        r.writes = [f"{WS}/out"]
-        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 8.0, [r])]
-        res = _plan([_job("j", [_spec("W", writes=[f"{WS}/out"])])], workers)
-        self.assertEqual(res.placed[("j", "W")]["start_s"], 500.0)
-        self.assertEqual(res.blocked_reasons[("j", "W")], "writes")
-
 
 class TestMemoryPlacement(unittest.TestCase):
     @staticmethod
@@ -518,48 +507,8 @@ class TestInFlightReadiness(unittest.TestCase):
         self.assertEqual(res.placed[("j", "T2")]["finish_s"]["mac2"], 130.0)
 
 
-class TestBinding(unittest.TestCase):
-    def test_a_writing_task_of_a_job_with_builds_stays_home(self) -> None:
-        # Each shard on its own: the writer and the shard after it run home, the other task moves.
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
-                   _view("mac2", 16.0)]
-        job = _job("j", [_spec("B", kind="build"),
-                         _spec("W", after=["B"], writes=[f"{WS}/out"]),
-                         _spec("U", after=["W"]),
-                         _spec("T", after=["B"])],
-                   states={"B": "done", "U": "pending"})
-        res = _plan([job], workers, history=_history(60.0), built=BUILT_HOME)
-        self.assertEqual(res.placed[("j", "W")]["host"], LOCAL_HOST)
-        self.assertEqual(res.placed[("j", "T")]["host"], "mac2")
-        self.assertEqual(res.host_waits["hosts"]["mac2"]["why"].get("home-only"), [1, 1.0])
-
-    def test_the_reasons_a_shard_stays_home(self) -> None:
-        # A build stays home for no reason of its own: its outputs stay in the host's checkouts of
-        # the job's repositories, wherever in them it writes (O, in a second repository). A shard
-        # that runs or writes outside all of them stays home (X: a cache; Z: a cwd elsewhere).
-        job = _job("j", [_spec("B", kind="build"), _spec("O", kind="build", cwd="/paired", writes=["/paired/target"]),
-                         _spec("P", after=["O"]), _spec("W", after=["B"], writes=[f"{WS}/out"]),
-                         _spec("U", after=["W"]), _spec("V", after=["U"]), _spec("T", after=["B"]),
-                         _spec("X", kind="build", writes=["/cache/x"]), _spec("Y", after=["X"]), _spec("Z", cwd="/tmp")])
-        job["manifest"]["source"] = {**COMMIT, "repositories": {"paired": {"env": "PAIRED_ROOT", "root": "/paired"}}}
-        self.assertEqual(home_reasons(job), {"W": "writes", "U": "writes", "V": "writes",
-                                             "X": "outside", "Y": "outside", "Z": "outside"})
-        # Without builds too: no host runs a shard in the shared workspace, so a writer whose
-        # writes do not come back as a result runs where they land.
-        self.assertEqual(home_reasons(_job("k", [_spec("W", writes=[f"{WS}/out"])])), {"W": "writes"})
-
-    def test_a_shard_outside_the_jobs_repositories_waits_for_the_dispatchers_host(self) -> None:
-        # The dispatcher host is full for 50 minutes, mac2 empty: the shard inside goes there, the
-        # build writing a cache outside waits for the dispatcher's host.
-        workers = [_view(LOCAL_WORKER_NAME, 4.0, _running(LOCAL_WORKER_NAME, 4, ends_in_s=3000.0)), _view("mac2", 8.0)]
-        res = _plan([_job("j", [_spec("I", kind="build"), _spec("X", kind="build", writes=["/cache/x"])])], workers)
-        self.assertEqual(_started_on(res), {"mac2": 1})
-        self.assertEqual(res.placed[("j", "X")]["host"], LOCAL_HOST)
-        self.assertEqual(res.host_waits["hosts"]["mac2"]["why"], {"home-only": [1, 1.0]})
-
-
 class TestEveryJobACommit(unittest.TestCase):
-    def test_a_job_without_a_commit_runs_only_on_the_dispatchers_host(self) -> None:
+    def test_a_worker_takes_no_shard_of_a_job_without_a_commit(self) -> None:
         # The dispatcher host is full for 50 minutes, mac2 empty: a job with a commit goes there.
         def workers() -> list[WorkerView]:
             return [_view(LOCAL_WORKER_NAME, 4.0, _running(LOCAL_WORKER_NAME, 4, ends_in_s=3000.0)), _view("mac2", 8.0)]
@@ -571,17 +520,6 @@ class TestEveryJobACommit(unittest.TestCase):
         self.assertEqual(_started_on(res), {})
         self.assertEqual(res.placed[("j", "T1")]["host"], LOCAL_HOST)
         self.assertEqual(res.host_waits["hosts"]["mac2"]["why"], {"no-commit": [1, 1.0]})
-        self.assertEqual(home_reasons(job), {"T1": "no-commit"})
-
-    def test_the_pending_work_of_a_job_without_a_commit_counts_on_the_dispatchers_host(self) -> None:
-        # K1 (4 cores, 3000 s) waits for K0 and will run only on the dispatcher's host: a shard
-        # of another job finishes there after it, so it goes to mac2.
-        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 4.0)]
-        k = _job("k", [_spec("K0"), _spec("K1", cores=4, expected_s=3000.0, after=["K0"])],
-                 states={"K0": "done", "K1": "pending"})
-        del k["manifest"]["source"]
-        res = _plan([k, _job("j", [_spec("T1")])], workers)
-        self.assertEqual(res.placed[("j", "T1")]["finish_s"], {LOCAL_HOST: 3030.0, "mac2": 30.0})
 
 
 class TestTie(unittest.TestCase):

@@ -3,8 +3,7 @@
 predicted finish (its start there by the work ahead of it over the host's cores, or later when the
 build outputs it needs are not there, plus its predicted duration there; a tie goes to the host
 with more free cores), and placed again each tick until it starts; nothing binds a job to a host.
-A job whose shards all choose one host builds once and runs there; a build outside the workspace
-and the shards after it stay home; a shard placed on a host its build outputs have not reached
+A job whose shards all choose one host builds once and runs there; a shard placed on a host its build outputs have not reached
 waits there while they are built there (`build_hosts`, `B@H`). A lost worker's outputs are
 dropped: its running shards run again elsewhere, and the builds they need are run where they go."""
 
@@ -170,16 +169,18 @@ class _Case(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def submit(self, job_id: str, shards: list[dict], *, cores_budget: int | None = None) -> None:
+    def submit(self, job_id: str, shards: list[dict], *, cores_budget: int | None = None,
+               pin: str | None = None) -> None:
         """`cores_budget`: the submitting host's, to which the declared cores are clamped (else
-        the dispatcher host's `local_cores`)."""
+        the dispatcher host's `local_cores`); `pin`: the host the job is pinned to."""
         qcfg = self.cfg.queue_config(QUEUE)
         if cores_budget is not None:
             qcfg = dataclasses.replace(qcfg, cpu_limit_cores=None)
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
                                         queue_cfg=qcfg, check_paths=False, cores_budget=cores_budget)
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
-                              label=job_id, manifest=with_commit(manifest, self.ws))
+                              label=job_id, manifest=with_commit({**manifest, **({"pin": {"host": pin, "reason": "test"}}
+                                                                                  if pin else {})}, self.ws))
 
     def ticks(self, job_id: str, n: int = 40, *, worker: bool = True) -> dict:
         """Rounds of a dispatcher tick then a worker tick, each after the local shards have ended,
@@ -256,15 +257,6 @@ class TestPlacement(_Case):
         self.assertEqual([(r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]],
                          [("B", "mac2", "done", "B")])
         self.assertEqual((self.events("host_build"), self.events("job_placed")), ([], []))
-
-    def test_a_job_with_a_build_outside_the_workspace_is_placed_home(self) -> None:
-        shards = [dict(BUILD_JOB[0], outputs=[str(self.root / "target")]), *BUILD_JOB[1:]]
-        self.submit("j", shards)
-        job = self.ticks("j")
-        self.assertEqual((job["state"], self.worker.started), ("done", []))
-        self.assertEqual(self.placed("j", "B")["finish_s"], {self.cfg.queue_local_name: 30.0})
-        self.assertEqual([(r["build_id"], r["host"], r["state"]) for r in job["build_hosts"]],
-                         [("B", LOCAL_HOST, "done")])
 
     def test_a_job_with_an_exclusive_shard_is_split_across_the_hosts(self) -> None:
         """B, T1 and T2 run on mac2 (above); E, exclusive, only here (this machine's config allows
@@ -426,8 +418,8 @@ class TestTie(_Case):
 
 
 class _Blocked(_Case):
-    """`blocker` starts L, a shard that runs on the dispatcher host until `release` (a build with an
-    output outside the workspace: its job is bound home)."""
+    """`blocker` starts L, a shard that runs on the dispatcher host until `release` (its job is
+    pinned there)."""
 
     def blocker(self, cores: int, expected_s: float, after: list[dict] | None = None) -> None:
         """`after`: further shards of L's job, which wait for L (on the dispatcher host)."""
@@ -435,8 +427,8 @@ class _Blocked(_Case):
         code = f"import os, time\nwhile not os.path.exists({str(flag)!r}) and os.path.isdir({str(gone)!r}): time.sleep(0.02)\n"
         self.flag = flag
         self.submit("l", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c", code], "cores": cores,
-                           "expected_s": expected_s, "long": "holds the host", "outputs": [str(self.root / "l-out")]},
-                          *(after or [])], cores_budget=16)
+                           "expected_s": expected_s, "long": "holds the host"},
+                          *(after or [])], cores_budget=16, pin=self.cfg.queue_local_name)
         self.until(lambda: self.rows(self.store.get_job("l"))["L"]["state"] == "running")
         self.assertFalse(self.on_mac2(self.rows(self.store.get_job("l"))["L"]))
 
@@ -514,28 +506,6 @@ class TestBacklogSpreads(_Blocked):
         self.flag.touch()
         self.until(lambda: self.store.get_job("j")["state"] == "done", worker=False)
         self.assertFalse(self.on_mac2(self.rows(self.store.get_job("j"))["X"]))
-
-
-class TestBoundWork(_Blocked):
-    """The work that runs only on the dispatcher host and has not started counts there (#49331):
-    the dispatcher host runs L (1 core of 4), a build outside the workspace, whose 80 tasks wait
-    for it and run only there (80 x 30 s: 600 s on 4 cores); it has 3 cores free now. mac2 is busy with F (8 cores) for 30 s. X (2 cores, 60 s)
-    would start here now, but finishes sooner on mac2 (90 s against 660 s)."""
-
-    local_cores = 4.0
-
-    def test_a_host_with_bound_work_waiting_is_not_free(self) -> None:
-        tasks = [{"id": f"T{i}", "cmd": PASS, "after": ["L"], "cores": 1, "expected_s": 30} for i in range(80)]
-        self.blocker(1, 30, tasks)
-        self.filler(8)
-        self.submit("j", [{"after": [], "id": "X", "cmd": PASS, "cores": 2, "expected_s": 60}], cores_budget=16)
-        self.rounds(1)
-        self.unbound_waiting("j", "X")
-        self.until(lambda: self.store.get_job("j")["state"] == "done")
-        self.assertTrue(self.on_mac2(self.rows(self.store.get_job("j"))["X"]))
-        placed = self.placed("j", "X")
-        self.assertLess(placed["finish_s"]["mac2"], placed["finish_s"][self.cfg.queue_local_name])
-        self.release()
 
 
 class TestSoonerThoughSlower(_Blocked):

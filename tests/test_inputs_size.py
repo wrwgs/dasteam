@@ -24,7 +24,7 @@ from dasteam.queue.rundata import NeighbourTracker, records_from_logs, record_fr
 from dasteam.queue.runstore import RunStoreReader, decode, encode, runs_path
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
-from cluster import Cluster
+from cluster import Cluster, git_server_toml, git_workspace
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -132,9 +132,12 @@ class TestInputsThroughSubmitAndDispatch(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
         self.ws = Path(self.tmp.name) / "ws"
-        (self.ws / ".git").mkdir(parents=True)
+        self.ws.mkdir()
         (self.ws / "a.lean").write_bytes(b"a" * 1000)
         (self.ws / "b.lean").write_bytes(b"b" * 24)
+        git_workspace(self.ws)
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(git_server_toml(Path(self.tmp.name) / "git"))
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.cfg.queues["default"] = QueueConfig(name="default", mem_reserve_gib=0.0, mem_kill_gib=0.0)
         self.store = LocalStore(self.cfg)

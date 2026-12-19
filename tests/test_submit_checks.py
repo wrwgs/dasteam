@@ -22,7 +22,7 @@ from dasteam.queue.graph import QueueGraph
 from dasteam.queue.scheduler import Accounts, History, RunningShardView, effective_prio, plan
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError, now_ts
-from cluster import Cluster
+from cluster import Cluster, git_server_toml, git_workspace
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -94,9 +94,9 @@ class _CliCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
-        self.ws = Path(self.tmp.name) / "ws"
-        self.ws.mkdir()
-        (self.ws / ".git").mkdir()  # discovery stops here
+        self.ws = git_workspace(Path(self.tmp.name) / "ws")  # discovery stops here
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(git_server_toml(Path(self.tmp.name) / "git"))
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         for t in ("t", "solo"):

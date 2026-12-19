@@ -77,13 +77,13 @@ def rel_path(path: str, workspace: str, root: str) -> str | None:
     return rel
 
 
-def classify_writes(manifest: dict[str, Any], root: str) -> None:
+def classify_writes(manifest: dict[str, Any], root: str) -> dict[str, str]:
     """At submit, for a job with a commit (`manifest["source"]`): each shard's declared writes
     relative to the repository root (`source["writes"]`, the shards whose writes all lie inside
-    it), and for a writer that is no build and must stay on the submitter's host the reason
-    (`source["writes_home"]`): `writes-outside` (a write outside the repository: a result cannot
-    carry it) or `writes-ignored` (a write the checkout's ignore rules exclude: it would not be in
-    the result). Raises `GitError` when git fails."""
+    it). Returns, for each task whose writes cannot come back as a result, why
+    (`checks.submit_refusals` refuses it): `writes-outside` (a write outside the repository, in a
+    second one: a result cannot carry it) or `writes-ignored` (a write the checkout's ignore rules
+    exclude: it would not be in the result). Raises `GitError` when git fails."""
     src = manifest["source"]
     ws = str(manifest.get("workspace") or "")
     rels: dict[str, list[str]] = {}
@@ -106,7 +106,7 @@ def classify_writes(manifest: dict[str, Any], root: str) -> None:
             if out.strip(b"\0"):
                 home[s["id"]] = "writes-ignored"
     src["writes"] = rels
-    src["writes_home"] = home
+    return home
 
 
 def result_ref(job: str, shard: str, attempt: int) -> str:

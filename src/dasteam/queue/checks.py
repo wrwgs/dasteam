@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..util import UsageError
-from .manifest import paths_overlap
-from .scheduler import shard_specs
+from .manifest import paths_inside, paths_overlap
+from .scheduler import job_roots, shard_specs
 
 RULE_ACTIONS = ("refuse", "warn", "prio")
 RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message",
@@ -305,6 +305,48 @@ def write_overlaps(manifest: dict[str, Any], active_jobs: list[dict[str, Any]]) 
             lines.append(f"{f'shard {sid} ' if multi else ''}{_overlap_words(m, t, job['id'])}: they will not run together")
     if len(lines) > MAX_OVERLAP_LINES:
         lines = lines[:MAX_OVERLAP_LINES] + [f"... and {len(lines) - MAX_OVERLAP_LINES} more jobs"]
+    return lines
+
+
+def outside_repositories(manifest: dict[str, Any]) -> dict[str, str]:
+    """The shards whose working directory or a declared write lies in none of the job's
+    repositories (`job_roots`, and the workspace as given), by id, each with the first such path
+    named: no host's checkouts hold it."""
+    roots = [*job_roots(manifest).values(), str(manifest.get("workspace") or "")]
+    roots = [r for r in roots if r]
+    got: dict[str, str] = {}
+    for s in manifest.get("shards") or []:
+        for what, path in [("its working directory", str(s.get("cwd") or manifest.get("workspace") or "")),
+                           *(("a write", str(w)) for w in s.get("writes") or [])]:
+            if not any(paths_inside(path, r) for r in roots):
+                got[s["id"]] = f"{what} {path}"
+                break
+    return got
+
+
+def submit_refusals(manifest: dict[str, Any], unreturned: dict[str, str]) -> list[str]:
+    """Why submit refuses a job with a commit, one line per shard, each naming what to change:
+    a working directory or a write outside the job's repositories (`outside_repositories`: a
+    per-machine directory is a variable of the machine's config, a second repository is named in
+    queue.toml), and a task whose writes cannot come back as a result (`unreturned`, from
+    `results.classify_writes`: one the checkout's ignore rules exclude, or one in a second
+    repository). Empty: the job may be queued."""
+    outside = outside_repositories(manifest)
+    lines = [f"shard {sid}: {where} lies outside the job's repositories (its workspace's and its queue.toml's "
+             "[repositories]): use a variable of the machine's config for a per-machine directory such as a "
+             "cache ([machine] env), or name the repository in queue.toml's [repositories]"
+             for sid, where in outside.items()]
+    for sid, why in sorted(unreturned.items()):
+        if sid in outside:
+            continue
+        if why == "writes-ignored":
+            lines.append(f"shard {sid}: it declares a write that the checkout's ignore rules exclude, which no result "
+                         "carries back: declare it a build (kind = \"build\", its outputs stay with the host that "
+                         "built it) or stop ignoring the path")
+        else:
+            lines.append(f"shard {sid}: it declares a write in a second repository, and results come back only into "
+                         "the job's own repository: declare it a build (kind = \"build\") if those are build "
+                         "outputs, or write into the job's repository")
     return lines
 
 

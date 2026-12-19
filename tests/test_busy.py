@@ -20,6 +20,7 @@ from dasteam.queue.dispatcher import BUSY_STALE_S, Dispatcher
 from dasteam.queue.scheduler import Accounts, History, busy_after, plan, waiting_core_s
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_BUSY, EX_TEMPFAIL, WAIT_SLICE_S, now_ts
+from cluster import git_server_toml, git_workspace
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -83,10 +84,9 @@ class _BusyCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
-        (self.home / "config.toml").write_text(f"[queues.default]\nbusy_core_h = {self.busy_core_h}\n")
-        self.ws = Path(self.tmp.name) / "ws"
-        self.ws.mkdir()
-        (self.ws / ".git").mkdir()
+        (self.home / "config.toml").write_text(
+            git_server_toml(Path(self.tmp.name) / "git", queue_lines=f"busy_core_h = {self.busy_core_h}"))
+        self.ws = git_workspace(Path(self.tmp.name) / "ws")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         self.store.create_topic("t")

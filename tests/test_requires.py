@@ -27,6 +27,7 @@ from dasteam.queue.scheduler import LOCAL_HOST, Accounts, History, PlanEstimate,
 from dasteam.queue.worker import QueueWorker, worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
+from cluster import git_server_toml, git_workspace
 from test_git_source import worker_config
 from test_job_placement import BUILD_JOB, NO_BUILD_JOB, PASS, QUEUE, FakeTreeWorker, _Case, commit_of
 
@@ -182,15 +183,21 @@ class _SubmitCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(os.path.realpath(self.tmp.name))
-        self.ws = self.root / "ws"
-        self.ws.mkdir()
+        self.ws = git_workspace(self.root / "ws")
         self.home = self.root / "home"
+        self.write_config()
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
 
     def tearDown(self) -> None:
         self.store.close()
         self.tmp.cleanup()
+
+    def write_config(self, queue_lines: str = "", queue: str = "default") -> None:
+        """The home's config: a git server on this machine (`git_server_toml`), with `queue_lines`
+        in the table of `queue`."""
+        self.home.mkdir(exist_ok=True)
+        (self.home / "config.toml").write_text(git_server_toml(self.root / "git", queue, queue_lines))
 
     def dispatcher_defines(self, probes: dict[str, str]) -> None:
         """A dispatcher with `probes` in its config ran a tick: it published them."""
