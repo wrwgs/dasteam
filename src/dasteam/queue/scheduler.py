@@ -210,6 +210,7 @@ class History:
             typical=self._planned_private_typical)
         self._checkout_cache: dict[str, str | None] = {}
         self._has_adjusted: bool | None = None
+        self._global_sample_cache: dict[bool, list[dict[str, Any]]] = {}
         self._peaks: dict[str, tuple[tuple[Any, ...], float]] = {}  # key_exact -> (version, `mem_peak_gib`)
         self._by_exact: dict[str, list[dict[str, Any]]] = {}
         self._by_family: dict[str, list[dict[str, Any]]] = {}
@@ -238,6 +239,7 @@ class History:
         view.cfg = copy.copy(self.cfg)
         view.cfg.workload_identity = True
         view._identity_views = {}
+        view._global_sample_cache = {}
         view._reset_private_windows()
         view.private_spread = MemSpread(
             view.cfg.mem_exceed_target, peak="private_peak_v1_gib",
@@ -308,6 +310,7 @@ class History:
         if new_rows:
             self._forget_adjusted_flag()
         if dropped_rows or appended:
+            self._forget_global_samples()
             self._advance_private(dropped_rows, appended)
         return True
 
@@ -434,6 +437,19 @@ class History:
         path (whose measurements stop at the kill)."""
         return self._valid_memory_sample(r) and not self._censored(r)
 
+    def _forget_global_samples(self) -> None:
+        self._global_sample_cache.clear()
+        for view in self._identity_views.values():
+            view._global_sample_cache.clear()
+
+    def _global_samples(self, *, typical: bool) -> list[dict[str, Any]]:
+        """The history's last 200 valid memory samples, or only those not ended by a memory path."""
+        got = self._global_sample_cache.get(typical)
+        if got is None:
+            keep = self._typical_row if typical else self._valid_memory_sample
+            got = self._global_sample_cache[typical] = [r for r in self.rows if keep(r)][-200:]
+        return got
+
     def _recent(self, key_exact: str, key_family: str, *, typical: bool = False) -> tuple[list[float], str]:
         """Sorted peaks of the last runs of this command, else of its family (3 or more); with
         `typical`, of the runs not ended by a memory path only (`_typical_row`)."""
@@ -466,7 +482,7 @@ class History:
             margin = 1.25 if len(peaks) < 10 else 1.0
             return max(0.5, round(min(p75 * 1.25, peaks[-1] * margin), 3)), source
 
-        valid = [r for r in self.rows if self._valid_memory_sample(r)][-200:]
+        valid = self._global_samples(typical=False)
         if len(valid) >= 20:
             vals = sorted(float(r["anon_gib"]) for r in valid)
             p95 = vals[min(len(vals) - 1, int(math.ceil(0.95 * len(vals))) - 1)]
@@ -487,7 +503,7 @@ class History:
             typical = max(0.25, round(float(statistics.median(peaks)), 3))
             upper, _ = self.mem_bound_gib(key_exact, key_family)
         else:
-            valid = [r for r in self.rows if self._typical_row(r)][-200:]
+            valid = self._global_samples(typical=True)
             if len(valid) >= 20:
                 vals = sorted(float(r["anon_gib"]) for r in valid)
                 p50 = vals[len(vals) // 2]

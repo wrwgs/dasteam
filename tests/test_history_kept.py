@@ -219,8 +219,8 @@ class TestKeptHistory(unittest.TestCase):
 
 
 class TestAdvance(unittest.TestCase):
-    def row(self, t: float, e: str = "c0", f: str = "f0") -> dict[str, Any]:
-        return {"key_exact": e, "key_family": f, "anon_gib": 1.0, "mean_gib": None, "mean_cores": 1.0,
+    def row(self, t: float, e: str = "c0", f: str = "f0", peak: float = 1.0) -> dict[str, Any]:
+        return {"key_exact": e, "key_family": f, "anon_gib": peak, "mean_gib": None, "mean_cores": 1.0,
                 "wall_s": 10.0, "exit_code": 0, "recorded_at": t}
 
     def test_a_run_recorded_before_one_held_is_refused_without_a_change(self) -> None:
@@ -230,6 +230,26 @@ class TestAdvance(unittest.TestCase):
         self.assertEqual((h.rows, h._by_exact), before)
         self.assertTrue(h.advance([self.row(20.0, "c2"), self.row(30.0)], cutoff=12.0))
         same(self, h, History([self.row(20.0, "c1"), self.row(20.0, "c2"), self.row(30.0)]), "advanced")
+
+    def test_global_memory_samples_are_reused_and_invalidated_by_advance(self) -> None:
+        h = History([self.row(float(i)) for i in range(20)])
+        view = h.workload_view()
+        with mock.patch.object(h, "_typical_row", wraps=h._typical_row) as typical:
+            self.assertEqual(h.mem_profile_gib("cold", "cold-f")[0], 1.0)
+            self.assertEqual(typical.call_count, 20)
+            h.mem_profile_gib("other-cold", "other-f")
+            self.assertEqual(typical.call_count, 20)
+        self.assertEqual(h.mem_bound_gib("cold", "cold-f"), (2.0, "global-p95"))
+        self.assertEqual(view.mem_profile_gib("cold", "cold-f")[0], 1.0)
+        self.assertEqual(view.mem_bound_gib("cold", "cold-f"), (2.0, "global-p95"))
+
+        self.assertTrue(h.advance([self.row(float(20 + i), peak=10.0) for i in range(20)], cutoff=0.0))
+        for got in (h, view):
+            self.assertEqual(got.mem_profile_gib("cold", "cold-f")[0], 10.0)
+            self.assertEqual(got.mem_profile_gib("cold", "cold-f")[2], "global-dist")
+            self.assertEqual(got.mem_bound_gib("cold", "cold-f"), (10.0, "global-p95"))
+            fresh = History(got.rows)
+            self.assertEqual(got.mem_profile_gib("cold", "cold-f"), fresh.mem_profile_gib("cold", "cold-f"))
 
 
 if __name__ == "__main__":
