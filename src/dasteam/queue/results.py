@@ -398,6 +398,11 @@ def _blob_id(data: bytes, oid_len: int) -> str:
     return h.hexdigest()
 
 
+class _Clash(Exception):
+    """A target of the patch changed between the check and the write (the user edited, created or
+    removed it): the workspace is put back and the result kept, with that file as the clash."""
+
+
 class _Blocked(Exception):
     """A component of a path's parent in the workspace is not a directory (a symbolic link, a
     file): nothing is written or deleted through it, whatever `force` says."""
@@ -458,10 +463,18 @@ class _Dirs:
         os.close(self.root_fd)
 
 
-def _workspace_state(root: str, paths: list[str], oid_len: int) -> dict[str, tuple[str, str | None] | None]:
+def _ident(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    """What tells a file from the same file changed: inode, device, mode, size, modification time.
+    (Its change time also moves when it is renamed, so it is compared before the rename.)"""
+    return (st.st_ino, st.st_dev, st.st_mode, st.st_size, st.st_mtime_ns)
+
+
+def _workspace_state(root: str, paths: list[str], oid_len: int,
+                     stats: dict[str, os.stat_result] | None = None) -> dict[str, tuple[str, str | None] | None]:
     """Each path's state in the workspace at `root`: None (absent), (`dir`, None), (`blocked`,
     None) when a parent component is not a directory (`_Blocked`), or its git mode and blob id (a
-    file hashed as git would add it there, with the checkout's filters)."""
+    file hashed as git would add it there, with the checkout's filters). `stats`: the `lstat` of
+    each existing path, taken before it is read (`_write` requires it unchanged)."""
     got: dict[str, tuple[str, str | None] | None] = {}
     regular: list[str] = []
     dirs = _Dirs(root)
@@ -476,6 +489,8 @@ def _workspace_state(root: str, paths: list[str], oid_len: int) -> dict[str, tup
             except _Blocked:
                 got[p] = ("blocked", None)
                 continue
+            if stats is not None:
+                stats[p] = st
             if stat.S_ISLNK(st.st_mode):
                 got[p] = ("120000", _blob_id(os.fsencode(os.readlink(name, dir_fd=pfd)), oid_len))
             elif stat.S_ISDIR(st.st_mode):
@@ -536,7 +551,8 @@ def apply_result(root: str, bare: str, commit: str, *, job: str, shard: str, pat
         _expected(meta, files, job=job, shard=shard, paths=paths)
         if not files:
             return {"state": "applied", "files": 0, "already": 0, "clashes": [], "overwritten": []}
-        cur = _workspace_state(root, [f["path"] for f in files], len(commit))
+        seen: dict[str, os.stat_result] = {}
+        cur = _workspace_state(root, [f["path"] for f in files], len(commit), seen)
         todo, already, clashes, overwritten = [], 0, [], []
         for f in files:
             c = cur[f["path"]]
@@ -552,7 +568,11 @@ def apply_result(root: str, bare: str, commit: str, *, job: str, shard: str, pat
         if clashes:
             return {"state": "kept", "files": 0, "already": already, "clashes": clashes[:LIST_MAX],
                     "n_clashes": len(clashes), "overwritten": []}
-        _write(root, bare, commit, todo, paths)
+        try:
+            _write(root, bare, commit, todo, paths, seen)
+        except _Clash as e:
+            return {"state": "kept", "files": 0, "already": already, "clashes": [str(e)], "n_clashes": 1,
+                    "overwritten": [], "changed_during_apply": True}
     except _Blocked as e:
         raise ResultError(f"{e} in the workspace is no directory: nothing written") from e
     except (GitError, OSError, ValueError) as e:
@@ -561,13 +581,19 @@ def apply_result(root: str, bare: str, commit: str, *, job: str, shard: str, pat
             "overwritten": overwritten[:LIST_MAX]}
 
 
-def _write(root: str, bare: str, commit: str, todo: list[dict[str, str]], declared: list[str]) -> None:
+def _write(root: str, bare: str, commit: str, todo: list[dict[str, str]], declared: list[str],
+           seen: dict[str, os.stat_result]) -> None:
     """Write the patch's files `todo` into the workspace at `root`, all or nothing. Each added or
     changed file is first written beside its target under a temporary name, from a checkout of
     the result outside the workspace (git's modes, symbolic links and filters); a failure there
     removes them and leaves the workspace as it was. Then each target there is renamed aside and
-    each new file renamed into place; a failure there renames everything back. Only then are the
-    targets renamed aside (the deleted files among them) removed, and the directories below a
+    each new file linked into place (`os.link`, which fails where a file appeared, unlike a
+    rename) and its temporary name removed; a failure there puts everything back. A target that
+    changed since the check (`seen`, the check's `lstat`: changed before the rename aside, other
+    than its name after it, appeared or gone) is put back the same way and raised as `_Clash`,
+    so an edit of the user's meanwhile is never lost. A file system that refuses hard links fails
+    the apply (there is no rename instead: it would replace a file that appeared). Only then are
+    the targets renamed aside (the deleted files among them) removed, and the directories below a
     declared path that became empty. Every step goes through descriptors of the parent
     directories opened without following a symbolic link (`_Dirs`)."""
     put = [f["path"] for f in todo if f["status"] != "D"]
@@ -600,19 +626,38 @@ def _write(root: str, bare: str, commit: str, todo: list[dict[str, str]], declar
                         continue
                     temps.append((pfd, t))
                 for i, f in enumerate(todo):
+                    p = f["path"]
+                    pfd, name = dirs.parent(p, create=f["status"] != "D")
                     try:
-                        pfd, name = dirs.parent(f["path"])
                         st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
                     except FileNotFoundError:
+                        if p in seen:
+                            raise _Clash(p) from None  # removed meanwhile
                         continue
-                    if stat.S_ISDIR(st.st_mode):
-                        raise ResultError(f"{f['path']} became a directory during the apply")
-                    os.rename(name, f"{tag}-old-{i}", src_dir_fd=pfd, dst_dir_fd=pfd)
-                    aside.append((pfd, name, f"{tag}-old-{i}"))
+                    was = seen.get(p)
+                    if was is None or _ident(st) != _ident(was) or st.st_ctime_ns != was.st_ctime_ns:
+                        raise _Clash(p)  # created or changed meanwhile
+                    old = f"{tag}-old-{i}"
+                    try:
+                        os.rename(name, old, src_dir_fd=pfd, dst_dir_fd=pfd)
+                    except FileNotFoundError:
+                        raise _Clash(p) from None
+                    aside.append((pfd, name, old))
+                    if _ident(os.stat(old, dir_fd=pfd, follow_symlinks=False)) != _ident(was):
+                        raise _Clash(p)  # changed between the stat and the rename
                 for (pfd, t), p in zip(temps, put):
                     name = p.rsplit("/", 1)[-1]
-                    os.rename(t, name, src_dir_fd=pfd, dst_dir_fd=pfd)
+                    try:
+                        os.link(t, name, src_dir_fd=pfd, dst_dir_fd=pfd, follow_symlinks=False)
+                    except FileExistsError:
+                        raise _Clash(p) from None  # created meanwhile
+                    except OSError as e:
+                        if e.errno in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP):
+                            raise ResultError(f"the workspace's file system refuses a hard link for {p}: "
+                                              f"{e.strerror}") from e
+                        raise
                     placed.append((pfd, name))
+                    os.unlink(t, dir_fd=pfd)
             except BaseException:
                 _undo(dirs, temps, aside, placed)
                 raise
@@ -631,13 +676,11 @@ def _undo(dirs: _Dirs, temps: list[tuple[int, str]], aside: list[tuple[int, str,
         os.unlink(name, dir_fd=pfd)
     for pfd, name, old in reversed(aside):
         os.rename(old, name, src_dir_fd=pfd, dst_dir_fd=pfd)
-    done = {(pfd, name) for pfd, name in placed}
     for pfd, t in temps:
-        if (pfd, t) not in done:
-            try:
-                os.unlink(t, dir_fd=pfd)
-            except FileNotFoundError:
-                pass
+        try:
+            os.unlink(t, dir_fd=pfd)
+        except FileNotFoundError:
+            pass
     for rel in reversed(dirs.created):
         parts = rel.split("/")
         pfd = _open_dir(dirs.root_fd, parts[:-1])

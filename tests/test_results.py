@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import errno
 import json
 import os
 import stat
@@ -149,6 +150,46 @@ class TestResultFunctions(_Case):
                 self.apply(got["commit"])
         self.assertEqual((outside / "b.txt").read_text(), "b1")
         self.assertEqual(sorted(x.name for x in outside.iterdir()), ["b.txt", "c.txt", "tool.sh"])
+
+    def _between_check_and_write(self, change: callable) -> None:
+        real = results._workspace_state
+
+        def hooked(*a: object) -> object:
+            state = real(*a)
+            change()
+            return state
+        return mock.patch.object(results, "_workspace_state", hooked)
+
+    def test_a_target_the_user_edits_after_the_check_is_kept_intact_and_the_result_kept(self) -> None:
+        self.write(**{"res/b.txt": "b2", "res/new.txt": "n"})
+        got = self.result(["res"])
+        with self._between_check_and_write(lambda: (self.ws / "res" / "b.txt").write_text("the user's edit")):
+            kept = self.apply(got["commit"])
+        self.assertEqual((kept["state"], kept["clashes"]), ("kept", ["res/b.txt"]))
+        self.assertEqual((self.ws / "res" / "b.txt").read_text(), "the user's edit")
+        self.assertFalse((self.ws / "res" / "new.txt").exists())
+        self.assertEqual([x.name for x in (self.ws / "res").iterdir() if x.name.startswith(".queue-apply-")], [])
+
+    def test_a_target_the_user_creates_after_the_check_is_kept_intact_and_the_result_kept(self) -> None:
+        self.write(**{"res/b.txt": "b2", "res/new.txt": "n"})
+        got = self.result(["res"])
+        with self._between_check_and_write(lambda: (self.ws / "res" / "new.txt").write_text("the user's file")):
+            kept = self.apply(got["commit"])
+        self.assertEqual((kept["state"], kept["clashes"]), ("kept", ["res/new.txt"]))
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), "the user's file")
+        self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b1")
+        self.assertEqual([x.name for x in (self.ws / "res").iterdir() if x.name.startswith(".queue-apply-")], [])
+
+    def test_a_file_system_that_refuses_hard_links_fails_the_apply_without_a_rename(self) -> None:
+        self.write(**{"res/new.txt": "n"})
+        got = self.result(["res"])
+
+        def refused(*a: object, **k: object) -> None:
+            raise PermissionError(errno.EPERM, "Operation not permitted")
+        with mock.patch.object(results.os, "link", refused):
+            with self.assertRaisesRegex(results.ResultError, "refuses a hard link for res/new.txt"):
+                self.apply(got["commit"])
+        self.assertEqual(sorted(x.name for x in (self.ws / "res").iterdir()), ["b.txt", "c.txt", "tool.sh"])
 
     def test_a_write_that_fails_midway_leaves_the_workspace_as_before(self) -> None:
         self.write(**{"res/b.txt": "b2", "res/new/n.txt": "n"})
