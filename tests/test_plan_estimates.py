@@ -6,6 +6,7 @@ is what it was (the control)."""
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import io
 import json
@@ -608,6 +609,7 @@ class TestEveryKind(unittest.TestCase):
 
     def test_7_b_exclusive_drain(self) -> None:
         h = self.harness()
+        h.cfg.machine = dataclasses.replace(h.cfg.machine, exclusive=True)  # this host takes exclusive shards
         flag = h.root / "flag"
         h.submit("j-e", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c",
                                                            f"import os, time\nwhile not os.path.exists({str(flag)!r}): time.sleep(0.02)\n"],
@@ -637,6 +639,7 @@ class TestEveryKind(unittest.TestCase):
         # yet started: a loaded host widens that window) runs until it is declared lost: the
         # exclusive shard still waits for it.
         h = self.harness()
+        h.cfg.machine = dataclasses.replace(h.cfg.machine, exclusive=True)  # this host takes exclusive shards
         flag = h.root / "flag"
         h.submit("j-e", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c",
                                                            f"import os, time\nwhile not os.path.exists({str(flag)!r}): time.sleep(0.02)\n"],

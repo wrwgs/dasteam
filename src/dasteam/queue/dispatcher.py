@@ -3399,7 +3399,7 @@ class Dispatcher:
         worker_views: list[WorkerView] = [
             WorkerView(
                 name=LOCAL_WORKER_NAME,
-                allow_exclusive=True,
+                allow_exclusive=self.config.machine.exclusive,
                 is_local=True,
                 cpu_budget=local_cpu_budget,
                 cpu_used=sum(r.counted_cores for r in local_running),
@@ -3417,7 +3417,7 @@ class Dispatcher:
             worker_views.append(
                 WorkerView(
                     name=wname,
-                    allow_exclusive=False,
+                    allow_exclusive=bool(wstate.get("exclusive")),
                     is_local=False,
                     checkouts=bool((wstate.get("checkouts") or {}).get("url")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),

@@ -3,6 +3,7 @@ a shard counts once it has a measured rate. The scheduler's own CPU numbers do n
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import socket
 import sys
@@ -223,6 +224,7 @@ class TestLocalShardCpu(_QueueCase):
             self.disp._release_lock()
 
     def test_local_row_marks_a_drain_for_an_exclusive_job_and_its_hold(self) -> None:
+        self.cfg.machine = dataclasses.replace(self.cfg.machine, exclusive=True)  # this host takes exclusive shards
         self.submit("busy")
         self.disp._acquire_lock()
         try:

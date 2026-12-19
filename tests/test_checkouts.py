@@ -758,6 +758,12 @@ class TestMachineConfig(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "machine.remote must be a git URL or a directory"):
             self.load("[machine]\nremote = false\n")
 
+    def test_a_machine_takes_exclusive_shards_only_when_its_config_says_so(self) -> None:
+        self.assertFalse(self.load("").machine.exclusive)
+        self.assertTrue(self.load("[machine]\nexclusive = true\n").machine.exclusive)
+        with self.assertRaisesRegex(ValueError, "machine.exclusive must be true or false"):
+            self.load('[machine]\nexclusive = "yes"\n')
+
     def test_the_per_worker_table_of_the_queue_is_no_longer_read(self) -> None:
         qc = self.load('[queues.default.workers.m2]\ngit_url = "ssh://h/srv/git"\n').queue_config("default")
         self.assertIn("[machine] remote", qc.ignored["workers"])

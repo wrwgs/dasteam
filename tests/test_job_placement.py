@@ -70,12 +70,14 @@ class FakeTreeWorker:
     attempt, `(ticks, receipt)`: the attempt runs (an alive unit) for `ticks` of the worker's
     ticks after the one that started it, then ends with `receipt` (None: runs until killed); a
     shard the script does not name ends after one tick. It reads the dispatcher's command and
-    publishes its state as `queue worker` does."""
+    publishes its state as `queue worker` does (`exclusive`: its machine config allows exclusive
+    shards)."""
 
     def __init__(self, store: LocalStore, name: str, script: dict[str, list[tuple[int, dict | None]]] | None = None,
-                 *, cpu_budget: float = 8.0) -> None:
+                 *, cpu_budget: float = 8.0, exclusive: bool = False) -> None:
         self.store, self.name, self.script = store, name, script or {}
         self.cpu_budget = cpu_budget
+        self.exclusive = exclusive
         self.units: dict[str, dict[str, Any]] = {}  # token -> {shard, left, receipt}
         self.receipts: dict[str, dict[str, Any]] = {}
         self.seen: set[str] = set()
@@ -112,7 +114,7 @@ class FakeTreeWorker:
             self.runs.append(run)
         self.store.set_queue_meta(QUEUE, worker_state_key(self.name), {
             "name": self.name, "t": time.time(), "seen_cmd_t": float(cmd.get("t") or 0.0),
-            "containment": "fake", "cpu_budget": self.cpu_budget,
+            "containment": "fake", "cpu_budget": self.cpu_budget, "exclusive": self.exclusive,
             "mem_avail_gib": 20.0, "avail_room_gib": 20.0, "backpressure": None, "max_starts_per_tick": 4,
             "units": {tok: {"alive": True, "mem_gib": 0.1, "cpu_s": 0.5, "ema_cores": 1.0} for tok in self.units},
             "receipts": dict(self.receipts), "checkouts": {"url": "ssh://coordinator/git"}, "trees": {},
@@ -265,8 +267,10 @@ class TestPlacement(_Case):
                          [("B", LOCAL_HOST, "done")])
 
     def test_a_job_with_an_exclusive_shard_is_split_across_the_hosts(self) -> None:
-        """B, T1 and T2 run on mac2 (above); E, exclusive, only here, so B runs here as well, once,
-        as its instance `B@__local__`, and E starts after it."""
+        """B, T1 and T2 run on mac2 (above); E, exclusive, only here (this machine's config allows
+        exclusive shards, mac2's does not), so B runs here as well, once, as its instance
+        `B@__local__`, and E starts after it."""
+        self.cfg.machine = dataclasses.replace(self.cfg.machine, exclusive=True)
         shards = [*BUILD_JOB, {"id": "E", "cmd": PASS, "after": ["B"], "pools": {"exclusive": 1}, "expected_s": 30}]
         self.submit("j", shards)
         job = self.ticks("j")
@@ -280,6 +284,26 @@ class TestPlacement(_Case):
                          [("B", self.cfg.queue_local_name)])
         self.assertEqual(sorted((r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]),
                          [("B", LOCAL_HOST, "done", f"B@{LOCAL_HOST}"), ("B", "mac2", "done", "B")])
+
+    def test_an_exclusive_shard_runs_on_a_worker_whose_machine_allows_it(self) -> None:
+        """Only mac2's machine config allows exclusive shards, not the dispatcher's host's: E runs
+        on mac2, and the job with it."""
+        self.worker = FakeTreeWorker(self.store, "mac2", cpu_budget=self.mac2_cores, exclusive=True)
+        self.worker.tick()
+        self.submit("j", [*BUILD_JOB, {"id": "E", "cmd": PASS, "after": ["B"], "pools": {"exclusive": 1},
+                                       "expected_s": 30}])
+        job = self.ticks("j")
+        self.assertEqual(job["state"], "done")
+        self.assertTrue(self.on_mac2(self.rows(job)["E"]))
+        self.assertIn("E", self.worker.started)
+
+    def test_an_exclusive_shard_no_host_allows_waits_saying_so(self) -> None:
+        self.submit("j", [{"after": [], "id": "E", "cmd": PASS, "pools": {"exclusive": 1}, "expected_s": 30}])
+        self.rounds(2)
+        self.assertEqual(self.rows(self.store.get_job("j"))["E"]["state"], "ready")
+        [*_, waits] = self.events("host_waits")
+        self.assertEqual({h: "no-exclusive" in e["why"] for h, e in waits["hosts"].items()},
+                         {self.cfg.queue_local_name: True, "mac2": True})
 
     def test_the_shards_of_a_job_that_names_no_build_are_placed_each_on_its_own(self) -> None:
         """t1 finishes at 30 s on both hosts: a tie, to mac2 (8 free cores against 1); t2 then has t1
