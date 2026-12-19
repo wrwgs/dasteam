@@ -10,8 +10,10 @@ serialises its preparation.
 
 - Lease: the job's first shard on the host (`sync`) fetches the commit (only the objects the
   mirror lacks) and leases the ready checkout of the project with the fewest files differing from
-  the commit (ties: the most recently used), else adds one. The number of checkouts leased at once
-  is the number of jobs of the project the host runs at once; `limit` bounds the ready ones kept.
+  the commit (ties: the most recently used), else adds one. Each prepared checkout's commit has a
+  `refs/dasteam/checkouts/<id>` ref in the mirror, so the next fetch can negotiate from what the
+  host actually holds even when the server has swept its own refs. The number of checkouts leased
+  at once is the number of jobs of the project the host runs at once; `limit` bounds ready ones.
 - Prepare: a reused checkout is switched with `checkout --force --detach <commit>` and cleaned
   with `clean -ffd`: tracked writes and untracked files of the last job go, ignored files (build
   outputs: `.lake`, `target`) stay, so the next build is incremental. A new one is a
@@ -39,6 +41,7 @@ from .source import GitError, git
 
 DIR = ".checkouts"
 TABLE = ".checkouts.json"
+CHECKOUT_REFS = "refs/dasteam/checkouts/"
 
 
 class CheckoutError(Exception):
@@ -169,6 +172,8 @@ class CheckoutPool:
                 git("-C", str(path), "checkout", "--quiet", "--force", "--detach", commit)
                 git("-C", str(path), "clean", "-ffdq")
                 how = "switched"
+            # Keep an advertised 'have' for exactly as long as this checkout holds its commit.
+            git("--git-dir", str(mirror), "update-ref", f"{CHECKOUT_REFS}{cid}", commit)
             with self._locked() as rows:
                 cur = next((r for r in rows if r["id"] == cid), None)
                 if cur is None or cur.get("job") != job:
@@ -201,8 +206,18 @@ class CheckoutPool:
                 pass
             (self.dir / f"{row['id']}.lock").unlink(missing_ok=True)
             try:
-                git("--git-dir", str(self.mirror(str(row.get("project")))), "worktree", "prune")
-            except (GitError, CheckoutError):
+                mirror = self.mirror(str(row.get("project")))
+            except CheckoutError:
+                continue
+            # Pruning administrative worktree records and dropping the negotiating ref are
+            # independent: a prune failure must not retain a ref for an evicted checkout.
+            try:
+                git("--git-dir", str(mirror), "update-ref", "-d", f"{CHECKOUT_REFS}{row['id']}")
+            except GitError:
+                pass
+            try:
+                git("--git-dir", str(mirror), "worktree", "prune")
+            except GitError:
                 pass
 
     def snapshots(self) -> dict[str, str]:

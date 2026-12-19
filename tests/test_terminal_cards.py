@@ -172,6 +172,18 @@ show(snap(roster, [member("Ada")]));
 assert.deepEqual([T.term.cards.has("term:t/zed"), T.layoutRec().open], [false, []]);
 """, str(PAGE)], check=True)
 
+    def test_remote_execution_host_in_the_roster_and_card(self) -> None:
+        subprocess.run(["node", "-e", ROSTER + r"""
+show(snap([row("Ada")], [{ ...member("Ada"), host: "box" }]));
+const remote = T.term.cards.get("term:t/ada");
+assert.ok(texts_(entry(item("T:Ada"))).includes("on box"));
+assert.ok(texts_(remote.box.children[0]).includes("on box"));
+show(snap([row("Ada")], [member("Ada")]));
+const local = T.term.cards.get("term:t/ada");
+assert.ok(!texts_(entry(item("T:Ada"))).some(t => /^on /.test(t)));
+assert.ok(!texts_(local.box.children[0]).some(t => /^on /.test(t)));
+""", str(PAGE)], check=True)
+
     def test_the_all_teams_view_has_every_managed_teams_cards(self) -> None:
         subprocess.run(["node", "-e", ROSTER + r"""
 // Two managed teams with a member of the same name: Ada of t is on the roster, Ada of u never joined.
