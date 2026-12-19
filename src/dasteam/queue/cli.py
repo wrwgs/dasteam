@@ -499,6 +499,8 @@ def _submit_manifest(
     reasons = {k: flatten_one_line(v) for k, v in reasons.items() if v}
     if reasons:
         manifest["reasons"] = reasons
+    if rules_graph is not None:  # the project's variables as the submitter has them, or absent
+        rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
     snap = None
     if qcfg.git_root:  # the job's commit on the git server (`queue/source.py`), before the job exists
