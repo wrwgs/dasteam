@@ -20,7 +20,7 @@ from typing import Any
 from unittest import mock
 
 from dasteam.config import DasteamConfig, MachineConfig, load_config
-from dasteam.queue import results, source
+from dasteam.queue import gittree, results, source
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UnknownMethod
@@ -339,7 +339,31 @@ class TestSnapshot(_Case):
         self.assertEqual(source.snapshot(empty, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30), (None, "HEAD has no commit"))
         _repo(self.ws / "nested", {"n.txt": "n"})  # an embedded repository: a gitlink
         self.assertEqual(source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
-                         (None, "the tree holds a submodule (gitlink)"))
+                         (None, "the tree holds a populated submodule (gitlink)"))
+
+    def test_a_submodule_never_initialized_stays_in_the_commit_and_its_checkout_matches(self) -> None:
+        # A gitlink whose directory is empty: a checkout of the commit has the same empty directory.
+        sub = _repo(self.tmp / "sub", {"s.txt": "s"})
+        link = _git(sub, "rev-parse", "HEAD").strip()
+        (self.ws / "vendor").mkdir()
+        _git(self.ws, "update-index", "--add", "--cacheinfo", f"160000,{link},vendor")
+        _git(self.ws, "commit", "--quiet", "-m", "a submodule")
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                    max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        self.assertIsNotNone(snap, why)
+        assert snap is not None
+        self.assertEqual(_git(source.bare_path(self.git_root, snap.project), "ls-tree", snap.commit, "vendor").split()[:3],
+                         ["160000", "commit", link])
+        out = self.tmp / "checkout"
+        _git(self.tmp, "clone", "--quiet", "--no-checkout", str(source.bare_path(self.git_root, snap.project)), str(out))
+        _git(out, "checkout", "--quiet", "--detach", snap.commit)
+        self.assertEqual((sorted(os.listdir(out / "vendor")), gittree.identity(out)[0]),
+                         ([], snap.tree))
+        # Populated, its files are not in the tree: no commit.
+        (self.ws / "vendor" / "s.txt").write_text("s")
+        self.assertEqual(source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                         max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
+                         (None, "the tree holds a populated submodule (gitlink)"))
 
     def test_unmerged_entries_give_no_commit(self) -> None:
         _git(self.ws, "checkout", "--quiet", "-b", "other")
@@ -696,7 +720,7 @@ class TestSubmitCli(_Case):
         _repo(self.ws / "nested", {"n.txt": "n"})
         rc, err = self.submit()
         self.assertEqual(rc, 0)
-        self.assertIn("no commit for this job (the tree holds a submodule (gitlink)): "
+        self.assertIn("no commit for this job (the tree holds a populated submodule (gitlink)): "
                       "it runs only on the dispatcher's host", err)
         [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
         self.assertNotIn("source", job["manifest"])
