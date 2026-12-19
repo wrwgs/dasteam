@@ -757,8 +757,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertEqual(job["state"], "done")
                     bsh = next(s for s in job["shards"] if s["shard_id"] == "build1")
                     tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
-                    self.assertEqual((job["host"], bsh["attempt_host"], tsh["attempt_host"]),
-                                     (None, f"{REMOTE_HOST_PREFIX}mac2", f"{REMOTE_HOST_PREFIX}mac2"))
+                    self.assertEqual((bsh["attempt_host"], tsh["attempt_host"]),
+                                     (f"{REMOTE_HOST_PREFIX}mac2", f"{REMOTE_HOST_PREFIX}mac2"))
                     if mixed_build_hosts:
                         local_bsh = next(s for s in job["shards"] if s["shard_id"] == "build_local")
                         self.assertFalse(str(local_bsh["attempt_host"]).startswith(REMOTE_HOST_PREFIX))

@@ -42,10 +42,10 @@ def _spec(sid: str, *, kind: str = "task", cores: int = 1, expected_s: float = 3
 
 
 def _job(jid: str, specs: list[dict[str, Any]], states: dict[str, str] | None = None,
-         host: str | None = None) -> dict[str, Any]:
+         running: bool = False) -> dict[str, Any]:
     states = states or {}
-    return {"id": jid, "state": "running" if host else "queued", "prio": "medium", "who": "alice",
-            "team": "default", "created_at": 900.0, "host": host,
+    return {"id": jid, "state": "running" if running else "queued", "prio": "medium", "who": "alice",
+            "team": "default", "created_at": 900.0,
             "manifest": {"workspace": WS, "shards": specs},
             "shards": [{"shard_id": s["id"], "state": states.get(s["id"], "ready"), "ready_at": 900.0}
                        for s in specs]}
@@ -70,11 +70,27 @@ def _view(name: str, cores: float, running: list[RunningShardView] | None = None
 
 
 def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], *, history: History | None = None,
-          host_builds: Any = None) -> PlanResult:
-    more = {} if host_builds is None else {"host_builds": host_builds}
-    return plan(jobs=jobs, running=[r for w in workers for r in w.running], cores_effective=32.0,
+          built: dict[str, float] | None = None) -> PlanResult:
+    """`built`: where every build of the jobs has its outputs (`build_hosts`), by host: 0.0 done
+    there, else the seconds its run there has left."""
+    running = [r for w in workers for r in w.running]
+    for job in jobs if built is not None else []:
+        job["build_hosts"] = []
+        for spec in job["manifest"]["shards"]:
+            if spec.get("kind") != "build":
+                continue
+            for host, left in built.items():
+                run = spec["id"] if left == 0.0 else f"{spec['id']}@{host}"
+                job["build_hosts"].append({"build_id": spec["id"], "host": host, "run": run,
+                                           "state": "done" if left == 0.0 else "running"})
+                if left:
+                    running.append(RunningShardView(
+                        job_id=job["id"], shard_id=run, who="alice", team="default", prio="medium", writes=[],
+                        pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0, started_at=NOW,
+                        expected_s=left, worker=host))
+    return plan(jobs=jobs, running=running, cores_effective=32.0,
                 outside_busy_cores=0.0, mem_headroom_gib=60.0, accounts=Accounts(), history=history or History(),
-                cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers, **more)
+                cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers)
 
 
 def _started_on(res: PlanResult) -> dict[str | None, int]:
@@ -84,9 +100,8 @@ def _started_on(res: PlanResult) -> dict[str | None, int]:
     return out
 
 
-def _built_home(job_id: str, build: str, host: str) -> tuple[str, float] | None:
-    """Build outputs on the dispatcher host only."""
-    return ("done", 0.0) if host == LOCAL_HOST else None
+# Build outputs on the dispatcher host only.
+BUILT_HOME = {LOCAL_HOST: 0.0}
 
 
 def _history(build_s: float) -> History:
@@ -202,7 +217,7 @@ def _linear_memory_s(
 
 
 class TestBacklog(unittest.TestCase):
-    """2026-12-18 00:46 PST: 737 one-core shards waited for allegro while moderato had 15 free
+    """2026-12-18 00:46 PST: 737 one-core shards waited for one host while the other had 15 free
     cores. Here the dispatcher host (22 cores) is full for 30 more minutes; mac2 has 16 cores, 1
     busy for a minute."""
 
@@ -211,11 +226,9 @@ class TestBacklog(unittest.TestCase):
                 _view("mac2", 16.0, _running("mac2", 1, ends_in_s=60.0))]
 
     def test_a_backlog_of_a_job_without_builds_spreads_to_the_free_host(self) -> None:
-        # Bound to the dispatcher host by its first start, as one host per job did.
-        job = _job("j", [_spec(f"T{i}") for i in range(737)], host=LOCAL_HOST)
+        job = _job("j", [_spec(f"T{i}") for i in range(737)], running=True)
         res = _plan([job], self.workers())
         self.assertEqual(_started_on(res), {"mac2": 15})
-        self.assertEqual(res.placements, {})  # nothing binds the job
         hosts = [p["host"] for p in res.placed.values()]
         # Until the dispatcher host frees, mac2 takes them all (737 x 30 s over 16 cores < 1800 s).
         self.assertEqual(hosts.count("mac2"), 737)
@@ -223,7 +236,7 @@ class TestBacklog(unittest.TestCase):
     def test_a_backlog_behind_a_build_goes_to_the_free_host_which_builds_once(self) -> None:
         job = _job("j", [_spec("B", kind="build"), *[_spec(f"T{i}", after=["B"]) for i in range(737)]],
                    states={"B": "done"})
-        res = _plan([job], self.workers(), history=_history(600.0), host_builds=_built_home)
+        res = _plan([job], self.workers(), history=_history(600.0), built=BUILT_HOME)
         # On mac2 the tasks wait for its build of B, asked once; none starts this tick.
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         self.assertEqual(res.starts, [])
@@ -238,7 +251,7 @@ class TestBacklog(unittest.TestCase):
                    _view("mac2", 16.0)]
         job = _job("j", [_spec("B", kind="build"), *[_spec(f"T{i}", after=["B"]) for i in range(20)]],
                    states={"B": "done"})
-        res = _plan([job], workers, history=_history(600.0), host_builds=_built_home)
+        res = _plan([job], workers, history=_history(600.0), built=BUILT_HOME)
         self.assertEqual(res.host_builds, [])
         self.assertEqual({p["host"] for p in res.placed.values()}, {LOCAL_HOST})
 
@@ -438,6 +451,32 @@ class TestMemoryPlacement(unittest.TestCase):
         self.assertLessEqual(check.call_count, 16 * n)
 
 
+class TestBuildRows(unittest.TestCase):
+    """The plan reads where build outputs are from the jobs' own `build_hosts` rows: there is no
+    plan without them, in which a job with builds was placed as one unit."""
+
+    def test_a_task_after_a_build_done_at_home_asks_for_it_where_it_goes(self) -> None:
+        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
+                   _view("mac2", 16.0)]
+        job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
+        job["build_hosts"] = [{"build_id": "B", "host": LOCAL_HOST, "state": "done", "run": "B"}]
+        res = plan(jobs=[job], running=[r for w in workers for r in w.running], cores_effective=32.0,
+                   outside_busy_cores=0.0, mem_headroom_gib=60.0, accounts=Accounts(), history=_history(600.0),
+                   cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers)
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertEqual(res.starts, [])
+        self.assertEqual(res.placed[("j", "T1")]["ready_s"], 600.0)
+
+    def test_a_job_without_rows_has_its_builds_nowhere(self) -> None:
+        # Its build B is done but recorded on no host: a task after it asks for it where it goes.
+        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
+                   _view("mac2", 16.0)]
+        job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
+        res = _plan([job], workers, history=_history(600.0))
+        self.assertEqual(res.host_builds, [("j", "B", "mac2")])
+        self.assertFalse(hasattr(res, "placements"))
+
+
 class TestPooledHistory(unittest.TestCase):
     def test_a_host_without_runs_of_its_own_uses_the_build_time_of_the_others(self) -> None:
         # The build ran only on the dispatcher host, and the history has no host: on mac2 its time
@@ -445,7 +484,7 @@ class TestPooledHistory(unittest.TestCase):
         workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
                    _view("mac2", 16.0)]
         job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
-        res = _plan([job], workers, history=_history(600.0), host_builds=_built_home)
+        res = _plan([job], workers, history=_history(600.0), built=BUILT_HOME)
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         placed = res.placed[("j", "T1")]
         self.assertEqual(placed["host"], "mac2")
@@ -457,7 +496,7 @@ class TestPooledHistory(unittest.TestCase):
                    _view("mac2", 16.0)]
         job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
         res = _plan([job], workers, history=_history(600.0),
-                    host_builds=lambda j, b, h: ("done", 0.0) if h == LOCAL_HOST else ("running", 200.0))
+                    built={LOCAL_HOST: 0.0, "mac2": 200.0})
         self.assertEqual(res.host_builds, [])
         self.assertEqual(res.placed[("j", "T1")]["ready_s"], 200.0)
 
@@ -470,7 +509,7 @@ class TestInFlightReadiness(unittest.TestCase):
         long = _spec("B2", kind="build", expected_s=600.0)
         job = _job("j", [short, long, _spec("T1", after=["B1", "B2"]), _spec("T2", after=["B1"])],
                    states={"B1": "done", "B2": "done"})
-        res = _plan([job], workers, host_builds=_built_home)
+        res = _plan([job], workers, built=BUILT_HOME)
         self.assertEqual(res.placed[("j", "T1")]["ready_s"], 600.0)
         self.assertEqual(res.placed[("j", "T2")]["ready_s"], 100.0)
         self.assertEqual(res.placed[("j", "T2")]["finish_s"][LOCAL_HOST], 5030.0)
@@ -487,22 +526,10 @@ class TestBinding(unittest.TestCase):
                          _spec("U", after=["W"]),
                          _spec("T", after=["B"])],
                    states={"B": "done", "U": "pending"})
-        res = _plan([job], workers, history=_history(60.0), host_builds=_built_home)
+        res = _plan([job], workers, history=_history(60.0), built=BUILT_HOME)
         self.assertEqual(res.placed[("j", "W")]["host"], LOCAL_HOST)
         self.assertEqual(res.placed[("j", "T")]["host"], "mac2")
         self.assertEqual(res.host_waits["hosts"]["mac2"]["why"].get("home-only"), [1, 1.0])
-
-    def test_a_job_with_builds_and_a_writing_task_is_placed_home_as_one_unit(self) -> None:
-        # Build outputs cannot reach a second host: the job is one unit, and its writer runs home.
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
-                   _view("mac2", 16.0)]
-        job = _job("j", [_spec("B", kind="build"),
-                         _spec("W", after=["B"], writes=[f"{WS}/out"]),
-                         _spec("T", after=["B"])],
-                   states={"W": "pending", "T": "pending"})
-        res = _plan([job], workers)
-        self.assertEqual(_started_on(res), {})
-        self.assertEqual(res.placed[("j", "B")]["host"], LOCAL_HOST)
 
     def test_the_reasons_a_shard_stays_home(self) -> None:
         job = _job("j", [_spec("B", kind="build"), _spec("O", kind="build", cwd="/elsewhere"),
@@ -529,7 +556,7 @@ class TestTie(unittest.TestCase):
         job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
         res = _plan(
             [job], workers,
-            host_builds=lambda j, b, h: ("done", 0.0) if h == LOCAL_HOST else ("running", 0.0004),
+            built={LOCAL_HOST: 0.0, "mac2": 0.0004},
         )
         self.assertEqual(res.placed[("j", "T1")]["host"], LOCAL_HOST)
         self.assertEqual(_started_on(res), {LOCAL_WORKER_NAME: 1})
@@ -545,14 +572,14 @@ class TestRevision(unittest.TestCase):
         res = _plan([_job("j", specs)], workers)
         self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("A", "mac2")])
         tick1 = res
-        # Tick 2: A runs on mac2 (the job was bound there by one host per job), mac2 has filled up
-        # and the dispatcher host is free: B goes home, A stays where it runs.
+        # Tick 2: A runs on mac2, mac2 has filled up and the dispatcher host is free: B goes
+        # home, A stays where it runs.
         a = RunningShardView(job_id="j", shard_id="A", who="alice", team="default", prio="medium", writes=[],
                              pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0, started_at=NOW,
                              expected_s=1000.0, worker="mac2")
         workers = [_view(LOCAL_WORKER_NAME, 4.0),
                    _view("mac2", 8.0, [a, *_running("mac2", 7, ends_in_s=3000.0)])]
-        res = _plan([_job("j", specs, states={"A": "running"}, host="mac2")], workers)
+        res = _plan([_job("j", specs, states={"A": "running"}, running=True)], workers)
         self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("B", LOCAL_WORKER_NAME)])
         self.assertEqual(tick1.placed[("j", "B")]["host"], "mac2")
         self.assertNotIn(("j", "A"), res.placed)

@@ -26,7 +26,8 @@ def _runs(key: str, wall_s: float) -> list[dict[str, Any]]:
 
 def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], *, build_s: float, fetch_from: Any,
           learned: dict[str, float] | None = None, estimate: Any = None) -> PlanResult:
-    """`learned`: past runs of a command key, by their time."""
+    """`learned`: past runs of a command key, by their time. Where the builds' outputs are is the
+    jobs' `build_hosts` rows (`_backlog`: on the dispatcher host)."""
     history = _history(build_s)
     if learned:
         history = History(history.rows + [r for k, s in learned.items() for r in _runs(k, s)])
@@ -35,8 +36,7 @@ def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], *, build_s: flo
         more["estimate"] = lambda c, w: estimate(history, c, w)
     return plan(jobs=jobs, running=[r for w in workers for r in w.running], cores_effective=32.0,
                 outside_busy_cores=0.0, mem_headroom_gib=60.0, accounts=Accounts(), history=history,
-                cfg=QueueConfig(max_starts_per_tick=0, archive_transfer=True), now=NOW, workers=workers,
-                host_builds=lambda j, b, h: ("done", 0.0) if h == LOCAL_HOST else None, **more)
+                cfg=QueueConfig(max_starts_per_tick=0, archive_transfer=True), now=NOW, workers=workers, **more)
 
 
 def _from_home(packed_in: float | None) -> Any:
