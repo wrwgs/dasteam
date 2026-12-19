@@ -69,6 +69,38 @@ Every process that opens the store with the new code migrates it, and `queue`, `
 
 A change that only adds (a column, an index, a table) keeps old processes working on the migrated file, so step 3's order is then a precaution; a change that drops or renames is only safe in this order.
 
+The shared checkout moves only by the pull of a deploy. A `reference-transaction` hook in the live checkout's `.git/hooks` (not in the repository; install it again after a fresh clone) appends one line to `logs/live-checkout-refs.log` of the state directory for every committed move of `HEAD` or a branch made from inside the live checkout: the time, the ref, the old and new commit, the pid, the user and the command lines of the process and its ancestors. When the checkout is not where the last deploy left it, read that log first. The hook reads `/proc` only, calls no git and no network, and always exits 0:
+
+```sh
+#!/bin/sh
+# Tripwire for the live dasteam checkout: appends one line per committed move of HEAD or a
+# branch made from inside LIVE (time, ref, old -> new, pid, user, the ancestor command lines).
+# It reads /proc only, calls no git and no network, and always exits 0.
+LIVE="${DASTEAM_LIVE_CHECKOUT:-/home/wrw/work/dasteam}"
+LOG="${DASTEAM_LIVE_CHECKOUT_LOG:-/home/wrw/work/state/dasteam/logs/live-checkout-refs.log}"
+[ "$1" = "committed" ] || { cat >/dev/null; exit 0; }
+[ "$(pwd -P)" = "$LIVE" ] || { cat >/dev/null; exit 0; }
+chain=""
+p=$PPID
+n=0
+while [ "$p" -gt 1 ] 2>/dev/null && [ "$n" -lt 4 ]; do
+  c=$(tr '\0\n' '  ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-200)
+  chain="$chain [$p: $c]"
+  p=$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$p/status" 2>/dev/null)
+  n=$((n + 1))
+done
+while read -r old new ref; do
+  case "$ref" in
+    HEAD|refs/heads/*)
+      printf '%s ref=%s %s -> %s pid=%s user=%s chain:%s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S %Z')" "$ref" "$old" "$new" "$PPID" "${USER:-$(id -un)}" "$chain" \
+        >> "$LOG" 2>/dev/null
+      ;;
+  esac
+done
+exit 0
+```
+
 ## Artifacts
 
 A message body larger than `inline_body_limit` (4 KB) is stored as a file under `<artifacts_dir>/<topic>/<YYYY-MM-DD>/` (UTC date) and replaced by a preview, the path and its SHA-256; `--attach FILE` stores attachments the same way. `artifacts_dir` defaults to `$DASTEAM_HOME/artifacts`. `path_maps = [{ from = "...", to = "..." }]` lets the other side of a bridge resolve the paths natively.
