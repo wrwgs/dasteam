@@ -2015,11 +2015,60 @@ class _WorkerState:
 @dataclass(frozen=True)
 class _WorkEnd:
     """One predicted end in a host's memory walk. `freed_gib` is the measured memory a running
-    shard returns to the host's room; work placed earlier in the pass has not used host memory yet."""
+    shard returns to the host's room; work placed earlier in the pass has not used host memory yet.
+    Nonnegative freed memory keeps the room monotone for the binary search in `_memory_s`."""
     at_s: float
     mem_item: tuple[float, ...]
     part: tuple[str | None, float | None, float]
     freed_gib: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.freed_gib >= 0.0:
+            raise ValueError("freed_gib must be nonnegative")
+
+
+def _memory_s(
+    w: _WorkerState | WorkerView,
+    c: CandidateShard,
+    *,
+    work: list[_WorkEnd],
+    timeline: list[tuple[int, float, float]],
+    cfg: QueueConfig,
+) -> float:
+    """The first predicted end at which admission accepts `c` on `w` for memory, or 0 if it does
+    now. Core drain supplies the CPU term separately; the memory check is admission's own.
+
+    Removing ended work cannot increase either commitment side or its mapped charge, and frees
+    room, so admission is monotone over the timeline. Binary search makes O(log W) admission
+    checks instead of O(W); each check still aggregates at most W items. The end-time groups and
+    their room are cached per host and work version, so the search does not scan to find them."""
+    part = candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees)
+    write_scope = c.write_scope(LOCAL_HOST if w.is_local else str(w.name))
+    low, high, first = 0, len(timeline) - 1, math.inf
+    while low <= high:
+        mid = (low + high) // 2
+        i, t, room = timeline[mid]
+        active = work[i:]
+        why = _check_admission(
+            c,
+            cpu_avail=math.inf,
+            avail_room_gib=room,
+            active_mem_items=[o.mem_item for o in active],
+            active_writes=[],
+            cand_write_scope=write_scope,
+            running_pools={},
+            total_running_count=len(active),
+            worker_running_count=len(active),
+            cfg=cfg,
+            worker=w.name,
+            mapped_parts=[o.part for o in active],
+            cand_part=part,
+        )
+        if why is None:
+            first, high = t, mid - 1
+        else:
+            low = mid + 1
+    return first
 
 
 def _exclusive_units(running: list[RunningShardView]) -> int:
@@ -2370,6 +2419,8 @@ def plan(
     # (`_critical_path`) and its work over the host's cores; its work holds that host from then.
     ahead: dict[str, float] = {}  # per host: the core-seconds ahead (above)
     memory_ends: dict[str, list[_WorkEnd]] = {}  # running and earlier placements, by predicted end
+    # Per host and work version: (start index, logical time, room) for each distinct end, then empty.
+    memory_timelines: dict[str, list[tuple[int, float, float]]] = {}
     targets: dict[tuple[str, str], dict[str, Any]] = {}  # the placement of each candidate placed
     unit_targets: dict[str, dict[str, Any]] = {}  # the placement of each job placed as one unit
     shard_cands: dict[tuple[str, str], CandidateShard] = {(c.job_id, c.shard_id): c for c in candidates}
@@ -2444,37 +2495,26 @@ def plan(
             )
         return got
 
-    def _memory_s(w: _WorkerState, c: CandidateShard) -> float:
-        """The first predicted end at which admission accepts `c` on `w` for memory, or 0 if it does
-        now. Core drain supplies the CPU term separately; the memory check is admission's own."""
+    def _memory_timeline(w: _WorkerState) -> list[tuple[int, float, float]]:
+        """The distinct ends of this work version and the room at each, computed once per host."""
+        got = memory_timelines.get(w.host)
+        if got is not None:
+            return got
         work = _memory_work(w)
-        part = candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees)
-        room, i, t = w.avail_room_gib, 0, 0.0
-        while True:
-            active = work[i:]
-            why = _check_admission(
-                c,
-                cpu_avail=math.inf,
-                avail_room_gib=room,
-                active_mem_items=[o.mem_item for o in active],
-                active_writes=[],
-                cand_write_scope=c.write_scope(w.host),
-                running_pools={},
-                total_running_count=len(active),
-                worker_running_count=len(active),
-                cfg=cfg,
-                worker=w.name,
-                mapped_parts=[o.part for o in active],
-                cand_part=part,
-            )
-            if why is None:
-                return t
-            if not active:
-                return math.inf
-            t = active[0].at_s
-            while i < len(work) and work[i].at_s == t:
+        got = []
+        room, i, at = w.avail_room_gib, 0, 0.0
+        while i < len(work):
+            got.append((i, at, room))
+            at = work[i].at_s
+            while i < len(work) and work[i].at_s == at:
                 room += work[i].freed_gib
                 i += 1
+        got.append((len(work), at, room))
+        memory_timelines[w.host] = got
+        return got
+
+    def _memory_wait(w: _WorkerState, c: CandidateShard) -> float:
+        return _memory_s(w, c, work=_memory_work(w), timeline=_memory_timeline(w), cfg=cfg)
 
     def _record_end(w: _WorkerState, c: CandidateShard, start_s: float, run_s: float) -> None:
         """Record one chosen placement once, for the candidates placed after it. A unit uses its
@@ -2488,6 +2528,7 @@ def plan(
             candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees),
         ))
         work.sort(key=lambda e: e.at_s)
+        memory_timelines.pop(w.host, None)
 
     def _ahead(w: _WorkerState) -> float:
         got = ahead.get(w.host)
@@ -2624,7 +2665,7 @@ def plan(
             pred: dict[str, tuple[float, float, float]] = {}
             for w in hosts:
                 run_s, core_s = _duration(shards, w)
-                pred[w.host] = (max(_ahead(w) / w.cpu_budget, _floor_s(w, c), _memory_s(w, c)),
+                pred[w.host] = (max(_ahead(w) / w.cpu_budget, _floor_s(w, c), _memory_wait(w, c)),
                                 run_s, core_s)
             best = _best(hosts, {h: v[0] + v[1] for h, v in pred.items()})
             start_s, run_s, core_s = pred[best.host]
@@ -2646,7 +2687,7 @@ def plan(
             run_s = c.est_on(w.name).expected_s if w.admits_when_empty(c, cfg) else math.inf
             ready_s, missing = _ready_s(c, w)
             options[w.host] = (
-                max(_drain_s(w, c), ready_s, _floor_s(w, c), _memory_s(w, c)),
+                max(_drain_s(w, c), ready_s, _floor_s(w, c), _memory_wait(w, c)),
                 run_s, ready_s, missing,
             )
         if all(math.isinf(v[2]) for v in options.values()):
