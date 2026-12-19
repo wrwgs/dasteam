@@ -549,6 +549,9 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
     def test_e2e_http_worker_shared_remote_dir_dag_and_cli(self) -> None:
         self._run_workload_worker(collection_only=False)
 
+    def test_remote_worker_delivery(self) -> None:
+        self._run_workload_worker(collection_only=False, restart_dispatcher=False)
+
     def test_build_closure_mixed_workers(self) -> None:
         self._run_workload_worker(collection_only=False, mixed_build_hosts=True)
 
@@ -573,7 +576,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
         self._run_workload_worker(collection_only=True, stop_during_run="expire")
 
     def _run_workload_worker(self, *, collection_only: bool, stop_during_run: str = "",
-                             mixed_build_hosts: bool = False) -> None:
+                             mixed_build_hosts: bool = False, restart_dispatcher: bool = True) -> None:
         if not hasattr(time, "CLOCK_BOOTTIME"):
             self.enterContext(mock.patch("dasteam.queue.collection_window._elapsed_ns", time.monotonic_ns))
         with tempfile.TemporaryDirectory() as td:
@@ -721,22 +724,24 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                 remote_manifest = rstore.get_job(job_id="j-e2e")["manifest"]
                                 self.assertEqual(next(s for s in remote_manifest["shards"] if s["id"] == "task1"),
                                                  task_spec)
-                                # Restore the attempt while the worker still owns it.
-                                disp._release_lock()
-                                if stop_during_run == "stop":
-                                    stop(window_path)
-                                    cfg1.queues["default"].workload_model_collect = False
-                                elif stop_during_run == "expire":
-                                    with mock.patch("dasteam.queue.collection_window._wall_ns",
-                                                    return_value=time.time_ns() + 120_000_000_000):
+                                if restart_dispatcher:
+                                    # Restore the attempt while the worker still owns it.
+                                    disp._release_lock()
+                                    if stop_during_run == "stop":
+                                        stop(window_path)
+                                        cfg1.queues["default"].workload_model_collect = False
+                                    elif stop_during_run == "expire":
+                                        with mock.patch("dasteam.queue.collection_window._wall_ns",
+                                                        return_value=time.time_ns() + 120_000_000_000):
+                                            self.assertFalse(disp._collection_open())
+                                        self.assertFalse(window_path.exists())
+                                    sampler = disp.sampler
+                                    disp = Dispatcher(store1, cfg1, queue_name="default",
+                                                      containment=PosixPgidBackend())
+                                    disp.sampler = sampler
+                                    disp._acquire_lock()
+                                    if stop_during_run:
                                         self.assertFalse(disp._collection_open())
-                                    self.assertFalse(window_path.exists())
-                                sampler = disp.sampler
-                                disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
-                                disp.sampler = sampler
-                                disp._acquire_lock()
-                                if stop_during_run:
-                                    self.assertFalse(disp._collection_open())
                                 self.assertIsNotNone(disp._workload_neighbours)
                                 other_tokens = disp._workload_neighbours.running("mac2", ("j-e2e", "build1"))
                                 self.assertIn(task_spec["key_workload"],
@@ -764,9 +769,11 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         self.assertFalse(str(local_bsh["attempt_host"]).startswith(REMOTE_HOST_PREFIX))
                     self.assertTrue(saw_remote_running)
                     self.assertTrue(saw_cpu_used)
-                    # mac2 delivered (unrated: the commands have no standards yet)
-                    delivered = store1.get_queue_meta("default", "last_tick")["delivered"]
-                    self.assertGreater(delivered["by_worker"]["mac2"]["unrated_s"], 0.0)
+                    if not restart_dispatcher:
+                        # An uninterrupted dispatcher credits completed unrated remote work. A restarted
+                        # one may legitimately have observed only a receipt and have no stretch to credit.
+                        delivered = store1.get_queue_meta("default", "last_tick")["delivered"]
+                        self.assertGreater(delivered["by_worker"]["mac2"]["unrated_s"], 0.0)
                     # Shared remote_dir log is directly readable on dispatcher host
                     self.assertTrue(str(tsh["log_path"]).startswith(str(remote_dir)))
                     self.assertIn("ran on mac2", Path(tsh["log_path"]).read_text(encoding="utf-8"))
@@ -817,15 +824,16 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                         self.assertEqual(start["est"]["src"], f"{NAMESPACE} default")
                     self.assertEqual(start["workload_model"]["tokens"][0], expected["key_workload"])
                     self.assertEqual(start["tokens"], remote_run["tokens"])
-                    with RunStoreReader(runs_path(home1 / NAMESPACE, "default")) as reader:
-                        [trained] = list(reader)
-                    self.assertEqual(trained.tokens, tuple(start["workload_model"]["tokens"]))
-                    self.assertEqual(trained.machine, "mac2")
-                    [rebuilt] = records_from_logs([disp.events.path], [disp.series_log.path],
-                                                  cfg1.queue_local_name, workload=True)
-                    self.assertEqual(rebuilt, trained)
-                    self.assertEqual([list(nb.tokens) for nb in trained.neighbours if nb.offset_s <= 0],
-                                     start["workload_model"]["neighbours"])
+                    if restart_dispatcher:
+                        with RunStoreReader(runs_path(home1 / NAMESPACE, "default")) as reader:
+                            [trained] = list(reader)
+                        self.assertEqual(trained.tokens, tuple(start["workload_model"]["tokens"]))
+                        self.assertEqual(trained.machine, "mac2")
+                        [rebuilt] = records_from_logs([disp.events.path], [disp.series_log.path],
+                                                      cfg1.queue_local_name, workload=True)
+                        self.assertEqual(rebuilt, trained)
+                        self.assertEqual([list(nb.tokens) for nb in trained.neighbours if nb.offset_s <= 0],
+                                         start["workload_model"]["neighbours"])
 
                     # Smoke-test `queue workers` CLI over HTTP+token
                     buf = io.StringIO()
