@@ -2861,6 +2861,24 @@ document.getElementById("qmodal").addEventListener("click", e => { if (e.target.
 // refresh); only their texts change. `teams` are the managed teams shown, `cards` their members'
 // cards by id (`termId`: team and member), `add` the Add member form of the selected team.
 const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null };
+function terminalActive() {
+  return document.visibilityState === 'visible' && document.hasFocus();
+}
+function termFit(c) {
+  if (!terminalActive()) return false;
+  c.fit.fit();
+  return true;
+}
+function termActivity(c) {
+  const active = terminalActive();
+  const restored = active && !c.active;
+  if (restored) termFit(c);  // onResize is suppressed by c.active until the size below is sent
+  c.active = active;
+  if (c.ws && c.ws.readyState === 1) {
+    c.ws.send(JSON.stringify({ active }));
+    if (restored) c.ws.send(JSON.stringify({ resize: [c.xt.cols, c.xt.rows] }));
+  }
+}
 function loadScript(src) {
   return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
 }
@@ -4024,14 +4042,17 @@ async function termAttach(c) {
   if (!c.shell) c.xt.registerLinkProvider(termFileLinks(c));  // the file card reads from a member's directory
   c.xt.onSelectionChange(() => { if (c.xt && c.xt.hasSelection()) term.selected = c; });
   termLinkClicks(c);
-  c.xt.open(c.host); c.fit.fit();
+  c.xt.open(c.host); termFit(c);
+  c.active = terminalActive();
   const enc = new TextEncoder(), send = data => { if (c.ws && c.ws.readyState === 1) c.ws.send(data); };
   c.xt.onData(d => send(enc.encode(d)));
   c.xt.attachCustomKeyEventHandler(ev => termKey(c, ev, TERM_MAC));
   c.xt.onBinary(d => send(Uint8Array.from(d, ch => ch.charCodeAt(0))));
-  c.xt.onResize(({ cols, rows }) => send(JSON.stringify({ resize: [cols, rows] })));
-  // The terminal's columns and rows follow the card's size: the card's height, its column's width.
-  c.resize = new ResizeObserver(() => { if (c.fit) c.fit.fit(); }); c.resize.observe(c.host);
+  c.xt.onResize(({ cols, rows }) => {
+    if (terminalActive() && c.active) send(JSON.stringify({ resize: [cols, rows] }));
+  });
+  // The terminal's columns and rows follow the card's size: its height, its column's width, while focused and visible.
+  c.resize = new ResizeObserver(() => termFit(c)); c.resize.observe(c.host);
   c.link = { state: "idle", tries: 0, heard: 0, at: 0 };
   termLink(c, "connect");
   c.tick = setInterval(() => termLink(c, "tick"), 1000);
@@ -4043,7 +4064,7 @@ async function termAttach(c) {
 function termConnect(c) {
   const ws = new WebSocket(termUrl(c.path, c.xt.cols, c.xt.rows));
   ws.binaryType = "arraybuffer"; c.ws = ws;
-  ws.onopen = () => { if (c.ws === ws) termLink(c, "open"); };
+  ws.onopen = () => { if (c.ws === ws) { termActivity(c); termLink(c, "open"); } };
   ws.onmessage = e => {
     if (c.ws !== ws) return;
     termLink(c, "message");
@@ -4360,10 +4381,16 @@ function connect() {
   };
   es.onerror = () => { live.className = "live off"; setText("livetext", "reconnecting…"); };
 }
-// iOS Safari suspends EventSource when backgrounded; reconnect immediately on foreground resume.
+// Browser focus and document visibility both determine whether this client's size is active.
+const termActivityChanged = () => {
+  for (const c of term.cards.values()) if (c.xt) termActivity(c);
+};
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") connect();
+  termActivityChanged();
+  if (document.visibilityState === 'visible') connect();  // the iOS resume: unchanged reconnect behavior
 });
+window.addEventListener("focus", termActivityChanged);
+window.addEventListener("blur", termActivityChanged);
 window.addEventListener("pageshow", ev => { if (ev.persisted) connect(); });
 connect();
 </script>

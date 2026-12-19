@@ -448,7 +448,7 @@ assert.equal(termUrl("term/t/Ada", 80, 24), "wss://box.ts.net/dash/term/t/Ada?to
 const assert = require("node:assert/strict");
 const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
-eval(pick(/^const TERM_SILENT_MS = .*$/m).replace("const", "var") + "\n" + ["termLinkStep", "termConnect", "termDrop", "termLink"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
+eval(pick(/^const TERM_SILENT_MS = .*$/m).replace("const", "var") + "\n" + ["terminalActive", "termActivity", "termLinkStep", "termConnect", "termDrop", "termLink"].map(n => pick(new RegExp("^function " + n + "\\(.*?^}", "ms"))).join("\n"));
 // The state machine: attached while heard from; silent past TERM_SILENT_MS, detached and dropped;
 // a try after a delay that doubles, up to its cap; a message resets it; a closed card stays closed.
 const S = TERM_SILENT_MS;
@@ -485,8 +485,9 @@ for (const ev of ["tick", "close", "open", "message"]) assert.deepEqual([termLin
 // note, and the next try opens a new socket.
 const sockets = [];
 class WebSocket { constructor(url) { this.url = url; this.readyState = 0; sockets.push(this); } close() { this.closed = true; } }
+const document = { visibilityState: "visible", hasFocus: () => true };
 const termUrl = () => "ws://x", notes = [], termNote = (c, t) => notes.push(t);
-const written = [], c = { topic: "t", name: "Ada", xt: { cols: 80, rows: 24, write: d => written.push([...d]) }, link: { state: "idle", tries: 0, heard: 0, at: 0 } };
+const written = [], c = { active: true, topic: "t", name: "Ada", xt: { cols: 80, rows: 24, write: d => written.push([...d]) }, link: { state: "idle", tries: 0, heard: 0, at: 0 } };
 termLink(c, "connect");
 const ws = sockets[0];
 ws.onopen(); ws.onmessage({ data: new Uint8Array([104, 105]).buffer }); ws.onmessage({ data: '{"alive":true}' });
@@ -542,12 +543,15 @@ const page = require("node:fs").readFileSync(process.argv[1], "utf8");
 const pick = re => page.match(re)[0];
 const navigator = { platform: "MacIntel", userAgent: "" };
 eval(pick(/^const TERM_MAC = .*$/m).replace("const ", "var ") + "\n"
+     + pick(/^function terminalActive\(.*?^}/ms) + "\n"
+     + "function termFit(c) { c.fit.fit(); }\n"
      + pick(/^const TERM_KEYS = \{.*?^\};/ms).replace("const ", "var ") + "\n"
      + pick(/^function termKey\(.*?^}/ms) + "\n" + pick(/^async function termAttach\(.*?^}/ms));
 const localStorage = { getItem: () => "1", setItem: () => {} };
 const termNote = () => {}, loadXterm = async () => {}, termFileLinks = () => ({}), termLinkClicks = () => {}, termLink = () => {};
 const termTheme = () => ({});
-const getComputedStyle = () => ({ getPropertyValue: () => "monospace" }), document = { body: {} };
+const getComputedStyle = () => ({ getPropertyValue: () => "monospace" }),
+      document = { body: {}, visibilityState: "visible", hasFocus: () => true };
 const FitAddon = { FitAddon: class { fit() {} } }, WebLinksAddon = { WebLinksAddon: class {} };
 const ResizeObserver = class { observe() {} }, setInterval = () => 1;
 const terminals = [];

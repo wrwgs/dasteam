@@ -35,7 +35,7 @@ from dasteam.managed.team import (DEFAULT_PROMPT, DEFAULT_RESET_TEMPLATE, DEFAUL
 from dasteam.managed import websocket
 from dasteam.managed.bridge import Bridge, make_server
 from dasteam.managed.cli import run_managed
-from dasteam.managed.tmux import Tmux
+from dasteam.managed.tmux import Tmux, TmuxError
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.platform import process
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
@@ -1236,6 +1236,38 @@ class TestBridge(unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "the client did not detach")
             time.sleep(0.05)
         self.assertFalse(self.h.tmux.panes()["Hermes"].dead)  # the member runs on
+
+    def test_activity_flags_and_refresh_error_handling(self) -> None:
+        ws = websocket.connect(self.url, "/attach/hermes?cols=100&rows=30",
+                               headers={"Authorization": f"Bearer {self.token}"})
+        try:
+            read_until(ws, b"ready-claude")
+            ws.send_text(json.dumps({"active": False}))
+            self.wait_for("hidden client still counts toward the window size",
+                          lambda: "ignore-size" in self.h.tmux.run("list-clients", "-F", "#{client_flags}").stdout)
+            ws.send_text(json.dumps({"active": True}))
+            self.wait_for("visible client is still ignored",
+                          lambda: "ignore-size" not in self.h.tmux.run("list-clients", "-F", "#{client_flags}").stdout)
+
+            run = self.h.tmux.run
+            def fail_refresh(*args, **kwargs):
+                if args[0] == "refresh-client":
+                    raise TmuxError("test refresh failure")
+                return run(*args, **kwargs)
+
+            error = io.StringIO()
+            with mock.patch.object(self.h.tmux, "run", side_effect=fail_refresh), redirect_stderr(error):
+                ws.send_text(json.dumps({"active": True}))
+                self.wait_for("refresh error was not logged",
+                              lambda: "activity: test refresh failure" in error.getvalue())
+                ws.send_text(json.dumps({"resize": [110, 36]}))
+                self.wait_for("the attachment died instead of accepting another resize",
+                              lambda: self.h.tmux.run("list-clients", "-F", "#{client_width}x#{client_height}")
+                              .stdout.strip() == "110x36")
+            self.assertEqual(error.getvalue().count("activity: test refresh failure"), 1)
+        finally:
+            ws.close()
+            ws.release()
 
 
 class TestCtrlEntry(unittest.TestCase):

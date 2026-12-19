@@ -29,7 +29,7 @@ import termios
 import threading
 import pty
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,11 @@ _CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); o
 WILDCARD_HOSTS = ("", "0.0.0.0", "::")
 # A plain shell's routes, by its number: `/shells/<N>` (its terminal), `/shells/<N>/close`.
 SHELL_PATH = r"/shells/([1-9][0-9]{0,5})"
+
+
+def ignore_size(tty: str, active: bool, refresh: Callable[..., Any]) -> None:
+    """Size this client only while its page is active, using tmux's real client identifier."""
+    refresh("refresh-client", "-t", tty, "-f", "!ignore-size" if active else "ignore-size")
 
 
 def lock_name(host: str) -> str:
@@ -362,6 +367,7 @@ class Bridge:
         set_size(master, cols, rows)
         env = {k: v for k, v in self.mg.tmux.env.items() if k != "TMUX"}
         env["TERM"] = "xterm-256color"
+        client_tty = os.ttyname(slave)
         try:
             proc = subprocess.Popen([sys.executable, "-c", _CTTY, *self.mg.tmux.attach_argv(session)],
                                     stdin=slave, stdout=slave, stderr=slave, env=env, start_new_session=True,
@@ -384,6 +390,7 @@ class Bridge:
         reader = threading.Thread(target=out, name=f"attach-{session}", daemon=True)
         reader.start()
         websocket.keepalive(ws)  # a dashboard gone silent ends this client too
+        active = True  # an older attachment, without an activity message, keeps current behavior
         try:
             while (msg := ws.recv()) is not None:
                 opcode, payload = msg
@@ -394,6 +401,18 @@ class Bridge:
                     continue
                 try:
                     ctl = json.loads(payload)
+                    if "active" in ctl:
+                        if type(ctl["active"]) is not bool:
+                            raise TypeError("active must be a boolean")
+                        active = ctl["active"]
+                        try:
+                            ignore_size(client_tty, active, self.mg.tmux.run)
+                        except TmuxError as e:  # a detached client must not end this attachment loop
+                            print(f"dasteam managed serve: {session} {client_tty}: activity: {e}",
+                                  file=sys.stderr, flush=True)
+                        continue
+                    if not active:
+                        continue  # an inactive client never changes the tmux size
                     cols, rows = ctl["resize"]
                     set_size(master, int(cols), int(rows))
                 except (ValueError, KeyError, TypeError, OSError):
