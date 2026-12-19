@@ -118,11 +118,23 @@ def toplevel(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]
     return top, None
 
 
-def write_tree(top: str, tmp: str) -> tuple[str | None, dict[str, str]]:
+def untracked(top: str) -> list[str]:
+    """The untracked files of the checkout at `top` that its ignore rules do not exclude (relative
+    paths; an embedded repository as its directory with a trailing `/`): the one walk of its
+    directories a snapshot makes, as `git status` does."""
+    return [os.fsdecode(p) for p in git("-C", top, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0") if p]
+
+
+def write_tree(top: str, tmp: str, untracked_files: list[str] | None = None) -> tuple[str | None, dict[str, str]]:
     """The tree of the checkout at `top` as it is (module docstring), written through a temporary
     index and object directory in the empty directory `tmp`; None when it holds a populated submodule
     (`GITLINK_REASON`). Also the environment that reads those objects, for further git commands
-    on the tree while `tmp` exists. Raises `GitError` or `OSError`."""
+    on the tree while `tmp` exists. `untracked_files`: `untracked(top)`, when the caller has it.
+
+    The work is what `git status` does: the tracked entries are refreshed by their stat data
+    (`add --update`: a file whose mtime, size and mode match its entry is not read), the
+    untracked files listed are added by name (`update-index --add`: no second walk), and no
+    other file is read. Raises `GitError` or `OSError`."""
     common = git("-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
     index = git("-C", top, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
     tmp_index = os.path.join(tmp, "index")
@@ -132,7 +144,14 @@ def write_tree(top: str, tmp: str) -> tuple[str | None, dict[str, str]]:
     os.mkdir(objects)
     env = git_env(GIT_INDEX_FILE=tmp_index, GIT_OBJECT_DIRECTORY=objects,
                   GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(common, "objects"))
-    git("-C", top, "-c", "core.checkStat=minimal", "-c", "core.trustctime=false", "add", "--all", "--", ".", env=env)
+    files = untracked(top) if untracked_files is None else untracked_files
+    if any(f.endswith("/") for f in files):  # an embedded repository: a populated gitlink
+        return None, env
+    stat = ("-c", "core.checkStat=minimal", "-c", "core.trustctime=false")
+    git("-C", top, *stat, "add", "--update", env=env)  # the whole checkout: `-C top`
+    if files:
+        git("-C", top, *stat, "update-index", "--add", "-z", "--stdin", env=env,
+            input=b"".join(os.fsencode(f) + b"\0" for f in files))
     staged = git("-C", top, "ls-files", "--stage", "-z", env=env)
     links = [e.split(b"\t", 1)[1] for e in staged.split(b"\0") if e.startswith(GITLINK_MODE + b" ")]
     if any(_populated(os.path.join(top, os.fsdecode(p))) for p in links):

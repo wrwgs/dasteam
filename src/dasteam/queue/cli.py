@@ -422,6 +422,7 @@ def _snapshot_repositories(store: Any, queue_name: str, qcfg: Any, remote: str, 
             values[var] = seen.pop()
     return source.snapshot_repositories(
         snap, named, values, remote, ensure_project=lambda p: _queue_project(store, queue_name, p),
+        has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
         max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
         max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
 
@@ -474,6 +475,15 @@ def _queue_project(store: Any, queue_name: str, project: str) -> str | None:
     except UnknownMethod:
         raise UsageError("the store daemon has no queue_project, which creates a job's repository on the "
                          "coordinator: restart it on the current dasteam; nothing was submitted") from None
+
+
+def _queue_has_commit(store: Any, queue_name: str, project: str, commit: str) -> bool:
+    """Whether the coordinator's repository of `project` holds `commit` (`queue_has_commit`); a
+    store daemon from before it answers no, and the commit is pushed."""
+    try:
+        return bool(store.queue_has_commit(queue_name=queue_name, project=project, commit=commit))
+    except UnknownMethod:
+        return False
 
 
 def _submit_manifest(
@@ -543,6 +553,7 @@ def _submit_manifest(
     if remote:  # the job's commit on the git server (`queue/source.py`), before the job exists
         snap, why = source.snapshot(manifest["workspace"], remote,
                                     ensure_project=lambda p: _queue_project(store, queue_name, p),
+                                    has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
                                     max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
                                     max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
         named = rules_graph.repositories if rules_graph is not None else {}
@@ -580,13 +591,13 @@ def _submit_manifest(
     )
     jid = job["id"]  # the store assigns the id
     if snap is not None:  # the coordinator names the job's commit (the incoming ref keeps it until the sweep)
-        why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming)
+        why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming or "")
         if why is not None:
-            notes.append(f"the job's commit stays under {snap.incoming}: {why}")
+            notes.append(f"the job's commit stays under {snap.incoming or snap.commit}: {why}")
         for name, r in sorted(repos.items()):
-            why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=r.incoming, repository=name)
+            why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=r.incoming or "", repository=name)
             if why is not None:
-                notes.append(f"the commit of repository {name} stays under {r.incoming}: {why}")
+                notes.append(f"the commit of repository {name} stays under {r.incoming or r.commit}: {why}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:
