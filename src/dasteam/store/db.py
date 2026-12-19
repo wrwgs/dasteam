@@ -155,6 +155,9 @@ CREATE TABLE IF NOT EXISTS shards (
     attempt_host TEXT,
     instance_of TEXT,
     tree        TEXT,
+    -- An archive row (a pack `B#pack@H`, or a fetch `B@H` of `via` `fetch:<host>`): the source
+    -- identity of the outputs it packs or fetches (the Git tree id; docs/queue.md "Archive transfer").
+    archive_source TEXT,
     PRIMARY KEY (job_id, shard_id)
 );
 
@@ -803,8 +806,9 @@ class LocalStore:
         outputs. The same version writes `build_hosts` rows for the builds done in jobs before it, where
         their attempt ran (`_backfill_build_hosts`), so that they do not run again there;
         version 46 adds the nullable `build_hosts.via` (how a host gets a build's outputs: built,
-        or fetched as another host's archive) and `build_hosts.source` (the source identity they
-        were made from).
+        or fetched as another host's archive), `build_hosts.source` (the source identity they
+        were made from) and `shards.archive_source` (the source identity an archive row packs or
+        fetches).
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. From version 28 to 42 nothing wrote
         `shards.instance_of`: the instance rows of jobs from before 28 belong to jobs that ended.
@@ -909,6 +913,8 @@ class LocalStore:
             if "instance_of" not in shcols:  # version 26
                 conn.execute("ALTER TABLE shards ADD COLUMN instance_of TEXT")
                 conn.execute("ALTER TABLE shards ADD COLUMN tree TEXT")
+            if "archive_source" not in shcols:  # version 46
+                conn.execute("ALTER TABLE shards ADD COLUMN archive_source TEXT")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -4910,6 +4916,7 @@ class LocalStore:
                     "attempt_pgid",
                     "attempt_host",
                     "tree",
+                    "archive_source",
                 ):
                     if col in sh:
                         sh_sets.append(f"{col} = ?")

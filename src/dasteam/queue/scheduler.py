@@ -1082,7 +1082,11 @@ def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
 
 def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Each of the job's shards by id: the manifest's, and the spec of each instance row `B@H`
-    (`instance_of` `B`): build `B`'s, run on host `H` after the same builds (`after`)."""
+    (`instance_of` `B`): build `B`'s, run on host `H` after the same builds (`after`). An archive
+    row's spec comes from its own records alone: a pack `B#pack@H`'s from its `archive_source`, a
+    fetch's from its host's `build_hosts` row (`via` `fetch:<S>`) and its `archive_source`; never
+    from the source host's row, which goes when that host's outputs are lost (a pack running there
+    then ends like any shard of a lost worker, and the fetch after it is built instead)."""
     specs = {s["id"]: s for s in job["manifest"]["shards"]}
     ws = str(job["manifest"].get("workspace") or "")
     rows = {(r["build_id"], r["host"]): r for r in job.get("build_hosts") or []}
@@ -1091,13 +1095,12 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if not (base and base in specs and specs[base].get("kind") == "build"):
             continue
         sid, host = sh["shard_id"], instance_host(sh["shard_id"])
+        src = sh.get("archive_source")
         if PACK_MARK in sid:  # it packs the outputs the build made on its host
-            src = (rows.get((base, host)) or {}).get("source")
             if src:
                 specs[sid] = archive_row_spec(specs, base, host, host, ws, src)
             continue
         src_host = fetch_source((rows.get((base, host)) or {}).get("via"))
-        src = (rows.get((base, src_host)) or {}).get("source") if src_host else None
         if src_host and src:  # it fetches them from the archive `src_host` packs
             specs[sid] = archive_row_spec(specs, base, host, src_host, ws, src)
         else:

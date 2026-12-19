@@ -1481,7 +1481,9 @@ class Dispatcher:
         whose outputs are gone, ready again), to start like any shard on that host, and its
         `build_hosts` row is `pending` until it starts. One the plan fetches (`fetch`: from the
         archive another host packs) is made `via` `fetch:<host>` and waits (`pending`) for that
-        host's pack row `B#pack@S`, which is made ready once per (job, build, source host)."""
+        host's pack row `B#pack@S`, which is made ready once per (job, build, source host). Both
+        rows carry the source identity of the outputs on S (`archive_source`): their specs do not
+        depend on S's `build_hosts` row (`shard_specs`)."""
         fetch = fetch or {}
         by_job: dict[str, list[tuple[str, str]]] = {}
         for job_id, build, host in asked:
@@ -1495,6 +1497,10 @@ class Dispatcher:
             for build, host in wanted:
                 iid = instance_id(build, host)
                 src = fetch.get((job_id, build, host))
+                # The sources of the outputs on `src` (`fetch_from` chose it for them).
+                src_ident = None if src is None else next(
+                    (r.get("source") for r in job.get("build_hosts") or [] if (r["build_id"], r["host"]) == (build, src)),
+                    None)
                 if src is not None:
                     pid = pack_id(build, src)
                     prow = rows.get(pid)
@@ -1503,10 +1509,11 @@ class Dispatcher:
                             instances.append({"shard_id": pid, "instance_of": build})
                             prow = rows[pid] = {"shard_id": pid, "instance_of": build, "attempts": 0}
                             job["shards"].append(prow)
-                        prow.update(state="ready", ready_at=now)
+                        prow.update(state="ready", ready_at=now, archive_source=src_ident)
                         shards.append({"shard_id": pid, "state": "ready", "ready_at": now, "ended_at": None,
                                        "exit_code": None, "blocked_why": None, "attempt_host": None,
-                                       "attempt_token": None, "attempt_pid": None, "attempt_pgid": None})
+                                       "attempt_token": None, "attempt_pid": None, "attempt_pgid": None,
+                                       "archive_source": src_ident})
                         self.events.event("archive_pack", now, job=job_id, who=job["who"], build=build,
                                           host=self._host_label(src), shard=pid)
                 row = rows.get(iid)
@@ -1523,10 +1530,11 @@ class Dispatcher:
                 # A fetch waits for its pack (its `after`, `advance_dag`); a build is ready.
                 got = self._build_row(job, iid, "pending", host, now, via=None if src is None else f"fetch:{src}")
                 st = "ready" if src is None else "pending"
-                row.update(state=st, ready_at=now if src is None else None)
+                row.update(state=st, ready_at=now if src is None else None, archive_source=src_ident)
                 shards.append({"shard_id": iid, "state": st, "ready_at": row["ready_at"], "ended_at": None,
                                "exit_code": None, "blocked_why": None, "attempt_host": None,
-                               "attempt_token": None, "attempt_pid": None, "attempt_pgid": None})
+                               "attempt_token": None, "attempt_pid": None, "attempt_pgid": None,
+                               "archive_source": src_ident})
                 if got is not None:
                     builds.append(got)
                 self.events.event("host_build", now, job=job_id, who=job["who"], build=build,
@@ -1595,6 +1603,19 @@ class Dispatcher:
             rows.append(row)
         job["build_hosts"] = rows
         return row
+
+    def _archive_miss_reason(self, job: dict[str, Any], spec: dict[str, Any], sh: dict[str, Any], state: str) -> str:
+        """Why fetch row `sh` (spec `spec`), ended `state`, could not unpack: its unpack refused, or
+        its pack `B#pack@S` did not give the archive (the outputs on S were lost, it failed, it did
+        not run)."""
+        if state == "failed":
+            return f"the unpack refused (exit {sh.get('exit_code')}; its log says why)"
+        pid = str((spec.get("after") or [""])[0])
+        src = instance_host(pid)
+        if not any((r["build_id"], r["host"]) == (spec["instance_of"], src) for r in job.get("build_hosts") or []):
+            return f"the outputs on {self._host_label(src)} were lost"
+        pstate = next((x["state"] for x in job["shards"] if x["shard_id"] == pid), None)
+        return f"the pack on {self._host_label(src)} {'failed' if pstate == 'failed' else 'did not run'}"
 
     def _archive_dir(self) -> Path | None:
         """Where build outputs travel between hosts as archives (`archive`): `<remote_dir>/archives`
@@ -2762,12 +2783,14 @@ class Dispatcher:
                     continue
                 sh = next(x for x in job["shards"] if x["shard_id"] == sid)
                 self.events.event("archive_miss", now, job=job["id"], who=job["who"], shard=sid,
-                                  host=self._host_label(host), exit=sh.get("exit_code"), state=state)
+                                  host=self._host_label(host), exit=sh.get("exit_code"), state=state,
+                                  reason=self._archive_miss_reason(job, spec, sh, state))
+                sh.update(state="ready", ready_at=now, ended_at=None, archive_source=None)
+                shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": now, "ended_at": None,
+                                      "archive_source": None})
                 row = self._build_row(job, sid, "pending", host, now, via=None)
                 if row is not None:
                     build_updates.append(row)
-                sh.update(state="ready", ready_at=now, ended_at=None)
-                shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": now, "ended_at": None})
                 ended[sid] = "ready"
             spec_by_id = shard_specs(job)
             for sid, state in ended.items():

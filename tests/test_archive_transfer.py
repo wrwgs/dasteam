@@ -21,7 +21,7 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import archive
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import LOCAL_HOST
+from dasteam.queue.scheduler import LOCAL_HOST, TERMINAL_SHARD_STATES
 from dasteam.queue.worker import WORKER_STALE_S, QueueWorker, worker_state_key
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import now_ts
@@ -172,41 +172,68 @@ class TestArchiveTransfer(TempDirCase):
         self.assertEqual((rows[("B", LOCAL_HOST)]["via"], rows[("B", LOCAL_HOST)]["state"]), (None, "done"))
         self.assertEqual((self.ws / "result").read_text(), f"built from v1 in {self.ws / 'pkg'}")
         miss = [e for e in self.events() if e["ev"] == "archive_miss"]
-        self.assertEqual([(e["shard"], e["state"]) for e in miss], [(f"B@{LOCAL_HOST}", "skipped")])
+        self.assertEqual([(e["shard"], e["state"], e["reason"]) for e in miss],
+                         [(f"B@{LOCAL_HOST}", "skipped", "the pack on mac2 failed")])
 
-    def test_a_pack_on_a_worker_that_goes_offline_builds_instead(self) -> None:
-        # mac2 built B and is asked to pack it, then goes offline (its state stale, no more ticks)
-        # before the pack starts: its outputs went with it, so the pack ends and the fetch waiting
-        # for it is built at home.
-        def until(cond, what: str, worker: bool) -> dict:
-            deadline = time.time() + 60.0
-            while time.time() < deadline:
-                self.disp.tick()
-                job = self.store.get_job("j-at")
-                if cond(job):
-                    return job
-                if worker:
-                    self.worker.tick()
-                time.sleep(0.05)
-            self.fail(f"timed out waiting for {what}: {json.dumps(self.store.get_job('j-at')['shards'])}")
+    def until(self, cond, what: str, worker: bool) -> dict:
+        """Tick the dispatcher until `cond` holds of the job, the worker after it when `worker`
+        (so that what the dispatcher started this tick has not started on the worker)."""
+        deadline = time.time() + 60.0
+        while time.time() < deadline:
+            self.disp.tick()
+            job = self.store.get_job("j-at")
+            if cond(job):
+                return job
+            if worker:
+                self.worker.tick()
+            time.sleep(0.05)
+        self.fail(f"timed out waiting for {what}: {json.dumps(self.store.get_job('j-at')['shards'])}")
 
+    def offline_after(self, cond, what: str) -> dict:
+        """Run the job until `cond`, then take mac2 offline (its state stale, no more ticks) and
+        run the job to its end."""
         with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
                 mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit()
-            job = until(lambda j: self.row(j, "B")["state"] == "done", "B", worker=True)
-            self.assertIn(self.row(job, "B#pack@mac2")["state"], ("pending", "ready"))  # asked, not started
+            self.until(cond, what, worker=True)
             with self.store._tx(write=True) as conn:
                 conn.execute("UPDATE queue_meta SET updated_at = ? WHERE queue_name = ? AND key = ?",
                              (now_ts() - (WORKER_STALE_S + 10.0), "default", worker_state_key("mac2")))
-            job = until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job", worker=False)
+            return self.until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job", worker=False)
+
+    def assert_built_home_after_loss(self, job: dict) -> None:
+        """mac2's outputs went with it: B is built at home (a build, not a fetch, in the record and
+        in an `archive_miss` event with that reason), W reads the home build, and no archive is made."""
         self.assertEqual(job["state"], "done")
-        self.assertEqual(self.row(job, "B#pack@mac2")["state"], "cancelled")
+        self.assertFalse([s["shard_id"] for s in job["shards"] if s["state"] not in TERMINAL_SHARD_STATES])
         rows = {(r["build_id"], r["host"]): r for r in job["build_hosts"]}
-        self.assertEqual(rows[("B", LOCAL_HOST)]["state"], "done")
-        self.assertNotIn(("B", "mac2"), rows)  # its outputs went with it
+        self.assertEqual((rows[("B", LOCAL_HOST)]["state"], rows[("B", LOCAL_HOST)]["via"]), ("done", None))
+        self.assertNotIn(("B", "mac2"), rows)
         self.assertEqual((self.ws / "result").read_text(), f"built from v1 in {self.ws / 'pkg'}")
         self.assertFalse(list(self.remote.glob("archives/*.tar.zst")))
+        miss = [e for e in self.events() if e["ev"] == "archive_miss"]
+        self.assertEqual([(e["shard"], e["state"], e["reason"]) for e in miss],
+                         [(f"B@{LOCAL_HOST}", "skipped", "the outputs on mac2 were lost")])
+
+    def test_a_pack_on_a_worker_that_goes_offline_builds_instead(self) -> None:
+        # mac2 built B and is asked to pack it, then goes offline before the pack starts.
+        def asked(j: dict) -> bool:
+            return self.row(j, "B")["state"] == "done" and any(
+                s["shard_id"] == "B#pack@mac2" and s["state"] in ("pending", "ready") for s in j["shards"])
+
+        job = self.offline_after(asked, "B done and its pack asked")
+        self.assertEqual(self.row(job, "B#pack@mac2")["state"], "cancelled")
+        self.assert_built_home_after_loss(job)
+
+    def test_a_running_pack_on_a_worker_that_goes_offline_builds_instead(self) -> None:
+        # The dispatcher has started B's pack on mac2 when mac2 goes offline (before it ticks
+        # again: it never runs it): the pack ends as any shard of a lost worker, no tick fails.
+        job = self.offline_after(lambda j: any(s["shard_id"] == "B#pack@mac2" and s["state"] == "running"
+                                               for s in j["shards"]), "B's pack running on mac2")
+        self.assertEqual(self.row(job, "B#pack@mac2")["state"], "failed")
+        self.assertIn("lost", [e["ev"] for e in self.events() if e.get("shard") == "B#pack@mac2"])
+        self.assert_built_home_after_loss(job)
 
 
 class TestSchema46(TempDirCase):
@@ -216,6 +243,7 @@ class TestSchema46(TempDirCase):
         conn = sqlite3.connect(cfg.db_path)
         conn.execute("ALTER TABLE build_hosts DROP COLUMN via")
         conn.execute("ALTER TABLE build_hosts DROP COLUMN source")
+        conn.execute("ALTER TABLE shards DROP COLUMN archive_source")
         conn.execute("PRAGMA user_version = 43")
         conn.commit()
         conn.close()
@@ -230,6 +258,10 @@ class TestSchema46(TempDirCase):
             rows = {r["host"]: r for r in store.get_job("j1")["build_hosts"]}
             self.assertEqual((rows["mac2"]["via"], rows["mac2"]["source"]), (None, "t1"))
             self.assertEqual((rows[LOCAL_HOST]["via"], rows[LOCAL_HOST]["source"]), ("fetch:mac2", None))
+            store.update_job_state(job_id="j1", instances=[{"shard_id": "B#pack@mac2", "instance_of": "B"}],
+                                   shards=[{"shard_id": "B#pack@mac2", "state": "ready", "archive_source": "t1"}])
+            pack = next(s for s in store.get_job("j1")["shards"] if s["shard_id"] == "B#pack@mac2")
+            self.assertEqual((pack["state"], pack["archive_source"]), ("ready", "t1"))
         finally:
             store.close()
 
