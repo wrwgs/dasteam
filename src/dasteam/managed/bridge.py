@@ -557,9 +557,10 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str) -> int:
     publisher = threading.Thread(target=bridge.run_publisher, name="managed-state", daemon=True)
     publisher.start()
     team = bridge.team["topic"] if bridge.team else "none yet"
-    print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True)
     try:
-        serve_until_signalled(server)
+        serve_until_signalled(
+            server, ready=lambda: print(f"dasteam managed serve: {bridge.url} (team {team})", flush=True)
+        )
     finally:
         bridge.stop.set()
         server.server_close()
