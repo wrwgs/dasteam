@@ -82,9 +82,9 @@ def charge_key(cwd: str | os.PathLike[str] | None,
 
     The charge key is that checkout (`checkout_root`) when `cwd` is inside
     one. Otherwise it is the job's workspace: one unit for every shard of
-    the job whose cwd is outside a checkout. A per-job host tree prefixes
-    the job id onto this key later (`own_host_tree`); this function does
-    not. There is no second checkout walk. Both are None when `cwd` is
+    the job whose cwd is outside a checkout. On a worker, where the job runs
+    in its own checkout, the job id prefixes this key later
+    (`scheduler.candidate_mapped`); this function does not. There is no second checkout walk. Both are None when `cwd` is
     outside a checkout and the job names no workspace, or that workspace
     is not a directory: no tree charge.
 

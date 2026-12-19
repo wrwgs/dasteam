@@ -542,8 +542,7 @@ def job_pin(raw: dict[str, Any], hosts: Collection[str] | None, *, team: str | N
 
 
 def no_build_job(shards: list[dict[str, Any]]) -> bool:
-    """Whether a job names no build shard: on a remote worker it runs in the shared workspace,
-    with no host tree to build."""
+    """Whether a job names no build shard (it has no build outputs to transfer)."""
     return not any(s.get("kind") == "build" for s in shards)
 
 
@@ -689,9 +688,9 @@ def validate_manifest(
         raise UsageError(f"unsupported manifest version {ver!r} (expected 1 or 2)")
 
     pin = job_pin(raw, hosts, team=team, pin_teams=qcfg.pin_teams)
-    persistent_tree = raw.get("persistent_tree", False)
-    if not isinstance(persistent_tree, bool):
-        raise UsageError("manifest 'persistent_tree' must be a boolean")
+    if "persistent_tree" in raw:
+        raise UsageError("manifest 'persistent_tree' is retired: on a worker every job runs in a checkout of its "
+                         "commit, reused from job to job with its build outputs; remove it")
 
     base = (base_dir or Path.cwd()).resolve()
     ws_raw = raw.get("workspace")
@@ -988,8 +987,6 @@ def validate_manifest(
         "packages": packages,
         "shards": [shards_by_id[sid] for sid in topo],
     }
-    if persistent_tree:  # runs in a persistent host-tree generation where a worker has one (`generations`)
-        normalized["persistent_tree"] = True
     if pin is not None:  # its shards are placed only on that host (`scheduler.plan`)
         normalized["pin"] = pin
     return normalized, warnings

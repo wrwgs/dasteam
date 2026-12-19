@@ -21,6 +21,7 @@ from dasteam.platform.containment import CGROUP_MOUNT, GIB, CgroupV2Backend
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
+from test_git_source import worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # nothing here may detect, or move this process into, a real cgroup
 
@@ -105,8 +106,8 @@ class TestQueueKeepsItsCgroupLimits(unittest.TestCase):
     def test_worker_restores_a_changed_limit_and_the_dispatcher_logs_it_once(self) -> None:
         dbackend, wbackend = self._cgroup("testq"), self._cgroup("testq-w-w1")
         disp = Dispatcher(self._store(), self.cfg, queue_name="testq", containment=dbackend)
-        worker = QueueWorker(self._store(), self.cfg, name="w1", queue_name="testq",
-                             qcfg_override=QueueConfig(name="testq"), containment=wbackend, work_home=self.home)
+        worker = QueueWorker(self._store(), worker_config(self.cfg), name="w1", queue_name="testq",
+                             qcfg_override=QueueConfig(name="testq"), containment=wbackend, work_home=self.home, checkouts_dir=self.home / "checkouts")
         disp._acquire_lock()
         try:
             self.assertEqual(worker.tick()["limits_restored"], {})

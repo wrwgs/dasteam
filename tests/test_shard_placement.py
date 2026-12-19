@@ -32,6 +32,9 @@ from dasteam.queue.scheduler import (
 
 NOW = 1000.0
 WS = "/ws"
+# The job's commit, as submit records it (`source.Snapshot.manifest_source`): a worker runs a
+# shard only in a checkout of one.
+COMMIT = {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS}
 
 
 def _spec(sid: str, *, kind: str = "task", cores: int = 1, expected_s: float = 30.0,
@@ -46,7 +49,7 @@ def _job(jid: str, specs: list[dict[str, Any]], states: dict[str, str] | None = 
     states = states or {}
     return {"id": jid, "state": "running" if running else "queued", "prio": "medium", "who": "alice",
             "team": "default", "created_at": 900.0,
-            "manifest": {"workspace": WS, "shards": specs},
+            "manifest": {"workspace": WS, "source": COMMIT, "shards": specs},
             "shards": [{"shard_id": s["id"], "state": states.get(s["id"], "ready"), "ready_at": 900.0}
                        for s in specs]}
 
@@ -62,8 +65,7 @@ def _view(name: str, cores: float, running: list[RunningShardView] | None = None
     local = name == LOCAL_WORKER_NAME
     running = running or []
     args: dict[str, Any] = dict(
-        name=name, accepts=frozenset({"build", "task"}) if local else frozenset({"task"}),
-        allow_exclusive=local, is_local=local, host_trees=not local, cpu_budget=cores,
+        name=name, allow_exclusive=local, is_local=local, checkouts=not local, cpu_budget=cores,
         cpu_used=sum(r.counted_cores for r in running), avail_room_gib=60.0, running=running, max_starts=0)
     args.update(kw)
     return WorkerView(**args)
@@ -134,7 +136,7 @@ def _memory_candidate(
     return CandidateShard(
         job_id="candidate", shard_id=cid, who="alice", team="default", prio="medium", spec=spec,
         ready_at=NOW, bound_gib=bound, need_cores=0.0, expected_s=30.0, typical_gib=typical,
-        mean_gib=mean, in_tree=False, est=est,
+        mean_gib=mean, est=est,
     )
 
 
@@ -186,7 +188,7 @@ def _linear_memory_s(
 ) -> float:
     """The original linear admission walk, independently retaining the first accepting end."""
     work = sorted(work, key=lambda end: end.at_s)
-    part = scheduler.candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees)
+    part = scheduler.candidate_mapped(c, worker=w.name, is_local=w.is_local)
     write_scope = c.write_scope(LOCAL_HOST if w.is_local else str(w.name))
     room, i, t = w.avail_room_gib, 0, 0.0
     while True:
@@ -537,8 +539,24 @@ class TestBinding(unittest.TestCase):
                          _spec("U", after=["W"]), _spec("V", after=["U"]), _spec("T", after=["B"])])
         self.assertEqual(home_reasons(job), {"O": "build-outside", "P": "build-outside", "W": "writes",
                                              "U": "writes", "V": "writes"})
-        # Without builds a task runs in the shared workspace on any host: its writes land there.
-        self.assertEqual(home_reasons(_job("k", [_spec("W", writes=[f"{WS}/out"])])), {})
+        # Without builds too: no host runs a shard in the shared workspace, so a writer whose
+        # writes do not come back as a result runs where they land.
+        self.assertEqual(home_reasons(_job("k", [_spec("W", writes=[f"{WS}/out"])])), {"W": "writes"})
+
+
+class TestEveryJobACommit(unittest.TestCase):
+    def test_a_job_without_a_commit_runs_only_on_the_dispatchers_host(self) -> None:
+        # The dispatcher host is full for 50 minutes, mac2 empty: a job with a commit goes there.
+        def workers() -> list[WorkerView]:
+            return [_view(LOCAL_WORKER_NAME, 4.0, _running(LOCAL_WORKER_NAME, 4, ends_in_s=3000.0)), _view("mac2", 8.0)]
+        self.assertEqual(_started_on(_plan([_job("j", [_spec("T1")])], workers())), {"mac2": 1})
+        # Without one a worker has no checkout to run it in: it waits for the dispatcher's host.
+        job = _job("j", [_spec("T1")])
+        del job["manifest"]["source"]
+        res = _plan([job], workers())
+        self.assertEqual(_started_on(res), {})
+        self.assertEqual(res.placed[("j", "T1")]["host"], LOCAL_HOST)
+        self.assertEqual(res.host_waits["hosts"]["mac2"]["why"], {"no-commit": [1, 1.0]})
 
 
 class TestTie(unittest.TestCase):

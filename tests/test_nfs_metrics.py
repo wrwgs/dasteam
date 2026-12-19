@@ -23,6 +23,7 @@ from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from dasteam.tui.top import Style, _format_workers_line
+from test_git_source import worker_config
 
 
 def _nfs_mount(device: str, mount: str, fstype: str, ops: dict[str, tuple[int, ...]]) -> str:
@@ -206,8 +207,8 @@ class TestNfsLogging(unittest.TestCase):
             cfg.queues["default"] = QueueConfig(mem_reserve_gib=0.0, mem_kill_gib=0.0)
             store = LocalStore(cfg)
             disp = Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
-            worker = QueueWorker(store, cfg, name="nfsbox", queue_name="default", containment=PosixPgidBackend(),
-                                 work_home=root / "w")
+            worker = QueueWorker(store, worker_config(cfg), name="nfsbox", queue_name="default", containment=PosixPgidBackend(),
+                                 work_home=root / "w", checkouts_dir=root / "w" / "checkouts")
             local = {"/mnt/l": {"ops_s": 3.0, "meta": {"ops_s": 3.0, "rtt_ms": 0.5, "exec_ms": 0.6}}}
             worker.nfs_sampler = _FakeNfs(EXPECTED)  # type: ignore[assignment]
             disp.nfs_sampler = _FakeNfs(local)  # type: ignore[assignment]

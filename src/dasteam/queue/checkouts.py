@@ -1,8 +1,7 @@
 """A worker's checkout pools: the trees a job with a commit (`source`) runs in on a remote host.
 
-With the git server its machine's config names (`[machine] remote`) and `--host-trees DIR`, a
-worker runs every shard of a job that names a commit, where it would otherwise run in a host tree
-(`mirror`, Writable trees), in a checkout of that commit instead. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
+A worker runs every shard in a checkout of its job's commit, fetched from the git server its
+machine's config names (`[machine] remote`), under `--checkouts DIR`. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
 (`<project>.git`), fetched from `<remote>/<project>.git`, and a pool of worktrees of that mirror
 (`<project>/<id>/`). The table `DIR/.checkouts.json` is written under a file lock, by the runner
 that prepares a checkout and by the worker that releases one; per checkout a second lock
@@ -58,12 +57,12 @@ def _valid_name(value: object, n: int) -> bool:
 
 
 class CheckoutPool:
-    """The checkouts under `host_trees/.checkouts` (module docstring)."""
+    """The checkouts under `root/.checkouts` (module docstring)."""
 
-    def __init__(self, host_trees: str | Path, url: str, limit: int) -> None:
-        self.host_trees = Path(host_trees)
-        self.dir = self.host_trees / DIR
-        self.table = self.host_trees / TABLE
+    def __init__(self, root: str | Path, url: str, limit: int) -> None:
+        self.root = Path(root)
+        self.dir = self.root / DIR
+        self.table = self.root / TABLE
         self.url = url.rstrip("/")
         self.limit = max(0, int(limit))
 
@@ -72,7 +71,7 @@ class CheckoutPool:
     def _locked(self) -> Iterator[list[dict[str, Any]]]:
         """The table's rows under its lock; written back when changed."""
         self.dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.host_trees / f"{TABLE}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        fd = os.open(self.root / f"{TABLE}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
@@ -93,12 +92,16 @@ class CheckoutPool:
 
     # -- the mirror of a project -------------------------------------------------------------
     def mirror(self, project: str) -> Path:
-        """The local bare mirror of `project`, created on first use."""
+        """The local bare mirror of `project`, created on first use, under the project's fetch
+        lock: the first shards of jobs of a project on a host start at once, and two `git init`
+        of one directory fail each other."""
         if not _valid_name(project, 64):
             raise CheckoutError(f"invalid project name {project!r}")
         path = self.dir / f"{project}.git"
         if not (path / "HEAD").is_file():
-            git("init", "--quiet", "--bare", str(path))
+            with self._fetch_locked(project):
+                if not (path / "HEAD").is_file():
+                    git("init", "--quiet", "--bare", str(path))
         return path
 
     def fetch(self, project: str, commit: str) -> Path:
@@ -272,7 +275,7 @@ class CheckoutPool:
                 gone.append(row)
         for row in gone:
             try:
-                os.rename(row["path"], self.host_trees / f".trash-co-{row['id']}-{os.urandom(4).hex()}")
+                os.rename(row["path"], self.root / f".trash-co-{row['id']}-{os.urandom(4).hex()}")
             except FileNotFoundError:
                 pass
             (self.dir / f"{row['id']}.lock").unlink(missing_ok=True)

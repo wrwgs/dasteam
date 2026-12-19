@@ -75,17 +75,17 @@ class TestMachineDetails(unittest.TestCase):
     def test_local_and_remote_machine_details(self) -> None:
         self.job("j-split", [None, None, "moderato"])
         self.heartbeat("moderato", 2.0, host="mod.example", cores_effective=16.0, swap_out_mib_s=1.25, throttled_cores=0.75,
-                       queue_priv_gib=1.5, mem_headroom_gib=17.0, accepts=["task"], containment="podman",
+                       queue_priv_gib=1.5, mem_headroom_gib=17.0, containment="podman",
                        capabilities={"probes": {"lean": "x", "cargo": "y"}, "has": ["lean"], "absent": {"cargo": "not found"}},
                        units={"u1": {"job_id": "j-split", "shard_id": "s2", "alive": True, "mem_gib": 1.5}})
-        self.heartbeat("gone", 600.0, host="gone.example", cores_effective=4.0, accepts=["build"], containment="none",
+        self.heartbeat("gone", 600.0, host="gone.example", cores_effective=4.0, containment="none",
                        capabilities={"probes": {}, "has": ["lean"], "absent": {}}, mem_avail_gib=9.0, backpressure="swap_out",
                        queue_priv_gib=7.0, mem_headroom_gib=2.0,
                        units={"u2": {"job_id": "j-split", "shard_id": "s9", "alive": True, "mem_gib": 7.0}})
         self.heartbeat("ancient", OFFLINE_SHOWN_S + 60.0, host="old.example")
         self.heartbeat("fresh", 0.0, host="new.example")  # its dispatcher has not counted it yet
         t = self.tick(moderato={"running": 1, "cpu_meas": 1.5, "cpu_used": 1.0, "cpu_budget": 12.0, "mem_avail_gib": 20.0,
-                                "avail_room_gib": 18.0, "accepts": ["task"], "containment": "podman", "backpressure": None,
+                                "avail_room_gib": 18.0, "containment": "podman", "backpressure": None,
                                 "exclusive": True, "draining": False, "capabilities": ["lean"]})
         workers = collect(self.store, self.cfg, _sampler())["queue"]["workers"]
         self.assertEqual([(w["name"], w["local"], w["online"]) for w in workers],
@@ -108,8 +108,7 @@ class TestMachineDetails(unittest.TestCase):
         self.assertAlmostEqual(moderato["seen_t"], time.time() - 2.0, delta=5.0)
         self.assertEqual(moderato["jobs"], [{"id": "j-split", "label": "label-j-split", "shards": 1, "cores": 1.5, "mem_gib": 1.5}])
         # Offline: when it was last heard from and what does not change between heartbeats; no live values.
-        self.assertEqual(gone, {"name": "gone", "queue": "default", "local": False, "host": "gone.example", "accepts": ["build"],
-                                "containment": "none", "cores_effective": 4.0, "capabilities": ["lean"], "online": False,
+        self.assertEqual(gone, {"name": "gone", "queue": "default", "local": False, "host": "gone.example", "containment": "none", "cores_effective": 4.0, "capabilities": ["lean"], "online": False,
                                 "seen_t": gone["seen_t"]})
         self.assertAlmostEqual(gone["seen_t"], time.time() - 600.0, delta=5.0)
 
@@ -203,7 +202,7 @@ class TestMachineCardPage(unittest.TestCase):
             {"name": "lento", "queue": "default", "local": False, "online": True, "seen_t": None, "running": 0, "cpu_budget": 4.0,
              "capabilities": None, "jobs": [], "queue_priv_gib": 1.5, "mem_headroom_gib": 10.0},
             {"name": "gone", "queue": "default", "local": False, "online": False, "seen_t": t - 600, "host": "gone.example",
-             "accepts": ["build"], "containment": "none", "capabilities": []},
+             "containment": "none", "capabilities": []},
         ]
         script = r"""
 const assert = require("node:assert/strict");
@@ -289,7 +288,7 @@ setTimeout(() => {
   // Offline: says so with its last heartbeat; no live values.
   gone.fire("click");
   assert.deepEqual(rows(), { "Machine": "remote worker on gone.example", "Last heartbeat": "10m ago", "Containment": "none",
-                             "Accepts": "build", "Capabilities": "none" });
+                             "Capabilities": "none" });
   assert.ok(box.textContent.startsWith("@gone offline"), box.textContent);
   // The narrow layout (touch): a tap opens the same card.
   const wide = (gone.fire("click"), presto.fire("click"), box.textContent);
