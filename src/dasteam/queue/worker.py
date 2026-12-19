@@ -485,6 +485,10 @@ class QueueWorker:
             "timeout_s": spec.get("timeout_s"),
             "tree_prepare_timeout_s": spec.get("tree_prepare_timeout_s", 600.0),
             "tree_max_files": spec.get("tree_max_files", 60000),
+            # Archive transfer (`archive`): the directories whose source identity the runner
+            # records, and a pack or fetch row's action and archive directory (paths already
+            # mapped to the host tree by `rewrite_run_spec`).
+            **{k: spec[k] for k in ("source_dirs", "source_root", "archive", "archive_dir") if k in spec},
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
             "cap_gib": cap_gib,
             "shared_io": shared_io,

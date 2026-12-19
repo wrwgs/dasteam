@@ -118,6 +118,7 @@ from typing import Any, Iterator
 from ..platform import fstype
 from ..platform.metrics import boot_id
 from ..util import atomic_write_text
+from . import gittree
 
 ROOT_ENV = "DASTEAM_MIRROR_ROOT"
 JOB_ENV = "QUEUE_ID"
@@ -760,12 +761,16 @@ def tree_record(dest: str | Path) -> dict[str, Any] | None:
 
 
 def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, job: str | None = None,
-                max_files: int | None = None, generation: bool = False) -> dict[str, Any]:
+                max_files: int | None = None, generation: bool = False,
+                source_dirs: list[str] | None = None) -> dict[str, Any]:
     """The writable tree `dest` of `workspace`: synced from the store under `root` by the first
     caller, reused by later ones (module docstring, Writable trees). Returns its record with
     `reused`: whether it existed. `generation`: `dest` is a persistent generation leased to `job`
     (`generations`): the first caller of the job refreshes it in place (`refresh_tree`, its files
-    recorded in `<dest>.files.json`) and a failed refresh is recorded as `failed`."""
+    recorded in `<dest>.files.json`) and a failed refresh is recorded as `failed`. `source_dirs`
+    (directories relative to `workspace`): the sync also records their source identity
+    (`gittree.identity`, as the workspace is) as `source_ident` when it is the same before and
+    after the sync, else the reason as `source_ident_reason` (archive transfer)."""
     dest_p = Path(os.path.abspath(dest))
     dest_p.parent.mkdir(parents=True, exist_ok=True)
     src = os.path.realpath(workspace)
@@ -789,6 +794,7 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
         if not generation and os.path.lexists(dest_p):
             _remove_tree(dest_p)  # an interrupted sync, or the tree of another source
         before, before_reason = _clean_git_tree(src)
+        ident_before = gittree.identity(src, source_dirs) if source_dirs is not None else None
         metrics: dict[str, int] = {}
         if generation:
             files_p = dest_p.parent / f"{dest_p.name}.files.json"
@@ -812,6 +818,12 @@ def ensure_tree(root: str | Path, workspace: str | Path, dest: str | Path, *, jo
             rec["source_tree"] = before
         else:
             rec["source_tree_reason"] = before_reason or after_reason or "Git tree changed during sync"
+        if ident_before is not None:
+            ident_after = gittree.identity(src, source_dirs or [])
+            if ident_before[0] is not None and ident_before == ident_after:
+                rec["source_ident"] = ident_before[0]
+            else:
+                rec["source_ident_reason"] = ident_before[1] or ident_after[1] or "sources changed during sync"
         atomic_write_text(marker, json.dumps(rec))
         return {**rec, "reused": False}
     finally:

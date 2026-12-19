@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import selectors
 import signal
@@ -46,6 +47,7 @@ from ..platform.metrics import (
 from ..store.client import RemoteStore
 from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
+from . import archive
 from .graph import QueueGraph
 from .scheduler import (
     MEMORY_KILL_EXIT,
@@ -64,8 +66,10 @@ from .scheduler import (
     effective_prio,
     LOCAL_HOST,
     extract_error_lines,
+    build_dirs,
     instance_host,
     instance_id,
+    pack_id,
     job_terminal_state,
     memory_short,
     reclaim_admission_backpressure,
@@ -278,6 +282,9 @@ class Dispatcher:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None
         self._live_units: dict[tuple[str, str], dict[str, Any]] = {}
+        # The source identity a build run reported with its receipt, until its row is written.
+        self._run_sources: dict[tuple[str, str], dict[str, str] | None] = {}
+        self._archive_evicted_at = 0.0
         # Each running shard's estimate as made at its start, with its attempt: what the scheduler
         # plans it with for as long as it runs (the start event's `est`).
         self._start_est: dict[tuple[str, str], tuple[int, PlanEstimate]] = {}
@@ -975,6 +982,7 @@ class Dispatcher:
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
             "tree_max_files": self.qcfg.tree_max_files,
+            **self._archive_fields(job, cand.spec),
             "reap_grace_s": self.qcfg.reap_grace_s,
             "who": job["who"],
             "env": shard_env,
@@ -1104,6 +1112,7 @@ class Dispatcher:
             "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
             "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
             "tree_max_files": self.qcfg.tree_max_files,
+            **self._archive_fields(job, cand.spec),
             "reap_grace_s": self.qcfg.reap_grace_s,
             "cap_gib": cap_gib,
             "who": job["who"],
@@ -1441,11 +1450,14 @@ class Dispatcher:
         return [{"build_id": r["build_id"], "host": host, "state": None} for r in lost]
 
     def _ask_builds(self, jobs_by_id: dict[str, dict[str, Any]], asked: list[tuple[str, str, str]],
-                    now: float) -> None:
+                    now: float, fetch: dict[tuple[str, str, str], str] | None = None) -> None:
         """Run each build a placement needs on a host that has not got its outputs (the plan's
         `host_builds`) there: its instance row `B@H` is made ready (added, or, after an earlier run
         whose outputs are gone, ready again), to start like any shard on that host, and its
-        `build_hosts` row is `pending` until it starts."""
+        `build_hosts` row is `pending` until it starts. One the plan fetches (`fetch`: from the
+        archive another host packs) is made `via` `fetch:<host>` and waits (`pending`) for that
+        host's pack row `B#pack@S`, which is made ready once per (job, build, source host)."""
+        fetch = fetch or {}
         by_job: dict[str, list[tuple[str, str]]] = {}
         for job_id, build, host in asked:
             by_job.setdefault(job_id, []).append((build, host))
@@ -1457,6 +1469,21 @@ class Dispatcher:
             builds: list[dict[str, Any]] = []
             for build, host in wanted:
                 iid = instance_id(build, host)
+                src = fetch.get((job_id, build, host))
+                if src is not None:
+                    pid = pack_id(build, src)
+                    prow = rows.get(pid)
+                    if prow is None or prow["state"] in ("cancelled", "skipped"):
+                        if prow is None:
+                            instances.append({"shard_id": pid, "instance_of": build})
+                            prow = rows[pid] = {"shard_id": pid, "instance_of": build, "attempts": 0}
+                            job["shards"].append(prow)
+                        prow.update(state="ready", ready_at=now)
+                        shards.append({"shard_id": pid, "state": "ready", "ready_at": now, "ended_at": None,
+                                       "exit_code": None, "blocked_why": None, "attempt_host": None,
+                                       "attempt_token": None, "attempt_pid": None, "attempt_pgid": None})
+                        self.events.event("archive_pack", now, job=job_id, who=job["who"], build=build,
+                                          host=self._host_label(src), shard=pid)
                 row = rows.get(iid)
                 if row is None:
                     instances.append({"shard_id": iid, "instance_of": build})
@@ -1468,15 +1495,18 @@ class Dispatcher:
                     if got is not None:
                         builds.append(got)
                     continue
-                row.update(state="ready", ready_at=now)
-                shards.append({"shard_id": iid, "state": "ready", "ready_at": now, "ended_at": None,
+                # A fetch waits for its pack (its `after`, `advance_dag`); a build is ready.
+                got = self._build_row(job, iid, "pending", host, now, via=None if src is None else f"fetch:{src}")
+                st = "ready" if src is None else "pending"
+                row.update(state=st, ready_at=now if src is None else None)
+                shards.append({"shard_id": iid, "state": st, "ready_at": row["ready_at"], "ended_at": None,
                                "exit_code": None, "blocked_why": None, "attempt_host": None,
                                "attempt_token": None, "attempt_pid": None, "attempt_pgid": None})
-                got = self._build_row(job, iid, "pending", host, now)
                 if got is not None:
                     builds.append(got)
                 self.events.event("host_build", now, job=job_id, who=job["who"], build=build,
-                                  host=self._host_label(host), shard=iid)
+                                  host=self._host_label(host), shard=iid,
+                                  **({"via": f"fetch:{self._host_label(src)}"} if src is not None else {}))
             if shards or builds:
                 self.store.update_job_state(job_id=job_id, instances=instances, shards=shards, build_hosts=builds)
 
@@ -1519,10 +1549,11 @@ class Dispatcher:
         return updates
 
     def _build_row(self, job: dict[str, Any], sid: str, state: str | None, host: str, now: float,
-                   tree: str | None = None) -> dict[str, Any] | None:
+                   tree: str | None = None, *, via: str | None | bool = False,
+                   source: dict[str, str] | None | bool = False) -> dict[str, Any] | None:
         """The `build_hosts` row of the build run `sid` (a build, or an instance `B@H`) of `job` in
         `state` on `host` (`state` None: deleted), kept in `job["build_hosts"]` too; None when `sid`
-        runs no build."""
+        runs no build. `via` and `source` (archive transfer): given, written; else kept."""
         spec = shard_specs(job).get(sid)
         if spec is None or spec.get("kind") != "build":
             return None
@@ -1533,10 +1564,95 @@ class Dispatcher:
             old = next((r for r in job.get("build_hosts") or [] if (r["build_id"], r["host"]) == (build, host)), {})
             row.update(run=sid, tree=tree if tree is not None else old.get("tree"),
                        started_at=now if state == "running" else old.get("started_at"),
-                       ended_at=now if state in ("done", "failed") else None)
+                       ended_at=now if state in ("done", "failed") else None,
+                       via=old.get("via") if via is False else via,
+                       source=old.get("source") if source is False else source)
             rows.append(row)
         job["build_hosts"] = rows
         return row
+
+    def _archive_dir(self) -> Path | None:
+        """Where build outputs travel between hosts as archives (`archive`): `<remote_dir>/archives`
+        when archive transfer is on and the queue has a shared directory, else None."""
+        if not self.qcfg.archive_transfer or not self.qcfg.remote_dir:
+            return None
+        return Path(self.qcfg.remote_dir).expanduser() / "archives"
+
+    def _archive_fields(self, job: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
+        """What a run of a job with builds carries for archive transfer: the directories its builds
+        read (the runner records their source identity: `source_dirs`, `source_root`), and for a
+        pack or fetch row its action and the archive directory. Nothing when transfer is off."""
+        adir = self._archive_dir()
+        shards = job["manifest"].get("shards") or []
+        if adir is None or no_build_job(shards):
+            return {}
+        specs = shard_specs(job)
+        ws = str(job["manifest"].get("workspace") or "")
+        dirs = sorted({d for b, sp in specs.items() if sp.get("kind") == "build" and not sp.get("instance_of")
+                       for d in build_dirs(specs, b, ws)})
+        out: dict[str, Any] = {"source_dirs": dirs, "source_root": ws}
+        if spec.get("archive"):
+            out.update(archive=spec["archive"], archive_dir=str(adir))
+        return out
+
+    def _fetch_from(self, jobs: list[dict[str, Any]], remaining: dict[tuple[str, str], float]):
+        """The plan's `fetch_from` (archive transfer): for a build whose outputs a host lacks, a
+        host that has them made from known sources, and when their archive is packed there (0
+        packed, a running pack's remaining time, `PACK_FIRST_S` asked and not started, None not
+        asked); a host whose pack failed is none. None when transfer is off."""
+        if self._archive_dir() is None:
+            return None
+        by_id = {j["id"]: j for j in jobs}
+
+        def fetch_from(job_id: str, build: str, host: str) -> tuple[str, float | None] | None:
+            job = by_id.get(job_id)
+            if job is None:
+                return None
+            rows = {s["shard_id"]: s for s in job["shards"]}
+            best: tuple[float, str, float | None] | None = None
+            for r in job.get("build_hosts") or []:
+                if r["build_id"] != build or r["host"] == host or r["state"] != "done" or not r.get("source"):
+                    continue
+                pack = rows.get(pack_id(build, r["host"]))
+                if pack is None:
+                    packed_in: float | None = None
+                elif pack["state"] == "done":
+                    packed_in = 0.0
+                elif pack["state"] == "running":
+                    packed_in = remaining.get((job_id, pack["shard_id"]), archive.PACK_FIRST_S)
+                elif pack["state"] in ("pending", "ready"):
+                    packed_in = archive.PACK_FIRST_S
+                else:
+                    continue  # its pack failed: none from there
+                order = math.inf if packed_in is None else packed_in
+                if best is None or (order, r["host"]) < (best[0], best[1]):
+                    best = (order, r["host"], packed_in)
+            return None if best is None else (best[1], best[2])
+
+        return fetch_from
+
+    def _evict_archives(self, jobs: list[dict[str, Any]], now: float) -> None:
+        """Keep the archives under `archive_cache_gib`, least recently used out first, never one a
+        pack or fetch row of an active job has yet to use (once a minute)."""
+        adir = self._archive_dir()
+        if adir is None or now - self._archive_evicted_at < 60.0:
+            return
+        self._archive_evicted_at = now
+        in_use: set[str] = set()
+        for job in jobs:
+            specs = shard_specs(job)
+            for sh in job["shards"]:
+                sp = specs.get(sh["shard_id"]) or {}
+                if sp.get("archive") and sh["state"] not in TERMINAL_SHARD_STATES:
+                    cmd = list(sp.get("cmd") or [])
+                    in_use.add(str(cmd[cmd.index("--key") + 1]))
+        try:
+            gone = archive.evict(adir, int(self.qcfg.archive_cache_gib * 2**30), in_use)
+        except OSError as e:
+            self.events.event("archive_evict_failed", now, error=str(e)[:200])
+            return
+        if gone:
+            self.events.event("archives_evicted", now, keys=gone)
 
     def _host_label(self, host: str | None) -> str | None:
         """A placement's host as people read it: the dispatcher's host by its configured name."""
@@ -1997,6 +2113,8 @@ class Dispatcher:
                         final_sh_state = (
                             "cancelled" if (cancel_all or sid in cancel_shards) else ("done" if rc == 0 else "failed")
                         )
+                        if "source_ident" in rec and spec.get("kind") == "build":
+                            self._run_sources[(job["id"], sid)] = rec.get("source_ident")
                         self.events.event(
                             "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                             state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
@@ -2330,6 +2448,8 @@ class Dispatcher:
                     final_sh_state = (
                         "cancelled" if (cancel_all or sid in cancel_shards) else ("done" if rc == 0 else "failed")
                     )
+                    if "source_ident" in rec and spec.get("kind") == "build":
+                        self._run_sources[(job["id"], sid)] = rec.get("source_ident")
                     self.events.event(
                         "end", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                         state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
@@ -2581,6 +2701,26 @@ class Dispatcher:
             for u in shard_updates:
                 if "state" in u:
                     ended[u["shard_id"]] = u["state"]
+            spec_by_id = shard_specs(job)  # with the rows made this tick (instances, `via`)
+            for sid, state in list(ended.items()):
+                # A fetch that could not unpack (no archive, other sources, its pack failed or did
+                # not run) is built there instead: never a wait for outputs that will not come.
+                spec = spec_by_id.get(sid) or {}
+                if spec.get("archive") != "unpack" or state not in ("failed", "skipped"):
+                    continue
+                host = instance_host(sid)
+                if host != LOCAL_HOST and host not in online_workers:
+                    continue
+                sh = next(x for x in job["shards"] if x["shard_id"] == sid)
+                self.events.event("archive_miss", now, job=job["id"], who=job["who"], shard=sid,
+                                  host=self._host_label(host), exit=sh.get("exit_code"), state=state)
+                row = self._build_row(job, sid, "pending", host, now, via=None)
+                if row is not None:
+                    build_updates.append(row)
+                sh.update(state="ready", ready_at=now, ended_at=None)
+                shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": now, "ended_at": None})
+                ended[sid] = "ready"
+            spec_by_id = shard_specs(job)
             for sid, state in ended.items():
                 spec = spec_by_id.get(sid) or {}
                 if spec.get("kind") != "build" or state == "running":
@@ -2593,7 +2733,9 @@ class Dispatcher:
                     continue
                 lost_host = host != LOCAL_HOST and host not in online_workers
                 if state == "done" and not lost_host:
-                    row = self._build_row(job, sid, "done", host, now)
+                    # Its outputs' sources (archive transfer): what its run reported, else unknown.
+                    row = self._build_row(job, sid, "done", host, now,
+                                          source=self._run_sources.pop((job["id"], sid), None))
                 elif state == "failed" and not lost_host:
                     row = self._build_row(job, sid, "failed", host, now)
                 elif state in ("ready", "pending") and spec_by_id.get(sid, {}).get("instance_of") and not lost_host:
@@ -3110,6 +3252,7 @@ class Dispatcher:
             workers=worker_views,
             estimate=estimate,
             host_builds=host_builds,
+            fetch_from=self._fetch_from(plan_jobs, remaining),
         )
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
@@ -3198,8 +3341,9 @@ class Dispatcher:
                 self._hold_workload_shadow(key, attempt_n, machine, default.get("workload_model"))
                 accounts.aged_dispatches += 1
                 started_n += 1
-            self._ask_builds(jobs_by_id, plan_res.host_builds, now)
+            self._ask_builds(jobs_by_id, plan_res.host_builds, now, plan_res.fetch)
         self._fail_unbuildable(jobs_by_id, plan_res.build_failed, now)
+        self._evict_archives(plan_jobs, now)
         limit_acks = self._worker_limits_restored(worker_states, now)
         self._sync_worker_events(online_workers)
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)

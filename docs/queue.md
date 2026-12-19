@@ -284,13 +284,26 @@ A build's outputs are on the host that ran it, in the workspace there (the dispa
 - **An instance decides nothing about its job**: the job's state is its own shards'; once they have all ended, an instance not started is cancelled and a running one stopped, and the job ends when none runs. An instance that fails makes its host never ready for the shards that need that build; a shard for which every eligible host is never ready fails (`host-build-failed`), so that nothing waits for outputs that will not come.
 - **Lost outputs**: when a worker goes offline, its rows are dropped (`build_outputs_lost`); its running shards are handled by the lost-shard rule (an idempotent shard runs again, placed afresh; any other fails with 137), and a shard placed afterwards asks for the builds it needs where it goes. The same holds for the outputs of a worker whose tree a shard could not use (above).
 - **Read back at a restart**: the rows are in the store, so a restarted dispatcher sees the builds asked for, running or done on each host, and asks for none twice.
-- Build outputs travel between hosts only by building them there again; a build that is not inside the workspace never runs on a worker.
+- Build outputs travel between hosts by building them there again, or, with archive transfer on, as the archive of the host that built them ([below](#archive-transfer)); a build that is not inside the workspace never runs on a worker.
 
 Why per host: a job's builds held a whole job on one host, so its shards waited for that host's cores while the other host was free (the 737 one-core shards of 2026-12-18 00:46 PST). With outputs kept per host, a shard goes where it finishes first, paying for a build there when that is still sooner.
 
 Why: on 2026-12-18 moderato sat idle for 51 core-h of 6.2 h with work queued, 46 of them while that work was bound to allegro by a whole-job binding (737 one-core shards at 00:46 PST with 15 free cores on moderato); and the previous predicted wait was off by 228 s at p90. A shard placed by the work queued ahead of it on each host fills the free host; the drain term is the simple, all-jobs measure of that queue.
 
 The plan records its choice: the `start` event of a shard placed on its own carries `placed` (`host`, its predicted `start_s` and `run_s` there, `ready_s` when its builds were not there, and `finish_s` per eligible host); a build asked for on a host is the `host_build` event (`job`, `build`, `host`, `shard`: the instance). Jobs bound to a host before build outputs were kept per host (`jobs.host`, shown as `@host`) are placed per shard like any other. For a job queued or running at the upgrade (schema 43), the migration writes a `done` row for each build shard that is `done` and whose row records where it ran (`attempt_host`) and its tree, on that host (`run_host`), and for no other build: a shard placed where such a build ran asks for nothing, while a build without that record, or not done, runs again where a shard needs its outputs. A job that has ended gets no rows.
+
+### Archive transfer
+
+Off by default (`[queues.<q>] archive_transfer = true` and a `remote_dir` turn it on). A host that lacks a build's outputs may get them as one archive of the host that built them, instead of building them, when its sources are the same; the plan takes whichever is done sooner.
+
+- **Same sources.** A tree's source identity is the Git tree of each directory a build reads (its `cwd` and those of the builds before it) as the tree is, tracked changes, untracked files and deletions included, ignored files not: written through a temporary index and object directory, so the checkout's index, `HEAD` and objects are never touched. The runner records it for every run of a job with builds, from the live workspace at home and, on a worker, at the sync of its copy (before and after; a copy's sources are read-only, so it holds for the copy's life). A build's `build_hosts` row keeps the identity it ran with (`source`); a dirty workspace ships, a tree differing in one source file does not.
+- **Pack on ask.** When a placement fetches a build's outputs to a host, the building host packs them once per (job, build, source host): the row `B#pack@S`, a unit of the job on S, admitted like any shard (one core, in S's drain, the build's outputs as its writes, so no build writing them runs beside it). It refuses (exit 65) when the tree's identity changed since the build (a workspace edited since), and packs nothing.
+- **One file per archive** on the shared directory: `<remote_dir>/archives/<key>.tar`, written under a temporary name and renamed, then its record `<key>.json` (size, identity, when, which host); an archive without its record is not there. The key hashes the identity of the build's directories, its command, `cwd`, outputs and environment relative to the workspace: it names no job and no host. Plain tar: the dispatcher's host has no `zstd`, and the standard library none before Python 3.14.
+- **Fetch.** The instance `B@H` of a fetched build has `via` `fetch:S` on its row: it waits for the pack (`after`), then unpacks into H's tree when H's identity equals the archive's in every directory the build reads, replacing files rather than writing through hard links. No archive, other sources or an unknown identity: it exits 65 and is built there instead (`archive_miss` event); so is one whose pack failed or did not run. A fetched row records the identity of its tree, so it may ship to a third host.
+- **Choice.** Ready by fetch = the builds before it there, then the later of them and the pack (0 packed, a running pack's remaining time, else 60 s), plus 30 s for the fetch; ready by build as above. The first estimates are the 2026-12-18 measurements (pack 57 s, copy 5 s, unpack 15 s for 9.5 GiB); a source whose pack failed is none.
+- **Cache.** The dispatcher keeps the archives under `archive_cache_gib` (20), least recently used out first (an unpack touches the record), never one a pack or fetch of an active job has yet to use; an evicted key is packed or built again, never assumed present.
+
+Why: a build of 11 min (p90) on the second host kept shards home that would finish sooner there; its outputs came in 77 s as one archive on 12-18. One archive file is one sequential stream over the mount, not the many small operations of a tree on NFS.
 
 ## Admission control
 
@@ -418,6 +431,7 @@ The `worker_received_at` and `worker_launch_at` keys are present only for a run 
 | `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
 | `services` | `[]` | Shared services (names, or `[queues.<q>.services.<name>]` tables) |
 | `remote_dir` | none | Shared directory for remote shard logs and `$QUEUE_OUT` |
+| `archive_transfer`, `archive_cache_gib` | false, 20 | [Archive transfer](#archive-transfer) of build outputs over `remote_dir`; its cache cap |
 | `delivered_window_s`, `log_archive_gib` | 300, 2 | Delivered-work window; log archive size |
 | `predictor`, `predictor_shadow`, `train_*` | | [prediction.md](prediction.md#settings) |
 

@@ -51,6 +51,10 @@ from . import gittree
 IDENT_ENV = "QUEUE_SOURCE_IDENT"
 # A pack or unpack that refused: the outputs are built there instead (the dispatcher's fallback).
 ARCHIVE_MISS_EXIT = 65
+# The first estimates of a pack and of a fetch of 9.5 GiB of outputs, before their own history
+# (measured 2026-12-18: pack 57 s, copy 5 s and unpack 15 s).
+PACK_FIRST_S = 60.0
+FETCH_FIRST_S = 30.0
 # The queue's variables of one attempt: not part of what a build reads.
 _ATTEMPT_ENV = frozenset({"QUEUE_ID", "QUEUE_TOKEN", "QUEUE_SHARD", "QUEUE_ATTEMPT", "QUEUE_OUT", "QUEUE_WHO",
                           IDENT_ENV})

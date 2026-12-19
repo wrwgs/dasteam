@@ -41,7 +41,9 @@ from __future__ import annotations
 
 import functools
 import copy
+import json
 import math
+import os
 import re
 import statistics
 from collections import deque
@@ -50,6 +52,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import QueueConfig
+from .archive import FETCH_FIRST_S, PACK_FIRST_S, build_key
 from .capabilities import needs_reason
 from .checkout import charge_key
 from .manifest import no_build_job, paths_inside, write_sets_overlap
@@ -999,6 +1002,53 @@ def instance_host(shard_id: str) -> str:
     return shard_id.rsplit("@", 1)[1]
 
 
+# An instance row that packs build `B`'s outputs on host `H` as an archive: `B#pack@H` (`#` is in
+# no shard id; `instance_host` reads it like any instance's).
+PACK_MARK = "#pack@"
+
+
+def pack_id(build: str, host: str) -> str:
+    """The row that packs build `build`'s outputs on `host` (docs/queue.md, "Archive transfer")."""
+    return f"{build}{PACK_MARK}{host}"
+
+
+def fetch_source(via: str | None) -> str | None:
+    """The host a `build_hosts` row's outputs are fetched from (`via` `fetch:<host>`), or None
+    when they are built there."""
+    return via[len("fetch:"):] if via and via.startswith("fetch:") else None
+
+
+def build_dirs(specs: dict[str, dict[str, Any]], build: str, workspace: str) -> list[str]:
+    """The directories build `build` reads, relative to `workspace`: its working directory and
+    those of the builds before it (its job's own declaration of what it reads)."""
+    ws = os.path.normpath(workspace)
+    out = {os.path.relpath(os.path.normpath(str(specs[b].get("cwd") or ws)), ws)
+           for b in {build, *builds_before(specs, build)} if b in specs}
+    return sorted(out)
+
+
+def archive_key(specs: dict[str, dict[str, Any]], build: str, workspace: str,
+                source: dict[str, str]) -> str:
+    """The archive key of build `build` made from sources of identity `source` (`archive.build_key`)."""
+    sp = specs[build]
+    return build_key(source, build_dirs(specs, build, workspace), sp.get("cmd"), str(sp.get("cwd") or workspace),
+                     sp.get("writes") or [], {str(k): str(v) for k, v in (sp.get("env") or {}).items()}, workspace)
+
+
+def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, dirs: list[str], workspace: str,
+                  **more: Any) -> dict[str, Any]:
+    """The spec of a pack or fetch row of build `base` (`archive`): one core, its own command key
+    (its history is its own, not the build's), the build's outputs as its writes."""
+    cmd = ["dasteam-archive", action, "--key", key, "--root", workspace, "--dirs", ",".join(dirs)]
+    if action == "pack":
+        cmd += ["--built-from", json.dumps(more.pop("built_from"), sort_keys=True), "--",
+                *sorted(os.path.relpath(os.path.normpath(w), os.path.normpath(workspace)) for w in base.get("writes") or [])]
+    return {**base, "id": sid, "instance_of": base["id"], "archive": action, "cmd": cmd, "cores": 1,
+            "expected_s": PACK_FIRST_S if action == "pack" else FETCH_FIRST_S, "timeout_s": None, "long": None,
+            "key_exact": f"queue-archive:{action}", "key_family": f"queue-archive:{action}",
+            "profile": f"queue-archive/{action}", "workload": None, **more}
+
+
 def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
     """The builds shard `sid` comes after, directly or through other shards of any kind (`specs`:
     `shard_specs`): the outputs it needs."""
@@ -1018,10 +1068,26 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Each of the job's shards by id: the manifest's, and the spec of each instance row `B@H`
     (`instance_of` `B`): build `B`'s, run on host `H` after the same builds (`after`)."""
     specs = {s["id"]: s for s in job["manifest"]["shards"]}
+    ws = str(job["manifest"].get("workspace") or "")
+    rows = {(r["build_id"], r["host"]): r for r in job.get("build_hosts") or []}
     for sh in job["shards"]:
         base = sh.get("instance_of")
-        if base and base in specs and specs[base].get("kind") == "build":
-            specs[sh["shard_id"]] = {**specs[base], "id": sh["shard_id"], "instance_of": base}
+        if not (base and base in specs and specs[base].get("kind") == "build"):
+            continue
+        sid, host = sh["shard_id"], instance_host(sh["shard_id"])
+        if PACK_MARK in sid:  # it packs the outputs the build made on its host
+            src = (rows.get((base, host)) or {}).get("source")
+            if src:
+                specs[sid] = _archive_spec(specs[base], sid, "pack", archive_key(specs, base, ws, src),
+                                           build_dirs(specs, base, ws), ws, kind="task", after=[], built_from=src)
+            continue
+        src_host = fetch_source((rows.get((base, host)) or {}).get("via"))
+        src = (rows.get((base, src_host)) or {}).get("source") if src_host else None
+        if src_host and src:  # it fetches them from the archive `src_host` packs
+            specs[sid] = _archive_spec(specs[base], sid, "unpack", archive_key(specs, base, ws, src),
+                                       build_dirs(specs, base, ws), ws, after=[pack_id(base, src_host)])
+        else:
+            specs[sid] = {**specs[base], "id": sid, "instance_of": base}
     return specs
 
 
@@ -1082,7 +1148,8 @@ def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
             continue
         spec = spec_by_id[sid]
         deps = spec.get("after") or []
-        dep_states = [st_by_id[d]["state"] for d in deps]
+        # A dependency without a row (a pack row of an archive fetch never made) did not run.
+        dep_states = [st_by_id[d]["state"] if d in st_by_id else "skipped" for d in deps]
         if not all(s in TERMINAL_SHARD_STATES for s in dep_states):
             continue
         all_ok = all(s == "done" for s in dep_states)
@@ -2558,9 +2625,9 @@ def plan(
                 src = None
                 if got is None:
                     fetched = _fetch_s(c.job_id, b, w.host)
-                    if fetched is not None and max(before, fetched[1]) + cfg.archive_fetch_s < done_at[b]:
+                    if fetched is not None and max(before, fetched[1]) + FETCH_FIRST_S < done_at[b]:
                         src = fetched[0]
-                        done_at[b] = max(before, fetched[1]) + cfg.archive_fetch_s
+                        done_at[b] = max(before, fetched[1]) + FETCH_FIRST_S
                     missing[b] = (done_at[b], src)
         return max(done_at.values(), default=0.0), missing
 
@@ -2575,7 +2642,7 @@ def plan(
             return None
         src, packed_in = got
         if packed_in is None:
-            packed_in = packs_in_flight.get((job_id, b, src), cfg.archive_pack_s)
+            packed_in = packs_in_flight.get((job_id, b, src), PACK_FIRST_S)
         return src, max(0.0, float(packed_in))
 
     def _best(hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
@@ -2593,7 +2660,7 @@ def plan(
             res.fetch[(c.job_id, b, host)] = src
             pk = (c.job_id, b, src)
             if pk not in packs_in_flight and fetch_from is not None and fetch_from(c.job_id, b, host) == (src, None):
-                packs_in_flight[pk] = cfg.archive_pack_s
+                packs_in_flight[pk] = PACK_FIRST_S
                 res.packs.append(pk)
 
     unplaceable: set[tuple[str, str]] = set()
