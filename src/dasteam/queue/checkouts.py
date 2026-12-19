@@ -20,6 +20,10 @@ serialises its preparation.
   outputs: `.lake`, `target`) stay, so the next build is incremental. A new one is a
   `worktree add --detach`. Later shards of the job reuse the checkout once it is prepared; a
   shard sent without `sync` runs only in the checkout its job's shards ran in, at its commit.
+- Fetch: under the project's fetch lock; a failed fetch is run once more before the checkout
+  cannot be had (the server's gc may replace a pack a fetch over a network filesystem reads).
+- Collection: the worker's collection thread runs git's garbage collection of each mirror in the
+  foreground under the project's fetch lock (`gc`), so it never runs beside a fetch.
 - Release: when the job is no longer listed by the dispatcher and runs nothing here, its
   checkout goes back to `ready`; one whose preparation did not finish is evicted, as are the
   least recently used ready ones over `limit`. Eviction renames the tree to `DIR/.trash-co-*`,
@@ -36,11 +40,11 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlsplit
 
 from ..util import atomic_write_text
-from .gittree import GitError, git
+from .gittree import GitError, gc_auto, git
 
 DIR = ".checkouts"
 TABLE = ".checkouts.json"
@@ -114,21 +118,48 @@ class CheckoutPool:
         return path
 
     def fetch(self, project: str, commit: str) -> Path:
-        """Fetch `commit` of `project` into its mirror unless it is there; the mirror."""
+        """Fetch `commit` of `project` into its mirror unless it is there; the mirror. A failed
+        fetch is run once more before its error is raised: a fetch is idempotent, and one that
+        read the server over a network filesystem while the server's gc replaced a pack fails
+        once (`ESTALE`, a missing pack) and succeeds when run again."""
         if not _valid_name(commit, 64):
             raise CheckoutError(f"invalid commit {commit!r}")
         mirror = self.mirror(project)
-        fd = os.open(self.dir / f"{project}.fetch.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        with self._fetch_locked(project):
             try:
                 git("--git-dir", str(mirror), "cat-file", "-e", f"{commit}^{{commit}}")
             except GitError:
-                git("--git-dir", str(mirror), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
-                    f"{self.url}/{project}.git", commit)
+                fetch = ("--git-dir", str(mirror), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                         f"{self.url}/{project}.git", commit)
+                try:
+                    git(*fetch)
+                except GitError:
+                    git(*fetch)
+        return mirror
+
+    @contextmanager
+    def _fetch_locked(self, project: str) -> Iterator[None]:
+        """The lock that serializes the fetches into the mirror of `project` and its garbage
+        collection (`gc`)."""
+        self.dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.dir / f"{project}.fetch.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
         finally:
             os.close(fd)
-        return mirror
+
+    def gc(self, log: Callable[[str], None]) -> None:
+        """Git's automatic garbage collection (`gittree.gc_auto`) of each project's mirror, in the
+        foreground under the project's fetch lock, with one line to `log` per mirror: its elapsed
+        time and outcome. The checkouts are worktrees of the mirror and hold no objects of their
+        own; their `HEAD`s and indexes keep what they use."""
+        for mirror in sorted(self.dir.glob("*.git")):
+            project = mirror.name[:-len(".git")]
+            if not _valid_name(project, 64) or not (mirror / "HEAD").is_file():
+                continue
+            with self._fetch_locked(project):
+                log(gc_auto(mirror))
 
     def _differing(self, mirror: Path, a: str | None, b: str) -> int:
         """The number of files that differ between commits `a` and `b` (a checkout never prepared

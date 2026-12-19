@@ -467,9 +467,11 @@ class TestResultsEndToEnd(_ResultsCase):
         now = time.time()
         self.disp._source_sweep_at = 0.0
         self.disp._sweep_sources(now)
+        self.disp._source_sweep_thread.join(30.0)
         self.assertEqual(refs(), ["refs/queue/results/j7/W.1"])  # kept: it stays
         self.disp._source_sweep_at = 0.0
         self.disp._sweep_sources(now + results.RESULT_TTL_S + 1.0)
+        self.disp._source_sweep_thread.join(30.0)
         self.assertEqual(refs(), [])  # expired
 
     def test_control_4_an_undeclared_write_is_reported_and_not_applied(self) -> None:

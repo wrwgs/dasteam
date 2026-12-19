@@ -1246,21 +1246,31 @@ class QueueWorker:
         self._measure_thread.start()
 
     def _collect_host_volume(self, now: float) -> None:
-        """Every `mirror.GC_EVERY_S`, collect the mirror store in the background (the heartbeat
-        does not wait for it)."""
+        """Every `mirror.GC_EVERY_S`, collect the mirror store and run git's garbage collection of
+        the checkout pool's mirrors (`CheckoutPool.gc`), in the background (the heartbeat does not
+        wait for it)."""
         if self.host_trees is None or now - self._gc_at < mirror.GC_EVERY_S:
             return
         if self._gc_thread is not None and self._gc_thread.is_alive():
             return
         self._gc_at = now
         root = self.mirror_root
+        pool = self.checkouts
+
+        def _log(line: str) -> None:
+            print(f"queue worker {self.name}: {line}", file=sys.stderr, flush=True)
 
         def _collect() -> None:
             try:
                 if root:
                     mirror.MirrorStore(root).collect(wait=False)
             except Exception as e:
-                print(f"queue worker {self.name}: collection failed: {e}", file=sys.stderr, flush=True)
+                _log(f"collection failed: {e}")
+            try:
+                if pool is not None:
+                    pool.gc(_log)
+            except Exception as e:
+                _log(f"git gc of the checkout mirrors failed: {e}")
 
         self._gc_thread = threading.Thread(target=_collect, name=f"worker-gc-{self.name}", daemon=True)
         self._gc_thread.start()

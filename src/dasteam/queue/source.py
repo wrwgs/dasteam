@@ -18,6 +18,9 @@ last-used file beside the bare repository. The dispatcher's sweep (`sweep`) dele
 refs unused for `BASE_TTL_S`, except a base of an active job. Workers keep protocol v2 and can
 fetch any object the server still holds, even after its ref goes; snapshot-only objects are left
 to git's default expiry, while recent real history stays reachable and need not be pushed again.
+No queue git command runs git's automatic gc (`gittree.git`); after each sweep the dispatcher runs
+it in the foreground for every bare repository (`gc`), which packs and prunes by git's own
+thresholds and expiry.
 
 A job gets no commit, and is placed as a job of a queue without a git server (its shards run in
 host trees or the shared workspace, spread per shard), when its workspace is not in a Git checkout,
@@ -40,7 +43,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..util import UsageError, atomic_write_text
-from .gittree import GITLINK_REASON, GitError, git, toplevel, write_tree
+from .gittree import GITLINK_REASON, GitError, gc_auto, git, toplevel, write_tree
 
 INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
@@ -278,6 +281,21 @@ def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], no
                     pass
             out[bare.name] = len(gone)
     return out
+
+
+def gc(git_root: str | os.PathLike[str], log: Callable[[str], None]) -> None:
+    """Git's automatic garbage collection (`gittree.gc_auto`) of every bare repository under
+    `git_root`, in the foreground, with one line to `log` per repository: its elapsed time and
+    outcome. No lock is taken: git's own locking lets a gc run beside a push, a ref update and a
+    fetch (one gc at a time by `gc.pid`; repack writes the new pack before removing old ones; prune
+    removes only unreachable loose objects older than `gc.pruneExpire`), as its automatic gc ran
+    before the queue turned it off."""
+    root = Path(git_root)
+    if not root.is_dir():
+        return
+    for bare in sorted(root.glob("*.git")):
+        if (bare / "HEAD").is_file():
+            log(gc_auto(bare))
 
 
 def describe(source: Any) -> str | None:
