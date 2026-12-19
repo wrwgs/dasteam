@@ -68,6 +68,29 @@ class QueueGraph:
         self.recipes: dict[str, dict[str, Any]] = dict(raw.get("recipes") or {})
         # Checked for every shard submitted under this file (`queue submit`, `queue run`).
         self.submit_rules: list[SubmitRule] = parse_submit_rules(raw.get("submit"), str(self.path))
+        self.repositories: dict[str, str] = self._parse_repositories(raw.get("repositories"))
+
+    def _parse_repositories(self, raw: Any) -> dict[str, str]:
+        """`[repositories] <name> = { env = "<VAR>" }`: the job's second repositories, each named
+        by one of the project's variables (`project_env_names`), by name. At submit each becomes
+        a commit of its own (`source.snapshot`), checked out beside the workspace's on a worker."""
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise UsageError(f"{self.path}: [repositories] must be a table")
+        names = set(self.project_env_names())
+        out: dict[str, str] = {}
+        for name, entry in raw.items():
+            var = entry.get("env") if isinstance(entry, dict) else None
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", str(name)) or name in (".", ".."):
+                raise UsageError(f"{self.path}: [repositories] name {name!r} is no ref component")
+            if not isinstance(var, str) or set(entry) != {"env"}:
+                raise UsageError(f"{self.path}: [repositories] {name} must be {{ env = \"<VAR>\" }}")
+            if var not in names:
+                raise UsageError(f"{self.path}: [repositories] {name} names {var}, which [env] does not declare "
+                                 "(required or optional)")
+            out[str(name)] = var
+        return out
 
     @classmethod
     def load(cls, path: str | Path) -> QueueGraph:

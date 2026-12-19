@@ -406,6 +406,26 @@ def _change_prio(store: Any, queue_name: str, args: argparse.Namespace) -> int:
     return 0
 
 
+def _snapshot_repositories(store: Any, queue_name: str, qcfg: Any, remote: str, snap: source.Snapshot,
+                           named: dict[str, str], manifest: dict[str, Any],
+                           ) -> tuple[dict[str, source.Snapshot] | None, str | None]:
+    """The commits of the job's second repositories (`named`: name -> variable,
+    `source.snapshot_repositories`), each of the checkout its variable names in the job's shards;
+    None and the reason when the job has none: one cannot be taken, or the shards name two values
+    of one variable."""
+    values: dict[str, str] = {}
+    for name, var in named.items():
+        seen = {str(v) for sh in manifest["shards"] if (v := (sh.get("env") or {}).get(var))}
+        if len(seen) > 1:
+            return None, f"repository {name}: the shards name {len(seen)} values of {var}: " + ", ".join(sorted(seen))
+        if seen:
+            values[var] = seen.pop()
+    return source.snapshot_repositories(
+        snap, named, values, remote, ensure_project=lambda p: _queue_project(store, queue_name, p),
+        max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
+        max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
+
+
 def _rules_graph(args: argparse.Namespace, bg: QueueGraph | None, workspace: str) -> QueueGraph | None:
     """The queue.toml whose submit rules apply: --file, else the one found from the job's workspace."""
     if args.queue_file:
@@ -519,13 +539,24 @@ def _submit_manifest(
         rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
     snap = None
+    repos: dict[str, source.Snapshot] = {}
     if remote:  # the job's commit on the git server (`queue/source.py`), before the job exists
         snap, why = source.snapshot(manifest["workspace"], remote,
                                     ensure_project=lambda p: _queue_project(store, queue_name, p),
                                     max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
                                     max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
+        named = rules_graph.repositories if rules_graph is not None else {}
+        if snap is not None and named:  # the second repositories' commits (`[repositories]`)
+            got, why = _snapshot_repositories(store, queue_name, qcfg, remote, snap, named, manifest)
+            if got is None:
+                snap = None
+            else:
+                repos = got
         if snap is not None:
             manifest["source"] = snap.manifest_source()
+            if repos:
+                manifest["source"]["repositories"] = {
+                    n: {"env": named[n], **r.manifest_source()} for n, r in repos.items()}
             try:  # which writes come back as results (`results`)
                 results.classify_writes(manifest, snap.root)
             except source.GitError as e:
@@ -552,6 +583,10 @@ def _submit_manifest(
         why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming)
         if why is not None:
             notes.append(f"the job's commit stays under {snap.incoming}: {why}")
+        for name, r in sorted(repos.items()):
+            why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=r.incoming, repository=name)
+            if why is not None:
+                notes.append(f"the commit of repository {name} stays under {r.incoming}: {why}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:

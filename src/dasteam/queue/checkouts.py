@@ -13,6 +13,8 @@ serialises its preparation.
   `refs/dasteam/checkouts/<id>` ref in the mirror, so the next fetch can negotiate from what the
   host actually holds even when the server has swept its own refs. The number of checkouts leased
   at once is the number of jobs of the project the host runs at once; `limit` bounds ready ones.
+  A job with second repositories (`source.py`) holds one lease more per repository, of that
+  repository's project, keyed by the job and the repository's name, and released with the job's.
 - Prepare: a reused checkout is switched with `checkout --force --detach <commit>` and cleaned
   with `clean -ffd`: tracked writes and untracked files of the last job go, ignored files (build
   outputs: `.lake`, `target`) stay, so the next build is incremental. A new one is a
@@ -160,19 +162,22 @@ class CheckoutPool:
         return sum(1 for p in out.split(b"\0") if p)
 
     # -- lease, prepare, release -------------------------------------------------------------
-    def prepare(self, job: str, project: str, commit: str, *, sync: bool) -> tuple[Path, str]:
+    def prepare(self, job: str, project: str, commit: str, *, sync: bool, repository: str = "") -> tuple[Path, str]:
         """The checkout job `job` runs in, at `commit`, and how it was had: `reused` (prepared by
         an earlier shard of the job), `switched` (a ready checkout moved to the commit) or `added`
-        (module docstring). Raises `CheckoutError` or `GitError`."""
+        (module docstring). A job holds one checkout of its workspace's commit (`repository` "")
+        and one of each of its second repositories' (`repository` its name), each its own lease,
+        released with the job's. Raises `CheckoutError` or `GitError`."""
+        what = f"job {job}" if not repository else f"job {job}'s repository {repository}"
         if sync:
             mirror = self.fetch(project, commit)
         else:
             mirror = self.mirror(project)
         with self._locked() as rows:
-            row = next((r for r in rows if r.get("state") == "leased" and r.get("job") == job), None)
+            row = next((r for r in rows if _leased(r, job, repository)), None)
             if row is None:
                 if not sync:
-                    raise CheckoutError(f"job {job} holds no checkout on this host")
+                    raise CheckoutError(f"{what} holds no checkout on this host")
                 ready = [r for r in rows if r.get("state") == "ready" and r.get("project") == project]
                 ready.sort(key=lambda r: (self._differing(mirror, r.get("prepared"), commit),
                                           -float(r.get("last_used") or 0)))
@@ -184,10 +189,10 @@ class CheckoutPool:
                     rows.append(row)
                 # What the job's shards did to it (`results`): the results applied, the shards that
                 # ran in it and the undeclared writes reported, for this lease only.
-                row.update(state="leased", job=job, commit=commit, last_used=time.time(), applied=[], runs={},
-                           undeclared=[])
+                row.update(state="leased", job=job, repository=repository, commit=commit, last_used=time.time(),
+                           applied=[], runs={}, undeclared=[])
             elif row.get("commit") != commit:
-                raise CheckoutError(f"job {job} holds a checkout of {row.get('commit')}, not {commit}")
+                raise CheckoutError(f"{what} holds a checkout of {row.get('commit')}, not {commit}")
             path = Path(row["path"])
             cid = row["id"]
         fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
@@ -198,7 +203,7 @@ class CheckoutPool:
                 if cur.get("job") == job and cur.get("prepared") == commit and cur.get("ready_for") == job:
                     return path, "reused"
                 if not sync:
-                    raise CheckoutError(f"the checkout of job {job} was not prepared at {commit}")
+                    raise CheckoutError(f"the checkout of {what} was not prepared at {commit}")
                 fresh = not (path / ".git").exists()
                 cur["prepared"] = None  # an interruption from here on evicts it at release
             if fresh:
@@ -214,8 +219,8 @@ class CheckoutPool:
             git("--git-dir", str(mirror), "update-ref", f"{CHECKOUT_REFS}{cid}", commit)
             with self._locked() as rows:
                 cur = next((r for r in rows if r["id"] == cid), None)
-                if cur is None or cur.get("job") != job:
-                    raise CheckoutError(f"the checkout of job {job} was released while it was prepared")
+                if cur is None or not _leased(cur, job, repository):
+                    raise CheckoutError(f"the checkout of {what} was released while it was prepared")
                 cur.update(prepared=commit, ready_for=job)
             return path, how
         finally:
@@ -226,7 +231,7 @@ class CheckoutPool:
         """The id of the checkout job `job` holds here, under that checkout's lock: the lock its
         preparation holds, so that a result applied to it, or made of it, sees no other shard of
         the job change its index (`results`). Raises `CheckoutError`."""
-        cid = next((str(r["id"]) for r in self.rows() if r.get("state") == "leased" and r.get("job") == job), None)
+        cid = next((str(r["id"]) for r in self.rows() if _leased(r, job, "")), None)
         if cid is None:
             raise CheckoutError(f"job {job} holds no checkout on this host")
         fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
@@ -267,7 +272,7 @@ class CheckoutPool:
                     rows.remove(row)
                     gone.append(row)
                 else:
-                    row.update(state="ready", job=None, ready_for=None, last_used=now)
+                    row.update(state="ready", job=None, repository=None, ready_for=None, last_used=now)
             ready = sorted((r for r in rows if r.get("state") == "ready"), key=lambda r: float(r.get("last_used") or 0))
             while ready and len(ready) > self.limit:
                 row = ready.pop(0)
@@ -295,12 +300,18 @@ class CheckoutPool:
                 pass
 
     def snapshots(self) -> dict[str, str]:
-        """The commit of each prepared, leased checkout, by job (for the dispatcher)."""
+        """The commit of each prepared, leased checkout of a job's workspace, by job (for the dispatcher)."""
         return {str(r["job"]): str(r["commit"]) for r in self.rows()
-                if r.get("state") == "leased" and r.get("ready_for") == r.get("job") and r.get("prepared") == r.get("commit")}
+                if _leased(r, r.get("job"), "") and r.get("ready_for") == r.get("job")
+                and r.get("prepared") == r.get("commit")}
 
     def summary(self) -> dict[str, Any]:
         """For the worker's state (`queue workers`)."""
         rows = self.rows()
         return {"url": self.url, "limit": self.limit, "checkouts": len(rows),
                 "ready": sum(1 for r in rows if r.get("state") == "ready")}
+
+
+def _leased(row: dict[str, Any], job: Any, repository: str) -> bool:
+    """Whether `row` is the lease of job `job`'s checkout of `repository` ("" its workspace's)."""
+    return row.get("state") == "leased" and row.get("job") == job and str(row.get("repository") or "") == repository

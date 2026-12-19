@@ -177,6 +177,7 @@ def run_gate(argv: list[str]) -> int:
 
     tree_prep_record = None
     source_tree = None
+    tree_ident = None
     if tree:
         # The parent's preparation deadline starts before the gated child. Use its start for
         # duration accounting too, so process startup and gate delay cannot hide preparation time.
@@ -196,6 +197,7 @@ def run_gate(argv: list[str]) -> int:
                               "file_count": None, "reason": got, "ok": False}))
             return TREE_UNUSABLE_EXIT
         spec, rec, how = got
+        tree_ident = rec.get("ident")
         wb = spec.get("writes_back")
         why = _checkout_before(tree, spec, wb, rec["path"]) if isinstance(wb, dict) else None
         if why is not None:
@@ -218,10 +220,14 @@ def run_gate(argv: list[str]) -> int:
     ident: str | None = None
     if spec.get("source_identity"):
         if tree:
-            got = (tree.get("source") or {}).get("tree")
-            ident = got if isinstance(got, str) and got else None
-        else:
+            ident = tree_ident if isinstance(tree_ident, str) and tree_ident else None
+        else:  # with the job's second repositories (`source_repositories`) as they are now
             ident, why = gittree.identity(str(spec.get("source_root") or spec.get("cwd") or os.getcwd()))
+            parts: dict[str, str | None] = {}
+            for name, root in sorted((spec.get("source_repositories") or {}).items()):
+                parts[name], more = gittree.identity(str(root))
+                why = why or (f"repository {name}: {more}" if more else None)
+            ident = gittree.joined_identity(ident, parts)
             if ident is None:
                 print(f"dasteam archive: no source identity: {why}", flush=True)
         atomic_write_text(Path(str(spec["receipt_path"]) + ".source"), json.dumps({"ident": ident}))
@@ -276,14 +282,22 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
     the commit, `source_tree`) and how it was had (`checkouts.CheckoutPool.prepare`); or why
     there is none."""
     src = tree.get("source") or {}
+    repos = src.get("repositories") or {}
     pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
     try:
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
                                  sync=bool(tree.get("sync")))
         mapped = mirror.rewrite_run_spec(spec, str(src.get("root")), str(path))
+        for name in sorted(repos):  # each second repository in its own checkout, its root mapped there
+            r = repos[name]
+            rpath, _ = pool.prepare(str(tree["job"]), str(r.get("project")), str(r.get("commit")),
+                                    sync=bool(tree.get("sync")), repository=str(name))
+            mapped = mirror.rewrite_run_spec(mapped, str(r.get("root")), str(rpath))
     except (checkouts.CheckoutError, gittree.GitError, mirror.MirrorError, OSError) as e:
         return str(e)
-    return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree")}, how
+    ident = gittree.joined_identity(src.get("tree"), {n: repos[n].get("tree") for n in repos})
+    return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree"),
+                    "ident": ident}, how
 
 
 def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, Any], path: str) -> str | None:
