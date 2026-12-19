@@ -933,6 +933,7 @@ class TestMeanMemoryAdmission(unittest.TestCase):
                 self.assertEqual(end[key], expected)
                 self.assertEqual(run[key], expected)
             [closure] = [event for event in events if event["ev"] == "build_closure"]
+            self.assertEqual(closure["host"], cfg.queue_local_name)
             self.assertEqual(closure["build_shards"], 1)
             self.assertTrue(closure["single_host"])
             self.assertGreaterEqual(closure["elapsed_s"], 0)
