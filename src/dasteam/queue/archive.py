@@ -104,13 +104,41 @@ def record(archive_dir: str | os.PathLike[str], key: str) -> dict[str, Any] | No
     return meta if isinstance(meta, dict) and arc_p.is_file() else None
 
 
+PACK_CHANGED_PATHS = 5
+PACK_UNKNOWN_SOURCES = "the tree's sources changed since its build (or are unknown): not packed"
+
+
+def pack_refusal(root: str | os.PathLike[str], outputs: Iterable[str], built_from: str | None,
+                 ident: str | None) -> str:
+    """Name the changed paths when the build's baseline tree is available. A build that ran with
+    uncommitted changes may no longer have that tree object; it keeps the ordinary unknown message.
+    """
+    changed = gittree.changed_paths(root, built_from, ident)
+    if not changed:
+        return PACK_UNKNOWN_SOURCES
+    listed = ", ".join(changed[:PACK_CHANGED_PATHS])
+    if len(changed) > PACK_CHANGED_PATHS:
+        listed += f" (+{len(changed) - PACK_CHANGED_PATHS} more)"
+    text = f"{PACK_UNKNOWN_SOURCES}; changed paths: {listed}"
+    top, _ = gittree.toplevel(root)
+    if top is None:
+        return PACK_UNKNOWN_SOURCES
+    relative_root = os.path.relpath(os.path.realpath(root), top)
+    declared_outputs = [os.path.normpath(os.path.join(relative_root, declared)) for declared in outputs]
+    for path in changed:
+        for output in declared_outputs:
+            if output == "." or path == output or path.startswith(output + os.sep):
+                return text + "; declared outputs are not ignored by git"
+    return text
+
+
 def pack(archive_dir: str | os.PathLike[str], key: str, root: str | os.PathLike[str], outputs: Iterable[str],
          ident: str | None, built_from: str | None) -> tuple[bool, str]:
     """Pack the outputs `outputs` (paths relative to `root`) of the tree at `root` as archive
     `key`, when the tree's identity `ident` now equals `built_from`, the one its build ran with.
     Returns (packed, what happened)."""
     if not gittree.same_sources(ident, built_from):
-        return False, "the tree's sources changed since its build (or are unknown): not packed"
+        return False, pack_refusal(root, outputs, built_from, ident)
     missing = zstd_missing()
     if missing:
         return False, missing
