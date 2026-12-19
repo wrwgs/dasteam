@@ -61,12 +61,12 @@ SHELLS_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/shells")
 SHELL_RE = re.compile(SHELLS_RE.pattern + r"/([1-9][0-9]{0,5})")
 SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
-PALETTE_NAMES = ("default", "solarized", "nord", "contrast")
+PALETTE_NAMES = ("default", "solarized", "nord", "contrast", "rose-pine", "dracula", "gruvbox", "everforest", "catppuccin", "tokyo-night")
 DEFAULT_UI: dict[str, Any] = {
     "interval": 1.0,         # seconds between snapshots
     "team": None,            # the team filter a browser starts with (until it picks one)
     "theme": "system",       # light | dark | system, until a browser picks one
-    "palette": "default",    # default | solarized | nord | contrast, until a browser picks one
+    "palette": "default",    # default | solarized | nord | contrast | rose-pine | dracula | gruvbox | everforest | catppuccin | tokyo-night, until a browser picks one
     "terminal_night": 0,     # percent from the palette background toward terminal_night_tint at night
     "terminal_day": 0,       # percent from the palette background toward terminal_day_tint by day
     "terminal_night_tint": "#0e0803",  # terminal mix target at night: #rgb or #rrggbb

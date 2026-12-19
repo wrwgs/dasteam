@@ -55,7 +55,7 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 # interval = 1              # seconds between pushes (at least 0.25)
 # team = "perf-sprint"      # the team a browser starts with (until it picks one)
 # theme = "system"          # the Appearance Mode until a browser picks one: light | dark | system
-# palette = "default"       # default | solarized | nord | contrast (until a browser picks one)
+# palette = "default"       # default | solarized | nord | contrast | rose-pine | dracula | gruvbox | everforest | catppuccin | tokyo-night (until a browser picks one)
 # terminal_night = 0        # percent from the palette background toward terminal_night_tint at night
 # terminal_day = 0          # percent from the palette background toward terminal_day_tint by day
 # terminal_night_tint = "#0e0803"  # terminal tint at night: #rgb or #rrggbb
@@ -71,9 +71,20 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 
 `[queue] local_name` sets what the page calls the dispatcher's host (default: its short host name).
 
-**Appearance** groups the choices in one popup. **Mode** is **System**, **Light** or **Dark**, always shown as the selected radio choice. A light pair and a dark pair each hold an independent **Page palette** and **Terminal palette**, chosen from `default`, `solarized`, `nord` or `contrast`; the active pair is marked. System chooses the pair that follows the OS preference, while Light and Dark force their pair. Both pairs and the mode stay in `localStorage` as `dasteam-appearance`. On the first load, `dasteam-theme` and `dasteam-palette` migrate into that record and are removed, preserving the old choices.
+**Appearance** groups the choices in one popup. **Mode** is **System**, **Light** or **Dark**, always shown as the selected radio choice. A light pair and a dark pair each hold an independent **Page palette** and **Terminal palette**, chosen from `default`, `solarized`, `nord`, `contrast`, `rose-pine`, `dracula`, `gruvbox`, `everforest`, `catppuccin` or `tokyo-night`; the active pair is marked. System chooses the pair that follows the OS preference, while Light and Dark force their pair. Both pairs and the mode stay in `localStorage` as `dasteam-appearance`. On the first load, `dasteam-theme` and `dasteam-palette` migrate into that record and are removed, preserving the old choices.
 
 The initial mode comes from `[web] theme`; `[web] palette` initially fills both members of both pairs. Once the browser changes Appearance, later config values do not replace its choices. Terminals read the active pair's terminal palette and the resolved light/dark phase, and changes apply to open terminals immediately. A terminal's background (`--term`) is the selected terminal palette's own background by default. `[web] terminal_night` and `[web] terminal_day` optionally blend it toward `[web] terminal_night_tint` or `[web] terminal_day_tint`, as percentages from 0 (the palette background, the default) to 100 (the tint). Each tint is a `#rgb` or `#rrggbb` colour; when enabled, the defaults are a dark warm brown at night and a warm white by day.
+
+### Palette sources and licenses
+
+The adopted page and terminal palettes use only the published colours in these sources; the light/dark pairs and dashboard semantic-role mappings are adaptations, not new colour variants. Every palette's ordinary page and default terminal text has at least 4.5:1 WCAG contrast in both modes. Selected-text contrast is not part of that floor: Catppuccin Latte's official selection is 2.34:1 and Tokyo Night Day's is 3.28:1. Those official selection foregrounds and backgrounds are retained unchanged.
+
+- **Rosé Pine (Dawn/Main):** [Alacritty colour source](https://github.com/rose-pine/alacritty) and [MIT license](https://github.com/rose-pine/alacritty/blob/main/LICENSE), copyright Rosé Pine. Retain the copyright and permission notice.
+- **Dracula (Alucard Classic/Classic):** [official syntax highlighting specification](https://draculatheme.com/spec), [terminal MIT notice](https://github.com/dracula/alacritty/blob/master/LICENSE), copyright 2018 Dracula Theme, and [specification MIT notice](https://github.com/dracula/spec/blob/master/LICENSE), copyright 2020 Dracula Theme. The official site repository's README declares MIT; its linked LICENSE file was not retrievable when this section was written on 2026-12-19, so both available notices are cited here.
+- **Gruvbox (light/dark, medium):** [canonical theme source](https://github.com/morhetz/gruvbox/blob/master/colors/gruvbox.vim), attribution to morhetz, with the [MIT/X11 declaration](https://github.com/morhetz/gruvbox/blob/master/README.md#license). Retain that attribution and license designation.
+- **Everforest (light/dark, medium):** [published palette](https://github.com/sainnhe/everforest/blob/master/palette.md), [terminal mapping](https://github.com/sainnhe/everforest/blob/master/colors/everforest.vim), and [MIT license](https://github.com/sainnhe/everforest/blob/master/LICENSE), copyright 2019 sainnhe. Retain the copyright and permission notice.
+- **Catppuccin (Latte/Mocha):** [Alacritty colour source](https://github.com/catppuccin/alacritty) and [MIT license](https://github.com/catppuccin/alacritty/blob/main/LICENSE), copyright 2021 Catppuccin. Retain the copyright and permission notice.
+- **Tokyo Night (Day/Night):** [official Kitty sources](https://github.com/folke/tokyonight.nvim/tree/main/extras/kitty), attribution to Folke Lemaitre, and the root [Apache-2.0 license](https://github.com/folke/tokyonight.nvim/blob/main/LICENSE). The generated Kitty files also carry an MIT header; both notices are retained here. The dashboard palette mapping is a modification of those published files, with no colour value changed; Apache notice and modification-attribution requirements apply.
 
 ## Speech input in a terminal card
 

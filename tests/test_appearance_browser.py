@@ -117,7 +117,41 @@ const server = http.createServer((req, res) => {
     check(await page.locator('[data-appearance-pair="light"]').isVisible() && await page.locator('[data-appearance-pair="dark"]').isVisible(), "phone sheet retains both pairs");
     const box = await page.locator("#appearancecard").boundingBox();
     check(box.x >= 0 && box.x + box.width <= 375, "phone sheet fits the viewport");
-    console.log(`Appearance Chromium checks: ${checks}/26`);
+    await page.evaluate(() => term.cards.set("probe", { xt: { options: {} } }));
+    const adopted = [
+      { id: "rose-pine", day: { bg: "#faf4ed", text: "#575279", selection: "#dfdad9", selectionText: "#575279" }, night: { bg: "#191724", text: "#e0def4", selection: "#403d52", selectionText: "#e0def4" } },
+      { id: "dracula", day: { bg: "#fffbeb", text: "#1f1f1f", selection: "#cfcfde", selectionText: "#1f1f1f" }, night: { bg: "#282a36", text: "#f8f8f2", selection: "#44475a", selectionText: "#f8f8f2" } },
+      { id: "gruvbox", day: { bg: "#fbf1c7", text: "#3c3836", selection: "#bdae93", selectionText: "#3c3836" }, night: { bg: "#282828", text: "#ebdbb2", selection: "#665c54", selectionText: "#ebdbb2" } },
+      { id: "everforest", day: { bg: "#fdf6e3", text: "#5c6a72", selection: "#eaedc8", selectionText: "#5c6a72" }, night: { bg: "#2d353b", text: "#d3c6aa", selection: "#543a48", selectionText: "#d3c6aa" } },
+      { id: "catppuccin", day: { bg: "#eff1f5", text: "#4c4f69", selection: "#dc8a78", selectionText: "#eff1f5" }, night: { bg: "#1e1e2e", text: "#cdd6f4", selection: "#f5e0dc", selectionText: "#1e1e2e" } },
+      { id: "tokyo-night", day: { bg: "#e1e2e7", text: "#3760bf", selection: "#b7c1e3", selectionText: "#3760bf" }, night: { bg: "#1a1b26", text: "#c0caf5", selection: "#283457", selectionText: "#c0caf5" } },
+    ];
+    const rgb = hex => "rgb(" + [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)).join(", ") + ")";
+    for (const item of adopted) for (const mode of ["day", "night"]) {
+      const phase = mode === "day" ? "light" : "dark", expected = item[mode];
+      await page.check(`input[name="appearance-mode"][value="${phase}"]`);
+      await page.selectOption(`#appearance-${phase}-page`, item.id);
+      await page.selectOption(`#appearance-${phase}-terminal`, item.id);
+      await page.waitForFunction(selection => term.cards.get("probe").xt.options.theme.selectionBackground === selection, expected.selection);
+      const actual = await page.evaluate(id => {
+        const selected = getComputedStyle(document.body, "::selection"), terminal = term.cards.get("probe").xt.options.theme;
+        return { pageBackground: getComputedStyle(document.body).backgroundColor, pageText: getComputedStyle(document.body).color,
+                 selectionBackground: selected.backgroundColor, selectionForeground: selected.color,
+                 terminalBackground: terminal.background, expectedTerminalBackground: cssColor("--term", id),
+                 terminalForeground: terminal.foreground, terminalSelectionBackground: terminal.selectionBackground,
+                 terminalSelectionForeground: terminal.selectionForeground };
+      }, item.id);
+      const label = `${item.id} ${mode}`;
+      check(actual.pageBackground === rgb(expected.bg), `${label} page background`);
+      check(actual.pageText === rgb(expected.text), `${label} page text`);
+      check(actual.selectionBackground === rgb(expected.selection), `${label} page selection background`);
+      check(actual.selectionForeground === rgb(expected.selectionText), `${label} page selection text`);
+      check(actual.terminalBackground === actual.expectedTerminalBackground, `${label} terminal background resolves its palette`);
+      check(actual.terminalForeground === expected.text, `${label} terminal text`);
+      check(actual.terminalSelectionBackground === expected.selection, `${label} terminal selection background`);
+      check(actual.terminalSelectionForeground === expected.selectionText, `${label} terminal selection text`);
+    }
+    console.log(`Appearance Chromium checks: ${checks}`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

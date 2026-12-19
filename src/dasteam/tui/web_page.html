@@ -34,6 +34,7 @@
   --shards: light-dark(#3563e9, #7aa2ff); --services: light-dark(#8b5cf6, #a78bfa); --local: light-dark(#0e8fa3, #22d3ee);
   --rest: light-dark(#94a3b8, #64748b); --slab: light-dark(#cbd5e1, #3b4252); --free: light-dark(#eef1f5, #232936);
   --hover: light-dark(#f1f4f9, #1e2430); --chip: light-dark(#eef1f6, #232936);
+  --selection: light-dark(#cfd8ea, #3b4252); --selection-text: light-dark(#1d2330, #e3e7ef);
 }
 /* Solarized base colours: base3/base01 by day, base03/base02/base1 by night. */
 :is(:root, .palette-scope)[data-palette="solarized"] {
@@ -45,6 +46,7 @@
   --shards: light-dark(#268bd2, #268bd2); --services: light-dark(#6c71c4, #6c71c4); --local: light-dark(#2aa198, #2aa198);
   --rest: light-dark(#93a1a1, #586e75); --slab: light-dark(#eee8d5, #586e75); --free: light-dark(#eee8d5, #002b36);
   --hover: light-dark(#eee8d5, #073642); --chip: light-dark(#eee8d5, #073642);
+  --selection: light-dark(#eee8d5, #586e75); --selection-text: light-dark(#586e75, #93a1a1);
 }
 /* Nord Snow Storm by day and Polar Night with Frost/Aurora accents by night. */
 :is(:root, .palette-scope)[data-palette="nord"] {
@@ -56,6 +58,7 @@
   --shards: light-dark(#5e81ac, #88c0d0); --services: light-dark(#b48ead, #b48ead); --local: light-dark(#8fbcbb, #8fbcbb);
   --rest: light-dark(#4c566a, #4c566a); --slab: light-dark(#d8dee9, #434c5e); --free: light-dark(#eceff4, #2e3440);
   --hover: light-dark(#e5e9f0, #434c5e); --chip: light-dark(#e5e9f0, #434c5e);
+  --selection: light-dark(#d8dee9, #434c5e); --selection-text: light-dark(#2e3440, #eceff4);
 }
 :is(:root, .palette-scope)[data-palette="contrast"] {
   --bg: light-dark(#ffffff, #000000); --panel-day: #ffffff; --panel-night: #000000;
@@ -66,7 +69,81 @@
   --shards: light-dark(#0000cc, #66ccff); --services: light-dark(#8b008b, #ff66ff); --local: light-dark(#006666, #00ffff);
   --rest: light-dark(#666666, #aaaaaa); --slab: light-dark(#aaaaaa, #666666); --free: light-dark(#eeeeee, #222222);
   --hover: light-dark(#eeeeee, #222222); --chip: light-dark(#eeeeee, #222222);
+  --selection: light-dark(#cccccc, #444444); --selection-text: light-dark(#000000, #ffffff);
 }
+/* Rosé Pine Dawn/Main: base, overlay, surface and the published terminal accent colours. */
+:is(:root, .palette-scope)[data-palette="rose-pine"] {
+  --bg: light-dark(#faf4ed, #191724); --panel-day: #fffaf3; --panel-night: #1f1d2e;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#dfdad9, #403d52);
+  --text: light-dark(#575279, #e0def4); --muted: light-dark(#575279, #908caa); --faint: light-dark(#9893a5, #6e6a86);
+  --accent: light-dark(#56949f, #9ccfd8); --green: light-dark(#286983, #31748f); --red: light-dark(#b4637a, #eb6f92);
+  --yellow: light-dark(#ea9d34, #f6c177); --cyan: light-dark(#d7827e, #ebbcba);
+  --shards: light-dark(#56949f, #9ccfd8); --services: light-dark(#907aa9, #c4a7e7); --local: light-dark(#d7827e, #ebbcba);
+  --rest: light-dark(#9893a5, #6e6a86); --slab: light-dark(#f2e9e1, #26233a); --free: light-dark(#f2e9e1, #26233a);
+  --hover: light-dark(#dfdad9, #403d52); --chip: light-dark(#f2e9e1, #26233a);
+  --selection: light-dark(#dfdad9, #403d52); --selection-text: light-dark(#575279, #e0def4);
+}
+/* Dracula Alucard Classic/Dracula Classic from the official syntax highlighting specification. */
+:is(:root, .palette-scope)[data-palette="dracula"] {
+  --bg: light-dark(#fffbeb, #282a36); --panel-day: #fffbeb; --panel-night: #282a36;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#cfcfde, #44475a);
+  --text: light-dark(#1f1f1f, #f8f8f2); --muted: light-dark(#1f1f1f, #f8f8f2); --faint: light-dark(#6c664b, #6272a4);
+  --accent: light-dark(#644ac9, #bd93f9); --green: light-dark(#14710a, #50fa7b); --red: light-dark(#cb3a2a, #ff5555);
+  --yellow: light-dark(#846e15, #f1fa8c); --cyan: light-dark(#036a96, #8be9fd);
+  --shards: light-dark(#644ac9, #bd93f9); --services: light-dark(#a3144d, #ff79c6); --local: light-dark(#036a96, #8be9fd);
+  --rest: light-dark(#6c664b, #6272a4); --slab: light-dark(#cfcfde, #44475a); --free: light-dark(#cfcfde, #44475a);
+  --hover: light-dark(#cfcfde, #44475a); --chip: light-dark(#cfcfde, #44475a);
+  --selection: light-dark(#cfcfde, #44475a); --selection-text: light-dark(#1f1f1f, #f8f8f2);
+}
+/* Gruvbox medium: light0/dark0 with the canonical normal, bright and faded accent colours. */
+:is(:root, .palette-scope)[data-palette="gruvbox"] {
+  --bg: light-dark(#fbf1c7, #282828); --panel-day: #fbf1c7; --panel-night: #282828;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#bdae93, #665c54);
+  --text: light-dark(#3c3836, #ebdbb2); --muted: light-dark(#3c3836, #ebdbb2); --faint: light-dark(#928374, #928374);
+  --accent: light-dark(#458588, #83a598); --green: light-dark(#98971a, #b8bb26); --red: light-dark(#cc241d, #fb4934);
+  --yellow: light-dark(#d79921, #fabd2f); --cyan: light-dark(#689d6a, #8ec07c);
+  --shards: light-dark(#458588, #83a598); --services: light-dark(#b16286, #d3869b); --local: light-dark(#689d6a, #8ec07c);
+  --rest: light-dark(#928374, #928374); --slab: light-dark(#bdae93, #665c54); --free: light-dark(#bdae93, #665c54);
+  --hover: light-dark(#bdae93, #665c54); --chip: light-dark(#bdae93, #665c54);
+  --selection: light-dark(#bdae93, #665c54); --selection-text: light-dark(#3c3836, #ebdbb2);
+}
+/* Everforest medium: light/dark bg0, Visual and the published normal terminal palette. */
+:is(:root, .palette-scope)[data-palette="everforest"] {
+  --bg: light-dark(#fdf6e3, #2d353b); --panel-day: #fdf6e3; --panel-night: #2d353b;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#e6e2cc, #475258);
+  --text: light-dark(#5c6a72, #d3c6aa); --muted: light-dark(#5c6a72, #d3c6aa); --faint: light-dark(#829181, #859289);
+  --accent: light-dark(#3a94c5, #7fbbb3); --green: light-dark(#8da101, #a7c080); --red: light-dark(#f85552, #e67e80);
+  --yellow: light-dark(#dfa000, #dbbc7f); --cyan: light-dark(#35a77c, #83c092);
+  --shards: light-dark(#3a94c5, #7fbbb3); --services: light-dark(#df69ba, #d699b6); --local: light-dark(#35a77c, #83c092);
+  --rest: light-dark(#829181, #859289); --slab: light-dark(#eaedc8, #543a48); --free: light-dark(#eaedc8, #543a48);
+  --hover: light-dark(#eaedc8, #543a48); --chip: light-dark(#eaedc8, #543a48);
+  --selection: light-dark(#eaedc8, #543a48); --selection-text: light-dark(#5c6a72, #d3c6aa);
+}
+/* Catppuccin Latte/Mocha, including the official selection text and background. */
+:is(:root, .palette-scope)[data-palette="catppuccin"] {
+  --bg: light-dark(#eff1f5, #1e1e2e); --panel-day: #eff1f5; --panel-night: #1e1e2e;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#bcc0cc, #45475a);
+  --text: light-dark(#4c4f69, #cdd6f4); --muted: light-dark(#4c4f69, #cdd6f4); --faint: light-dark(#6c6f85, #585b70);
+  --accent: light-dark(#1e66f5, #89b4fa); --green: light-dark(#40a02b, #a6e3a1); --red: light-dark(#d20f39, #f38ba8);
+  --yellow: light-dark(#df8e1d, #f9e2af); --cyan: light-dark(#179299, #94e2d5);
+  --shards: light-dark(#1e66f5, #89b4fa); --services: light-dark(#ea76cb, #f5c2e7); --local: light-dark(#179299, #94e2d5);
+  --rest: light-dark(#6c6f85, #585b70); --slab: light-dark(#bcc0cc, #45475a); --free: light-dark(#bcc0cc, #45475a);
+  --hover: light-dark(#dc8a78, #f5e0dc); --chip: light-dark(#bcc0cc, #45475a);
+  --selection: light-dark(#dc8a78, #f5e0dc); --selection-text: light-dark(#eff1f5, #1e1e2e);
+}
+/* Tokyo Night Day/Night: the official Kitty foreground, background, selection and accents. */
+:is(:root, .palette-scope)[data-palette="tokyo-night"] {
+  --bg: light-dark(#e1e2e7, #1a1b26); --panel-day: #e1e2e7; --panel-night: #1a1b26;
+  --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#b4b5b9, #414868);
+  --text: light-dark(#3760bf, #c0caf5); --muted: light-dark(#3760bf, #a9b1d6); --faint: light-dark(#6172b0, #414868);
+  --accent: light-dark(#2e7de9, #7aa2f7); --green: light-dark(#587539, #9ece6a); --red: light-dark(#f52a65, #f7768e);
+  --yellow: light-dark(#8c6c3e, #e0af68); --cyan: light-dark(#007197, #7dcfff);
+  --shards: light-dark(#2e7de9, #7aa2f7); --services: light-dark(#9854f1, #bb9af7); --local: light-dark(#007197, #7dcfff);
+  --rest: light-dark(#6172b0, #414868); --slab: light-dark(#b7c1e3, #283457); --free: light-dark(#b7c1e3, #283457);
+  --hover: light-dark(#b7c1e3, #283457); --chip: light-dark(#b7c1e3, #283457);
+  --selection: light-dark(#b7c1e3, #283457); --selection-text: light-dark(#3760bf, #c0caf5);
+}
+::selection { background: var(--selection); color: var(--selection-text); }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--text); }
 /* The vertical scrollbar's room is kept whether or not the page scrolls, so the width the cards are
@@ -921,12 +998,12 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
     </div></fieldset>
     <div class="apairs">
       <fieldset class="apair" data-appearance-pair="light"><legend>Light pair <span class="aactive">active</span></legend>
-        <label>Page palette<select id="appearance-light-page"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option></select></label>
-        <label>Terminal palette<select id="appearance-light-terminal"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option></select></label>
+        <label>Page palette<select id="appearance-light-page"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option><option value="rose-pine">Rosé Pine</option><option value="dracula">Dracula</option><option value="gruvbox">Gruvbox</option><option value="everforest">Everforest</option><option value="catppuccin">Catppuccin</option><option value="tokyo-night">Tokyo Night</option></select></label>
+        <label>Terminal palette<select id="appearance-light-terminal"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option><option value="rose-pine">Rosé Pine</option><option value="dracula">Dracula</option><option value="gruvbox">Gruvbox</option><option value="everforest">Everforest</option><option value="catppuccin">Catppuccin</option><option value="tokyo-night">Tokyo Night</option></select></label>
       </fieldset>
       <fieldset class="apair" data-appearance-pair="dark"><legend>Dark pair <span class="aactive">active</span></legend>
-        <label>Page palette<select id="appearance-dark-page"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option></select></label>
-        <label>Terminal palette<select id="appearance-dark-terminal"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option></select></label>
+        <label>Page palette<select id="appearance-dark-page"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option><option value="rose-pine">Rosé Pine</option><option value="dracula">Dracula</option><option value="gruvbox">Gruvbox</option><option value="everforest">Everforest</option><option value="catppuccin">Catppuccin</option><option value="tokyo-night">Tokyo Night</option></select></label>
+        <label>Terminal palette<select id="appearance-dark-terminal"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option><option value="rose-pine">Rosé Pine</option><option value="dracula">Dracula</option><option value="gruvbox">Gruvbox</option><option value="everforest">Everforest</option><option value="catppuccin">Catppuccin</option><option value="tokyo-night">Tokyo Night</option></select></label>
       </fieldset>
     </div>
   </div>
@@ -952,7 +1029,7 @@ const hist = { cpu: [], swap: [] };
 let snap = null;
 
 // A browser's own Appearance record and team win over [web] theme, palette and team.
-const PALETTE_NAMES = ["default", "solarized", "nord", "contrast"];
+const PALETTE_NAMES = ["default", "solarized", "nord", "contrast", "rose-pine", "dracula", "gruvbox", "everforest", "catppuccin", "tokyo-night"];
 const APPEARANCE_MODES = ["system", "light", "dark"];
 function appearanceRecord(source, cfg = {}) {
   const configured = PALETTE_NAMES.includes(cfg.palette) ? cfg.palette : "default";
@@ -3055,6 +3132,90 @@ const TERM_PALETTES = {
       blue: "#66a3ff", magenta: "#ff66ff", cyan: "#66ffff", white: "#ffffff", brightBlack: "#aaaaaa",
       brightRed: "#ff0000", brightGreen: "#00ff00", brightYellow: "#ffff00", brightBlue: "#66a3ff",
       brightMagenta: "#ff00ff", brightCyan: "#00ffff", brightWhite: "#ffffff",
+    },
+  },
+  "rose-pine": {
+    day: {
+      selectionBackground: "#dfdad9", selectionForeground: "#575279", black: "#f2e9e1", red: "#b4637a", green: "#286983", yellow: "#ea9d34",
+      blue: "#56949f", magenta: "#907aa9", cyan: "#d7827e", white: "#575279", brightBlack: "#9893a5",
+      brightRed: "#b4637a", brightGreen: "#286983", brightYellow: "#ea9d34", brightBlue: "#56949f",
+      brightMagenta: "#907aa9", brightCyan: "#d7827e", brightWhite: "#575279",
+    },
+    night: {
+      selectionBackground: "#403d52", selectionForeground: "#e0def4", black: "#26233a", red: "#eb6f92", green: "#31748f", yellow: "#f6c177",
+      blue: "#9ccfd8", magenta: "#c4a7e7", cyan: "#ebbcba", white: "#e0def4", brightBlack: "#6e6a86",
+      brightRed: "#eb6f92", brightGreen: "#31748f", brightYellow: "#f6c177", brightBlue: "#9ccfd8",
+      brightMagenta: "#c4a7e7", brightCyan: "#ebbcba", brightWhite: "#e0def4",
+    },
+  },
+  dracula: {
+    day: {
+      selectionBackground: "#cfcfde", selectionForeground: "#1f1f1f", black: "#fffbeb", red: "#cb3a2a", green: "#14710a", yellow: "#846e15",
+      blue: "#644ac9", magenta: "#a3144d", cyan: "#036a96", white: "#1f1f1f", brightBlack: "#6c664b",
+      brightRed: "#d74c3d", brightGreen: "#198d0c", brightYellow: "#9e841a", brightBlue: "#7862d0",
+      brightMagenta: "#bf185a", brightCyan: "#047fb4", brightWhite: "#2c2b31",
+    },
+    night: {
+      selectionBackground: "#44475a", selectionForeground: "#f8f8f2", black: "#21222c", red: "#ff5555", green: "#50fa7b", yellow: "#f1fa8c",
+      blue: "#bd93f9", magenta: "#ff79c6", cyan: "#8be9fd", white: "#f8f8f2", brightBlack: "#6272a4",
+      brightRed: "#ff6e6e", brightGreen: "#69ff94", brightYellow: "#ffffa5", brightBlue: "#d6acff",
+      brightMagenta: "#ff92df", brightCyan: "#a4ffff", brightWhite: "#ffffff",
+    },
+  },
+  gruvbox: {
+    day: {
+      selectionBackground: "#bdae93", selectionForeground: "#3c3836", black: "#fbf1c7", red: "#cc241d", green: "#98971a", yellow: "#d79921",
+      blue: "#458588", magenta: "#b16286", cyan: "#689d6a", white: "#7c6f64", brightBlack: "#928374",
+      brightRed: "#9d0006", brightGreen: "#79740e", brightYellow: "#b57614", brightBlue: "#076678",
+      brightMagenta: "#8f3f71", brightCyan: "#427b58", brightWhite: "#3c3836",
+    },
+    night: {
+      selectionBackground: "#665c54", selectionForeground: "#ebdbb2", black: "#282828", red: "#cc241d", green: "#98971a", yellow: "#d79921",
+      blue: "#458588", magenta: "#b16286", cyan: "#689d6a", white: "#a89984", brightBlack: "#928374",
+      brightRed: "#fb4934", brightGreen: "#b8bb26", brightYellow: "#fabd2f", brightBlue: "#83a598",
+      brightMagenta: "#d3869b", brightCyan: "#8ec07c", brightWhite: "#ebdbb2",
+    },
+  },
+  everforest: {
+    day: {
+      selectionBackground: "#eaedc8", selectionForeground: "#5c6a72", black: "#5c6a72", red: "#f85552", green: "#8da101", yellow: "#dfa000",
+      blue: "#3a94c5", magenta: "#df69ba", cyan: "#35a77c", white: "#e6e2cc", brightBlack: "#5c6a72",
+      brightRed: "#f85552", brightGreen: "#8da101", brightYellow: "#dfa000", brightBlue: "#3a94c5",
+      brightMagenta: "#df69ba", brightCyan: "#35a77c", brightWhite: "#e6e2cc",
+    },
+    night: {
+      selectionBackground: "#543a48", selectionForeground: "#d3c6aa", black: "#475258", red: "#e67e80", green: "#a7c080", yellow: "#dbbc7f",
+      blue: "#7fbbb3", magenta: "#d699b6", cyan: "#83c092", white: "#d3c6aa", brightBlack: "#475258",
+      brightRed: "#e67e80", brightGreen: "#a7c080", brightYellow: "#dbbc7f", brightBlue: "#7fbbb3",
+      brightMagenta: "#d699b6", brightCyan: "#83c092", brightWhite: "#d3c6aa",
+    },
+  },
+  catppuccin: {
+    day: {
+      selectionBackground: "#dc8a78", selectionForeground: "#eff1f5", black: "#5c5f77", red: "#d20f39", green: "#40a02b", yellow: "#df8e1d",
+      blue: "#1e66f5", magenta: "#ea76cb", cyan: "#179299", white: "#acb0be", brightBlack: "#6c6f85",
+      brightRed: "#de293e", brightGreen: "#49af3d", brightYellow: "#eea02d", brightBlue: "#456eff",
+      brightMagenta: "#fe85d8", brightCyan: "#2d9fa8", brightWhite: "#bcc0cc",
+    },
+    night: {
+      selectionBackground: "#f5e0dc", selectionForeground: "#1e1e2e", black: "#45475a", red: "#f38ba8", green: "#a6e3a1", yellow: "#f9e2af",
+      blue: "#89b4fa", magenta: "#f5c2e7", cyan: "#94e2d5", white: "#a6adc8", brightBlack: "#585b70",
+      brightRed: "#f37799", brightGreen: "#89d88b", brightYellow: "#ebd391", brightBlue: "#74a8fc",
+      brightMagenta: "#f2aede", brightCyan: "#6bd7ca", brightWhite: "#bac2de",
+    },
+  },
+  "tokyo-night": {
+    day: {
+      selectionBackground: "#b7c1e3", selectionForeground: "#3760bf", black: "#b4b5b9", red: "#f52a65", green: "#587539", yellow: "#8c6c3e",
+      blue: "#2e7de9", magenta: "#9854f1", cyan: "#007197", white: "#6172b0", brightBlack: "#a1a6c5",
+      brightRed: "#ff4774", brightGreen: "#5c8524", brightYellow: "#a27629", brightBlue: "#358aff",
+      brightMagenta: "#a463ff", brightCyan: "#007ea8", brightWhite: "#3760bf",
+    },
+    night: {
+      selectionBackground: "#283457", selectionForeground: "#c0caf5", black: "#15161e", red: "#f7768e", green: "#9ece6a", yellow: "#e0af68",
+      blue: "#7aa2f7", magenta: "#bb9af7", cyan: "#7dcfff", white: "#a9b1d6", brightBlack: "#414868",
+      brightRed: "#ff899d", brightGreen: "#9fe044", brightYellow: "#faba4a", brightBlue: "#8db0ff",
+      brightMagenta: "#c7a9ff", brightCyan: "#a4daff", brightWhite: "#c0caf5",
     },
   },
 };
