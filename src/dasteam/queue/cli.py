@@ -1408,7 +1408,9 @@ def run_cli(argv: list[str] | None = None) -> int:
                         f" unmeasured)") if pool else ""
                 co = it.get("checkouts") or {}
                 cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
-                       f" from {co.get('url')}") if co else ""
+                       f" from {co.get('url')}") if co.get("url") else ""
+                if isinstance(co.get("unusable"), dict):  # the dispatcher's git URL it did not adopt
+                    cos += f" checkouts: unusable {co['unusable'].get('url')}: {co['unusable'].get('reason')}"
                 print(
                     f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "

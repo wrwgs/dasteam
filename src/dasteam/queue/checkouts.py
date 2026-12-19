@@ -31,11 +31,13 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import unquote, urlsplit
 
 from ..util import atomic_write_text
 from .gittree import GitError, git
@@ -47,6 +49,20 @@ CHECKOUT_REFS = "refs/dasteam/checkouts/"
 
 class CheckoutError(Exception):
     """A job's checkout cannot be prepared or is not the one its job's shards ran in."""
+
+
+def unreachable(url: str) -> str | None:
+    """Why the git server `url` cannot be used, None when it can or cannot be told: only a local
+    path (or `file://`) is probed, for being a directory. A remote URL (`ssh://`, `https://`,
+    `git://`, `host:path`) is not, since a repository under it can only be named with a project,
+    which a worker does not have before a job names one."""
+    if url.startswith("file://"):
+        path = unquote(urlsplit(url).path)
+    elif "://" in url or re.match(r"[^/]*:", url):
+        return None
+    else:
+        path = url
+    return None if Path(path).is_dir() else f"{path} is not a directory on this host"
 
 
 def _valid_name(value: object, n: int) -> bool:

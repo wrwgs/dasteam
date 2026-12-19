@@ -3,7 +3,9 @@ a checkout, and jobs run end to end in checkouts on a worker."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import subprocess
@@ -18,6 +20,7 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import checkouts, runner, source
+from dasteam.queue import worker as worker_module
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import QueueWorker
@@ -434,6 +437,56 @@ class TestWorkerGitUrlOverride(_CheckoutJobCase):
         job = self.run_one("j-co")
         self.assertTrue(_in_checkout(self, job, self.trees))
         self.assertEqual(self.worker.checkouts.url, str(self.tmp / "via-mac2"))
+
+
+class TestWorkerGitUrlProbed(_CheckoutJobCase):
+    """The dispatcher's git URL is adopted only when it can be reached: a local path must be a
+    directory. The flag's URL is the operator's word and is not probed."""
+
+    def worker_git_urls(self) -> dict[str, str]:
+        return {"mac2": str(self.tmp / "later")}  # a server directory that does not exist yet
+
+    def beat(self) -> dict:
+        """One heartbeat of the dispatcher and the worker; the worker's state."""
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            for _ in range(2):  # registered, then the command that names the URL
+                self.disp.tick()
+                self.worker.tick()
+        return self.store.get_queue_meta(queue_name="default", key="worker:mac2:state")
+
+    def test_a_missing_server_directory_keeps_host_trees_and_is_retried_after_the_interval(self) -> None:
+        url = str(self.tmp / "later")
+        self.make_worker(None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            state = self.beat()
+            self.assertIsNone(self.worker.checkouts)
+            self.assertEqual(state["checkouts"], {"unusable": {"url": url, "reason": f"{url} is not a directory on this host"}})
+            (self.tmp / "later").mkdir()  # the server directory appears: not probed again within the interval
+            state = self.beat()
+            self.assertIsNone(self.worker.checkouts)
+            self.assertIn("unusable", state["checkouts"])
+            with mock.patch.object(worker_module, "GIT_URL_RETRY_S", 0.0):
+                state = self.beat()
+        self.assertEqual(err.getvalue().count(f"not using the git server {url}"), 1)  # one line per URL
+        self.assertEqual(self.worker.checkouts.url, url)
+        self.assertEqual(state["checkouts"]["url"], url)
+        self.assertNotIn("unusable", state["checkouts"])
+
+    def test_the_flags_url_is_not_probed(self) -> None:
+        url = str(self.tmp / "never")
+        self.make_worker(url)
+        self.assertEqual(self.worker.checkouts.url, url)
+        self.beat()
+        self.assertEqual(self.worker.checkouts.url, url)
+
+    def test_only_a_local_path_is_probed(self) -> None:
+        self.assertIsNone(checkouts.unreachable(str(self.tmp)))
+        self.assertIsNone(checkouts.unreachable(f"file://{self.tmp}"))
+        self.assertIn("not a directory", checkouts.unreachable(f"file://{self.tmp}/none"))
+        for remote in ("ssh://h/srv/git", "https://h/git", "git://h/git", "alice@h:srv/git"):
+            self.assertIsNone(checkouts.unreachable(remote), remote)
 
 
 class TestWorkerGitUrlConfig(unittest.TestCase):
