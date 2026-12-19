@@ -1,4 +1,5 @@
-"""The page's header: one row of items that wraps, the name `dasteam`, no team filter, a compact clock."""
+"""The page's header: one row of items that wraps, with the team selector in it; the name `dasteam`;
+no text search; a compact clock."""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ import unittest
 from html.parser import HTMLParser
 from pathlib import Path
 
-from dasteam.tui.web import DEFAULT_UI, ui_settings
+from dasteam.tui.web import ui_settings
 
 PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 
@@ -55,41 +56,65 @@ class TestWebHeader(unittest.TestCase):
         self.mobile = self.html[self.html.index("@media (max-width: 760px) {"):]
         self.mobile = self.mobile[: self.mobile.index("\n}\n")]
 
-    def test_one_row_header_with_the_page_controls(self) -> None:
-        # The header holds what the second bar held (Mail, Questions, the clock, the palette, the theme,
-        # Reset layout), after its own items, as one flex row that wraps when the width runs out.
-        order = ["live", "cpu", "queuebtn", "modelchip", "mem", "disk", "swap", "addcol", "mailbtn", "qbtn",
-                 "clock", "palette", "theme", "layoutreset"]
+    def test_one_row_header_with_the_team_selector(self) -> None:
+        # On a wide screen the header holds what the second bar held (Mail, Questions, the team chips,
+        # the clock, the palette, the theme, Reset layout), after its own items, as one flex row that
+        # wraps when the width runs out: the bar's box gives its items to the header.
+        order = ["live", "cpu", "queuebtn", "modelchip", "mem", "disk", "swap", "filterbtn", "addcol", "filters",
+                 "mailbtn", "qbtn", "chips", "clock", "palette", "theme", "layoutreset"]
         header = _ids(self.html).header
         self.assertEqual([i for i in header if i in order], order)
-        self.assertNotIn('id="filters"', self.html)
         wide = _rule(self.html, "header")
         self.assertIn("display: flex;", wide)
         self.assertIn("flex-wrap: wrap;", wide)
-        # The narrow header keeps its order; the page's own controls follow its last item.
-        orders = {sel: int(n) for sel, n in re.findall(r"^  (\.[\w-]+) \{[^}]*?\border: (\d+);", self.mobile, re.MULTILINE)}
-        items = [".live", ".hactions", ".metric-cpu", ".queuebtn", ".modelchip", ".metric-mem", ".metric-disk", ".metric-swap"]
-        self.assertEqual([orders[i] for i in items], [2, 3, 4, 5, 5, 6, 7, 8])
-        self.assertGreater(orders[".hsettings"], max(orders[i] for i in items))
+        self.assertEqual(_rule(self.html, ".filters").strip(), "display: contents;")
+        # On a phone the same box is the Filter sheet, behind the header's Filter button.
+        self.assertIn("\n  .filters { display: none; }", self.mobile)
+        self.assertIn('\n  body[data-popup="filter"] .filters { display: flex;', self.mobile)
 
     def test_the_page_is_named_dasteam(self) -> None:
         self.assertIn("<title>dasteam</title>", self.html)
         self.assertIn("<h1>dasteam</h1>", self.html)
         self.assertNotIn("dasteam top", self.html)
 
-    def test_no_team_filter(self) -> None:
-        # No team chips, search box, Filter button or sheet, no topic or query state, and nothing that
-        # reads a stored or configured team: every card shows every team.
-        ids = set(_ids(self.html).page)
-        for gone in ("filters", "filterbtn", "filterbadge", "filterclear", "filterclose", "chips", "search", "pageactions"):
-            self.assertNotIn(gone, ids)
-        for gone in ("ui.topic", "ui.query", "dasteam-topic", "ownTopic", "setTopic", "inTopic", "rosterInTopic",
-                     "function matches(", "topicTree", "renderFilters", "cfg.team", 'data-popup="filter"', ".filterbtn",
-                     ".fhead", "input.search", ".chip {", "termaddbtn", "termhost"):
+    def test_no_text_search(self) -> None:
+        # The search box and the query it set are gone, with what read them; the team selector stays,
+        # with `[web] team` as the team a browser starts with.
+        self.assertNotIn("search", _ids(self.html).page)
+        for gone in ("ui.query", "input.search", "function matches(", "treeMatches", ".spacer"):
             self.assertNotIn(gone, self.html)
-        # `[web] team` is not a setting: an old config's key is ignored, with no error.
-        self.assertNotIn("team", DEFAULT_UI)
-        self.assertEqual(ui_settings({"team": "Perf"}), (DEFAULT_UI, []))
+        for kept in ('id="chips"', "function setTopic(", "dasteam-topic", "cfg.team"):
+            self.assertIn(kept, self.html)
+        self.assertEqual(ui_settings({"team": "Perf"})[0]["team"], "perf")
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_a_selected_team_filters_every_card(self) -> None:
+        # Each card's list, as its render function selects it: one team's entries while that team is
+        # selected (the machine's alerts too), every entry with none.
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
+const ui = { topic: null }, rank = () => 0, PRIO_RANK = {};  // the tasks' order is not under test
+eval([page.match(/^const inTopic = .*$/m)[0], page.match(/^const rosterInTopic = .*$/m)[0]].join("\n").replace(/^const /gm, "var ") + "\n" + fn("topicTree"));
+// The statement of `name` in the body of `render` that declares the card's list `list`.
+const pick = (render, list) => {
+  const stmt = fn(render).match(new RegExp("^\\s*const " + list + " = [^;]*;", "m"))[0];
+  return eval("(s, g) => { " + stmt + " return " + list + "; }");
+};
+const lists = { jobs: pick("renderJobs", "jobs"), roster: pick("renderRoster", "rs"), alerts: pick("renderAlerts", "as"),
+                tasks: pick("renderTasks", "ts"), messages: pick("renderMessages", "ms"), prs: pick("renderPRs", "trees"),
+                terminals: pick("termSync", "teams") };
+const s = { token: "k", jobs: [{ team: "a" }, { team: "b" }], roster: [{ topics: ["a"] }, { topics: ["b"] }],
+            alerts: [{ topic: "a" }, { topic: "b" }, { topic: null }], tasks: [{ topic: "a", state: "assigned", id: 1 }, { topic: "b", state: "assigned", id: 2 }],
+            messages: [{ topic: "a" }, { topic: "b" }], managed: [{ topic: "a" }, { topic: "b" }] };
+const g = { trees: [{ topics: ["a"], children: [] }, { topics: ["b"], children: [] }] };
+const counts = () => Object.fromEntries(Object.entries(lists).map(([k, f]) => [k, f(s, g).length]));
+assert.deepEqual(counts(), { jobs: 2, roster: 2, alerts: 3, tasks: 2, messages: 2, prs: 2, terminals: 2 });
+ui.topic = "a";
+assert.deepEqual(counts(), { jobs: 1, roster: 1, alerts: 2, tasks: 1, messages: 1, prs: 1, terminals: 1 });
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_compact_clock(self) -> None:

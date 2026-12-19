@@ -171,14 +171,17 @@ def parse_pr_links(value: Any) -> str | dict[str, str] | None:
 
 def pr_groups(watches: list[dict[str, Any]], pr_links: str | dict[str, str] = "github") -> list[dict[str, Any]]:
     """Watched PRs by repository (`label`: without the owner unless that is ambiguous), each as
-    stack chains of `{number, url, state, title, agents}` (for one line of text) and as `trees`
+    stack chains of `{number, url, state, title, agents, topics}` (for one line of text; `topics`
+    are the teams watching the PR) and as `trees`
     (each PR with the PRs stacked on it as `children`). A PR's state comes from its most
     recently polled watch; `stacked` stays only on a PR whose base is not watched (in a chain:
     on its first PR)."""
     latest: dict[tuple[str, int], dict[str, Any]] = {}
     agents: dict[tuple[str, int], set[str]] = {}
+    teams: dict[tuple[str, int], set[str]] = {}
     for pw in watches:
         key = (pw["repo"], pw["number"])
+        teams.setdefault(key, set()).add(str(pw.get("topic") or ""))
         agents.setdefault(key, set()).add(str(pw.get("agent_disp") or pw.get("agent") or ""))
         if key not in latest or pw.get("polled_at", 0) > latest[key].get("polled_at", 0):
             latest[key] = pw
@@ -206,6 +209,7 @@ def pr_groups(watches: list[dict[str, Any]], pr_links: str | dict[str, str] = "g
                     "state": state,
                     "title": str(((snap or {}).get("pr") or {}).get("title") or ""),
                     "agents": sorted(a for a in agents[(repo, n)] if a),
+                    "topics": sorted(t for t in teams[(repo, n)] if t),
                 })
             chains.append(items)
         children = pr_children(by_repo[repo])

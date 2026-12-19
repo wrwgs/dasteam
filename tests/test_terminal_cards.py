@@ -44,7 +44,7 @@ class Node {
              remove: k => { n.className = n.className.split(" ").filter(x => x && x !== k).join(" "); } };
   }
 }
-const ids = { roster: new Node("div"), addbody: new Node("div") };
+const ids = { roster: new Node("div"), addbody: new Node("div"), termaddbtn: new Node("button") };
 const document = { getElementById: id => ids[id] || (ids[id] = new Node("x")), activeElement: null, documentElement: { clientWidth: 1600 } };
 const el = (tag, attrs, ...kids) => {
   const n = new Node(tag); attrs = attrs || {};
@@ -54,7 +54,7 @@ const el = (tag, attrs, ...kids) => {
   n.textContent += kids.flat().filter(k => typeof k === "string").join(""); return n;
 };
 let activePopup = null; const setPopup = k => { activePopup = k; };
-const ui = { openKids: new Set(), openAsleep: new Set() };
+const ui = { topic: "t", openKids: new Set(), openAsleep: new Set() };
 const texts = {}, setText = (id, t) => { texts[id] = t; };
 const shortModel = x => x, age = x => String(x), memberCard = () => null, toggleKids = () => {}, toggleAsleep = () => {};
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
@@ -65,11 +65,11 @@ let renders = 0; const render = () => { renders++; };
 const speechMic = () => new Node("button"), speechCancel = () => {};  // the speech input is tested in test_speech_input.py
 const openDir = () => {}, addCard = team => ({ team, box: new Node("add") });  // as the page's: its team and its form
 const addSync = (a, team) => { a.team = team; };  // as the page's: the form follows each snapshot of its team
-eval(["term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState",
+eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState",
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
-        "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "addOpen", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
@@ -128,6 +128,7 @@ const s = snap(roster, [member("Ada"), member("Zed")]);
 show(s);
 assert.deepEqual(names(), ["T:Ada", "Plain", "T:Zed"]);
 assert.equal(texts.rcount, "4");
+assert.equal(ids.termaddbtn.hidden, false);
 const ada = T.term.cards.get("term:t/ada");
 assert.deepEqual(texts_(entry(item("T:Ada"))).slice(-2), ["running", "□"]);
 assert.ok(texts_(entry(item("T:Zed"))).includes("not joined"));
@@ -159,12 +160,12 @@ assert.equal(item("T:Ada"), kept);
 assert.equal(ids.roster.firstElementChild, tree);
 assert.ok(!moved.includes(kept) && !moved.includes(tree));
 
-// The team no longer managed here: the cards are detached and go, the roster's entries are plain;
-// this browser keeps the card open, by team and member, and it opens again when the team is managed
-// here again.
+// Another team: the cards are detached and go, the roster's entries are plain; this browser keeps
+// the card open, by team and member, and it opens again when the team is shown again.
 show({ ...s, managed: [] });
 assert.deepEqual([ada.open, T.term.cards.size, names()], [false, 0, ["Ada", "Plain"]]);
 assert.deepEqual(T.layoutRec().open, ["term:t/ada"]);
+assert.equal(ids.termaddbtn.hidden, true);
 show(s);
 const again = T.term.cards.get("term:t/ada");
 assert.notEqual(again, ada);
@@ -192,7 +193,7 @@ assert.ok(!texts_(entry(item("T:Ada"))).some(t => /^on /.test(t)));
 assert.ok(!texts_(local.box.children[0]).some(t => /^on /.test(t)));
 """, str(PAGE)], check=True)
 
-    def test_every_managed_team_has_its_cards_and_add_member(self) -> None:
+    def test_the_all_teams_view_has_every_managed_teams_cards(self) -> None:
         subprocess.run(["node", "-e", ROSTER + r"""
 // Two managed teams with a member of the same name: Ada of t is on the roster, Ada of u never joined.
 const two = { token: "k", t: 10, roster: [row("Ada"), row("Plain")],
@@ -201,14 +202,16 @@ const two = { token: "k", t: 10, roster: [row("Ada"), row("Plain")],
 const teamNodes = () => ids.roster.firstElementChild.children;
 const teamOf = i => [teamNodes()[i].children[0].textContent, teamNodes()[i].children[1].children.map(nameOf)];
 const header = c => c.box.children[0];
-// Every team: a card per member of each managed team, by team and member, each with its team in its
-// header; each team's roster entry leads to its own card.
+// All teams: a card per member of each managed team, by team and member, each with its team in its
+// header; each team's roster entry leads to its own card. Add member and the host need one team.
+ui.topic = null;
 show(two);
 const t = T.term.cards.get("term:t/ada"), u = T.term.cards.get("term:u/ada");
 assert.ok(t && u && t !== u);
 assert.deepEqual([t.id, t.topic, u.id, u.topic, T.term.cards.size], ["term:t/ada", "t", "term:u/ada", "u", 2]);
 assert.deepEqual([teamOf(0), teamOf(1)], [["t", ["T:Ada", "Plain"]], ["u", ["T:Ada"]]]);
 assert.deepEqual([texts_(header(t)).slice(0, 2), texts_(header(u)).slice(0, 2)], [["Ada", "t"], ["Ada", "u"]]);
+assert.deepEqual([ids.termaddbtn.hidden, texts.termhost], [true, ""]);
 // Ada of u never joined: her entry does not show the state of Ada of t, who did.
 assert.ok(texts_(entry(teamNodes()[1].children[1].children[0])).includes("not joined"));
 assert.ok(!texts_(entry(teamNodes()[0].children[1].children[0])).includes("not joined"));
@@ -220,32 +223,29 @@ assert.deepEqual([t.open, T.layoutRec().open], [true, ["term:u/ada", "term:t/ada
 const kept = [0, 1].map(i => teamNodes()[i].children[1].children[0]);
 show(two);
 assert.deepEqual([0, 1].map(i => teamNodes()[i].children[1].children[0]), kept);
-// Each team has its host beside its name and + Member on its line, which opens the Add member form
-// of that team: built
-// for it, kept while it opens again for the same team, built anew for another; it follows its team's
-// snapshots, and goes when its team is no longer managed here.
-const addOf = i => teamNodes()[i].children[2].children.find(n => n.textContent === "+ Member");
-const click = { stopPropagation() {} };
-assert.deepEqual([0, 1].map(i => [teamNodes()[i].children[0].children[0].textContent, texts_(teamNodes()[i].children[2])]),
-                 [["on h", ["+ Terminal", "+ Member"]], ["on g", ["+ Terminal", "+ Member"]]]);
-addOf(1).on.click(click);
-const formU = T.term.add;
-assert.deepEqual([activePopup, formU.team.topic, ids.addbody.children[0] === formU.box, texts.addhost], ["addmember", "u", true, "runs `dasteam managed add` on g"]);
-activePopup = null; addOf(1).on.click(click);
-assert.deepEqual([activePopup, T.term.add === formU], ["addmember", true]);
-addOf(0).on.click(click);
-assert.deepEqual([T.term.add.team.topic, T.term.add === formU, ids.addbody.children[0] === T.term.add.box, texts.addhost], ["t", false, true, "runs `dasteam managed add` on h"]);
-show({ ...two, managed: [{ ...two.managed[0], host: "h2" }, two.managed[1]] });
-assert.deepEqual([T.term.add.team.host, activePopup], ["h2", "addmember"]);
-show({ ...two, managed: [two.managed[1]] });
-assert.deepEqual([T.term.add, ids.addbody.children.length, activePopup], [null, 0, null]);
+// A team selected: its own cards only, as today; the other team's detach and go, its own stay
+// open, without its team in the header; Add member and the host are the team's.
+ui.topic = "t";
 show(two);
+assert.deepEqual([[...T.term.cards.keys()], T.term.cards.get("term:t/ada") === t, t.open, u.open], [["term:t/ada"], true, true, false]);
+assert.deepEqual([teamNodes().length, teamOf(0)], [1, ["t", ["T:Ada", "Plain"]]]);
+assert.deepEqual([texts_(header(t)).slice(0, 2), ids.termaddbtn.hidden, texts.termhost], [["Ada", "running"], false, "on h"]);
+// Back to all teams: t's card stays, u's comes back and opens again (this browser kept it open).
+ui.topic = null;
+show(two);
+const u2 = T.term.cards.get("term:u/ada");
+assert.deepEqual([T.term.cards.get("term:t/ada") === t, u2 !== u, u2.open, [ids.termaddbtn.hidden, texts.termhost]], [true, true, true, [true, ""]]);
+// The other team selected: t's card detaches, u's stays.
+ui.topic = "u";
+show(two);
+assert.deepEqual([[...T.term.cards.keys()], t.open, T.term.cards.get("term:u/ada") === u2, u2.open, texts.termhost], [["term:u/ada"], false, true, true, "on g"]);
 // A member removed from one team takes only its own card and saved state with it.
+ui.topic = null;
 show({ ...two, managed: [two.managed[0], { ...two.managed[1], members: [] }] });
 assert.deepEqual([[...T.term.cards.keys()], T.layoutRec().open], [["term:t/ada"], ["term:t/ada"]]);
-// Without the token, no team is managed on the page: no host beside its name.
+// Without the token, no team is managed on the page.
 show({ ...two, token: null });
-assert.deepEqual([T.term.cards.size, teamOf(0), teamNodes()[0].children[0].children[0].textContent], [0, ["t", ["Ada", "Plain"]], ""]);
+assert.deepEqual([T.term.cards.size, teamOf(0)], [0, ["t", ["Ada", "Plain"]]]);
 """, str(PAGE)], check=True)
 
     def test_asleep_members_fold_at_the_end_of_their_team(self) -> None:
@@ -357,14 +357,14 @@ const at = (...ts) => ({ token: "k", t: 10, roster: [row("Ada")], managed: ts })
 const shellsOf = i => ids.roster.firstElementChild.children[i].children[2];  // a team node: label, members, shells
 // A team's shells: a card each, open while they run (attached in every browser, in the saved
 // record), by team and `_shell-<N>` (no member's key starts with "_"); not roster entries: a line of
-// their own after the members, with + Terminal and + Member.
+// their own after the members, with + Terminal.
 show(at(team("t", [shell(1), shell(2)])));
 const s1 = T.term.cards.get("term:t/_shell-1"), s2 = T.term.cards.get("term:t/_shell-2");
 assert.deepEqual([s1.shell, s1.name, s1.path, s2.path], [true, "shell-1", "term/t/shells/1", "term/t/shells/2"]);
 assert.deepEqual([attached, T.layoutRec().open], [["shell-1", "shell-2"], ["term:t/_shell-1", "term:t/_shell-2"]]);
 assert.deepEqual(names(), ["T:Ada"]);
 assert.equal(texts.rcount, "1");
-assert.deepEqual(texts_(shellsOf(0)), ["shell-1", "shell-2", "+ Terminal", "+ Member"]);
+assert.deepEqual(texts_(shellsOf(0)), ["shell-1", "shell-2", "+ Terminal"]);
 assert.ok(!texts_(s1.box).includes("Files") && !texts_(s1.box).includes("Start"));  // no member's buttons
 assert.ok(s1.box.all().includes(s1.mic));
 shellsOf(0).children[1].on.click();  // an entry brings its card into view
@@ -412,7 +412,7 @@ await shellClose(c2);
 assert.deepEqual([posted.pop(), T.term.cards.has(c2.id), c2.open, T.layoutRec().open], [["term/t/shells/2/close", { force: true }], false, false, ["term:t/_shell-3"]]);
 // The snapshots that still list it (the host publishes every 2 s) do not bring it back.
 show(at(team("t", [shell(2), shell(3)])));
-assert.deepEqual([T.term.cards.has(c2.id), texts_(shellsOf(0))], [false, ["shell-3", "+ Terminal", "+ Member"]]);
+assert.deepEqual([T.term.cards.has(c2.id), texts_(shellsOf(0))], [false, ["shell-3", "+ Terminal"]]);
 show(at(team("t", [shell(3)])));
 assert.equal(T.term.closedShells.size, 0);
 // An idle shell closes at the first click.
@@ -420,14 +420,16 @@ reply = { name: "shell-3", closed: true, running: [] };
 await shellClose(T.term.cards.get("term:t/_shell-3"));
 assert.deepEqual([posted.pop()[1], T.term.cards.size], [{ force: false }, 1]);
 
-// Every team: + Terminal per managed team (one per host), each with its own shells.
+// All teams: + Terminal per managed team (one per host), each with its own shells.
+ui.topic = null;
 show(at(team("t", [shell(1)]), { ...team("u", [shell(1)]), host: "g" }));
-assert.deepEqual([texts_(shellsOf(0)), texts_(shellsOf(1))], [["shell-1", "+ Terminal", "+ Member"], ["shell-1", "+ Terminal", "+ Member"]]);
+assert.deepEqual([texts_(shellsOf(0)), texts_(shellsOf(1))], [["shell-1", "+ Terminal"], ["shell-1", "+ Terminal"]]);
 const u1 = T.term.cards.get("term:u/_shell-1");
 assert.deepEqual([u1.path, texts_(u1.box.children[0]).slice(0, 2)], ["term/u/shells/1", ["shell-1", "u"]]);
-// A managed team with no member shown still has its + Terminal and + Member.
+// A managed team with no member shown still has its + Terminal.
+ui.topic = "t";
 show({ ...at({ ...team("t", []), members: [] }), roster: [] });
-assert.deepEqual(texts_(shellsOf(0)), ["+ Terminal", "+ Member"]);
+assert.deepEqual(texts_(shellsOf(0)), ["+ Terminal"]);
 })().catch(e => { console.error(e); process.exit(1); });
 """, str(PAGE)], check=True)
 
