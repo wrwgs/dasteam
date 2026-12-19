@@ -27,7 +27,8 @@ BLOCKED: dict[str, tuple[str, str]] = {
 }
 POOL = ("⊘", "pool")  # pool:<name>, pool:exclusive
 # needs:<names> (no online host has them), needs-all:<names> (no online host has them all):
-# the job requires capabilities (`queue.capabilities.needs_reason`).
+# the job requires capabilities (`queue.capabilities.needs_reason`); pinned:<host>[:<reason>] (its
+# job's pinned host is offline, or may not run it: `queue.scheduler.plan`).
 NEEDS = "⚙"
 
 
@@ -43,6 +44,12 @@ def describe(reason: str) -> tuple[str, str]:
     if reason.startswith("needs-all:"):
         names = reason[len("needs-all:"):].split(",")
         return NEEDS, f"needs {', '.join(names)}: no online host has them all"
+    if reason.startswith("pinned:"):
+        host, _, why = reason[len("pinned:"):].partition(":")
+        if not why:
+            return NEEDS, f"pinned to {host}: it is not online"
+        lacks = why[len("needs:"):].replace(",", ", ") if why.startswith("needs:") else None
+        return NEEDS, f"pinned to {host}, which may not run it: " + (f"it lacks {lacks}" if lacks else why)
     return "·", reason
 
 

@@ -193,6 +193,10 @@ class QueueConfig:
     # (`queue train-serve`, daemon `trainer`); none by default, so a host without PyTorch or
     # without the wish to train starts none.
     train_hosts: list[str] = field(default_factory=list)
+    # The teams whose jobs may pin a host (`queue submit --pin`, docs/queue.md "pin"): a pin is
+    # for the queue's own tests, so a submit whose job's team is not listed is refused. None by
+    # default: no job may pin.
+    pin_teams: list[str] = field(default_factory=list)
     # Settings of the queue's table that are no longer read (`REMOVED_QUEUE_KEYS`), with why; the
     # dispatcher says so once at its start. Like any key the parser does not know, they change
     # nothing.
@@ -557,6 +561,11 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         if not isinstance(raw["train_hosts"], list):
             raise ValueError(f"queues.{name}.train_hosts must be a list of host names")
         qc.train_hosts = [str(x).strip() for x in raw["train_hosts"] if str(x).strip()]
+    if "pin_teams" in raw:
+        teams = raw["pin_teams"]
+        if not isinstance(teams, list) or any(not isinstance(team, str) or not team.strip() for team in teams):
+            raise ValueError(f"queues.{name}.pin_teams must be a list of team names")
+        qc.pin_teams = [team.strip() for team in teams]
     if "train_exclude" in raw:
         qc.train_exclude = _train_exclude(name, raw["train_exclude"])
     if "train_half_life_h" in raw:

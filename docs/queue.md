@@ -10,6 +10,7 @@ How work is described, admitted, placed, run and contained. The `queue` skill te
 - [Priorities, approval and exclusive shards](#priorities-approval-and-exclusive-shards)
 - [`after`: builds a shard needs](#after-builds-a-shard-needs)
 - [`requires`: capabilities of a host](#requires-capabilities-of-a-host)
+- [`pin`: one host, for the queue's own tests](#pin-one-host-for-the-queues-own-tests)
 - [The scheduler](#the-scheduler)
 - [Placement](#placement)
 - [Admission control](#admission-control)
@@ -234,7 +235,17 @@ node = "node --version"
 
 A test that skips when its software is missing passes on a host without it, so a shard that runs it states the name too: otherwise it may land on such a host and the test does not run.
 
-Each host runs the probes at its start (the dispatcher for its own host; each worker the dispatcher's probes, which it receives with its commands), each under a 60 s timeout on a thread of its own, and publishes the set it has (`queue workers`, the dashboard). A host that has not finished probing has none. A shard is placed only on a host that has every name it requires; while no online host has them it waits (`queue show`: `needs torch: no online host has it`, glyph `⚙`). A name the config does not define is refused at submit. A manifest never names a host.
+Each host runs the probes at its start (the dispatcher for its own host; each worker the dispatcher's probes, which it receives with its commands), each under a 60 s timeout on a thread of its own, and publishes the set it has (`queue workers`, the dashboard). A host that has not finished probing has none. A shard is placed only on a host that has every name it requires; while no online host has them it waits (`queue show`: `needs torch: no online host has it`, glyph `⚙`). A name the config does not define is refused at submit. An ordinary manifest never names a host ([`pin`](#pin-one-host-for-the-queues-own-tests) is for the queue's own tests).
+
+## `pin`: one host, for the queue's own tests
+
+A test of the queue itself (dasteam's own tests: placement, a worker's behaviour) may need its job on one named host. Only those name a host; ordinary work never does, as placement is the queue's. The job states it at the top of its manifest, `"pin": "<host>"` with `"pin_reason": "<why>"` (single command, or over a manifest's: `--pin HOST --pin-reason WHY`). Every shard of the job is placed only on that host: the pin is a host filter in the same place as `requires` (a host that is not the pinned one is not eligible), so the pinned host is chosen even where another would finish sooner, and the shard still meets that host's own rules (its capabilities, host trees, what it accepts).
+
+- **The reason is required**: a pin without `pin_reason` (or with an empty one), and a reason without a pin, are refused at submit.
+- **Only a team in `pin_teams` may pin**: `[queues.<q>] pin_teams = ["<team>", ...]` names the teams whose jobs may pin (by default none). The team is the job's (`--team`, else the submitter's), and a pin from any other is refused at submit (`pin refused: team 'X' is not in this queue's pin_teams`). A job without a pin is unaffected.
+- **The host must be the queue's**: the dispatcher's host (by the name it publishes, `queue workers`) or a registered worker, online or not; any other name is refused at submit, naming the hosts.
+- **An offline host makes the job wait**, as a shard whose capabilities no online host has does (`queue show`: `pinned to mac2: it is not online`, glyph `⚙`); when the pinned host is online but may not run a shard whatever the load, the shard waits with that host's reason (`pinned to mac2, which may not run it: it lacks torch`).
+- **Recorded on the job**: the manifest keeps `pin` (`{"host", "reason"}`), `queue show` prints `pinned to <host>: <reason>`, and every start event of the job carries `pin`.
 
 ## The scheduler
 
@@ -243,7 +254,7 @@ The dispatcher (`queue serve`) is the queue's single scheduler and its only writ
 1. **Job cap.** A higher class drains first at the job cap, which is off unless `job_cap` is set.
 2. **Aging and backfill.** A shard that waited `aging_s` (180 s; `medium` after twice that, `low` never) holds room for itself against same-or-lower priorities, checked every `aging_every` (10) dispatches. Under a hold, a shard starts only by EASY backfill: it writes nothing the held shard writes in the same landing tree, and ends before the held shard's predicted start or leaves it its CPU, memory and pools.
 3. **Fair share and admission.** Candidates are taken by hierarchical weighted fair share (team, then class 6:3:1, then member) over a 30-minute window, with a CPU overrun penalty after the ramp (`ramp_s`, 30 s). Each is admitted against the CPU budget and the memory room of its host ([prediction.md](prediction.md#admission)). Starts per tick are paced: a worker with a queue memory cgroup admits as many as its budgets allow, others four (`max_starts_per_tick` overrides; 0 removes pacing).
-4. **Wait reasons.** Each ready shard that does not start records why (`shards.blocked_why`), shown as a glyph and words: `◔` CPU busy or throttled, `▤` memory short or reclaim, `✎` a write lock, `⊘` a pool, `⇠` room held for an older job, `⇡` a higher class waits, `◆` an exclusive job waits for its host to empty, `≡` the job cap, `⋯` start pacing, `?` an architect's approval, `↯` preempted, `⚙` a capability no online host has, `⚒` its builds run on the host it was placed on (or, failing, a build it needs failed on every host that may run it: the shard fails).
+4. **Wait reasons.** Each ready shard that does not start records why (`shards.blocked_why`), shown as a glyph and words: `◔` CPU busy or throttled, `▤` memory short or reclaim, `✎` a write lock, `⊘` a pool, `⇠` room held for an older job, `⇡` a higher class waits, `◆` an exclusive job waits for its host to empty, `≡` the job cap, `⋯` start pacing, `?` an architect's approval, `↯` preempted, `⚙` a capability no online host has (or its pinned host is offline or may not run it), `⚒` its builds run on the host it was placed on (or, failing, a build it needs failed on every host that may run it: the shard fails).
 
 Shards that write the same path, or an ancestor or descendant of it, never run together in the same landing tree. The shared submitter workspace is one scope; a worker's per-job host tree is another, identified by the job and worker. Consequently, a workspace writer does not exclude a host-tree writer of the same submitted paths, and host-tree writers of different jobs do not exclude each other. Writers in one job's tree on one worker still exclude each other.
 
@@ -251,7 +262,7 @@ The dispatcher keeps the history of finished runs from tick to tick and reads on
 
 ## Placement
 
-Placement is the queue's; a manifest names no host (`remote`, `per_host` and `host_tree` are accepted and ignored, with one note).
+Placement is the queue's; a manifest names no host (`remote`, `per_host` and `host_tree` are accepted and ignored, with one note), except a [`pin`](#pin-one-host-for-the-queues-own-tests) of the queue's own tests.
 
 Each tick, every ready shard goes to the host where it would finish first, and may start this tick only there, by the admission rules; nothing binds a job to a host, so one job runs on several hosts at once. For a shard s on an eligible host h:
 
@@ -275,7 +286,7 @@ What stays bound:
 
 - **Writing tasks stay home** in a job with builds: a task that declares writes runs where its writes land, the submitter's workspace on the dispatcher's host, not a host's copy of it; so does every shard after it (its inputs are there). In a job without builds every host runs in the shared workspace, so its writers are placed like other shards.
 - **A build outside the workspace** (its `cwd` or a write outside it: a Cargo target elsewhere, an artifact cache) runs on the dispatcher's host, and so does every shard after it.
-- **Exclusive shards** run only on the dispatcher's host, which drains for one waiting there, except for the builds it waits for ([below](#build-outputs-per-host)); **capabilities** bind a shard to the hosts that have every name it `requires`.
+- **Exclusive shards** run only on the dispatcher's host, which drains for one waiting there, except for the builds it waits for ([below](#build-outputs-per-host)); **capabilities** bind a shard to the hosts that have every name it `requires`; a **pin** binds every shard of its job to the pinned host.
 - The work of those shards that waits for its `after` (`pending`) counts as ahead on the dispatcher's host for the shards of other jobs, as it will run nowhere else.
 - **A tree that could not be used**: when a shard cannot use its job's copy of the workspace on a worker (exit 69: the file limit, or the tree is gone under outputs recorded there), the job runs no more shards in a tree on that worker (`jobs.tree_unusable`), its build outputs there are dropped, and the shard is placed again.
 
@@ -380,7 +391,7 @@ A `wait` event gives a shard's reason, as the plan decided it over all hosts; it
 - `ready`: all of them; `untargeted`: those without a host to start on this tick (their job is not bound and was not weighed onto a host, e.g. at the job cap).
 - `hosts.<host>` (the dispatcher host under its name): `eligible`, those it could take (its job bound to it, or not bound and allowed there whatever the load); `target`, those whose job is bound to it or was weighed onto it this tick; `started`, those the plan starts there; and `why`, every other one by the reason it did not start there.
 
-The reason is, in this order: why it may not run there whatever the load (`needs:<capabilities>` this host lacks, `home-only` (a build outside the workspace or, in a job with builds, a writing task, and the shards after them), `no-host-trees` (a build on a worker without host trees), `tree-unusable` (a worker whose copy of the job's workspace could not be used), `kind-not-accepted`, `no-exclusive` (an exclusive shard on a worker), `bound-to-other-host` (a build's instance, which runs on the host it names)); else `target-other-host`, placed onto another host this tick (by earliest predicted finish, [above](#placement)); else this host's last admission check of it (`cpu`, `mem`, `writes`, `pace`, `aged-hold`, `pool:<name>`, or the host's backpressure: `cpu_throttled`, `reclaim`, `swap_out`, `preempted`); else `drain-for-exclusive`; else its `wait` reason (`jobcap`, `drain-for-higher-prio`, `aged-hold-writes`, ...).
+The reason is, in this order: why it may not run there whatever the load (`needs:<capabilities>` this host lacks, `home-only` (a build outside the workspace or, in a job with builds, a writing task, and the shards after them), `no-host-trees` (a build on a worker without host trees), `tree-unusable` (a worker whose copy of the job's workspace could not be used), `kind-not-accepted`, `no-exclusive` (an exclusive shard on a worker), `bound-to-other-host` (a build's instance, which runs on the host it names), `pinned-to-other-host` (its job is pinned to another host)); else `target-other-host`, placed onto another host this tick (by earliest predicted finish, [above](#placement)); else this host's last admission check of it (`cpu`, `mem`, `writes`, `pace`, `aged-hold`, `pool:<name>`, or the host's backpressure: `cpu_throttled`, `reclaim`, `swap_out`, `preempted`); else `drain-for-exclusive`; else its `wait` reason (`jobcap`, `drain-for-higher-prio`, `aged-hold-writes`, ...).
 
 It is logged at a tick when it differs from the last one logged and at least 6 ticks have passed since that one (the first tick of a dispatcher logs it), so it holds from its `t` until the next, except for changes that lasted under 6 ticks. Cost: its size grows with the hosts and the distinct reasons, not with the shards (about 300 to 500 bytes for two hosts); at most one per 6 ticks, about 80 bytes per tick at most beside the tick event's 1.5 KB. Logging only: no decision reads it.
 
@@ -439,6 +450,7 @@ The `worker_received_at` and `worker_launch_at` keys are present only for a run 
 | `class_weights`, `nice_by_prio` | 6:3:1, 5/12/19 | Per class |
 | `teams`, `pools` | `{}`, `{exclusive = 1}` | Fair-share weight per team (`teams.<topic>.weight`, 1); named pools |
 | `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
+| `pin_teams` | `[]` (none) | Teams whose jobs may [pin](#pin-one-host-for-the-queues-own-tests) a host |
 | `services` | `[]` | Shared services (names, or `[queues.<q>.services.<name>]` tables) |
 | `remote_dir` | none | Shared directory for remote shard logs and `$QUEUE_OUT` |
 | `archive_transfer`, `archive_cache_gib` | false, 20 | [Archive transfer](#archive-transfer) of build outputs over `remote_dir`; its cache cap |

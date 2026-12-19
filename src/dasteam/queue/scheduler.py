@@ -36,6 +36,10 @@ Core invariants:
   probes found, `capabilities.py`) hold every name it `requires` (a job placed as one unit: every
   name its shards require); while no online host has them, it waits with the reason
   `needs:<names>` (`needs_reason`). A shard that requires nothing is placed as before
+- Pin: a job that names a host (`manifest["pin"]`, `plan(local_name=...)` resolving the
+  dispatcher's own name) is placed only there, by the same filter (`ineligible_reason`); while
+  that host is offline its shards wait (`pinned:<host>`), and while it may not run one whatever
+  the load, with its reason there (`pinned:<host>:<reason>`)
 """
 
 from __future__ import annotations
@@ -1629,6 +1633,9 @@ class CandidateShard:
     in_tree: bool = True
     # The capabilities it requires (its `requires`): it runs only on a host that has every one.
     requires: frozenset[str] = frozenset()
+    # The host its job is pinned to (`manifest["pin"]`, as a placement name: `LOCAL_HOST` for the
+    # dispatcher's), or None: it is placed only there.
+    pin: str | None = None
     # The workers whose copy of its job's workspace could not be used (`jobs.tree_unusable`).
     tree_unusable: frozenset[str] = frozenset()
     # The placement pass's choice for it, for the start event: host, predicted start, run and
@@ -2072,6 +2079,8 @@ class _WorkerState:
             return "no-exclusive"
         if target is not None:
             return None if self.host == target else "bound-to-other-host"
+        if cand.pin is not None and self.host != cand.pin:
+            return "pinned-to-other-host"
         return self.placement_reason(cand)
 
     def placement_reason(self, cand: CandidateShard) -> str | None:
@@ -2226,6 +2235,7 @@ def plan(
     capabilities: frozenset[str] = frozenset(),
     host_builds: Callable[[str, str, str], tuple[str, float] | None] | None = None,
     fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
+    local_name: str | None = None,
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
     `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any.
@@ -2236,6 +2246,7 @@ def plan(
     from `history` (`default_plan_estimate`), one for every worker. `history` also gives the
     measured peak a started shard's kill cap is set from (containment, not planning).
     `capabilities`: the local host's, when `workers` is omitted (else each view's own).
+    `local_name`: the dispatcher host's name, which a job's pin (`manifest["pin"]`) may name.
     `host_builds`: where a job's build outputs are, `(job id, build shard id, host)` -> `("done",
     0.0)`, `("running", its remaining seconds)`, `("pending", None)` (asked for there, not started:
     its predicted duration there after its own builds), `("failed", None)` (it failed there: never)
@@ -2331,6 +2342,11 @@ def plan(
 
     jobs_by_id = {job["id"]: job for job in jobs}
 
+    def _pin(job: dict[str, Any]) -> str | None:
+        """The host the job is pinned to as a placement name (`LOCAL_HOST` for the dispatcher's)."""
+        host = (job["manifest"].get("pin") or {}).get("host")
+        return None if host is None else LOCAL_HOST if host == local_name else str(host)
+
     # Build ready candidate list
     candidates: list[CandidateShard] = []
     for job in jobs:
@@ -2382,6 +2398,7 @@ def plan(
                     home=home.get(sid),
                     in_tree=in_tree,
                     requires=frozenset(spec.get("requires") or ()),
+                    pin=_pin(job),
                     tree_unusable=frozenset(job.get("tree_unusable") or ()),
                 )
             )
@@ -2429,9 +2446,22 @@ def plan(
             and PRIO_RANK[c.prio] >= PRIO_RANK[drain_lead.prio]
         )
 
+    def _host_reason(c: CandidateShard) -> str | None:
+        """Why no host may run `c` whatever the load, None when one may: its pinned host offline
+        (`pinned:<host>`) or not taking it (`pinned:<host>:<its reason there>`), else the
+        capabilities no online host has (`needs_reason`)."""
+        if c.pin is not None:
+            pinned = next((w for w in worker_states if w.host == c.pin), None)
+            name = str(jobs_by_id[c.job_id]["manifest"]["pin"]["host"])
+            if pinned is None:
+                return f"pinned:{name}"
+            why = pinned.ineligible_reason(c, c.target)
+            return None if why is None else f"pinned:{name}:{why}"
+        return needs_reason(c.requires, (w.capabilities for w in worker_states))
+
     def _no_host_reason(c: CandidateShard) -> str:
-        """Why no host is eligible for `c`: the capabilities no online host has, else no worker."""
-        return needs_reason(c.requires, (w.capabilities for w in worker_states)) or "no-worker"
+        """Why no host is eligible for `c` (`_host_reason`), else no worker."""
+        return _host_reason(c) or "no-worker"
 
     if any(w.draining for w in worker_states):
         kept: list[CandidateShard] = []
@@ -2439,8 +2469,7 @@ def plan(
             if any(_usable(w, c) for w in worker_states):
                 kept.append(c)
             else:
-                res.blocked_reasons[(c.job_id, c.shard_id)] = (
-                    needs_reason(c.requires, (w.capabilities for w in worker_states)) or "drain-for-exclusive")
+                res.blocked_reasons[(c.job_id, c.shard_id)] = _host_reason(c) or "drain-for-exclusive"
         candidates = kept
 
     # Stage 1: Job-cap & class draining (global)
@@ -2539,7 +2568,7 @@ def plan(
                 expected_s=0.0, est=default_plan_estimate(history, spec) if estimate is None else None,
                 home=home.get(sid), in_tree=not no_build_job(job["manifest"]["shards"]),
                 requires=frozenset(spec.get("requires") or ()),
-                tree_unusable=frozenset(job.get("tree_unusable") or ()))
+                pin=_pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()))
             if estimate is not None:
                 got.estimator = functools.partial(estimate, got)
         return got
