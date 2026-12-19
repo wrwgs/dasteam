@@ -14,7 +14,6 @@ from unittest import mock
 
 from dasteam.config import DasteamConfig, QueueConfig, load_config
 from dasteam.daemon.server import start_daemon
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
@@ -87,14 +86,13 @@ class TestPlacement(_Base):
     def started_on_worker(self, script: dict) -> list[str]:
         """The shards a fake remote worker is given over three real dispatcher ticks, while the
         dispatcher's own host can start nothing."""
-        disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        disp = Dispatcher(self.store, self.cfg, queue_name="default")
         worker = FakeTreeWorker(self.store, "mac2", script)
         try:
-            with mock.patch.object(disp.sampler, "sample", return_value=SWAPPING):
-                for _ in range(3):
-                    worker.tick()
-                    disp.tick()
+            for _ in range(3):
                 worker.tick()
+                disp.tick()
+            worker.tick()
         finally:
             disp._release_lock()
         return worker.started

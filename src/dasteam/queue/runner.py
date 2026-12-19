@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
 import resource
@@ -330,56 +329,46 @@ def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, A
 
 
 def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, Any] | None, log_path: Path) -> None:
-    """After the command of a shard of a job with commit (`results`): a writer's result, made from
-    the tree it ran in and pushed to the git server (`receipt["result"]`), and in a checkout the
+    """After the command of a shard of a job with commit in a checkout (`results`): a writer's
+    result, made from the checkout and pushed to the git server (`receipt["result"]`), and the
     writes outside the job's declared ones, each reported once per lease (`receipt["undeclared"]`).
     A result that cannot be made or returned fails the attempt (`results.RESULT_EXIT`)."""
     wb = spec["writes_back"]
     tree = spec.get("tree") or {}
-    in_checkout = bool(tree.get("checkout"))
-    if not in_checkout and not wb.get("home"):
+    if not tree.get("checkout"):
         return
-    top = str((prep or {}).get("path") or "") if in_checkout else str(wb.get("root") or "")
+    top = str((prep or {}).get("path") or "")
     paths = [str(p) for p in wb.get("paths") or []]
     note: list[str] = []
-    pool = None
-    if in_checkout:
-        pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
-        url = source.project_url(pool.url, str((tree.get("source") or {}).get("project")))
-        alternates: list[str] = []
-    else:
-        url = str(wb.get("url") or "")
-        alternates = [os.path.join(url, "objects")]
+    pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
+    url = source.project_url(pool.url, str((tree.get("source") or {}).get("project")))
     try:
         if not top:
             raise results.ResultError("the tree it ran in is unknown")
-        with pool.job_lock(str(tree["job"])) if pool is not None else contextlib.nullcontext(None) as cid:
+        with pool.job_lock(str(tree["job"])) as cid:
             if paths:
                 receipt["result"] = results.make_result(
                     top, url=url, ref=str(wb["ref"]), commit=str(wb["commit"]),
                     overlays=list(wb.get("overlays") or []), paths=paths, job=str(spec.get("job_id")),
                     shard=str(spec.get("shard_id")), max_file_bytes=int(wb["max_file_bytes"]),
-                    max_total_bytes=int(wb["max_total_bytes"]), alternates=alternates,
-                    outputs=[str(p) for p in wb.get("build_paths") or []] if in_checkout else None)
+                    max_total_bytes=int(wb["max_total_bytes"]), alternates=[],
+                    outputs=[str(p) for p in wb.get("build_paths") or []])
                 if receipt["result"].get("ignored"):
                     note.append(f"dasteam results: {receipt['result']['n_ignored']} ignored files under the "
                                 "declared writes, not returned: " + ", ".join(receipt["result"]["ignored"][:20]))
-                if not in_checkout:
-                    receipt["result"]["home"] = True
-            if pool is not None and cid is not None:
-                end = now_ts()
-                rec = pool.lease_record(cid)
-                seen = set(rec.get("undeclared") or [])
-                found = [p for p in results.undeclared(top, [str(p) for p in wb.get("job_paths") or []]) if p not in seen]
-                me = str(spec.get("shard_id"))
-                start = float(((rec.get("runs") or {}).get(me) or [end])[0])
-                beside = sorted(s for s, (st, en) in (rec.get("runs") or {}).items()
-                                if s != me and float(st) < end and (en is None or float(en) > start))
-                pool.note(cid, run=(me, start, end), undeclared=found)
-                if found:
-                    receipt["undeclared"] = {"paths": found[:results.LIST_MAX], "n": len(found), "beside": beside}
-                    note.append(f"dasteam results: {len(found)} undeclared writes in the checkout, not returned: "
-                                + ", ".join(found[:20]))
+            end = now_ts()
+            rec = pool.lease_record(cid)
+            seen = set(rec.get("undeclared") or [])
+            found = [p for p in results.undeclared(top, [str(p) for p in wb.get("job_paths") or []]) if p not in seen]
+            me = str(spec.get("shard_id"))
+            start = float(((rec.get("runs") or {}).get(me) or [end])[0])
+            beside = sorted(s for s, (st, en) in (rec.get("runs") or {}).items()
+                            if s != me and float(st) < end and (en is None or float(en) > start))
+            pool.note(cid, run=(me, start, end), undeclared=found)
+            if found:
+                receipt["undeclared"] = {"paths": found[:results.LIST_MAX], "n": len(found), "beside": beside}
+                note.append(f"dasteam results: {len(found)} undeclared writes in the checkout, not returned: "
+                            + ", ".join(found[:20]))
     except (results.ResultError, checkouts.CheckoutError, gittree.GitError, OSError, KeyError, ValueError) as e:
         receipt.pop("result", None)
         receipt["result_error"] = str(e)

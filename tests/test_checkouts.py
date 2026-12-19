@@ -436,8 +436,7 @@ class _CheckoutJobCase(_Case):
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
                                                  cpu_limit_cores=1.0, git_root=str(self.git_root))
         self.store = LocalStore(self.cfg)
-        self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
-        self.c.load[self.c.coordinator] = _metrics()
+        self.c = Cluster(self.store, self.cfg, self.tmp, lock=False, coordinator=False)
         self.trees = self.tmp / "trees"
         self.worker: QueueWorker | None = None
 
@@ -635,8 +634,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
 
     def test_the_job_runs_in_a_checkout_of_its_commit_and_the_next_one_reuses_it(self) -> None:
         (self.ws / "src.txt").write_text("v2")  # uncommitted: in the job's commit
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             snap = self.submit("j-co")
             (self.ws / "src.txt").write_text("v3")  # after submit: not seen
@@ -671,8 +669,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
         return next(ln for ln in log.splitlines() if ln.startswith("aptos "))
 
     def test_aptos_core_outside_the_repository_is_read_where_it_is(self) -> None:
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit("j-co")
             in_checkout = self.run_job("j-co")
@@ -680,17 +677,24 @@ class TestEndToEndCheckout(_CheckoutJobCase):
         self.assertIn(f"{self.trees}/.checkouts/", log)
         self.assertEqual(self.aptos_line(in_checkout), f"aptos {self.aptos / 'Cargo.toml'} aptos v7")
 
-    def test_a_checkout_that_cannot_be_had_moves_the_job_home(self) -> None:
+    def test_a_checkout_that_cannot_be_had_marks_the_host_unusable_for_the_job(self) -> None:
         self.worker.checkouts = checkouts.CheckoutPool(self.trees, str(self.tmp / "nowhere"), limit=2)
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit("j-co")
-            job = self.run_job("j-co")
-        self.assertEqual((job["state"], job["tree_unusable"]), ("done", ["m2"]))
-        self.assertEqual({s["tree"] for s in job["shards"]}, {"home"})
+            deadline = time.time() + 30.0
+            while not self.store.get_job("j-co")["tree_unusable"]:
+                self.assertLess(time.time(), deadline, json.dumps(self.store.get_job("j-co")["shards"]))
+                self.c.tick()
+                time.sleep(0.05)
+            self.c.tick()
+        job = self.store.get_job("j-co")
+        self.assertEqual(job["tree_unusable"], ["m2"])
+        # No other host to run it: B waits, and m2 is not asked again.
+        self.assertEqual(next(sh for sh in job["shards"] if sh["shard_id"] == "B")["state"], "ready")
         prep = [e for e in map(json.loads, self.disp.events.path.read_text().splitlines())
                 if e.get("ev") == "tree_preparation" and e.get("ok") is False]
+        self.assertEqual(len(prep), 1)
         self.assertIn("git fetch: fatal:", prep[0]["reason"])
 
 

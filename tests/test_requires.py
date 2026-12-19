@@ -29,7 +29,7 @@ from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
 from cluster import git_server_toml, git_workspace
 from test_git_source import worker_config
-from test_job_placement import BUILD_JOB, NO_BUILD_JOB, PASS, QUEUE, FakeTreeWorker, _Case, commit_of
+from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, FakeTreeWorker, _Case, commit_of
 
 TORCH = {"torch": "exit 0"}  # the probe's command; replaced per host in these tests
 
@@ -55,21 +55,20 @@ class FakeCapWorker(FakeTreeWorker):
 
 
 class _CapCase(_Case):
-    """The dispatcher host and the worker mac2 of `test_job_placement`; the dispatcher defines
-    `torch`, which its own host has when `local_has_torch` and mac2 when `mac2_has_torch`."""
+    """The coordinator's build server and mac2 of `test_job_placement`; the dispatcher defines
+    `torch`, which the coordinator has when `local_has_torch` and mac2 when `mac2_has_torch`."""
 
     local_has_torch = False
     mac2_has_torch = False
 
     def setUp(self) -> None:
         super().setUp()
-        self.cfg.capabilities = {"torch": "exit 0" if self.local_has_torch else "exit 1"}
+        self.cfg.capabilities = {"torch": "exit 0"}
         self.c.restart()  # with the probes
-        self.disp._local_capabilities()
-        self.assertIsNotNone(self.disp._prober.wait(30.0))  # the dispatcher host's probes have run
+        self.home = FakeCapWorker(self.store, self.c.coordinator, has={"torch"} if self.local_has_torch else set())
         self.worker = FakeCapWorker(self.store, "mac2", cpu_budget=self.mac2_cores,
                                     has={"torch"} if self.mac2_has_torch else set())
-        self.rounds(1)  # mac2 gets the probes in its command and publishes what it has
+        self.rounds(1)  # each build server gets the probes in its command and publishes what it has
 
     @staticmethod
     def requiring(shards: list[dict], **requires: list[str]) -> list[dict]:
@@ -97,11 +96,11 @@ class TestOnlyTheWorkerHasIt(_CapCase):
         self.submit("j", self.requiring(BUILD_JOB, B=["torch"], T1=["torch"], T2=["torch"]))
         job = self.ticks("j")
         self.assertEqual((job["state"], sorted(self.worker.started)), ("done", ["B", "T1", "T2"]))
-        self.assertEqual(self.placed("j", "B")["finish_s"], {"mac2": 30.0})  # the dispatcher host is not weighed
+        self.assertEqual(self.placed("j", "B")["finish_s"], {"mac2": 30.0})  # the coordinator is not weighed
 
 
-class TestOnlyTheDispatcherHostHasIt(_CapCase):
-    """The dispatcher host has 1 core, mac2 8: without requires a job of width 2 goes to mac2."""
+class TestOnlyTheCoordinatorHasIt(_CapCase):
+    """The coordinator has 1 core, mac2 8: without requires a job of width 2 goes to mac2."""
 
     local_has_torch = True
 
@@ -112,13 +111,13 @@ class TestOnlyTheDispatcherHostHasIt(_CapCase):
 
     def test_a_shard_requiring_a_name_only_this_host_has_runs_here_after_its_build(self) -> None:
         """Only T2 requires torch: B and T1 run on mac2 (as without requires), T2 here, after B
-        has run here too (`B@__local__`)."""
+        has run here too (`B@coordinator`)."""
         self.submit("j", self.requiring(BUILD_JOB, T2=["torch"]))
         job = self.ticks("j")
         rows = self.rows(job)
         self.assertEqual((job["state"], self.worker.started), ("done", ["B", "T1"]))
-        self.assertEqual(list(self.placed("j", "T2")["finish_s"]), [self.cfg.queue_local_name])
-        self.assertEqual((self.on_mac2(rows["T2"]), rows[f"B@{LOCAL_HOST}"]["state"]), (False, "done"))
+        self.assertEqual(list(self.placed("j", "T2")["finish_s"]), [self.c.coordinator])
+        self.assertEqual((self.on_mac2(rows["T2"]), rows[f"B@{self.c.coordinator}"]["state"]), (False, "done"))
 
 
 class TestNoHostHasIt(_CapCase):
@@ -202,10 +201,9 @@ class _SubmitCase(unittest.TestCase):
     def dispatcher_defines(self, probes: dict[str, str]) -> None:
         """A dispatcher with `probes` in its config ran a tick: it published them."""
         self.cfg.capabilities = dict(probes)
-        disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE)
         try:
             disp.tick()
-            disp._prober.wait(30.0)
         finally:
             disp._release_lock()
 
@@ -311,19 +309,14 @@ class TestProbes(_SubmitCase):
         self.assertLess(time.monotonic() - t0, 5.0)
         self.assertEqual((got.has, got.absent), ([], {"slow": "the probe timed out after 0.3 s"}))
 
-    def test_the_dispatcher_publishes_its_hosts_set_and_sends_the_probes_to_workers(self) -> None:
+    def test_the_dispatcher_publishes_the_probes_and_sends_them_to_workers(self) -> None:
         self.cfg.capabilities = {"yes": "exit 0", "no": "exit 1"}
-        disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE)
         self.addCleanup(disp._release_lock)
         self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
-        disp.tick()
-        disp._prober.wait(30.0)
         tick = disp.tick()
-        self.assertEqual(tick["local"]["capabilities"], ["yes"])
         self.assertIsNone(tick["workers"]["mac2"]["capabilities"])  # it has not probed yet
-        meta = self.store.get_queue_meta(QUEUE, "capabilities")
-        self.assertEqual((meta["probes"], meta["local"]["probed"]["has"], meta["local"]["probed"]["absent"]),
-                         ({"yes": "exit 0", "no": "exit 1"}, ["yes"], {"no": "the probe exited 1"}))
+        self.assertEqual(self.store.get_queue_meta(QUEUE, "capabilities"), {"probes": {"yes": "exit 0", "no": "exit 1"}})
         self.assertEqual(self.store.get_queue_meta(QUEUE, worker_cmd_key("mac2"))["capabilities"],
                          {"yes": "exit 0", "no": "exit 1"})
 

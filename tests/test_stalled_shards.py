@@ -293,7 +293,6 @@ class TestServiceMemory(unittest.TestCase):
             store = LocalStore(cfg)
             try:
                 disp = Dispatcher(store, cfg, queue_name="q")
-                self.assertIn(name, disp.containment.shared_services)
                 disp._start_managed_services()
                 time.sleep(0.5)
                 first = pids()

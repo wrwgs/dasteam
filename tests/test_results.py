@@ -90,6 +90,8 @@ def _git_state(ws: Path) -> tuple[bytes, str, str, str]:
 
 # -- the result functions alone ------------------------------------------------------------------
 
+COORDINATOR = "coordinator"  # the coordinator's build server (`Cluster`)
+
 class TestResultFunctions(_Case):
     """`make_result` and `apply_result` on two clones of one repository: the writer's tree and the
     submitter's workspace."""
@@ -463,18 +465,19 @@ class TestPlacement(unittest.TestCase):
 
     def test_a_job_ends_only_once_its_apply_rows_have_ended(self) -> None:
         rows = [{"shard_id": s, "state": "done"} for s in ("B", "W", "S")]
-        rows.append({"shard_id": apply_id("W"), "state": "ready", "instance_of": "W"})
+        rows.append({"shard_id": apply_id("W", COORDINATOR), "state": "ready", "instance_of": "W"})
         job = _job(SHARDS[:3], rows)
         self.assertIsNone(job_terminal_state(job))
         rows[-1]["state"] = "done"
         self.assertEqual(job_terminal_state(job), "done")
-        self.assertEqual(shard_specs(job)[apply_id("W")]["writes"], ["/ws/res"])
+        self.assertEqual(shard_specs(job)[apply_id("W", COORDINATOR)]["writes"], ["/ws/res"])
 
 
 # -- end to end: a dispatcher and two workers with checkouts -------------------------------------
 
 class _ResultsCase(_Case):
-    """A dispatcher on a queue with a git server (one core, so builds go to the workers), and
+    """A dispatcher on a queue with a git server, the coordinator's build server (one core, so
+    builds go to the workers; results are applied there, on the submitting machine), and
     workers m2 (16 cores, 10 GiB free) and m3 (8 cores, 40 GiB free), both with checkouts.
     A job: build B, writer W after it (declares `res`), and the `extra` shards."""
 
@@ -578,7 +581,7 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertEqual((w["result"]["apply"]["state"], w["result"]["n_files"]), ("applied", 6))
         self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b changed")
-        self.assertEqual(self.row(job, apply_id("W"))["state"], "done")
+        self.assertEqual(self.row(job, apply_id("W", COORDINATOR))["state"], "done")
         self.assertEqual(_git_state(self.ws), before)  # the apply wrote no index, HEAD, stash or branch
         self.assertEqual([e["shard"] for e in self.events("writes_applied")], ["W"])
 
@@ -631,7 +634,7 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertEqual(self.row(job, "W")["attempt_host"], f"{REMOTE_HOST_PREFIX}m2")
         ap = self.row(job, apply_id("W", "m3"))
         self.assertEqual((ap["state"], ap["attempt_host"], ap["tree"]), ("done", f"{REMOTE_HOST_PREFIX}m3", "home"))
-        self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])
+        self.assertNotIn(apply_id("W", COORDINATOR), [s["shard_id"] for s in job["shards"]])
         self.assertEqual(self.row(job, "W")["result"]["apply"]["state"], "applied")
         self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
 
@@ -672,7 +675,8 @@ class TestResultsEndToEnd(_ResultsCase):
         # The apply row's receipt (kept) handled again, late: it holds no claim, so writes nothing.
         job = self.store.get_job("j11")
         updates: list[dict] = []
-        self.disp._take_result(job, self.row(job, apply_id("W")), {"id": apply_id("W"), "instance_of": "W"},
+        aid = apply_id("W", COORDINATOR)
+        self.disp._take_result(job, self.row(job, aid), {"id": aid, "instance_of": "W"},
                                {"apply": {"state": "kept", "clashes": ["res/b.txt"]}}, updates, time.time(),
                                worker=None, state="done")
         if updates:
@@ -693,20 +697,17 @@ class TestResultsEndToEnd(_ResultsCase):
             fn()
         return buf.getvalue()
 
-    def test_control_3_a_shard_after_the_writer_sees_its_writes_on_another_host_and_at_home(self) -> None:
+    def test_control_3_a_shard_after_the_writer_sees_its_writes_on_another_host(self) -> None:
         self.start()
         # S may not run on m2 (a test's stand-in for a host that cannot take it): it runs on m3.
-        # H may run only at home (the stand-in again): it runs there after W's result was applied.
         self.submit("j3", extra=[
             {"id": "S", "kind": "task", "after": ["W"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
-             "cmd": [sys.executable, "-c", READER]},
-            {"id": "H", "kind": "task", "after": ["W"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
              "cmd": [sys.executable, "-c", READER]},
         ])
         real = _WorkerState.ineligible_reason
 
         def not_s_on_m2(w: _WorkerState, cand: CandidateShard, target: str | None) -> str | None:
-            if (w.name, cand.shard_id) == ("m2", "S") or (cand.shard_id == "H" and not w.is_local):
+            if (w.name, cand.shard_id) == ("m2", "S"):
                 return "test:elsewhere"
             return real(w, cand, target)
         with mock.patch.object(_WorkerState, "ineligible_reason", not_s_on_m2):
@@ -717,32 +718,6 @@ class TestResultsEndToEnd(_ResultsCase):
         sees = "sees new from v1 | b changed | False | new.txt | True | False\n"
         self.assertIn(sees, self.log(job, "S"))  # in m3's checkout, without the undeclared write
         self.assertIn("checkouts-m3/.checkouts/", self.log(job, "S"))
-        self.assertEqual(self.row(job, "H")["tree"], "home")
-        self.assertIn(sees, self.log(job, "H"))
-        self.assertGreaterEqual(float(self.row(job, "H")["started_at"]),
-                                float(self.row(job, apply_id("W"))["ended_at"]))
-
-    def test_a_writer_at_home_writes_there_and_a_shard_after_it_on_a_worker_sees_its_result(self) -> None:
-        self.start()
-        self.submit("j3h", extra=[{"id": "S", "kind": "task", "after": ["W"], "cores": 1, "mem_gib": 0.5,
-                                   "expected_s": 30, "cmd": [sys.executable, "-c", READER]}])
-        real = _WorkerState.ineligible_reason
-
-        def placed(w: _WorkerState, cand: CandidateShard, target: str | None) -> str | None:
-            if (cand.shard_id == "W" and not w.is_local) or (cand.shard_id == "S" and w.name != "m3"):
-                return "test:placed"
-            return real(w, cand, target)
-        with mock.patch.object(_WorkerState, "ineligible_reason", placed):
-            job = self.run_job("j3h")
-        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
-        w = self.row(job, "W")
-        self.assertEqual(w["tree"], "home")
-        self.assertEqual((w["result"]["home"], w["result"]["apply"]["state"], w["result"]["n_files"]),
-                         (True, "applied", 6))
-        self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])  # nothing to apply
-        self.assertTrue((self.ws / "stray.txt").exists())  # at home every write lands, as before
-        self.assertEqual(self.row(job, "S")["attempt_host"], f"{REMOTE_HOST_PREFIX}m3")
-        self.assertIn("sees new from v1 | b changed | False | new.txt | True | False\n", self.log(job, "S"))
 
     def test_the_diff_of_a_result_and_the_sweep_of_its_refs(self) -> None:
         self.start()
@@ -776,7 +751,7 @@ class TestResultsEndToEnd(_ResultsCase):
         w = self.row(job, "W")
         self.assertEqual((job["state"], w["state"], w["attempt_host"]), ("failed", "failed", f"{REMOTE_HOST_PREFIX}m2"))
         self.assertEqual(w["result"]["apply"], {"state": "kept", "clashes": [], "reason": "the shard failed"})
-        self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])
+        self.assertNotIn(apply_id("W", COORDINATOR), [s["shard_id"] for s in job["shards"]])
         self.assertFalse((self.ws / "res" / "new.txt").exists())
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b1")
         self.assertIn("writes of W: kept: the shard failed (queue apply j8 --shard W)", "\n".join(results.summaries(job)))

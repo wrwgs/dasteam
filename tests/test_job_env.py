@@ -25,10 +25,9 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import cli as queue_cli
 from dasteam.queue import runner
 from dasteam.queue.worker import QueueWorker
-from dasteam.queue.manifest import validate_manifest
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
-from cluster import BUSY, Cluster
+from cluster import Cluster
 from test_git_source import _repo, worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -113,26 +112,6 @@ class TestRunnerJobEnv(unittest.TestCase):
 
 
 class TestSubmitterReachesTheToken(unittest.TestCase):
-    def test_local_dispatcher_job_is_credited_to_its_submitter(self) -> None:
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, AGENT_ENV):
-            root = Path(td)
-            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
-            store = LocalStore(cfg)
-            out = root / "env.json"
-            shard = {"id": "dump", "kind": "task", "cmd": [sys.executable, "-c", DUMP, str(out)], "cores": 1, "expected_s": 1,
-                     "after": []}
-            manifest, _ = validate_manifest({"version": 2, "workspace": str(root), "shards": [shard]}, queue_cfg=QueueConfig(name="q"))
-            store.submit_job(job_id="j1", queue_name="q", who="Alice", team="t", prio="medium", label="l", manifest=manifest)
-            try:
-                with Cluster(store, cfg, root, queue_name="q") as c:
-                    c.run("j1")
-            finally:
-                store.close()
-            job_env = json.loads(out.read_text())
-        self.assertEqual(job_env["QUEUE_WHO"], "Alice")
-        self.assertNotIn("CLAUDE_CODE_SESSION_ID", job_env)
-        self.assertNotIn("DASTEAM_AS", job_env)
-
     def test_remote_worker_passes_the_submitter_to_the_runner(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -240,9 +219,8 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
         self.assert_envs()
 
     def test_remote_worker_host_value_never_reaches_the_job(self) -> None:
-        with Cluster(self.store, self.cfg, self.root) as c, mock.patch.dict(os.environ, self.HOST):
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c, mock.patch.dict(os.environ, self.HOST):
             c.add_worker("w2")
-            c.load[c.coordinator] = BUSY  # every shard goes to the worker
             c.tick_workers()
             self.submit_three()
             self.run_until_done(c)

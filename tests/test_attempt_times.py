@@ -21,7 +21,7 @@ from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.db import LocalStore
-from cluster import BUSY, Cluster
+from cluster import Cluster
 from test_git_source import submit_commit, worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -41,7 +41,7 @@ class _Case(unittest.TestCase):
         self.qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
         self.cfg.queues["default"] = self.qcfg
         self.store = LocalStore(self.cfg)
-        self.c = Cluster(self.store, self.cfg, self.root)
+        self.c = Cluster(self.store, self.cfg, self.root, coordinator=False)
 
     def tearDown(self) -> None:
         self.c.close()
@@ -62,26 +62,9 @@ class _Case(unittest.TestCase):
         self.assertEqual(values, sorted(values), times)
 
 
-class TestLocalAttemptTimes(_Case):
-    def test_end_event_carries_runner_and_dispatcher_times(self) -> None:
-        self.submit("j")
-        self.c.tick()  # starts it
-        self.c.settle("j")
-        self.c.tick()  # takes its receipt
-        self.assertEqual(self.store.get_job("j")["state"], "done")
-        (end,) = self.c.events("end")
-        (start,) = self.c.events("start")
-        times = end["times"]
-        # Its own host's clock: the runner's times follow the start, the dispatcher's the tick.
-        self.assert_ordered(times, [*RUNNER_KEYS, "dispatcher_at"])
-        self.assertLessEqual(start["t"], times["exit_at"])
-        self.assertLessEqual(end["t"], times["dispatcher_at"])
-
-
 class TestRemoteAttemptTimes(_Case):
     def test_end_event_carries_runner_worker_and_dispatcher_times(self) -> None:
         worker = self.c.add_worker("mac2", cfg=worker_config(self.cfg, self.git_root))
-        self.c.load[self.c.coordinator] = BUSY  # the shard goes to mac2
         self.c.tick_workers()
         self.submit("j")
         self.c.tick()  # starts it

@@ -19,7 +19,7 @@ How dasteam runs across containers and hosts: where the state lives, how a secon
 | Native macOS or Linux (default) | SQLite WAL at `~/.local/share/dasteam/state.db`; nothing else |
 | Several containers on one Linux VM volume | `DASTEAM_HOME=/path/on/vm/volume/dasteam` in each: they share SQLite WAL directly under one kernel |
 | Mac host and Linux containers | `dasteam daemon --host 127.0.0.1 --port 7742` on the side owning `state.db`; `DASTEAM_URL=http://127.0.0.1:7742` (and `path_maps` for artifacts) on the other |
-| Several hosts | the dispatcher host owns `state.db` and runs `dasteam daemon`; other hosts run `queue worker` against its URL |
+| Several hosts | the coordinator owns `state.db` and runs `dasteam daemon` and the dispatcher; every host, the coordinator included, runs `queue worker` against its URL |
 
 SQLite WAL must not cross kernels: on Linux the store refuses to open `state.db` on virtiofs, NFS, SMB/CIFS, sshfs or 9p and points to `DASTEAM_URL` instead ([store.md](store.md)).
 
@@ -42,19 +42,19 @@ SQLite WAL must not cross kernels: on Linux the store refuses to open `state.db`
 
 ## Remote workers
 
-A second host sharing the workspace (for example over NFSv4, mounted at the same absolute path, with `$DASTEAM_HOME` kept local to the dispatcher host) joins a queue as a worker:
+Every host that runs shards, the coordinator included, joins a queue as a worker (a second host may share the workspace, for example over NFSv4, mounted at the same absolute path, with `$DASTEAM_HOME` kept local to the coordinator):
 
 ```bash
 queue worker --name m2 --url http://<dispatcher>:7742 --token <token>
 ```
 
-The dispatcher stays the single scheduler and the only writer of the store. A worker publishes its capacity, running units, backpressure and unacknowledged receipts (`worker:<name>:state`); the dispatcher writes declarative `run`, `kill` and acknowledgement commands (`worker:<name>:cmd`), which the worker reconciles on its heartbeat (2 s, and on the daemon's push events). A worker connected over HTTP advertises that daemon as `events_url` once its event subscription is connected; the dispatcher writes its commands through the same daemon so their publication generates the push, with the ordinary store write and heartbeat as fallback. A runner's exit closes its inherited exit pipe and wakes the worker to publish the durable receipt at once; the heartbeat remains the fallback, including for a runner rehydrated after a worker restart. After a state write carrying newly published receipts succeeds, the worker writes `worker:<name>:receipt` with their tokens; the dispatcher subscribes to these small arrival events and takes the receipts from the authoritative worker state, rather than treating routine telemetry as new work.
+The dispatcher stays the single scheduler and the only writer of the store; it places shards and runs none. A worker publishes its capacity, running units, backpressure and unacknowledged receipts (`worker:<name>:state`); the dispatcher writes declarative `run`, `kill` and acknowledgement commands (`worker:<name>:cmd`), which the worker reconciles on its heartbeat (2 s, and on the daemon's push events). A worker connected over HTTP advertises that daemon as `events_url` once its event subscription is connected; the dispatcher writes its commands through the same daemon so their publication generates the push, with the ordinary store write and heartbeat as fallback. A runner's exit closes its inherited exit pipe and wakes the worker to publish the durable receipt at once; the heartbeat remains the fallback, including for a runner rehydrated after a worker restart. After a state write carrying newly published receipts succeeds, the worker writes `worker:<name>:receipt` with their tokens; the dispatcher subscribes to these small arrival events and takes the receipts from the authoritative worker state, rather than treating routine telemetry as new work.
 
-- The plan treats a worker as a host like the dispatcher's own: write locks, pools, the job cap and fair share hold across hosts; backpressure or memory pressure on one host pauses or preempts only that host's shards.
-- A worker runs every shard in a checkout of its job's commit ([Git server and checkouts](#git-server-and-checkouts)): it starts only with `--checkouts DIR` and a machine config that names the git server (`[machine] remote`), and takes no shard of a job without a commit. Exclusive shards run only on the dispatcher's host.
+- The plan treats every worker alike: write locks, pools, the job cap and fair share hold across hosts; backpressure or memory pressure on one host pauses or preempts only that host's shards.
+- A worker runs every shard in a checkout of its job's commit ([Git server and checkouts](#git-server-and-checkouts)): it starts only with `--checkouts DIR` and a machine config that names the git server (`[machine] remote`), and takes no shard of a job without a commit.
 - The shards of a job are placed one by one, each on the host where it would finish first by the work queued ahead of it there and the time until the build outputs it needs are there ([queue.md](queue.md#placement)), so one job runs on several hosts at once. A build runs again on each host where a shard that needs its outputs is placed, once per host ([queue.md](queue.md#build-outputs-per-host)): outputs reach a second host only by being built there.
 - It publishes its machine's name (`[queue] local_name`) and runs the apply rows of the jobs submitted there, in the submitter's workspace, fetching each result from its own `[machine] remote` ([queue.md](queue.md#writes-and-results-back)); every other shard runs in a checkout.
-- It takes exclusive shards only when its machine config says so, `[machine] exclusive = true` (a quiet host for benchmarks); it publishes that, and the dispatcher's host follows its own config the same way.
+- It takes exclusive shards only when its machine config says so, `[machine] exclusive = true` (a quiet host for benchmarks); it publishes that. The coordinator's worker needs it too to take them.
 - It has its own CPU and memory settings (`--target-cpu`, `--cpu-limit`, `--mem-limit`, `--mem-reserve`, `--mem-cgroup-reserve`, `--mem-kill`, `--max-starts`), probes the dispatcher's `[capabilities]`, and owns its host's queue cgroups only with `--host-cgroups`.
 - With `[queues.<q>] remote_dir` on the shared mount, both hosts read remote shard logs and `$QUEUE_OUT` directly; otherwise receipts carry the log's tail.
 - A worker silent for 30 s is stale: its shards are lost (an idempotent shard is retried, any other fails with 137), and it reaps its stale units when it reconnects.

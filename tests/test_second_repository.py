@@ -23,7 +23,7 @@ from dasteam.queue.checkouts import CheckoutPool
 from dasteam.queue.graph import QueueGraph
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UsageError
-from cluster import BUSY, Cluster
+from cluster import Cluster
 from test_git_source import _git, _repo
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
@@ -155,9 +155,8 @@ class TestOnAWorker(_Case):
     def run_on_worker(self, shards: list[dict[str, Any]] | None = None, after_submit: Any = None) -> tuple[str, Path]:
         """Submit a job (`submit`) and run it to its end on an in-process worker; its id and the
         worker's checkouts directory."""
-        with Cluster(self.store, self.cfg, self.root) as c:
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
             w = c.add_worker("w2")
-            c.load[c.coordinator] = BUSY  # the shards go to the worker
             c.tick_workers()
             jid, _ = self.submit(self.paired, shards)
             if after_submit is not None:

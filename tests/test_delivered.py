@@ -6,7 +6,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -19,6 +18,7 @@ from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import _add_delivered
 from dasteam.tui.top import _delivered_text
 from cluster import Cluster
+from test_git_source import submit_commit
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -129,7 +129,7 @@ class TestDeliveredWindows(unittest.TestCase):
             "running_mean": 3.0})
         # the trailing window drops the tick at 101 (at or before 112 - 10)
         self.assertEqual(w.trailing(112.0)["rated_s"], 8.0)
-        self.assertEqual(w.trailing(125.0)["by_worker"], {"local": {"rated_s": 0.0, "unrated_s": 0.0}})
+        self.assertEqual(w.trailing(125.0)["by_worker"], {})
         self.assertEqual(w.add(131.0, {"local": (0.0, 0.0)}, 0)["start"], 110.0)
 
     def test_window_length_must_be_positive(self) -> None:
@@ -158,7 +158,7 @@ class TestDispatcherDelivers(unittest.TestCase):
         ws = Path(td) / "ws"
         ws.mkdir()
         cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
-        qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, delivered_window_s=window_s)
+        qcfg = QueueConfig(name="testq", git_root=str(Path(td) / "git"), mem_reserve_gib=0.0, mem_kill_gib=0.0, delivered_window_s=window_s)
         cfg.queues["testq"] = qcfg
         shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.3)"],
                  "cores": 1, "expected_s": 2.0, "after": []}
@@ -170,7 +170,7 @@ class TestDispatcherDelivers(unittest.TestCase):
                 store.record_shard_history(queue_name="testq", key_exact=spec["key_exact"],
                                            key_family=spec["key_family"], anon_gib=0.1, mean_cores=0.5,
                                            wall_s=wall, exit_code=0)
-        store.submit_job(job_id="job-d", queue_name="testq", who="Alice", team="default", prio="medium",
+        submit_commit(store, Path(td) / "git", job_id="job-d", queue_name="testq", who="Alice", team="default", prio="medium",
                          label="deliver", manifest=m)
         with Cluster(store, cfg, Path(td), queue_name="testq") as c:
             c.run("job-d")
@@ -185,7 +185,7 @@ class TestDispatcherDelivers(unittest.TestCase):
             self.assertEqual(d["window_s"], 300.0)
             self.assertEqual(d["rated_s"], 4.0)  # the standard (25th percentile of 4, 5, 6), whole on success
             self.assertEqual(d["unrated_s"], 0.0)
-            self.assertEqual(d["by_worker"]["local"]["rated_s"], 4.0)
+            self.assertEqual(d["by_worker"]["coordinator"]["rated_s"], 4.0)
             self.assertEqual(store.get_queue_meta(queue_name="testq", key="last_tick")["delivered"], d)
 
     def test_windows_close_with_unrated_work(self) -> None:

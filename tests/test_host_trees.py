@@ -21,7 +21,7 @@ from dasteam.cli import run_cli as dasteam_cli
 from dasteam.config import load_config
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import mirror
-from dasteam.queue.dispatcher import LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX
+from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX
 from dasteam.queue.manifest import REMOTE_IGNORED, validate_manifest
 from dasteam.queue.mirror import MirrorStore
 from dasteam.queue.scheduler import LOCAL_HOST, PlanResult
@@ -439,7 +439,7 @@ class TestSchema(TempDirCase):
                 # The job with its builds and that one task to place.
                 job = {**live, "shards": [s for s in live["shards"] if s["shard_id"][0] == "B" or s["shard_id"] == task]}
                 # The dispatcher host is full for 30 minutes: the shard goes to mac2.
-                workers = [_view(LOCAL_WORKER_NAME, 22.0, _running(LOCAL_WORKER_NAME, 22, ends_in_s=1800.0)), _view("mac2", 16.0)]
+                workers = [_view(LOCAL_HOST, 22.0, _running(LOCAL_HOST, 22, ends_in_s=1800.0)), _view("mac2", 16.0)]
                 return _plan([job], workers, history=_history(600.0))
 
             res = placed("T1")
@@ -451,7 +451,7 @@ class TestSchema(TempDirCase):
             self.assertEqual(placed("T2").host_builds, [("live", "B5", "mac2")])
             # A build done at home: placed on the dispatcher host, nothing is asked.
             res = _plan([{**live, "shards": [s for s in live["shards"] if s["shard_id"] in ("B6", "T3")]}],
-                        [_view(LOCAL_WORKER_NAME, 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=1800.0))],
+                        [_view(LOCAL_HOST, 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=1800.0))],
                         history=_history(600.0))
             self.assertEqual((res.host_builds, [c.shard_id for c in res.starts]), ([], ["T3"]))
         finally:

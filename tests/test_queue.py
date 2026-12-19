@@ -2,32 +2,27 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import math
 import os
-import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.queue import dispatcher as dispatcher_mod
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
-from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import cli as queue_cli
-from dasteam.queue.manifest import normalize_cmd_keys, normalize_cmd_tokens, single_shard_manifest, validate_manifest
+from dasteam.queue.manifest import normalize_cmd_keys, normalize_cmd_tokens, validate_manifest
 from dasteam.queue.rundata import records_from_logs
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.runner import RunSeries
 from dasteam.queue.scheduler import (
-    MEMORY_KILL_EXIT,
     TIMEOUT_EXIT,
     Accounts,
     History,
@@ -41,6 +36,7 @@ from dasteam.queue.scheduler import (
 from dasteam.store.db import LocalStore
 from dasteam.util import StoreBusy, UsageError, now_ts
 from cluster import Cluster
+from test_git_source import submit_commit
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -894,7 +890,7 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             ws = Path(td) / "ws"
             ws.mkdir()
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            qcfg = QueueConfig(name="testq", git_root=str(Path(td) / "git"), mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["testq"] = qcfg
             shard = {"id": "build", "kind": "build", "outputs": ["built"], "cmd": [sys.executable, "-c",
                      "import os,pathlib,time; time.sleep(0.3); (pathlib.Path(os.environ['QUEUE_OUT'])/'outcome.json').write_text('{\"version\":1,\"work_done\":true,\"build_mode\":\"full\",\"built_modules\":3}')"],
@@ -904,7 +900,7 @@ class TestMeanMemoryAdmission(unittest.TestCase):
                      }}
             manifest, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
             store = LocalStore(cfg)
-            store.submit_job(job_id="build-telemetry", queue_name="testq", who="Alice", team="default",
+            submit_commit(store, Path(td) / "git", job_id="build-telemetry", queue_name="testq", who="Alice", team="default",
                              prio="medium", label="build telemetry", manifest=manifest)
             with Cluster(store, cfg, Path(td), queue_name="testq") as c:
                 c.run("build-telemetry")
@@ -927,7 +923,7 @@ class TestMeanMemoryAdmission(unittest.TestCase):
                 self.assertEqual(end[key], expected)
                 self.assertEqual(run[key], expected)
             [closure] = [event for event in events if event["ev"] == "build_closure"]
-            self.assertEqual(closure["host"], cfg.queue_local_name)
+            self.assertEqual(closure["host"], "coordinator")
             self.assertEqual(closure["build_shards"], 1)
             self.assertTrue(closure["single_host"])
             self.assertGreaterEqual(closure["elapsed_s"], 0)
@@ -937,27 +933,28 @@ class TestMeanMemoryAdmission(unittest.TestCase):
             ws = Path(td) / "ws"
             ws.mkdir()
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            qcfg = QueueConfig(name="testq", git_root=str(Path(td) / "git"), mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["testq"] = qcfg
             shard = {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c",
                      "import os,pathlib,time; (pathlib.Path(os.environ['QUEUE_OUT'])/'outcome.json').write_text('{\"version\":1,\"work_done\":false}'); time.sleep(0.6)"],
                      "cores": 1, "expected_s": 1.0}
             m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
             store = LocalStore(cfg)
-            store.submit_job(job_id="job-mean", queue_name="testq", who="Alice", team="default", prio="medium",
+            submit_commit(store, Path(td) / "git", job_id="job-mean", queue_name="testq", who="Alice", team="default", prio="medium",
                              label="mean", manifest=m)
             with Cluster(store, cfg, Path(td), queue_name="testq") as c:
                 c.run("job-mean")
             disp = c.disp
             [row] = store.load_shard_history(queue_name="testq")
-            self.assertEqual(row["work_done"], 0)  # runner receipt reached local dispatcher history
+            self.assertEqual(row["work_done"], 0)  # the runner's receipt reached the dispatcher's history
             self.assertIsNotNone(row["mean_gib"])
             self.assertLessEqual(row["mean_gib"], row["anon_gib"])
             [end] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"end"' in ln]
             self.assertEqual(end["mean_gib"], row["mean_gib"])
             self.assertIn("peak_at_s", end)
             ticks = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"tick"' in ln]
-            busy = [t["mem_model"] for t in ticks if t["mem_model"]["shards"] == 1]
+            busy = [w["mem_model"] for w in (t.get("workers", {}).get("coordinator") for t in ticks)
+                    if w and w["mem_model"]["shards"] == 1]
             self.assertTrue(busy)
             self.assertEqual(set(busy[0]), {"shards", "used_gib", "peak_sum_gib", "mean_sum_gib", "mean_known", "committed_gib"})
 
@@ -1016,13 +1013,13 @@ class TestRunSeriesLog(unittest.TestCase):
             ws = Path(td) / "ws"
             ws.mkdir()
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            qcfg = QueueConfig(name="testq", git_root=str(Path(td) / "git"), mem_reserve_gib=0.0, mem_kill_gib=0.0)
             cfg.queues["testq"] = qcfg
             shard = {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(1.3)"],
                      "cores": 1, "expected_s": 2.0}
             m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
             store = LocalStore(cfg)
-            store.submit_job(job_id="job-series", queue_name="testq", who="Alice", team="default", prio="medium",
+            submit_commit(store, Path(td) / "git", job_id="job-series", queue_name="testq", who="Alice", team="default", prio="medium",
                              label="run", manifest=m)
             with Cluster(store, cfg, Path(td), queue_name="testq") as c:
                 c.run("job-series")
@@ -1045,13 +1042,13 @@ class TestRunSeriesLog(unittest.TestCase):
                 [stored] = list(rd)
             self.assertEqual(stored.memory_v1, run["memory_v1"])
             self.assertEqual((stored.key_exact, stored.machine, stored.status, list(stored.tokens), stored.neighbours),
-                             (m["shards"][0]["key_exact"], cfg.queue_local_name, "done", run["tokens"], ()))
+                             (m["shards"][0]["key_exact"], "coordinator", "done", run["tokens"], ()))
             self.assertEqual(list(stored.mem_gib), run["series"]["mem_gib"])
             self.assertEqual(list(records_from_logs([disp.events.path], [disp.series_log.path], cfg.queue_local_name)),
                              [stored])
             spec = m["shards"][0]
             self.assertEqual((run["job"], run["shard"], run["attempt"], run["worker"], run["who"]),
-                             ("job-series", "s", 1, None, "Alice"))
+                             ("job-series", "s", 1, "coordinator", "Alice"))
             self.assertEqual((run["key_exact"], run["key_family"], run["kind"], run["cores"], run["exit"]),
                              (spec["key_exact"], spec["key_family"], "task", 1, 0))
             self.assertIsNotNone(run["started_at"])
@@ -1116,418 +1113,21 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 _manifest(2400.0, QueueConfig(name="testq"))
             _manifest(2400.0, QueueConfig(name="testq", max_shard_s=3600.0))  # only configuration lifts it
 
-            cfg.queues["testq"] = ceiling
+            cfg.queues["testq"] = dataclasses.replace(ceiling, git_root=str(Path(td) / "git"))
             store = LocalStore(cfg)
-            store.submit_job(
-                job_id="job-ceiling", queue_name="testq", who="Alice", team="default", prio="medium",
-                label="ceiling-test", manifest=_manifest(0.1, ceiling),
-            )
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp._acquire_lock()
-            try:
-                import time
-
-                for _ in range(40):
-                    disp.tick()
-                    job = store.get_job("job-ceiling")
-                    if job["state"] == "failed":
-                        break
-                    time.sleep(0.25)
-            finally:
-                disp._release_lock()
+            submit_commit(store, Path(td) / "git",
+                          job_id="job-ceiling", queue_name="testq", who="Alice", team="default", prio="medium",
+                          label="ceiling-test", manifest=_manifest(0.1, ceiling))
+            with Cluster(store, cfg, Path(td), queue_name="testq") as c:
+                c.run("job-ceiling", timeout_s=30.0)
+            disp = c.disp
             self.assertEqual(store.get_job("job-ceiling")["shards"][0]["exit_code"], TIMEOUT_EXIT)
             events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
             [start] = [e for e in events if e["ev"] == "start"]
             [end] = [e for e in events if e["ev"] == "end"]
-            self.assertEqual((start["job"], start["who"], start["backend"]), ("job-ceiling", "Alice", "posix"))
+            self.assertEqual((start["job"], start["who"], start["worker"]), ("job-ceiling", "Alice", "coordinator"))
             self.assertEqual((end["state"], end["exit"]), ("failed", TIMEOUT_EXIT))
             self.assertTrue(all(e["t"] > 0 for e in events) and any(e["ev"] == "tick" for e in events))
-
-    def test_admission_does_not_count_reclaimable_slab(self) -> None:
-        # 48 GiB "available", 32 GiB of it reclaimable slab: headroom is 16 GiB. With a
-        # 15.5 GiB reserve the room is 0.5 GiB, so the shard must wait on memory.
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td) / "home"
-            ws = Path(td) / "ws"
-            ws.mkdir()
-            cfg = load_config(home=home, allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=15.5, mem_kill_gib=0.0)
-            cfg.queues["testq"] = qcfg
-            store = LocalStore(cfg)
-            m, _ = validate_manifest(
-                {"version": 2, "workspace": str(ws), "shards": [
-                    {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "pass"], "cores": 1}
-                ]},
-                queue_cfg=qcfg,
-            )
-            store.submit_job(
-                job_id="job-slab", queue_name="testq", who="Alice", team="default", prio="medium",
-                label="slab", manifest=m,
-            )
-            metrics = HostMetrics(
-                16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False,
-                mem_free_gib=0.4, mem_cache_gib=9.0, mem_slab_gib=32.0, mem_headroom_gib=16.0,
-            )
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: metrics)  # type: ignore[assignment]
-            disp._acquire_lock()
-            try:
-                tick = disp.tick()
-                disp.tick()  # the same wait again: no second `wait` event
-            finally:
-                disp._release_lock()
-            self.assertEqual((tick["started"], tick["mem_room_gib"], tick["mem_slab_gib"]), (0, 0.5, 32.0))
-            self.assertEqual(store.get_job("job-slab")["shards"][0]["blocked_why"], "mem")
-            evs = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
-            ev = evs[0]
-            self.assertEqual((ev["ev"], ev["waits"], ev["mem_room_gib"], ev["headroom_gib"]), ("tick", {"mem": 1}, 0.5, 16.0))
-            # Each change of a shard's wait reason is logged once.
-            waits = [(e["job"], e["shard"], e["old"], e["new"]) for e in evs if e["ev"] == "wait"]
-            self.assertEqual(waits, [("job-slab", "s", None, "mem")])
-            # The job is bound to a host only when a shard of it starts: not while it waits. Why the
-            # host took none is logged at the first tick, not again while it is unchanged.
-            self.assertEqual([e["ev"] for e in evs], ["tick", "host_waits", "wait", "tick"])
-
-    def test_memory_kill_floor_does_not_count_reclaimable_slab(self) -> None:
-        # A running shard; then 48 GiB "available" of which 46 GiB is reclaimable slab: headroom
-        # 2 GiB is under the 4 GiB kill floor, so the dispatcher must kill the shard.
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td) / "home"
-            ws = Path(td) / "ws"
-            ws.mkdir()
-            cfg = load_config(home=home, allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=4.0)
-            cfg.queues["testq"] = qcfg
-            store = LocalStore(cfg)
-            m, _ = validate_manifest(
-                {"version": 2, "workspace": str(ws), "shards": [
-                    {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
-                     "cores": 1}
-                ]},
-                queue_cfg=qcfg,
-            )
-            store.submit_job(
-                job_id="job-kill", queue_name="testq", who="Alice", team="default", prio="medium",
-                label="kill", manifest=m,
-            )
-            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
-            squeezed = HostMetrics(
-                16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False,
-                mem_free_gib=0.4, mem_cache_gib=1.6, mem_slab_gib=46.0, mem_headroom_gib=2.0,
-            )
-            current = [ample]
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: current[0])  # type: ignore[assignment]
-            disp._acquire_lock()
-            try:
-                import time
-
-                tick: dict = {}
-                for _ in range(50):  # until the dispatcher sees the shard live (not just launched)
-                    tick = disp.tick()
-                    if tick["started"] == 0 and len(disp._live_cpu_prev) == 1:
-                        break
-                    time.sleep(0.1)
-                self.assertEqual((tick["started"], tick["running_shards"]), (0, 1))
-                claim = json.loads(disp._attempt_paths("job-kill", "s", 1)[1].read_text(encoding="utf-8"))
-                current[0] = squeezed
-                disp.tick()
-                # The kill must stop the shard's processes, not only mark it failed. The runner
-                # reaps the killed child, so its pid disappears.
-                child_pid = int(claim["child_pid"])
-                deadline = time.monotonic() + 10.0
-                while _pid_alive(child_pid) and time.monotonic() < deadline:
-                    time.sleep(0.1)
-                self.assertFalse(_pid_alive(child_pid), "memory-killed shard is still running")
-            finally:
-                disp._release_lock()
-            shard = store.get_job("job-kill")["shards"][0]
-            self.assertEqual((shard["state"], shard["exit_code"]), ("failed", MEMORY_KILL_EXIT))
-            kills = [a for a in store.list_alerts(open_only=True) if a["kind"] == "mem_kill"]
-            self.assertEqual(len(kills), 1)
-            self.assertIn("headroom 2.0G < 4.0G", kills[0]["detail"])
-
-    def test_idempotent_shard_requeued_on_memory_pressure(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td) / "home"
-            ws = Path(td) / "ws"
-            ws.mkdir()
-            cfg = load_config(home=home, allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=3.0, mem_kill_gib=2.0, max_preemptions=1)
-            cfg.queues["testq"] = qcfg
-            store = LocalStore(cfg)
-            m, _ = validate_manifest(
-                {"version": 2, "workspace": str(ws), "shards": [
-                    {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
-                     "cores": 1, "idempotent": True}
-                ]},
-                queue_cfg=qcfg,
-            )
-            store.submit_job(
-                job_id="job-preempt", queue_name="testq", who="Alice", team="default", prio="medium",
-                label="preempt", manifest=m,
-            )
-            orig_ready_at = store.get_job("job-preempt")["shards"][0]["ready_at"]
-            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
-            squeezed = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 1.5, 76.5, 0.0, 0.0, 0.0, "high", "b1", False)
-            current = [ample]
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: current[0])  # type: ignore[assignment]
-            disp._acquire_lock()
-            try:
-                import time
-
-                # 1st launch -> preempted -> re-queued cleanly (preserving ready_at, no mem_kill alert)
-                for _ in range(50):
-                    t = disp.tick()
-                    if t["started"] == 0 and len(disp._live_cpu_prev) == 1:  # seen live, not only launched
-                        break
-                    time.sleep(0.1)
-                current[0] = squeezed
-                t_preempt = disp.tick()
-                self.assertEqual(t_preempt["started"], 0)
-                sh = store.get_job("job-preempt")["shards"][0]
-                self.assertEqual(sh["state"], "ready")
-                self.assertEqual(sh["ready_at"], orig_ready_at)
-                self.assertEqual(sh["blocked_why"], "preempted")
-                # A truncated early-ramp preemption is recorded censored (its size a lower bound of
-                # its peak): it widens the command's spread and stays out of its typical peak
-                hist_rows = store.load_shard_history(queue_name="testq")
-                self.assertEqual([(r["censored"], r["exit_code"]) for r in hist_rows], [(1, MEMORY_KILL_EXIT)])
-                self.assertEqual(History(hist_rows).mem_profile_gib(hist_rows[0]["key_exact"], hist_rows[0]["key_family"])[2],
-                                 "cold-default")
-                self.assertEqual([a for a in store.list_alerts(open_only=True) if a["kind"] == "mem_kill"], [])
-
-                # 2nd launch (after memory recovers) -> preempted again (exceeds max_preemptions=1) -> fails
-                current[0] = ample
-                for _ in range(50):
-                    t = disp.tick()
-                    if t["started"] == 0 and len(disp._live_cpu_prev) == 1:  # seen live, not only launched
-                        break
-                    time.sleep(0.1)
-                current[0] = squeezed
-                disp.tick()
-            finally:
-                disp._release_lock()
-            sh2 = store.get_job("job-preempt")["shards"][0]
-            self.assertEqual((sh2["state"], sh2["exit_code"]), ("failed", MEMORY_KILL_EXIT))
-            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
-            self.assertTrue(any(e["ev"] == "preempt" and e["requeued"] is True for e in events))
-            self.assertTrue(any(e["ev"] == "kill" and e["reason"] == "host_floor" for e in events))
-            self.assertTrue(any(e["ev"] == "tick" and "committed_typ_gib" in e for e in events))
-
-    def test_cgroup_floor_hysteresis_and_psi_decay_no_double_evict(self) -> None:
-        from dasteam.platform.containment import PosixPgidBackend
-
-        class FakeCgroupContainment(PosixPgidBackend):
-            def __init__(self) -> None:
-                self.room: float | None = 20.0
-                self.psi: dict[str, float] | None = {"some10": 0.0, "full10": 0.0, "full_total": 100.0}
-
-            def queue_mem_room_gib(self) -> float | None:
-                return self.room
-
-            def queue_mem_pressure(self) -> dict[str, float] | None:
-                return dict(self.psi) if self.psi is not None else None
-
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td) / "home"
-            ws = Path(td) / "ws"
-            ws.mkdir()
-            cfg = load_config(home=home, allow_unsafe_fs=True)
-            # Default mem_kill_gib=4.0 > mem_cgroup_reserve_gib=2.0: cgroup kill floor must still
-            # be strictly below mem_cgroup_reserve_gib (1.0G), so room=1.5G does NOT evict!
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=3.0, mem_kill_gib=4.0, mem_cgroup_reserve_gib=2.0)
-            cfg.queues["testq"] = qcfg
-            store = LocalStore(cfg)
-            m, _ = validate_manifest(
-                {"version": 2, "workspace": str(ws), "shards": [
-                    {"after": [], "id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
-                     "cores": 1, "idempotent": True},
-                    {"after": [], "id": "s2", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
-                     "cores": 1, "idempotent": True},
-                ]},
-                queue_cfg=qcfg,
-            )
-            store.submit_job(job_id="job-cg", queue_name="testq", who="Alice", team="default", prio="medium", label="cg", manifest=m)
-            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
-            fake_cg = FakeCgroupContainment()
-            disp = Dispatcher(store, cfg, queue_name="testq", containment=fake_cg)
-            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: ample)  # type: ignore[assignment]
-            disp._acquire_lock()
-            try:
-                import time
-
-                for _ in range(50):
-                    t = disp.tick()
-                    if t["started"] == 0 and len(disp._live_cpu_prev) == 2:  # seen live, not only launched
-                        break
-                    time.sleep(0.1)
-                self.assertEqual(t["running_shards"], 2)
-
-                # Room = 1.5G (< mem_kill_gib 4.0G, but > cg_kill_floor 1.0G): must NOT evict!
-                fake_cg.room = 1.5
-                t_mid = disp.tick()
-                self.assertEqual(t_mid["running_shards"], 2)
-
-                # PSI spike with growing full_total near cgroup limit evicts 1 shard; next tick with
-                # decaying avg10 (still >= 10%) and unchanged full_total must NOT evict the 2nd shard!
-                fake_cg.psi = {"some10": 25.0, "full10": 18.0, "full_total": 500.0}
-                t_psi1 = disp.tick()
-                self.assertEqual(t_psi1["running_shards"], 1)
-                fake_cg.psi = {"some10": 15.0, "full10": 12.0, "full_total": 500.0}
-                t_psi2 = disp.tick()
-                self.assertEqual(t_psi2["running_shards"], 1)
-
-                # Room = 0.5G (< cg_kill_floor 1.0G): evicts the remaining shard cleanly
-                fake_cg.room = 0.5
-                t_floor = disp.tick()
-                self.assertEqual(t_floor["running_shards"], 0)
-            finally:
-                disp._release_lock()
-            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
-            preempt_reasons = [e["reason"] for e in events if e["ev"] == "preempt"]
-            self.assertEqual(preempt_reasons, ["cgroup_psi", "cgroup_floor"])
-
-    def test_cgroup_thrash_needs_refaults_scanning_and_short_memory(self) -> None:
-        from dasteam.platform.containment import PosixPgidBackend
-
-        class FakeReclaimContainment(PosixPgidBackend):
-            def __init__(self) -> None:
-                self.room = 20.0
-                self.stats = {"pgscan_direct": 0, "refault_file": 0}
-                self.step = {"pgscan_direct": 0, "refault_file": 0}
-
-            def queue_mem_room_gib(self) -> float | None:
-                return self.room
-
-            def queue_reclaim_stats(self) -> dict[str, int] | None:
-                for k, v in self.step.items():
-                    self.stats[k] += v
-                return dict(self.stats)
-
-        pages = 10**9  # per tick: far above both thrash rates
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td) / "home"
-            ws = Path(td) / "ws"
-            ws.mkdir()
-            cfg = load_config(home=home, allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=3.0, mem_kill_gib=2.0, mem_cgroup_reserve_gib=6.0)
-            cfg.queues["testq"] = qcfg
-            store = LocalStore(cfg)
-            m, _ = validate_manifest(
-                {"version": 2, "workspace": str(ws), "shards": [
-                    {"after": [], "id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"],
-                     "cores": 1, "idempotent": True},
-                ]},
-                queue_cfg=qcfg,
-            )
-            store.submit_job(job_id="job-th", queue_name="testq", who="Alice", team="default", prio="medium", label="th", manifest=m)
-            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
-            fake_cg = FakeReclaimContainment()
-            disp = Dispatcher(store, cfg, queue_name="testq", containment=fake_cg)
-            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: ample)  # type: ignore[assignment]
-            disp._acquire_lock()
-            try:
-                import time
-
-                for _ in range(50):
-                    t = disp.tick()
-                    if t["started"] == 0 and len(disp._live_cpu_prev) == 1:  # seen live, not only launched
-                        break
-                    time.sleep(0.1)
-                self.assertEqual(t["running_shards"], 1)
-
-                def running_after_ticks(room: float, *, refault: bool, scan: bool) -> int:
-                    fake_cg.room = room
-                    fake_cg.step = {"refault_file": pages if refault else 0, "pgscan_direct": pages if scan else 0}
-                    for _ in range(3):
-                        time.sleep(0.02)
-                        n = disp.tick()["running_shards"]
-                    return n
-
-                ample_room, short_room = 20.0, 5.0
-                for room, refault, scan in [
-                    (ample_room, True, False),
-                    (ample_room, False, True),
-                    (ample_room, True, True),
-                    (short_room, True, False),
-                    (short_room, False, True),
-                ]:
-                    self.assertEqual(
-                        running_after_ticks(room, refault=refault, scan=scan), 1,
-                        f"room={room} refault={refault} scan={scan}",
-                    )
-                self.assertEqual(running_after_ticks(short_room, refault=True, scan=True), 0)
-            finally:
-                disp._release_lock()
-            events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
-            self.assertEqual([e["reason"] for e in events if e["ev"] == "preempt"], ["cgroup_thrash"])
-
-    def test_backpressure_pauses_admission_and_thread_hints_injected(self) -> None:
-        from dasteam.platform.containment import PosixPgidBackend
-
-        class FakePressureContainment(PosixPgidBackend):
-            def __init__(self) -> None:
-                self.throttled_s = 0.0
-                self.reclaim = {"pgscan_direct": 0, "refault_file": 0}
-
-            def queue_cpu_throttled_s(self) -> float | None:
-                return self.throttled_s
-
-            def queue_reclaim_stats(self) -> dict[str, int] | None:
-                return dict(self.reclaim)
-
-        with tempfile.TemporaryDirectory() as td:
-            home = Path(td) / "home"
-            ws = Path(td) / "ws"
-            ws.mkdir()
-            cfg = load_config(home=home, allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
-            cfg.queues["testq"] = qcfg
-            store = LocalStore(cfg)
-            m, _ = validate_manifest(
-                {"version": 2, "workspace": str(ws), "shards": [
-                    {"after": [], "id": "s1", "kind": "task", "cmd": [sys.executable, "-c", "pass"],
-                     "cores": 3, "env": {"RAYON_NUM_THREADS": "7"}}
-                ]},
-                queue_cfg=qcfg,
-            )
-            store.submit_job(job_id="job-bp", queue_name="testq", who="Alice", team="default", prio="medium", label="bp", manifest=m)
-            swapping = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 10.0, 1.0, 12.0, "normal", "b1", False)
-            calm = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 10.0, 1.0, 0.0, "normal", "b1", False)
-            cur = [swapping]
-            fake = FakePressureContainment()
-            disp = Dispatcher(store, cfg, queue_name="testq", containment=fake)
-            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: cur[0])  # type: ignore[assignment]
-            disp._acquire_lock()
-            try:
-                import time
-
-                # 1. Active swap-out pauses admission with blocked_why = "swap_out"
-                t1 = disp.tick()
-                self.assertEqual(t1["started"], 0)
-                self.assertEqual(store.get_job("job-bp")["shards"][0]["blocked_why"], "swap_out")
-
-                # 2. Active cgroup CPU throttling pauses admission with blocked_why = "cpu_throttled"
-                cur[0] = calm
-                time.sleep(0.05)
-                fake.throttled_s = 10.0  # >> 0.5 core-equivalents throttled
-                t2 = disp.tick()
-                self.assertEqual(t2["started"], 0)
-                self.assertEqual(store.get_job("job-bp")["shards"][0]["blocked_why"], "cpu_throttled")
-
-                # 3. Once pressure clears, shard launches with default thread-count hints (preserving explicit override)
-                time.sleep(0.05)
-                t3 = disp.tick()
-                self.assertEqual(t3["started"], 1)
-                tok = json.loads(disp._attempt_paths("job-bp", "s1", 1)[0].read_text(encoding="utf-8"))
-                self.assertEqual(tok["env"]["CARGO_BUILD_JOBS"], "3")
-                self.assertEqual(tok["env"]["OMP_NUM_THREADS"], "3")
-                self.assertEqual(tok["env"]["TOKIO_WORKER_THREADS"], "3")
-                self.assertEqual(tok["env"]["RAYON_NUM_THREADS"], "7")  # explicit override preserved
-            finally:
-                disp._release_lock()
 
     def test_end_to_end_dag_timeout_and_msg_notify(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1535,7 +1135,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             ws = Path(td) / "ws"
             ws.mkdir()
             cfg = load_config(home=home, allow_unsafe_fs=True)
-            cfg.queues["testq"] = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
+            cfg.queues["testq"] = QueueConfig(name="testq", git_root=str(Path(td) / "git"), mem_reserve_gib=0.0, mem_kill_gib=0.0)
             store = LocalStore(cfg)
             store.create_topic("ops")
 
@@ -1557,7 +1157,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 },
                 queue_cfg=cfg.queues["testq"],
             )
-            store.submit_job(
+            submit_commit(store, Path(td) / "git",
                 job_id="job-dag-1",
                 queue_name="testq",
                 who="Alice",
@@ -1596,7 +1196,7 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
                 },
                 queue_cfg=cfg.queues["testq"],
             )
-            store.submit_job(
+            submit_commit(store, Path(td) / "git",
                 job_id="job-to-1",
                 queue_name="testq",
                 who="Alice",
@@ -1627,57 +1227,6 @@ class TestLiveDispatcherAndRunner(unittest.TestCase):
             hist = store.load_shard_history(queue_name="testq")
             self.assertGreaterEqual(len(hist), 3)
 
-
-    def test_a_cancel_before_the_runner_records_its_command_waits_for_it(self) -> None:
-        # Until its runner records the command's process group in the claim, a launched shard
-        # has nothing the dispatcher can stop: the runner starts the command right after. A
-        # cancel then waits for the claim instead of marking the shard cancelled and leaving
-        # its command to run.
-        with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            ws = root / "ws"
-            ws.mkdir()
-            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0)
-            cfg.queues["testq"] = qcfg
-            store = LocalStore(cfg)
-            m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [
-                {"after": [], "id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(30)"], "cores": 1}]},
-                queue_cfg=qcfg)
-            store.submit_job(job_id="job-c", queue_name="testq", who="Alice", team="default", prio="medium",
-                             label="c", manifest=m)
-            ample = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False)
-            disp = Dispatcher(store, cfg, queue_name="testq")
-            disp.sampler = SimpleNamespace(sample=lambda interval_s=0.0: ample)  # type: ignore[assignment]
-            slow = root / "slow-runner"  # a runner that has not recorded its command yet
-            slow.write_text("#!/bin/sh\nexec sleep 30\n")
-            slow.chmod(0o755)
-            command: subprocess.Popen[bytes] | None = None
-            disp._acquire_lock()
-            try:
-                with mock.patch.object(dispatcher_mod.sys, "executable", str(slow)):
-                    disp.tick()
-                self.assertEqual(store.get_job("job-c")["shards"][0]["state"], "running")
-                store.request_cancel("job-c")
-                disp.tick()
-                self.assertEqual(store.get_job("job-c")["shards"][0]["state"], "running")  # nothing to stop yet
-                # The runner starts the command and records it, as `run_attempt` does.
-                command = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
-                claim_p = disp._attempt_paths("job-c", "s", 1)[1]
-                claim_p.write_text(json.dumps({"child_pid": command.pid, "pgid": command.pid}), encoding="utf-8")
-                disp.tick()
-                self.assertEqual(store.get_job("job-c")["shards"][0]["state"], "cancelled")
-                self.assertIsNotNone(command.wait(timeout=10))  # stopped by the cancel
-            finally:
-                if command is not None and command.poll() is None:
-                    command.kill()
-                    command.wait()
-                for p in list(disp._runner_procs):
-                    p.kill()
-                    p.wait()
-                disp._reap_runners()
-                disp._release_lock()
-                store.close()
 
 if __name__ == "__main__":
     unittest.main()

@@ -833,11 +833,8 @@ def _defined_capabilities(store: Any, queue_name: str) -> dict[str, str]:
 
 
 def _queue_hosts(store: Any, queue_name: str) -> set[str]:
-    """The names of the queue's hosts a pin may name: the dispatcher's (which it publishes at its
-    start, with its capabilities) and every registered worker's, online or not."""
-    meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
-    local = meta.get("local") if isinstance(meta, dict) else None
-    hosts = {str(local["name"])} if isinstance(local, dict) and local.get("name") else set()
+    """The names of the queue's hosts a pin may name: every registered worker's, online or not."""
+    hosts: set[str] = set()
     for row in store.list_queue_meta(queue_name=queue_name, prefix="worker:"):
         parts = str(row.get("key") or "").split(":")
         if len(parts) == 3 and parts[2] == "state":
@@ -1070,7 +1067,6 @@ def build_parser() -> StrictQueueParser:
     psv.add_argument("--interval", type=float, default=5.0)
     psv.add_argument("--once", action="store_true")
     psv.add_argument("--drain", action="store_true", help="admit nothing; exit once the running shards are done")
-    psv.add_argument("--take-over", action="store_true", help="count shards still running on another host as lost")
 
     # worker / workers
     pwk = sub.add_parser("worker", help="run headless remote queue worker (connects via DASTEAM_URL)")
@@ -1520,7 +1516,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 raise UsageError("`queue serve` must run on the host owning state.db (unset DASTEAM_URL)")
             disp = Dispatcher(store, config, queue_name=queue_name, graph=bg)
             try:
-                return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain, take_over=args.take_over)
+                return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain)
             except RuntimeError as e:  # another dispatcher, or shards running on another host
                 print(f"queue serve: {e}", file=sys.stderr)
                 return 1
@@ -1563,9 +1559,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "workers":
             now = now_ts()
-            caps_meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
             probes = _defined_capabilities(store, queue_name)
-            local_caps = caps_meta.get("local") if isinstance(caps_meta.get("local"), dict) else {}
             rows = store.list_queue_meta(queue_name=queue_name, prefix="worker:")
             items: list[dict[str, Any]] = []
             for row in rows:
@@ -1595,15 +1589,12 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
                     items[-1]["checkouts"] = val["checkouts"]
             if args.json:
-                print(json.dumps({"queue": queue_name, "capabilities": probes, "local": local_caps,
-                                  "workers": items}, indent=2))
+                print(json.dumps({"queue": queue_name, "capabilities": probes, "workers": items}, indent=2))
                 return 0
             if probes:
                 print(f"capabilities: {', '.join(sorted(probes))} (the dispatcher's [capabilities])")
-                print(f"{str(local_caps.get('name') or 'local'):<14} {'dispatcher':<12}"
-                      f"{_capability_words(local_caps.get('probed'), probes)}")
             if not items:
-                print(f"(no remote workers registered for queue {queue_name})")
+                print(f"(no workers registered for queue {queue_name})")
                 return 0
             for it in items:
                 st = "online" if it["online"] else f"stale({fmt_age(it['age_s'])})"

@@ -12,7 +12,6 @@ import unittest
 from typing import Any
 
 from dasteam.config import QueueConfig
-from dasteam.queue.dispatcher import LOCAL_WORKER_NAME
 from dasteam.queue.scheduler import (LOCAL_HOST, Accounts, History, PlanResult, WorkerView, default_plan_estimate,
                                      pack_id, plan)
 
@@ -46,7 +45,7 @@ def _from_home(packed_in: float | None) -> Any:
 
 def _workers(*names: str) -> list[WorkerView]:
     # The dispatcher host is full for 30 minutes; the workers are free.
-    return [_view(LOCAL_WORKER_NAME, 22.0, _running(LOCAL_WORKER_NAME, 22, ends_in_s=1800.0)),
+    return [_view(LOCAL_HOST, 22.0, _running(LOCAL_HOST, 22, ends_in_s=1800.0)),
             *[_view(n, 16.0) for n in names]]
 
 

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import unittest
 
-from dasteam.queue.dispatcher import LOCAL_WORKER_NAME
 from dasteam.queue.scheduler import LOCAL_HOST, RunningShardView, WorkerView
 from test_shard_placement import _job, _plan, _running, _spec, _view
 
@@ -40,7 +39,7 @@ def _writer(worker: str, *, job_id: str = "writer", host_tree: bool = False) -> 
 def _workers(running: list[RunningShardView] | None = None) -> list[WorkerView]:
     running = running or []
     return [
-        _view(LOCAL_WORKER_NAME, 4.0, [r for r in running if r.worker == LOCAL_WORKER_NAME]),
+        _view(LOCAL_HOST, 4.0, [r for r in running if r.worker == LOCAL_HOST]),
         _view("m2", 4.0, [r for r in running if r.worker == "m2"]),
     ]
 
@@ -50,14 +49,14 @@ class TestWriteScope(unittest.TestCase):
         # The d7e2 shape: identical paths, a writer in the submitter's workspace, and B@m2
         # writing in m2's host tree for its job.
         job = _instance_job("smoke", ["B"], "m2")
-        res = _plan([job], _workers([_writer(LOCAL_WORKER_NAME)]))
+        res = _plan([job], _workers([_writer(LOCAL_HOST)]))
         key = ("smoke", "B@m2")
         self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("B@m2", "m2")])
         self.assertNotIn(key, res.blocked_reasons)
 
     def test_placement_does_not_delay_host_tree_for_workspace_writer(self) -> None:
         job = _job("placement", [_spec("B", kind="build", writes=[OUT])])
-        res = _plan([job], _workers([_writer(LOCAL_WORKER_NAME)]))
+        res = _plan([job], _workers([_writer(LOCAL_HOST)]))
         placed = res.placed[("placement", "B")]
         self.assertEqual(placed["host"], "m2")
         self.assertEqual(placed["start_s"], 0.0)
@@ -68,7 +67,7 @@ class TestWriteScope(unittest.TestCase):
         running = _writer("m2", job_id="remote", host_tree=True)
         res = _plan([job], _workers([running]))
         key = ("local", f"B@{LOCAL_HOST}")
-        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [(f"B@{LOCAL_HOST}", LOCAL_WORKER_NAME)])
+        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [(f"B@{LOCAL_HOST}", LOCAL_HOST)])
         self.assertNotIn(key, res.blocked_reasons)
 
     def test_distinct_jobs_on_one_worker_do_not_conflict(self) -> None:
@@ -81,7 +80,7 @@ class TestWriteScope(unittest.TestCase):
 
     def test_local_writers_conflict(self) -> None:
         job = _instance_job("local", ["B"], LOCAL_HOST)
-        res = _plan([job], _workers([_writer(LOCAL_WORKER_NAME)]))
+        res = _plan([job], _workers([_writer(LOCAL_HOST)]))
         key = ("local", f"B@{LOCAL_HOST}")
         self.assertEqual(res.starts, [])
         self.assertEqual(res.blocked_reasons[key], "writes")
@@ -100,7 +99,7 @@ class TestWriteScope(unittest.TestCase):
         held["created_at"] = 0.0
         held["shards"][-1]["ready_at"] = 0.0
         remote = _instance_job("remote", ["B"], "m2")
-        res = _plan([held, remote], _workers([_writer(LOCAL_WORKER_NAME)]))
+        res = _plan([held, remote], _workers([_writer(LOCAL_HOST)]))
         self.assertEqual(res.aged_hold_for, ("held", f"B@{LOCAL_HOST}"))
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("remote", "m2")])
         self.assertNotIn(("remote", "B@m2"), res.blocked_reasons)
@@ -110,7 +109,7 @@ class TestWriteScope(unittest.TestCase):
         held["created_at"] = 0.0
         held["shards"][-1]["ready_at"] = 0.0
         local = _instance_job("local", ["B"], LOCAL_HOST)
-        res = _plan([held, local], _workers([_writer(LOCAL_WORKER_NAME)]))
+        res = _plan([held, local], _workers([_writer(LOCAL_HOST)]))
         self.assertEqual(res.aged_hold_for, ("held", f"B@{LOCAL_HOST}"))
         self.assertEqual(res.starts, [])
         self.assertEqual(res.blocked_reasons[("local", f"B@{LOCAL_HOST}")], "aged-hold-writes")

@@ -32,12 +32,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
-from dasteam.queue.dispatcher import HOST_WAITS_EVERY_TICKS, LOCAL_WORKER_NAME, Dispatcher
+from dasteam.queue.dispatcher import HOST_WAITS_EVERY_TICKS, Dispatcher
 from dasteam.queue.scheduler import LOCAL_HOST, Accounts, History, PlanResult, RunningShardView, WorkerView, plan
 from dasteam.store.db import LocalStore
 
@@ -72,7 +70,7 @@ def _job(jid: str, specs: list[dict[str, Any]], *, states: list[str] | None = No
 
 
 def _view(name: str, *, running: list[RunningShardView] | None = None, **kw: Any) -> WorkerView:
-    local = name == LOCAL_WORKER_NAME
+    local = name == LOCAL_HOST
     running = running or []
     args: dict[str, Any] = dict(
         name=name, allow_exclusive=local,
@@ -101,13 +99,13 @@ def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueC
     where a shard may start: capabilities, writes, the exclusive
     pool, backpressure, pacing, aging, job caps, memory and CPU."""
     rng = random.Random(seed)
-    names = [LOCAL_WORKER_NAME, *["mac2", "mac3"][: rng.randint(0, 2)]]
+    names = [LOCAL_HOST, *["mac2", "mac3"][: rng.randint(0, 2)]]
     writes_pool = [[], [], ["a"], ["b"], ["a", "b"]]
     views: list[WorkerView] = []
     for n, name in enumerate(names):
         running = [_running(f"r{n}{i}", name, cores=rng.choice([1.0, 2.0, 4.0]), mem_gib=rng.choice([1.0, 4.0]),
                             writes=rng.choice(writes_pool), ends_in_s=rng.choice([5.0, 60.0, 600.0]),
-                            pools={"exclusive": 1} if name == LOCAL_WORKER_NAME and rng.random() < 0.1 else None)
+                            pools={"exclusive": 1} if name == LOCAL_HOST and rng.random() < 0.1 else None)
                    for i in range(rng.randint(0, 3))]
         views.append(_view(
             name, running=running, cpu_budget=float(rng.choice([2, 4, 8, 16])),
@@ -115,10 +113,10 @@ def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueC
             backpressure=rng.choice([None, None, None, None, "cpu_throttled", "reclaim"]),
             max_starts=rng.choice([None, 1, 2, 0]),
             capabilities=frozenset(rng.choice([[], ["torch"]])),
-            checkouts=name != LOCAL_WORKER_NAME and rng.random() < 0.6))
+            checkouts=name != LOCAL_HOST and rng.random() < 0.6))
         # The draw of the shard kinds a worker accepted before every shard ran in a checkout, so
         # that the scenarios stay those of the record.
-        if name != LOCAL_WORKER_NAME:
+        if name != LOCAL_HOST:
             rng.choice([["task"], ["task", "build"], ["build"]])
     jobs: list[dict[str, Any]] = []
     for j in range(rng.randint(1, 8)):
@@ -187,7 +185,7 @@ class TestPlanDecidesAsBefore(unittest.TestCase):
 class TestHostWaitsSummary(unittest.TestCase):
     def test_each_host_counts_what_it_could_take_and_why_it_took_none(self) -> None:
         # The dispatcher host has torch and 4 free cores; mac2 has no torch and 16 free cores.
-        local = _view(LOCAL_WORKER_NAME, cpu_budget=4.0, capabilities=frozenset({"torch"}))
+        local = _view(LOCAL_HOST, cpu_budget=4.0, capabilities=frozenset({"torch"}))
         mac2 = _view("mac2", checkouts=True)
         # The instance of build x on the dispatcher host (`x@__local__`) runs only there.
         bound = _job("bound", [_spec("x", kind="build", cores=8)], states=["done"], ready_at=300.0)
@@ -217,20 +215,20 @@ class TestHostWaitsSummary(unittest.TestCase):
         history = History([{"key_exact": "cmd:s", "key_family": "fam:s", "anon_gib": 1.0,
                             "mean_gib": None, "mean_cores": 2.0, "wall_s": 30.0,
                             "exit_code": 0, "recorded_at": 0.0}])
-        res = _plan([_job("j", [spec])], [_view(LOCAL_WORKER_NAME)], history=history)
+        res = _plan([_job("j", [spec])], [_view(LOCAL_HOST)], history=history)
         self.assertEqual(res.host_waits["ready"], [1, 2.0])
         self.assertEqual(res.host_waits["hosts"][LOCAL_HOST], {
             "eligible": [1, 2.0], "target": [1, 2.0], "started": [1, 2.0], "why": {}})
 
     def test_a_job_not_weighed_has_no_target(self) -> None:
         # At the job cap nothing new is weighed: the waiting job has no host to start on.
-        local = _view(LOCAL_WORKER_NAME, running=[_running("r", LOCAL_WORKER_NAME)])
+        local = _view(LOCAL_HOST, running=[_running("r", LOCAL_HOST)])
         res = _plan([_job("j", [_spec("s", cores=3)])], [local], QueueConfig(job_cap=1))
         self.assertEqual(res.host_waits, {"ready": [1, 3.0], "untargeted": [1, 3.0], "hosts": {
             LOCAL_HOST: {"eligible": [1, 3.0], "why": {"jobcap": [1, 3.0]}}}})
 
     def test_no_ready_shards(self) -> None:
-        res = _plan([], [_view(LOCAL_WORKER_NAME)])
+        res = _plan([], [_view(LOCAL_HOST)])
         self.assertEqual(res.host_waits, {"ready": [0, 0.0], "untargeted": [0, 0.0], "hosts": {}})
 
 
@@ -244,7 +242,7 @@ class TestHostWaitsEvent(unittest.TestCase):
         self.root = Path(os.path.realpath(self.tmp.name))
         self.cfg = load_config(home=self.root / "home", allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        self.disp = Dispatcher(self.store, self.cfg, queue_name="default")
 
     def tearDown(self) -> None:
         self.store.close()
@@ -255,32 +253,19 @@ class TestHostWaitsEvent(unittest.TestCase):
         return [d for d in map(json.loads, lines) if d["ev"] == "host_waits"]
 
     def test_logged_when_it_changes_at_most_once_per_n_ticks(self) -> None:
-        a = {"ready": [1, 2.0], "untargeted": [0, 0.0], "hosts": {LOCAL_HOST: {"why": {"cpu": [1, 2.0]}}}}
+        a = {"ready": [1, 2.0], "untargeted": [0, 0.0], "hosts": {"home": {"why": {"cpu": [1, 2.0]}}}}
         b = {"ready": [1, 2.0], "untargeted": [0, 0.0], "hosts": {"mac2": {"why": {"mem": [1, 2.0]}}}}
-        self.disp._log_host_waits(1.0, a, "home")  # the first is logged at once
+        self.disp._log_host_waits(1.0, a)  # the first is logged at once
         for t in range(2, 2 + HOST_WAITS_EVERY_TICKS):
-            self.disp._log_host_waits(float(t), a, "home")  # unchanged: not logged
+            self.disp._log_host_waits(float(t), a)  # unchanged: not logged
         self.assertEqual([d["t"] for d in self.logged()], [1.0])
         self.assertEqual(self.logged()[0]["hosts"], {"home": {"why": {"cpu": [1, 2.0]}}})
-        self.disp._log_host_waits(20.0, b, "home")  # changed, after the N ticks: logged
+        self.disp._log_host_waits(20.0, b)  # changed, after the N ticks: logged
         for t in range(21, 21 + HOST_WAITS_EVERY_TICKS - 1):
-            self.disp._log_host_waits(float(t), a if t % 2 else b, "home")  # changes within N ticks
+            self.disp._log_host_waits(float(t), a if t % 2 else b)  # changes within N ticks
         self.assertEqual([d["t"] for d in self.logged()], [1.0, 20.0])
-        self.disp._log_host_waits(30.0, a, "home")  # N ticks since the last: logged
+        self.disp._log_host_waits(30.0, a)  # N ticks since the last: logged
         self.assertEqual([d["t"] for d in self.logged()], [1.0, 20.0, 30.0])
-
-    def test_a_tick_logs_the_local_host_under_its_name(self) -> None:
-        # The tick logs what its plan gives, the dispatcher host under its name.
-        res = PlanResult(host_waits={"ready": [1, 1.0], "untargeted": [0, 0.0],
-                                     "hosts": {LOCAL_HOST: {"eligible": [1, 1.0], "why": {"cpu": [1, 1.0]}}}})
-        with mock.patch("dasteam.queue.dispatcher.plan", return_value=res), \
-                mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()):
-            self.disp.tick()
-        (ev,) = self.logged()
-        name = self.cfg.queue_local_name
-        self.assertEqual(ev["hosts"], {name: {"eligible": [1, 1.0], "why": {"cpu": [1, 1.0]}}})
-        self.assertEqual(ev["ready"], [1, 1.0])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,12 +1,13 @@
 """One cluster in process for the tests (docs/machines.md): a store, its dispatcher and the build
 servers on it (in-process `QueueWorker`s with checkouts), ticked together. A test names hosts by
 name and states their load through `metrics`; where a shard ran it reads from the events. The
-dispatcher's host is `coordinator`: until it runs a worker of its own, the dispatcher runs its
-shards itself, and the fixture waits for their receipts before each tick."""
+coordinator runs a build server of its own, named `coordinator`, as every machine that runs
+shards does: the dispatcher only places."""
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -19,8 +20,7 @@ from unittest import mock
 from dasteam.config import DasteamConfig, QueueConfig
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
-from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
-from dasteam.queue.scheduler import LOCAL_HOST
+from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
@@ -63,22 +63,34 @@ BUSY = metrics(swap_out_mib_s=8.0)  # a host that starts nothing
 
 
 class Cluster:
-    """The dispatcher of `queue_name` on `store` and the build servers `add_worker` adds, under
-    `root`. Use as a context manager, or call `close`. `lock`: the dispatcher holds its queue's
-    lock, as a serving one does (it reads its state back when it takes it)."""
+    """The dispatcher of `queue_name` on `store`, the coordinator's build server `coordinator`
+    (unless `coordinator` is False) and the build servers `add_worker` adds, under `root`. Use as
+    a context manager, or call `close`. `lock`: the dispatcher holds its queue's lock, as a
+    serving one does (it reads its state back when it takes it)."""
 
     def __init__(self, store: LocalStore, cfg: DasteamConfig, root: Path, *, queue_name: str = "default",
-                 lock: bool = True, **dispatcher: Any) -> None:
+                 lock: bool = True, coordinator: bool = True, **dispatcher: Any) -> None:
         self.store, self.cfg, self.root, self.queue_name = store, cfg, root, queue_name
-        dispatcher.setdefault("containment", PosixPgidBackend())
         self._dispatcher = dispatcher
         self.disp = Dispatcher(store, cfg, queue_name=queue_name, **dispatcher)
         if lock:
             self.disp._acquire_lock()
-        self._outlived: list[Any] = []  # runners of dispatchers before a restart
-        self.coordinator = LOCAL_HOST
+        self.coordinator = "coordinator"
         self.workers: dict[str, QueueWorker] = {}
-        self.load: dict[str, HostMetrics] = {self.coordinator: metrics()}
+        self.load: dict[str, HostMetrics] = {}
+        if coordinator:
+            self.add_worker(self.coordinator, cfg=self.coordinator_config(), qcfg=cfg.queue_config(queue_name))
+
+    def coordinator_config(self) -> DasteamConfig:
+        """The config of the coordinator's build server: its machine's, whose git server is the
+        coordinator's own (the queue's `git_root`) unless `[machine] remote` names one."""
+        if self.cfg.machine.remote:
+            return self.cfg
+        git_root = self.cfg.queue_config(self.queue_name).git_root
+        if not git_root:
+            raise AssertionError(f"queue {self.queue_name} has no git_root: the coordinator's build server "
+                                 "runs shards in checkouts from the coordinator's git server")
+        return dataclasses.replace(self.cfg, machine=dataclasses.replace(self.cfg.machine, remote=git_root))
 
     def __enter__(self) -> Cluster:
         return self
@@ -94,9 +106,7 @@ class Cluster:
 
     def restart(self, stderr: Any = None) -> None:
         """The dispatcher restarts: a new one on the same store takes the lock and reads its state
-        back, its notes to `stderr` (else dropped); the old one's runners outlive it, and `close`
-        waits for them."""
-        self._outlived += list(self.disp._runner_procs)
+        back, its notes to `stderr` (else dropped); the shards on the build servers run on."""
         self.disp._release_lock()  # its shutdown, lock held or not
         self.disp = Dispatcher(self.store, self.cfg, queue_name=self.queue_name, **self._dispatcher)
         self.take_lock(stderr)
@@ -115,10 +125,9 @@ class Cluster:
         return w
 
     def tick(self, **kw: Any) -> dict[str, Any]:
-        """One dispatcher tick, then one tick of each build server, each host sampled as `load`
-        says; the dispatcher's result."""
-        with mock.patch.object(self.disp.sampler, "sample", return_value=self.load[self.coordinator]):
-            got = self.disp.tick(**kw)
+        """One dispatcher tick, then one tick of each build server, each sampled as `load` says;
+        the dispatcher's result."""
+        got = self.disp.tick(**kw)
         for name, w in self.workers.items():
             with mock.patch.object(w.sampler, "sample", return_value=self.load[name]):
                 w.tick()
@@ -129,21 +138,6 @@ class Cluster:
         for name, w in self.workers.items():
             with mock.patch.object(w.sampler, "sample", return_value=self.load[name]):
                 w.tick()
-
-    def settled(self, job_id: str) -> bool:
-        """Whether every attempt of the job running on the dispatcher's host has its receipt."""
-        job = self.store.get_job(job_id)
-        assert job is not None
-        return all(self.disp._attempt_paths(job_id, s["shard_id"], int(s["attempts"]))[2].is_file()
-                   for s in job["shards"]
-                   if s["state"] == "running" and not str(s.get("attempt_host") or "").startswith(REMOTE_HOST_PREFIX))
-
-    def settle(self, job_id: str, timeout_s: float = 30.0) -> None:
-        deadline = time.time() + timeout_s
-        while not self.settled(job_id):
-            if time.time() > deadline:
-                raise AssertionError(f"a shard of {job_id} on the dispatcher's host did not end")
-            time.sleep(0.02)
 
     def run(self, job_ids: str | list[str], timeout_s: float = 60.0,
             until: Callable[[], bool] | None = None, interval_s: float = 0.1) -> list[dict[str, Any]]:
@@ -167,17 +161,15 @@ class Cluster:
         return [d for d in (json.loads(ln) for ln in lines) if d.get("ev") == ev]
 
     def ran_on(self) -> set[str | None]:
-        """The hosts the ended attempts ran on (`end` events: a build server's name, None for the
-        dispatcher's host)."""
+        """The build servers the ended attempts ran on (`end` events)."""
         return {e.get("worker") for e in self.events("end")}
 
     def close(self) -> None:
-        """Wait for every runner (each exits right after its receipt), so none outlives the test,
-        then shut every host down."""
+        """Wait for every build server's runners (each exits right after its receipt), so none
+        outlives the test, then shut every host down."""
         try:
-            for p in [*self._outlived, *self.disp._runner_procs, *(p for w in self.workers.values() for p in w._runner_procs)]:
+            for p in [p for w in self.workers.values() for p in w._runner_procs]:
                 p.wait(timeout=30.0)
-            self.disp._reap_runners()
         finally:
             for w in self.workers.values():
                 if w._trash_thread is not None:

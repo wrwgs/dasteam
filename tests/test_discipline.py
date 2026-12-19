@@ -902,13 +902,12 @@ class TestDiscipline(unittest.TestCase):
                     p.wait()
 
     @unittest.skipUnless(sys.platform == "linux", "owners are read from /proc/<pid>/environ")
-    def test_idle_timer_survives_a_rearm_and_orphans_go_to_the_dispatcher(self) -> None:
+    def test_idle_timer_survives_a_rearm(self) -> None:
         from dasteam.platform.local_guard import LocalServerGuard
-        from dasteam.queue.dispatcher import Dispatcher
         qcfg = self.local_qcfg(cap=10)
-        mine, theirs = self.local_sessions()
+        mine, _ = self.local_sessions()
         with tempfile.TemporaryDirectory() as d:
-            idle, orphan = self.start_local_server(d, 20, mine), self.start_local_server(d, 20, theirs)
+            idle = self.start_local_server(d, 20, mine)
             try:
                 first = LocalServerGuard(self.store, qcfg, session_id=mine)
                 first.check()
@@ -922,19 +921,10 @@ class TestDiscipline(unittest.TestCase):
                 second = LocalServerGuard(self.store, qcfg, session_id=mine)
                 second.check()
                 self.assertIsNotNone(second.state)
-                # Priam's server: Priam has no listener, so the dispatcher guards it ...
-                self.store.register_listener(listener_id="lp", agent="Priam", topics=["team-t"], session_id=theirs, pid=1)
-                disp = Dispatcher(self.store, load_config(home=self.home, allow_unsafe_fs=True), queue_name="default")
-                disp._local_guard.check()
-                self.assertNotIn(str(orphan.pid), disp._local_guard.state)  # ... not while Priam's listener lives
-                self.sql("DELETE FROM listeners")
-                disp._local_guard.check()
-                self.assertIn(str(orphan.pid), disp._local_guard.state)
             finally:
-                for p in (idle, orphan):
-                    if p.poll() is None:
-                        p.kill()
-                    p.wait()
+                if idle.poll() is None:
+                    idle.kill()
+                idle.wait()
 
     def test_local_memory_is_its_own_part_of_the_breakdown(self) -> None:
         from dasteam.platform.metrics import HostMetrics, named_process_trees

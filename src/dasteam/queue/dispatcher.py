@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import math
 import os
 import selectors
@@ -18,9 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
-from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
 from .checks import result_hints
-from .delivered import LOCAL as DELIVERED_LOCAL
 from .delivered import DeliveredWindows, ShardCredit
 from .eventlog import LogArchive, QueueEventLog, QueueSeriesLog, QueueShadowLog
 from .manifest import no_build_job, normalize_cmd_tokens
@@ -32,15 +29,9 @@ from .predictor import ModelPredictor, Predictor, PredictorSwitch, default_estim
 from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
 from .workload_shadow import WorkloadReservationShadow
-from .queue_cpu import QueueCpuMeter
 from ..platform import singleton
-from ..platform.local_guard import LocalServerGuard
 from ..platform.metrics import (
-    HostSampler,
-    NfsSampler,
     boot_id,
-    linux_mem_breakdown,
-    mapped_file_sample,
     named_tree_private_gib,
     process_table,
 )
@@ -64,7 +55,6 @@ from .scheduler import (
     busy_after,
     default_plan_estimate,
     effective_prio,
-    LOCAL_HOST,
     extract_error_lines,
     PACK_MARK,
     APPLY_KEY,
@@ -77,13 +67,10 @@ from .scheduler import (
     instance_id,
     pack_id,
     job_terminal_state,
-    memory_short,
-    reclaim_admission_backpressure,
     pick_memory_victim,
     plan,
     mem_model_summary,
     running_charge,
-    reclaim_thrashing,
     run_host,
     planning_spec,
     shard_mem_cap_gib,
@@ -92,7 +79,6 @@ from .scheduler import (
 )
 from .worker import WORKER_STALE_S, worker_cmd_key
 
-LOCAL_WORKER_NAME = LOCAL_HOST
 # A tick whose estimates (the model's rolls) take longer than this raises one alert.
 EST_ALERT_MS = 1000.0
 # The `host_waits` event is logged when it differs from the last one logged, at most once per this
@@ -123,16 +109,6 @@ def _mapped_fields(
     return {"checkout": checkout, "mapped_gib": mapped, "mapped_resident_gib": res}
 
 
-def _live_mapped_resident(pids: list[int]) -> float:
-    """Largest file-backed resident size of the live pids.
-
-    A vanished or zombie pid is skipped, as the worker's sample skips it. An unreadable
-    live pid, or no measurement, counts as resident 0, which over-charges the tree."""
-    mapped, complete = mapped_file_sample(pids)
-    if not complete or mapped is None:
-        return 0.0
-    return float(mapped)
-
 DEFAULT_THREAD_ENV_VARS = (
     "RAYON_NUM_THREADS",
     "CARGO_BUILD_JOBS",
@@ -143,8 +119,6 @@ DEFAULT_THREAD_ENV_VARS = (
     "TOKIO_WORKER_THREADS",
     "GOMAXPROCS",
 )
-
-
 
 # A managed service found not running is started again at most this often.
 SERVICE_RESTART_S = 60.0
@@ -158,7 +132,7 @@ RESULT_BATCH_S = 300.0
 # Below this many cores (EMA) a running shard counts as idle: no progress, whatever it waits on.
 STALL_CORES = 0.02
 
-# `queue serve` rests at least this long between ticks, also when shards end sooner after one.
+# `queue serve` rests at least this long between ticks.
 MIN_REST_S = 0.5
 
 # Admission ignores a busy flag (`last_tick.busy`) from a tick older than this: with the
@@ -172,8 +146,8 @@ def _nfs_fields(rec: dict[str, Any]) -> dict[str, Any]:
     return {k: rec[k] for k in ("nfs_meta_ops_s", "nfs_meta_exec_ms") if rec.get(k) is not None}
 
 
-# Each worker's host CPU in the tick event (its `workers` entry), by the names the tick event gives
-# the dispatcher host's, from the worker state's keys.
+# Each worker's host CPU in the tick event (its `workers` entry): the tick event's names, from the
+# worker state's keys.
 WORKER_CPU_FIELDS = (
     ("busy_cores", "busy_cores"),
     ("queue_busy", "queue_busy_cores"),
@@ -211,7 +185,6 @@ class Dispatcher:
         *,
         queue_name: str = "default",
         graph: QueueGraph | None = None,
-        containment: ContainmentBackend | None = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -222,13 +195,6 @@ class Dispatcher:
             raise RuntimeError(f"queue {queue_name}: archive_transfer is on, but {missing} "
                                f"(install {archive.ZSTD} or turn archive_transfer off)")
         self.graph = graph
-        self.containment = containment or select_containment_backend(
-            prefer_cgroup=config.local.host_cgroups,
-            queue=queue_name,
-            mem_limit_gib=self.qcfg.mem_limit_gib,
-            mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
-            cpu_limit_cores=self.qcfg.cpu_limit_cores,
-        )
         # Shared services by name -> their process names: the project's declared services
         # (their `procs`, by default their command's name) and the queue config's `services`
         # (running outside the queue). No shard owns them (see ContainmentBackend.shared_services).
@@ -236,9 +202,6 @@ class Dispatcher:
         # the queue config's (machine-wide), the latter winning on a name clash.
         self._managed: dict[str, dict[str, Any]] = {**(graph.services if graph else {}), **self.qcfg.managed_services}
         self._service_started_at: dict[str, float] = {}
-        # Servers agents run outside the queue whose session has no live listener (orphans);
-        # each listener guards its own (see daemon/local_guard.py).
-        self._local_guard = LocalServerGuard(store, config.local, orphans=True, sender=f"queue.{queue_name}")
         self._service_names: dict[str, set[str]] = {}
         for sname, sspec in self._managed.items():
             cmd = list(sspec.get("cmd") or [])
@@ -248,10 +211,6 @@ class Dispatcher:
         for name in self.qcfg.services:
             if not any(name in names for names in self._service_names.values()):
                 self._service_names[name] = {name}
-        self.containment.shared_services = frozenset(n for names in self._service_names.values() for n in names)
-        self.sampler = HostSampler()
-        self.nfs_sampler = NfsSampler()
-        self.attempts_dir = config.home / "attempts" / queue_name
         self.logs_dir = config.logs_dir / queue_name
         archive_bytes = int(self.qcfg.log_archive_gib * 2**30)
         self.log_archive = LogArchive(config.logs_dir, queue_name, archive_bytes) if archive_bytes > 0 else None
@@ -291,7 +250,6 @@ class Dispatcher:
                 self._disable_workload_shadow(exc)
         for key, why in sorted(self.qcfg.ignored.items()):
             print(f"queue {queue_name}: setting {key} is not read ({why})", file=sys.stderr, flush=True)
-        self.attempts_dir.mkdir(parents=True, exist_ok=True)
         self.logs_dir.mkdir(parents=True, exist_ok=True)
         self._lock_fh: Any = None
         self._live_units: dict[tuple[str, str], dict[str, Any]] = {}
@@ -316,9 +274,6 @@ class Dispatcher:
         # deleted or changed rows, the cutoff of the window); None before the first tick.
         self._history: History | None = None
         self._history_mark: tuple[int, int, float] | None = None
-        # Runners this dispatcher started -> the read end of each one's exit pipe, until it is
-        # found at its end (see `_rest`).
-        self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         # Remote workers advertise their daemon's HTTP endpoint. Commands written through it
         # generate the worker's SSE event; its receipt-notification events wake this dispatcher.
         self._event_stores: dict[str, RemoteStore] = {}
@@ -327,14 +282,6 @@ class Dispatcher:
         self._wake = threading.Event()
         self._wake_read: int | None = None
         self._wake_write: int | None = None
-        self._live_cpu_prev: dict[tuple[str, str], tuple[float, float, dict[int, float] | None]] = {}
-        self._live_cpu_ema: dict[tuple[str, str], float] = {}
-        # Each local running shard's measured CPU rate (an EMA of its CPU deltas, absent until it
-        # has one), for display only: unlike `_live_cpu_ema` it is never seeded from history.
-        self._live_cpu_meas: dict[tuple[str, str], float] = {}
-        # CPU seconds each local running shard has used so far, summed from the per-tick deltas
-        # (so a process that exited keeps counting); for its delivered-work progress.
-        self._live_cpu_used: dict[tuple[str, str], float] = {}
         self._credit = ShardCredit()
         self._delivered = DeliveredWindows(self.qcfg.delivered_window_s)
         # Since when each running shard has used next to no CPU (after its ramp); see track_idle.
@@ -343,55 +290,28 @@ class Dispatcher:
         self._preemptions: dict[tuple[str, str], int] = {}
         self._last_worker_pressure_t: dict[str, float] = {}
         self._pending_remote_kills: dict[tuple[str, str], tuple[str, str]] = {}
-        self._prev_psi_full_total: float | None = None
-        self._last_psi_evict_t: float = 0.0
-        self._prev_throttled: tuple[float, float] | None = None  # (time, throttled_s)
-        self._prev_reclaim: tuple[float, dict[str, int]] | None = None  # (time, reclaim_stats)
-        self._cg_thrash_streak = 0
-        self._reclaim_admission_streak = 0
-        self._last_thrash_evict_t: float = 0.0
-        self._thrash_streak = 0
         # The last `host_waits` logged, and the ticks since.
         self._host_waits_logged: dict[str, Any] | None = None
         self._host_waits_ticks = HOST_WAITS_EVERY_TICKS
         self._stop = False
-        self._protected_prev: tuple[float, float] | None = None  # (time, protected_cpu_s)
-        self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
         # Admission control state (`last_tick.busy`, see `_admission`); read from the last tick
         # published before this dispatcher started, so a restart keeps the episode and the counts.
         self._busy: dict[str, Any] | None = None
         # Per worker, the ids of its restored limits (its state's `limits_restored`) already
         # logged as events: each stays in its state until the worker sees it acknowledged.
         self._limits_logged: dict[str, set[str]] = {}
-        # Capabilities (`capabilities.py`): the probes of `[capabilities]`, which this host runs
-        # once, on the prober's thread, from the first tick, and which every worker gets in its
-        # command; what was last published in the queue's `capabilities` key.
+        # Capabilities (`capabilities.py`): the probes of `[capabilities]`, which every worker
+        # gets in its command and runs; what was last published in the queue's `capabilities` key.
         self._probes: dict[str, str] = dict(config.capabilities)
-        self._prober = caps.Prober()
         self._caps_published: dict[str, Any] | None = None
 
-    def _local_capabilities(self) -> tuple[frozenset[str], dict[str, Any] | None]:
-        """This host's capabilities (empty while its probes run) and its probe result, if any;
-        publishes the probes and the result in the queue's `capabilities` key when they change."""
-        if self._probes:
-            self._prober.start(self._probes)  # once: the same probes are not probed again
-        probed = self._prober.result()
-        published = probed.to_dict() if probed is not None else None
-        if not self._probes:
-            published = {"probes": {}, "has": [], "absent": {}}
-        value = {"probes": dict(self._probes), "local": {"name": self.config.queue_local_name, "probed": published}}
+    def _publish_probes(self) -> None:
+        """Publish the probes of `[capabilities]` in the queue's `capabilities` key when they
+        change (`queue submit` checks a job's `requires` against them)."""
+        value = {"probes": dict(self._probes)}
         if value != self._caps_published:
             self.store.set_queue_meta(self.queue_name, caps.META_KEY, value)
             self._caps_published = value
-        return caps.host_set(published, self._probes), published
-
-    def _restore_limits(self, now: float) -> None:
-        """Put back the queue's limits that something outside the queue changed
-        (`ContainmentBackend.restore_limits`): one log line and one `limits_restored` event each."""
-        for name, old, new in self.containment.restore_limits():
-            print(f"queue {self.queue_name}: {name} of the queue's cgroup was {old!r}, restored to {new!r}",
-                  file=sys.stderr, flush=True)
-            self.events.event("limits_restored", now, file=name, old=old, new=new)
 
     def _worker_limits_restored(self, worker_states: dict[str, dict[str, Any]], now: float) -> dict[str, list[str]]:
         """Log each limit a worker restored (its state's `limits_restored`, by id) as one
@@ -412,44 +332,6 @@ class Dispatcher:
         for wname in [w for w in self._limits_logged if w not in acks]:
             del self._limits_logged[wname]
         return acks
-
-    def _protected_busy_cores(self, now: float) -> float:
-        """Cores used since the last tick by processes the kernel prefers to the shards."""
-        used = self.containment.protected_cpu_s()
-        if used is None:
-            self._protected_prev = None
-            return 0.0
-        prev, self._protected_prev = self._protected_prev, (now, used)
-        if prev is None or now <= prev[0]:
-            return 0.0
-        return max(0.0, (used - prev[1]) / (now - prev[0]))
-
-    def _cpu_throttled_cores(self, now: float) -> float:
-        """Core-equivalents of runnable queue threads throttled by `cpu.max` since the last tick."""
-        used = self.containment.queue_cpu_throttled_s()
-        if used is None:
-            self._prev_throttled = None
-            return 0.0
-        prev, self._prev_throttled = self._prev_throttled, (now, used)
-        if prev is None or now <= prev[0]:
-            return 0.0
-        return max(0.0, (used - prev[1]) / (now - prev[0]))
-
-    def _reclaim_rates(self, now: float) -> tuple[float, float]:
-        """Return `(refault_mib_s, scan_mib_s)` from cgroup `memory.stat` deltas since the last tick."""
-        cur = self.containment.queue_reclaim_stats()
-        if cur is None:
-            self._prev_reclaim = None
-            return (0.0, 0.0)
-        prev, self._prev_reclaim = self._prev_reclaim, (now, cur)
-        if prev is None or now <= prev[0]:
-            return (0.0, 0.0)
-        dt = now - prev[0]
-        page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
-        mib = 1024.0 * 1024.0
-        d_refault = max(0, cur.get("refault_file", 0) - prev[1].get("refault_file", 0))
-        d_scan = max(0, cur.get("pgscan_direct", 0) - prev[1].get("pgscan_direct", 0))
-        return ((d_refault * page_sz) / mib / dt, (d_scan * page_sz) / mib / dt)
 
     def _acquire_lock(self) -> None:
         try:
@@ -634,24 +516,6 @@ class Dispatcher:
         """The shard command's full normalized tokens, for its `start` event and series line."""
         return normalize_cmd_tokens(spec["cmd"])
 
-    def foreign_running_shards(self) -> dict[str, int]:
-        """Running shards started by a dispatcher on another host, by host. This dispatcher
-        cannot see their processes and would take them for lost. Remote `queue worker` shards
-        (`worker:<name>`) are owned by this dispatcher and excluded."""
-        here = socket.gethostname()
-        hosts: dict[str, int] = {}
-        for job in self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=10000):
-            for sh in job.get("shards") or []:
-                host = sh.get("attempt_host")
-                if (
-                    sh.get("state") == "running"
-                    and host
-                    and host != here
-                    and not str(host).startswith(REMOTE_HOST_PREFIX)
-                ):
-                    hosts[host] = hosts.get(host, 0) + 1
-        return hosts
-
     def _write_lease(self) -> None:
         self.store.set_queue_meta(
             self.queue_name,
@@ -660,7 +524,6 @@ class Dispatcher:
                 "host": socket.gethostname(),
                 "boot": boot_id(),
                 "pid": os.getpid(),
-                "containment": self.containment.name,
                 "t": now_ts(),
             },
         )
@@ -746,17 +609,8 @@ class Dispatcher:
                 pass
         self.store.set_queue_meta(queue_name=self.queue_name, key=worker_cmd_key(wname), value=cmd)
 
-    def _reap_runners(self) -> None:
-        """Forget runners that exited (reaping them), closing their exit pipes."""
-        for p, exit_fd in list(self._runner_procs.items()):
-            if p.poll() is not None:
-                if exit_fd is not None:
-                    os.close(exit_fd)
-                del self._runner_procs[p]
-
     def _rest(self, interval_s: float) -> None:
-        """Wait for a local runner exit, a remote receipt event, or the tick fallback."""
-        start = time.monotonic()
+        """Wait for a worker's receipt event or the tick fallback."""
         if self._wake_read is None:
             read_fd, write_fd = os.pipe()
             os.set_blocking(read_fd, False)
@@ -767,39 +621,16 @@ class Dispatcher:
         wake_read = self._wake_read
         with selectors.DefaultSelector() as sel:
             sel.register(wake_read, selectors.EVENT_READ)
-            for p, exit_fd in self._runner_procs.items():
-                if exit_fd is not None:
-                    sel.register(exit_fd, selectors.EVENT_READ, p)
-            ended = sel.select(max(MIN_REST_S, interval_s))
-        local_ended = False
-        for key, _ in ended:
-            if key.data is None:
-                try:
-                    while os.read(wake_read, 4096):
-                        pass
-                except (BlockingIOError, OSError):
+            woken = sel.select(max(MIN_REST_S, interval_s))
+        if woken:
+            try:
+                while os.read(wake_read, 4096):
                     pass
-                self._wake.clear()
-                continue
-            local_ended = True
-            exit_fd = self._runner_procs.get(key.data)
-            if exit_fd is not None:
-                os.close(exit_fd)
-                self._runner_procs[key.data] = None
-        if local_ended:
-            time.sleep(max(0.0, MIN_REST_S - (time.monotonic() - start)))
+            except (BlockingIOError, OSError):
+                pass
+            self._wake.clear()
 
     def _release_lock(self) -> None:
-        for p in self._runner_procs:
-            if p.poll() is None:
-                try:
-                    p.wait(timeout=1.0)
-                except subprocess.TimeoutExpired:
-                    pass
-        for exit_fd in self._runner_procs.values():
-            if exit_fd is not None:
-                os.close(exit_fd)
-        self._runner_procs.clear()
         if self.run_store is not None:
             self.run_store.close()
             self.run_store = None
@@ -948,14 +779,6 @@ class Dispatcher:
         )
         self._store_run(line)
 
-    def _attempt_paths(self, job_id: str, shard_id: str, attempt_n: int) -> tuple[Path, Path, Path, Path]:
-        safe_sh = "".join(c if c.isalnum() or c in "-_." else "_" for c in shard_id)
-        base = self.attempts_dir / job_id
-        token_p = base / f"{safe_sh}.{attempt_n}.token.json"
-        claim_p = base / f"{safe_sh}.{attempt_n}.claim.json"
-        receipt_p = base / f"{safe_sh}.{attempt_n}.receipt.json"
-        log_p = self.logs_dir / job_id / f"{safe_sh}.{attempt_n}.log"
-        return token_p, claim_p, receipt_p, log_p
 
     def _build_shard_env(
         self, job: dict[str, Any], cand: CandidateShard, attempt_n: int, token: str, out_dir: Path | None
@@ -982,119 +805,6 @@ class Dispatcher:
             shard_env["VQ_OUT"] = str(out_dir)
         return shard_env
 
-    def _spawn_shard(self, job: dict[str, Any], cand: CandidateShard, bound_gib: float, now: float,
-                     shadow: dict[str, Any] | None, default: dict[str, Any], history: History) -> None:
-        """Start a shard on the local host."""
-        sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
-        attempt_n = int(sh_row["attempts"]) + 1
-        token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
-        token_p, claim_p, receipt_p, log_p = self._attempt_paths(job["id"], cand.shard_id, attempt_n)
-        out_dir = token_p.parent / f"{cand.shard_id}.{attempt_n}.out"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        log_p.parent.mkdir(parents=True, exist_ok=True)
-
-        cap_gib = shard_mem_cap_gib(cand.peak_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
-        unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=float(cand.spec["cores"]))
-        shard_env = self._build_shard_env(job, cand, attempt_n, token, out_dir)
-        shard_env.update(self.config.machine.env)  # this machine's variables win (`[machine] env`)
-
-        token_payload = {
-            "token": token,
-            "job_id": job["id"],
-            "shard_id": cand.shard_id,
-            "attempt": attempt_n,
-            "cmd": cand.spec["cmd"],
-            "cwd": cand.spec["cwd"],
-            "cores": cand.spec["cores"],
-            "nice": self.qcfg.nice_by_prio.get(effective_prio(job), 12),
-            "timeout_s": self.qcfg.shard_timeout_s(cand.spec.get("timeout_s")),
-            "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
-            **self._archive_fields(job, cand.spec),
-            **self._writes_back_fields(job, cand.spec, attempt_n, home=True),
-            "reap_grace_s": self.qcfg.reap_grace_s,
-            "who": job["who"],
-            "env": shard_env,
-            "unset_env": list(cand.spec.get("unset_env") or []),
-            "claim_path": str(claim_p),
-            "receipt_path": str(receipt_p),
-            "log_path": str(log_p),
-            "unit": unit,
-        }
-        atomic_write_text(token_p, json.dumps(token_payload))
-
-        spawn_env = dict(os.environ)
-        if self.graph:
-            for k in self.graph.dispatcher_unset_env():
-                spawn_env.pop(k, None)
-        pkg_src = str(Path(__file__).resolve().parents[2])
-        existing_pp = spawn_env.get("PYTHONPATH", "")
-        pp_parts = [p for p in existing_pp.split(os.pathsep) if p]
-        if pkg_src not in pp_parts:
-            spawn_env["PYTHONPATH"] = os.pathsep.join([pkg_src, *pp_parts]) if pp_parts else pkg_src
-
-        # The runner keeps the write end of its exit pipe open until it exits (see `_rest`).
-        exit_r, exit_w = os.pipe()
-        try:
-            proc = subprocess.Popen(
-                [sys.executable, "-m", "dasteam.queue.runner", "_run", str(token_p)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=spawn_env,
-                start_new_session=True,
-                close_fds=True,
-                pass_fds=(exit_w,),
-            )
-        except BaseException:
-            os.close(exit_r)
-            raise
-        finally:
-            os.close(exit_w)
-        self._runner_procs[proc] = exit_r
-
-        self._check_collection_at_start(default)
-        self.events.event(
-            "start", now, job=job["id"], shard=cand.shard_id, attempt=attempt_n, who=job["who"],
-            team=job.get("team", "default"), prio=effective_prio(job), cores=cand.spec["cores"],
-            **default, cap_gib=round(cap_gib, 2),
-            waited_s=round(max(0.0, now - cand.ready_at), 1),
-            unprofiled=bool(cand.spec.get("unprofiled")), backend=self.containment.name,
-            tokens=self._tokens(cand.spec), tree="home",
-            **self._start_fields(cand, bound_gib, attempt_n, shadow, history),
-        )
-        self._credit.start((job["id"], cand.shard_id), now)
-        self._live_cpu_used.pop((job["id"], cand.shard_id), None)
-        self._live_cpu_meas.pop((job["id"], cand.shard_id), None)
-        self._live_units[(job["id"], cand.shard_id)] = {
-            "unit": unit,
-            "typical_gib": cand.typical_gib,
-            "bound_gib": bound_gib,
-            "cap_gib": cap_gib,
-            "token": token,
-            "claim_path": str(claim_p),
-            "receipt_path": str(receipt_p),
-            "log_path": str(log_p),
-            "attempt": attempt_n,
-        }
-
-        self.store.update_job_state(
-            job_id=job["id"],
-            state="running",
-            started_at=now,
-            shards=[{
-                "shard_id": cand.shard_id,
-                "state": "running",
-                "attempts": attempt_n,
-                "log_path": str(log_p),
-                "started_at": now,
-                "blocked_why": None,
-                "attempt_token": token,
-                "attempt_host": socket.gethostname(),
-                "tree": "home",
-            }],
-            build_hosts=[r for r in [self._build_row(job, cand.shard_id, "running", LOCAL_HOST, now, "home")] if r],
-        )
-
     def _dispatch_remote_shard(
         self,
         job: dict[str, Any],
@@ -1119,7 +829,7 @@ class Dispatcher:
             out_dir: Path | None = rbase / "out" / self.queue_name / job["id"] / f"{safe_sh}.{attempt_n}.out"
             shared_io = True
         else:
-            _, _, _, log_p = self._attempt_paths(job["id"], cand.shard_id, attempt_n)
+            log_p = self.logs_dir / job["id"] / f"{safe_sh}.{attempt_n}.log"
             out_dir = None
             shared_io = False
 
@@ -1164,12 +874,12 @@ class Dispatcher:
             run_spec["snapshot"] = snapshot
             run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
                                   if k in ("project", "commit", "tree", "root", "repositories")}
-            run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n, home=False))
+            run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n))
         elif cand.spec.get("apply"):
             # An apply row runs in the submitter's workspace on its machine, which fetches the
             # result from its own git server (`results`, `QueueWorker`).
             run_spec["workspace"] = str(job["manifest"].get("workspace") or "")
-            run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n, home=False))
+            run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n))
 
         self._check_collection_at_start(default)
         self.events.event(
@@ -1263,7 +973,6 @@ class Dispatcher:
         shards are not estimated: their remaining time is the one their start estimate gives
         (`RunningShardView.remaining_s`). Work per (shard, worker) asked: one history version and
         one dictionary lookup; a roll only on a miss."""
-        local_name = self.config.queue_local_name
         neighbours: dict[str, list[tuple[str, ...]]] = {}
         switch = self._workload_switch if workload else self._predictor_switch
         assert switch is not None
@@ -1301,7 +1010,7 @@ class Dispatcher:
         margins = pred.calibrator.margins(pred.now)
 
         def estimate(cand: CandidateShard, worker: str | None) -> PlanEstimate:
-            machine = local_name if worker in (None, LOCAL_WORKER_NAME) else str(worker)
+            machine = str(worker)
             spec = estimate_spec(cand)
             key = (stamp, cand.job_id, cand.shard_id, attempts.get((cand.job_id, cand.shard_id), 1), machine,
                    history.shard_inputs_version(spec))
@@ -1398,10 +1107,9 @@ class Dispatcher:
         if cand.spec.get("key_workload") and cand.spec.get("kind") == "build":
             out["kind"] = "build"
         if cand.pin is not None:  # its job's pin: the only host it may be placed on
-            out["pin"] = self._host_label(cand.pin)
+            out["pin"] = cand.pin
         if cand.placed is not None:  # the plan's choice of its host (`scheduler.plan`, placement)
-            out["placed"] = {**cand.placed, "host": self._host_label(cand.placed["host"]),
-                             "finish_s": {self._host_label(h): v for h, v in cand.placed["finish_s"].items()}}
+            out["placed"] = cand.placed
         if shadow is not None:
             out["shadow"] = shadow
         return out
@@ -1464,7 +1172,7 @@ class Dispatcher:
 
     @staticmethod
     def _run_host(sh: dict[str, Any]) -> str:
-        """The host a shard row's attempt runs or ran on: LOCAL_HOST or a worker's name."""
+        """The worker a shard row's attempt runs or ran on."""
         return run_host(sh.get("attempt_host"))
 
     def _outputs_lost(self, job: dict[str, Any], host: str, why: str, now: float) -> list[dict[str, Any]]:
@@ -1475,7 +1183,7 @@ class Dispatcher:
         if not lost:
             return []
         job["build_hosts"] = [r for r in job["build_hosts"] if r["host"] != host]
-        self.events.event("build_outputs_lost", now, job=job["id"], who=job["who"], host=self._host_label(host),
+        self.events.event("build_outputs_lost", now, job=job["id"], who=job["who"], host=host,
                           why=why, builds=sorted(r["build_id"] for r in lost))
         return [{"build_id": r["build_id"], "host": host, "state": None} for r in lost]
 
@@ -1520,7 +1228,7 @@ class Dispatcher:
                                        "attempt_token": None, "attempt_pid": None, "attempt_pgid": None,
                                        "archive_source": src_ident})
                         self.events.event("archive_pack", now, job=job_id, who=job["who"], build=build,
-                                          host=self._host_label(src), shard=pid)
+                                          host=src, shard=pid)
                 row = rows.get(iid)
                 if row is None:
                     instances.append({"shard_id": iid, "instance_of": build})
@@ -1543,8 +1251,8 @@ class Dispatcher:
                 if got is not None:
                     builds.append(got)
                 self.events.event("host_build", now, job=job_id, who=job["who"], build=build,
-                                  host=self._host_label(host), shard=iid,
-                                  **({"via": f"fetch:{self._host_label(src)}"} if src is not None else {}))
+                                  host=host, shard=iid,
+                                  **({"via": f"fetch:{src}"} if src is not None else {}))
             if shards or builds:
                 self.store.update_job_state(job_id=job_id, instances=instances, shards=shards, build_hosts=builds)
 
@@ -1618,22 +1326,19 @@ class Dispatcher:
         pid = str((spec.get("after") or [""])[0])
         src = instance_host(pid)
         if not any((r["build_id"], r["host"]) == (spec["instance_of"], src) for r in job.get("build_hosts") or []):
-            return f"the outputs on {self._host_label(src)} were lost"
+            return f"the outputs on {src} were lost"
         pstate = next((x["state"] for x in job["shards"] if x["shard_id"] == pid), None)
-        return f"the pack on {self._host_label(src)} {'failed' if pstate == 'failed' else 'did not run'}"
+        return f"the pack on {src} {'failed' if pstate == 'failed' else 'did not run'}"
 
-    def _writes_back_fields(self, job: dict[str, Any], spec: dict[str, Any], attempt: int, *,
-                            home: bool) -> dict[str, Any]:
+    def _writes_back_fields(self, job: dict[str, Any], spec: dict[str, Any], attempt: int) -> dict[str, Any]:
         """What a run of a job with a commit carries for its writes (`results`, docs/queue.md
         "Writes and results back"). A writer whose writes come back (`result_writers`): its
         declared paths, the ref of its result, the job's commit and the results of the writers it
-        runs after (`overlays`, in order: its base, and in a checkout what is applied there before
-        it starts); on the dispatcher's host also the repository root and the git server's bare
-        repository by path (that host is the coordinator, where `git_root` is; a worker pushes to
-        its own `[machine] remote`, a submitter's `queue apply` fetches from its own). A
-        shard in a checkout that writes nothing it declared: the overlays and the job's declared
-        writes (`job_paths`: what is no undeclared write). An apply row: the result it applies.
-        Nothing for a job without results, nor at home for a shard that is no writer."""
+        runs after (`overlays`, in order: its base, and what is applied in its checkout before it
+        starts; a worker pushes to its own `[machine] remote`, a submitter's `queue apply` fetches
+        from its own). A shard that writes nothing it declared: the overlays and the job's
+        declared writes (`job_paths`: what is no undeclared write). An apply row: the result it
+        applies. Nothing for a job without results."""
         src = job["manifest"].get("source")
         if not isinstance(src, dict) or not isinstance(src.get("writes"), dict) or not self.qcfg.git_root:
             return {}
@@ -1650,8 +1355,6 @@ class Dispatcher:
         if spec.get("instance_of"):
             return {}
         paths = writers.get(sid) or []
-        if home and not paths:
-            return {}
         rows = {x["shard_id"]: x for x in job["shards"]}
         overlays = []
         for w in after_closure(shard_specs(job), sid):
@@ -1664,14 +1367,11 @@ class Dispatcher:
             "max_file_bytes": int(self.qcfg.submit_untracked_max_mib * 2**20),
             "max_total_bytes": int(self.qcfg.submit_untracked_total_mib * 2**20),
         }
-        if home:
-            wb.update(home=True, root=str(src["root"]), url=bare)
-        else:
-            wb["job_paths"] = sorted({p for ps in (src.get("writes") or {}).values() for p in ps})
-            # The builds' outputs: ignored files under a declared path that are none of them are
-            # reported as not returned (`results.make_result`).
-            builds = {s["id"] for s in job["manifest"].get("shards") or [] if s.get("kind") == "build"}
-            wb["build_paths"] = sorted({p for b, ps in (src.get("writes") or {}).items() if b in builds for p in ps})
+        wb["job_paths"] = sorted({p for ps in (src.get("writes") or {}).values() for p in ps})
+        # The builds' outputs: ignored files under a declared path that are none of them are
+        # reported as not returned (`results.make_result`).
+        builds = {s["id"] for s in job["manifest"].get("shards") or [] if s.get("kind") == "build"}
+        wb["build_paths"] = sorted({p for b, ps in (src.get("writes") or {}).items() if b in builds for p in ps})
         return {"writes_back": wb}
 
     def _take_result(self, job: dict[str, Any], sh: dict[str, Any], spec: dict[str, Any], rec: dict[str, Any],
@@ -1727,11 +1427,9 @@ class Dispatcher:
 
     def _apply_host(self, job: dict[str, Any], online_workers: dict[str, dict[str, Any]]) -> str | None:
         """Where the job's results are applied: the host of the machine that holds its workspace,
-        the one it was submitted on (`source["machine"]`): the dispatcher's own (`LOCAL_HOST`), or
-        the online worker that publishes that machine; None when none is online."""
+        the one it was submitted on (`source["machine"]`): the online worker that publishes that
+        machine; None when none is online."""
         machine = str((job["manifest"].get("source") or {}).get("machine") or "")
-        if machine == self.config.queue_local_name:
-            return LOCAL_HOST
         return next((w for w, st in sorted(online_workers.items()) if st.get("machine") == machine), None)
 
     def _apply_rows(self, job: dict[str, Any], now: float, online_workers: dict[str, dict[str, Any]], *,
@@ -1874,10 +1572,6 @@ class Dispatcher:
             return
         if gone:
             self.events.event("archives_evicted", now, keys=gone)
-
-    def _host_label(self, host: str | None) -> str | None:
-        """A placement's host as people read it: the dispatcher's host by its configured name."""
-        return self.config.queue_local_name if host == LOCAL_HOST else host
 
     @staticmethod
     def _requeue_state(spec_by_id: dict[str, dict[str, Any]], rows: dict[str, dict[str, Any]], sid: str) -> str:
@@ -2108,17 +1802,8 @@ class Dispatcher:
 
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
-        # Reap finished runner wrapper handles to avoid zombie PIDs / ResourceWarnings
-        self._reap_runners()
         now = now_ts()
         self._write_lease()
-        self._restore_limits(now)
-        metrics = self.sampler.sample(0.0)
-        # The queue's own CPU and the protected CPU, over the same interval as the host's.
-        sample_t = time.monotonic()
-        self._queue_cpu.sample(sample_t)
-        protected_busy = self._protected_busy_cores(sample_t)
-        nfs = self.nfs_sampler.sample()
         history = self._current_history(now)
         accounts = Accounts.from_dict(self.store.get_queue_meta(self.queue_name, "accounts"))
         hold_meta = self.store.get_queue_meta(self.queue_name, "hold")
@@ -2145,11 +1830,9 @@ class Dispatcher:
                     next_kills.setdefault(wname, set()).add(str(ktok))
 
         running_views: list[RunningShardView] = []
-        queue_ema_cores = 0.0  # local host shards only: their CPU EMAs summed
-        # Measured CPU (cores) of each job's running shards by host (the local name or a worker's),
-        # for display only: a shard counts once it has a measured rate, until then as 0.
+        # Measured CPU (cores) of each job's running shards by worker, for display only: a shard
+        # counts once it has a measured rate, until then as 0.
         job_cpu_by_host: dict[str, dict[str, float]] = {}
-        local_name = self.config.queue_local_name
 
         def add_job_cpu(job_id: str, host: str, cores: float) -> None:
             by_host = job_cpu_by_host.setdefault(job_id, {})
@@ -2157,22 +1840,17 @@ class Dispatcher:
 
         stalled: list[dict[str, Any]] = []  # running shards using next to no CPU, for the monitor
         job_mem_gib: dict[str, float] = {}  # current private memory of each job's running shards
-        shard_pgids: set[int] = set()  # local host shards only
-        # What the host/cgroup memory pressure loop needs to find and update a victim shard.
-        kill_targets: dict[tuple[str, str], tuple[dict[str, Any], int | None, int | None, dict[str, Any], dict[str, Any]]] = {}
+        # What the memory pressure loop needs to find and update a victim shard.
         remote_kill_targets: dict[tuple[str, str], tuple[str, str, dict[str, Any], dict[str, Any]]] = {}
-        local_preempted = False
         worker_preempted: set[str] = set()
         preempted_keys: set[tuple[str, str]] = set()
-        throttled_cores = self._cpu_throttled_cores(now)
-        refault_mib_s, scan_mib_s = self._reclaim_rates(now)
         # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
-        credits: dict[str, list[float]] = {DELIVERED_LOCAL: [0.0, 0.0]}
+        credits: dict[str, list[float]] = {}
 
         # Per worker: the jobs whose checkouts it keeps (`tree_jobs` of its command).
         tree_jobs: dict[str, set[str]] = {w: set() for w in online_workers}
 
-        # 1. Reconcile running shards, receipts, cancellations, and runaway caps (local & remote workers)
+        # 1. Reconcile running shards, receipts, cancellations, and runaway caps (the workers)
         running_seen = 0
         for job in jobs:
             spec_by_id = shard_specs(job)
@@ -2186,7 +1864,7 @@ class Dispatcher:
             # The build outputs on a worker that is gone are lost with it (`_outputs_lost`).
             build_updates: list[dict[str, Any]] = []
             for host in sorted({r["host"] for r in job.get("build_hosts") or []}):
-                if host != LOCAL_HOST and host not in online_workers:
+                if host not in online_workers:
                     build_updates.extend(self._outputs_lost(job, host, "worker offline", now))
 
             for sh in job["shards"]:
@@ -2218,199 +1896,77 @@ class Dispatcher:
                     cap_gib = shard_mem_cap_gib(peak_gib, spec.get("mem_cap_gib"), self.qcfg)
 
                 sh_host = str(sh.get("attempt_host") or "")
-                if sh_host.startswith(REMOTE_HOST_PREFIX):
-                    wname = sh_host[len(REMOTE_HOST_PREFIX) :]
-                    tok = str(sh.get("attempt_token") or "")
-                    wstate = worker_states.get(wname)
-                    w_online = wname in online_workers
-                    w_receipts = (wstate.get("receipts") or {}) if isinstance(wstate, dict) else {}
-                    w_units = (wstate.get("units") or {}) if isinstance(wstate, dict) else {}
-                    started_at = float(sh.get("started_at") or now)
+                wname = sh_host[len(REMOTE_HOST_PREFIX) :]
+                tok = str(sh.get("attempt_token") or "")
+                wstate = worker_states.get(wname)
+                w_online = wname in online_workers
+                w_receipts = (wstate.get("receipts") or {}) if isinstance(wstate, dict) else {}
+                w_units = (wstate.get("units") or {}) if isinstance(wstate, dict) else {}
+                started_at = float(sh.get("started_at") or now)
 
-                    # 1a. Remote receipt arrived
-                    if tok and tok in w_receipts:
-                        rec = w_receipts[tok]
-                        next_acks.setdefault(wname, set()).add(tok)
-                        times = _receipt_times(rec)
-                        prep = rec.get("tree_preparation")
-                        if isinstance(prep, dict):
-                            self.events.event("tree_preparation", now, worker=wname, job=job["id"], shard=sid,
-                                              attempt=att_n, **prep)
-                        else:
-                            prep = {}
-                        log_tail = rec.get("log_tail")
-                        if log_tail and sh.get("log_path"):
-                            lp = Path(str(sh["log_path"]))
-                            if not lp.is_file():
-                                try:
-                                    lp.parent.mkdir(parents=True, exist_ok=True)
-                                    atomic_write_text(lp, str(log_tail))
-                                except OSError:
-                                    pass
-                        rc = int(rec.get("exit_code", 1))
-                        wall_s = max(0.1, float(rec.get("wall_s", 1.0)))
-                        peak_gib = float(rec.get("peak_gib", 0.0))
-                        cpu_s = float(rec.get("cpu_s", 0.0))
-                        unit_oom = bool(rec.get("unit_oom", False))
-                        oom_killed = bool(rec.get("oom_killed", False))
-                        cap_killed = bool(rec.get("cap_killed", False))
-                        mean_cores = cpu_s / wall_s if wall_s > 0 else 0.0
-                        self._add_credit(credits, wname, self._credit.end(
-                            key, worker=wname, now=min(now, started_at + wall_s), cpu_s=cpu_s,
-                            success=rc == 0 and not cap_killed and not (cancel_all or sid in cancel_shards),
-                            **self._standards(history, spec),
-                        ))
+                # 1a. Remote receipt arrived
+                if tok and tok in w_receipts:
+                    rec = w_receipts[tok]
+                    next_acks.setdefault(wname, set()).add(tok)
+                    times = _receipt_times(rec)
+                    prep = rec.get("tree_preparation")
+                    if isinstance(prep, dict):
+                        self.events.event("tree_preparation", now, worker=wname, job=job["id"], shard=sid,
+                                          attempt=att_n, **prep)
+                    else:
+                        prep = {}
+                    log_tail = rec.get("log_tail")
+                    if log_tail and sh.get("log_path"):
+                        lp = Path(str(sh["log_path"]))
+                        if not lp.is_file():
+                            try:
+                                lp.parent.mkdir(parents=True, exist_ok=True)
+                                atomic_write_text(lp, str(log_tail))
+                            except OSError:
+                                pass
+                    rc = int(rec.get("exit_code", 1))
+                    wall_s = max(0.1, float(rec.get("wall_s", 1.0)))
+                    peak_gib = float(rec.get("peak_gib", 0.0))
+                    cpu_s = float(rec.get("cpu_s", 0.0))
+                    unit_oom = bool(rec.get("unit_oom", False))
+                    oom_killed = bool(rec.get("oom_killed", False))
+                    cap_killed = bool(rec.get("cap_killed", False))
+                    mean_cores = cpu_s / wall_s if wall_s > 0 else 0.0
+                    self._add_credit(credits, wname, self._credit.end(
+                        key, worker=wname, now=min(now, started_at + wall_s), cpu_s=cpu_s,
+                        success=rc == 0 and not cap_killed and not (cancel_all or sid in cancel_shards),
+                        **self._standards(history, spec),
+                    ))
 
-                        if cap_killed:
-                            self.events.event(
-                                "kill", now, reason="cap", worker=wname, job=job["id"], shard=sid, attempt=att_n,
-                                who=job["who"], mem_gib=round(peak_gib, 2), cap_gib=round(cap_gib, 2),
-                                bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1), times=times,
-                                **self._workload_fields(spec),
-                            )
-                            self._record_shard_history(spec, now,
-                                anon_gib=peak_gib,
-                                mean_cores=max(mean_cores, float(spec["cores"])),
-                                wall_s=wall_s,
-                                exit_code=MEMORY_KILL_EXIT,
-                                typ_gib=typical_gib,
-                                censored=True,
-                            )
-                            self.store.create_alert(
-                                kind="mem_kill",
-                                detail=f"shard {job['id']}/{sid} on worker {wname} killed: {peak_gib:.1f}G > cap {cap_gib:.1f}G",
-                            )
-                            sh["state"] = "failed"
-                            sh["exit_code"] = MEMORY_KILL_EXIT
-                            sh["peak_gib"] = peak_gib
-                            sh["cpu_s"] = cpu_s
-                            sh["wall_s"] = wall_s
-                            sh["ended_at"] = now
-                            shard_updates.append({
-                                "shard_id": sid,
-                                "state": "failed",
-                                "exit_code": MEMORY_KILL_EXIT,
-                                "peak_gib": peak_gib,
-                                "cpu_s": cpu_s,
-                                "wall_s": wall_s,
-                                "ended_at": now,
-                            })
-                            self._live_units.pop(key, None)
-                            self._lost_since.pop(key, None)
-                            self._preemptions.pop(key, None)
-                            continue
-
-                        if (rc == TREE_UNUSABLE_EXIT and sh.get("tree") == "host"
-                                and not (cancel_all or sid in cancel_shards)):
-                            # Its checkout could not be used: the job runs no more shards on that
-                            # worker (`jobs.tree_unusable`), its build
-                            # outputs there are lost, and the shard is placed again (an instance
-                            # there ends). Never a failure of the shard or the job.
-                            self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
-                                              attempt=att_n, reason=(prep or {}).get("reason", "tree unusable"),
-                                              times=times, **self._workload_fields(spec))
-                            if wname not in job["tree_unusable"]:
-                                job["tree_unusable"] = [*job["tree_unusable"], wname]
-                                tree_unusable = job["tree_unusable"]
-                            build_updates.extend(self._outputs_lost(job, wname, "tree unusable", now))
-                            if spec.get("instance_of"):
-                                sh["state"], sh["ended_at"] = "cancelled", now
-                            else:
-                                sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
-                            sh["ready_at"] = now
-                            shard_updates.append({
-                                "shard_id": sid, "state": sh["state"], "ready_at": now, "attempt_pid": None,
-                                "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
-                                **({"ended_at": now} if sh["state"] == "cancelled" else {}),
-                            })
-                            self._live_units.pop(key, None)
-                            self._lost_since.pop(key, None)
-                            continue
-
-                        is_queue_oom = (
-                            oom_killed
-                            and not unit_oom
-                            and rc != 0
-                            and peak_gib < cap_gib * 0.9
-                            and not (cancel_all or sid in cancel_shards)
-                        )
-                        if is_queue_oom and bool(spec.get("idempotent")) and self._preemptions.get(key, 0) < self.qcfg.max_preemptions:
-                            self._preemptions[key] = self._preemptions.get(key, 0) + 1
-                            worker_preempted.add(wname)
-                            preempted_keys.add(key)
-                            self._record_shard_history(spec, now,
-                                anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
-                                mean_cores=mean_cores,
-                                wall_s=wall_s,
-                                exit_code=MEMORY_KILL_EXIT,
-                                typ_gib=typical_gib,
-                                censored=True,
-                            )
-                            self.events.event(
-                                "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
-                                attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
-                                bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1), times=times,
-                                **self._build_completion_fields(spec, rec, success=False),
-                                **self._workload_fields(spec),
-                            )
-                            sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
-                            sh["blocked_why"] = "preempted"
-                            shard_updates.append({
-                                "shard_id": sid,
-                                "state": sh["state"],
-                                "blocked_why": "preempted",
-                                "attempt_pid": None,
-                                "attempt_pgid": None,
-                                "attempt_host": None,
-                                "attempt_token": None,
-                            })
-                            self._live_units.pop(key, None)
-                            self._lost_since.pop(key, None)
-                            continue
-
-                        self._record_shard_history(spec, now,
-                            anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
-                            mean_gib=rec.get("mean_gib"),
-                            mean_cores=mean_cores,
-                            wall_s=wall_s,
-                            exit_code=MEMORY_KILL_EXIT if oom_killed else rc,
-                            typ_gib=typical_gib,
-                            censored=oom_killed,
-                        )
-                        final_sh_state = (
-                            "cancelled" if (cancel_all or sid in cancel_shards) else ("done" if rc == 0 else "failed")
-                        )
-                        if "source_ident" in rec and spec.get("kind") == "build":
-                            self._run_sources[(job["id"], sid)] = rec.get("source_ident")
-                        self._take_result(job, sh, spec, rec, shard_updates, now, worker=wname, state=final_sh_state)
+                    if cap_killed:
                         self.events.event(
-                            "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
-                            state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
-                            mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
-                            mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
-                            bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
-                            queue_oom=is_queue_oom,
-                            backend=str((wstate or {}).get("containment") or "remote"), times=times,
-                            **_nfs_fields(rec),
-                            **self._build_completion_fields(
-                                spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
+                            "kill", now, reason="cap", worker=wname, job=job["id"], shard=sid, attempt=att_n,
+                            who=job["who"], mem_gib=round(peak_gib, 2), cap_gib=round(cap_gib, 2),
+                            bound_gib=round(bound_gib, 2), ran_s=round(wall_s, 1), times=times,
                             **self._workload_fields(spec),
-                            **({"tree": "host", "snapshot": rec.get("snapshot")} if sh.get("tree") == "host" else {}),
                         )
-                        self._end_model_shadows((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
-                                          mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=now)
-                        self._log_series(now, job, sh, spec, att_n, rec, worker=wname, rc=rc, state=final_sh_state, wall_s=wall_s,
-                                         peak_gib=peak_gib)
-                        sh["state"] = final_sh_state
-                        sh["exit_code"] = rc
+                        self._record_shard_history(spec, now,
+                            anon_gib=peak_gib,
+                            mean_cores=max(mean_cores, float(spec["cores"])),
+                            wall_s=wall_s,
+                            exit_code=MEMORY_KILL_EXIT,
+                            typ_gib=typical_gib,
+                            censored=True,
+                        )
+                        self.store.create_alert(
+                            kind="mem_kill",
+                            detail=f"shard {job['id']}/{sid} on worker {wname} killed: {peak_gib:.1f}G > cap {cap_gib:.1f}G",
+                        )
+                        sh["state"] = "failed"
+                        sh["exit_code"] = MEMORY_KILL_EXIT
                         sh["peak_gib"] = peak_gib
                         sh["cpu_s"] = cpu_s
                         sh["wall_s"] = wall_s
                         sh["ended_at"] = now
                         shard_updates.append({
                             "shard_id": sid,
-                            "state": final_sh_state,
-                            "exit_code": rc,
+                            "state": "failed",
+                            "exit_code": MEMORY_KILL_EXIT,
                             "peak_gib": peak_gib,
                             "cpu_s": cpu_s,
                             "wall_s": wall_s,
@@ -2421,250 +1977,33 @@ class Dispatcher:
                         self._preemptions.pop(key, None)
                         continue
 
-                    # 1b. Cancel remote running shard
-                    if cancel_all or sid in cancel_shards:
-                        self.events.event(
-                            "cancel", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                            ran_s=round(now - started_at, 1), **self._workload_fields(spec),
-                        )
-                        if tok:
-                            next_kills.setdefault(wname, set()).add(tok)
-                        sh["state"] = "cancelled"
-                        sh["ended_at"] = now
-                        shard_updates.append({"shard_id": sid, "state": "cancelled", "ended_at": now})
-                        self._live_units.pop(key, None)
-                        self._lost_since.pop(key, None)
-                        self._preemptions.pop(key, None)
-                        continue
-
-                    # 1c. Remote live telemetry or lost-worker / missing-unit recovery
-                    u = w_units.get(tok) if (w_online and tok) else None
-                    prev_run_spec = ((prev_cmds.get(wname) or {}).get("run") or {}).get(tok)
-                    expected_cores = est.cores
-                    elapsed = max(0.0, now - started_at)
-
-                    if u is not None and bool(u.get("alive", False)):
-                        self._lost_since.pop(key, None)
-                        if prev_run_spec:
-                            next_runs.setdefault(wname, {})[tok] = prev_run_spec
-                        active_remote_tokens.setdefault(wname, set()).add(tok)
-                        r_pid = u.get("pid")
-                        r_pgid = u.get("pgid")
-                        if (r_pid and not sh.get("attempt_pid")) or (r_pgid and not sh.get("attempt_pgid")):
-                            shard_updates.append({"shard_id": sid, "attempt_pid": r_pid, "attempt_pgid": r_pgid})
-                        r_mem = float(u.get("mem_gib") or 0.0)
-                        r_cpu = float(u.get("cpu_s") or 0.0)
-                        # Older workers report only the CPU of the shard's live processes.
-                        r_cpu_used = float(u.get("cpu_used_s") if u.get("cpu_used_s") is not None else r_cpu)
-                        self._add_credit(credits, wname, self._credit.observe(
-                            key, worker=wname, now=now, cpu_s=r_cpu_used, **self._standards(history, spec),
-                        ))
-                        r_ema = float(u.get("ema_cores") if u.get("ema_cores") is not None else expected_cores)
-                        w_throttled = float((wstate or {}).get("throttled_cores") or 0.0)
-                        if elapsed < self.qcfg.ramp_s:
-                            counted_cores = expected_cores
-                        elif w_throttled >= 0.1:
-                            counted_cores = max(r_ema, expected_cores)
+                    if (rc == TREE_UNUSABLE_EXIT and sh.get("tree") == "host"
+                            and not (cancel_all or sid in cancel_shards)):
+                        # Its checkout could not be used: the job runs no more shards on that
+                        # worker (`jobs.tree_unusable`), its build
+                        # outputs there are lost, and the shard is placed again (an instance
+                        # there ends). Never a failure of the shard or the job.
+                        self.events.event("tree_unusable", now, worker=wname, job=job["id"], shard=sid,
+                                          attempt=att_n, reason=(prep or {}).get("reason", "tree unusable"),
+                                          times=times, **self._workload_fields(spec))
+                        if wname not in job["tree_unusable"]:
+                            job["tree_unusable"] = [*job["tree_unusable"], wname]
+                            tree_unusable = job["tree_unusable"]
+                        build_updates.extend(self._outputs_lost(job, wname, "tree unusable", now))
+                        if spec.get("instance_of"):
+                            sh["state"], sh["ended_at"] = "cancelled", now
                         else:
-                            counted_cores = r_ema
-                        job_mem_gib[job["id"]] = job_mem_gib.get(job["id"], 0.0) + r_mem
-                        # Measured only: an older worker without `meas_cores` adds nothing.
-                        add_job_cpu(job["id"], wname, float(u.get("meas_cores") or 0.0))
-                        if track_idle(self._idle_since, key, r_ema, elapsed, self.qcfg.ramp_s, now):
-                            stalled.append({
-                                "job_id": job["id"], "shard_id": sid, "who": job["who"],
-                                "team": job.get("team", "default"), "label": str(job.get("label") or ""),
-                                "idle_since": self._idle_since[key], "mem_gib": round(r_mem, 2),
-                                "bound_gib": round(bound_gib, 2), "worker": wname,
-                            })
-                        overrun = max(1.0, r_ema / max(0.5, float(spec["cores"]))) if elapsed >= self.qcfg.ramp_s else 1.0
-                        accounts.debit(
-                            team=job.get("team", "default"),
-                            prio=effective_prio(job),
-                            who=job["who"],
-                            shard_s=5.0 * overrun,
-                            now=now,
-                        )
-                        remote_kill_targets[key] = (wname, tok, job, spec)
-                        running_views.append(
-                            RunningShardView(
-                                job_id=job["id"],
-                                shard_id=sid,
-                                who=job["who"],
-                                team=job.get("team", "default"),
-                                prio=effective_prio(job),
-                                writes=list(spec.get("writes") or []),
-                                pools=dict(spec.get("pools") or {}),
-                                bound_gib=bound_gib,
-                                typical_gib=typical_gib,
-                                mean_gib=mean_gib,
-                                **_combined_view_fields(est),
-                                mem_gib=r_mem,
-                                counted_cores=counted_cores,
-                                started_at=started_at,
-                                expected_s=est.expected_s,
-                                timeout_s=spec.get("timeout_s"),
-                                idempotent=bool(spec.get("idempotent")),
-                                worker=wname,
-                                tree=str(sh.get("tree") or "home"),
-                                **_mapped_fields(
-                                    est, job["id"], private_copy=True,
-                                    resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
-                                ),
-                            )
-                        )
-                        prev_peak = float(sh.get("peak_gib") or 0.0)
-                        prev_cpu = float(sh.get("cpu_s") or 0.0)
-                        if r_mem > prev_peak or r_cpu > prev_cpu + 0.1:
-                            shard_updates.append({
-                                "shard_id": sid,
-                                "peak_gib": round(max(prev_peak, r_mem), 4),
-                                "cpu_s": round(r_cpu, 3),
-                            })
-                        continue
-
-                    # Worker hasn't picked up freshly dispatched token yet (<= 15s startup grace while online)
-                    if w_online and u is None and elapsed <= 15.0:
-                        if prev_run_spec:
-                            next_runs.setdefault(wname, {})[tok] = prev_run_spec
-                        active_remote_tokens.setdefault(wname, set()).add(tok)
-                        remote_kill_targets[key] = (wname, tok, job, spec)
-                        running_views.append(
-                            RunningShardView(
-                                job_id=job["id"],
-                                shard_id=sid,
-                                who=job["who"],
-                                team=job.get("team", "default"),
-                                prio=effective_prio(job),
-                                writes=list(spec.get("writes") or []),
-                                pools=dict(spec.get("pools") or {}),
-                                bound_gib=bound_gib,
-                                typical_gib=typical_gib,
-                                mean_gib=mean_gib,
-                                **_combined_view_fields(est),
-                                mem_gib=0.0,
-                                counted_cores=expected_cores,
-                                started_at=started_at,
-                                expected_s=est.expected_s,
-                                timeout_s=spec.get("timeout_s"),
-                                idempotent=bool(spec.get("idempotent")),
-                                worker=wname,
-                                tree=str(sh.get("tree") or "home"),
-                                **_mapped_fields(est, job["id"], private_copy=True, resident=0.0),
-                            )
-                        )
-                        continue
-
-                    # Lost remote shard (unit dead without receipt, or worker stale > WORKER_STALE_S)
-                    lost_t = self._lost_since.setdefault(key, now)
-                    if (not w_online and (now - lost_t) >= 5.0) or (w_online and elapsed > 5.0 and (now - lost_t) >= 5.0):
-                        retry = bool(spec.get("idempotent") and att_n < self.qcfg.max_attempts)
-                        self.events.event(
-                            "lost", now, worker=wname, reason="worker_stale" if not w_online else "unit_gone",
-                            job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                            ran_s=round(elapsed, 1), retry=retry, **self._workload_fields(spec),
-                        )
-                        if tok:
-                            next_kills.setdefault(wname, set()).add(tok)
-                        if retry:
                             sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
-                            sh["ready_at"] = now
-                            shard_updates.append({
-                                "shard_id": sid,
-                                "state": sh["state"],
-                                "ready_at": now,
-                                "attempt_pid": None,
-                                "attempt_pgid": None,
-                                "attempt_host": None,
-                                "attempt_token": None,
-                            })
-                            if w_online and tok:
-                                self._pending_remote_kills[key] = (wname, tok)
-                        else:
-                            sh["state"] = "failed"
-                            sh["exit_code"] = 137
-                            sh["ended_at"] = now
-                            shard_updates.append({"shard_id": sid, "state": "failed", "exit_code": 137, "ended_at": now})
-                            self._preemptions.pop(key, None)
+                        sh["ready_at"] = now
+                        shard_updates.append({
+                            "shard_id": sid, "state": sh["state"], "ready_at": now, "attempt_pid": None,
+                            "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
+                            **({"ended_at": now} if sh["state"] == "cancelled" else {}),
+                        })
                         self._live_units.pop(key, None)
                         self._lost_since.pop(key, None)
-                    else:
-                        # Keep write/pool locks held during the 5s lost grace window
-                        if prev_run_spec and w_online:
-                            next_runs.setdefault(wname, {})[tok] = prev_run_spec
-                        active_remote_tokens.setdefault(wname, set()).add(tok)
-                        # A fresh pressure signal may still preempt this attempt during grace.
-                        remote_kill_targets[key] = (wname, tok, job, spec)
-                        running_views.append(
-                            RunningShardView(
-                                job_id=job["id"],
-                                shard_id=sid,
-                                who=job["who"],
-                                team=job.get("team", "default"),
-                                prio=effective_prio(job),
-                                writes=list(spec.get("writes") or []),
-                                pools=dict(spec.get("pools") or {}),
-                                bound_gib=bound_gib,
-                                typical_gib=typical_gib,
-                                mean_gib=mean_gib,
-                                **_combined_view_fields(est),
-                                mem_gib=float(sh.get("peak_gib") or 0.0),
-                                counted_cores=expected_cores,
-                                started_at=started_at,
-                                expected_s=est.expected_s,
-                                timeout_s=spec.get("timeout_s"),
-                                idempotent=bool(spec.get("idempotent")),
-                                worker=wname,
-                                tree=str(sh.get("tree") or "home"),
-                                **_mapped_fields(est, job["id"], private_copy=True, resident=0.0),
-                            )
-                        )
-                    continue
+                        continue
 
-                _, claim_p, receipt_p, _ = self._attempt_paths(job["id"], sid, att_n)
-                unit = live["unit"] if live else {"backend": "posix", "token": sh.get("attempt_token")}
-
-                # Read claim if not yet recorded
-                pid = sh.get("attempt_pid")
-                pgid = sh.get("attempt_pgid")
-                if (not pid or not pgid) and claim_p.is_file():
-                    try:
-                        cd = json.loads(claim_p.read_text(encoding="utf-8"))
-                        pid = cd.get("child_pid")
-                        pgid = cd.get("pgid")
-                        shard_updates.append({"shard_id": sid, "attempt_pid": pid, "attempt_pgid": pgid})
-                    except Exception:
-                        pass
-                kill_targets[key] = (unit, pid, pgid, job, spec)
-
-                # Check receipt first
-                if receipt_p.is_file():
-                    try:
-                        rec = json.loads(receipt_p.read_text(encoding="utf-8"))
-                    except Exception:
-                        rec = {"exit_code": 1, "wall_s": 1.0, "peak_gib": 0.0, "cpu_s": 0.0}
-                    times = _receipt_times(rec)
-                    rc = int(rec.get("exit_code", 1))
-                    wall_s = max(0.1, float(rec.get("wall_s", 1.0)))
-                    peak_gib = float(rec.get("peak_gib", 0.0))
-                    cpu_s = float(rec.get("cpu_s", 0.0))
-                    unit_oom = bool(rec.get("unit_oom", False))
-                    oom_killed = bool(rec.get("oom_killed", False))
-                    mean_cores = cpu_s / wall_s if wall_s > 0 else 0.0
-                    # What it used since it was last seen (all of it if it never was)
-                    self._queue_cpu.add(cpu_s - self._live_cpu_used.get(key, 0.0))
-                    self._add_credit(credits, DELIVERED_LOCAL, self._credit.end(
-                        key, worker=DELIVERED_LOCAL, now=min(now, float(sh.get("started_at") or now) + wall_s),
-                        cpu_s=cpu_s, success=rc == 0 and not (cancel_all or sid in cancel_shards),
-                        **self._standards(history, spec),
-                    ))
-
-                    # Reap any lingering survivors
-                    backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=self.qcfg.reap_grace_s)
-                    backend_for_unit(unit, self.containment).cleanup_unit(unit)
-
-                    # Distinguish queue-level cgroup OOM (aggregate pressure: unit_oom is False and
-                    # shard stayed under its own cap) from a per-shard cap OOM: re-queue if idempotent.
                     is_queue_oom = (
                         oom_killed
                         and not unit_oom
@@ -2674,9 +2013,8 @@ class Dispatcher:
                     )
                     if is_queue_oom and bool(spec.get("idempotent")) and self._preemptions.get(key, 0) < self.qcfg.max_preemptions:
                         self._preemptions[key] = self._preemptions.get(key, 0) + 1
-                        local_preempted = True
+                        worker_preempted.add(wname)
                         preempted_keys.add(key)
-                        # A run ended by a memory path is recorded censored (its peak a lower bound), also below its bound
                         self._record_shard_history(spec, now,
                             anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
                             mean_cores=mean_cores,
@@ -2686,29 +2024,27 @@ class Dispatcher:
                             censored=True,
                         )
                         self.events.event(
-                            "preempt", now, reason="cgroup_oom", requeued=True, job=job["id"], shard=sid,
+                            "preempt", now, reason="cgroup_oom", worker=wname, requeued=True, job=job["id"], shard=sid,
                             attempt=att_n, who=job["who"], prio=effective_prio(job), mem_gib=round(peak_gib, 2),
                             bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), ran_s=round(wall_s, 1), times=times,
                             **self._build_completion_fields(spec, rec, success=False),
                             **self._workload_fields(spec),
                         )
-                        sh["state"] = "ready"
+                        sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
                         sh["blocked_why"] = "preempted"
                         shard_updates.append({
                             "shard_id": sid,
-                            "state": "ready",
+                            "state": sh["state"],
                             "blocked_why": "preempted",
                             "attempt_pid": None,
                             "attempt_pgid": None,
+                            "attempt_host": None,
+                            "attempt_token": None,
                         })
                         self._live_units.pop(key, None)
-                        self._live_cpu_prev.pop(key, None)
-                        self._live_cpu_ema.pop(key, None)
-                        self._live_cpu_meas.pop(key, None)
                         self._lost_since.pop(key, None)
                         continue
 
-                    # Record history (even on memory kill so bound adjusts immediately)
                     self._record_shard_history(spec, now,
                         anon_gib=peak_gib, work_done=rec.get("work_done"), memory_v1=rec.get("memory_v1"),
                         mean_gib=rec.get("mean_gib"),
@@ -2723,22 +2059,24 @@ class Dispatcher:
                     )
                     if "source_ident" in rec and spec.get("kind") == "build":
                         self._run_sources[(job["id"], sid)] = rec.get("source_ident")
-                    self._take_result(job, sh, spec, rec, shard_updates, now, worker=None, state=final_sh_state)
+                    self._take_result(job, sh, spec, rec, shard_updates, now, worker=wname, state=final_sh_state)
                     self.events.event(
-                        "end", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
+                        "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                         state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
                         mean_cores=round(mean_cores, 2), cores=spec["cores"], peak_gib=round(peak_gib, 2),
                         mean_gib=rec.get("mean_gib"), peak_at_s=rec.get("peak_at_s"),
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         queue_oom=is_queue_oom,
-                        backend=unit.get("backend", "posix"), times=times, **_nfs_fields(rec),
+                        backend=str((wstate or {}).get("containment") or "remote"), times=times,
+                        **_nfs_fields(rec),
                         **self._build_completion_fields(
-                                spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
+                            spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
                         **self._workload_fields(spec),
+                        **({"tree": "host", "snapshot": rec.get("snapshot")} if sh.get("tree") == "host" else {}),
                     )
                     self._end_model_shadows((job["id"], sid), att_n, state=final_sh_state, wall_s=wall_s,
                                       mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=now)
-                    self._log_series(now, job, sh, spec, att_n, rec, worker=None, rc=rc, state=final_sh_state, wall_s=wall_s,
+                    self._log_series(now, job, sh, spec, att_n, rec, worker=wname, rc=rc, state=final_sh_state, wall_s=wall_s,
                                      peak_gib=peak_gib)
                     sh["state"] = final_sh_state
                     sh["exit_code"] = rc
@@ -2756,21 +2094,18 @@ class Dispatcher:
                         "ended_at": now,
                     })
                     self._live_units.pop(key, None)
-                    self._live_cpu_prev.pop(key, None)
-                    self._live_cpu_ema.pop(key, None)
-                    self._live_cpu_meas.pop(key, None)
                     self._lost_since.pop(key, None)
                     self._preemptions.pop(key, None)
                     continue
 
-                # Cancel running shard if requested, once its runner has recorded the command's
-                # process group: before that there is nothing to stop, and the runner starts the
-                # command right after, so the cancel waits for the claim (or the runner's loss).
-                if (cancel_all or sid in cancel_shards) and pid and pgid:
-                    self.events.event("cancel", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                                      ran_s=round(now - float(sh.get("started_at") or now), 1), **self._workload_fields(spec))
-                    backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=self.qcfg.reap_grace_s)
-                    backend_for_unit(unit, self.containment).cleanup_unit(unit)
+                # 1b. Cancel remote running shard
+                if cancel_all or sid in cancel_shards:
+                    self.events.event(
+                        "cancel", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
+                        ran_s=round(now - started_at, 1), **self._workload_fields(spec),
+                    )
+                    if tok:
+                        next_kills.setdefault(wname, set()).add(tok)
                     sh["state"] = "cancelled"
                     sh["ended_at"] = now
                     shard_updates.append({"shard_id": sid, "state": "cancelled", "ended_at": now})
@@ -2779,35 +2114,98 @@ class Dispatcher:
                     self._preemptions.pop(key, None)
                     continue
 
-                # Live telemetry
-                st = backend_for_unit(unit, self.containment).unit_stats(unit, pid=pid, pgid=pgid)
-                started_at = float(sh.get("started_at") or now)
+                # 1c. Remote live telemetry or lost-worker / missing-unit recovery
+                u = w_units.get(tok) if (w_online and tok) else None
+                prev_run_spec = ((prev_cmds.get(wname) or {}).get("run") or {}).get(tok)
+                expected_cores = est.cores
+                elapsed = max(0.0, now - started_at)
 
-                # Detect lost runner (wait >= 5s AFTER processes disappear without receipt so normal
-                # child exit right before runner flushes receipt_p never false-fails as rc=137)
-                if not st.alive and not receipt_p.is_file():
-                    lost_t = self._lost_since.setdefault(key, now)
-                    if (now - started_at) > 5.0 and (now - lost_t) >= 5.0:
-                        retry = bool(spec.get("idempotent") and att_n < self.qcfg.max_attempts)
-                        self.events.event("lost", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"],
-                                          ran_s=round(now - started_at, 1), retry=retry, **self._workload_fields(spec))
-                        if retry:
-                            sh["state"] = "ready"
-                            sh["ready_at"] = now
-                            shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": now})
-                        else:
-                            sh["state"] = "failed"
-                            sh["exit_code"] = 137
-                            sh["ended_at"] = now
-                            shard_updates.append({"shard_id": sid, "state": "failed", "exit_code": 137, "ended_at": now})
-                            self._preemptions.pop(key, None)
-                        self._live_units.pop(key, None)
-                        self._lost_since.pop(key, None)
-                        continue
-                    # Not seen (just claimed, its command not yet started, or between processes):
-                    # until it is declared lost it holds its place, its expected cores and its pools
-                    # (an exclusive shard waits for it), as a remote shard its worker has not yet
-                    # picked up does.
+                if u is not None and bool(u.get("alive", False)):
+                    self._lost_since.pop(key, None)
+                    if prev_run_spec:
+                        next_runs.setdefault(wname, {})[tok] = prev_run_spec
+                    active_remote_tokens.setdefault(wname, set()).add(tok)
+                    r_pid = u.get("pid")
+                    r_pgid = u.get("pgid")
+                    if (r_pid and not sh.get("attempt_pid")) or (r_pgid and not sh.get("attempt_pgid")):
+                        shard_updates.append({"shard_id": sid, "attempt_pid": r_pid, "attempt_pgid": r_pgid})
+                    r_mem = float(u.get("mem_gib") or 0.0)
+                    r_cpu = float(u.get("cpu_s") or 0.0)
+                    # Older workers report only the CPU of the shard's live processes.
+                    r_cpu_used = float(u.get("cpu_used_s") if u.get("cpu_used_s") is not None else r_cpu)
+                    self._add_credit(credits, wname, self._credit.observe(
+                        key, worker=wname, now=now, cpu_s=r_cpu_used, **self._standards(history, spec),
+                    ))
+                    r_ema = float(u.get("ema_cores") if u.get("ema_cores") is not None else expected_cores)
+                    w_throttled = float((wstate or {}).get("throttled_cores") or 0.0)
+                    if elapsed < self.qcfg.ramp_s:
+                        counted_cores = expected_cores
+                    elif w_throttled >= 0.1:
+                        counted_cores = max(r_ema, expected_cores)
+                    else:
+                        counted_cores = r_ema
+                    job_mem_gib[job["id"]] = job_mem_gib.get(job["id"], 0.0) + r_mem
+                    # Measured only: an older worker without `meas_cores` adds nothing.
+                    add_job_cpu(job["id"], wname, float(u.get("meas_cores") or 0.0))
+                    if track_idle(self._idle_since, key, r_ema, elapsed, self.qcfg.ramp_s, now):
+                        stalled.append({
+                            "job_id": job["id"], "shard_id": sid, "who": job["who"],
+                            "team": job.get("team", "default"), "label": str(job.get("label") or ""),
+                            "idle_since": self._idle_since[key], "mem_gib": round(r_mem, 2),
+                            "bound_gib": round(bound_gib, 2), "worker": wname,
+                        })
+                    overrun = max(1.0, r_ema / max(0.5, float(spec["cores"]))) if elapsed >= self.qcfg.ramp_s else 1.0
+                    accounts.debit(
+                        team=job.get("team", "default"),
+                        prio=effective_prio(job),
+                        who=job["who"],
+                        shard_s=5.0 * overrun,
+                        now=now,
+                    )
+                    remote_kill_targets[key] = (wname, tok, job, spec)
+                    running_views.append(
+                        RunningShardView(
+                            job_id=job["id"],
+                            shard_id=sid,
+                            who=job["who"],
+                            team=job.get("team", "default"),
+                            prio=effective_prio(job),
+                            writes=list(spec.get("writes") or []),
+                            pools=dict(spec.get("pools") or {}),
+                            bound_gib=bound_gib,
+                            typical_gib=typical_gib,
+                            mean_gib=mean_gib,
+                            **_combined_view_fields(est),
+                            mem_gib=r_mem,
+                            counted_cores=counted_cores,
+                            started_at=started_at,
+                            expected_s=est.expected_s,
+                            timeout_s=spec.get("timeout_s"),
+                            idempotent=bool(spec.get("idempotent")),
+                            worker=wname,
+                            tree=str(sh.get("tree") or "home"),
+                            **_mapped_fields(
+                                est, job["id"], private_copy=True,
+                                resident=float(u["mapped_v1_gib"]) if u.get("mapped_v1_gib") is not None else 0.0,
+                            ),
+                        )
+                    )
+                    prev_peak = float(sh.get("peak_gib") or 0.0)
+                    prev_cpu = float(sh.get("cpu_s") or 0.0)
+                    if r_mem > prev_peak or r_cpu > prev_cpu + 0.1:
+                        shard_updates.append({
+                            "shard_id": sid,
+                            "peak_gib": round(max(prev_peak, r_mem), 4),
+                            "cpu_s": round(r_cpu, 3),
+                        })
+                    continue
+
+                # Worker hasn't picked up freshly dispatched token yet (<= 15s startup grace while online)
+                if w_online and u is None and elapsed <= 15.0:
+                    if prev_run_spec:
+                        next_runs.setdefault(wname, {})[tok] = prev_run_spec
+                    active_remote_tokens.setdefault(wname, set()).add(tok)
+                    remote_kill_targets[key] = (wname, tok, job, spec)
                     running_views.append(
                         RunningShardView(
                             job_id=job["id"],
@@ -2822,144 +2220,82 @@ class Dispatcher:
                             mean_gib=mean_gib,
                             **_combined_view_fields(est),
                             mem_gib=0.0,
-                            counted_cores=est.cores,
+                            counted_cores=expected_cores,
                             started_at=started_at,
                             expected_s=est.expected_s,
                             timeout_s=spec.get("timeout_s"),
                             idempotent=bool(spec.get("idempotent")),
-                            **_mapped_fields(est, job["id"], private_copy=False, resident=0.0),
+                            worker=wname,
+                            tree=str(sh.get("tree") or "home"),
+                            **_mapped_fields(est, job["id"], private_copy=True, resident=0.0),
                         )
                     )
                     continue
-                self._lost_since.pop(key, None)
 
-                # Per-shard runaway memory cap kill
-                if st.mem_gib > cap_gib:
-                    self.events.event("kill", now, reason="cap", job=job["id"], shard=sid, attempt=att_n,
-                                      who=job["who"], mem_gib=round(st.mem_gib, 2), cap_gib=round(cap_gib, 2),
-                                      bound_gib=round(bound_gib, 2), ran_s=round(now - started_at, 1), **self._workload_fields(spec))
-                    backend_for_unit(unit, self.containment).kill_unit(unit, pid=pid, pgid=pgid, grace_s=5.0)
-                    backend_for_unit(unit, self.containment).cleanup_unit(unit)
-                    self._record_shard_history(spec, now,
-                        anon_gib=st.mem_gib,
-                        mean_cores=float(spec["cores"]),
-                        wall_s=max(1.0, now - started_at),
-                        exit_code=MEMORY_KILL_EXIT,
-                        typ_gib=typical_gib,
-                        censored=True,
+                # Lost remote shard (unit dead without receipt, or worker stale > WORKER_STALE_S)
+                lost_t = self._lost_since.setdefault(key, now)
+                if (not w_online and (now - lost_t) >= 5.0) or (w_online and elapsed > 5.0 and (now - lost_t) >= 5.0):
+                    retry = bool(spec.get("idempotent") and att_n < self.qcfg.max_attempts)
+                    self.events.event(
+                        "lost", now, worker=wname, reason="worker_stale" if not w_online else "unit_gone",
+                        job=job["id"], shard=sid, attempt=att_n, who=job["who"],
+                        ran_s=round(elapsed, 1), retry=retry, **self._workload_fields(spec),
                     )
-                    self.store.create_alert(
-                        kind="mem_kill",
-                        detail=f"shard {job['id']}/{sid} killed: {st.mem_gib:.1f}G > cap {cap_gib:.1f}G",
-                    )
-                    sh["state"] = "failed"
-                    sh["exit_code"] = MEMORY_KILL_EXIT
-                    sh["peak_gib"] = st.mem_gib
-                    sh["ended_at"] = now
-                    shard_updates.append({
-                        "shard_id": sid,
-                        "state": "failed",
-                        "exit_code": MEMORY_KILL_EXIT,
-                        "peak_gib": st.mem_gib,
-                        "ended_at": now,
-                    })
-                    self._live_units.pop(key, None)
-                    self._preemptions.pop(key, None)
-                    continue
-
-                # Update live CPU EMA (per-PID delta on POSIX so exited children never erase live CPU)
-                prev = self._live_cpu_prev.get(key)
-                delta_cpu = 0.0
-                if prev is not None and now > prev[0]:
-                    prev_t, prev_total = prev[0], prev[1]
-                    prev_pids = prev[2] if len(prev) > 2 else None
-                    if st.pid_cpu_s is not None and prev_pids is not None:
-                        delta_cpu = sum(
-                            max(0.0, c - prev_pids.get(p, 0.0)) for p, c in st.pid_cpu_s.items()
-                        )
+                    if tok:
+                        next_kills.setdefault(wname, set()).add(tok)
+                    if retry:
+                        sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
+                        sh["ready_at"] = now
+                        shard_updates.append({
+                            "shard_id": sid,
+                            "state": sh["state"],
+                            "ready_at": now,
+                            "attempt_pid": None,
+                            "attempt_pgid": None,
+                            "attempt_host": None,
+                            "attempt_token": None,
+                        })
+                        if w_online and tok:
+                            self._pending_remote_kills[key] = (wname, tok)
                     else:
-                        delta_cpu = max(0.0, st.cpu_s - prev_total)
-                    inst_cores = delta_cpu / (now - prev_t)
-                    ema = 0.5 * inst_cores + 0.5 * self._live_cpu_ema.get(key, inst_cores)
-                    self._live_cpu_meas[key] = 0.5 * inst_cores + 0.5 * self._live_cpu_meas.get(key, inst_cores)
+                        sh["state"] = "failed"
+                        sh["exit_code"] = 137
+                        sh["ended_at"] = now
+                        shard_updates.append({"shard_id": sid, "state": "failed", "exit_code": 137, "ended_at": now})
+                        self._preemptions.pop(key, None)
+                    self._live_units.pop(key, None)
+                    self._lost_since.pop(key, None)
                 else:
-                    ema = est.cores
-                self._live_cpu_prev[key] = (now, st.cpu_s, st.pid_cpu_s)
-                self._live_cpu_ema[key] = ema
-                seen = self._live_cpu_used.get(key)
-                used = st.cpu_s if seen is None else seen + delta_cpu
-                self._live_cpu_used[key] = used
-                self._queue_cpu.add(used - (seen or 0.0))
-                self._add_credit(credits, DELIVERED_LOCAL, self._credit.observe(
-                    key, worker=DELIVERED_LOCAL, now=now, cpu_s=used, **self._standards(history, spec),
-                ))
-
-                job_mem_gib[job["id"]] = job_mem_gib.get(job["id"], 0.0) + st.mem_gib
-                if sh.get("attempt_pgid"):
-                    shard_pgids.add(int(sh["attempt_pgid"]))
-                elapsed = now - started_at
-                if track_idle(self._idle_since, key, ema, elapsed, self.qcfg.ramp_s, now):
-                    stalled.append({
-                        "job_id": job["id"], "shard_id": sid, "who": job["who"],
-                        "team": job.get("team", "default"), "label": str(job.get("label") or ""),
-                        "idle_since": self._idle_since[key], "mem_gib": round(st.mem_gib, 2),
-                        "bound_gib": round(bound_gib, 2),
-                    })
-                expected_cores = est.cores
-                if elapsed < self.qcfg.ramp_s:
-                    counted_cores = expected_cores
-                elif throttled_cores >= 0.1:
-                    # Under cgroup CPU throttling, never let depressed EMA make running shards look
-                    # cheaper than their unthrottled demand (prevents over-packing spirals).
-                    counted_cores = max(ema, expected_cores)
-                else:
-                    counted_cores = ema
-                queue_ema_cores += ema
-                add_job_cpu(job["id"], local_name, self._live_cpu_meas.get(key, 0.0))
-
-                # Debit fair-share accounts (with overrun penalty after ramp)
-                overrun = max(1.0, ema / max(0.5, float(spec["cores"]))) if elapsed >= self.qcfg.ramp_s else 1.0
-                dt_debit = min(10.0, max(0.0, now - prev[0])) if prev else 5.0
-                accounts.debit(
-                    team=job.get("team", "default"),
-                    prio=effective_prio(job),
-                    who=job["who"],
-                    shard_s=dt_debit * overrun,
-                    now=now,
-                )
-
-                running_views.append(
-                    RunningShardView(
-                        job_id=job["id"],
-                        shard_id=sid,
-                        who=job["who"],
-                        team=job.get("team", "default"),
-                        prio=effective_prio(job),
-                        writes=list(spec.get("writes") or []),
-                        pools=dict(spec.get("pools") or {}),
-                        bound_gib=bound_gib,
-                        typical_gib=typical_gib,
-                        mean_gib=mean_gib,
-                        **_combined_view_fields(est),
-                        mem_gib=st.mem_gib,
-                        counted_cores=counted_cores,
-                        started_at=started_at,
-                        expected_s=est.expected_s,
-                        timeout_s=spec.get("timeout_s"),
-                        idempotent=bool(spec.get("idempotent")),
-                        **_mapped_fields(
-                            est, job["id"], private_copy=False, resident=_live_mapped_resident(st.pids),
-                        ),
+                    # Keep write/pool locks held during the 5s lost grace window
+                    if prev_run_spec and w_online:
+                        next_runs.setdefault(wname, {})[tok] = prev_run_spec
+                    active_remote_tokens.setdefault(wname, set()).add(tok)
+                    # A fresh pressure signal may still preempt this attempt during grace.
+                    remote_kill_targets[key] = (wname, tok, job, spec)
+                    running_views.append(
+                        RunningShardView(
+                            job_id=job["id"],
+                            shard_id=sid,
+                            who=job["who"],
+                            team=job.get("team", "default"),
+                            prio=effective_prio(job),
+                            writes=list(spec.get("writes") or []),
+                            pools=dict(spec.get("pools") or {}),
+                            bound_gib=bound_gib,
+                            typical_gib=typical_gib,
+                            mean_gib=mean_gib,
+                            **_combined_view_fields(est),
+                            mem_gib=float(sh.get("peak_gib") or 0.0),
+                            counted_cores=expected_cores,
+                            started_at=started_at,
+                            expected_s=est.expected_s,
+                            timeout_s=spec.get("timeout_s"),
+                            idempotent=bool(spec.get("idempotent")),
+                            worker=wname,
+                            tree=str(sh.get("tree") or "home"),
+                            **_mapped_fields(est, job["id"], private_copy=True, resident=0.0),
+                        )
                     )
-                )
-                prev_peak = float(sh.get("peak_gib") or 0.0)
-                prev_cpu = float(sh.get("cpu_s") or 0.0)
-                if st.mem_gib > prev_peak or st.cpu_s > prev_cpu + 0.1:
-                    shard_updates.append({
-                        "shard_id": sid,
-                        "peak_gib": round(max(prev_peak, st.mem_gib), 4),
-                        "cpu_s": round(st.cpu_s, 3),
-                    })
 
             # A writer's result from another host is applied home (`results`); then the DAG advances.
             shard_updates.extend(self._apply_rows(job, now, online_workers, unstored={
@@ -2974,8 +2310,7 @@ class Dispatcher:
             for sh in job["shards"]:
                 if (sh.get("instance_of") and sh["state"] in ("pending", "ready")
                         and (instance_host(sh["shard_id"]) in (job.get("tree_unusable") or ())
-                             or (PACK_MARK in sh["shard_id"] and instance_host(sh["shard_id"]) != LOCAL_HOST
-                                 and instance_host(sh["shard_id"]) not in online_workers))):
+                             or (PACK_MARK in sh["shard_id"] and instance_host(sh["shard_id"]) not in online_workers))):
                     sh["state"], sh["ended_at"] = "cancelled", now
                     shard_updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": now})
             # The build runs that ended or went back to wait this tick (`build_hosts`).
@@ -2991,11 +2326,11 @@ class Dispatcher:
                 if spec.get("archive") != "unpack" or state not in ("failed", "skipped"):
                     continue
                 host = instance_host(sid)
-                if host != LOCAL_HOST and host not in online_workers:
+                if host not in online_workers:
                     continue
                 sh = next(x for x in job["shards"] if x["shard_id"] == sid)
                 self.events.event("archive_miss", now, job=job["id"], who=job["who"], shard=sid,
-                                  host=self._host_label(host), exit=sh.get("exit_code"), state=state,
+                                  host=host, exit=sh.get("exit_code"), state=state,
                                   reason=self._archive_miss_reason(job, spec, sh, state))
                 sh.update(state="ready", ready_at=now, ended_at=None, archive_source=None)
                 shard_updates.append({"shard_id": sid, "state": "ready", "ready_at": now, "ended_at": None,
@@ -3015,7 +2350,7 @@ class Dispatcher:
                     host = run_hosts[sid]
                 else:
                     continue
-                lost_host = host != LOCAL_HOST and host not in online_workers
+                lost_host = host not in online_workers
                 if state == "done" and not lost_host:
                     # Its outputs' sources (archive transfer): what its run reported, else unknown.
                     row = self._build_row(job, sid, "done", host, now,
@@ -3039,7 +2374,7 @@ class Dispatcher:
                 ends = [float(sh["ended_at"]) for sh in build_rows]
                 single_host = len(hosts) == 1
                 self.events.event("build_closure", now, job=job["id"],
-                                  host=self._host_label(next(iter(hosts))) if single_host else None,
+                                  host=next(iter(hosts)) if single_host else None,
                                   single_host=single_host, build_shards=len(build_rows),
                                   elapsed_s=round(max(ends) - min(starts), 3),
                                   shard_wall_s=round(sum(float(sh.get("wall_s") or 0.0) for sh in build_rows), 3))
@@ -3076,10 +2411,6 @@ class Dispatcher:
             if running_seen:
                 print(f"queue {self.queue_name}: est_restored {self._est_found}/{running_seen}", file=sys.stderr, flush=True)
             self._restored = None
-        for k in [k for k in self._live_cpu_used if k not in running_keys]:
-            del self._live_cpu_used[k]
-        for k in [k for k in self._live_cpu_meas if k not in running_keys]:
-            del self._live_cpu_meas[k]
 
         # Acknowledge orphaned receipts and kill orphaned units on workers for tokens no longer running
         for wname, wstate in worker_states.items():
@@ -3099,168 +2430,7 @@ class Dispatcher:
             if pk_w not in online_workers or (pk_tok not in next_kills.get(pk_w, set()) and pk_tok not in w_units):
                 self._pending_remote_kills.pop(pk_key, None)
 
-        # 2. Host & cgroup memory pressure response (local host, then each online remote worker)
-        headroom = float(metrics.mem_headroom_gib or 0.0)
-        queue_mem_room = self.containment.queue_mem_room_gib()
-        mem_psi = self.containment.queue_mem_pressure()
-        cg_kill_floor = min(self.qcfg.mem_kill_gib, 2.0, self.qcfg.mem_cgroup_reserve_gib * 0.5)
-        psi_growing = False
-        if mem_psi is not None:
-            full_total = mem_psi.get("full_total")
-            if full_total is None:
-                psi_growing = True
-            else:
-                psi_growing = self._prev_psi_full_total is not None and full_total > self._prev_psi_full_total
-                self._prev_psi_full_total = full_total
-        else:
-            self._prev_psi_full_total = None
-
-        if reclaim_thrashing(refault_mib_s, scan_mib_s, headroom, queue_mem_room, self.qcfg):
-            self._cg_thrash_streak += 1
-        else:
-            self._cg_thrash_streak = 0
-
-        pressure_reason: str | None = None
-        if headroom < self.qcfg.mem_kill_gib:
-            pressure_reason = "host_floor"
-        elif queue_mem_room is not None and cg_kill_floor > 0.0 and queue_mem_room < cg_kill_floor:
-            pressure_reason = "cgroup_floor"
-        elif self._cg_thrash_streak >= 2 and (now - self._last_thrash_evict_t) >= 10.0:
-            pressure_reason = "cgroup_thrash"
-        elif (
-            mem_psi is not None
-            and psi_growing
-            and mem_psi.get("full10", 0.0) >= 10.0
-            and (now - self._last_psi_evict_t) >= 10.0
-            and memory_short(headroom, queue_mem_room, self.qcfg)
-        ):
-            pressure_reason = "cgroup_psi"
-
-        local_running = [r for r in running_views if r.worker is None]
-        if pressure_reason and local_running:
-            victim = pick_memory_victim([
-                {
-                    "job_id": r.job_id,
-                    "shard_id": r.shard_id,
-                    "prio": r.prio,
-                    "mem_gib": r.mem_gib,
-                    "bound_gib": r.bound_gib,
-                    "typical_gib": r.typical_gib,
-                    "started_at": r.started_at,
-                    "idempotent": r.idempotent,
-                }
-                for r in local_running
-            ])
-            if victim:
-                local_preempted = True
-                if pressure_reason == "cgroup_psi":
-                    self._last_psi_evict_t = now
-                elif pressure_reason == "cgroup_thrash":
-                    self._last_thrash_evict_t = now
-                    self._cg_thrash_streak = 0
-                vkey = (victim["job_id"], victim["shard_id"])
-                target = kill_targets.get(vkey)
-                vspec: dict[str, Any] = {}
-                vjob: dict[str, Any] = {}
-                if target:
-                    vunit, vpid, vpgid, vjob, vspec = target
-                    backend_for_unit(vunit, self.containment).kill_unit(vunit, pid=vpid, pgid=vpgid, grace_s=5.0)
-                    backend_for_unit(vunit, self.containment).cleanup_unit(vunit)
-                ran_s = max(1.0, now - float(victim["started_at"]))
-                if vspec:
-                    self._record_shard_history(vspec, now,
-                        anon_gib=float(victim["mem_gib"]),
-                        mean_cores=float(vspec.get("cores", 1.0)),
-                        wall_s=ran_s,
-                        exit_code=MEMORY_KILL_EXIT,
-                        typ_gib=victim["typical_gib"],
-                        censored=True,
-                    )
-                can_requeue = (
-                    bool(vspec.get("idempotent"))
-                    and self._preemptions.get(vkey, 0) < self.qcfg.max_preemptions
-                )
-                workload_fields = {}
-                if "key_workload" in vspec:
-                    attempt = next(row["attempts"] for row in vjob["shards"] if row["shard_id"] == vkey[1])
-                    workload_fields = {
-                        **self._workload_fields(vspec, attempt=int(attempt)),
-                        **self._build_completion_fields(vspec, {}, success=False),
-                    }
-                if can_requeue:
-                    self._preemptions[vkey] = self._preemptions.get(vkey, 0) + 1
-                    preempted_keys.add(vkey)
-                    self.events.event(
-                        "preempt", now, reason=pressure_reason, requeued=True,
-                        job=victim["job_id"], shard=victim["shard_id"], who=vjob.get("who"),
-                        prio=victim["prio"], mem_gib=round(victim["mem_gib"], 2),
-                        bound_gib=round(victim["bound_gib"], 2), ran_s=round(ran_s, 1),
-                        headroom_gib=round(headroom, 2),
-                        queue_mem_room_gib=None if queue_mem_room is None else round(queue_mem_room, 2),
-                        floor_gib=cg_kill_floor if pressure_reason == "cgroup_floor" else self.qcfg.mem_kill_gib,
-                        **workload_fields,
-                    )
-                    self.store.update_job_state(
-                        job_id=victim["job_id"],
-                        shards=[{
-                            "shard_id": victim["shard_id"],
-                            "state": "ready",
-                            "blocked_why": "preempted",
-                            "attempt_pid": None,
-                            "attempt_pgid": None,
-                        }],
-                    )
-                else:
-                    self.events.event(
-                        "kill", now, reason=pressure_reason, job=victim["job_id"], shard=victim["shard_id"],
-                        mem_gib=round(victim["mem_gib"], 2), bound_gib=round(victim["bound_gib"], 2),
-                        headroom_gib=round(headroom, 2),
-                        queue_mem_room_gib=None if queue_mem_room is None else round(queue_mem_room, 2),
-                        floor_gib=cg_kill_floor if pressure_reason == "cgroup_floor" else self.qcfg.mem_kill_gib,
-                        **workload_fields,
-                    )
-                    if pressure_reason == "host_floor":
-                        detail = (
-                            f"host mem headroom {headroom:.1f}G < {self.qcfg.mem_kill_gib:.1f}G "
-                            f"(avail {metrics.mem_avail_gib:.1f}G); "
-                            f"killed {victim['job_id']}/{victim['shard_id']} ({victim['mem_gib']:.1f}G)"
-                        )
-                    elif pressure_reason == "cgroup_floor":
-                        detail = (
-                            f"queue cgroup room {queue_mem_room:.1f}G < {cg_kill_floor:.1f}G; "
-                            f"killed {victim['job_id']}/{victim['shard_id']} ({victim['mem_gib']:.1f}G)"
-                        )
-                    elif pressure_reason == "cgroup_thrash":
-                        detail = (
-                            f"queue cgroup reclaim thrash (refault {refault_mib_s:.1f} MiB/s, "
-                            f"scan {scan_mib_s:.1f} MiB/s); "
-                            f"killed {victim['job_id']}/{victim['shard_id']} ({victim['mem_gib']:.1f}G)"
-                        )
-                    else:
-                        detail = (
-                            f"queue cgroup memory PSI full10={(mem_psi or {}).get('full10', 0.0):.1f}%; "
-                            f"killed {victim['job_id']}/{victim['shard_id']} ({victim['mem_gib']:.1f}G)"
-                        )
-                    self.store.create_alert(kind="mem_kill", detail=detail)
-                    self.store.update_job_state(
-                        job_id=victim["job_id"],
-                        shards=[{
-                            "shard_id": victim["shard_id"],
-                            "state": "failed",
-                            "exit_code": MEMORY_KILL_EXIT,
-                            "peak_gib": victim["mem_gib"],
-                            "ended_at": now,
-                        }],
-                    )
-                    self._preemptions.pop(vkey, None)
-                self._live_units.pop(vkey, None)
-                self._live_cpu_prev.pop(vkey, None)
-                self._live_cpu_ema.pop(vkey, None)
-                self._live_cpu_meas.pop(vkey, None)
-                self._lost_since.pop(vkey, None)
-                running_views = [r for r in running_views if (r.job_id, r.shard_id) != vkey]
-
-        # 2b. Remote worker memory pressure response (strictly scoped to each pressured worker;
+        # 2. Memory pressure response (strictly scoped to each pressured worker;
         # at most one eviction per fresh worker state snapshot and never while a kill is in flight)
         for wname, wstate in sorted(online_workers.items()):
             w_reason = wstate.get("pressure_reason")
@@ -3377,71 +2547,11 @@ class Dispatcher:
             self._live_units.pop(vkey, None)
             self._lost_since.pop(vkey, None)
 
-        # Track swap thrash streak
-        if metrics.swap_out_mib_s >= 16.0:
-            self._thrash_streak += 1
-            if self._thrash_streak == 3:
-                self.store.create_alert(
-                    kind="swap_thrash",
-                    detail=f"sustained swap-out {metrics.swap_out_mib_s:.1f} MiB/s (avail {metrics.mem_avail_gib:.1f}G)",
-                )
-        else:
-            self._thrash_streak = 0
-
-        # 3. Run pure 4-stage planner across local host + online remote workers and launch admitted shards
-        total_busy_cores = (metrics.cpu_busy_pct / 100.0) * metrics.cores_effective
-        # The queue's own CPU over the host sample's interval, shards that ended in it included
-        # (before there is an interval, the running shards' rates).
-        queue_busy = self._queue_cpu.busy_cores()
-        queue_busy_cores = queue_ema_cores if queue_busy is None else queue_busy
-        # CPU used beside the queue is left free, except what the kernel already gives priority
-        # over the shards (the agents, under cgroup weights): they get it back under contention.
-        outside_busy = max(0.0, total_busy_cores - queue_busy_cores - protected_busy)
-        local_running = [r for r in running_views if r.worker is None]
-        queue_priv = self.containment.queue_mem_priv_gib()
-        if queue_priv is None:
-            queue_priv = sum(r.mem_gib for r in local_running)
-
-        backpressure: str | None = None
-        if refault_mib_s >= 10.0 or scan_mib_s >= 50.0:
-            self._reclaim_admission_streak += 1
-        else:
-            self._reclaim_admission_streak = 0
-        if metrics.swap_out_mib_s >= 4.0:
-            backpressure = "swap_out"
-        elif reclaim_admission_backpressure(self._reclaim_admission_streak, headroom, queue_mem_room,
-                                            mem_psi, self.qcfg):
-            backpressure = "reclaim"
-        elif throttled_cores >= 0.5:
-            backpressure = "cpu_throttled"
-
-        local_cpu_budget = max(1.0, self.qcfg.target_cpu * metrics.cores_effective - max(0.0, outside_busy))
-        if self.qcfg.cpu_limit_cores is not None and self.qcfg.cpu_limit_cores > 0:
-            local_cpu_budget = min(local_cpu_budget, float(self.qcfg.cpu_limit_cores))
-        host_avail = headroom - self.qcfg.mem_reserve_gib
-        local_avail_room = (
-            min(host_avail, queue_mem_room - self.qcfg.mem_cgroup_reserve_gib)
-            if queue_mem_room is not None
-            else host_avail
-        )
-
-        local_caps, local_probed = self._local_capabilities()
+        # 3. Run the pure 4-stage planner across the online workers and launch admitted shards
+        self._publish_probes()
         # Each online worker's capabilities: what it found by the current probes (else none yet).
         worker_caps = {w: caps.host_set(st.get("capabilities"), self._probes) for w, st in online_workers.items()}
-        worker_views: list[WorkerView] = [
-            WorkerView(
-                name=LOCAL_WORKER_NAME,
-                allow_exclusive=self.config.machine.exclusive,
-                is_local=True,
-                cpu_budget=local_cpu_budget,
-                cpu_used=sum(r.counted_cores for r in local_running),
-                avail_room_gib=local_avail_room,
-                running=local_running,
-                backpressure=backpressure or ("preempted" if local_preempted else None),
-                max_starts=self.qcfg.start_limit(queue_mem_room),
-                capabilities=local_caps,
-            )
-        ]
+        worker_views: list[WorkerView] = []
         for wname, wstate in sorted(online_workers.items()):
             w_running = [r for r in running_views if r.worker == wname]
             w_bp = wstate.get("backpressure") or ("preempted" if wname in worker_preempted else None)
@@ -3511,19 +2621,14 @@ class Dispatcher:
         plan_res = plan(
             jobs=plan_jobs,
             running=running_views,
-            cores_effective=metrics.cores_effective,
-            outside_busy_cores=outside_busy,
-            mem_headroom_gib=headroom,
             accounts=accounts,
             history=history,
             cfg=self.qcfg,
             now=now,
             hold_allow=hold_allow if not drain else set(),
-            queue_mem_room_gib=queue_mem_room,
             workers=worker_views,
             estimate=estimate,
             fetch_from=self._fetch_from(plan_jobs, remaining),
-            local_name=self.config.queue_local_name,
         )
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
@@ -3536,13 +2641,6 @@ class Dispatcher:
         waits: dict[str, int] = {}
         for why in plan_res.blocked_reasons.values():
             waits[why] = waits.get(why, 0) + 1
-        mem_detail: dict[str, float] = {}
-        host_bd = linux_mem_breakdown()
-        if host_bd:
-            mem_detail.update(host_bd)
-        cg_bd = self.containment.cgroup_mem_breakdown()
-        if cg_bd:
-            mem_detail.update(cg_bd)
 
         jobs_by_id = {j["id"]: j for j in active_jobs}
         started_n = 0
@@ -3562,8 +2660,7 @@ class Dispatcher:
                 j = jobs_by_id[cand.job_id]
                 attempt_n = int(next(s for s in j["shards"] if s["shard_id"] == cand.shard_id)["attempts"]) + 1
                 key = (j["id"], cand.shard_id)
-                local = cand.worker in (None, LOCAL_WORKER_NAME)
-                machine = local_name if local else str(cand.worker)
+                machine = str(cand.worker)
                 # The shadow predicts before the start event, which records its predictions; the
                 # model's roll the shard was planned with is its own (no second roll).
                 tagged = history.memory_key(cand.spec) != cand.spec["key_exact"]
@@ -3581,15 +2678,11 @@ class Dispatcher:
                     if payload is not None:
                         default["workload_model"] = payload
                 comparison = workload_comparisons.get(key)
-                if local:
-                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, history)
-                else:
-                    spec_run = self._dispatch_remote_shard(
-                        j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default,
-                        history)
-                    next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
-                    if cand.tree == "host" and machine in tree_jobs:
-                        tree_jobs[machine].add(j["id"])
+                spec_run = self._dispatch_remote_shard(
+                    j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default, history)
+                next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
+                if cand.tree == "host" and machine in tree_jobs:
+                    tree_jobs[machine].add(j["id"])
                 if comparison is not None:
                     try:
                         self.events.event("workload_reservation_shadow", now, job=j["id"], shard=cand.shard_id,
@@ -3655,27 +2748,6 @@ class Dispatcher:
             return any(r.pools.get("exclusive", 0) > 0 for r in running) or any(
                 (c.spec.get("pools") or {}).get("exclusive", 0) > 0 for c in starts)
 
-        local_started = [c for c in started if c.worker in (None, LOCAL_WORKER_NAME)]
-        local_summary: dict[str, Any] = {
-            "name": local_name,
-            "running": len(local_running) + len(local_started),
-            "cpu_meas": host_cpu_meas(local_name),
-            "cpu_used": round(sum(r.counted_cores for r in local_running), 2),
-            "cpu_budget": round(local_cpu_budget, 2),
-            "mem_avail_gib": round(metrics.mem_avail_gib, 2),
-            "avail_room_gib": round(local_avail_room, 2),
-            # The host's cores (its CPU limit) and swap, for its machine card (as a worker's heartbeat has them).
-            "cores_effective": round(metrics.cores_effective, 2),
-            "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
-            "containment": self.containment.name,
-            "backpressure": backpressure or ("preempted" if local_preempted else None),
-            "exclusive": holds_exclusive(local_running, local_started),
-            "draining": LOCAL_WORKER_NAME in plan_res.draining,
-            # Its capabilities; None while its probes run.
-            "capabilities": None if local_probed is None else sorted(local_caps),
-        }
-        if nfs is not None:
-            local_summary["nfs"] = nfs
         workers_summary: dict[str, dict[str, Any]] = {}
         for wname, wstate in sorted(online_workers.items()):
             w_running = [r for r in running_views if r.worker == wname]
@@ -3703,8 +2775,8 @@ class Dispatcher:
             }
             if wstate.get("nfs"):
                 workers_summary[wname]["nfs"] = wstate["nfs"]
-            # Its host's CPU as the worker measured it, under the names of the local host's in the
-            # tick event; absent what a worker of an earlier version does not report.
+            # Its host's CPU as the worker measured it (`WORKER_CPU_FIELDS`); absent what a worker of
+            # an earlier version does not report.
             for key, wkey in WORKER_CPU_FIELDS:
                 if wstate.get(wkey) is not None:
                     workers_summary[wname][key] = wstate[wkey]
@@ -3716,21 +2788,10 @@ class Dispatcher:
             "waits": waits,
             "cpu_budget": plan_res.cpu_budget,
             "cpu_used": plan_res.cpu_used,
-            "busy_cores": round(total_busy_cores, 2),
-            "queue_busy": round(queue_busy_cores, 2),
-            "outside_busy": round(outside_busy, 2),
-            "protected_busy": round(protected_busy, 2),
-            "cores": round(metrics.cores_effective, 2),
-            "mem_avail_gib": round(metrics.mem_avail_gib, 2),
-            "headroom_gib": round(headroom, 2),
-            "queue_priv_gib": round(queue_priv, 2),
-            "queue_mem_room_gib": None if queue_mem_room is None else round(queue_mem_room, 2),
             "mem_room_gib": plan_res.mem_room_gib,
             "mem_room_raw_gib": plan_res.mem_room_raw_gib,
             "committed_typ_gib": plan_res.committed_typ_gib,
             "committed_tail_gib": plan_res.committed_tail_gib,
-            "mem_model": mem_model_summary([r for r in running_views if r.worker is None], self.qcfg),
-            "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
             "aged_hold": list(plan_res.aged_hold_for) if plan_res.aged_hold_for else None,
             "shadow_s": plan_res.shadow_s,
             "hold": hold_allow is not None,
@@ -3739,21 +2800,6 @@ class Dispatcher:
             "busy": busy["active"],
             "est": est_stats,
         }
-        if backpressure is not None:
-            tick_ev["backpressure"] = backpressure
-        if throttled_cores > 0.0:
-            tick_ev["cpu_throttled_cores"] = round(throttled_cores, 2)
-        if refault_mib_s > 0.0 or scan_mib_s > 0.0:
-            tick_ev["cg_refault_mib_s"] = round(refault_mib_s, 2)
-            tick_ev["cg_scan_mib_s"] = round(scan_mib_s, 2)
-        if mem_psi is not None:
-            psi_log = {k: v for k, v in mem_psi.items() if k in ("some10", "full10")}
-            if psi_log:
-                tick_ev["mem_psi"] = psi_log
-        if mem_detail:
-            tick_ev["mem_detail"] = mem_detail
-        if nfs is not None:
-            tick_ev["nfs"] = nfs
         if workers_summary:
             tick_ev["workers"] = workers_summary
         closed = self._delivered.add(now, {w: (r, u) for w, (r, u) in credits.items()}, len(running_views))
@@ -3762,7 +2808,7 @@ class Dispatcher:
         delivered = self._delivered.trailing(now)
         tick_ev["delivered"] = delivered
         self.events.event("tick", now, **tick_ev)
-        self._log_host_waits(now, plan_res.host_waits, local_name)
+        self._log_host_waits(now, plan_res.host_waits)
 
         # Log each change of a waiting shard's reason (the persisted one is the last tick's), so waits
         # can be attributed afterwards; a shard that starts ends its wait with the `start` event.
@@ -3785,28 +2831,21 @@ class Dispatcher:
             self.store.update_job_state(job_id=jid, shards=upd)
 
         self.store.set_queue_meta(self.queue_name, "accounts", accounts.to_dict())
-        table = process_table() if (self._service_names or self._local_guard.enabled) else []
+        table = process_table() if self._service_names else []
         if not drain:
-            self._ensure_services(table, shard_pgids, now)
-        if self._local_guard.enabled:
-            self._local_guard.check(now=now, table=table, exclude_pgids=shard_pgids)
+            self._ensure_services(table, set(), now)
         tick_summary: dict[str, Any] = {
             "t": now,
             "running_shards": len(running_views) + started_n,
             "started": started_n,
             "cpu_budget": plan_res.cpu_budget,
             "cpu_used": plan_res.cpu_used,
-            "mem_avail_gib": round(metrics.mem_avail_gib, 2),
-            "mem_slab_gib": None if metrics.mem_slab_gib is None else round(metrics.mem_slab_gib, 2),
             "mem_room_gib": plan_res.mem_room_gib,
             "hold": bool(hold_allow is not None),
-            "containment": self.containment.name,
             "job_cpu_by_host": {j: {h: round(c, 3) for h, c in by_host.items()} for j, by_host in job_cpu_by_host.items()},
-            "local": local_summary,
             "stalled": stalled,
             "job_mem_gib": {k: round(v, 3) for k, v in job_mem_gib.items()},
-            "local_shards_mem_gib": round(sum(r.mem_gib for r in local_running), 3),
-            "services_mem_gib": self._services_mem_gib(table, shard_pgids),
+            "services_mem_gib": self._services_mem_gib(table, set()),
             "delivered": delivered,
             "busy": busy,
             "model": self._predictor_switch.info(now),
@@ -3820,26 +2859,18 @@ class Dispatcher:
         self.store.set_queue_meta(self.queue_name, "last_tick", tick_summary)
         return tick_summary
 
-    def _log_host_waits(self, now: float, host_waits: dict[str, Any], local_name: str) -> None:
-        """Log the plan's `host_waits` (the local host under its name) when it differs from the
-        last one logged and at least `HOST_WAITS_EVERY_TICKS` ticks have passed since."""
+    def _log_host_waits(self, now: float, host_waits: dict[str, Any]) -> None:
+        """Log the plan's `host_waits` when it differs from the last one logged and at least
+        `HOST_WAITS_EVERY_TICKS` ticks have passed since."""
         self._host_waits_ticks += 1
-        got = {**host_waits, "hosts": {local_name if h == LOCAL_WORKER_NAME else h: e
-                                       for h, e in (host_waits.get("hosts") or {}).items()}}
+        got = host_waits
         if got != self._host_waits_logged and self._host_waits_ticks >= HOST_WAITS_EVERY_TICKS:
             self.events.event("host_waits", now, **got)
             self._host_waits_logged = got
             self._host_waits_ticks = 0
 
-    def serve(self, *, interval_s: float = 5.0, once: bool = False, drain: bool = False, take_over: bool = False) -> int:
+    def serve(self, *, interval_s: float = 5.0, once: bool = False, drain: bool = False) -> int:
         self._acquire_lock()
-        foreign = self.foreign_running_shards()
-        if foreign and not take_over:
-            self._release_lock()
-            where = ", ".join(f"{n} on {h}" for h, n in sorted(foreign.items()))
-            raise RuntimeError(
-                f"running shards were started on another host ({where}): run the dispatcher there, "
-                "or let them finish there first (`queue serve --drain`); `--take-over` counts them as lost")
         self._start_managed_services()
 
         def _on_sig(_s: int, _f: Any) -> None:

@@ -17,11 +17,10 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import archive
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
-from dasteam.queue.scheduler import LOCAL_HOST, TERMINAL_SHARD_STATES
+from dasteam.queue.scheduler import TERMINAL_SHARD_STATES
 from dasteam.queue.worker import WORKER_STALE_S, worker_state_key
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import now_ts
@@ -48,6 +47,8 @@ def _git(ws: Path, *args: str) -> None:
                              "-c", "commit.gpgsign=false", *args], stderr=subprocess.STDOUT)
 
 
+COORDINATOR = "coordinator"  # the coordinator's build server (`Cluster`)
+
 class TestArchiveTransfer(TempDirCase):
     def setUp(self) -> None:
         super().setUp()
@@ -59,7 +60,7 @@ class TestArchiveTransfer(TempDirCase):
         (self.ws / "dep").mkdir()
         (self.ws / "pkg/src.txt").write_text("v0")
         (self.ws / "dep/lib.txt").write_text("lib")
-        (self.ws / ".gitignore").write_text("out/\nresult\n")
+        (self.ws / ".gitignore").write_text("out/\n")
         _git(self.ws, "init", "--quiet")
         _git(self.ws, "add", ".")
         _git(self.ws, "commit", "--quiet", "-m", "source")
@@ -73,7 +74,7 @@ class TestArchiveTransfer(TempDirCase):
         self.cfg.machine = dataclasses.replace(self.cfg.machine, exclusive=True)  # W's host (mac2's is not)
         # One core here, sixteen on mac2: B goes to mac2.
         self.qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4, cpu_limit_cores=1.0,
-                                remote_dir=str(self.remote), archive_transfer=True)
+                                remote_dir=str(self.remote), archive_transfer=True, git_root=str(self.git_root))
         self.cfg.queues["default"] = self.qcfg
         self.store = LocalStore(self.cfg)
         self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
@@ -100,7 +101,7 @@ class TestArchiveTransfer(TempDirCase):
                 # A build of 10 minutes by its declaration: fetching (60 + 30 s) is sooner.
                 {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": "pkg", "outputs": ["pkg/out"],
                  "cores": 4, "mem_gib": 0.5, "expected_s": 600, "long": "a test build"},
-                # Exclusive: it runs only on the dispatcher's host, whose machine allows it, and needs
+                # Exclusive: it runs only on the coordinator, whose machine allows it, and needs
                 # B's outputs there.
                 {"id": "W", "kind": "task", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "outputs": ["result"],
                  "pools": {"exclusive": 1},
@@ -130,8 +131,7 @@ class TestArchiveTransfer(TempDirCase):
         return [json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()]
 
     def run_job(self, between=None) -> dict:
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit()
             self.tick_until(lambda j: self.row(j, "B")["state"] == "done", "B")
@@ -141,57 +141,49 @@ class TestArchiveTransfer(TempDirCase):
 
     def test_a_dirty_workspace_ships_its_outputs(self) -> None:
         job = self.run_job()
-        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
         b = self.row(job, "B")
         self.assertEqual(b["tree"], "host")  # built on mac2, in its copy
         rows = {(r["build_id"], r["host"]): r for r in job["build_hosts"]}
-        self.assertEqual(rows[("B", LOCAL_HOST)]["via"], "fetch:mac2")
-        self.assertEqual(rows[("B", LOCAL_HOST)]["state"], "done")
-        self.assertEqual(rows[("B", LOCAL_HOST)]["source"], rows[("B", "mac2")]["source"])
+        self.assertEqual(rows[("B", COORDINATOR)]["via"], "fetch:mac2")
+        self.assertEqual(rows[("B", COORDINATOR)]["state"], "done")
+        self.assertEqual(rows[("B", COORDINATOR)]["source"], rows[("B", "mac2")]["source"])
         self.assertIsNotNone(rows[("B", "mac2")]["source"])
         # W read mac2's outputs, unpacked at home: B never ran here.
         self.assertIn("built from v1 in ", (self.ws / "result").read_text())
         self.assertIn(str(self.tmp / "checkouts"), (self.ws / "result").read_text())
-        self.assertEqual((self.row(job, "B#pack@mac2")["state"], self.row(job, f"B@{LOCAL_HOST}")["state"]),
+        self.assertEqual((self.row(job, "B#pack@mac2")["state"], self.row(job, f"B@{COORDINATOR}")["state"]),
                          ("done", "done"))
-        self.assertIn("unpacked", Path(self.row(job, f"B@{LOCAL_HOST}")["log_path"]).read_text())
+        self.assertIn("unpacked", Path(self.row(job, f"B@{COORDINATOR}")["log_path"]).read_text())
         ev = [e["ev"] for e in self.events()]
         self.assertIn("archive_pack", ev)
         self.assertNotIn("archive_miss", ev)
         self.assertEqual(len(list((self.remote / "archives").glob("*.tar.zst"))), 1)
 
-    def test_an_edit_in_a_path_dependency_builds_instead(self) -> None:
-        # The edit is outside B's directory (pkg/), in dep/: B is built at home, not fetched.
-        job = self.run_job(between=lambda: (self.ws / "dep/lib.txt").write_text("lib2"))
-        self.assertEqual(job["state"], "done")
-        rows = {(r["build_id"], r["host"]): r for r in job["build_hosts"]}
-        self.assertIsNone(rows[("B", LOCAL_HOST)]["via"])  # built here after the fetch refused
-        self.assertEqual(rows[("B", LOCAL_HOST)]["state"], "done")
-        self.assertEqual((self.ws / "result").read_text(), f"built from v1 in {self.ws / 'pkg'}")
-        miss = [e for e in self.events() if e["ev"] == "archive_miss"]
-        self.assertEqual([(e["shard"], e["exit"]) for e in miss], [(f"B@{LOCAL_HOST}", archive.ARCHIVE_MISS_EXIT)])
-
     def test_a_pack_that_fails_builds_instead(self) -> None:
         # The archive directory cannot be made (a file is in its place): the pack fails, the fetch
-        # waiting for it does not run, and B is built at home.
+        # waiting for it does not run, and B is built on the coordinator.
         self.remote.mkdir()
         (self.remote / "archives").write_text("not a directory")
         job = self.run_job()
-        self.assertEqual(job["state"], "done")
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
         self.assertEqual(self.row(job, "B#pack@mac2")["state"], "failed")
         rows = {(r["build_id"], r["host"]): r for r in job["build_hosts"]}
-        self.assertEqual((rows[("B", LOCAL_HOST)]["via"], rows[("B", LOCAL_HOST)]["state"]), (None, "done"))
-        self.assertEqual((self.ws / "result").read_text(), f"built from v1 in {self.ws / 'pkg'}")
+        self.assertEqual((rows[("B", COORDINATOR)]["via"], rows[("B", COORDINATOR)]["state"]), (None, "done"))
+        self.assert_built_on_the_coordinator()
         miss = [e for e in self.events() if e["ev"] == "archive_miss"]
         self.assertEqual([(e["shard"], e["state"], e["reason"]) for e in miss],
-                         [(f"B@{LOCAL_HOST}", "skipped", "the pack on mac2 failed")])
+                         [(f"B@{COORDINATOR}", "skipped", "the pack on mac2 failed")])
 
     def until(self, cond, what: str, worker: bool) -> dict:
-        """Tick the dispatcher until `cond` holds of the job, the worker after it when `worker`
-        (so that what the dispatcher started this tick has not started on the worker)."""
+        """Tick the dispatcher and the coordinator until `cond` holds of the job, mac2 after them
+        when `worker` (so that what the dispatcher started this tick has not started on mac2)."""
         deadline = time.time() + 60.0
+        home = self.c.workers[COORDINATOR]
         while time.time() < deadline:
             self.disp.tick()
+            with mock.patch.object(home.sampler, "sample", return_value=_metrics()):
+                home.tick()
             job = self.store.get_job("j-at")
             if cond(job):
                 return job
@@ -203,8 +195,7 @@ class TestArchiveTransfer(TempDirCase):
     def offline_after(self, cond, what: str) -> dict:
         """Run the job until `cond`, then take mac2 offline (its state stale, no more ticks) and
         run the job to its end."""
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit()
             self.until(cond, what, worker=True)
@@ -213,19 +204,26 @@ class TestArchiveTransfer(TempDirCase):
                              (now_ts() - (WORKER_STALE_S + 10.0), "default", worker_state_key("mac2")))
             return self.until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job", worker=False)
 
+    def assert_built_on_the_coordinator(self) -> None:
+        """W's result, applied to the workspace, read B's outputs as the coordinator built them in
+        its checkout."""
+        text = (self.ws / "result").read_text()
+        self.assertTrue(text.startswith("built from v1 in "), text)
+        self.assertIn(str(self.tmp / COORDINATOR / "checkouts"), text)
+
     def assert_built_home_after_loss(self, job: dict) -> None:
-        """mac2's outputs went with it: B is built at home (a build, not a fetch, in the record and
+        """mac2's outputs went with it: B is built on the coordinator (a build, not a fetch, in the record and
         in an `archive_miss` event with that reason), W reads the home build, and no archive is made."""
         self.assertEqual(job["state"], "done")
         self.assertFalse([s["shard_id"] for s in job["shards"] if s["state"] not in TERMINAL_SHARD_STATES])
         rows = {(r["build_id"], r["host"]): r for r in job["build_hosts"]}
-        self.assertEqual((rows[("B", LOCAL_HOST)]["state"], rows[("B", LOCAL_HOST)]["via"]), ("done", None))
+        self.assertEqual((rows[("B", COORDINATOR)]["state"], rows[("B", COORDINATOR)]["via"]), ("done", None))
         self.assertNotIn(("B", "mac2"), rows)
-        self.assertEqual((self.ws / "result").read_text(), f"built from v1 in {self.ws / 'pkg'}")
+        self.assert_built_on_the_coordinator()
         self.assertFalse(list(self.remote.glob("archives/*.tar.zst")))
         miss = [e for e in self.events() if e["ev"] == "archive_miss"]
         self.assertEqual([(e["shard"], e["state"], e["reason"]) for e in miss],
-                         [(f"B@{LOCAL_HOST}", "skipped", "the outputs on mac2 were lost")])
+                         [(f"B@{COORDINATOR}", "skipped", "the outputs on mac2 were lost")])
 
     def test_a_pack_on_a_worker_that_goes_offline_builds_instead(self) -> None:
         # mac2 built B and is asked to pack it, then goes offline before the pack starts.
@@ -265,10 +263,10 @@ class TestSchema46(TempDirCase):
                              label="x", manifest={"workspace": "/w", "shards": [{"id": "B", "kind": "build", "cmd": "x"}]})
             store.update_job_state(job_id="j1", build_hosts=[
                 {"build_id": "B", "host": "mac2", "state": "done", "run": "B", "source": "t1"},
-                {"build_id": "B", "host": LOCAL_HOST, "state": "pending", "run": "B@__local__", "via": "fetch:mac2"}])
+                {"build_id": "B", "host": "mac3", "state": "pending", "run": "B@mac3", "via": "fetch:mac2"}])
             rows = {r["host"]: r for r in store.get_job("j1")["build_hosts"]}
             self.assertEqual((rows["mac2"]["via"], rows["mac2"]["source"]), (None, "t1"))
-            self.assertEqual((rows[LOCAL_HOST]["via"], rows[LOCAL_HOST]["source"]), ("fetch:mac2", None))
+            self.assertEqual((rows["mac3"]["via"], rows["mac3"]["source"]), ("fetch:mac2", None))
             store.update_job_state(job_id="j1", instances=[{"shard_id": "B#pack@mac2", "instance_of": "B"}],
                                    shards=[{"shard_id": "B#pack@mac2", "state": "ready", "archive_source": "t1"}])
             pack = next(s for s in store.get_job("j1")["shards"] if s["shard_id"] == "B#pack@mac2")
@@ -285,6 +283,6 @@ class TestNeedsZstd(TempDirCase):
         try:
             with mock.patch("dasteam.queue.archive.shutil.which", return_value=None):
                 with self.assertRaisesRegex(RuntimeError, "archive_transfer is on, but the zstd binary is not on PATH"):
-                    Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
+                    Dispatcher(store, cfg, queue_name="default")
         finally:
             store.close()

@@ -15,7 +15,6 @@ from types import SimpleNamespace
 
 from dasteam.config import load_config
 from dasteam.platform.metrics import HostMetrics
-from dasteam.queue.blocked import BLOCKED
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.queue.worker import worker_state_key
 from dasteam.store.db import LocalStore
@@ -42,14 +41,14 @@ class TestMachineDetails(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def job(self, job_id: str, hosts: list[str | None]) -> None:
+    def job(self, job_id: str, hosts: list[str]) -> None:
         manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
         manifest["shards"] = [{**manifest["shards"][0], "id": f"s{i}"} for i in range(len(hosts))]
         self.store.submit_job(job_id=job_id, queue_name="default", who="Priam", team="t1", prio="medium",
                               label=f"label-{job_id}", manifest=manifest)
         self.store.update_job_state(job_id=job_id, state="running", shards=[
             {"shard_id": f"s{i}", "state": "running", "started_at": time.time(),
-             "attempt_host": f"worker:{h}" if h else "here"} for i, h in enumerate(hosts)])
+             "attempt_host": f"worker:{h}"} for i, h in enumerate(hosts)])
 
     def heartbeat(self, name: str, age_s: float, **state: object) -> None:
         self.store.set_queue_meta("default", worker_state_key(name), {"name": name, "t": time.time() - age_s, **state})
@@ -62,18 +61,14 @@ class TestMachineDetails(unittest.TestCase):
         t = time.time() - age_s
         self.store.set_queue_meta("default", "last_tick", {
             "t": t,
-            "job_cpu_by_host": {"j-split": {"presto": 2.5, "moderato": 1.5}},
+            "job_cpu_by_host": {"j-split": {"moderato": 1.5}},
             "job_mem_gib": {"j-split": 5.0},
-            "local": {"name": "presto", "running": 2, "cpu_meas": 2.5, "cpu_used": 3.0, "cpu_budget": 6.0,
-                      "mem_avail_gib": 40.0, "avail_room_gib": 32.0, "containment": "cgroup", "backpressure": "reclaim",
-                      "exclusive": False, "draining": True, "capabilities": ["lean"], "cores_effective": 8.0,
-                      "swap_out_mib_s": 0.5},
             "workers": workers,
         })
         return t
 
-    def test_local_and_remote_machine_details(self) -> None:
-        self.job("j-split", [None, None, "moderato"])
+    def test_machine_details(self) -> None:
+        self.job("j-split", ["moderato"])
         self.heartbeat("moderato", 2.0, host="mod.example", cores_effective=16.0, swap_out_mib_s=1.25, throttled_cores=0.75,
                        queue_priv_gib=1.5, mem_headroom_gib=17.0, containment="podman",
                        capabilities={"probes": {"lean": "x", "cargo": "y"}, "has": ["lean"], "absent": {"cargo": "not found"}},
@@ -84,19 +79,12 @@ class TestMachineDetails(unittest.TestCase):
                        units={"u2": {"job_id": "j-split", "shard_id": "s9", "alive": True, "mem_gib": 7.0}})
         self.heartbeat("ancient", OFFLINE_SHOWN_S + 60.0, host="old.example")
         self.heartbeat("fresh", 0.0, host="new.example")  # its dispatcher has not counted it yet
-        t = self.tick(moderato={"running": 1, "cpu_meas": 1.5, "cpu_used": 1.0, "cpu_budget": 12.0, "mem_avail_gib": 20.0,
+        self.tick(moderato={"running": 1, "cpu_meas": 1.5, "cpu_used": 1.0, "cpu_budget": 12.0, "mem_avail_gib": 20.0,
                                 "avail_room_gib": 18.0, "containment": "podman", "backpressure": None,
                                 "exclusive": True, "draining": False, "capabilities": ["lean"]})
         workers = collect(self.store, self.cfg, _sampler())["queue"]["workers"]
-        self.assertEqual([(w["name"], w["local"], w["online"]) for w in workers],
-                         [("presto", True, True), ("gone", False, False), ("moderato", False, True)])
-        presto, gone, moderato = workers
-        # The local host: the dispatcher's summary, its tick as heartbeat, and its jobs: the job's
-        # memory less its unit on the online worker.
-        self.assertEqual({k: presto[k] for k in ("seen_t", "cores_effective", "swap_out_mib_s", "backpressure_words", "draining")},
-                         {"seen_t": t, "cores_effective": 8.0, "swap_out_mib_s": 0.5, "backpressure_words": BLOCKED["reclaim"][1],
-                          "draining": True})
-        self.assertEqual(presto["jobs"], [{"id": "j-split", "label": "label-j-split", "shards": 2, "cores": 2.5, "mem_gib": 3.5}])
+        self.assertEqual([(w["name"], w["online"]) for w in workers], [("gone", False), ("moderato", True)])
+        gone, moderato = workers
         # An online worker: the dispatcher's view with what its heartbeat adds.
         self.assertEqual({k: moderato.get(k) for k in ("host", "cores_effective", "swap_out_mib_s", "throttled_cores",
                                                        "queue_priv_gib", "mem_headroom_gib",
@@ -108,35 +96,24 @@ class TestMachineDetails(unittest.TestCase):
         self.assertAlmostEqual(moderato["seen_t"], time.time() - 2.0, delta=5.0)
         self.assertEqual(moderato["jobs"], [{"id": "j-split", "label": "label-j-split", "shards": 1, "cores": 1.5, "mem_gib": 1.5}])
         # Offline: when it was last heard from and what does not change between heartbeats; no live values.
-        self.assertEqual(gone, {"name": "gone", "queue": "default", "local": False, "host": "gone.example", "containment": "none", "cores_effective": 4.0, "capabilities": ["lean"], "online": False,
+        self.assertEqual(gone, {"name": "gone", "queue": "default", "host": "gone.example", "containment": "none", "cores_effective": 4.0, "capabilities": ["lean"], "online": False,
                                 "seen_t": gone["seen_t"]})
         self.assertAlmostEqual(gone["seen_t"], time.time() - 600.0, delta=5.0)
 
     def test_unknown_values_are_absent(self) -> None:
         # A worker the dispatcher lists without a heartbeat row (an older worker, a test): nothing the
-        # row would add is invented, and a dispatcher without the new local fields leaves them out.
+        # row would add is invented.
         self.tick(lento={"running": 0, "cpu_budget": 4.0})
-        lt = self.store.get_queue_meta("default", "last_tick")
+        [lento] = collect(self.store, self.cfg, _sampler())["queue"]["workers"]
         for k in ("cores_effective", "swap_out_mib_s"):
-            del lt["local"][k]
-        self.store.set_queue_meta("default", "last_tick", lt)
-        presto, lento = collect(self.store, self.cfg, _sampler())["queue"]["workers"]
-        for w in (presto, lento):
-            self.assertNotIn("cores_effective", w)
-            self.assertNotIn("swap_out_mib_s", w)
+            self.assertNotIn(k, lento)
         for k in ("host", "throttled_cores", "capabilities_absent", "cpu_meas", "mem_avail_gib", "capabilities",
                   "queue_priv_gib", "mem_headroom_gib"):
             self.assertNotIn(k, lento)
         self.assertEqual((lento["online"], lento["seen_t"], lento["jobs"]), (True, None, []))
 
-    def test_a_silent_dispatcher_leaves_the_local_host_offline(self) -> None:
-        t = self.tick(age_s=120.0)
-        [presto] = collect(self.store, self.cfg, _sampler())["queue"]["workers"]
-        self.assertEqual(presto, {"name": "presto", "queue": "default", "local": True, "containment": "cgroup",
-                                  "cores_effective": 8.0, "capabilities": ["lean"], "online": False, "seen_t": t})
-
     def test_terminal_marks_offline_hosts(self) -> None:
-        line = _format_workers_line([{"name": "presto", "local": True, "running": 0, "cpu_meas": 0.0, "cpu_budget": 6.0},
+        line = _format_workers_line([{"name": "presto", "running": 0, "cpu_meas": 0.0, "cpu_budget": 6.0},
                                      {"name": "gone", "online": False}], Style())
         self.assertEqual(line, "  workers: @presto 0r 0.0/6.0c | @gone offline")
 
@@ -194,14 +171,15 @@ class TestMachineCardPage(unittest.TestCase):
         series = {"step": 0, "step_s": 30.0, "slots": 120, "end_t": t, "since": t - 300.0,
                   "machines": {"default": {"presto": {"cpu": [1.0, 2.0, None, 3.0, 4.0], "mem": [40.0, 39.0, None, 38.0, 37.0]}}}}
         workers = [
-            {"name": "presto", "queue": "default", "local": True, "online": True, "seen_t": t - 3, "running": 2, "cpu_meas": 2.5,
+            {"name": "presto", "queue": "default", "online": True, "seen_t": t - 3, "running": 2, "cpu_meas": 2.5,
              "cpu_used": 3.0, "cpu_budget": 6.0, "cores_effective": 8.0, "mem_avail_gib": 40.0, "avail_room_gib": 32.0,
              "swap_out_mib_s": 0.5, "containment": "cgroup", "backpressure": "reclaim", "backpressure_glyph": "▤",
              "backpressure_words": "memory reclaim", "exclusive": False, "draining": True, "capabilities": ["lean", "cargo"],
+             "queue_priv_gib": 3.5, "mem_headroom_gib": 20.0,
              "jobs": [{"id": "j-split", "label": "build", "shards": 2, "cores": 2.5, "mem_gib": 3.5}]},
-            {"name": "lento", "queue": "default", "local": False, "online": True, "seen_t": None, "running": 0, "cpu_budget": 4.0,
+            {"name": "lento", "queue": "default", "online": True, "seen_t": None, "running": 0, "cpu_budget": 4.0,
              "capabilities": None, "jobs": [], "queue_priv_gib": 1.5, "mem_headroom_gib": 10.0},
-            {"name": "gone", "queue": "default", "local": False, "online": False, "seen_t": t - 600, "host": "gone.example",
+            {"name": "gone", "queue": "default", "online": False, "seen_t": t - 600, "host": "gone.example",
              "containment": "none", "capabilities": []},
         ]
         script = r"""
@@ -248,21 +226,13 @@ assert.ok(box.classList.contains("on"));
 assert.equal(card.key, "machine:default:presto");
 const r = rows();
 assert.deepEqual(r, {
-  "Machine": "local host (the dispatcher's)", "Heartbeat": "3s ago", "Containment": "cgroup", "Capabilities": "lean, cargo",
+  "Machine": "worker", "Heartbeat": "3s ago", "Containment": "cgroup", "Capabilities": "lean, cargo",
   "CPU budget": "6.0c", "CPU limit": "8.0c (its cores)", "Queue CPU now": "2.5c measured · 3.0c counted",
   "Memory available": "40G · room 32G", "Swap out": "0.5 MiB/s", "Backpressure": "memory reclaim",
   "Exclusive": "draining for a waiting exclusive shard", "Running": "2 shards",
-  // The memory as the header bar splits it, with the line on what rest is.
-  "Queue shards": "3.5G", "Services": "2.0G", "Local servers": "6.5G", "Rest": "28G", "Slab (reclaimable)": "4.0G",
-  "Free": "20G" });
+  // The memory its heartbeat reports.
+  "Queue shards": "3.5G", "Free": "20G" });
 const text = box.textContent;
-assert.ok(text.includes("Rest: memory in use in the VM outside the queue shards, services and local servers: the agent CLIs (on Mac 1 the dev3 container, per the owner), other containers, kernel memory and VM overhead."), text);
-// The header bar and the card take the same parts (one computation), which with free sum to the total.
-assert.ok(/^function renderHeader\(s\) \{[^]*?parts = memParts\(s\);/m.test(page));
-const parts = api.memParts(snap);
-assert.equal(parts.reduce((a, p) => a + p[1], 0) + snap.host.mem_headroom_gib, snap.host.mem_total_gib);
-const segs = box.all().filter(n => n.attrs.style && /^width:/.test(n.attrs.style)).map(n => n.attrs.style);
-assert.deepEqual(segs, parts.map(([k, v]) => `width:${(100 * v / 64).toFixed(2)}%;background:var(--${k})`));
 assert.ok(text.includes("j-split") && text.includes("build · 2 shards · 2.5c · 3.5G"), text);
 // The load: since the web started (5 min of the hour), right-aligned, a gap splits the line.
 assert.ok(text.includes("Load, since the web started 5m ago"), text);
@@ -279,15 +249,15 @@ setTimeout(() => {
   assert.ok(!box.classList.contains("on"));
   // Unknown values: rows left out, never 'undefined' or 0; capabilities while probed: probing.
   lento.fire("click");
-  // A remote worker's memory: only the parts its heartbeat reports, no rest line.
-  assert.deepEqual(rows(), { "Machine": "remote worker", "Capabilities": "probing", "CPU budget": "4.0c", "Backpressure": "none",
+  // A worker's memory: only the parts its heartbeat reports, no rest line.
+  assert.deepEqual(rows(), { "Machine": "worker", "Capabilities": "probing", "CPU budget": "4.0c", "Backpressure": "none",
                              "Exclusive": "no", "Running": "0 shards", "Queue shards": "1.5G", "Free": "10G" });
   assert.ok(!box.textContent.includes("Rest"), box.textContent);
   assert.ok(!/undefined|NaN|null/.test(box.textContent), box.textContent);
   assert.ok(box.textContent.includes("Load: no samples yet (since the web started 5m ago)"), box.textContent);
   // Offline: says so with its last heartbeat; no live values.
   gone.fire("click");
-  assert.deepEqual(rows(), { "Machine": "remote worker on gone.example", "Last heartbeat": "10m ago", "Containment": "none",
+  assert.deepEqual(rows(), { "Machine": "worker on gone.example", "Last heartbeat": "10m ago", "Containment": "none",
                              "Capabilities": "none" });
   assert.ok(box.textContent.startsWith("@gone offline"), box.textContent);
   // The narrow layout (touch): a tap opens the same card.

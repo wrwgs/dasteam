@@ -13,7 +13,6 @@ from unittest import mock
 
 from dasteam.config import QueueConfig
 from dasteam.queue.checkout import charge_key, checkout_root
-from dasteam.queue.dispatcher import _live_mapped_resident
 from dasteam.queue.mem_spread import MemSpread
 from dasteam.queue.manifest import write_sets_overlap
 from dasteam.queue.scheduler import (
@@ -252,17 +251,6 @@ class MappedCharge(unittest.TestCase):
         charged = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
         back = PlanEstimate.from_event(charged.to_event())
         self.assertEqual((back.mapped_gib, back.checkout), (3.0, "/src"))
-
-    def test_missing_live_sample_counts_as_no_resident(self) -> None:
-        with mock.patch("dasteam.platform.metrics.proc_mapped_file_gib", side_effect=[1.5, None]), \
-                mock.patch("dasteam.platform.metrics.proc_gone_or_zombie", return_value=False):
-            self.assertEqual(_live_mapped_resident([1, 2]), 0.0)
-        with mock.patch("dasteam.platform.metrics.proc_mapped_file_gib", side_effect=[1.5, None]), \
-                mock.patch("dasteam.platform.metrics.proc_gone_or_zombie", return_value=True):
-            self.assertEqual(_live_mapped_resident([1, 2]), 1.5)
-        with mock.patch("dasteam.platform.metrics.proc_mapped_file_gib", return_value=1.5):
-            self.assertEqual(_live_mapped_resident([1, 2]), 1.5)
-        self.assertEqual(_live_mapped_resident([]), 0.0)
 
 
 class PrivateProfile(unittest.TestCase):

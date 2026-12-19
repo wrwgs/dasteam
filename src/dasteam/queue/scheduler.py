@@ -1039,7 +1039,7 @@ APPLY_MARK = "#apply@"
 APPLY_KEY = "queue-apply"
 
 
-def apply_id(shard: str, host: str = LOCAL_HOST) -> str:
+def apply_id(shard: str, host: str) -> str:
     """The row that applies writer `shard`'s result to the submitter's workspace on `host`."""
     return f"{shard}{APPLY_MARK}{host}"
 
@@ -2270,16 +2270,16 @@ def plan(
     *,
     jobs: list[dict[str, Any]],
     running: list[RunningShardView],
-    cores_effective: float,
-    outside_busy_cores: float,
-    mem_headroom_gib: float,
     accounts: Accounts,
     history: History,
     cfg: QueueConfig,
     now: float,
     hold_allow: set[str] | None = None,
-    queue_mem_room_gib: float | None = None,
     workers: list[WorkerView] | None = None,
+    cores_effective: float = 0.0,
+    outside_busy_cores: float = 0.0,
+    mem_headroom_gib: float = 0.0,
+    queue_mem_room_gib: float | None = None,
     estimate: Callable[[CandidateShard, str | None], PlanEstimate] | None = None,
     capabilities: frozenset[str] = frozenset(),
     fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
@@ -2287,8 +2287,9 @@ def plan(
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
     `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any.
-    `workers`: optional per-worker capacity views (local + remote `queue worker`s); when omitted,
-    plans against the single local host described by the scalar arguments.
+    `workers`: the capacity views of the build servers (`queue worker`s) online; when omitted
+    (the scheduler's own tests), plans against one host described by `cores_effective`,
+    `outside_busy_cores`, `mem_headroom_gib` and `queue_mem_room_gib`.
     `estimate`: a candidate's estimate on a worker (by name), the queue's predictor's
     (`Predictor.plan_estimate`), asked at its first use for that pair; when omitted, the default's
     from `history` (`default_plan_estimate`), one for every worker. `history` also gives the
