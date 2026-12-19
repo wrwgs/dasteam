@@ -156,9 +156,20 @@ remote URLs in Git config (including the bundle from which another checkout was 
 from another tree into any part of the planned tree blocks it; git's own `worktree list` also keeps a
 repository hosting foreign worktrees unremovable.
 
+Each checkout's facts carry the version of the code that recorded them (`CHECKOUT_FACTS_VERSION`).
+The plan accepts only facts at the running code's version: a snapshot written by older code (for
+instance one without `branch_tips`) excludes the tree with "checkout facts predate the running code",
+and the next walk records those facts afresh instead of reusing them. A change to what a checkout
+records bumps the version.
+
 `msg scratch apply plan.json --as NAME` re-walks each candidate and refuses changed checkout heads or
 other git state, a changed verdict, age or preservation rule, a replaced tree, an open file, in-use
-state, or a new dependent. Linked worktrees are removed only with `git worktree remove`, followed by
+state, or a new dependent. It compares the planned and the live checkouts on the facts preservation
+rests on (`PRESERVATION_FACTS`: head, branch and branch tips, tracked, untracked and non-build ignored
+entries, stash, unpushed commits, landed, merged pull request, foreign worktrees, kind, an
+identifier's answer and sides, the facts' version), the same facts the eligibility rule may read and
+no others; the walk's reuse key is not one of them, so a fetch in a shared repository between plan
+and apply, which moves that key, does not skip the tree. Linked worktrees are removed only with `git worktree remove`, followed by
 `git worktree prune`; the registered path is never recursively deleted as though it were a plain
 directory. Branches are never deleted: a worktree's branch lives in its common git directory, often the
 owner's own repository outside the scratch root, where it is tracked and where it keeps the commits,
@@ -219,13 +230,14 @@ A cache plan adds one `lstat` per direct entry of its single `artifacts/` direct
 A tier-2 plan or apply runs one `git ls-remote` per remote branch a remote-preserved checkout rests on,
 and none for a checkout whose tips are all a landed HEAD or ancestors of a remote default branch.
 Each apply adds one whole-root dependency walk for all of its candidates, linear in entries under
-the root. Tier 2 also re-walks each candidate and clones every required bundle into a temporary
+the root: it dominates an apply's time, whatever the number of candidates (over two minutes for one
+tree on a root of 10.9M entries). Tier 2 also re-walks each candidate and clones every required bundle into a temporary
 restore directory; those checks are linear in the candidate and preserved Git objects. Git runs `status` (which does not descend into ignored directories) and a few ref queries
 per checkout; the git state and an
 identifier's answer are reused from the previous snapshot while their keys are unchanged
-(`HEAD`, the index's mtime, the repository's `FETCH_HEAD`/`packed-refs` mtimes, and the newest
-ctime of the checkout's non-build entries; for an identifier its marker's mtime and that ctime),
-so a repeated walk runs git and identifiers only for changed checkouts. Merged pull request
+(`HEAD`, the index's mtime, a digest of the repository's remote-tracking refs, and the newest
+ctime of the checkout's non-build entries; for an identifier its marker's mtime and that ctime)
+and they were recorded at the running code's facts version, so a repeated walk runs git and identifiers only for changed checkouts. Merged pull request
 heads cost one `gh` call per GitHub repository per walk. The report itself reads the snapshot,
 the job list and this host's `/proc`: no walk. Run whole-root walks at idle priority (`nice -n
 19 ionice -c3`, or as a queue job).
