@@ -12,8 +12,12 @@ host. A project is named by the smallest root commit of `HEAD`'s history, so eve
 worktree of one repository shares one object store. Submit pushes the commit to
 `refs/queue/incoming/<time>-<nonce>` before the job is inserted (so a job never names a commit the
 server lacks), then moves that ref to `refs/queue/<job>` once the store has assigned the id. The
-dispatcher's sweep (`sweep`) deletes `refs/queue/<job>` of jobs no longer active and incoming refs
-older than `INCOMING_TTL_S`; git's garbage collection takes the objects later.
+server keeps the snapshot's real parent as `refs/queue/base/<parent>`, with an atomic per-base
+last-used file beside the bare repository. The dispatcher's sweep (`sweep`) deletes
+`refs/queue/<job>` of jobs no longer active, incoming refs older than `INCOMING_TTL_S`, and base
+refs unused for `BASE_TTL_S`, except a base of an active job. Workers keep protocol v2 and can
+fetch any object the server still holds, even after its ref goes; snapshot-only objects are left
+to git's default expiry, while recent real history stays reachable and need not be pushed again.
 
 A job gets no commit, and is placed as a job of a queue without a git server (its shards run in
 host trees or the shared workspace, spread per shard), when its workspace is not in a Git checkout,
@@ -35,12 +39,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from ..util import UsageError
+from ..util import UsageError, atomic_write_text
 from .gittree import GITLINK_REASON, GitError, git, toplevel, write_tree
 
 INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
+BASE_REFS = f"{JOB_REFS}base/"
 INCOMING_TTL_S = 86400.0
+BASE_TTL_S = 14 * 86400.0
 _COMMITTER = {
     "GIT_AUTHOR_NAME": "dasteam queue", "GIT_AUTHOR_EMAIL": "queue@dasteam.invalid",
     "GIT_COMMITTER_NAME": "dasteam queue", "GIT_COMMITTER_EMAIL": "queue@dasteam.invalid",
@@ -72,15 +78,21 @@ def bare_path(git_root: str | os.PathLike[str], project: str) -> Path:
     return Path(git_root) / f"{project}.git"
 
 
+def _base_used_path(bare: Path, parent: str) -> Path:
+    """The durable, atomically replaced last-use record of one history-base ref."""
+    return bare.with_name(f"{bare.name}.base-last-used") / parent
+
+
 def ensure_bare(path: Path) -> Path:
-    """The bare repository at `path`, created on first use. Fetching by commit is allowed for any
-    commit a ref reaches (workers fetch a job's commit by its name)."""
+    """The bare repository at `path`, created on first use. Protocol-v2 fetches may name any
+    object still held (a want is not a protection boundary), and ordinary garbage collection uses
+    git's default expiry. An existing repository is written only to migrate legacy settings: a
+    repeat call reads two settings and writes none."""
     if not (path / "HEAD").is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=f".{path.name}-", dir=path.parent))
         try:
             git("init", "--quiet", "--bare", str(tmp))
-            git("--git-dir", str(tmp), "config", "uploadpack.allowReachableSHA1InWant", "true")
             git("--git-dir", str(tmp), "config", "receive.denyNonFastForwards", "false")
             try:
                 os.rename(tmp, path)  # atomic: a concurrent creator's repository wins
@@ -90,6 +102,17 @@ def ensure_bare(path: Path) -> Path:
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        git("--git-dir", str(path), "config", "--get", "uploadpack.allowReachableSHA1InWant")
+    except GitError:
+        git("--git-dir", str(path), "config", "uploadpack.allowReachableSHA1InWant", "true")
+    try:
+        prune_expire = git("--git-dir", str(path), "config", "--get", "gc.pruneExpire").decode().strip()
+    except GitError:
+        pass
+    else:
+        if prune_expire.lower() == "never":
+            git("--git-dir", str(path), "config", "--unset-all", "gc.pruneExpire")
     return path
 
 
@@ -165,20 +188,24 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
             commit = git("-C", root, "commit-tree", tree, "-p", "HEAD", "-m", f"queue snapshot of {root}",
                          env=env).decode().strip()
             incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"
-            git("-C", root, "-c", "core.hooksPath=/dev/null", "push", "--quiet", "--no-verify", str(bare),
-                f"{commit}:{incoming}", env=env)
+            git("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
+                "push", "--quiet", "--no-verify", str(bare), f"{commit}:{incoming}", env=env)
     except GitError as e:
         return None, f"git: {e}"
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming), None
 
 
 def promote(git_root: str | os.PathLike[str], snap: Snapshot, job: str) -> None:
-    """Name the job's commit `refs/queue/<job>` and drop its incoming ref, in one transaction."""
+    """Name the job's commit and its real-history base, and drop its incoming ref atomically."""
     bare = bare_path(git_root, snap.project)
     if not re.fullmatch(r"[A-Za-z0-9._-]+", job):
         raise GitError(f"job id {job!r} is no ref name")
+    parent = git("--git-dir", str(bare), "rev-parse", "--verify", f"{snap.commit}^").decode().strip()
+    # One file per base needs no shared index or lock; replacement is atomic and survives restarts.
+    atomic_write_text(_base_used_path(bare, parent), f"{time.time()}\n")
     git("--git-dir", str(bare), "update-ref", "--stdin",
-        input=f"create {JOB_REFS}{job} {snap.commit}\ndelete {snap.incoming}\n".encode())
+        input=(f"create {JOB_REFS}{job} {snap.commit}\ndelete {snap.incoming}\n"
+               f"update {BASE_REFS}{parent} {parent}\n").encode())
 
 
 def job_ref(job: str) -> str:
@@ -186,9 +213,9 @@ def job_ref(job: str) -> str:
 
 
 def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], now: float) -> dict[str, int]:
-    """Delete, in every bare repository under `git_root`, the refs of jobs for which `is_active`
-    is false and incoming refs older than `INCOMING_TTL_S`. Returns the count deleted per
-    repository name."""
+    """Delete inactive-job refs, incoming refs older than `INCOMING_TTL_S`, and base refs unused
+    for `BASE_TTL_S` in every bare repository. A base directly under an active job is retained
+    regardless of age. Returns the count of refs deleted per repository name."""
     out: dict[str, int] = {}
     root = Path(git_root)
     if not root.is_dir():
@@ -199,16 +226,44 @@ def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], no
         except GitError:
             continue
         gone: list[str] = []
+        active: list[str] = []
         for ref in refs:
+            if ref.startswith(BASE_REFS):
+                continue
             if ref.startswith(INCOMING):
                 stamp = ref[len(INCOMING):].split("-", 1)[0]
                 if not stamp.isdigit() or now - int(stamp) > INCOMING_TTL_S:
                     gone.append(ref)
-            elif not is_active(ref[len(JOB_REFS):]):
+            elif is_active(ref[len(JOB_REFS):]):
+                active.append(ref)
+            else:
                 gone.append(ref)
+        protected = {
+            git("--git-dir", str(bare), "rev-parse", "--verify", f"{ref}^").decode().strip()
+            for ref in active
+        }
+        expired_bases: list[str] = []
+        for ref in refs:
+            if not ref.startswith(BASE_REFS):
+                continue
+            parent = ref[len(BASE_REFS):]
+            if parent in protected:
+                continue
+            try:
+                last_used = float(_base_used_path(bare, parent).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                last_used = 0.0  # an interrupted legacy/crashed record is not retained forever
+            if now - last_used > BASE_TTL_S:
+                gone.append(ref)
+                expired_bases.append(parent)
         if gone:
             git("--git-dir", str(bare), "update-ref", "--stdin",
                 input="".join(f"delete {r}\n" for r in gone).encode())
+            for parent in expired_bases:
+                try:
+                    _base_used_path(bare, parent).unlink()
+                except OSError:
+                    pass
             out[bare.name] = len(gone)
     return out
 
