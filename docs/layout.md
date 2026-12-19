@@ -10,7 +10,7 @@ A card is a section of the page with a header, a body and a size. Its width is i
 |---|---|---|---|
 | Queue | 520 px | 200 px | jobs, workers, the predictor line |
 | Team (roster) | 340 px | 160 px | the navigator ([below](#team-roster-as-a-navigator)) |
-| Messages | 340 px | 200 px | the full list, filtered |
+| Messages | 340 px | 200 px | the full list |
 | Tasks | 340 px | 160 px | the full list |
 | Alerts | 340 px | 120 px | the full list |
 | PRs | 340 px | 120 px | the watched PRs |
@@ -21,7 +21,7 @@ A card is a section of the page with a header, a body and a size. Its width is i
 - **Natural height.** A card the user has not sized takes its content's height, up to the window's height (a terminal card: 420 px). The minimums in the table are the lower bound of dragging a card's bottom edge, or the content's own height when that is less: a short list is never held open with empty space below it. Once dragged, its height is fixed and saved.
 - **Scrolling inside.** A card whose content is larger than the card scrolls inside, vertically and, for wide content (the queue's job table), horizontally. Its header stays in place.
 - **Scrolling the page.** The page scrolls when the columns' widths together exceed the window, or a column's cards together exceed its height. The scrollbars appear only then.
-- **Full lists.** Messages, Tasks and Alerts show every entry the filters leave; the list scrolls in its card.
+- **Full lists.** Messages, Tasks and Alerts show every entry; the list scrolls in its card.
 
 ## Placement
 
@@ -39,7 +39,7 @@ The user places every card.
 The Team card lists the members and leads to their terminals; it holds no terminal itself.
 
 - **Rows.** One row per member: name, role, CLI and model, last seen, status. Sub-agents fold under their parent.
-- **Managed members.** In a managed team shown (the selected one, or each in the all-teams view, while the page has the token), a member's row also shows its session state (running, exited, no session) and a terminal mark, filled while its terminal card is open. A managed member that is not on the roster (stopped, or never joined) has a row too, after the others.
+- **Managed members.** In a managed team (while the page has the token), a member's row also shows its session state (running, exited, no session) and a terminal mark, filled while its terminal card is open. A managed member that is not on the roster (stopped, or never joined) has a row too, after the others.
 - **Asleep members.** Members whose CLI does not run are dimmed and folded under `▸ N asleep` at the end of the team; whether a team's fold is open is kept per browser. Each keeps its **Start** button.
 - **One list.** The roster is one list, whatever the card's width.
 - **Click.** A click on a managed member's row opens its terminal card, or brings it into view and gives it the keys when it is open. A click on another row does nothing.
@@ -71,7 +71,7 @@ The whole arrangement is one record per browser (`localStorage`, `dasteam-layout
 A record of another form (an older page's) is not used: the browser starts from the default.
 
 - **Default.** For a new browser: two columns sharing the window's width to the pixel, less the vertical scrollbar (whose room the page keeps, scrolling or not), so the page does not scroll sideways unless a card's minimum width needs more (the Queue's 520 px, a terminal's 660 px); the first with Team, Queue and PRs, the second with Messages, Tasks and Alerts, less the cards `[web] layout` does not name. No terminal card is open.
-- **Reset layout**, in the filter row beside the theme button, restores the default arrangement; the open terminal cards stay open, placed as when they open.
+- **Reset layout**, in the page's header beside the theme button, restores the default arrangement; the open terminal cards stay open, placed as when they open.
 
 ## Phone
 

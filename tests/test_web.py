@@ -81,15 +81,6 @@ class TestWeb(unittest.TestCase):
         self.assertTrue(g["trees"][1]["state"]["stacked"])  # its base is not watched
         self.assertFalse(g["trees"][0]["children"][1]["state"]["stacked"])  # drawn under #31
 
-    def test_pr_topics(self) -> None:
-        from dasteam.tui.snapshot import pr_groups
-        def w(n: int, head: str, base: str, agent: str, topic: str) -> dict:
-            return {"repo": "o/r", "number": n, "agent": agent, "topic": topic, "snapshot": {"pr": {
-                "head": "h", "head_ref": head, "base": base, "stacked": base != "main", "draft": False}}}
-        [g] = pr_groups([w(1, "a", "main", "x", "t2"), w(1, "a", "main", "y", "t1"), w(2, "b", "a", "x", "t2")])
-        self.assertEqual([pr["topics"] for pr in g["chains"][0]], [["t1", "t2"], ["t2"]])
-        self.assertEqual([g["trees"][0]["topics"], g["trees"][0]["children"][0]["topics"]], [["t1", "t2"], ["t2"]])
-
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_events_merge_after_a_render_error(self) -> None:
         # The stream's first event is a whole snapshot, later ones only the sections that changed. A
@@ -117,34 +108,9 @@ assert.equal(nodes.err.textContent, "");
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
-    def test_pr_trees_by_team(self) -> None:
-        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
-        script = r"""
-const assert = require("node:assert/strict");
-const page = require("node:fs").readFileSync(process.argv[1], "utf8");
-const ui = {topic: null};
-const tt = eval(page.match(/^function topicTree\(.*?^}/ms)[0] + "\ntopicTree");
-const pr = (number, topics, children = []) => ({number, topics, children});
-const shape = t => t && [t.number, t.children.map(shape)];
-const stack = () => pr(1, ["a"], [pr(2, ["b"], [pr(4, ["a"])]), pr(3, ["b"])]);
-assert.deepEqual(shape(tt(stack())), [1, [[2, [[4, []]]], [3, []]]]);  // all teams: unchanged
-ui.topic = "a";  // 2 stays only as the way to 4; 3 is not a's
-assert.deepEqual(shape(tt(stack())), [1, [[2, [[4, []]]]]]);
-ui.topic = "b";  // 1 stays as the base of b's PRs
-assert.deepEqual(shape(tt(stack())), [1, [[2, []], [3, []]]]);
-ui.topic = "c";
-assert.equal(tt(stack()), null);
-assert.deepEqual(shape(tt(pr(9, []))), null);  // watched by no team
-// A snapshot without teams (a server older than the page): the filter keeps every PR.
-const old = () => pr(1, undefined, [pr(2, undefined), pr(3, undefined)]);
-assert.deepEqual(shape(tt(old())), [1, [[2, []], [3, []]]]);
-"""
-        subprocess.run(["node", "-e", script, str(page)], check=True)
-
-    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_roster_folds_sub_agents(self) -> None:
         # A member's sub-agents are folded unless this browser opened them; folded, the member's toggle
-        # shows how many it hides (every depth, as filtered). The choice is kept in local storage, read
+        # shows how many it hides (every depth). The choice is kept in local storage, read
         # on load, and survives the rebuilds of later snapshots.
         page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
         script = r"""
@@ -171,14 +137,14 @@ const store = new Map();
 const localStorage = { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)) };
 const card = {}, isTouch = false, memo = {};
 let ui, snap = null;
-const fresh = () => { ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set(),
+const fresh = () => { ui = { openJobs: new Set(), openMsgs: new Set(), fullVersion: 0, openKids: new Set(),
                               openAsleep: new Set() }; };
 const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
-eval([fn("el"), fn("matches"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
+eval([fn("el"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
       fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("shellsRow"),
-      page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
+      page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
       "globalThis.renderRoster = renderRoster; globalThis.section = section; globalThis.rosterView = rosterView;"].join("\n"));
 const load = page.match(/^try \{ ui\.openKids = .*$/m)[0];
@@ -223,10 +189,6 @@ assert.deepEqual(names(), ["Hector", "Hector.a", "Hector.b", "Priam", "Zed"]);
 toggle("Hector").on.click(click);
 assert.deepEqual(names(), ["Hector", "Priam", "Zed"]);
 assert.deepEqual(JSON.parse(store.get("dasteam-roster-open")), []);
-// The count is of the sub-agents the filter shows: "lead" leaves Hector, Hector.b and Hector.b.c.
-ui.query = "lead"; render();
-assert.deepEqual(names(), ["Hector"]);
-assert.deepEqual(state("Hector"), ["▸ 2 sub-agents", "false", "2 sub-agents"]);
 // A new page load reads the stored choice: Priam open at once.
 store.set("dasteam-roster-open", JSON.stringify(["priam"]));
 fresh(); delete memo.roster; eval(load); show(roster());
@@ -474,9 +436,9 @@ assert.equal(byId.modelbody.children.length, 0);
     def test_ui_settings(self) -> None:
         from dasteam.tui.web import DEFAULT_UI, ui_settings
         self.assertEqual(ui_settings({}), (DEFAULT_UI, []))
-        ui, errors = ui_settings({"team": "Perf", "pr_links": {"verex": "graphite"}, "theme": "dark",
+        ui, errors = ui_settings({"pr_links": {"verex": "graphite"}, "theme": "dark",
                                   "layout": {"top": ["queue", "bogus"], "right": ["team", "queue"], "middle": []}})
-        self.assertEqual((ui["team"], ui["pr_links"], ui["theme"]), ("perf", {"verex": "graphite"}, "dark"))
+        self.assertEqual((ui["pr_links"], ui["theme"]), ({"verex": "graphite"}, "dark"))
         self.assertEqual(ui["layout"], {"top": ["queue"], "right": ["team"]})  # unknown and repeated sections dropped
         self.assertEqual(len(errors), 2)  # the unknown section and area
         ui, errors = ui_settings({"pr_links": "gitlab", "interval": "x"})
@@ -539,8 +501,8 @@ const document = {
   createElement: () => ({ style: {}, remove() {} }),
   body: { append() {} },
 };
-const ui = { topic: null }, memo = {};
-let applied = "", ownTheme = "dark", ownPalette = "nord", ownTopic = true;
+const memo = {};
+let applied = "", ownTheme = "dark", ownPalette = "nord";
 let activePopup = null, layoutHas = new Set();
 const setPalette = () => {}, setPopup = () => {}, setText = () => {};
 // A light-dark() or color-mix() custom property remains text until it is used as an element's color.
@@ -610,7 +572,8 @@ assert.equal(cssColor("--term"), "#d0d8e2");
     def test_page_snapshot_message_and_events(self) -> None:
         status, page = self.get("/")
         self.assertEqual(status, 200)
-        self.assertIn(b"<title>dasteam top</title>", page)
+        self.assertIn(b"<title>dasteam</title>", page)
+        self.assertIn(b"<h1>dasteam</h1>", page)
         self.assertLess(page.index(b'id="disk"'), page.index(b'id="swap"'))
         self.dash.next_payload(0, 5.0)  # the first snapshot is in
         status, body = self.get("/api/snapshot")

@@ -11,7 +11,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<title>dasteam top</title>
+<title>dasteam</title>
 <style>
 /* Each variable carries its day and night values once. light-dark() follows the system's color scheme
    until the existing theme button forces light or dark; no night palette is repeated for data-theme. */
@@ -96,13 +96,8 @@ svg.spark { display: block; }
 .pressure.elevated { background: color-mix(in srgb, var(--yellow) 20%, transparent); color: var(--yellow); }
 .pressure.critical { background: color-mix(in srgb, var(--red) 20%, transparent); color: var(--red); }
 
-.filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 10px 16px 0; }
-.chip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
-  padding: 2px 10px; font: inherit; font-size: 12px; cursor: pointer; }
-.chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-input.search { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
-  padding: 4px 8px; font: inherit; min-width: 180px; }
-.spacer { flex: 1; }
+/* The page's own controls, at the header's end: the clock, the palette, the theme and Reset layout. */
+.hsettings { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 button.theme, select.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
   padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 
@@ -309,8 +304,6 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 .qbtn { border: 1px solid var(--red); background: var(--panel); color: var(--red); border-radius: 6px;
   padding: 3px 9px; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .qbtn[hidden] { display: none; }
-/* Mail and Questions: one set of elements, laid out by whichever row holds them (placePageActions). */
-.pageactions { display: contents; }
 .qbtn .badge { background: var(--red); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 11px; font-weight: 650; }
 #sec-questions { margin: 12px 16px 0; border-color: var(--red); }
 #sec-questions[hidden] { display: none; }
@@ -342,7 +335,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 #qmodal .qmhead { display: flex; align-items: center; padding: 10px 12px 4px; }
 #qmodal .qmhead h2 { margin: 0; font-size: 14px; }
 #qmodal .qmhead .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
-.filterbtn, .queuebtn, .mobbar, .fhead, .sheet-close, #backdrop { display: none; }
+.queuebtn, .mobbar, .sheet-close, #backdrop { display: none; }
 .modelchip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
   padding: 2px 10px; font: inherit; font-family: var(--mono); font-size: 12px; cursor: pointer; white-space: nowrap; }
 .modelchip[hidden] { display: none; }
@@ -403,7 +396,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 #modelcard table.mexact { border-collapse: collapse; font-size: 11.5px; font-family: var(--mono); }
 #modelcard table.mexact th, #modelcard table.mexact td { padding: 1px 8px 1px 0; text-align: right; white-space: nowrap; }
 #modelcard table.mexact th:first-child, #modelcard table.mexact td:first-child { text-align: left; }
-.filterbtn .fbadge:empty, .mobpill .pilln:empty { display: none; }
+.mobpill .pilln:empty { display: none; }
 #mail { position: fixed; z-index: 4; top: 64px; right: 16px; width: min(820px, calc(100vw - 32px)); height: calc(100vh - 80px);
   display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 10px 32px rgb(0 0 0 / .22); }
@@ -458,18 +451,13 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup]:not([data-popup=""]) { overflow: hidden; }
   #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .45); }
 
-  /* Header: brand + Filter/Mail buttons, then CPU + Queue popup button, then Memory + Swap. */
+  /* Header: brand + Mail button, then CPU + Queue popup button, then Memory + Swap, then the page's own controls. */
   header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
     gap: 10px 12px; align-items: center; }
   header h1 { order: 1; font-size: 19px; }
   .live { order: 2; font-size: 13px; gap: 5px; }
   .dot { width: 9px; height: 9px; }
   .hactions { order: 3; gap: 8px; }
-  .filterbtn { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 6px 12px;
-    border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px;
-    font: inherit; font-size: 15px; font-weight: 550; cursor: pointer; }
-  .filterbtn.on { border-color: var(--accent); color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); }
-  .filterbtn .fbadge { background: var(--accent); color: #fff; border-radius: 9px; padding: 0 6px; font-size: 12px; font-weight: 650; max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mailbtn, .qbtn { min-height: 40px; padding: 6px 12px; border-radius: 8px; font-size: 15px; font-weight: 550; }
   .mailbtn .badge, .qbtn .badge { font-size: 12px; padding: 1px 7px; }
 
@@ -517,27 +505,11 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .pressure { font-size: 12.5px; padding: 2px 8px; }
   svg.spark { display: none; }
 
-  /* Filter popup (reuses `.filters` cleanly on mobile). */
-  .filters { display: none; }
-  body[data-popup="filter"] .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 8px;
-    position: fixed; z-index: 4; left: 10px; right: 10px; top: calc(12px + env(safe-area-inset-top, 0px));
-    max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px)); overflow-y: auto;
-    background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px;
-    box-shadow: 0 12px 36px rgb(0 0 0 / .28); }
-  .fhead { display: flex; flex: 1 1 100%; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
-  .fhead .ftitle { font-size: 15px; font-weight: 650; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
-  .fhead .fclear { margin-left: auto; border: 1px solid var(--line); background: var(--chip); color: var(--text);
-    border-radius: 8px; padding: 5px 12px; font: inherit; font-size: 14px; cursor: pointer; }
-  .fhead .fclear[hidden] { display: none; }
-  .fhead .sheet-close { margin-left: 4px; }
-  .fhead .fclear[hidden] + .sheet-close { margin-left: auto; }
+  .hsettings { order: 9; flex: 1 1 100%; gap: 10px 8px; }
+  .hsettings #clock { font-size: 13.5px; margin-right: auto; }
   .sheet-close { display: inline-flex; align-items: center; justify-content: center; margin-left: auto;
     min-width: 36px; min-height: 36px; border: 0; background: none; color: var(--muted);
     font-size: 24px; line-height: 1; cursor: pointer; padding: 0 6px; border-radius: 8px; }
-  .chip { min-height: 38px; padding: 6px 14px; border-radius: 19px; font-size: 15px; }
-  input.search { flex: 1 1 100%; font-size: 16px; min-width: 0; padding: 10px 12px; border-radius: 8px; }
-  .filters .spacer { display: none; }
-  .filters #clock { font-size: 13.5px; margin-right: auto; }
   button.theme, select.theme { min-height: 38px; padding: 6px 14px; font-size: 14.5px; border-radius: 8px; }
 
   /* Quick-tap bar for Alerts / PRs / Tasks / Messages popups. */
@@ -785,6 +757,8 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 /* A managed team's plain shells, after its members: an entry per shell and + Terminal. */
 .tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 2px 18px; }
 .tshells .tshellbtn { margin-left: 0; }
+.team .thost { margin-left: 8px; font-weight: 500; text-transform: none; letter-spacing: 0; }
+.team .thost:empty { display: none; }
 .tshells .tshellbtn.bad { border-color: var(--red); color: var(--red); }
 .tshellent { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
 .tshellent:hover { border-color: var(--accent); }
@@ -837,7 +811,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 </head>
 <body>
 <header>
-  <h1>dasteam top</h1>
+  <h1>dasteam</h1>
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
   <div class="metric metric-cpu"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
@@ -846,8 +820,17 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
-    <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter team or search">Filter <span class="fbadge" id="filterbadge"></span></button>
     <button type="button" class="colbtn" id="addcol" title="add an empty column at the right">+ Column</button>
+    <button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
+    <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button>
+  </div>
+  <div class="hsettings">
+    <span class="muted" id="clock"></span>
+    <select class="theme" id="palette" title="colour palette" aria-label="colour palette">
+      <option value="default">default palette</option><option value="solarized">solarized palette</option>
+      <option value="nord">nord palette</option><option value="contrast">contrast palette</option></select>
+    <button class="theme" id="theme" title="light / dark / system">theme</button>
+    <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button>
   </div>
 </header>
 <div id="backdrop"></div>
@@ -865,18 +848,6 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <form id="mailform"><textarea id="maildraft" placeholder="Message (⌘/Ctrl+Enter sends)"></textarea><button type="button" id="mailmic" class="mic" hidden title="Dictate message" aria-label="Dictate message" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button type="submit" id="mailsend">Send</button></form>
   <div id="mailnote"></div>
 </aside>
-<div class="filters" id="filters">
-  <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="fclear" id="filterclear" hidden>clear</button><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
-  <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
-  <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
-  <span id="chips" style="display:contents"></span>
-  <input class="search" id="search" type="search" placeholder="filter…">
-  <span class="spacer"></span><span class="muted" id="clock"></span>
-  <select class="theme" id="palette" title="colour palette" aria-label="colour palette">
-    <option value="default">default palette</option><option value="solarized">solarized palette</option>
-    <option value="nord">nord palette</option><option value="contrast">contrast palette</option></select>
-  <button class="theme" id="theme" title="light / dark / system">theme</button>
-  <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button></div>
 <div class="err" id="err"></div>
 <!-- The cards in the user's columns (docs/layout.md): `applyLayout` builds the columns and places
      the cards; a card not shown waits in #area-hidden. -->
@@ -886,7 +857,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <main></main>
 </div>
 <div id="area-hidden" hidden>
-<section id="sec-team"><h2>Team <span class="count" id="rcount"></span><span class="extra muted" id="termhost"></span><button type="button" class="taddbtn" id="termaddbtn" hidden data-open-popup="addmember" title="add a member to this team">+ Add member</button></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-team"><h2>Team <span class="count" id="rcount"></span></h2><div class="cbody"><div id="roster"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-prs"><h2>Pull requests <span class="count" id="prcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="prs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tasks"><h2>Tasks <span class="count" id="tcount"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="tasks"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-queue"><h2>Queue <span class="count" id="qcount"></span><span class="extra muted" id="qextra"></span><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div class="modelrow" id="modelrow" hidden><button type="button" class="modelchip" id="modelchipq" data-open-popup="model"></button></div><div class="workersbar" id="qworkers" hidden></div><div class="body" id="jobs"></div></div><div class="hgrip" title="drag to size the card"></div></section>
@@ -907,24 +878,23 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <script>
 "use strict";
 const HIST = 180;
-const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
+const ui = { openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
   modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
-  const sig = JSON.stringify([data, ui.topic, ui.query, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion, narrowLayout()]);
+  const sig = JSON.stringify([data, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion, narrowLayout()]);
   if (memo[name] === sig) return;
   memo[name] = sig; fn();
 }
 const hist = { cpu: [], swap: [] };
 let snap = null;
 
-// A browser's own choices of theme, palette and team win over [web] theme, palette and team.
+// A browser's own choices of theme and palette win over [web] theme and palette.
 const PALETTE_NAMES = ["default", "solarized", "nord", "contrast"];
-let ownTheme = null, ownTopic = false, ownPalette = null;
+let ownTheme = null, ownPalette = null;
 try { ownTheme = localStorage.getItem("dasteam-theme"); if (ownTheme) document.documentElement.dataset.theme = ownTheme; } catch (e) {}
 try { ownPalette = localStorage.getItem("dasteam-palette"); if (PALETTE_NAMES.includes(ownPalette)) setPalette(ownPalette); else ownPalette = null; } catch (e) {}
-try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
 // The roster members whose sub-agents this browser opened (by agent_key); the others are folded.
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
 // The managed teams whose asleep members this browser shows (by topic); the others' are folded.
@@ -938,7 +908,6 @@ function applySettings(cfg) {
   if (!cfg) return;
   const key = JSON.stringify(cfg);
   if (key === applied) return;
-  const first = !applied;
   applied = key;
   const rootStyle = document.documentElement.style;
   rootStyle.setProperty("--terminal-night", `${cfg.terminal_night ?? 40}%`);
@@ -947,7 +916,6 @@ function applySettings(cfg) {
   rootStyle.setProperty("--terminal-day-tint", cfg.terminal_day_tint ?? "#fff3e0");
   if (!ownTheme) { if (cfg.theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = cfg.theme; }
   if (!ownPalette) setPalette(cfg.palette || "default");
-  if (first && !ownTopic && cfg.team) ui.topic = cfg.team;
   const lists = cfg.layout || {};
   const placed = new Set([...(lists.top || []), ...(lists.left || []), ...(lists.right || [])]);
   layoutHas = placed;  // the cards follow in render (`layoutUpdate`)
@@ -956,7 +924,7 @@ function applySettings(cfg) {
   document.getElementById("tasksbtn").hidden = !placed.has("tasks");
   document.getElementById("msgsbtn").hidden = !placed.has("messages");
   if (!placed.has("alerts")) document.getElementById("alertsbtn").hidden = true;
-  if (activePopup && activePopup !== "filter" && !placed.has(activePopup)) setPopup(null);
+  if (activePopup && !placed.has(activePopup)) setPopup(null);
   speechLang = cfg.speech_lang || null;
   setText("err", (cfg.errors || []).join(" · "));
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
@@ -1167,13 +1135,6 @@ const gib = g => (g == null ? "–" : g.toFixed(g < 10 ? 1 : 0) + "G");
 // CPU in cores with one decimal ("8.6c"); a job's measured CPU by host ("allegro 8.6c · moderato 3.6c").
 const cores = c => (c == null ? "–" : c.toFixed(1) + "c");
 const cpuSplit = j => Object.entries(j.cpu_by_host || {}).map(([h, c]) => `${h} ${cores(c)}`).join(" · ");
-function matches(...texts) {
-  if (!ui.query) return true;
-  const q = ui.query.toLowerCase();
-  return texts.some(t => t && String(t).toLowerCase().includes(q));
-}
-const inTopic = topic => !ui.topic || topic === ui.topic;
-const rosterInTopic = r => !ui.topic || (r.topics || []).includes(ui.topic);
 function replace(id, ...nodes) { document.getElementById(id).replaceChildren(...nodes.flat().filter(n => n != null)); }
 function setText(id, t) { document.getElementById(id).textContent = t; }
 
@@ -1436,27 +1397,14 @@ function renderHeader(s) {
   spark("swapspark", hist.swap, 16, cssColor("--red"));
 }
 
-function renderFilters(s) {
-  const topics = new Set();
-  for (const r of s.roster) for (const t of r.topics || []) topics.add(t);
-  for (const m of s.messages) topics.add(m.topic);
-  const chips = [el("button", { class: "chip" + (ui.topic ? "" : " on"), text: "all teams", onclick: () => setTopic(null) })];
-  for (const t of [...topics].sort()) chips.push(el("button", { class: "chip" + (ui.topic === t ? " on" : ""), text: t, onclick: () => setTopic(t) }));
-  replace("chips", chips);
-  setText("clock", s.clock + (s.timezone ? " " + s.timezone : ""));
-  const active = Boolean(ui.topic || ui.query);
-  document.getElementById("filterbtn").classList.toggle("on", active || activePopup === "filter");
-  setText("filterbadge", ui.topic ? ui.topic : (ui.query ? "1" : ""));
-  document.getElementById("filterclear").hidden = !active;
-}
-let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
+let activePopup = null;  // "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
 function setPopup(kind) {
   activePopup = kind;
   document.body.dataset.popup = kind || "";
   document.getElementById("backdrop").classList.toggle("on", Boolean(kind));
   for (const b of document.querySelectorAll("[data-open-popup]")) {
     const k = b.dataset.openPopup;
-    b.classList.toggle("on", k === "filter" ? (Boolean(ui.topic || ui.query) || kind === "filter") : kind === k);
+    b.classList.toggle("on", kind === k);
   }
   if (kind && mail.open) setMailOpen(false);
   if (snap) render();  // the Model card draws only while open
@@ -1471,11 +1419,7 @@ document.getElementById("fileclose").addEventListener("click", () => setFileOpen
 for (const b of document.querySelectorAll(".sheet-close")) {
   b.addEventListener("click", () => setPopup(null));
 }
-document.getElementById("filterclear").addEventListener("click", () => {
-  ui.query = ""; document.getElementById("search").value = ""; setTopic(null);
-});
 document.getElementById("backdrop").addEventListener("click", () => setPopup(null));
-document.getElementById("search").addEventListener("input", e => { ui.query = e.target.value.trim(); render(); });
 document.getElementById("theme").addEventListener("click", () => cycleTheme());
 function setPalette(name) {
   document.documentElement.dataset.palette = name;
@@ -1487,7 +1431,6 @@ document.getElementById("palette").addEventListener("change", e => {
   setPalette(ownPalette);
   try { localStorage.setItem("dasteam-palette", ownPalette); } catch (e) {}
 });
-function setTopic(t) { ui.topic = t; ownTopic = true; try { localStorage.setItem("dasteam-topic", t || ""); } catch (e) {} render(); }
 function cycleTheme() {
   const d = document.documentElement, next = { "": "light", light: "dark", dark: "" }[d.dataset.theme || ""];
   if (next) d.dataset.theme = next; else delete d.dataset.theme;
@@ -1635,8 +1578,7 @@ function sparkNode(values, slots, top, color) {
 }
 
 function renderJobs(s) {
-  const jobs = s.jobs.filter(j => inTopic(j.team) && matches(j.who, j.label, j.id, j.team, ...Object.keys(j.workers || {}).map(w => "@" + w),
-    ...(j.local_running && j.local_name ? ["@" + j.local_name] : [])));
+  const jobs = s.jobs;
   replace("qcount", `${jobs.length} job${jobs.length === 1 ? "" : "s"} · `,
     el("span", { class: "green", title: "shards running", text: `▶${s.queue.running} running` }), " · ",
     el("span", { class: "yellow", title: "shards ready, waiting for room", text: `◷${s.queue.ready} waiting` }));
@@ -1924,20 +1866,11 @@ function prTree(t) {
     ? el("div", { class: "hkids" }, t.children.map(c => el("div", { class: "hrow" }, prTree(c)))) : null;
   return el("div", { class: "hnode" }, prBadge(t), kids);
 }
-// The tree restricted to the selected team: a PR watched by the team, and the PRs below it that
-// lead to one (a stack keeps its shape); null when there is none. A PR without `topics` comes from
-// a snapshot that does not name the teams watching it, so the filter does not apply to it.
-function topicTree(t) {
-  if (!ui.topic || !t.topics) return t;
-  const kids = t.children.map(topicTree).filter(Boolean);
-  return (t.topics || []).includes(ui.topic) || kids.length ? { ...t, children: kids } : null;
-}
-function treeMatches(t) { return matches(t.title, "#" + t.number, ...t.agents) || t.children.some(treeMatches); }
 function treeSize(t) { return 1 + t.children.reduce((a, c) => a + treeSize(c), 0); }
 function renderPRs(s) {
   let n = 0;
   const repos = s.prs.map(g => {
-    const trees = (g.trees || []).map(topicTree).filter(t => t && treeMatches(t));
+    const trees = g.trees || [];
     n += trees.reduce((a, t) => a + treeSize(t), 0);
     if (!trees.length) return null;
     return el("div", { class: "repo" }, el("span", { class: "name", text: g.label }),
@@ -2006,7 +1939,7 @@ const rosterView = { tree: null, teams: new Map(), items: new Map() };
 // re-render keeps each team's node and each member's top-level item, and moves only those whose place
 // changed, so nothing flickers.
 function renderRoster(s) {
-  const rs = s.roster.filter(r => rosterInTopic(r) && matches(r.agent, r.status, r.role, ...(r.topics || [])));
+  const rs = [...s.roster];
   const cardOf = new Map();  // a root entry's terminal card
   for (const r of rs) if (!r.parent) {
     const c = (r.topics || []).map(t => term.cards.get(termId(t, r.agent_key))).find(Boolean);
@@ -2016,7 +1949,7 @@ function renderRoster(s) {
   for (const t of term.teams)
     for (const m of t.members) {
       const c = term.cards.get(termId(t.topic, m.name.toLowerCase()));
-      if (listed.has(c) || !matches(m.name, m.role)) continue;
+      if (listed.has(c)) continue;
       const r = { agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name, t.topic), cli: m.cli,
                   model: m.model, topics: [t.topic] };
       rs.push(r); cardOf.set(r, c);
@@ -2039,9 +1972,8 @@ function renderRoster(s) {
   }
   for (const t of term.teams) if (!teams.has(t.topic)) teams.set(t.topic, []);  // its + Terminal, with no member shown
   // A member with sub-agents is folded unless this browser opened it (ui.openKids). Folded, its toggle
-  // shows how many sub-agents it hides: those the roster shows under the current team and search
-  // filter, at every depth (a sub-agent's own sub-agents count in its parent's total). Opened, each
-  // sub-agent with sub-agents of its own has its own toggle.
+  // shows how many sub-agents it hides, at every depth (a sub-agent's own sub-agents count in its
+  // parent's total). Opened, each sub-agent with sub-agents of its own has its own toggle.
   const size = n => n.size ??= n.kids.reduce((a, k) => a + 1 + size(k), 0);  // once per node
   const toggles = new Map();
   const card = n => cardOf.get(n.r) || null;
@@ -2077,9 +2009,11 @@ function renderRoster(s) {
   };
   setChildren(tree, [...teams].map(([t, list]) => {
     const tn = kept(rosterView.teams, t, () => {
-      const label = el("div", { class: "team", text: t || "(no team)" });
-      return { node: el("div", { class: "teamnode" }, label), label, list: el("ul", { class: "kids" }) };
+      const host = el("span", { class: "thost muted" }), label = el("div", { class: "team", text: t || "(no team)" }, host);
+      return { node: el("div", { class: "teamnode" }, label), label, host, list: el("ul", { class: "kids" }) };
     });
+    const managed = term.teams.find(x => x.topic === t);  // a managed team's host beside its name
+    tn.host.textContent = managed ? `on ${managed.host}${managed.online ? "" : " (offline)"}` : "";
     const awake = list.filter(n => !(card(n) && card(n).asleep)), sleepers = list.filter(n => card(n) && card(n).asleep);
     let fold = [];
     if (sleepers.length) {
@@ -2101,19 +2035,22 @@ function renderRoster(s) {
   setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
 }
-// A managed team's plain shells, apart from its members (they are none): an entry per shell, whose
-// click brings its card into view, and + Terminal, which opens a new one (shellOpen). Null for a team
-// that is not managed here. Kept per team (`tn.shells`), its children set in place.
+// A managed team's own row, after its members: its plain shells, apart from its members (they are
+// none), an entry per shell, whose click brings its card into view, + Terminal, which opens
+// a new one (shellOpen), and + Member, which opens the Add member form of the team (addOpen). Null
+// for a team that is not managed here. Kept per team (`tn.shells`), its children set in place.
 function shellsRow(topic, tn) {
   const t = term.teams.find(x => x.topic === topic);
   if (!t) return null;
   tn.shells ||= { node: el("div", { class: "tshells" }),
                   open: el("button", { type: "button", class: "taddbtn tshellbtn", text: "+ Terminal", title: SHELL_OPEN_TITLE,
-                                       onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } }) };
+                                       onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } }),
+                  add: el("button", { type: "button", class: "taddbtn tshellbtn", text: "+ Member", title: "add a member to this team",
+                                      onclick: ev => { ev.stopPropagation(); addOpen(tn.shells.team); } }) };
   tn.shells.team = t;
   const entries = (t.shells || []).map(sh => term.cards.get(termId(t.topic, "_" + sh.name))).filter(Boolean)
     .map(c => el("span", { class: "tshellent", title: "show the shell", text: c.name, onclick: () => termShow(c) }));
-  setChildren(tn.shells.node, [...entries, tn.shells.open]);
+  setChildren(tn.shells.node, [...entries, tn.shells.open, tn.shells.add]);
   return tn.shells.node;
 }
 // Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
@@ -2160,7 +2097,7 @@ function renderAlerts(s) {
     const active = new Set(s.alerts.map(a => a.id));
     for (const id of alertClears.keys()) if (!active.has(id)) alertClears.delete(id);
   }
-  const as = s.alerts.filter(a => (!a.topic || inTopic(a.topic)) && matches(a.kind, a.detail, a.agent));
+  const as = s.alerts;
   setText("acount", as.length ? String(as.length) : "");
   setText("alertsbtn-n", as.length ? String(as.length) : "");
   document.getElementById("alertsbtn").hidden = !as.length || !layoutHas.has("alerts");
@@ -2171,7 +2108,7 @@ function renderAlerts(s) {
   for (const a of as) { const t = a.topic || ""; if (!teams.has(t)) teams.set(t, []); teams.get(t).push(a); }
   const order = [...teams.keys()].sort((x, y) => (x === "" ? -1 : y === "" ? 1 : x.localeCompare(y)));
   replace("alerts", el("div", { class: "tasklist" }, order.map(team => el("div", { class: "teamnode" },
-    ui.topic && team ? null : el("div", { class: "team", text: team || "machine" }),
+    el("div", { class: "team", text: team || "machine" }),
     teams.get(team).map(a => {
       const action = alertClears.get(a.id);
       return el("div", { class: "task" },
@@ -2195,8 +2132,7 @@ const TASK_ORDER = ["in_progress", "blocked", "acked", "assigned", "backlog"];
 const PRIO_RANK = { high: 0, medium: 1, low: 2 };
 function renderTasks(s) {
   const rank = st => { const i = TASK_ORDER.indexOf(st); return i < 0 ? TASK_ORDER.length : i; };
-  const ts = (s.tasks || []).filter(t => inTopic(t.topic) && matches(t.title, t.owner_disp, t.summary, t.state, t.pr))
-    .sort((a, b) => rank(a.state) - rank(b.state) || (PRIO_RANK[a.priority] ?? 1) - (PRIO_RANK[b.priority] ?? 1) || a.id - b.id);
+  const ts = [...(s.tasks || [])].sort((a, b) => rank(a.state) - rank(b.state) || (PRIO_RANK[a.priority] ?? 1) - (PRIO_RANK[b.priority] ?? 1) || a.id - b.id);
   setText("tcount", ts.length ? String(ts.length) : "");
   setText("tasksbtn-n", ts.length ? String(ts.length) : "");
   if (!ts.length) return replace("tasks", el("div", { class: "empty", text: "no open tasks" }));
@@ -2204,7 +2140,7 @@ function renderTasks(s) {
   const teams = new Map();
   for (const t of ts) { if (!teams.has(t.topic)) teams.set(t.topic, []); teams.get(t.topic).push(t); }
   replace("tasks", el("div", { class: "tasklist" }, [...teams].map(([team, list]) => el("div", { class: "teamnode" },
-    ui.topic ? null : el("div", { class: "team", text: team }),
+    el("div", { class: "team", text: team }),
     list.map(t => el("div", { class: "task" },
       el("div", { class: "line" },
         el("span", { class: "num faint", text: "#" + t.id, card: ["task:" + t.id, () => taskCard(t)] }),
@@ -2319,9 +2255,9 @@ async function loadFull(id) {
   ui.fullVersion++;
   render();
 }
-// The messages the filters leave, all of them: the list scrolls in its card.
+// The messages, all of them: the list scrolls in its card.
 function renderMessages(s) {
-  const ms = s.messages.filter(m => inTopic(m.topic) && matches(m.subject, m.body, m.sender_disp, ...(m.to || []))).reverse();
+  const ms = [...s.messages].reverse();
   setText("mcount", String(ms.length));
   setText("msgsbtn-n", ms.length ? String(ms.length) : "");
   if (!ms.length) return replace("messages", el("div", { class: "empty", text: "no messages" }));
@@ -2344,7 +2280,7 @@ function renderMessages(s) {
         el("span", { class: "who", text: m.sender_disp + (m.origin_topic ? "@" + m.origin_topic : "") }),
         el("span", { class: "muted", text: "→ " + to + (m.cc && m.cc.length ? "  cc " + m.cc.join(", ") : "") }),
         el("span", { class: "kind " + m.kind, text: m.kind }),
-        ui.topic ? null : el("span", { class: "topic", text: m.topic }),
+        el("span", { class: "topic", text: m.topic }),
         el("span", { class: "faint num", style: "margin-left:auto", text: "#" + m.id })),
       el("div", { class: "subj", text: m.subject }), body);
   }));
@@ -2405,7 +2341,7 @@ function renderMail(s) {
   box.style.top = window.innerWidth <= 760 ? "" : (document.querySelector("header").getBoundingClientRect().bottom + 8) + "px";
   setText("mailas", s.mail.as);
   const teams = mailTeams(s);
-  if (!teams.includes(mail.team)) mail.team = teams.includes(ui.topic) ? ui.topic : (s.mail.messages.at(-1) || {}).topic || teams[0] || null;
+  if (!teams.includes(mail.team)) mail.team = (s.mail.messages.at(-1) || {}).topic || teams[0] || null;
   replace("mailteam", teams.map(t => el("option", { value: t, text: t, selected: t === mail.team })));
   const members = s.roster.filter(r => (r.topics || []).includes(mail.team) || (r.parent && s.roster.some(p => p.agent_key === r.parent && (p.topics || []).includes(mail.team))))
     .map(r => r.agent).filter(a => a.toLowerCase() !== s.mail.as.toLowerCase());
@@ -2517,16 +2453,6 @@ async function sendMail() {
   } catch (e) { note.className = "bad"; note.textContent = String(e.message || e); }
   mail.sending = false; document.getElementById("mailsend").disabled = false;
 }
-// Mail and Questions (`#pageactions`, one set of elements and ids): on a phone (the narrow layout,
-// whose stylesheet hides the second line: it is the Filter sheet there) in the header's actions
-// after Filter; on wider screens on the second line, before the team selector.
-function placePageActions(narrow) {
-  const box = document.getElementById("pageactions");
-  if (narrow) document.querySelector("header .hactions").append(box);
-  else document.getElementById("chips").before(box);
-}
-placePageActions(narrowLayout());
-if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", () => placePageActions(narrowLayout()));
 document.getElementById("mailbtn").addEventListener("click", () => setMailOpen(!mail.open));
 document.getElementById("mailclose").addEventListener("click", () => setMailOpen(false));
 document.getElementById("mailreplyx").addEventListener("click", () => setReply(null));
@@ -2545,8 +2471,8 @@ document.addEventListener("keydown", e => {
   }
 });
 
-// Questions for you (`msg ask-owner`): open questions asked of `[web] as`, in any team (the team
-// filter does not hide them), each with its exchange. An option answers and closes a question
+// Questions for you (`msg ask-owner`): open questions asked of `[web] as`, in any team, each with
+// its exchange. An option answers and closes a question
 // (with the text, if any); text alone is a follow-up to the asker, and the question then waits on
 // the agent until it replies. The badge counts those waiting on you; the popup opens on load while
 // any waits on you, and when one does in a form this browser has not shown (new, or replied to).
@@ -2675,7 +2601,7 @@ document.getElementById("qmodal").addEventListener("click", e => { if (e.target.
 // attaches a terminal through this server (`term/<team>/<NAME>`), which relays to the bridge on the
 // team's host; closing detaches. Cards persist across snapshots (an open terminal must survive a
 // refresh); only their texts change. `teams` are the managed teams shown, `cards` their members'
-// cards by id (`termId`: team and member), `add` the Add member form of the selected team.
+// cards by id (`termId`: team and member), `add` the Add member form of the team last opened (addOpen).
 const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null };
 function loadScript(src) {
   return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
@@ -3614,8 +3540,8 @@ document.addEventListener("keydown", ev => {
   ev.preventDefault(); ev.stopPropagation();
   termCopy(c.xt.getSelection(), window.isSecureContext ? navigator.clipboard : null, termCopyField);
 }, true);
-// A member's terminal card (docs/layout.md): its header has the member's name, its team in the
-// all-teams view (termSync), the session state, its last activity, Files, the lifecycle buttons and
+// A member's terminal card (docs/layout.md): its header has the member's name, its team
+// (termSync), the session state, its last activity, Files, the lifecycle buttons and
 // the x that closes it; the terminal fills its body. Its roster entry (managedEntry) has the session
 // state too, and Start while it is asleep.
 function termCard(topic, name) {
@@ -3647,8 +3573,8 @@ function termCard(topic, name) {
   return c;
 }
 // A plain shell's card (docs/managed.md, "Plain shells"): a login shell in its own session of the team's
-// server, `_shell-<N>`, shown as `shell-<N>`; no member. Its header has its name, its team in the
-// all-teams view, Mic and the x, which ends the shell (shellClose); the terminal fills its body as in a
+// server, `_shell-<N>`, shown as `shell-<N>`; no member. Its header has its name, its team,
+// Mic and the x, which ends the shell (shellClose); the terminal fills its body as in a
 // member's card, with copy, paste and the Mic alike, but no Files and no file links (a member's
 // directory is what the file card reads). It is open while its shell runs, in every browser.
 function shellCard(topic, sh) {
@@ -3967,26 +3893,33 @@ async function submitAdd(a) {
   } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
   a.button.disabled = false;
 }
-// The managed teams shown (`term.teams`), when the page has the token: those the team filter shows,
-// every managed team in the all-teams view. This keeps one terminal card per member of each, by its
-// id (`termId`: team and lower-cased name; two teams may have members of the same name), with its
-// session state and last activity current, and its team in the header in the all-teams view; and
-// attaches those this browser has open (`dasteam-layout`, by team and member), so they reopen after a
-// reload or when their team is shown again. A team no longer shown detaches its cards; those of the
-// teams still shown stay. A member removed from its team takes its card, and what this browser saved
-// of it, with it. Add member and the host label need one team: the selected team, when it is managed;
-// in the all-teams view there is none.
+// Add member is a popup, opened by a managed team's + Member: its form is the team's, built when it
+// opens for another team than the last (`term.add`), and kept current by termSync while its team is
+// managed here.
+function addOpen(team) {
+  if (!term.add || term.add.team.topic !== team.topic) {
+    term.add = addCard(team);
+    document.getElementById("addbody").replaceChildren(term.add.box);
+    setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
+  }
+  setPopup("addmember");
+}
+// The managed teams (`term.teams`), when the page has the token: every managed team. This keeps one
+// terminal card per member of each, by its id (`termId`: team and lower-cased name; two teams may
+// have members of the same name), with its session state, last activity and team in the header
+// current; and attaches those this browser has open (`dasteam-layout`, by team and member), so they
+// reopen after a reload or when their team is managed here again. A team no longer managed here
+// detaches its cards; those of the others stay. A member removed from its team takes its card, and
+// what this browser saved of it, with it. The Add member form follows its team, and goes with it.
 function termSync(s) {
-  const teams = s.token ? (s.managed || []).filter(t => inTopic(t.topic)) : [];
-  const team = ui.topic ? teams[0] || null : null;
+  const teams = s.token ? s.managed || [] : [];
   term.teams = teams;
-  if ((term.add ? term.add.team.topic : null) !== (team ? team.topic : null)) {
+  const team = term.add ? teams.find(t => t.topic === term.add.team.topic) || null : null;
+  if (term.add && !team) {
     term.add = null;
     document.getElementById("addbody").replaceChildren();
     if (activePopup === "addmember") setPopup(null);
   }
-  document.getElementById("termaddbtn").hidden = !team;
-  setText("termhost", team ? `on ${team.host}${team.online ? "" : " (offline)"}` : "");
   const seen = new Set(), rec = layoutRec(), saved = layoutIds(rec), gone = [];
   for (const t of teams) {
     const prefix = termId(t.topic, ""), here = new Set();
@@ -3999,7 +3932,7 @@ function termSync(s) {
       f.runHost.textContent = c.runHost ? `on ${c.runHost}` : "";
       c.sess = sessionText(m);
       f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
-      f.team.textContent = ui.topic ? "" : t.topic;
+      f.team.textContent = t.topic;
       c.asleep = memberAsleep(m);
       f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
     }
@@ -4011,7 +3944,7 @@ function termSync(s) {
       if (term.closedShells.has(id)) continue;
       seen.add(id);
       if (!term.cards.has(id)) term.cards.set(id, shellCard(t.topic, sh));
-      term.cards.get(id).fields.team.textContent = ui.topic ? "" : t.topic;
+      term.cards.get(id).fields.team.textContent = t.topic;
       if (!layoutRec().open.includes(id)) layoutStore(layoutOpen(layoutRec(), id, true));
     }
     const known = id => t.online || !id.slice(prefix.length).startsWith("_");
@@ -4025,24 +3958,20 @@ function termSync(s) {
   for (const c of term.cards.values()) if (!c.open && open.has(c.id)) termAttach(c);
   const focus = term.focusShell && term.cards.get(term.focusShell);
   if (focus) { term.focusShell = null; requestAnimationFrame(() => termShow(focus)); }
-  // Add member is a popup (the Team header's button): its form is built once per team.
-  if (team && !term.add) {
-    term.add = addCard(team);
-    document.getElementById("addbody").replaceChildren(term.add.box);
-    setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
-  } else if (team) addSync(term.add, team);
+  if (team) addSync(term.add, team);
 }
 function render() {
   if (!snap) return;
   const s = snap;
   applySettings(s.ui);
   renderHeader(s);
-  section("filters", [s.roster.map(r => r.topics), s.messages.map(m => m.topic), s.clock], () => renderFilters(s));
+  setText("clock", s.clock);
   section("jobs", [s.jobs, s.queue, s.t], () => renderJobs(s));
   section("prs", s.prs, () => renderPRs(s));
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
-  // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.
-  const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, m.host, sessionText(m), memberAsleep(m),
+  // A managed team shows its host beside its name; a managed member's entry shows its session state,
+  // whether it is asleep and whether its terminal card is open.
+  const managed = term.teams.map(t => [t.topic, t.host, t.online, t.members.map(m => [m.name, m.role, m.cli, m.model, m.host, sessionText(m), memberAsleep(m),
     !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open]),
     (t.shells || []).map(x => x.name).filter(n => term.cards.has(termId(t.topic, "_" + n)))]);  // the shells with a card (none closed here)
   section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
@@ -4062,7 +3991,7 @@ function render() {
 
 let pageVersion = null;
 function accept(s) {
-  // The server's page changed (an update of the checkout): load it, keeping filters (local storage).
+  // The server's page changed (an update of the checkout): load it, keeping this browser's choices (local storage).
   if (s.page && pageVersion && s.page !== pageVersion) { location.reload(); return; }
   pageVersion = pageVersion || s.page;
   snap = s;

@@ -348,7 +348,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "top" and args.http:
             if args.once or args.topic or args.all or args.plain:
-                raise UsageError("--http takes only --interval and --queue (the page filters by team itself)")
+                raise UsageError("--http takes only --interval and --queue (the page shows every team)")
             try:  # one dashboard per container
                 lock = singleton.acquire(config.home / web_lock_name())  # held until exit
             except singleton.AlreadyRunning as e:

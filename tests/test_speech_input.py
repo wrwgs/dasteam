@@ -62,7 +62,7 @@ const ui = {};
 // What applySettings reads and writes besides the speech language.
 const root = { dataset: {}, style: { setProperty() {} } };
 const document = { documentElement: root, getElementById: () => ({ hidden: false }) };
-let applied = "", ownTheme = "dark", ownPalette = "nord", ownTopic = true, activePopup = null, layoutHas = new Set();
+let applied = "", ownTheme = "dark", ownPalette = "nord", activePopup = null, layoutHas = new Set();
 const setPalette = () => {}, setPopup = () => {}, setText = () => {}, memo = {};
 // The page's window-level speech listeners, if it has any, are installed on the fake window.
 const winListeners = [...page.matchAll(/^window\.addEventListener\("(\w+)", (speech\w+)\);$/gm)];

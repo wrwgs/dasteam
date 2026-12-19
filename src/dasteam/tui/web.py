@@ -64,7 +64,6 @@ AREAS = ("top", "left", "right")
 PALETTE_NAMES = ("default", "solarized", "nord", "contrast")
 DEFAULT_UI: dict[str, Any] = {
     "interval": 1.0,         # seconds between snapshots
-    "team": None,            # the team filter a browser starts with (until it picks one)
     "theme": "system",       # light | dark | system, until a browser picks one
     "palette": "default",    # default | solarized | nord | contrast, until a browser picks one
     "terminal_night": 40,    # percent from the panel toward terminal_night_tint for a terminal at night
@@ -93,8 +92,6 @@ def ui_settings(web: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             ui["interval"] = max(0.25, float(web["interval"]))
         except (TypeError, ValueError):
             bad("interval", "not a number")
-    if web.get("team"):
-        ui["team"] = str(web["team"]).strip().lower()
     if "theme" in web:
         if str(web["theme"]).lower() in ("light", "dark", "system"):
             ui["theme"] = str(web["theme"]).lower()
