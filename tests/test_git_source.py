@@ -7,10 +7,12 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -39,6 +41,33 @@ def _repo(path: Path, files: dict[str, str]) -> Path:
     _git(path, "add", "-A")
     _git(path, "commit", "--quiet", "-m", "c1")
     return path
+
+
+@contextlib.contextmanager
+def _transfer_counts() -> Iterator[list[tuple[str, int]]]:
+    """Object counts printed by real push/fetch subprocesses, made visible with --progress."""
+    events: list[tuple[str, int]] = []
+    real_run = subprocess.run
+
+    def run(cmd, *args, **kwargs):
+        operation = "push" if "push" in cmd else "fetch" if "fetch" in cmd else None
+        if operation:
+            cmd = [part for part in cmd if part != "--quiet"]
+            cmd.insert(cmd.index(operation) + 1, "--progress")
+            if operation == "fetch":
+                cmd[cmd.index("fetch"):cmd.index("fetch")] = ["-c", "fetch.unpackLimit=1"]
+            kwargs["env"] = {**(kwargs.get("env") or os.environ), "GIT_PROGRESS_DELAY": "0"}
+        result = real_run(cmd, *args, **kwargs)
+        if operation:
+            stderr = result.stderr or b""
+            stderr = os.fsdecode(stderr) if isinstance(stderr, bytes) else stderr
+            counts = re.findall(r"(?:Writing|Receiving|Unpacking) objects: 100% \((\d+)/\d+\)", stderr)
+            if counts:
+                events.append((operation, int(counts[-1])))
+        return result
+
+    with mock.patch.object(subprocess, "run", run):
+        yield events
 
 
 def _ls_tree(repo: Path, rev: str) -> dict[str, tuple[str, str]]:
@@ -117,6 +146,21 @@ class TestSnapshot(_Case):
         snap, _ = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None
         self.assertEqual(_ls_tree(source.bare_path(self.git_root, snap.project), snap.commit)["a.txt"], ("100644", "a2"))
+
+    def test_a_second_same_base_submit_sends_only_its_new_objects(self) -> None:
+        with _transfer_counts() as transfers:
+            (self.ws / "a.txt").write_text("a2")
+            first, why1 = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                                         max_untracked_total_bytes=2**30)
+            (self.ws / "a.txt").write_text("a3")
+            second, why2 = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                                          max_untracked_total_bytes=2**30)
+        assert first is not None, why1
+        assert second is not None, why2
+        pushes = [count for operation, count in transfers if operation == "push"]
+        self.assertEqual(len(pushes), 2, transfers)
+        self.assertGreater(pushes[0], 4)  # the repository's initial history
+        self.assertLessEqual(pushes[1], 4, transfers)  # one blob, its tree, and the commit
 
     def test_clones_of_one_repository_share_one_bare_repository(self) -> None:
         clone = self.tmp / "clone"

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sys
 import time
 import unittest
@@ -20,7 +21,7 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
-from test_git_source import _Case, _git, _repo
+from test_git_source import _Case, _git, _repo, _transfer_counts
 
 
 def _metrics() -> HostMetrics:
@@ -73,6 +74,64 @@ class TestCheckoutPool(_Case):
         self.assertFalse((path / "junk").exists())
         self.assertEqual((path / "doc" / "a").read_text(), "a")
         self.assertEqual(_git(path, "rev-parse", "HEAD").strip(), c2.commit)
+
+    def test_a_second_same_base_job_fetch_receives_only_its_new_objects(self) -> None:
+        first = self.commit(**{"src.txt": "v2"})
+        second = self.commit(**{"src.txt": "v3"})
+        with _transfer_counts() as transfers:
+            self.prepare("j1", first)
+            self.pool.release(set(), time.time())
+            self.prepare("j2", second)
+        fetches = [count for operation, count in transfers if operation == "fetch"]
+        self.assertEqual(len(fetches), 2, transfers)
+        self.assertGreater(fetches[0], 4)  # the repository's initial history
+        self.assertLessEqual(fetches[1], 4, transfers)  # one blob, its tree, and the commit
+
+    def test_checkout_refs_cover_leased_ready_reused_and_switched_checkouts_until_eviction(self) -> None:
+        first = self.commit(**{"src.txt": "v2"})
+        mirror = self.pool.mirror(first.project)
+        refs = "refs/dasteam/checkouts/"
+        self.assertEqual(_git(mirror, "for-each-ref", "--format=%(refname)", refs).strip(), "")
+        path, _ = self.prepare("j1", first)
+        [row] = self.pool.rows()
+        ref = f"{refs}{row['id']}"
+        self.assertEqual(_git(mirror, "rev-parse", ref).strip(), first.commit)
+
+        restarted = checkouts.CheckoutPool(self.trees, str(self.git_root), limit=2)
+        self.assertEqual(restarted.prepare("j1", first.project, first.commit, sync=False), (path, "reused"))
+        restarted.release(set(), time.time())  # ready: the checkout and its negotiating ref stay
+        self.assertEqual(_git(mirror, "rev-parse", ref).strip(), first.commit)
+        second = self.commit(**{"src.txt": "v3"})
+        self.assertEqual(restarted.prepare("j2", second.project, second.commit, sync=True), (path, "switched"))
+        self.assertEqual(_git(mirror, "rev-parse", ref).strip(), second.commit)
+
+        restarted.limit = 0
+        restarted.release(set(), time.time())
+        self.assertFalse(path.exists())
+        self.assertEqual(_git(mirror, "for-each-ref", "--format=%(refname)", refs).strip(), "")
+
+    def test_submit_and_fetch_still_work_after_the_server_refs_are_swept(self) -> None:
+        first = self.commit(**{"src.txt": "v2"})
+        source.promote(self.git_root, first, "j1")
+        self.prepare("j1", first)
+        self.pool.release(set(), time.time())
+        bare = source.bare_path(self.git_root, first.project)
+        source.sweep(self.git_root, lambda job: False, time.time())
+        self.assertEqual(_git(bare, "for-each-ref", "--format=%(refname)").strip(), "")
+
+        second = self.commit(**{"src.txt": "v3"})  # push.negotiate also tolerates an empty advertisement
+        source.promote(self.git_root, second, "j2")
+        source.sweep(self.git_root, lambda job: False, time.time())
+        self.assertEqual(_git(bare, "for-each-ref", "--format=%(refname)").strip(), "")
+        old = time.time() - 21 * 86400
+        for obj in (bare / "objects").glob("[0-9a-f][0-9a-f]/*"):
+            if obj.is_file():
+                os.utime(obj, (old, old))
+        _git(bare, "gc", "--quiet")  # old stores prune these; queue stores retain live checkouts
+        path, _ = self.prepare("j2", second)
+        self.assertEqual((path / "src.txt").read_text(), "v3")
+        self.assertEqual(_git(bare, "rev-parse", second.commit).strip(), second.commit)
+        self.assertEqual(_git(bare, "config", "--get", "gc.pruneExpire").strip(), "never")
 
     def test_jobs_at_once_get_their_own_checkouts_and_the_closest_is_taken(self) -> None:
         far = self.commit(**{"doc/a": "x", "doc/b": "y", "src.txt": "far"})

@@ -12,7 +12,9 @@ worktree of one repository shares one object store. Submit pushes the commit to
 `refs/queue/incoming/<time>-<nonce>` before the job is inserted (so a job never names a commit the
 server lacks), then moves that ref to `refs/queue/<job>` once the store has assigned the id. The
 dispatcher's sweep (`sweep`) deletes `refs/queue/<job>` of jobs no longer active and incoming refs
-older than `INCOMING_TTL_S`; git's garbage collection takes the objects later.
+older than `INCOMING_TTL_S`. Worker checkouts can outlive those refs, so the server accepts fetches
+of any object name it holds and ordinary garbage collection never prunes unreachable objects;
+space reclamation requires first evicting every checkout that might still use them.
 
 A job gets no commit, and is placed as a job of a queue without a git server (its shards run in
 host trees or the shared workspace, spread per shard), when its workspace is not in a Git checkout,
@@ -108,8 +110,9 @@ def bare_path(git_root: str | os.PathLike[str], project: str) -> Path:
 
 
 def ensure_bare(path: Path) -> Path:
-    """The bare repository at `path`, created on first use. Fetching by commit is allowed for any
-    commit a ref reaches (workers fetch a job's commit by its name)."""
+    """The bare repository at `path`, created on first use. Workers may fetch an object by name
+    after every ref to it was swept, and objects are retained until an explicit, coordinated
+    reclamation (module docstring)."""
     if not (path / "HEAD").is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=f".{path.name}-", dir=path.parent))
@@ -125,6 +128,8 @@ def ensure_bare(path: Path) -> Path:
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
+    git("--git-dir", str(path), "config", "uploadpack.allowAnySHA1InWant", "true")
+    git("--git-dir", str(path), "config", "gc.pruneExpire", "never")
     return path
 
 
@@ -221,8 +226,8 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
             commit = git("-C", root, "commit-tree", tree, "-p", "HEAD", "-m", f"queue snapshot of {root}",
                          env=env).decode().strip()
             incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"
-            git("-C", root, "-c", "core.hooksPath=/dev/null", "push", "--quiet", "--no-verify", str(bare),
-                f"{commit}:{incoming}", env=env)
+            git("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
+                "push", "--quiet", "--no-verify", str(bare), f"{commit}:{incoming}", env=env)
     except GitError as e:
         return None, f"git: {e}"
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming), None
