@@ -56,8 +56,8 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 # team = "perf-sprint"      # the team a browser starts with (until it picks one)
 # theme = "system"          # the Appearance Mode until a browser picks one: light | dark | system
 # palette = "default"       # default | solarized | nord | contrast (until a browser picks one)
-# terminal_night = 40       # percent from the panel toward terminal_night_tint for terminal backgrounds at night
-# terminal_day = 40         # percent from the panel toward terminal_day_tint for terminal backgrounds by day
+# terminal_night = 0        # percent from the palette background toward terminal_night_tint at night
+# terminal_day = 0          # percent from the palette background toward terminal_day_tint by day
 # terminal_night_tint = "#0e0803"  # terminal tint at night: #rgb or #rrggbb
 # terminal_day_tint = "#fff3e0"    # terminal tint by day: #rgb or #rrggbb
 # pr_links = "graphite"     # where PR links open: github (default) | graphite, or per repository:
@@ -73,7 +73,7 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 
 **Appearance** groups the choices in one popup. **Mode** is **System**, **Light** or **Dark**, always shown as the selected radio choice. A light pair and a dark pair each hold an independent **Page palette** and **Terminal palette**, chosen from `default`, `solarized`, `nord` or `contrast`; the active pair is marked. System chooses the pair that follows the OS preference, while Light and Dark force their pair. Both pairs and the mode stay in `localStorage` as `dasteam-appearance`. On the first load, `dasteam-theme` and `dasteam-palette` migrate into that record and are removed, preserving the old choices.
 
-The initial mode comes from `[web] theme`; `[web] palette` initially fills both members of both pairs. Once the browser changes Appearance, later config values do not replace its choices. Terminals read the active pair's terminal palette and the resolved light/dark phase, and changes apply to open terminals immediately. A terminal's background (`--term`) uses that palette and is configured separately: `[web] terminal_night` and `[web] terminal_day` set how far it goes from the panel toward `[web] terminal_night_tint` or `[web] terminal_day_tint`, as percentages from 0 (the panel colour) to 100 (the tint). Each tint is a `#rgb` or `#rrggbb` colour; the defaults are a dark warm brown at night and a warm white by day.
+The initial mode comes from `[web] theme`; `[web] palette` initially fills both members of both pairs. Once the browser changes Appearance, later config values do not replace its choices. Terminals read the active pair's terminal palette and the resolved light/dark phase, and changes apply to open terminals immediately. A terminal's background (`--term`) is the selected terminal palette's own background by default. `[web] terminal_night` and `[web] terminal_day` optionally blend it toward `[web] terminal_night_tint` or `[web] terminal_day_tint`, as percentages from 0 (the palette background, the default) to 100 (the tint). Each tint is a `#rgb` or `#rrggbb` colour; when enabled, the defaults are a dark warm brown at night and a warm white by day.
 
 ## Speech input in a terminal card
 

@@ -83,7 +83,12 @@ const server = http.createServer((req, res) => {
     check(await page.locator("html").getAttribute("data-palette") === "solarized", "page uses the independent page palette");
     check(await page.locator("html").getAttribute("data-terminal-palette") === "nord", "terminal uses the independent terminal palette");
     await page.waitForFunction(() => term.cards.get("probe").xt.options.theme.selectionBackground === "#d8dee9");
-    check(await page.evaluate(() => term.cards.get("probe").xt.options.theme.background === cssColor("--term", "nord")), "terminal background resolves the terminal palette and tint");
+    const terminalBackground = await page.evaluate(() => ({
+      actual: term.cards.get("probe").xt.options.theme.background,
+      expected: cssColor("--bg", "nord"), term: cssColor("--term", "nord"),
+    }));
+    check(terminalBackground.actual === terminalBackground.expected,
+          `default terminal background is the terminal palette background: ${JSON.stringify(terminalBackground)}`);
     await page.selectOption("#appearance-light-page", "contrast");
     check(await page.locator("html").getAttribute("data-palette") === "contrast", "page palette changes alone");
     check(await page.evaluate(() => term.cards.get("probe").xt.options.theme.selectionBackground === "#d8dee9"), "page edit leaves terminal palette unchanged");
