@@ -215,6 +215,11 @@ def joined_identity(tree: str | None, repositories: Mapping[str, str | None]) ->
     return " ".join([tree, *(f"{n}:{repositories[n]}" for n in sorted(repositories))])
 
 
+def own_tree(identity: str | None) -> str | None:
+    """The tree of a job's own repository in its source identity (`joined_identity`)."""
+    return None if not identity else identity.split(" ", 1)[0]
+
+
 def same_sources(a: str | None, b: str | None) -> bool:
     """Whether identities `a` and `b` (`identity`) are both known and equal. An unknown identity
     agrees with nothing."""

@@ -149,7 +149,8 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "id": sid,
             "kind": kind,
             "cmd": ["echo", sid],
-            "cwd": "/tmp",
+            # A build outside the job's repository (`outside`): only the dispatcher's host runs it.
+            "cwd": "/tmp" if kind == "build" else "/ws",
             "cores": cores,
             "expected_s": 60.0,
             "mem_gib": mem_gib,
