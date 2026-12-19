@@ -58,10 +58,10 @@ class TestWebHeader(unittest.TestCase):
 
     def test_one_row_header_with_the_team_selector(self) -> None:
         # On a wide screen the header holds what the second bar held (Mail, Questions, the team chips,
-        # the clock, the palette, the theme, Reset layout), after its own items, as one flex row that
+        # the clock, Appearance, Reset layout and + Column), after its own items, as one flex row that
         # wraps when the width runs out: the bar's box gives its items to the header.
-        order = ["live", "cpu", "queuebtn", "modelchip", "mem", "disk", "swap", "filterbtn", "addcol", "filters",
-                 "mailbtn", "qbtn", "chips", "clock", "palette", "theme", "layoutreset"]
+        order = ["live", "cpu", "queuebtn", "modelchip", "mem", "disk", "swap", "filterbtn", "filters",
+                 "mailbtn", "qbtn", "chips", "clock", "appearance-btn", "layoutreset", "addcol"]
         header = _ids(self.html).header
         self.assertEqual([i for i in header if i in order], order)
         wide = _rule(self.html, "header")

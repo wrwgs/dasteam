@@ -702,7 +702,7 @@ const rgb = hex => "rgb(" + [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16)
 const metas = [{ content: "" }, { content: "" }];
 const document = { documentElement: { dataset: { theme: "light", palette: "default" } },
                    body: { append() {} },
-                   createElement: () => ({ style: {}, remove() {} }),
+                   createElement: () => ({ style: {}, dataset: {}, remove() {} }),
                    querySelectorAll: q => { assert.equal(q, 'meta[name="theme-color"]'); return metas; } };
 const getComputedStyle = el => ({
   getPropertyValue: n => `light-dark(${vars.light[n]}, ${vars.dark[n]})`,
@@ -711,8 +711,9 @@ const observed = [], media = [];
 function MutationObserver(f) { this.observe = (node, opts) => observed.push([f, opts]); }
 const matchMedia = q => ({ matches: scheme === "dark", addEventListener: (ev, f) => media.push([q, ev, f]) });
 const term = { cards: new Map() };
+function applyAppearance() { appearanceChanged(); }
 eval(pick(/^const PALETTE_NAMES = .*$/m).replace("const", "var") + pick(/^const TERM_PALETTES = \{.*?^\};/ms).replace("const", "var")
-     + pick(/^function cssColor\(name\) \{.*?^\}/ms) + pick(/^function termTheme\(\) \{.*?^\}/ms) + pick(/^function termRetheme\(\) \{.*?^\}/ms)
+    + pick(/^function cssColor\(name, palette = null\) \{.*?^\}/ms) + pick(/^function termTheme\(\) \{.*?^\}/ms) + pick(/^function termRetheme\(\) \{.*?^\}/ms)
      + pick(/^function updateThemeColor\(\) \{.*?^\}/ms) + pick(/^function appearanceChanged\(\) .*$/m)
      + pick(/^new MutationObserver\(appearanceChanged\).*?\n[^\n]*$/ms) + pick(/^matchMedia\("\(prefers-color-scheme: dark\)"\).*$/m)
      + pick(/^updateThemeColor\(\);$/m));
@@ -735,7 +736,7 @@ assert.deepEqual(metas.map(m => m.content), ["#f6f7f9", "#f6f7f9"]);
 // An open terminal follows a palette or theme change; a closed card has no terminal to retheme.
 const open = { xt: { options: {} } }, closed = { xt: null };
 term.cards.set("a", open); term.cards.set("b", closed);
-assert.deepEqual(observed[0][1], { attributes: true, attributeFilter: ["data-theme", "data-palette"] });
+assert.deepEqual(observed[0][1], { attributes: true, attributeFilter: ["data-theme", "data-palette", "data-terminal-palette"] });
 observed[0][0]();
 assert.equal(open.xt.options.theme.blue, "#66a3ff");
 assert.equal(metas[0].content, "#0f1218");

@@ -540,7 +540,7 @@ const document = {
   body: { append() {} },
 };
 const ui = { topic: null }, memo = {};
-let applied = "", ownTheme = "dark", ownPalette = "nord", ownTopic = true;
+let applied = "", appearanceTouched = true, ownTopic = true;
 let activePopup = null, layoutHas = new Set();
 const setPalette = () => {}, setPopup = () => {}, setText = () => {};
 // A light-dark() or color-mix() custom property remains text until it is used as an element's color.
@@ -565,7 +565,8 @@ assert.equal(properties.get("--terminal-night"), "12.5%");
 assert.equal(properties.get("--terminal-day"), "20%");
 assert.equal(properties.get("--terminal-night-tint"), "#123");
 assert.equal(cssColor("--term"), "#363e4e");
-ownTheme = null;
+appearanceTouched = true;
+root.dataset.theme = "light";
 applySettings({ theme: "light", palette: "default", terminal_night: 12.5, terminal_day: 37.5,
                 terminal_night_tint: "#123", terminal_day_tint: "#a1b2c3", layout: {} });
 assert.equal(properties.get("--terminal-day"), "37.5%");
