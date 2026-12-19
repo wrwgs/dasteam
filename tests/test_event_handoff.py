@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import sys
@@ -10,6 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from unittest import mock
 
@@ -37,6 +40,49 @@ def _metrics(*, swap_out_mib_s: float = 0.0) -> HostMetrics:
 
 
 class TestEventHandoff(unittest.TestCase):
+    def test_receipt_watch_logs_only_the_first_failure_until_reconnect(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(os.path.realpath(td))
+            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
+            store = LocalStore(cfg)
+            disp = Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
+            calls = 0
+
+            class BrokenEvents:
+                def stream_events(self, *, timeout: float, on_connect: Callable[[], None]) -> Iterator[dict]:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        raise RuntimeError("first failure")
+                    if calls == 2:
+                        raise RuntimeError("suppressed failure")
+                    if calls == 3:
+                        on_connect()
+                    if calls == 4:
+                        disp._stop = True
+                        raise RuntimeError("failure after reconnect")
+                    if False:
+                        yield {}
+
+            endpoint = "http://127.0.0.1:9"
+            errors = io.StringIO()
+            try:
+                with (mock.patch.object(disp, "_event_store", return_value=BrokenEvents()),
+                      mock.patch("dasteam.queue.dispatcher.time.sleep", return_value=None),
+                      contextlib.redirect_stderr(errors)):
+                    disp._sync_worker_events({"mac2": {"events_url": endpoint}})
+                    disp._event_threads[endpoint].join(timeout=2.0)
+                    self.assertFalse(disp._event_threads[endpoint].is_alive())
+            finally:
+                disp._stop = True
+                store.close()
+            self.assertEqual(calls, 4)
+            self.assertEqual(errors.getvalue().count("failed; reconnecting:"), 2)
+            self.assertEqual(errors.getvalue().count("first failure"), 1)
+            self.assertNotIn("suppressed failure", errors.getvalue())
+            self.assertEqual(errors.getvalue().count("failure after reconnect"), 1)
+            self.assertEqual(errors.getvalue().count(endpoint), 2)
+
     def test_remote_start_and_receipt_do_not_wait_for_heartbeats(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(os.path.realpath(td))

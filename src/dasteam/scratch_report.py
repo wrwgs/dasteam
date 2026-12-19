@@ -50,6 +50,11 @@ from .config import DasteamConfig, ScratchIdentifier
 from .util import fmt_ts
 
 SNAPSHOT_VERSION = 2
+# The version of what a checkout's facts record (`git_state`, an identifier's answer and sides). Every
+# checkout carries it as `facts_version`; a walk reuses a previous checkout's facts only at this version,
+# and a tier-2 plan accepts only facts at this version. Bump it whenever a checkout records a new fact
+# or records one differently.
+CHECKOUT_FACTS_VERSION = 1
 CHECKOUT_DEPTH = 3
 CACHEDIR_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 LARGEST_KEPT = 50
@@ -744,12 +749,14 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
     for c in checkouts:
         d = top if c.rel == "." else os.path.join(top, c.rel)
         prev = prev_cos.get((c.rel, c.kind))
+        if prev is not None and prev.get("facts_version") != CHECKOUT_FACTS_VERSION:
+            prev = None  # recorded by older code: never reused
         if c.ident is None:
             key = git_key(d, c.newest_ctime)
             if prev is not None and key is not None and prev.get("key") == key:
                 facts = {k: v for k, v in prev.items() if k != "pr"}
             else:
-                facts = {"path": c.rel, "kind": c.kind, "key": key,
+                facts = {"path": c.rel, "kind": c.kind, "key": key, "facts_version": CHECKOUT_FACTS_VERSION,
                          **git_state(d, c.kind, top, rules, cache)}
             if not facts.get("landed"):
                 facts["pr"] = merged_pr(heads_of or merged_pr_heads, facts, cache)
@@ -771,7 +778,8 @@ def scan_tree(path: Path, config: DasteamConfig, previous: dict[str, Any] | None
             else:
                 apparent["other"] += int(b)
                 other_files += int(n)
-        out_cos.append({"path": c.rel, "kind": c.kind, "key": key, "answer": ans,
+        out_cos.append({"path": c.rel, "kind": c.kind, "key": key, "facts_version": CHECKOUT_FACTS_VERSION,
+                        "answer": ans,
                         "sides": [{**s, "path": _join(c.rel, s["path"])} for s in sides]})
         c.agg.clear()
 

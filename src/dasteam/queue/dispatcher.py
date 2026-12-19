@@ -676,12 +676,19 @@ class Dispatcher:
             if url in self._event_threads:
                 continue
 
-            def _watch(remote: RemoteStore = client) -> None:
+            def _watch(remote: RemoteStore = client, endpoint: str = url) -> None:
+                failed = False
+
+                def connected() -> None:
+                    nonlocal failed
+                    failed = False
+                    self._wake_serve()
+
                 while not self._stop:
                     try:
                         # Connecting also reconciles durable receipts whose event preceded the
                         # subscription; a receipt-bearing next tick is never missed on reconnect.
-                        for ev in remote.stream_events(timeout=20.0, on_connect=self._wake_serve):
+                        for ev in remote.stream_events(timeout=20.0, on_connect=connected):
                             if self._stop:
                                 return
                             key = ev.get("key")
@@ -689,8 +696,17 @@ class Dispatcher:
                                     and ev.get("queue_name") in (None, self.queue_name)
                                     and key.startswith(REMOTE_HOST_PREFIX) and key.endswith(":receipt")):
                                 self._wake_serve()
-                    except Exception:
-                        pass
+                        failed = False
+                    except Exception as exc:
+                        # A dead endpoint fails every reconnect. Report the first failure of each
+                        # connected period, without replacing the durable heartbeat fallback.
+                        if not failed:
+                            failed = True
+                            try:
+                                print(f"queue {self.queue_name}: receipt event stream {endpoint} failed; "
+                                      f"reconnecting: {exc!r}", file=sys.stderr, flush=True)
+                            except (OSError, ValueError):
+                                pass
                     if not self._stop:
                         time.sleep(2.0)
 
