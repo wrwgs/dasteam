@@ -25,7 +25,7 @@ from ..platform.containment import (
 from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
 from . import archive, checkouts, gittree, mirror, results, source
-from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
+from .scheduler import KEYS_GONE_EXIT, TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
 # `shard_env`, the submitter here). They describe that shard alone: a shard never inherits them
@@ -189,7 +189,14 @@ def run_gate(argv: list[str]) -> int:
         # A shard of a job placed on this worker runs in a checkout of its commit (`checkouts`),
         # the checkout root mapped into the run. Until a shard of the job has finished in it, a
         # shard leases and prepares it; after that it must be the checkout its job's shards ran in.
-        got = _checkout_run(tree, spec)
+        try:
+            got = _checkout_run(tree, spec)
+        except checkouts.KeysGone as e:
+            # The outputs another job's build left here are gone: they are built here instead.
+            print(f"dasteam tree: {e}", flush=True)
+            atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                              "file_count": None, "reason": str(e), "ok": False}))
+            return KEYS_GONE_EXIT
         if isinstance(got, str):
             print(f"dasteam tree: cannot use a checkout of {(tree.get('source') or {}).get('commit')}: {got}",
                   flush=True)
@@ -231,6 +238,9 @@ def run_gate(argv: list[str]) -> int:
             if ident is None:
                 print(f"dasteam archive: no source identity: {why}", flush=True)
         atomic_write_text(Path(str(spec["receipt_path"]) + ".source"), json.dumps({"ident": ident}))
+    if spec.get("output_paths") is not None:  # a build's outputs where it runs, measured at its end
+        atomic_write_text(Path(str(spec["receipt_path"]) + ".outputs"), json.dumps(
+            [os.path.join(str(spec.get("cwd") or os.getcwd()), str(p)) for p in spec["output_paths"]]))
 
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
@@ -240,7 +250,10 @@ def run_gate(argv: list[str]) -> int:
         else:
             os.environ.pop(archive.IDENT_ENV, None)
         argv = [str(a) for a in spec["cmd"]]
-        return archive.main([argv[1], "--dir", str(spec.get("archive_dir") or ""), *argv[2:]])
+        if spec["archive"] == "pack":  # into this server's archive directory
+            return archive.main([argv[1], "--dir", str(spec.get("archive_dir") or ""), *argv[2:]])
+        # From the server that packed it (`archive_from`: what its worker publishes).
+        return archive.main([argv[1], "--from", json.dumps(spec.get("archive_from") or {}), *argv[2:]])
     if spec.get("apply"):  # a writer's result applied to the submitter's workspace, run here (`results`)
         ap = spec["apply"]
         try:
@@ -289,18 +302,26 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
     src = tree.get("source") or {}
     repos = src.get("repositories") or {}
     pool = checkouts.CheckoutPool(tree["checkouts"], str(tree["url"]), int(tree.get("limit") or 0))
+    ident = gittree.joined_identity(src.get("tree"), {n: repos[n].get("tree") for n in repos})
+    # A job that returns no results shares the checkout of its source identity with the others of
+    # that identity here (`checkouts`): the workspace's by the joined identity, each second
+    # repository's by its own tree.
+    share = bool(tree.get("share"))
     try:
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
-                                 sync=bool(tree.get("sync")))
+                                 sync=bool(tree.get("sync")), tree=ident, share=share,
+                                 need_keys=[str(k) for k in tree.get("need_keys") or []])
         mapped = mirror.rewrite_run_spec(spec, str(src.get("root")), str(path))
         for name in sorted(repos):  # each second repository in its own checkout, its root mapped there
             r = repos[name]
             rpath, _ = pool.prepare(str(tree["job"]), str(r.get("project")), str(r.get("commit")),
-                                    sync=bool(tree.get("sync")), repository=str(name))
+                                    sync=bool(tree.get("sync")), repository=str(name),
+                                    tree=r.get("tree"), share=share)
             mapped = mirror.rewrite_run_spec(mapped, str(r.get("root")), str(rpath))
+    except checkouts.KeysGone:
+        raise  # a miss, not an unusable checkout (`run_gate`)
     except (checkouts.CheckoutError, gittree.GitError, mirror.MirrorError, OSError) as e:
         return str(e)
-    ident = gittree.joined_identity(src.get("tree"), {n: repos[n].get("tree") for n in repos})
     return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree"),
                     "ident": ident}, how
 
@@ -321,11 +342,25 @@ def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, A
                 pool.fetch(str(src.get("project")), str(ov["commit"]))
             results.apply_overlays(path, todo)
             pool.note(cid, applied=[str(ov["commit"]) for ov in todo],
-                      run=(str(spec.get("shard_id")), now_ts(), None))
+                      run=(_run_name(spec), now_ts(), None),
+                      declared=(str(spec.get("job_id")), [str(p) for p in wb.get("job_paths") or []]))
             results.reset_paths(path, [str(p) for p in wb.get("paths") or []])
     except (checkouts.CheckoutError, gittree.GitError, OSError) as e:
         return str(e)
     return None
+
+
+def _run_name(spec: dict[str, Any]) -> str:
+    """A run's name on its checkout's lease: its job and shard, since the jobs of one source
+    identity share a checkout (`checkouts`)."""
+    return f"{spec.get('job_id')}/{spec.get('shard_id')}"
+
+
+def _shard_of(name: str, spec: dict[str, Any]) -> str:
+    """A run on the lease (`_run_name`) as the report of `spec`'s undeclared writes names it: the
+    shard of its own job, else `<job>/<shard>`."""
+    job, _, shard = name.partition("/")
+    return shard if job == str(spec.get("job_id")) and shard else name
 
 
 def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, Any] | None, log_path: Path) -> None:
@@ -359,12 +394,18 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
             end = now_ts()
             rec = pool.lease_record(cid)
             seen = set(rec.get("undeclared") or [])
-            found = [p for p in results.undeclared(top, [str(p) for p in wb.get("job_paths") or []]) if p not in seen]
-            me = str(spec.get("shard_id"))
+            # What any job holding the checkout declared is no undeclared write (`checkouts`: the
+            # jobs of one source identity share it).
+            declared = {str(p) for paths in (rec.get("declared") or {}).values() for p in paths}
+            declared |= {str(p) for p in wb.get("job_paths") or []}
+            found = [p for p in results.undeclared(top, sorted(declared)) if p not in seen]
+            me = _run_name(spec)
             start = float(((rec.get("runs") or {}).get(me) or [end])[0])
-            beside = sorted(s for s, (st, en) in (rec.get("runs") or {}).items()
+            beside = sorted(_shard_of(s, spec) for s, (st, en) in (rec.get("runs") or {}).items()
                             if s != me and float(st) < end and (en is None or float(en) > start))
             pool.note(cid, run=(me, start, end), undeclared=found)
+            if spec.get("build_key") and receipt.get("exit_code") == 0:
+                pool.note(cid, key=str(spec["build_key"]))  # its outputs are in this checkout now
             if found:
                 receipt["undeclared"] = {"paths": found[:results.LIST_MAX], "n": len(found), "beside": beside}
                 note.append(f"dasteam results: {len(found)} undeclared writes in the checkout, not returned: "
@@ -621,6 +662,13 @@ def run_attempt(token_path: str | Path) -> int:
                     Path(str(receipt_path) + ".source").read_text(encoding="utf-8")).get("ident")
             except (OSError, ValueError, AttributeError):
                 receipt["source_ident"] = None
+        if spec.get("output_paths") is not None and exit_code == 0:
+            # What a pack or fetch of them will move (`archive.first_estimate_s`), where it ran.
+            try:
+                paths = json.loads(Path(str(receipt_path) + ".outputs").read_text(encoding="utf-8"))
+                receipt["output_bytes"] = archive.output_bytes([str(p) for p in paths])
+            except (OSError, ValueError, TypeError):
+                receipt["output_bytes"] = None
         nfs_meta = nfs_meta_overall(nfs.sample())
         if nfs_meta is not None:
             receipt["nfs_meta_ops_s"], receipt["nfs_meta_exec_ms"] = nfs_meta
@@ -640,7 +688,7 @@ def run_attempt(token_path: str | Path) -> int:
         attempt_times.update({"exit_at": round(exit_at, 3), "reap_end_at": round(reap_end_at, 3),
                               "receipt_at": round(now_ts(), 3)})
         receipt["times"] = attempt_times
-        if isinstance(spec.get("writes_back"), dict) and exit_code != TREE_UNUSABLE_EXIT:
+        if isinstance(spec.get("writes_back"), dict) and exit_code not in (TREE_UNUSABLE_EXIT, KEYS_GONE_EXIT):
             _writes_back(spec, receipt, tree_preparation, log_path)
         if spec.get("apply"):  # an apply row's outcome (`results.apply_result`), from its gate
             try:

@@ -47,7 +47,7 @@ from ..queue.scheduler import MEMORY_KILL_EXIT, run_host
 from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 48
+SCHEMA_VERSION = 49
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -159,6 +159,9 @@ CREATE TABLE IF NOT EXISTS shards (
     -- An archive row (a pack `B#pack@H`, or a fetch `B@H` of `via` `fetch:<host>`): the source
     -- identity of the outputs it packs or fetches (the Git tree id; docs/queue.md "Archive transfer").
     archive_source TEXT,
+    -- An archive row: the bytes of the outputs it packs or fetches, as the build that made them
+    -- recorded them (its first estimate, `archive.first_estimate_s`); null: unknown.
+    archive_bytes INTEGER,
     -- A writing shard of a job with a commit: its result (JSON: the result commit on the git
     -- server, its files, the undeclared writes, and the state of its apply to the submitter's
     -- workspace; docs/queue.md "Writes and results back").
@@ -188,6 +191,7 @@ CREATE TABLE IF NOT EXISTS build_hosts (
     ended_at    REAL,
     via         TEXT,
     source      TEXT,
+    out_bytes   INTEGER,
     PRIMARY KEY (job_id, build_id, host)
 );
 
@@ -824,7 +828,9 @@ class LocalStore:
         nothing writes since build outputs are kept per host (version 43) and nothing reads since
         every shard is placed on its own (a dispatcher from before 47 must be stopped before the
         change); version 48 adds the nullable `shards.result` (a writing shard's result and the
-        state of its apply).
+        state of its apply); version 49 adds the nullable `build_hosts.out_bytes` (the bytes of the
+        outputs a build made on the host, recorded at its end) and `shards.archive_bytes` (those of
+        the outputs an archive row packs or fetches): an archive row's first estimate.
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. From version 28 to 42 nothing wrote
         `shards.instance_of`: the instance rows of jobs from before 28 belong to jobs that ended.
@@ -933,6 +939,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE shards ADD COLUMN archive_source TEXT")
             if "result" not in shcols:  # version 48
                 conn.execute("ALTER TABLE shards ADD COLUMN result TEXT")
+            if "archive_bytes" not in shcols:  # version 49
+                conn.execute("ALTER TABLE shards ADD COLUMN archive_bytes INTEGER")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -970,6 +978,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE build_hosts ADD COLUMN via TEXT")
             if "source" not in bh_cols:  # version 46
                 conn.execute("ALTER TABLE build_hosts ADD COLUMN source TEXT")
+            if "out_bytes" not in bh_cols:  # version 49
+                conn.execute("ALTER TABLE build_hosts ADD COLUMN out_bytes INTEGER")
             if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")
@@ -4783,7 +4793,7 @@ class LocalStore:
             for s in d["shards"]:
                 s["result"] = json.loads(s["result"]) if s.get("result") else None
             d["build_hosts"] = [dict(r) for r in conn.execute(
-                "SELECT build_id, host, state, run, tree, started_at, ended_at, via, source FROM build_hosts "
+                "SELECT build_id, host, state, run, tree, started_at, ended_at, via, source, out_bytes FROM build_hosts "
                 "WHERE job_id = ? ORDER BY build_id, host", (job_id,)).fetchall()]
             for r in d["build_hosts"]:
                 r["source"] = json.loads(r["source"]) if r["source"] else None
@@ -5014,10 +5024,10 @@ class LocalStore:
                 else:
                     conn.execute(
                         "INSERT OR REPLACE INTO build_hosts(job_id, build_id, host, state, run, tree, started_at, "
-                        "ended_at, via, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "ended_at, via, source, out_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (job_id, b["build_id"], b["host"], b["state"], b["run"], b.get("tree"),
                          b.get("started_at"), b.get("ended_at"), b.get("via"),
-                         json.dumps(b["source"], sort_keys=True) if b.get("source") else None))
+                         json.dumps(b["source"], sort_keys=True) if b.get("source") else None, b.get("out_bytes")))
             sets: list[str] = []
             params: list[Any] = []
             if tree_unusable is not None:
@@ -5060,6 +5070,7 @@ class LocalStore:
                     "attempt_host",
                     "tree",
                     "archive_source",
+                    "archive_bytes",
                     "result",
                 ):
                     if col in sh:

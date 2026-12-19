@@ -12,6 +12,7 @@ import unittest
 from typing import Any
 
 from dasteam.config import QueueConfig
+from dasteam.queue.archive import first_estimate_s
 from dasteam.queue.scheduler import (Accounts, History, PlanResult, WorkerView, default_plan_estimate,
                                      pack_id, plan)
 
@@ -49,11 +50,22 @@ def _workers(*names: str) -> list[WorkerView]:
             *[_view(n, 16.0) for n in names]]
 
 
-def _backlog(n: int = 40) -> dict[str, Any]:
+def _backlog(n: int = 40, out_bytes: int | None = None) -> dict[str, Any]:
+    """`out_bytes`: the bytes of B's outputs on the coordinator, as B recorded them (None: unknown)."""
     job = _job("j", [_spec("B", kind="build"), *[_spec(f"T{i}", after=["B"]) for i in range(n)]],
                states={"B": "done"})
-    job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "source": "tree1", "via": None}]
+    job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "source": "tree1", "via": None,
+                           "out_bytes": out_bytes}]
     return job
+
+
+# The first estimates of a pack and a fetch of outputs of unknown size (`archive.first_estimate_s`).
+PACK_S = first_estimate_s("pack", None)
+FETCH_S = first_estimate_s("fetch", None)
+
+
+def _ready(res: PlanResult) -> set[float]:
+    return {p["ready_s"] for p in res.placed.values()}
 
 
 class TestFetchOrBuild(unittest.TestCase):
@@ -62,8 +74,8 @@ class TestFetchOrBuild(unittest.TestCase):
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         self.assertEqual(res.fetch, {("j", "B", "mac2"): COORDINATOR})
         self.assertEqual(res.packs, [("j", "B", COORDINATOR)])
-        # Ready after the pack's and the fetch's first estimates (60 + 30 s), not the 600 s build.
-        self.assertEqual({p["ready_s"] for p in res.placed.values()}, {90.0})
+        # Ready after the pack's and the fetch's first estimates, not the 600 s build.
+        self.assertEqual(_ready(res), {round(PACK_S + FETCH_S, 1)})
 
     def test_two_hosts_asking_once_get_one_pack(self) -> None:
         res = _plan([_backlog(80)], _workers("mac2", "mac3"), build_s=600.0, fetch_from=_from_home(None))
@@ -76,13 +88,22 @@ class TestFetchOrBuild(unittest.TestCase):
             res = _plan([_backlog()], _workers("mac2"), build_s=600.0, fetch_from=_from_home(packed_in))
             self.assertEqual(res.fetch, {("j", "B", "mac2"): COORDINATOR})
             self.assertEqual(res.packs, [])
-            self.assertEqual({p["ready_s"] for p in res.placed.values()}, {packed_in + 30.0})
+            self.assertEqual(_ready(res), {round(packed_in + FETCH_S, 1)})
 
     def test_a_build_sooner_than_a_fetch_is_built(self) -> None:
-        res = _plan([_backlog()], _workers("mac2"), build_s=60.0, fetch_from=_from_home(None))
+        res = _plan([_backlog()], _workers("mac2"), build_s=20.0, fetch_from=_from_home(None))
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         self.assertEqual(res.fetch, {})
         self.assertEqual(res.packs, [])
+
+    def test_the_first_estimates_follow_the_bytes_of_the_outputs(self) -> None:
+        # A 20 s build: outputs of unknown size (as the measured 9.28 GB) are sooner built; a few
+        # megabytes are sooner fetched; 30 GB are sooner built again.
+        for out_bytes, fetched in ((None, False), (5_000_000, True), (30_000_000_000, False)):
+            res = _plan([_backlog(out_bytes=out_bytes)], _workers("mac2"), build_s=20.0, fetch_from=_from_home(None))
+            self.assertEqual(bool(res.fetch), fetched, out_bytes)
+            ready = (first_estimate_s("pack", out_bytes) + first_estimate_s("fetch", out_bytes)) if fetched else 20.0
+            self.assertEqual(_ready(res), {round(ready, 1)}, out_bytes)
 
     def test_a_pack_asked_and_not_started_is_not_asked_again_and_counts_its_estimate(self) -> None:
         job = _backlog()
@@ -92,17 +113,17 @@ class TestFetchOrBuild(unittest.TestCase):
                     learned={"queue-archive:pack": 100.0})
         self.assertEqual(res.fetch, {("j", "B", "mac2"): COORDINATOR})
         self.assertEqual(res.packs, [])
-        self.assertEqual({p["ready_s"] for p in res.placed.values()}, {130.0})
+        self.assertEqual(_ready(res), {round(100.0 + FETCH_S, 1)})
 
     def test_the_choice_follows_the_learned_fetch_and_pack_not_the_first_estimates(self) -> None:
-        # Control: with the first estimates (60 + 30 s) a fetch beats the 600 s build; with the
+        # Control: with the first estimates a fetch beats the 600 s build; with the
         # fetch rows' history (700 s), or the pack rows' (900 s), building is sooner.
-        for learned in ({"queue-archive:unpack": 700.0}, {"queue-archive:pack": 900.0}):
+        for learned in ({"queue-archive:fetch": 700.0}, {"queue-archive:pack": 900.0}):
             res = _plan([_backlog()], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None), learned=learned)
             self.assertEqual((res.fetch, res.packs), ({}, []), learned)
             self.assertEqual({p["ready_s"] for p in res.placed.values()}, {600.0}, learned)
         res = _plan([_backlog()], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None),
-                    learned={"queue-archive:unpack": 200.0, "queue-archive:pack": 100.0})
+                    learned={"queue-archive:fetch": 200.0, "queue-archive:pack": 100.0})
         self.assertEqual(res.fetch, {("j", "B", "mac2"): COORDINATOR})
         self.assertEqual({p["ready_s"] for p in res.placed.values()}, {300.0})
 
@@ -111,10 +132,10 @@ class TestFetchOrBuild(unittest.TestCase):
         # mac3 fetches, mac2 builds.
         def estimate(history: History, c: Any, worker: str | None) -> Any:
             got = default_plan_estimate(history, c.spec)
-            if c.spec["key_exact"] == "queue-archive:unpack":
+            if c.spec["key_exact"] == "queue-archive:fetch":
                 return dataclasses.replace(got, expected_s={"mac2": 700.0, "mac3": 20.0}[str(worker)])
             return got
-        for host, fetch, ready_s in (("mac2", {}, 600.0), ("mac3", {("j", "B", "mac3"): COORDINATOR}, 80.0)):
+        for host, fetch, ready_s in (("mac2", {}, 600.0), ("mac3", {("j", "B", "mac3"): COORDINATOR}, round(PACK_S + 20.0, 1))):
             res = _plan([_backlog()], _workers(host), build_s=600.0, fetch_from=_from_home(None), estimate=estimate)
             self.assertEqual(res.fetch, fetch, host)
             self.assertEqual({p["ready_s"] for p in res.placed.values()}, {ready_s}, host)

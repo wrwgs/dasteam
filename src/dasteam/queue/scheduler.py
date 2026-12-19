@@ -51,8 +51,9 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import QueueConfig
-from .archive import FETCH_FIRST_S, PACK_FIRST_S, build_key, rooted
+from .archive import build_key, first_estimate_s, rooted
 from .capabilities import needs_reason
+from .gittree import joined_identity
 from .checkout import charge_key
 from .manifest import write_sets_overlap
 from .mem_spread import W_ALL, Fit, MemSpread, run_id
@@ -70,8 +71,8 @@ def effective_prio(job: dict[str, Any]) -> str:
 TERMINAL_SHARD_STATES = frozenset({"done", "failed", "skipped", "cancelled"})
 # The states of a shard whose current attempt has started (a requeued one is `ready` or `pending`)
 STARTED_SHARD_STATES = frozenset({"running", "done", "failed", "cancelled"})
-# Where a write set lands: one job's tree on one host, `(job, host)`; None for a candidate not
-# placed yet. Writes exclude each other only there: paths in different jobs' trees, or on
+# Where a write set lands: one checkout on one host, `(checkout_key, host)`; None for a candidate
+# not placed yet. Writes exclude each other only there: paths in different checkouts, or on
 # different hosts, are not the same files.
 WriteScope = tuple[str, str] | None
 
@@ -99,6 +100,9 @@ TIMEOUT_EXIT = 124
 # An attempt that could not use its checkout (the fetch or preparation failed, the checkout is
 # gone, a path into the workspace would survive the rewrite): EX_UNAVAILABLE.
 TREE_UNUSABLE_EXIT = 69
+# An attempt whose job relies on build outputs another job's build left in a checkout here (rows
+# `via` `key`) that no checkout holds any more: a miss, the outputs are built here (`checkouts.KeysGone`).
+KEYS_GONE_EXIT = 68
 # Queue cgroup reclaim rates that, together in one tick, count as reclaim thrash.
 THRASH_REFAULT_MIB_S = 40.0
 THRASH_SCAN_MIB_S = 100.0
@@ -1100,6 +1104,59 @@ def job_roots(manifest: dict[str, Any]) -> dict[str, str]:
     return roots
 
 
+def source_identity(manifest: dict[str, Any]) -> str | None:
+    """The source identity of a job's checkouts (`gittree.joined_identity`): its commit's tree, then
+    each second repository's; None for a job without a commit."""
+    src = manifest.get("source")
+    if not isinstance(src, dict) or not src.get("tree"):
+        return None
+    repos = src.get("repositories") or {}
+    return joined_identity(str(src["tree"]), {str(n): r.get("tree") for n, r in repos.items()})
+
+
+def checkout_key(job: dict[str, Any]) -> str:
+    """The checkout job `job` runs in on a build server (docs/queue.md, "Build outputs per host"):
+    one of its source identity, shared by every job of that identity there, unless the job's
+    writers return results, which change its tree: then its own (its id)."""
+    ident = source_identity(job["manifest"])
+    if ident is None or result_writers(job):
+        return str(job["id"])
+    return f"tree:{ident}"
+
+
+def shares_checkout(job: dict[str, Any]) -> bool:
+    """Whether job `job` runs in the checkout of its source identity, with the others of it."""
+    return checkout_key(job) != str(job["id"])
+
+
+@dataclass(frozen=True)
+class JobKeys:
+    """A job's checkout (`checkout_key`), whether it shares it (`shares_checkout`) and its builds'
+    keys (`build_keys`, for a sharing job only): each walks its manifest, so a tick takes them
+    once per job (`job_keys`)."""
+    checkout: str
+    shares: bool
+    builds: dict[str, str]
+
+
+def job_keys(job: dict[str, Any]) -> JobKeys:
+    """`JobKeys` of job `job`."""
+    ck = checkout_key(job)
+    shares = ck != str(job["id"])
+    return JobKeys(ck, shares, build_keys(job) if shares else {})
+
+
+def build_keys(job: dict[str, Any]) -> dict[str, str]:
+    """The build key of each build of a job with a commit (`archive.build_key`, of its source
+    identity): a build runs once per key per build server, across the jobs of that identity."""
+    ident = source_identity(job["manifest"])
+    if ident is None:
+        return {}
+    specs = {s["id"]: s for s in job["manifest"].get("shards") or []}
+    roots = job_roots(job["manifest"])
+    return {b: archive_key(specs, b, roots, ident) for b, sp in specs.items() if sp.get("kind") == "build"}
+
+
 def archive_key(specs: dict[str, dict[str, Any]], build: str, roots: dict[str, str], source: str) -> str:
     """The archive key of build `build` made from sources of identity `source` (`archive.build_key`)."""
     sp = specs[build]
@@ -1112,27 +1169,28 @@ def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, roots: 
     """The spec of a pack or fetch row of build `base` (`archive`): one core, its own command key
     (its history is its own, not the build's), the build's outputs as its writes, each named by
     its repository (`archive.rooted`; an output in none keeps its path, and the pack refuses it)."""
+    first_s = first_estimate_s(action, more.pop("out_bytes", None))
     cmd = ["dasteam-archive", action, "--key", key, *(a for label, t in roots.items() for a in ("--root", f"{label}={t}"))]
     if action == "pack":
         cmd += ["--built-from", str(more.pop("built_from")), "--",
                 *sorted(rooted(w, roots) or os.path.normpath(w) for w in base.get("writes") or [])]
     return {**base, "id": sid, "instance_of": base["id"], "archive": action, "cmd": cmd, "cores": 1,
-            "expected_s": PACK_FIRST_S if action == "pack" else FETCH_FIRST_S, "timeout_s": None, "long": None,
+            "expected_s": first_s, "timeout_s": None, "long": None,
             "key_exact": f"queue-archive:{action}", "key_family": f"queue-archive:{action}",
             "profile": f"queue-archive/{action}", "workload": None, **more}
 
 
 def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, src_host: str, roots: dict[str, str],
-                     source: str) -> dict[str, Any]:
+                     source: str, out_bytes: int | None = None) -> dict[str, Any]:
     """The row that packs build `build`'s outputs made from sources of identity `source` on
     `src_host` (`host` is `src_host`: `B#pack@S`), or that fetches them from there to `host`
-    (`B@H`, after that pack)."""
+    (`B@H`, after that pack); `out_bytes`, the outputs' bytes there, gives its first estimate."""
     key = archive_key(specs, build, roots, source)
     if host == src_host:
         return _archive_spec(specs[build], pack_id(build, host), "pack", key, roots,
-                             kind="task", after=[], built_from=source)
-    return _archive_spec(specs[build], instance_id(build, host), "unpack", key, roots,
-                         after=[pack_id(build, src_host)])
+                             kind="task", after=[], built_from=source, out_bytes=out_bytes)
+    return _archive_spec(specs[build], instance_id(build, host), "fetch", key, roots,
+                         after=[pack_id(build, src_host)], archive_host=src_host, out_bytes=out_bytes)
 
 
 def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
@@ -1153,8 +1211,8 @@ def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
 def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Each of the job's shards by id: the manifest's, and the spec of each instance row `B@H`
     (`instance_of` `B`): build `B`'s, run on host `H` after the same builds (`after`). An archive
-    row's spec comes from its own records alone: a pack `B#pack@H`'s from its `archive_source`, a
-    fetch's from its host's `build_hosts` row (`via` `fetch:<S>`) and its `archive_source`; never
+    row's spec comes from its own records alone: a pack `B#pack@H`'s from its `archive_source` and
+    `archive_bytes`, a fetch's from its host's `build_hosts` row (`via` `fetch:<S>`) and those; never
     from the source host's row, which goes when that host's outputs are lost (a pack running there
     then ends like any shard of a lost worker, and the fetch after it is built instead)."""
     specs = {s["id"]: s for s in job["manifest"]["shards"]}
@@ -1172,11 +1230,11 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
         src = sh.get("archive_source")
         if PACK_MARK in sid:  # it packs the outputs the build made on its host
             if src:
-                specs[sid] = archive_row_spec(specs, base, host, host, roots, src)
+                specs[sid] = archive_row_spec(specs, base, host, host, roots, src, sh.get("archive_bytes"))
             continue
         src_host = fetch_source((rows.get((base, host)) or {}).get("via"))
         if src_host and src:  # it fetches them from the archive `src_host` packs
-            specs[sid] = archive_row_spec(specs, base, host, src_host, roots, src)
+            specs[sid] = archive_row_spec(specs, base, host, src_host, roots, src, sh.get("archive_bytes"))
         else:
             specs[sid] = {**specs[base], "id": sid, "instance_of": base}
     return specs
@@ -1646,6 +1704,8 @@ class RunningShardView:
     combined_typical_gib: float | None = None
     combined_bound_gib: float | None = None
     combined_mean_gib: float | None = None
+    # The checkout its job runs in on its worker (`checkout_key`), None: its job's own.
+    checkout_key: str | None = None
 
     @property
     def eff_typical_gib(self) -> float:
@@ -1666,8 +1726,8 @@ class RunningShardView:
         return expected_remaining_s(max(0.0, now - self.started_at), self.expected_s, self.timeout_s)
 
     def write_scope(self) -> WriteScope:
-        """The tree this running shard writes: its job's on its worker."""
-        return (self.job_id, self.worker)
+        """The tree this running shard writes: its job's checkout on its worker (`checkout_key`)."""
+        return (self.checkout_key or self.job_id, self.worker)
 
 
 @dataclass
@@ -1698,6 +1758,11 @@ class CandidateShard:
     pin: str | None = None
     # The workers whose checkout of its job's commit could not be had (`jobs.tree_unusable`).
     tree_unusable: frozenset[str] = frozenset()
+    # The checkout its job runs in on a host (`checkout_key`), None: its job's own.
+    checkout_key: str | None = None
+    # Its build key, when it is a build of a job that shares its checkout (`build_keys`): of the
+    # ready builds of one key in one checkout the plan starts one per tick, in its own order.
+    build_key: str | None = None
     # The placement pass's choice for it, for the start event: host, predicted start, run and
     # finish there, and each eligible host's predicted finish.
     placed: dict[str, Any] | None = field(default=None, repr=False, compare=False)
@@ -1744,9 +1809,10 @@ class CandidateShard:
         )
 
     def write_scope(self, host: str | None = None) -> WriteScope:
-        """Where this candidate writes on `host` (its placement when omitted; None before it)."""
+        """Where this candidate writes on `host` (its placement when omitted; None before it): its
+        job's checkout there (`checkout_key`)."""
         landing = self.target if host is None else host
-        return None if landing is None else (self.job_id, landing)
+        return None if landing is None else (self.checkout_key or self.job_id, landing)
 
     def place(self, worker: str | None) -> None:
         """Hold its estimate on `worker` in its fields: it starts there."""
@@ -1814,6 +1880,10 @@ class PlanResult:
     packs: list[tuple[str, str, str]] = field(default_factory=list)
     # Each ready shard placed this tick: (job id, shard id) -> its placement (`CandidateShard.placed`).
     placed: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    # The builds this tick's placed shards need on their hosts and that are not there: each
+    # `(job id, build shard id, host)`. A build asked for on a host that is not among them and
+    # not started there is withdrawn (the dispatcher's `_withdraw_builds`).
+    wanted: set[tuple[str, str, str]] = field(default_factory=set)
 
 
 def _pool_conflict(
@@ -2293,6 +2363,15 @@ def plan(
         host = (job["manifest"].get("pin") or {}).get("host")
         return None if host is None else str(host)
 
+    # Each job's checkout and build keys, once per plan (`job_keys`).
+    keys_of: dict[str, JobKeys] = {}
+
+    def _keys(job: dict[str, Any]) -> JobKeys:
+        got = keys_of.get(job["id"])
+        if got is None:
+            got = keys_of[job["id"]] = job_keys(job)
+        return got
+
     # Build ready candidate list
     candidates: list[CandidateShard] = []
     for job in jobs:
@@ -2341,6 +2420,10 @@ def plan(
                     requires=frozenset(spec.get("requires") or ()),
                     pin=_pin(job),
                     tree_unusable=frozenset(job.get("tree_unusable") or ()),
+                    checkout_key=_keys(job).checkout,
+                    # A build of a job that shares its checkout (`same-key-build` below).
+                    build_key=(_keys(job).builds.get(sh["shard_id"])
+                               if _keys(job).shares and not spec.get("instance_of") else None),
                 )
             )
 
@@ -2419,6 +2502,8 @@ def plan(
 
     # Track mutable global resources as we commit starts in this tick
     active_writes = [(r.write_scope(), r.writes) for r in running if r.writes]
+    # The build keys of the builds this plan starts, by checkout (`CandidateShard.build_key`).
+    keys_started: set[tuple[str | None, str]] = set()
     running_pools: dict[str, int] = {}
     for r in running:
         for pk, pv in r.pools.items():
@@ -2501,7 +2586,8 @@ def plan(
                 expected_s=0.0, est=default_plan_estimate(history, spec) if estimate is None else None,
                 has_commit=isinstance(job["manifest"].get("source"), dict),
                 requires=frozenset(spec.get("requires") or ()),
-                pin=_pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()))
+                pin=_pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()),
+                checkout_key=_keys(job).checkout)
             if estimate is not None:
                 got.estimator = functools.partial(estimate, got)
         return got
@@ -2627,8 +2713,8 @@ def plan(
     def _archive_s(job_id: str, b: str, host: str, src: str) -> float | None:
         """The predicted duration of the row that packs build `b`'s outputs on `src` (`host` is
         `src`) or fetches them from there to `host`, on its host: its own estimate there, from its
-        history (`queue-archive:pack`, `queue-archive:unpack`), `PACK_FIRST_S` or `FETCH_FIRST_S`
-        before its first run (`archive_row_spec`). None without the identity of the sources `b`
+        history (`queue-archive:pack`, `queue-archive:fetch`), before its first run from the bytes of
+        the outputs on `src` (`archive.first_estimate_s`, `archive_row_spec`). None without the identity of the sources `b`
         was built from on `src`."""
         specs = _facts(job_id)[0]
         sid = pack_id(b, src) if host == src else instance_id(b, host)
@@ -2638,7 +2724,8 @@ def plan(
                         if r["build_id"] == b and r["host"] == src), None)
             if row is None or not row.get("source"):
                 return None
-            spec = archive_row_spec(specs, b, host, src, job_roots(jobs_by_id[job_id]["manifest"]), str(row["source"]))
+            spec = archive_row_spec(specs, b, host, src, job_roots(jobs_by_id[job_id]["manifest"]), str(row["source"]),
+                                    row.get("out_bytes"))
         return _shard_cand(job_id, sid, spec).est_on(host).expected_s
 
     def _fetch_s(job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
@@ -2726,13 +2813,22 @@ def plan(
         e = c.est_on(best.name)
         ahead[best.host] = _ahead(best) + e.cores * e.expected_s
         _record_end(best, c, start_s, run_s)
-        _ask(c, best.host, missing)
+        # The builds are asked for only when their outputs bind its start there: while it waits
+        # there for the work ahead, a core floor or memory longer, its placement may still change
+        # (it is revised every tick), and a build asked for now would be one it does not need.
+        if ready_s >= start_s:
+            _ask(c, best.host, missing)
         c.target = best.host
         c.placed = targets[key] = {
             "host": best.host, "start_s": _secs(start_s), "run_s": _secs(run_s),
             **({"ready_s": _secs(ready_s)} if ready_s > 0 else {}),
             "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()}}
     res.placed = targets
+    for (job_id, sid), where in targets.items():
+        host = where.get("host")
+        for b in _builds_before(job_id, sid) if host is not None else ():
+            if (host_builds(job_id, b, host) or (None,))[0] != "done":
+                res.wanted.add((job_id, b, host))
     # A shard placed on a host its build outputs have not reached waits there for them.
     for c in pool_cands:
         if c.placed is not None and "ready_s" in c.placed:  # None: never (it failed there)
@@ -2773,6 +2869,9 @@ def plan(
         ]
         if elig and all(excl_whys):
             return None, excl_whys[0]
+        if cand.build_key is not None and (cand.checkout_key, cand.build_key) in keys_started:
+            # Another job's build of the same key starts this tick: this one's outputs come of it.
+            return None, "same-key-build"
         if cand.spec.get("writes"):
             cand_scope = cand.write_scope()
             for scope, ws in active_writes:
@@ -2869,6 +2968,8 @@ def plan(
         for pk, pv in (c.spec.get("pools") or {}).items():
             running_pools[pk] = running_pools.get(pk, 0) + pv
         running_jobs.add(c.job_id)
+        if c.build_key is not None:
+            keys_started.add((c.checkout_key, c.build_key))
         running_count += 1
         # Provisional debit (~1 tick) so one member doesn't grab all slots in one tick
         c_key = f"{c.team}|{c.prio}"

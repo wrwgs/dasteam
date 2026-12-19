@@ -34,7 +34,7 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sam
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import cache_prune, checkouts, mirror, source
+from . import archive, cache_prune, checkouts, mirror, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .services import MachineServices
@@ -66,6 +66,11 @@ def validate_worker_name(name: str) -> str:
     if not clean or not WORKER_NAME_RE.match(clean):
         raise UsageError(f"invalid worker name {name!r}: use 1-64 chars of [A-Za-z0-9._-]")
     return clean
+
+
+# The directory of a worker's build archives, under its checkouts directory (`archive`).
+ARCHIVES = ".archives"
+ARCHIVE_EVICT_EVERY_S = 60.0
 
 
 def worker_state_key(name: str) -> str:
@@ -176,6 +181,11 @@ class QueueWorker:
         self.checkouts_dir.mkdir(parents=True, exist_ok=True)
         kept = self.qcfg.checkout_limit if checkout_limit is None else checkout_limit
         self.checkouts = checkouts.CheckoutPool(self.checkouts_dir, remote, kept)
+        # The build archives this server packs, kept on its own disk and fetched from it by other
+        # servers over ssh (`archive`); evicted here under `archive_cache_gib`, never one the
+        # dispatcher lists as in use (`archives_in_use` of its command).
+        self.archive_dir = self.checkouts_dir / ARCHIVES
+        self._archives_evicted_at = 0.0
         # The mirror store of `dasteam mirror` on this host, which the worker collects.
         self.mirror_root = (mirror_root if mirror_root is not None else os.environ.get(mirror.ROOT_ENV, "")) or None
         # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
@@ -410,7 +420,10 @@ class QueueWorker:
             # commit fetched first, and maps the checkout root into the run there.
             tree = {"checkout": True, "checkouts": str(self.checkouts_dir), "url": self.checkouts.url,
                     "limit": self.checkouts.limit, "source": src, "job": job_id,
-                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None}
+                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None,
+                    # Shared with the other jobs of its source identity, and the build outputs it
+                    # relies on there (`checkouts`).
+                    "share": bool(spec.get("share_checkout")), "need_keys": list(spec.get("need_keys") or [])}
         if shared_io and spec.get("log_path") and spec.get("out_dir"):
             log_p = Path(str(spec["log_path"]))
             out_dir = Path(str(spec["out_dir"]))
@@ -454,7 +467,9 @@ class QueueWorker:
             # Archive transfer (`archive`): that the runner records the tree's source identity,
             # and a pack or fetch row's action and archive directory (mapped into the checkout by
             # the runner).
-            **{k: spec[k] for k in ("source_identity", "source_root", "source_repositories", "archive", "archive_dir") if k in spec},
+            **{k: spec[k] for k in ("source_identity", "source_root", "source_repositories", "archive", "archive_from", "output_paths") if k in spec},
+            **({"archive_dir": str(self.archive_dir)} if spec.get("archive") == "pack" else {}),
+            **({"build_key": spec["build_key"]} if spec.get("build_key") else {}),
             # A shard of a job with a commit in a checkout: the results it brings in and returns (`results`).
             **({"writes_back": spec["writes_back"]} if tree is not None and tree.get("checkout")
                and isinstance(spec.get("writes_back"), dict) else {}),
@@ -646,6 +661,21 @@ class QueueWorker:
             self._limits_n += 1
             self._limits_restored[f"{self._limits_run}.{self._limits_n}"] = {"file": name, "old": old, "new": new}
 
+    def _evict_archives(self, in_use: set[str], now: float) -> None:
+        """Keep this server's archives under `archive_cache_gib`, least recently used out first,
+        never one a pack or fetch row of an active job has yet to use (`in_use`, the
+        dispatcher's list), once a minute."""
+        if now - self._archives_evicted_at < ARCHIVE_EVICT_EVERY_S:
+            return
+        self._archives_evicted_at = now
+        try:
+            gone = archive.evict(self.archive_dir, int(self.qcfg.archive_cache_gib * 2**30), in_use)
+        except OSError as e:
+            print(f"queue worker {self.name}: archive eviction failed: {e}", file=sys.stderr, flush=True)
+            return
+        if gone:
+            print(f"queue worker {self.name}: archives evicted: {', '.join(gone)}", file=sys.stderr, flush=True)
+
     def tick(self) -> dict[str, Any]:
         """Run one worker reconciliation & heartbeat tick and publish `worker:<name>:state`."""
         self._reap_runners()
@@ -671,6 +701,8 @@ class QueueWorker:
             self._done_tokens.add(tok)
         for rid in cmd.get("ack_limits") or []:
             self._limits_restored.pop(str(rid), None)
+        if "archives_in_use" in cmd:
+            self._evict_archives(set(cmd.get("archives_in_use") or []), now)
         for rid in cmd.get("ack_services") or []:
             self.services.restarted.pop(str(rid), None)
         probes = cmd.get("capabilities")
@@ -1007,6 +1039,10 @@ class QueueWorker:
             "services_mem_gib": self.services.mem_gib(table, shard_pgids),
             "services_restarted": dict(self.services.restarted),
         }
+        if self.config.machine.ssh:
+            # Where other servers fetch this one's archives from (`archive.source_command`).
+            state["archive"] = {"ssh": self.config.machine.ssh, "dir": str(self.archive_dir),
+                                "python": sys.executable, "path": str(Path(archive.__file__).resolve().parents[2])}
         if (isinstance(self.store, RemoteStore) and self._events_ready.is_set() and self.config.url
                 and self.config.url.startswith(("http://", "https://"))):
             # Advertise only once the event stream is connected: an earlier command push would be
@@ -1016,6 +1052,9 @@ class QueueWorker:
             state["nfs"] = nfs
         state["trees"] = self.checkouts.snapshots()  # by job: the commit its checkout is at
         state["checkouts"] = self.checkouts.summary()
+        # The build keys whose outputs a job may use here (`checkouts.CheckoutPool.keys`): a build
+        # runs once per key per server.
+        state["build_keys"] = self.checkouts.keys()
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}
         elif probes:

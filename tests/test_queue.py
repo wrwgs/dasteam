@@ -500,7 +500,8 @@ class TestSchedulerPolicies(unittest.TestCase):
             return {
                 "id": jid, "who": jid, "team": "default", "prio": "medium", "state": "queued",
                 "created_at": now - age, "cancel_requested": False, "cancel_shards": [],
-                "manifest": {"source": COMMIT, "shards": [{
+                # As submit records it: its writes come back as a result (`result_writers`).
+                "manifest": {"source": {**COMMIT, "writes": {"s1": writes}}, "shards": [{
                     "id": "s1", "cores": cores, "expected_s": 600.0, "writes": writes,
                     "pools": pools or {}, "key_exact": f"k|{jid}", "key_family": "k|cmd",
                 }]},

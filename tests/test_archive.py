@@ -1,8 +1,11 @@
-"""Build outputs as one archive on the shared directory (`archive`): pack, unpack, eviction.
+"""Build outputs as one archive kept by the server that packed it (`archive`): pack, the stream
+another server fetches it by, eviction.
 
 The archive's compressor is the `zstd` binary, which the test host need not have: `zstd_on_path`
 puts a stand-in first on `PATH` that frames the stream (a header on compress, checked and removed
-on decompress), so a reader that did not decompress fails as it would with zstd's format."""
+on decompress), so a reader that did not decompress fails as it would with zstd's format. A fetch
+reads the stream of `send` run here, as the packing server runs it for an ssh connection;
+`ssh_on_path` puts a stand-in `ssh` first on `PATH` that runs the remote command on this host."""
 
 from __future__ import annotations
 
@@ -32,6 +35,32 @@ if "-d" in sys.argv[1:]:
 else:
     sys.stdout.buffer.write(magic + data)
 """
+
+
+_SSH_STAND_IN = """#!/bin/sh
+# ssh [-o OPTION]... HOST COMMAND: the remote command, run here by the shell as ssh's would.
+while [ "$1" = "-o" ]; do shift 2; done
+shift
+exec sh -c "$*"
+"""
+
+_SRC = str(Path(archive.__file__).resolve().parents[2])
+
+
+@contextlib.contextmanager
+def ssh_on_path() -> Iterator[None]:
+    """A stand-in `ssh` first on `PATH` (module docstring), for this process and its children."""
+    with tempfile.TemporaryDirectory() as td:
+        exe = Path(td) / "ssh"
+        exe.write_text(_SSH_STAND_IN)
+        exe.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{td}{os.pathsep}{os.environ.get('PATH', '')}"}):
+            yield
+
+
+def server(archives: Path) -> dict[str, str]:
+    """What a packing server's worker publishes for `archives` (`archive.source_command`)."""
+    return {"ssh": "packer.test", "dir": str(archives), "python": sys.executable, "path": _SRC}
 
 
 @contextlib.contextmanager
@@ -79,10 +108,18 @@ class ArchiveCase(unittest.TestCase):
         self.built_from = self.ident(self.home)
         self.zstd = zstd_on_path()
         self.zstd.__enter__()
+        self.ssh = ssh_on_path()
+        self.ssh.__enter__()
 
     def tearDown(self) -> None:
+        self.ssh.__exit__(None, None, None)
         self.zstd.__exit__(None, None, None)
         self._td.cleanup()
+
+    def fetch(self, roots: dict[str, str], ident: str | None, key: str | None = None) -> tuple[bool, str]:
+        """Fetch the archive into `roots` from this test's packing server, over (stand-in) ssh."""
+        key = key or self.key()
+        return archive.fetch(archive.source_command(server(self.archives), key), key, roots, ident)
 
     def ident(self, root: Path) -> str:
         got, why = gittree.identity(root)
@@ -110,7 +147,7 @@ class TestPackUnpack(ArchiveCase):
         self.assertTrue(ok, what)
         self.assertTrue(archive.paths(self.archives, self.key())[0].name.endswith(".tar.zst"))
         tgt = self.target()
-        ok, what = archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
         self.assertTrue(ok, what)
         for rel in ("pkg/.lake/build/lib/A.olean", "pkg/.lake/build/lib/New.olean"):
             self.assertEqual((tgt / rel).read_bytes(), (self.home / rel).read_bytes())
@@ -121,20 +158,20 @@ class TestPackUnpack(ArchiveCase):
         # The file is outside the build's directory (pkg/): in dep/, which it reads as a path dependency.
         self.assertTrue(self.pack()[0])
         tgt = self.target({"dep/B.lean": "def b := 5"})
-        ok, what = archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
         self.assertFalse(ok)
         self.assertIn("other sources", what)
         self.assertFalse((tgt / "pkg/.lake").exists())
 
     def test_an_unknown_identity_does_not(self) -> None:
         self.assertTrue(self.pack()[0])
-        self.assertFalse(archive.unpack(self.archives, self.key(), {"self": str(self.target())}, None)[0])
+        self.assertFalse(self.fetch({"self": str(self.target())}, None)[0])
 
     def test_a_lost_archive_is_a_miss(self) -> None:
         self.assertTrue(self.pack()[0])
         archive.paths(self.archives, self.key())[0].unlink()
         tgt = self.target()
-        ok, what = archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
         self.assertFalse(ok)
         self.assertIn("not there", what)
 
@@ -216,7 +253,7 @@ class TestPackUnpack(ArchiveCase):
         tgt = self.target()
         with mock.patch.dict(os.environ, {"PATH": str(self.tmp / "no-bin")}):
             self.assertIn("zstd", str(archive.zstd_missing()))
-            ok, what = archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.built_from)
+            ok, what = self.fetch({"self": str(tgt)}, self.built_from)
             self.assertEqual((ok, what), (False, "the zstd binary is not on PATH"))
             self.assertFalse((tgt / "pkg/.lake").exists())
 
@@ -227,9 +264,49 @@ class TestPackUnpack(ArchiveCase):
         cache.write_bytes(b"cached")
         (tgt / "pkg/.lake/build/lib").mkdir(parents=True)
         os.link(cache, tgt / "pkg/.lake/build/lib/A.olean")
-        self.assertTrue(archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))[0])
+        self.assertTrue(self.fetch({"self": str(tgt)}, self.ident(tgt))[0])
         self.assertEqual(cache.read_bytes(), b"cached")
         self.assertEqual((tgt / "pkg/.lake/build/lib/A.olean").read_bytes(), b"olean-A" * 100)
+
+    def test_a_pack_does_not_wait_for_the_disk(self) -> None:
+        # The archive is reproducible and a torn one is refused at the fetch: no fsync.
+        with mock.patch("os.fsync", side_effect=AssertionError("fsync")):
+            ok, what = self.pack()
+        self.assertTrue(ok, what)
+
+    def test_a_torn_stream_is_a_miss(self) -> None:
+        # The connection or the packing server goes away halfway: the stream ends early.
+        self.assertTrue(self.pack()[0])
+        size = archive.paths(self.archives, self.key())[0].stat().st_size
+        send = archive.source_command(server(self.archives), self.key())
+        torn = ["sh", "-c", f'{send[-1]} | head -c {size // 2 + 200}']
+        tgt = self.target()
+        ok, what = archive.fetch(torn, self.key(), {"self": str(tgt)}, self.ident(tgt))
+        self.assertFalse(ok)
+        self.assertTrue("torn" in what or "exited" in what, what)
+
+    def test_a_stream_torn_inside_a_file_leaves_no_part_of_it(self) -> None:
+        # The stream ends in the middle of an output file: the fetch is a miss, and every file it
+        # left is whole (the build that then runs there may take a file it finds as its own).
+        big = os.urandom(1 << 18)
+        (self.home / "pkg/.lake/build/lib/Big.olean").write_bytes(big)
+        self.assertTrue(self.pack()[0])
+        at = archive.paths(self.archives, self.key())[0].read_bytes().index(big[:64]) + len(big) // 2
+        send = archive.source_command(server(self.archives), self.key())
+        tgt = self.target()
+        ok, what = archive.fetch(["sh", "-c", f"{send[-1]} | head -c {at}"], self.key(), {"self": str(tgt)},
+                                 self.ident(tgt))
+        self.assertFalse(ok)
+        self.assertIn("torn", what)
+        left = [p for p in (tgt / "pkg/.lake").rglob("*") if p.is_file()]
+        for p in left:
+            self.assertEqual(p.read_bytes(), (self.home / p.relative_to(tgt)).read_bytes(), p)
+        self.assertNotIn(tgt / "pkg/.lake/build/lib/Big.olean", left)
+
+    def test_the_stream_is_read_from_the_packing_servers_address(self) -> None:
+        cmd = archive.source_command({"ssh": "u@m2", "dir": "/d", "python": "/py", "path": "/src"}, "k")
+        self.assertEqual(cmd[:4], ["ssh", "-o", "BatchMode=yes", "u@m2"])
+        self.assertEqual(cmd[4], "env PYTHONPATH=/src /py -m dasteam.queue.archive send --dir /d --key k")
 
     def test_the_key_names_no_host_tree_and_no_attempt(self) -> None:
         tgt = self.target()
@@ -246,9 +323,19 @@ class TestPackUnpack(ArchiveCase):
                              "--", *OUTPUTS], env=env, capture_output=True).returncode
         self.assertEqual(rc, 0)
         tgt = self.target({"dep/B.lean": "other"})
-        miss = subprocess.run([*base, "unpack", *common, "--root", f"self={tgt}"],
-                              env={**env, archive.IDENT_ENV: self.ident(tgt)}, capture_output=True)
+        fetch = [*base, "fetch", "--from", json.dumps(server(self.archives)), "--key", self.key(), "--root", f"self={tgt}"]
+        miss = subprocess.run(fetch, env={**env, archive.IDENT_ENV: self.ident(tgt)}, capture_output=True)
         self.assertEqual(miss.returncode, archive.ARCHIVE_MISS_EXIT, miss.stdout)
+        self.assertIn(b"other sources", miss.stdout)
+        tgt = self.target()
+        got = subprocess.run([*fetch[:-1], f"self={tgt}"], env={**env, archive.IDENT_ENV: self.ident(tgt)},
+                             capture_output=True)
+        self.assertEqual(got.returncode, 0, got.stdout + got.stderr)
+        self.assertEqual((tgt / "pkg/.lake/build/lib/New.olean").read_bytes(), b"olean-N")
+        unnamed = subprocess.run([*fetch[:5], "{}", *fetch[6:]], env={**env, archive.IDENT_ENV: self.ident(tgt)},
+                                 capture_output=True)
+        self.assertEqual(unnamed.returncode, archive.ARCHIVE_MISS_EXIT)
+        self.assertIn(b"[machine] ssh", unnamed.stdout)
 
 
 class TestSecondRepository(ArchiveCase):
@@ -268,7 +355,7 @@ class TestSecondRepository(ArchiveCase):
         tgt, tgt_paired = self.target(), self.tmp / "w" / "co-1234"
         tgt_paired.mkdir(parents=True)
         there = {"self": str(tgt), "repos/paired": str(tgt_paired)}
-        ok, what = archive.unpack(self.archives, key, there, self.built_from)
+        ok, what = self.fetch(there, self.built_from, key)
         self.assertTrue(ok, what)
         self.assertEqual((tgt_paired / "target/ci/move").read_bytes(), b"binary")
         self.assertEqual((tgt / "pkg/.lake/build/lib/New.olean").read_bytes(), b"olean-N")
@@ -302,13 +389,13 @@ class TestEvict(ArchiveCase):
         self.assertIsNotNone(archive.record(self.archives, "busy"))
         self.assertIsNotNone(archive.record(self.archives, "new"))
 
-    def test_an_unpack_makes_an_archive_recent(self) -> None:
+    def test_a_fetch_makes_an_archive_recent(self) -> None:
         self.assertTrue(self.pack()[0])
         _, meta_p = archive.paths(self.archives, self.key())
         os.utime(meta_p, (time.time() - 1000, time.time() - 1000))
         self._archive("newer", 10, time.time() - 500)
         tgt = self.target()
-        self.assertTrue(archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))[0])
+        self.assertTrue(self.fetch({"self": str(tgt)}, self.ident(tgt))[0])
         size = archive.record(self.archives, self.key())["size"]  # type: ignore[index]
         self.assertEqual(archive.evict(self.archives, size), ["newer"])
 

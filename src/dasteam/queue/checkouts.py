@@ -7,9 +7,15 @@ machine's config names (`[machine] remote`), under `--checkouts DIR`. Under `DIR
 that prepares a checkout and by the worker that releases one; per checkout a second lock
 serialises its preparation.
 
-- Lease: the job's first shard on the host (`sync`) fetches the commit (only the objects the
-  mirror lacks) and leases the ready checkout of the project with the fewest files differing from
-  the commit (ties: the most recently used), else adds one. Each prepared checkout's commit has a
+- Lease: a checkout is of one source identity, and every job of that identity on the host that
+  returns no results runs in it (`share`): such a job's first shard joins the leased checkout of
+  its identity when there is one. A job whose writers return results changes its tree, so its
+  checkout is its own. Otherwise the job's first shard on the host (`sync`) fetches the commit (only
+  the objects the mirror lacks) and leases the ready checkout of the project that holds the
+  outputs it relies on (`need_keys`: build keys done in that checkout since it was last switched,
+  `keys`), else the one with the fewest files differing from the commit (ties: the most recently
+  used), else adds one; a lease that relies on outputs no checkout holds raises. A checkout is
+  switched only when no job holds it. Each prepared checkout's commit has a
   `refs/dasteam/checkouts/<id>` ref in the mirror, so the next fetch can negotiate from what the
   host actually holds even when the server has swept its own refs. The number of checkouts leased
   at once is the number of jobs of the project the host runs at once; `limit` bounds ready ones.
@@ -24,8 +30,9 @@ serialises its preparation.
   cannot be had (the server's gc may replace a pack a fetch over a network filesystem reads).
 - Collection: the worker's collection thread runs git's garbage collection of each mirror in the
   foreground under the project's fetch lock (`gc`), so it never runs beside a fetch.
-- Release: when the job is no longer listed by the dispatcher and runs nothing here, its
-  checkout goes back to `ready`; one whose preparation did not finish is evicted, as are the
+- Release: when the job is no longer listed by the dispatcher and runs nothing here, it leaves
+  its checkout, which goes back to `ready` once no job holds it; one whose preparation did not
+  finish is evicted, as are the
   least recently used ready ones over `limit`. Eviction renames the tree to `DIR/.trash-co-*`,
   which the worker removes off its heartbeat, and prunes the mirror's worktree records.
 - The mirror's worktree records change one at a time (`worktree add`, `worktree prune`, under
@@ -42,7 +49,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
 from ..util import atomic_write_text
 from .gittree import GitError, gc_auto, git
@@ -55,6 +62,11 @@ CHECKOUT_REFS = "refs/dasteam/checkouts/"
 
 class CheckoutError(Exception):
     """A job's checkout cannot be prepared or is not the one its job's shards ran in."""
+
+
+class KeysGone(CheckoutError):
+    """No checkout holds the build outputs a job relies on here any more (`need_keys`): the one
+    that held them was switched since its worker reported them. A miss: they are built here."""
 
 
 def _valid_name(value: object, n: int) -> bool:
@@ -177,13 +189,18 @@ class CheckoutPool:
         return sum(1 for p in out.split(b"\0") if p)
 
     # -- lease, prepare, release -------------------------------------------------------------
-    def prepare(self, job: str, project: str, commit: str, *, sync: bool, repository: str = "") -> tuple[Path, str]:
-        """The checkout job `job` runs in, at `commit`, and how it was had: `reused` (prepared by
-        an earlier shard of the job), `switched` (a ready checkout moved to the commit) or `added`
-        (module docstring). A job holds one checkout of its workspace's commit (`repository` "")
-        and one of each of its second repositories' (`repository` its name), each its own lease,
-        released with the job's. Raises `CheckoutError` or `GitError`."""
+    def prepare(self, job: str, project: str, commit: str, *, sync: bool, repository: str = "",
+                tree: str | None = None, share: bool = False, need_keys: Iterable[str] = ()) -> tuple[Path, str]:
+        """The checkout job `job` runs in, at `commit` (of source identity `tree`), and how it was
+        had: `reused` (prepared by an earlier shard of the job), `shared` (the leased checkout of
+        its identity, prepared for another job; `share`: the job returns no results),
+        `switched` (a ready checkout moved to the commit) or `added` (module docstring). A job holds
+        one checkout of its workspace's commit (`repository` "") and one of each of its second
+        repositories' (`repository` its name), each its own lease, left with the job's.
+        `need_keys`: the build keys whose outputs the job relies on here. Raises `CheckoutError`
+        or `GitError`."""
         what = f"job {job}" if not repository else f"job {job}'s repository {repository}"
+        need = set(need_keys)
         if sync:
             mirror = self.fetch(project, commit)
         else:
@@ -193,8 +210,18 @@ class CheckoutPool:
             if row is None:
                 if not sync:
                     raise CheckoutError(f"{what} holds no checkout on this host")
-                ready = [r for r in rows if r.get("state") == "ready" and r.get("project") == project]
-                ready.sort(key=lambda r: (self._differing(mirror, r.get("prepared"), commit),
+                joined = next((r for r in rows if share and tree and _shares(r, project, repository, tree)
+                               and need <= set(r.get("keys") or [])), None)
+                if joined is not None:
+                    joined["jobs"] = [*_jobs(joined), job]
+                    joined["commits"] = {**(joined.get("commits") or {}), job: commit}
+                    joined["last_used"] = time.time()
+                    return Path(joined["path"]), "shared"
+                ready = [r for r in rows if r.get("state") == "ready" and r.get("project") == project
+                         and need <= set(r.get("keys") or [])]
+                if need and not ready:
+                    raise KeysGone(f"no checkout on this host holds the outputs {what} relies on")
+                ready.sort(key=lambda r: (r.get("tree") != tree, self._differing(mirror, r.get("prepared"), commit),
                                           -float(r.get("last_used") or 0)))
                 if ready:
                     row = ready[0]
@@ -203,11 +230,19 @@ class CheckoutPool:
                     row = {"id": cid, "project": project, "path": str(self.dir / project / cid), "prepared": None}
                     rows.append(row)
                 # What the job's shards did to it (`results`): the results applied, the shards that
-                # ran in it and the undeclared writes reported, for this lease only.
-                row.update(state="leased", job=job, repository=repository, commit=commit, last_used=time.time(),
-                           applied=[], runs={}, undeclared=[])
-            elif row.get("commit") != commit:
-                raise CheckoutError(f"{what} holds a checkout of {row.get('commit')}, not {commit}")
+                # ran in it and the undeclared writes reported, for this lease only, each by job.
+                row.pop("job", None)
+                row.update(state="leased", jobs=[job], commits={job: commit}, share=bool(share and tree),
+                           repository=repository, commit=commit, last_used=time.time(), ready_for=None,
+                           applied=[], runs={}, undeclared=[], declared={})
+                # A checkout's keys name outputs of exactly its `tree`: outputs of other sources are
+                # none of these, and a lease that may change its sources (one whose writers return
+                # results, `share` false) holds none, at its lease and at its release.
+                if row.get("tree") != tree or not row["share"]:
+                    row["keys"] = []
+                row["tree"] = tree
+            elif _commit_of(row, job) != commit:
+                raise CheckoutError(f"{what} holds a checkout of {_commit_of(row, job)}, not {commit}")
             path = Path(row["path"])
             cid = row["id"]
         fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
@@ -215,7 +250,9 @@ class CheckoutPool:
             fcntl.flock(fd, fcntl.LOCK_EX)
             with self._locked() as rows:
                 cur = next((r for r in rows if r["id"] == cid), {})
-                if cur.get("job") == job and cur.get("prepared") == commit and cur.get("ready_for") == job:
+                # Prepared within this lease (`ready_for`: by which of its jobs): one it joined, or
+                # one an earlier shard of the job prepared.
+                if _leased(cur, job, repository) and cur.get("prepared") is not None and cur.get("ready_for"):
                     return path, "reused"
                 if not sync:
                     raise CheckoutError(f"the checkout of {what} was not prepared at {commit}")
@@ -258,15 +295,19 @@ class CheckoutPool:
             os.close(fd)
 
     def lease_record(self, cid: str) -> dict[str, Any]:
-        """The lease fields of checkout `cid` (`applied`, `runs`, `undeclared`)."""
+        """The lease fields of checkout `cid` (`applied`, `runs`, `undeclared`, `declared`)."""
         with self._locked() as rows:
             row = next((r for r in rows if r["id"] == cid), {})
-            return {k: row.get(k) for k in ("applied", "runs", "undeclared")}
+            return {k: row.get(k) for k in ("applied", "runs", "undeclared", "declared")}
 
     def note(self, cid: str, *, applied: list[str] | None = None, run: tuple[str, float, float | None] | None = None,
-             undeclared: list[str] | None = None) -> None:
+             undeclared: list[str] | None = None, key: str | None = None,
+             declared: tuple[str, list[str]] | None = None) -> None:
         """Record on checkout `cid`'s lease: results now applied to it, a shard's run (its start,
-        and its end once it ended), undeclared writes reported."""
+        and its end once it ended; `runner._run_name` names the shard with its job), undeclared writes
+        reported (once per lease, by the shard that found them), a build key whose outputs are now
+        in it (`key`, kept until the checkout is switched to other sources), and a job's declared
+        writes (`declared`: no undeclared write of any job holding it)."""
         with self._locked() as rows:
             row = next((r for r in rows if r["id"] == cid), None)
             if row is None:
@@ -277,18 +318,39 @@ class CheckoutPool:
                 row["runs"] = {**(row.get("runs") or {}), run[0]: [run[1], run[2]]}
             if undeclared:
                 row["undeclared"] = [*(row.get("undeclared") or []), *undeclared]
+            if declared is not None:
+                row["declared"] = {**(row.get("declared") or {}), declared[0]: list(declared[1])}
+            if key and row.get("share") and key not in (row.get("keys") or []):
+                row["keys"] = [*(row.get("keys") or []), key]
+
+    def keys(self) -> list[str]:
+        """The build keys whose outputs a job may use here: those of the ready checkouts and of the
+        leased ones it may join (`share`)."""
+        return sorted({k for r in self.rows() if r.get("state") == "ready" or (r.get("state") == "leased" and r.get("share"))
+                       for k in r.get("keys") or []})
 
     def release(self, keep_jobs: set[str], now: float) -> None:
         """Return the checkouts of jobs not in `keep_jobs` to `ready` (one never prepared for its
         job is evicted), and evict the least recently used ready ones over the limit."""
         gone: list[dict[str, Any]] = []
         with self._locked() as rows:
-            for row in [r for r in rows if r.get("state") == "leased" and r.get("job") not in keep_jobs]:
-                if row.get("ready_for") != row.get("job") or row.get("prepared") != row.get("commit"):
+            for row in [r for r in rows if r.get("state") == "leased"]:
+                left = [j for j in _jobs(row) if j in keep_jobs]
+                if left == _jobs(row):
+                    continue
+                if left:  # the others of its identity still hold it
+                    row["jobs"] = left
+                    row["commits"] = {j: c for j, c in (row.get("commits") or {}).items() if j in left}
+                    continue
+                if not row.get("ready_for") or row.get("prepared") is None:
                     rows.remove(row)
                     gone.append(row)
                 else:
-                    row.update(state="ready", job=None, repository=None, ready_for=None, last_used=now)
+                    row.pop("job", None)
+                    if not row.get("share"):  # its sources may have changed: of no known tree, no keys
+                        row.update(tree=None, keys=[])
+                    row.update(state="ready", jobs=[], commits={}, share=False, repository=None, ready_for=None,
+                               last_used=now)
             ready = sorted((r for r in rows if r.get("state") == "ready"), key=lambda r: float(r.get("last_used") or 0))
             while ready and len(ready) > self.limit:
                 row = ready.pop(0)
@@ -317,10 +379,11 @@ class CheckoutPool:
                 pass
 
     def snapshots(self) -> dict[str, str]:
-        """The commit of each prepared, leased checkout of a job's workspace, by job (for the dispatcher)."""
-        return {str(r["job"]): str(r["commit"]) for r in self.rows()
-                if _leased(r, r.get("job"), "") and r.get("ready_for") == r.get("job")
-                and r.get("prepared") == r.get("commit")}
+        """The commit of each prepared, leased checkout of a job's workspace, by job (for the
+        dispatcher): each job holding it, at its own commit of the checkout's identity."""
+        return {str(j): str(_commit_of(r, j)) for r in self.rows()
+                if r.get("state") == "leased" and not r.get("repository") and r.get("prepared")
+                and r.get("ready_for") for j in _jobs(r)}
 
     def summary(self) -> dict[str, Any]:
         """For the worker's state (`queue workers`)."""
@@ -329,6 +392,27 @@ class CheckoutPool:
                 "ready": sum(1 for r in rows if r.get("state") == "ready")}
 
 
+def _jobs(row: dict[str, Any]) -> list[str]:
+    """The jobs holding checkout `row` (a table from before shared checkouts names one, `job`)."""
+    jobs = row.get("jobs")
+    if isinstance(jobs, list):
+        return [str(j) for j in jobs]
+    return [str(row["job"])] if row.get("job") else []
+
+
+def _commit_of(row: dict[str, Any], job: str) -> Any:
+    """The commit job `job` holds checkout `row` at (of the checkout's identity)."""
+    return (row.get("commits") or {}).get(job, row.get("commit"))
+
+
 def _leased(row: dict[str, Any], job: Any, repository: str) -> bool:
-    """Whether `row` is the lease of job `job`'s checkout of `repository` ("" its workspace's)."""
-    return row.get("state") == "leased" and row.get("job") == job and str(row.get("repository") or "") == repository
+    """Whether `row` is a lease job `job` holds of its checkout of `repository` ("" its workspace's)."""
+    return row.get("state") == "leased" and job in _jobs(row) and str(row.get("repository") or "") == repository
+
+
+def _shares(row: dict[str, Any], project: str, repository: str, tree: str) -> bool:
+    """Whether a job of source identity `tree` that returns no results may join leased checkout
+    `row`: it is of that identity, prepared, and held only by such jobs."""
+    return (row.get("state") == "leased" and bool(row.get("share")) and row.get("tree") == tree
+            and row.get("project") == project and str(row.get("repository") or "") == repository
+            and row.get("prepared") is not None and bool(row.get("ready_for")))
