@@ -487,12 +487,12 @@ assert.equal(byId.modelbody.children.length, 0);
 
     def test_palette_settings(self) -> None:
         from dasteam.tui.web import ui_settings
-        for name in ("default", "solarized", "nord", "contrast"):
+        for name in ("default", "solarized", "nord", "contrast", "rose-pine", "dracula", "gruvbox", "everforest", "catppuccin", "tokyo-night"):
             ui, errors = ui_settings({"palette": name.upper()})
             self.assertEqual((ui["palette"], errors), (name, []))
         ui, errors = ui_settings({"palette": "sepia"})
         self.assertEqual(ui["palette"], "default")
-        self.assertEqual(errors, ["[web] palette: one of default, solarized, nord, contrast; using 'default'"])
+        self.assertEqual(errors, ["[web] palette: one of default, solarized, nord, contrast, rose-pine, dracula, gruvbox, everforest, catppuccin, tokyo-night; using 'default'"])
 
     def test_terminal_depth_settings(self) -> None:
         from dasteam.tui.web import ui_settings

@@ -8,7 +8,33 @@ from collections.abc import Iterator
 from pathlib import Path
 
 PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
-PALETTE_NAMES = ("default", "solarized", "nord", "contrast")
+PALETTE_NAMES = ("default", "solarized", "nord", "contrast", "rose-pine", "dracula", "gruvbox", "everforest", "catppuccin", "tokyo-night")
+ADOPTED_PAGE_VALUES = {
+    "rose-pine": {
+        "day": {"--text": "#575279", "--bg": "#faf4ed", "--selection": "#dfdad9", "--selection-text": "#575279"},
+        "night": {"--text": "#e0def4", "--bg": "#191724", "--selection": "#403d52", "--selection-text": "#e0def4"},
+    },
+    "dracula": {
+        "day": {"--text": "#1f1f1f", "--bg": "#fffbeb", "--selection": "#cfcfde", "--selection-text": "#1f1f1f"},
+        "night": {"--text": "#f8f8f2", "--bg": "#282a36", "--selection": "#44475a", "--selection-text": "#f8f8f2"},
+    },
+    "gruvbox": {
+        "day": {"--text": "#3c3836", "--bg": "#fbf1c7", "--selection": "#bdae93", "--selection-text": "#3c3836"},
+        "night": {"--text": "#ebdbb2", "--bg": "#282828", "--selection": "#665c54", "--selection-text": "#ebdbb2"},
+    },
+    "everforest": {
+        "day": {"--text": "#5c6a72", "--bg": "#fdf6e3", "--selection": "#eaedc8", "--selection-text": "#5c6a72"},
+        "night": {"--text": "#d3c6aa", "--bg": "#2d353b", "--selection": "#543a48", "--selection-text": "#d3c6aa"},
+    },
+    "catppuccin": {
+        "day": {"--text": "#4c4f69", "--bg": "#eff1f5", "--selection": "#dc8a78", "--selection-text": "#eff1f5"},
+        "night": {"--text": "#cdd6f4", "--bg": "#1e1e2e", "--selection": "#f5e0dc", "--selection-text": "#1e1e2e"},
+    },
+    "tokyo-night": {
+        "day": {"--text": "#3760bf", "--bg": "#e1e2e7", "--selection": "#b7c1e3", "--selection-text": "#3760bf"},
+        "night": {"--text": "#c0caf5", "--bg": "#1a1b26", "--selection": "#283457", "--selection-text": "#c0caf5"},
+    },
+}
 PALETTE_RE = re.compile(r':is\(:root, \.palette-scope\)\[data-palette="([^"]+)"\]\s*\{(.*?)^\}', re.MULTILINE | re.DOTALL)
 COLOUR_RE = re.compile(r"(--[\w-]+):\s*light-dark\((#[0-9a-f]{6}),\s*(#[0-9a-f]{6})\);")
 PANEL_RE = re.compile(r"--panel-day:\s*(#[0-9a-f]{6});\s*--panel-night:\s*(#[0-9a-f]{6});")
@@ -83,11 +109,19 @@ def contrast_cases() -> Iterator[tuple[str, str, float, float, float, float]]:
 
 
 class TestWebPalettes(unittest.TestCase):
-    def test_exactly_the_four_named_palettes(self) -> None:
+    def test_exactly_the_ten_named_palettes(self) -> None:
         self.assertEqual(tuple(palettes()), PALETTE_NAMES)
         self.assertEqual(PAGE.read_text(encoding="utf-8").count('<meta name="theme-color"'), 2)
 
-    def test_all_eight_sets_meet_their_contrast_thresholds(self) -> None:
+    def test_adopted_page_values_are_exact(self) -> None:
+        found = palettes()
+        for name, modes in ADOPTED_PAGE_VALUES.items():
+            for mode, expected in modes.items():
+                with self.subTest(palette=name, mode=mode):
+                    for variable, value in expected.items():
+                        self.assertEqual(found[name][mode][variable], value, variable)
+
+    def test_all_twenty_sets_meet_their_contrast_thresholds(self) -> None:
         for name, mode, text_bg, text_panel, muted_panel, accent_panel in contrast_cases():
             with self.subTest(palette=name, mode=mode):
                 floor = 7.0 if name == "contrast" else 4.5
@@ -95,6 +129,10 @@ class TestWebPalettes(unittest.TestCase):
                 self.assertGreaterEqual(text_panel, floor)
                 self.assertGreaterEqual(muted_panel, floor)
                 self.assertGreaterEqual(accent_panel, 3.0)
+
+    def test_ordinary_text_floor_rejects_a_bad_pair(self) -> None:
+        with self.assertRaises(AssertionError):
+            self.assertGreaterEqual(contrast_ratio("#777777", "#ffffff"), 4.5)
 
     def test_default_terminal_background_is_the_palette_background(self) -> None:
         for name, modes in palettes().items():
