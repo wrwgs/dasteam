@@ -822,6 +822,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .taddform .tprompt { display: flex; flex-direction: column; gap: 5px; align-items: flex-start; }
 .tdirpicker { display: grid; gap: 5px; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
 .tdirpicker[hidden] { display: none; }
+.taddform .tdirpicker { grid-column: 1 / -1; }  /* its own row: hidden or shown, the label and field pairs stay in step */
 .tdirbar { display: flex; gap: 6px; align-items: center; min-width: 0; }
 .tdirbar .mono { flex: 1; overflow-wrap: anywhere; }
 .tdirlist { display: flex; flex-wrap: wrap; gap: 4px; max-height: 150px; overflow: auto; }
@@ -3791,7 +3792,7 @@ function addCard(team) {
     row("name", input("name", { pattern: "[A-Za-z0-9][A-Za-z0-9_-]*", placeholder: "blank: the model picks one in the team's theme" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
     row("Run on", f.host),
-    row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), el("span"), a.picker,
+    row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), a.picker,
     row("model", input("model", { placeholder: "the CLI's default" })), row("LLM gateway", f.proxy),
     row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset, a.promptNote)),
     row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
