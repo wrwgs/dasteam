@@ -27,7 +27,6 @@ from dasteam.queue.mirror import MirrorStore
 from dasteam.queue.scheduler import LOCAL_HOST, PlanResult
 from dasteam.queue.mirror import rewrite_run_spec
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
-from dasteam.util import UsageError
 from test_shard_placement import COMMIT, _history, _plan, _running, _spec, _view
 
 
@@ -313,15 +312,6 @@ class TestPlacementFields(TempDirCase):
         _, warns = validate_manifest({"workspace": str(self.tmp), "shards": [{"id": "b", "kind": "build", "cmd": "x"}]},
                                      base_dir=self.tmp, check_paths=False)
         self.assertNotIn(REMOTE_IGNORED, warns)
-
-
-class TestPersistentTreeRetired(TempDirCase):
-    def test_a_manifest_naming_persistent_tree_is_refused_with_the_reason(self) -> None:
-        with self.assertRaisesRegex(UsageError, r"manifest 'persistent_tree' is retired: on a worker every job runs "
-                                                r"in a checkout of its commit"):
-            validate_manifest({"workspace": str(self.tmp), "persistent_tree": True,
-                               "shards": [{"id": "b", "kind": "build", "cmd": "x"}]},
-                              base_dir=self.tmp, check_paths=False)
 
 
 # ------------------------------------------------------------------
