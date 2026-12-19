@@ -137,7 +137,10 @@ class TestAShardsProcessesAreNotTheService(_Machine):
     def test_a_shards_client_of_the_same_name_is_not_the_service(self) -> None:
         self.worker.services.started_at["fake"] = time.time()  # no restart before the shard runs
         unit = self.running_unit(self.submit(CLIENT))
-        self.assertEqual(len(self.pids()), 1)  # the shard's client alone
+        deadline = time.monotonic() + 5.0
+        while not (clients := self.pids()) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertEqual(len(clients), 1)  # the shard's client alone
         self.worker.services.started_at["fake"] = 0.0
         self.cluster.tick_workers()
         time.sleep(0.5)
