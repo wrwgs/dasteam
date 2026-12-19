@@ -48,6 +48,7 @@ from .gittree import GITLINK_REASON, GitError, gc_auto, git, toplevel, write_tre
 INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
 BASE_REFS = f"{JOB_REFS}base/"
+RESULT_REFS = f"{JOB_REFS}results/"  # a writing shard's result (`results.RESULT_REFS`)
 INCOMING_TTL_S = 86400.0
 BASE_TTL_S = 14 * 86400.0
 _COMMITTER = {
@@ -215,10 +216,13 @@ def job_ref(job: str) -> str:
     return f"{JOB_REFS}{job}"
 
 
-def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], now: float) -> dict[str, int]:
-    """Delete inactive-job refs, incoming refs older than `INCOMING_TTL_S`, and base refs unused
-    for `BASE_TTL_S` in every bare repository. A base directly under an active job is retained
-    regardless of age. Returns the count of refs deleted per repository name."""
+def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], now: float, *,
+          results_kept: Callable[[str], bool] | None = None) -> dict[str, int]:
+    """Delete inactive-job refs, incoming refs older than `INCOMING_TTL_S`, base refs unused
+    for `BASE_TTL_S`, and the result refs (`refs/queue/results/<job>/...`) of jobs whose results
+    need not stay (`results_kept` false: none is waiting to be applied, or the wait expired) in
+    every bare repository. A base directly under an active job is retained regardless of age.
+    Returns the count of refs deleted per repository name."""
     out: dict[str, int] = {}
     root = Path(git_root)
     if not root.is_dir():
@@ -230,8 +234,16 @@ def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], no
             continue
         gone: list[str] = []
         active: list[str] = []
+        kept: dict[str, bool] = {}
         for ref in refs:
             if ref.startswith(BASE_REFS):
+                continue
+            if ref.startswith(RESULT_REFS):
+                job = ref[len(RESULT_REFS):].split("/", 1)[0]
+                if job not in kept:
+                    kept[job] = results_kept(job) if results_kept is not None else is_active(job)
+                if not kept[job]:
+                    gone.append(ref)
                 continue
             if ref.startswith(INCOMING):
                 stamp = ref[len(INCOMING):].split("-", 1)[0]

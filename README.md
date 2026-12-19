@@ -75,6 +75,7 @@ dasteam top                          # the dashboard in a terminal
 queue list                           # jobs
 queue show <id>                      # one job, with its errors
 queue cancel <id>                    # cancel a runaway job
+queue apply <id> [--shard W] [--force|--diff]  # apply a kept result (a writer's writes) to the workspace
 queue prio <id> high|medium|low      # move a job to another class (high needs --reason and an architect's approval)
 queue serve --drain                  # before a reboot, after `dasteam_ctrl down dispatcher`: start nothing, exit when running shards end
 dasteam alerts --resolve <id>        # dismiss an alert (or Clear on the dashboard)

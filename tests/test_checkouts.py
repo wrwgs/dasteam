@@ -490,7 +490,7 @@ class TestGitServerGc(_CheckoutJobCase):
         release = threading.Event()
         runs: list[float] = []
 
-        def slow_sweep(git_root: str, is_active, now: float) -> dict[str, int]:
+        def slow_sweep(git_root: str, is_active, now: float, *, results_kept=None) -> dict[str, int]:
             runs.append(now)
             started.set()
             release.wait(30.0)

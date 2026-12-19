@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import resource
@@ -23,7 +24,7 @@ from ..platform.containment import (
 )
 from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
-from . import archive, checkouts, gittree, mirror
+from . import archive, checkouts, gittree, mirror, results
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
@@ -186,6 +187,14 @@ def run_gate(argv: list[str]) -> int:
                                   "file_count": None, "reason": got, "ok": False}))
                 return TREE_UNUSABLE_EXIT
             spec, rec, how = got
+            wb = spec.get("writes_back")
+            why = _checkout_before(tree, spec, wb, rec["path"]) if isinstance(wb, dict) else None
+            if why is not None:
+                print(f"dasteam tree: cannot bring the results before {spec.get('shard_id')} into "
+                      f"{rec['path']}: {why}", flush=True)
+                atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                                  "file_count": None, "reason": why, "ok": False}))
+                return TREE_UNUSABLE_EXIT
         elif tree.get("sync"):
             try:
                 rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
@@ -247,6 +256,18 @@ def run_gate(argv: list[str]) -> int:
             os.environ.pop(archive.IDENT_ENV, None)
         argv = [str(a) for a in spec["cmd"]]
         return archive.main([argv[1], "--dir", str(spec.get("archive_dir") or ""), *argv[2:]])
+    if spec.get("apply"):  # a writer's result applied to the submitter's workspace, run here (`results`)
+        ap = spec["apply"]
+        try:
+            got = results.apply_result(str(ap["root"]), str(ap["bare"]), str(ap["commit"]), job=str(ap["job"]),
+                                       shard=str(ap["shard"]), paths=[str(p) for p in ap["paths"]])
+        except (results.ResultError, KeyError) as e:
+            got = {"state": "error", "error": str(e)}
+        print(f"dasteam results: {ap.get('shard')}: {got['state']}"
+              + (f", clash in {', '.join(got.get('clashes') or [])}" if got.get("clashes") else "")
+              + (f": {got.get('error')}" if got.get("error") else ""), flush=True)
+        atomic_write_text(Path(str(spec["receipt_path"]) + ".apply"), json.dumps(got))
+        return 0 if got["state"] != "error" else 1
     cmd = _substitute_jobs(spec["cmd"], int(spec.get("cores", 1)))
     # The job is not the agent session that started the dispatcher: what it submits is credited to
     # the job's submitter (a token from before the spec carried one has none to set). The shard's
@@ -291,6 +312,93 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
     except (checkouts.CheckoutError, gittree.GitError, mirror.MirrorError, OSError) as e:
         return str(e)
     return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree")}, how
+
+
+def _checkout_before(tree: dict[str, Any], spec: dict[str, Any], wb: dict[str, Any], path: str) -> str | None:
+    """Before a shard of a job with a commit runs in its checkout (`results`): the results of the
+    writers it runs after, not yet applied to this checkout, are fetched and applied, and a
+    writer's declared paths are restored to the checkout's index (a retried attempt does not see
+    the partial writes of the one before). The shard's start is recorded on the lease. None, or
+    why it could not be done."""
+    src = tree.get("source") or {}
+    pool = checkouts.CheckoutPool(tree["host_trees"], str(tree["url"]), int(tree.get("limit") or 0))
+    try:
+        with pool.job_lock(str(tree["job"])) as cid:
+            done = set(pool.lease_record(cid).get("applied") or [])
+            todo = [ov for ov in wb.get("overlays") or [] if str(ov.get("commit")) not in done]
+            for ov in todo:
+                pool.fetch(str(src.get("project")), str(ov["commit"]))
+            results.apply_overlays(path, todo)
+            pool.note(cid, applied=[str(ov["commit"]) for ov in todo],
+                      run=(str(spec.get("shard_id")), now_ts(), None))
+            results.reset_paths(path, [str(p) for p in wb.get("paths") or []])
+    except (checkouts.CheckoutError, gittree.GitError, OSError) as e:
+        return str(e)
+    return None
+
+
+def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, Any] | None, log_path: Path) -> None:
+    """After the command of a shard of a job with commit (`results`): a writer's result, made from
+    the tree it ran in and pushed to the git server (`receipt["result"]`), and in a checkout the
+    writes outside the job's declared ones, each reported once per lease (`receipt["undeclared"]`).
+    A result that cannot be made or returned fails the attempt (`results.RESULT_EXIT`)."""
+    wb = spec["writes_back"]
+    tree = spec.get("tree") or {}
+    in_checkout = bool(tree.get("checkout"))
+    if not in_checkout and not wb.get("home"):
+        return  # a host tree: placement runs no shard that needs it there (`no-checkouts`)
+    top = str((prep or {}).get("path") or "") if in_checkout else str(wb.get("root") or "")
+    paths = [str(p) for p in wb.get("paths") or []]
+    note: list[str] = []
+    pool = None
+    if in_checkout:
+        pool = checkouts.CheckoutPool(tree["host_trees"], str(tree["url"]), int(tree.get("limit") or 0))
+        url = f"{pool.url}/{(tree.get('source') or {}).get('project')}.git"
+        alternates: list[str] = []
+    else:
+        url = str(wb.get("url") or "")
+        alternates = [os.path.join(url, "objects")]
+    try:
+        if not top:
+            raise results.ResultError("the tree it ran in is unknown")
+        with pool.job_lock(str(tree["job"])) if pool is not None else contextlib.nullcontext(None) as cid:
+            if paths:
+                receipt["result"] = results.make_result(
+                    top, url=url, ref=str(wb["ref"]), commit=str(wb["commit"]),
+                    overlays=list(wb.get("overlays") or []), paths=paths, job=str(spec.get("job_id")),
+                    shard=str(spec.get("shard_id")), max_file_bytes=int(wb["max_file_bytes"]),
+                    max_total_bytes=int(wb["max_total_bytes"]), alternates=alternates,
+                    outputs=[str(p) for p in wb.get("build_paths") or []] if in_checkout else None)
+                if receipt["result"].get("ignored"):
+                    note.append(f"dasteam results: {receipt['result']['n_ignored']} ignored files under the "
+                                "declared writes, not returned: " + ", ".join(receipt["result"]["ignored"][:20]))
+                if not in_checkout:
+                    receipt["result"]["home"] = True
+            if pool is not None and cid is not None:
+                end = now_ts()
+                rec = pool.lease_record(cid)
+                seen = set(rec.get("undeclared") or [])
+                found = [p for p in results.undeclared(top, [str(p) for p in wb.get("job_paths") or []]) if p not in seen]
+                me = str(spec.get("shard_id"))
+                start = float(((rec.get("runs") or {}).get(me) or [end])[0])
+                beside = sorted(s for s, (st, en) in (rec.get("runs") or {}).items()
+                                if s != me and float(st) < end and (en is None or float(en) > start))
+                pool.note(cid, run=(me, start, end), undeclared=found)
+                if found:
+                    receipt["undeclared"] = {"paths": found[:results.LIST_MAX], "n": len(found), "beside": beside}
+                    note.append(f"dasteam results: {len(found)} undeclared writes in the checkout, not returned: "
+                                + ", ".join(found[:20]))
+    except (results.ResultError, checkouts.CheckoutError, gittree.GitError, OSError, KeyError, ValueError) as e:
+        receipt.pop("result", None)
+        receipt["result_error"] = str(e)
+        receipt["exit_code"] = results.RESULT_EXIT
+        note.append(f"dasteam results: the writes of {spec.get('shard_id')} did not come back: {e}")
+    if note:
+        try:
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write("".join(f"{n}\n" for n in note))
+        except OSError:
+            pass
 
 
 def _read_work_outcome(path: Path) -> tuple[dict[str, Any], str | None]:
@@ -550,6 +658,13 @@ def run_attempt(token_path: str | Path) -> int:
         attempt_times.update({"exit_at": round(exit_at, 3), "reap_end_at": round(reap_end_at, 3),
                               "receipt_at": round(now_ts(), 3)})
         receipt["times"] = attempt_times
+        if isinstance(spec.get("writes_back"), dict) and exit_code != TREE_UNUSABLE_EXIT:
+            _writes_back(spec, receipt, tree_preparation, log_path)
+        if spec.get("apply"):  # an apply row's outcome (`results.apply_result`), from its gate
+            try:
+                receipt["apply"] = json.loads(Path(str(receipt_path) + ".apply").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                receipt["apply"] = {"state": "error", "error": "the apply ended without an outcome"}
         atomic_write_text(receipt_path, json.dumps(receipt))
 
     return 0

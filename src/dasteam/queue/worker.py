@@ -522,6 +522,9 @@ class QueueWorker:
             # and a pack or fetch row's action and archive directory (paths already mapped to the
             # host tree by `rewrite_run_spec`).
             **{k: spec[k] for k in ("source_identity", "source_root", "archive", "archive_dir") if k in spec},
+            # A shard of a job with a commit in a checkout: the results it brings in and returns (`results`).
+            **({"writes_back": spec["writes_back"]} if tree is not None and tree.get("checkout")
+               and isinstance(spec.get("writes_back"), dict) else {}),
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
             "cap_gib": cap_gib,
             "shared_io": shared_io,

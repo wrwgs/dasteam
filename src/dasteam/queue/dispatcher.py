@@ -47,7 +47,7 @@ from ..platform.metrics import (
 from ..store.client import RemoteStore
 from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
-from . import archive
+from . import archive, results
 from .graph import QueueGraph
 from .scheduler import (
     MEMORY_KILL_EXIT,
@@ -67,6 +67,10 @@ from .scheduler import (
     LOCAL_HOST,
     extract_error_lines,
     PACK_MARK,
+    APPLY_MARK,
+    after_closure,
+    apply_id,
+    result_writers,
     instance_host,
     instance_id,
     pack_id,
@@ -1005,6 +1009,7 @@ class Dispatcher:
             "tree_prepare_timeout_s": self.qcfg.tree_prepare_timeout_s,
             "tree_max_files": self.qcfg.tree_max_files,
             **self._archive_fields(job, cand.spec),
+            **self._writes_back_fields(job, cand.spec, attempt_n, home=True),
             "reap_grace_s": self.qcfg.reap_grace_s,
             "who": job["who"],
             "env": shard_env,
@@ -1157,7 +1162,9 @@ class Dispatcher:
                 r["state"] == "done" and r["host"] == worker_name for r in job.get("build_hosts") or [])
             run_spec["snapshot"] = snapshot
             if isinstance(job["manifest"].get("source"), dict):  # a worker with a git URL runs it in a checkout
-                run_spec["source"] = job["manifest"]["source"]
+                run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
+                                      if k in ("project", "commit", "tree", "root")}
+                run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n, home=False))
             if job["manifest"].get("persistent_tree"):  # the worker may run it in a generation (`generations`)
                 run_spec["persistent_tree"] = {
                     "packages": sorted({str(s["cwd"]) for s in job["manifest"]["shards"] if s.get("kind") == "build"}),
@@ -1568,7 +1575,7 @@ class Dispatcher:
             return []
         updates: list[dict[str, Any]] = []
         for sh in job["shards"]:
-            if not sh.get("instance_of") or sh["state"] in TERMINAL_SHARD_STATES:
+            if not sh.get("instance_of") or sh["state"] in TERMINAL_SHARD_STATES or APPLY_MARK in sh["shard_id"]:
                 continue
             if sh["state"] == "running":
                 if sh["shard_id"] not in (job.get("cancel_shards") or []):
@@ -1615,6 +1622,150 @@ class Dispatcher:
         pstate = next((x["state"] for x in job["shards"] if x["shard_id"] == pid), None)
         return f"the pack on {self._host_label(src)} {'failed' if pstate == 'failed' else 'did not run'}"
 
+    def _writes_back_fields(self, job: dict[str, Any], spec: dict[str, Any], attempt: int, *,
+                            home: bool) -> dict[str, Any]:
+        """What a run of a job with a commit carries for its writes (`results`, docs/queue.md
+        "Writes and results back"). A writer whose writes come back (`result_writers`): its
+        declared paths, the ref of its result, the job's commit and the results of the writers it
+        runs after (`overlays`, in order: its base, and in a checkout what is applied there before
+        it starts); on the dispatcher's host also the repository root and the git server. A
+        shard in a checkout that writes nothing it declared: the overlays and the job's declared
+        writes (`job_paths`: what is no undeclared write). An apply row: the result it applies.
+        Nothing for a job without results, nor at home for a shard that is no writer."""
+        src = job["manifest"].get("source")
+        if (not isinstance(src, dict) or not isinstance(src.get("writes"), dict) or not self.qcfg.git_root
+                or no_build_job(job["manifest"].get("shards") or [])):
+            return {}
+        writers = result_writers(job)
+        bare = str(source.bare_path(self.qcfg.git_root, str(src["project"])))
+        sid = str(spec["id"])
+        if APPLY_MARK in sid:
+            w = str(spec["instance_of"])
+            res = next((x.get("result") for x in job["shards"] if x["shard_id"] == w), None) or {}
+            # What the result must be (the manifest's, not the commit's): `results.apply_result`.
+            return {"apply": {"root": str(src["root"]), "bare": bare, "commit": res.get("commit"), "shard": w,
+                              "job": str(job["id"]), "paths": list(writers.get(w) or [])}}
+        if spec.get("instance_of"):
+            return {}
+        paths = writers.get(sid) or []
+        if home and not paths:
+            return {}
+        rows = {x["shard_id"]: x for x in job["shards"]}
+        overlays = []
+        for w in after_closure(shard_specs(job), sid):
+            res = (rows.get(w) or {}).get("result")
+            if w in writers and isinstance(res, dict) and res.get("commit"):
+                overlays.append({"shard": w, "commit": res["commit"], "paths": writers[w]})
+        wb: dict[str, Any] = {
+            "paths": paths, "commit": str(src["commit"]), "overlays": overlays,
+            "ref": results.result_ref(job["id"], sid, attempt) if paths else None,
+            "max_file_bytes": int(self.qcfg.submit_untracked_max_mib * 2**20),
+            "max_total_bytes": int(self.qcfg.submit_untracked_total_mib * 2**20),
+        }
+        if home:
+            wb.update(home=True, root=str(src["root"]), url=bare)
+        else:
+            wb["job_paths"] = sorted({p for ps in (src.get("writes") or {}).values() for p in ps})
+            # The builds' outputs: ignored files under a declared path that are none of them are
+            # reported as not returned (`results.make_result`).
+            builds = {s["id"] for s in job["manifest"].get("shards") or [] if s.get("kind") == "build"}
+            wb["build_paths"] = sorted({p for b, ps in (src.get("writes") or {}).items() if b in builds for p in ps})
+        return {"writes_back": wb}
+
+    def _take_result(self, job: dict[str, Any], sh: dict[str, Any], spec: dict[str, Any], rec: dict[str, Any],
+                     shard_updates: list[dict[str, Any]], now: float, *, worker: str | None, state: str) -> None:
+        """What the receipt of a shard's final attempt (`state`: done, failed, cancelled) says of
+        its writes (`results`): a writer's result (or why it did not come back) and the undeclared
+        writes in its checkout, kept on the shard's row (`result`); an apply row's outcome, kept on
+        its writer's row. Logged as events. Only a done writer's result from another host is
+        applied (`_apply_rows`): a writer that failed or was cancelled leaves its result kept, for
+        `queue apply`. An attempt that is run again (preempted, its tree unusable) never comes
+        here (its receipt's paths `continue` before): its result is dropped, and its ref goes at
+        the sweep."""
+        sid = sh["shard_id"]
+        if APPLY_MARK in sid:
+            w = str(spec.get("instance_of"))
+            wrow = next((x for x in job["shards"] if x["shard_id"] == w), None)
+            if wrow is None or not isinstance(wrow.get("result"), dict):
+                return
+            got = rec.get("apply") if isinstance(rec.get("apply"), dict) else {
+                "state": "error", "error": f"the apply ended without an outcome (exit {rec.get('exit_code')})"}
+            if got.get("state") not in ("applied", "kept"):
+                got = {**got, "state": "error"}
+            # Written only while this row holds the claim it took (`_apply_rows`): an outcome of
+            # `queue apply` since is not overwritten.
+            stored = self.store.record_result_apply(job["id"], w, got, owner=sid)
+            if stored is not None:
+                wrow["result"] = stored
+            self.events.event("writes_applied" if got["state"] == "applied" else "writes_kept", now,
+                              job=job["id"], who=job["who"], shard=w, commit=wrow["result"].get("commit"),
+                              files=got.get("files"), clashes=got.get("clashes") or None, error=got.get("error"),
+                              recorded=stored is not None)
+            return
+        if spec.get("instance_of") or not any(k in rec for k in ("result", "result_error", "undeclared")):
+            return
+        res: dict[str, Any] = dict(rec["result"]) if isinstance(rec.get("result"), dict) else {}
+        if rec.get("result_error"):
+            res = {"error": str(rec["result_error"])}
+        und = rec.get("undeclared") if isinstance(rec.get("undeclared"), dict) else None
+        if und:
+            res.update(undeclared=list(und.get("paths") or []), n_undeclared=und.get("n"),
+                       undeclared_beside=list(und.get("beside") or []))
+        if res.get("home") or (res.get("commit") is None and not res.get("error")):
+            res["apply"] = {"state": "applied", "files": int(res.get("n_files") or 0), "where": "home"
+                            if res.get("home") else "none"}
+        elif res.get("commit") and state != "done":
+            res["apply"] = {"state": "kept", "clashes": [], "reason": f"the shard {state}"}
+        res["attempt"] = sh.get("attempts")
+        sh["result"] = res
+        shard_updates.append({"shard_id": sid, "result": res})
+        self.events.event("writes_result", now, job=job["id"], who=job["who"], shard=sid,
+                          worker=worker, commit=res.get("commit"), files=res.get("n_files"),
+                          bytes=res.get("bytes"), error=res.get("error"), undeclared=res.get("n_undeclared"))
+
+    def _apply_rows(self, job: dict[str, Any], now: float, *, unstored: set[str]) -> list[dict[str, Any]]:
+        """The apply row `W#apply@__local__` of each done writer whose result came from another
+        host and has no apply state yet: it claims the result (`claim_result_apply`, so that a
+        `queue apply` meanwhile is refused, and one before it wins) and is added ready, on the
+        dispatcher's host (`results`). One that ended without an outcome (cancelled with its job,
+        its runner lost) leaves the result with an error, for `queue apply`. A result taken in this
+        pass (`unstored`: in the shard updates still to be written) is claimed in the next, once
+        it is in the store; the job waits for it (`job_terminal_state`). Returns the shard
+        updates."""
+        rows = {x["shard_id"]: x for x in job["shards"]}
+        instances, updates = [], []
+        for sh in list(job["shards"]):
+            res = sh.get("result")
+            if (sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit")
+                    or sh["shard_id"] in unstored):
+                continue  # only a done writer's stored result is applied (`_take_result`)
+            aid = apply_id(sh["shard_id"])
+            ap = res.get("apply")
+            if ap and not (ap.get("state") == "applying" and ap.get("owner") == aid):
+                continue  # it has its outcome, or `queue apply` holds it
+            row = rows.get(aid)
+            if row is not None:
+                if row["state"] in TERMINAL_SHARD_STATES:
+                    stored = self.store.record_result_apply(
+                        job["id"], sh["shard_id"], {"state": "error", "error": f"its apply was {row['state']}"},
+                        owner=aid)
+                    if stored is not None:
+                        sh["result"] = stored
+                continue
+            if not ap:
+                claimed = self.store.claim_result_apply(job["id"], sh["shard_id"], owner=aid)
+                if claimed is None:
+                    continue
+                sh["result"] = claimed
+            instances.append({"shard_id": aid, "instance_of": sh["shard_id"]})
+            row = rows[aid] = {"shard_id": aid, "instance_of": sh["shard_id"], "attempts": 0}
+            job["shards"].append(row)
+            row.update(state="ready", ready_at=now, ended_at=None)
+            updates.append({"shard_id": aid, "state": "ready", "ready_at": now, "ended_at": None})
+        if instances:
+            self.store.update_job_state(job_id=job["id"], instances=instances)
+        return updates
+
     def _archive_dir(self) -> Path | None:
         """Where build outputs travel between hosts as archives (`archive`): `<remote_dir>/archives`
         when archive transfer is on and the queue has a shared directory, else None."""
@@ -1628,7 +1779,7 @@ class Dispatcher:
         its action and the archive directory. Nothing when transfer is off."""
         adir = self._archive_dir()
         shards = job["manifest"].get("shards") or []
-        if adir is None or no_build_job(shards):
+        if adir is None or no_build_job(shards) or spec.get("apply"):  # an apply row reads no build
             return {}
         out: dict[str, Any] = {"source_identity": True, "source_root": str(job["manifest"].get("workspace") or "")}
         if spec.get("archive"):
@@ -1730,6 +1881,7 @@ class Dispatcher:
             for el in errs:
                 lines.append(f"    {el}")
         lines.extend(result_hints(job, self.qcfg.long_step_s))
+        lines.extend(f"  {ln}" for ln in results.summaries(job))
         subject = f"[queue {final_state}] {job['id']} {job['label']} ({done_n}/{total})"
         if final_state == "done" and notify_on == "batch":
             try:
@@ -1877,8 +2029,8 @@ class Dispatcher:
 
     def _sweep_sources(self, now: float) -> None:
         """Every `SOURCE_SWEEP_S`, on a thread of its own (one run at a time; the tick does not
-        wait for it): delete the git server's refs of jobs that ended, stale incoming refs and
-        expired history-base refs (`source.sweep`), then run git's garbage collection of every
+        wait for it): delete the git server's refs of jobs that ended, stale incoming refs,
+        expired history-base refs and the result refs no longer needed (`source.sweep`), then run git's garbage collection of every
         bare repository in the foreground (`source.gc`), one log line per repository. A failure
         is logged and retried at the next sweep."""
         if not self.qcfg.git_root or now - self._source_sweep_at < SOURCE_SWEEP_S:
@@ -1892,12 +2044,24 @@ class Dispatcher:
             job = self.store.get_job(job_id=job_id)
             return job is not None and job.get("state") in ("queued", "running")
 
+        def results_kept(job_id: str) -> bool:
+            """Whether the job's results must stay: it runs, or a result of it is not applied and
+            its job ended less than `results.RESULT_TTL_S` ago."""
+            job = self.store.get_job(job_id=job_id)
+            if job is None:
+                return False
+            if job.get("state") in ("queued", "running"):
+                return True
+            open_ = any(isinstance(x.get("result"), dict) and x["result"].get("commit")
+                        and (x["result"].get("apply") or {}).get("state") != "applied" for x in job["shards"])
+            return open_ and now - float(job.get("ended_at") or now) < results.RESULT_TTL_S
+
         def log(line: str) -> None:
             print(f"queue: {line}", file=sys.stderr, flush=True)
 
         def run() -> None:
             try:
-                deleted = source.sweep(git_root, active, now)
+                deleted = source.sweep(git_root, active, now, results_kept=results_kept)
             except Exception as e:  # git, the file system or the store: the next sweep retries
                 log(f"git server sweep failed: {e}")
             else:
@@ -2193,6 +2357,7 @@ class Dispatcher:
                         )
                         if "source_ident" in rec and spec.get("kind") == "build":
                             self._run_sources[(job["id"], sid)] = rec.get("source_ident")
+                        self._take_result(job, sh, spec, rec, shard_updates, now, worker=wname, state=final_sh_state)
                         self.events.event(
                             "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                             state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
@@ -2533,6 +2698,7 @@ class Dispatcher:
                     )
                     if "source_ident" in rec and spec.get("kind") == "build":
                         self._run_sources[(job["id"], sid)] = rec.get("source_ident")
+                    self._take_result(job, sh, spec, rec, shard_updates, now, worker=None, state=final_sh_state)
                     self.events.event(
                         "end", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                         state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
@@ -2770,6 +2936,9 @@ class Dispatcher:
                         "cpu_s": round(st.cpu_s, 3),
                     })
 
+            # A writer's result from another host is applied home (`results`); then the DAG advances.
+            shard_updates.extend(self._apply_rows(job, now, unstored={
+                u["shard_id"] for u in shard_updates if "result" in u}))
             # Advance DAG & check job terminal state
             shard_updates.extend(advance_dag(job, now))
             if job["state"] in ("queued", "running"):
@@ -3260,6 +3429,7 @@ class Dispatcher:
                     allow_exclusive=False,
                     is_local=False,
                     host_trees=bool(wstate.get("host_trees") and wstate.get("tree_file_limit")),
+                    checkouts=bool((wstate.get("checkouts") or {}).get("url")),
                     cpu_budget=float(wstate.get("cpu_budget") or 1.0),
                     cpu_used=sum(r.counted_cores for r in w_running),
                     avail_room_gib=float(wstate.get("avail_room_gib") or 0.0),

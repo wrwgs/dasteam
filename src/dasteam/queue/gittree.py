@@ -48,11 +48,13 @@ def git_env(**extra: str) -> dict[str, str]:
 
 
 def git(*args: str, cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,
-        input: bytes | None = None) -> bytes:
-    """Run git with `args` (stdin `input`, else none); its stdout, or `GitError` with its stderr.
+        input: bytes | None = None, ok_codes: tuple[int, ...] = (0,)) -> bytes:
+    """Run git with `args` (stdin `input`, else none); its stdout, or `GitError` with its stderr
+    when it exits with a code not in `ok_codes`.
     No command starts git's automatic maintenance (`gc --auto`, `maintenance run --auto`): the
     owner of a repository runs it in the foreground (`gc_auto`)."""
-    return _run(("-c", "maintenance.auto=false", "-c", "gc.auto=0", *args), cwd=cwd, env=env, input=input)[0]
+    return _run(("-c", "maintenance.auto=false", "-c", "gc.auto=0", *args), cwd=cwd, env=env, input=input,
+                ok_codes=ok_codes)[0]
 
 
 def gc_auto(git_dir: str | os.PathLike[str]) -> str:
@@ -75,15 +77,16 @@ def gc_auto(git_dir: str | os.PathLike[str]) -> str:
 
 
 def _run(args: tuple[str, ...], *, cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,
-         input: bytes | None = None) -> tuple[bytes, bytes]:
-    """Run git with `args`; its stdout and stderr, or `GitError` with its stderr."""
+         input: bytes | None = None, ok_codes: tuple[int, ...] = (0,)) -> tuple[bytes, bytes]:
+    """Run git with `args`; its stdout and stderr, or `GitError` with its stderr when it exits
+    with a code not in `ok_codes`."""
     try:
         res = subprocess.run(["git", *args], cwd=cwd, env=env if env is not None else git_env(),
                              input=input, stdin=subprocess.DEVNULL if input is None else None,
                              capture_output=True, check=False)
     except OSError as e:
         raise GitError(f"git {_verb(args)}: {e}") from e
-    if res.returncode != 0:
+    if res.returncode not in ok_codes:
         detail = os.fsdecode(res.stderr).strip().replace("\n", " ")[:400]
         raise GitError(f"git {_verb(args)}: {detail or f'exit {res.returncode}'}")
     return res.stdout, res.stderr
