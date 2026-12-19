@@ -811,9 +811,12 @@ class Managed:
         reports = self.store.current_services(prefix=state_name(team["host"]))
         return next((r for r in reports if r.get("name") == state_name(team["host"])), None)
 
-    def publish_state(self) -> dict[str, Any]:
-        """Publish this host's state for `list` elsewhere, the monitor and the dashboard."""
+    def publish_state(self, code: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Publish this host's state for `list` elsewhere, the monitor and the dashboard; `code`,
+        from the bridge, says whether the code it runs is still that of its checkout."""
         state = self.local_state()
+        if code is not None:
+            state["code"] = code
         self.store.report_service(name=state_name(self.host), data=state, fresh_s=STATE_FRESH_S)
         return state
 
@@ -830,7 +833,8 @@ class Managed:
             for m in self.store.list_managed_members(topic=team["topic"]):
                 members.append({**external_member(m), "session": sessions.get(m["name"].lower()), "state_known": state is not None})
             out.append({"topic": team["topic"], "host": team["host"], "bridge_url": team.get("bridge_url"),
-                        "online": state is not None, "server": (state or {}).get("server"), "members": members,
+                        "online": state is not None, "server": (state or {}).get("server"),
+                        "bridge_code": (state or {}).get("code"), "members": members,
                         "shells": shell_entries((state or {}).get("sessions") or {})})
         return out
 

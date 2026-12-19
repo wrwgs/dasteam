@@ -64,6 +64,7 @@ const attached = [], termAttach = c => { c.open = true; attached.push(c.name); }
 let renders = 0; const render = () => { renders++; };
 const speechMic = () => new Node("button"), speechCancel = () => {};  // the speech input is tested in test_speech_input.py
 const openDir = () => {}, addCard = team => ({ team, box: new Node("add") });  // as the page's: its team and its form
+const addSync = (a, team) => { a.team = team; };  // as the page's: the form follows each snapshot of its team
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState",
        "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
