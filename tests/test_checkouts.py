@@ -74,6 +74,53 @@ class TestCheckoutPool(_Case):
     def prepare(self, job: str, snap: source.Snapshot, sync: bool = True) -> tuple[Path, str]:
         return self.pool.prepare(job, snap.project, snap.commit, sync=sync)
 
+    def test_checkouts_added_at_once_from_one_mirror_are_all_prepared(self) -> None:
+        # Several shards of different jobs start on one server at once, each adding a checkout of
+        # the same mirror (`worktree prune` then `worktree add`): one's prune removed the record of
+        # another's add in progress, which failed ("could not open .../worktrees/<id>/gitdir"),
+        # and its job never ran on that server again. The mirror's worktree records change one at
+        # a time: no `worktree add` or `prune` of one mirror overlaps another (each is slowed
+        # here, so that any overlap happens).
+        snap = self.commit(**{"src.txt": "v2"})
+        self.prepare("j0", snap)  # the mirror exists
+        pool = checkouts.CheckoutPool(self.trees, str(self.git_root), limit=64)
+        real_git = checkouts.git
+        active: list[str] = []
+        overlaps: list[tuple[str, ...]] = []
+        guard = threading.Lock()
+
+        def git(*args: str, **kw: object) -> bytes:
+            records = "worktree" in args and ("add" in args or "prune" in args)
+            if records:
+                with guard:
+                    active.append(args[args.index("worktree") + 1])
+                    if len(active) > 1:
+                        overlaps.append(tuple(active))
+                time.sleep(0.05)
+            try:
+                return real_git(*args, **kw)
+            finally:
+                if records:
+                    with guard:
+                        active.pop()
+
+        failed: list[str] = []
+
+        def prepare(job: str) -> None:
+            try:
+                pool.prepare(job, snap.project, snap.commit, sync=True)
+            except Exception as e:  # noqa: BLE001 - the test reports every failure
+                failed.append(f"{job}: {e}")
+
+        with mock.patch.object(checkouts, "git", git):
+            threads = [threading.Thread(target=prepare, args=(f"j{i + 1}",)) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual((failed, overlaps), ([], []))
+        self.assertEqual(len({str(r["path"]) for r in pool.rows()}), 7)
+
     def test_a_checkout_is_reused_with_its_build_outputs_and_without_the_last_jobs_writes(self) -> None:
         c1 = self.commit(**{"src.txt": "v2"})
         path, how = self.prepare("j1", c1)

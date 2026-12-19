@@ -28,6 +28,9 @@ serialises its preparation.
   checkout goes back to `ready`; one whose preparation did not finish is evicted, as are the
   least recently used ready ones over `limit`. Eviction renames the tree to `DIR/.trash-co-*`,
   which the worker removes off its heartbeat, and prunes the mirror's worktree records.
+- The mirror's worktree records change one at a time (`worktree add`, `worktree prune`, under
+  `_worktrees_locked`): checkouts of one mirror are added at once by the shards that start
+  together, and a prune would remove the record of another's add in progress.
 """
 
 from __future__ import annotations
@@ -138,6 +141,18 @@ class CheckoutPool:
         finally:
             os.close(fd)
 
+    @contextmanager
+    def _worktrees_locked(self, mirror: Path) -> Iterator[None]:
+        """The lock that serializes the changes to the worktree records of `mirror` (`worktree add`
+        and `worktree prune`): a prune removes the record of an add in progress, whose checkout
+        does not exist yet, and that add then fails."""
+        fd = os.open(self.dir / f"{mirror.name}.worktrees.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def gc(self, log: Callable[[str], None]) -> None:
         """Git's automatic garbage collection (`gittree.gc_auto`) of each project's mirror, in the
         foreground under the project's fetch lock, with one line to `log` per mirror: its elapsed
@@ -208,8 +223,9 @@ class CheckoutPool:
                 cur["prepared"] = None  # an interruption from here on evicts it at release
             if fresh:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                git("--git-dir", str(mirror), "worktree", "prune")
-                git("--git-dir", str(mirror), "worktree", "add", "--quiet", "--force", "--detach", str(path), commit)
+                with self._worktrees_locked(mirror):
+                    git("--git-dir", str(mirror), "worktree", "prune")
+                    git("--git-dir", str(mirror), "worktree", "add", "--quiet", "--force", "--detach", str(path), commit)
                 how = "added"
             else:
                 git("-C", str(path), "checkout", "--quiet", "--force", "--detach", commit)
@@ -295,7 +311,8 @@ class CheckoutPool:
             except GitError:
                 pass
             try:
-                git("--git-dir", str(mirror), "worktree", "prune")
+                with self._worktrees_locked(mirror):
+                    git("--git-dir", str(mirror), "worktree", "prune")
             except GitError:
                 pass
 
