@@ -106,6 +106,15 @@ class _BusyCase(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
+    def stop_dispatcher(self, disp: Dispatcher) -> None:
+        """Shut down a test dispatcher before its temporary Git root is removed."""
+        try:
+            if disp._source_sweep_thread is not None:
+                disp._source_sweep_thread.join(60.0)
+                self.assertFalse(disp._source_sweep_thread.is_alive(), "source sweep outlived dispatcher shutdown")
+        finally:
+            disp._release_lock()
+
     def q(self, *argv: str) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
@@ -372,7 +381,7 @@ class TestDispatcherAdmission(_BusyCase):
             busy = self.tick(disp)
             self.assertEqual((busy["episodes"], busy["refusals"], busy["rerefusals"]), (2, 4, 1))
         finally:
-            disp._release_lock()
+            self.stop_dispatcher(disp)
         # A restarted dispatcher keeps the episode and today's count.
         disp2 = Dispatcher(self.store, self.cfg, queue_name="default")
         disp2._acquire_lock()
@@ -380,7 +389,7 @@ class TestDispatcherAdmission(_BusyCase):
             busy = self.tick(disp2)
             self.assertEqual((busy["active"], busy["episodes"]), (True, 2))
         finally:
-            disp2._release_lock()
+            self.stop_dispatcher(disp2)
         events = [json.loads(ln)["ev"] for ln in disp.events.path.read_text().splitlines()]
         self.assertEqual([e for e in events if e in ("busy", "room")], ["busy", "room", "busy"])
 
@@ -398,7 +407,7 @@ class TestAdmissionOff(_BusyCase):
         try:
             disp.tick()
         finally:
-            disp._release_lock()
+            self.stop_dispatcher(disp)
         busy = self.store.get_queue_meta("default", "last_tick")["busy"]
         self.assertEqual((busy["on"], busy["active"], busy["waiting_core_h"]), (False, False, 12.0))
         self.assertEqual(self.submit("Hector")[0], 0)
