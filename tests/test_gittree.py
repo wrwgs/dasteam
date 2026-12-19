@@ -14,7 +14,8 @@ from dasteam.queue import gittree
 def _git(ws: Path, *args: str) -> str:
     return subprocess.check_output(
         ["git", "-C", str(ws), "-c", "user.name=Queue Test", "-c", "user.email=queue@example.com",
-         "-c", "commit.gpgsign=false", *args], stderr=subprocess.STDOUT).decode()
+         "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+        stderr=subprocess.STDOUT).decode()
 
 
 def _checkout(root: Path, files: dict[str, str]) -> Path:
@@ -71,9 +72,14 @@ class TestIdentity(unittest.TestCase):
 
     def test_same_size_edit_with_same_mtime_is_seen(self) -> None:
         # The copied index keeps its mtime: an entry as new as the index is read again.
-        before = self.ident()
         p = self.ws / "pkg/a.lean"
         st = p.stat()
+        index = self.ws / ".git/index"
+        index_stat = index.stat()
+        # Make the index entry exactly as new as the copied index; do not depend on both writes
+        # happening in one filesystem timestamp tick.
+        os.utime(index, ns=(index_stat.st_atime_ns, st.st_mtime_ns))
+        before = self.ident()
         p.write_text("z")
         os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.assertNotEqual(self.ident(), before)
@@ -85,14 +91,29 @@ class TestIdentity(unittest.TestCase):
         self.assertEqual(self.ident(), before)
 
     def test_the_checkouts_index_and_objects_are_untouched(self) -> None:
+        # Force the automatic maintenance which `git commit` or `git add` can otherwise leave
+        # running in the background to run now, before the identity computation.
+        _git(self.ws, "config", "gc.auto", "1")
+        (self.ws / "obj").mkdir()
+        for i in range(300):
+            (self.ws / f"obj/{i}").write_text(str(i))
+        _git(self.ws, "add", "obj")
+        _git(self.ws, "commit", "--quiet", "-m", "loose objects")
         (self.ws / "pkg/new.lean").write_text("new")
         index = self.ws / ".git/index"
         st, data = index.stat(), index.read_bytes()
         objects = sorted(p for p in (self.ws / ".git/objects").rglob("*") if p.is_file())
+        gittree.git("-C", str(self.ws), "-c", "gc.autoDetach=false", "gc", "--auto")
+        self.assertEqual(sorted(p for p in (self.ws / ".git/objects").rglob("*") if p.is_file()), objects,
+                         "gittree.git allowed automatic gc")
+        _git(self.ws, "-c", "gc.autoDetach=false", "gc", "--auto")
+        self.assertEqual(sorted(p for p in (self.ws / ".git/objects").rglob("*") if p.is_file()), objects,
+                         "the test Git command allowed automatic gc")
         self.ident()
         self.assertEqual(index.read_bytes(), data)
         self.assertEqual(index.stat().st_mtime_ns, st.st_mtime_ns)
-        self.assertEqual(sorted(p for p in (self.ws / ".git/objects").rglob("*") if p.is_file()), objects)
+        self.assertEqual(sorted(p for p in (self.ws / ".git/objects").rglob("*") if p.is_file()), objects,
+                         "identity changed the checkout's objects")
         self.assertIn("?? pkg/new.lean", _git(self.ws, "status", "--short"))
 
     def test_a_workspace_below_the_checkout_root_has_the_checkouts_identity(self) -> None:
