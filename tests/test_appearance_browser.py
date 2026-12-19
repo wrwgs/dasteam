@@ -20,6 +20,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_team_select_filter_reload_and_phone(self) -> None:
         subprocess.run(["node", "-e", TEAM_SELECT_BROWSER, str(PAGE)], check=True, env=os.environ)
 
+    def test_files_dialog_and_terminal_file_links(self) -> None:
+        subprocess.run(["node", "-e", FILES_BROWSER, str(PAGE), str(PAGE.parent / "static")], check=True, env=os.environ)
+
 
 BROWSER = r"""
 const assert = require("node:assert/strict");
@@ -233,6 +236,169 @@ const server = http.createServer((req, res) => {
           && (await page.locator("#messages .subj").allTextContents()).join() === "beta-message",
           "phone selection remains visible in the header and filtered card");
     console.log(`Team select Chromium checks: ${checks}/12`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+
+FILES_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8"), staticDir = process.argv[2];
+const requests = [], files = new Map([
+  ["docs/note.txt", "/workspace/docs/note.txt"],
+  ["/workspace/docs/note.txt", "/workspace/docs/note.txt"],
+]);
+const listings = new Map([
+  ["", { path: "/workspace", entries: [{ name: "docs", dir: true }, { name: "README.txt", dir: false, size: 12 }] }],
+  ["/workspace/docs", { path: "/workspace/docs", entries: [{ name: "note.txt", dir: false, size: 17 }] }],
+]);
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (url.pathname === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  if (url.pathname.startsWith("/static/")) {
+    const file = path.join(staticDir, decodeURIComponent(url.pathname.slice("/static/".length)));
+    res.setHeader("content-type", file.endsWith(".css") ? "text/css" : "text/javascript");
+    fs.readFile(file, (error, data) => { if (error) { res.writeHead(404); res.end(); } else res.end(data); });
+    return;
+  }
+  if (url.pathname === "/term/demo/Alice/list") {
+    const requested = url.searchParams.get("path");
+    requests.push({ kind: "list", path: requested, token: req.headers["x-dasteam-token"] });
+    const listing = listings.get(requested);
+    res.setHeader("content-type", "application/json");
+    if (!listing) { res.writeHead(404); res.end(JSON.stringify({ error: "no such directory" })); }
+    else res.end(JSON.stringify(listing));
+    return;
+  }
+  if (url.pathname === "/term/demo/Alice/file") {
+    const requested = url.searchParams.get("path");
+    requests.push({ kind: "file", path: requested, token: req.headers["x-dasteam-token"] });
+    res.setHeader("content-type", "application/json");
+    if (!files.has(requested)) { res.writeHead(404); res.end(JSON.stringify({ error: "no such file" })); }
+    else res.end(JSON.stringify({ path: files.get(requested), text: "alpha\nbeta\ngamma\n", size: 17, truncated: false }));
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    await page.route("**/events*", route => route.abort());
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    // A real member card, attached through the production xterm path; only its bridge responses
+    // are fixtures. Every file view below is entered by a DOM click, never by calling openDir/openFile.
+    await page.evaluate(() => {
+      snap = { token: "browser-token" };
+      const c = termCard("demo", "Alice");
+      term.cards.set(c.id, c);
+      layoutStore(layoutOpen(layoutRec(), c.id, true));
+    });
+    await page.evaluate(async () => {
+      const c = term.cards.get(termId("demo", "alice"));
+      const attached = termAttach(c);
+      layoutUpdate();
+      await attached;
+      layoutUpdate();
+    });
+    await page.waitForFunction(() => {
+      const c = term.cards.get(termId("demo", "alice"));
+      return c.xt && c.box.isConnected && c.xt.cols >= 40 && c.xt.rows >= 5;
+    });
+
+    await page.locator(".tcard").getByRole("button", { name: "Files", exact: true }).click();
+    await page.waitForFunction(() => fileView.open && fileView.kind === "dir" && fileView.path === "/workspace");
+    check(await page.locator("#sec-file").isVisible(), "the card's Files button opens its working directory");
+    const rootNames = await page.locator("#filebody .fname").allTextContents();
+    check(rootNames.includes("docs") && rootNames.includes("README.txt"), "the real directory response renders directory and file entries");
+    check(requests.length === 1 && requests[0].kind === "list" && requests[0].path === "" && requests[0].token === "browser-token",
+          "Files requests the member's working directory with the page token");
+    await page.locator("#filebody .fent").filter({ hasText: "docs" }).click();
+    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/docs");
+    check(await page.locator("#fileinfo").textContent() === "1 entries" && await page.locator("#fileback").isVisible(),
+          "a directory entry navigates in place and creates Back history");
+    check((await page.locator("#filebody .fname").allTextContents()).includes("note.txt"), "the nested directory renders its served entries");
+    await page.locator("#filebody .fent").filter({ hasText: "note.txt" }).click();
+    await page.waitForFunction(() => fileView.kind === "file" && fileView.path === "/workspace/docs/note.txt");
+    check(await page.locator("#filepath").textContent() === "/workspace/docs/note.txt" && await page.locator("#fileinfo").textContent() === "3 lines",
+          "a file entry opens the file at its resolved path");
+    check((await page.locator("#filebody .fl").allTextContents()).join("") === "alpha\nbeta\ngamma\n", "the served file's lines render in the file card");
+    await page.click("#filefiles");
+    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/docs");
+    check(await page.locator("#filebody .fname").filter({ hasText: "note.txt" }).count() === 1, "the file card's Files button returns to its directory");
+    await page.click("#fileback");
+    await page.waitForFunction(() => fileView.kind === "file" && fileView.path === "/workspace/docs/note.txt");
+    check(await page.locator("#filebody .fl").count() === 3, "Back returns from the directory to the file");
+    await page.click("#fileback");
+    await page.waitForFunction(() => fileView.kind === "dir" && fileView.path === "/workspace/docs");
+    check(await page.locator("#filebody .fname").filter({ hasText: "note.txt" }).count() === 1, "Back returns from the file to its directory");
+    await page.click("#fileclose");
+    await page.waitForFunction(() => !fileView.open);
+    check(await page.locator(".tcard").isVisible(), "closing Files leaves the terminal card available");
+
+    const write = text => page.evaluate(async text => {
+      const c = term.cards.get(termId("demo", "alice"));
+      await new Promise(resolve => c.xt.write(text, resolve));
+      // Fixture bytes bypass the session socket; flush xterm's parsed rows before pointing at them.
+      c.xt.refresh(0, c.xt.rows - 1);
+    }, text);
+    const linkRect = text => page.evaluate(text => {
+      const c = term.cards.get(termId("demo", "alice")), b = c.xt.buffer.active;
+      for (let y = 0; y < b.length; y++) {
+        const line = b.getLine(y)?.translateToString(true) || "", x = line.indexOf(text);
+        if (x < 0) continue;
+        const r = c.xt.element.querySelector(".xterm-screen").getBoundingClientRect();
+        const cellWidth = r.width / c.xt.cols, cellHeight = r.height / c.xt.rows;
+        return { x: r.x + (x + text.length / 2) * cellWidth, y: r.y + (y - b.baseY + 0.5) * cellHeight,
+                 width: text.length * cellWidth, height: cellHeight };
+      }
+      return null;
+    }, text);
+    const clickLink = async text => {
+      await page.waitForFunction(text => {
+        const c = term.cards.get(termId("demo", "alice")), b = c.xt.buffer.active;
+        return Array.from({ length: b.length }, (_, y) => b.getLine(y)?.translateToString(true) || "").some(line => line.includes(text));
+      }, text);
+      await page.locator(".tcard .xterm-screen").waitFor({ state: "visible" });
+      const rect = await linkRect(text);
+      check(rect && rect.width > 0 && rect.height > 0, `${text} has a visible terminal cell range`);
+      await page.mouse.move(rect.x, rect.y);
+      await page.waitForFunction(() => term.cards.get(termId("demo", "alice")).overLink !== null);
+      await page.locator(".tcard .xterm-cursor-pointer").waitFor({ state: "attached", timeout: 5000 });
+      check(await page.locator(".tcard .xterm-cursor-pointer").count() > 0, `${text} shows xterm's hover pointer`);
+      await page.mouse.down(); await page.mouse.up();
+      await page.waitForFunction(() => fileView.open && fileView.kind === "file" && fileView.path === "/workspace/docs/note.txt"
+                                    && document.querySelectorAll("#filebody .fl").length === 3);
+    };
+    await write("read docs/note.txt:2:3 now\r\n");
+    await clickLink("docs/note.txt:2:3");
+    check(await page.locator("#fileinfo").textContent() === "3 lines · line 2", "a terminal path opens at its line");
+    check(await page.locator("#filebody .fl.hit").getAttribute("data-n") === "2" && await page.locator("#filebody .fl.hit").textContent() === "beta\n",
+          "the target source line is highlighted in the real file view");
+    const relative = requests.filter(r => r.kind === "file" && r.path === "docs/note.txt");
+    check(relative.length === 1 && relative[0].token === "browser-token", "the path link preserves its relative path and page token in the file request");
+    await page.click("#fileclose");
+    await page.waitForFunction(() => !fileView.open);
+
+    const absoluteBefore = requests.filter(r => r.kind === "file" && r.path === "/workspace/docs/note.txt").length;
+    await write("\u001b]8;;file:///workspace/docs/note.txt\u0007linked note\u001b]8;;\u0007\r\n");
+    await clickLink("linked note");
+    check(await page.locator("#filebody .fl").count() === 3, "a file:// OSC 8 hyperlink opens the same real file view");
+    const absolute = requests.filter(r => r.kind === "file" && r.path === "/workspace/docs/note.txt");
+    check(absolute.length === absoluteBefore + 1 && absolute[absolute.length - 1].token === "browser-token",
+          "the file:// link requests its absolute path with the page token");
+    console.log(`Files and terminal-link Chromium checks: ${checks}/20`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));
