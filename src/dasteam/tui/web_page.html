@@ -11,7 +11,7 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<title>dasteam top</title>
+<title>dasteam</title>
 <style>
 /* Each variable carries its day and night values once. light-dark() follows the system's color scheme
    until the existing theme button forces light or dark; no night palette is repeated for data-theme. */
@@ -96,13 +96,10 @@ svg.spark { display: block; }
 .pressure.elevated { background: color-mix(in srgb, var(--yellow) 20%, transparent); color: var(--yellow); }
 .pressure.critical { background: color-mix(in srgb, var(--red) 20%, transparent); color: var(--red); }
 
-.filters { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 10px 16px 0; }
+.filters { display: contents; }
 .chip { border: 1px solid var(--line); background: var(--chip); color: var(--text); border-radius: 12px;
   padding: 2px 10px; font: inherit; font-size: 12px; cursor: pointer; }
 .chip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
-input.search { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
-  padding: 4px 8px; font: inherit; min-width: 180px; }
-.spacer { flex: 1; }
 button.theme, select.theme { border: 1px solid var(--line); background: var(--panel); color: var(--muted); border-radius: 6px;
   padding: 3px 8px; font: inherit; font-size: 12px; cursor: pointer; }
 
@@ -535,8 +532,6 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     min-width: 36px; min-height: 36px; border: 0; background: none; color: var(--muted);
     font-size: 24px; line-height: 1; cursor: pointer; padding: 0 6px; border-radius: 8px; }
   .chip { min-height: 38px; padding: 6px 14px; border-radius: 19px; font-size: 15px; }
-  input.search { flex: 1 1 100%; font-size: 16px; min-width: 0; padding: 10px 12px; border-radius: 8px; }
-  .filters .spacer { display: none; }
   .filters #clock { font-size: 13.5px; margin-right: auto; }
   button.theme, select.theme { min-height: 38px; padding: 6px 14px; font-size: 14.5px; border-radius: 8px; }
 
@@ -837,7 +832,7 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 </head>
 <body>
 <header>
-  <h1>dasteam top</h1>
+  <h1>dasteam</h1>
   <span id="live" class="live"><span class="dot"></span><span id="livetext">connecting…</span></span>
   <div class="metric metric-cpu"><span class="label">CPU</span><span class="value" id="cpu">–</span><svg class="spark" id="cpuspark" width="160" height="22"></svg></div>
   <button type="button" class="queuebtn" id="queuebtn" data-open-popup="queue" title="Open queue"><span class="label">Queue ›</span><span class="value" id="qbtnval">–</span></button>
@@ -846,9 +841,22 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <div class="metric metric-disk"><span class="label">Disk</span><span class="value" id="disk">–</span></div>
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
-    <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter team or search">Filter <span class="fbadge" id="filterbadge"></span></button>
+    <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter by team">Filter <span class="fbadge" id="filterbadge"></span></button>
     <button type="button" class="colbtn" id="addcol" title="add an empty column at the right">+ Column</button>
   </div>
+  <!-- The page's own row of controls: on a wide screen its items are the header's (one row that
+       wraps); on a phone it is the Filter sheet. -->
+  <div class="filters" id="filters">
+    <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="fclear" id="filterclear" hidden>clear</button><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
+    <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
+    <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
+    <span id="chips" style="display:contents"></span>
+    <span class="muted" id="clock"></span>
+    <select class="theme" id="palette" title="colour palette" aria-label="colour palette">
+      <option value="default">default palette</option><option value="solarized">solarized palette</option>
+      <option value="nord">nord palette</option><option value="contrast">contrast palette</option></select>
+    <button class="theme" id="theme" title="light / dark / system">theme</button>
+    <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button></div>
 </header>
 <div id="backdrop"></div>
 <nav class="mobbar" id="mobbar" aria-label="sections">
@@ -865,18 +873,6 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <form id="mailform"><textarea id="maildraft" placeholder="Message (⌘/Ctrl+Enter sends)"></textarea><button type="button" id="mailmic" class="mic" hidden title="Dictate message" aria-label="Dictate message" aria-pressed="false"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg></button><button type="submit" id="mailsend">Send</button></form>
   <div id="mailnote"></div>
 </aside>
-<div class="filters" id="filters">
-  <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="fclear" id="filterclear" hidden>clear</button><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
-  <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
-  <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
-  <span id="chips" style="display:contents"></span>
-  <input class="search" id="search" type="search" placeholder="filter…">
-  <span class="spacer"></span><span class="muted" id="clock"></span>
-  <select class="theme" id="palette" title="colour palette" aria-label="colour palette">
-    <option value="default">default palette</option><option value="solarized">solarized palette</option>
-    <option value="nord">nord palette</option><option value="contrast">contrast palette</option></select>
-  <button class="theme" id="theme" title="light / dark / system">theme</button>
-  <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button></div>
 <div class="err" id="err"></div>
 <!-- The cards in the user's columns (docs/layout.md): `applyLayout` builds the columns and places
      the cards; a card not shown waits in #area-hidden. -->
@@ -907,12 +903,12 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 <script>
 "use strict";
 const HIST = 180;
-const ui = { topic: null, query: "", openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
+const ui = { topic: null, openJobs: new Set(), openMsgs: new Set(), full: new Map(), fullVersion: 0,
   modelWin: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
-  const sig = JSON.stringify([data, ui.topic, ui.query, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion, narrowLayout()]);
+  const sig = JSON.stringify([data, ui.topic, [...ui.openJobs], [...ui.openMsgs], ui.fullVersion, narrowLayout()]);
   if (memo[name] === sig) return;
   memo[name] = sig; fn();
 }
@@ -1167,11 +1163,6 @@ const gib = g => (g == null ? "–" : g.toFixed(g < 10 ? 1 : 0) + "G");
 // CPU in cores with one decimal ("8.6c"); a job's measured CPU by host ("allegro 8.6c · moderato 3.6c").
 const cores = c => (c == null ? "–" : c.toFixed(1) + "c");
 const cpuSplit = j => Object.entries(j.cpu_by_host || {}).map(([h, c]) => `${h} ${cores(c)}`).join(" · ");
-function matches(...texts) {
-  if (!ui.query) return true;
-  const q = ui.query.toLowerCase();
-  return texts.some(t => t && String(t).toLowerCase().includes(q));
-}
 const inTopic = topic => !ui.topic || topic === ui.topic;
 const rosterInTopic = r => !ui.topic || (r.topics || []).includes(ui.topic);
 function replace(id, ...nodes) { document.getElementById(id).replaceChildren(...nodes.flat().filter(n => n != null)); }
@@ -1443,10 +1434,10 @@ function renderFilters(s) {
   const chips = [el("button", { class: "chip" + (ui.topic ? "" : " on"), text: "all teams", onclick: () => setTopic(null) })];
   for (const t of [...topics].sort()) chips.push(el("button", { class: "chip" + (ui.topic === t ? " on" : ""), text: t, onclick: () => setTopic(t) }));
   replace("chips", chips);
-  setText("clock", s.clock + (s.timezone ? " " + s.timezone : ""));
-  const active = Boolean(ui.topic || ui.query);
+  setText("clock", s.clock);
+  const active = Boolean(ui.topic);
   document.getElementById("filterbtn").classList.toggle("on", active || activePopup === "filter");
-  setText("filterbadge", ui.topic ? ui.topic : (ui.query ? "1" : ""));
+  setText("filterbadge", ui.topic || "");
   document.getElementById("filterclear").hidden = !active;
 }
 let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
@@ -1456,7 +1447,7 @@ function setPopup(kind) {
   document.getElementById("backdrop").classList.toggle("on", Boolean(kind));
   for (const b of document.querySelectorAll("[data-open-popup]")) {
     const k = b.dataset.openPopup;
-    b.classList.toggle("on", k === "filter" ? (Boolean(ui.topic || ui.query) || kind === "filter") : kind === k);
+    b.classList.toggle("on", k === "filter" ? (Boolean(ui.topic) || kind === "filter") : kind === k);
   }
   if (kind && mail.open) setMailOpen(false);
   if (snap) render();  // the Model card draws only while open
@@ -1472,10 +1463,9 @@ for (const b of document.querySelectorAll(".sheet-close")) {
   b.addEventListener("click", () => setPopup(null));
 }
 document.getElementById("filterclear").addEventListener("click", () => {
-  ui.query = ""; document.getElementById("search").value = ""; setTopic(null);
+  setTopic(null);
 });
 document.getElementById("backdrop").addEventListener("click", () => setPopup(null));
-document.getElementById("search").addEventListener("input", e => { ui.query = e.target.value.trim(); render(); });
 document.getElementById("theme").addEventListener("click", () => cycleTheme());
 function setPalette(name) {
   document.documentElement.dataset.palette = name;
@@ -1635,8 +1625,7 @@ function sparkNode(values, slots, top, color) {
 }
 
 function renderJobs(s) {
-  const jobs = s.jobs.filter(j => inTopic(j.team) && matches(j.who, j.label, j.id, j.team, ...Object.keys(j.workers || {}).map(w => "@" + w),
-    ...(j.local_running && j.local_name ? ["@" + j.local_name] : [])));
+  const jobs = s.jobs.filter(j => inTopic(j.team));
   replace("qcount", `${jobs.length} job${jobs.length === 1 ? "" : "s"} · `,
     el("span", { class: "green", title: "shards running", text: `▶${s.queue.running} running` }), " · ",
     el("span", { class: "yellow", title: "shards ready, waiting for room", text: `◷${s.queue.ready} waiting` }));
@@ -1932,12 +1921,11 @@ function topicTree(t) {
   const kids = t.children.map(topicTree).filter(Boolean);
   return (t.topics || []).includes(ui.topic) || kids.length ? { ...t, children: kids } : null;
 }
-function treeMatches(t) { return matches(t.title, "#" + t.number, ...t.agents) || t.children.some(treeMatches); }
 function treeSize(t) { return 1 + t.children.reduce((a, c) => a + treeSize(c), 0); }
 function renderPRs(s) {
   let n = 0;
   const repos = s.prs.map(g => {
-    const trees = (g.trees || []).map(topicTree).filter(t => t && treeMatches(t));
+    const trees = (g.trees || []).map(topicTree).filter(Boolean);
     n += trees.reduce((a, t) => a + treeSize(t), 0);
     if (!trees.length) return null;
     return el("div", { class: "repo" }, el("span", { class: "name", text: g.label }),
@@ -2006,7 +1994,7 @@ const rosterView = { tree: null, teams: new Map(), items: new Map() };
 // re-render keeps each team's node and each member's top-level item, and moves only those whose place
 // changed, so nothing flickers.
 function renderRoster(s) {
-  const rs = s.roster.filter(r => rosterInTopic(r) && matches(r.agent, r.status, r.role, ...(r.topics || [])));
+  const rs = s.roster.filter(rosterInTopic);
   const cardOf = new Map();  // a root entry's terminal card
   for (const r of rs) if (!r.parent) {
     const c = (r.topics || []).map(t => term.cards.get(termId(t, r.agent_key))).find(Boolean);
@@ -2016,7 +2004,7 @@ function renderRoster(s) {
   for (const t of term.teams)
     for (const m of t.members) {
       const c = term.cards.get(termId(t.topic, m.name.toLowerCase()));
-      if (listed.has(c) || !matches(m.name, m.role)) continue;
+      if (listed.has(c)) continue;
       const r = { agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name, t.topic), cli: m.cli,
                   model: m.model, topics: [t.topic] };
       rs.push(r); cardOf.set(r, c);
@@ -2039,8 +2027,8 @@ function renderRoster(s) {
   }
   for (const t of term.teams) if (!teams.has(t.topic)) teams.set(t.topic, []);  // its + Terminal, with no member shown
   // A member with sub-agents is folded unless this browser opened it (ui.openKids). Folded, its toggle
-  // shows how many sub-agents it hides: those the roster shows under the current team and search
-  // filter, at every depth (a sub-agent's own sub-agents count in its parent's total). Opened, each
+  // shows how many sub-agents it hides: those the roster shows under the current team filter, at
+  // every depth (a sub-agent's own sub-agents count in its parent's total). Opened, each
   // sub-agent with sub-agents of its own has its own toggle.
   const size = n => n.size ??= n.kids.reduce((a, k) => a + 1 + size(k), 0);  // once per node
   const toggles = new Map();
@@ -2160,7 +2148,7 @@ function renderAlerts(s) {
     const active = new Set(s.alerts.map(a => a.id));
     for (const id of alertClears.keys()) if (!active.has(id)) alertClears.delete(id);
   }
-  const as = s.alerts.filter(a => (!a.topic || inTopic(a.topic)) && matches(a.kind, a.detail, a.agent));
+  const as = s.alerts.filter(a => !a.topic || inTopic(a.topic));
   setText("acount", as.length ? String(as.length) : "");
   setText("alertsbtn-n", as.length ? String(as.length) : "");
   document.getElementById("alertsbtn").hidden = !as.length || !layoutHas.has("alerts");
@@ -2195,7 +2183,7 @@ const TASK_ORDER = ["in_progress", "blocked", "acked", "assigned", "backlog"];
 const PRIO_RANK = { high: 0, medium: 1, low: 2 };
 function renderTasks(s) {
   const rank = st => { const i = TASK_ORDER.indexOf(st); return i < 0 ? TASK_ORDER.length : i; };
-  const ts = (s.tasks || []).filter(t => inTopic(t.topic) && matches(t.title, t.owner_disp, t.summary, t.state, t.pr))
+  const ts = (s.tasks || []).filter(t => inTopic(t.topic))
     .sort((a, b) => rank(a.state) - rank(b.state) || (PRIO_RANK[a.priority] ?? 1) - (PRIO_RANK[b.priority] ?? 1) || a.id - b.id);
   setText("tcount", ts.length ? String(ts.length) : "");
   setText("tasksbtn-n", ts.length ? String(ts.length) : "");
@@ -2321,7 +2309,7 @@ async function loadFull(id) {
 }
 // The messages the filters leave, all of them: the list scrolls in its card.
 function renderMessages(s) {
-  const ms = s.messages.filter(m => inTopic(m.topic) && matches(m.subject, m.body, m.sender_disp, ...(m.to || []))).reverse();
+  const ms = s.messages.filter(m => inTopic(m.topic)).reverse();
   setText("mcount", String(ms.length));
   setText("msgsbtn-n", ms.length ? String(ms.length) : "");
   if (!ms.length) return replace("messages", el("div", { class: "empty", text: "no messages" }));
@@ -2518,8 +2506,8 @@ async function sendMail() {
   mail.sending = false; document.getElementById("mailsend").disabled = false;
 }
 // Mail and Questions (`#pageactions`, one set of elements and ids): on a phone (the narrow layout,
-// whose stylesheet hides the second line: it is the Filter sheet there) in the header's actions
-// after Filter; on wider screens on the second line, before the team selector.
+// whose stylesheet hides the page's row of controls: it is the Filter sheet there) in the header's
+// actions after Filter; on wider screens in that row, in the header, before the team selector.
 function placePageActions(narrow) {
   const box = document.getElementById("pageactions");
   if (narrow) document.querySelector("header .hactions").append(box);

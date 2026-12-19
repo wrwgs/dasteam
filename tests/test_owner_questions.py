@@ -639,17 +639,17 @@ assert.deepEqual(entries.map(n => [n.attrs.class, all(n).flatMap(x => x.kids || 
 assert.equal(nodes.find(n => n.tag === "textarea").value, "draft");
 assert.ok(nodes.find(n => n.attrs.class === "qbody md").kids.includes("Ship it?"));
 for (const id of ["qbtn", "qbadge", "sec-questions", "qmodal"]) assert.ok(page.includes(`id="${id}"`), id);
-// Mail and Questions are one set of elements (ids unique in the page), served on the second line
-// before the team selector: mail, then questions, then the chips; not in the header.
+// Mail and Questions are one set of elements (ids unique in the page), served in the page's row of
+// controls before the team selector: mail, then questions, then the chips; that row is in the header.
 const ids = [...page.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
 assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i), []);
 const second = page.match(/<div class="filters" id="filters">[\s\S]*?id="theme"/)[0];
 const at = id => second.indexOf(`id="${id}"`);
 assert.ok(at("pageactions") > 0 && at("pageactions") < at("mailbtn") && at("mailbtn") < at("qbtn") && at("qbtn") < at("chips"), second);
 const header = page.match(/<header>[\s\S]*?<\/header>/)[0];
-assert.ok(!header.includes('id="mailbtn"') && !header.includes('id="qbtn"'));
+assert.ok(header.includes(second));
 // The page moves them by the narrow-layout query, the same query as the mobile stylesheet, which
-// hides the second line (it is the Filter sheet there): phones get them in the header's actions,
+// hides that row (it is the Filter sheet there): phones get them in the header's actions,
 // after Filter; wider screens keep them before the team selector.
 const query = page.match(/const narrowQuery = .*?matchMedia\("([^"]+)"\)/)[1];
 const mobile = page.slice(page.indexOf("@media " + query + " {"));
