@@ -4769,6 +4769,25 @@ class LocalStore:
                     out.append(j)
             return out
 
+    def authorize_queue_hold(self, *, by: str, action: str) -> str:
+        """Authorize `hold` or `resume` as `by`, returning the actor's display name. Admission is
+        queue-wide, so an active manager or architect of any team may act; a developer may not."""
+        if action not in ("hold", "resume"):
+            raise UsageError(f"unknown queue hold action {action!r}")
+        by_key, by_disp = validate_agent(by)
+        roles = ",".join("?" for _ in STAFFING_ROLES)
+        with self._tx(write=False) as conn:
+            row = conn.execute(
+                f"SELECT s.role FROM sessions s, json_each(s.topics_json) t "
+                f"WHERE s.agent = ? AND s.state = 'active' AND s.role IN ({roles}) "
+                "ORDER BY s.heartbeat_at DESC LIMIT 1",
+                (by_key, *STAFFING_ROLES),
+            ).fetchone()
+        if not row:
+            raise UsageError(f"queue {action} is for a manager or architect of any team: a hold stops every team's "
+                             "work and needs the owner's approval; ask yours")
+        return by_disp
+
     def request_cancel(self, job_id: str, shard_id: str | None = None, by: str | None = None) -> dict[str, Any]:
         """Request cancellation, optionally as `by`. A named actor must be the job's submitter, or
         a manager or architect of its team; the CLI always names one. Internal cancellation and the

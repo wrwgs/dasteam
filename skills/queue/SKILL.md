@@ -59,7 +59,7 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
 
 To move a queued or running job to another class: `queue prio <job> high|medium|low` (its submitter, or a manager or architect of its team). Shards not yet started run in the new class from the next plan; running shards keep theirs. `high` needs `--reason "<why>"` and runs as `medium` until approved, as at submit.
 
-Never place the queue on `HOLD` without the owner's approval.
+Only a manager or architect of any team may `hold` or `resume`: a hold stops every team's work. Never place the queue on `HOLD` without the owner's approval.
 
 ## When the queue is busy
 When the queue holds more waiting work than it can start soon, `queue submit` and `queue run` refuse with `queue busy` (exit 76). The refused job is not queued, and you get one `queue_room` mail when the queue has room again. `queue list` shows `[BUSY]` and the waiting core-hours.

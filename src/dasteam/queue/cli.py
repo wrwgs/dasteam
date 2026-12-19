@@ -1464,7 +1464,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             return _run_data(config, queue_name, args)
 
         if args.cmd == "hold":
-            who = _resolve_who(store, args.who)
+            who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="hold")
             meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "who": who, "at": now_ts()}
             store.set_queue_meta(queue_name=queue_name, key="hold", value=meta)
             QueueEventLog(config.logs_dir, queue_name).event(
@@ -1477,7 +1477,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "resume":
-            who = _resolve_who(store, args.who)
+            who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="resume")
             hold = store.get_queue_meta(queue_name=queue_name, key="hold") or {}
             store.delete_queue_meta(queue_name=queue_name, key="hold")
             QueueEventLog(config.logs_dir, queue_name).event("resume", now_ts(), by=who, held_by=hold.get("who"))

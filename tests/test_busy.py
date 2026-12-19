@@ -232,13 +232,14 @@ class TestAdmission(_BusyCase):
 
         os.environ["QUEUE_WHO"] = "Hector.step"
         self.assertEqual(self.q("cancel", jid)[0], 0)
+        os.environ["QUEUE_WHO"] = "Priam"  # an architect may stop every team's work
         self.assertEqual(self.q("hold", "--reason", "testing")[0], 0)
-        self.assertEqual(self.store.get_queue_meta("default", "hold")["who"], "Hector.step")
+        self.assertEqual(self.store.get_queue_meta("default", "hold")["who"], "Priam")
         self.assertEqual(self.q("resume")[0], 0)
         path = self.cfg.logs_dir / "queue-default.jsonl"
         events = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([(e["ev"], e["by"]) for e in events if e["ev"] in ("cancel", "hold", "resume")],
-                         [("cancel", "Hector.step"), ("hold", "Hector.step"), ("resume", "Hector.step")])
+                         [("cancel", "Hector.step"), ("hold", "Priam"), ("resume", "Priam")])
 
     def test_wait_takes_who_and_needs_none_for_an_explicit_slice(self) -> None:
         self.join_subagent()

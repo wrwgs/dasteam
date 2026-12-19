@@ -218,7 +218,7 @@ There are three classes, `high`, `medium` and `low`, shared by fair share with w
 - Once approved, a waiting exclusive shard **drains** its host: nothing of its priority or lower starts there until the host is empty. A strictly higher priority still starts. While it runs, it blocks new starts only on its own host.
 - `queue prio <job> high|medium|low` moves a queued or running job to another class (its submitter, or a manager or architect of its team). Shards not started are planned in the new class from the next tick; running shards keep their nice level; a raise to `high` takes the approval path above. Each change is recorded in the manifest (`queue show`) and the event log.
 - `queue cancel <job>[/<shard>]` requires the same submitter, manager or architect as a priority change. The cancellation-request event records both the job's submitter and the actor who requested it.
-- `queue hold --reason R` stops admission for the whole queue until `queue resume`. Both commands record the resolved actor; the hold metadata and `queue list` show who held and why, and the resume event records who had held it.
+- `queue hold --reason R` stops admission for the whole queue until `queue resume`. Only a manager or architect of any team may place or clear a hold, because it stops every team's work and needs the owner's approval. Both commands record the resolved actor; the hold metadata and `queue list` show who held and why, and the resume event records who had held it. The dashboard's owner-authorized paths are unchanged.
 
 ## `after`: builds a shard needs
 
