@@ -371,11 +371,12 @@ SHARDS = [
 
 class TestPlacement(unittest.TestCase):
     def test_a_writer_whose_writes_come_back_is_not_bound_home_nor_is_a_shard_after_it(self) -> None:
-        self.assertEqual(home_reasons(_job(SHARDS)), {"O": "writes-outside", "P": "writes-outside"})
+        # O writes outside the job's repositories: it runs only on the dispatcher's host (`outside`).
+        self.assertEqual(home_reasons(_job(SHARDS)), {"O": "outside", "P": "outside"})
 
     def test_a_job_submitted_before_results_keeps_its_writers_home(self) -> None:
         self.assertEqual(home_reasons(_job(SHARDS, source_writes=False)),
-                         {"W": "writes", "S": "writes", "O": "writes", "P": "writes"})
+                         {"W": "writes", "S": "writes", "O": "outside", "P": "outside"})
 
     def test_a_worker_without_checkouts_takes_no_shard(self) -> None:
         job = _job(SHARDS)

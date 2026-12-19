@@ -118,7 +118,6 @@ class QueueWorker:
         mirror_root: str | None = None,
         cache_dirs: list[str] | None = None,
         cache_cap_gib: float = cache_prune.DEFAULT_CAP_GIB,
-        tree_env: dict[str, str] | None = None,
         host_cgroups: bool = False,
         checkout_limit: int | None = None,
     ) -> None:
@@ -167,9 +166,6 @@ class QueueWorker:
             self.cache_dirs, int(cache_cap_gib * cache_prune.GIB),
             log_path=config.logs_dir / f"lake-cache-prune-{self.name}.log",
             name=f"queue worker {self.name}") if self.cache_dirs else None
-        # Environment for the runs in checkouts (a tool cache on the checkouts' volume, which the
-        # runs hard-link into); it wins over the run's.
-        self.tree_env = {str(k): str(v) for k, v in (tree_env or {}).items()}
         self._gc_thread: threading.Thread | None = None
         self._gc_at = 0.0
         self._trash_thread: threading.Thread | None = None
@@ -507,10 +503,10 @@ class QueueWorker:
         return env
 
     def shard_env(self, spec: dict[str, Any], out_dir: Path) -> dict[str, str]:
-        """The environment a run gets on top of the worker's: the run spec's, the worker's
-        `tree_env`, its output directory and this worker's name."""
+        """The environment a run gets on top of the worker's: the run spec's, its machine's
+        variables (`[machine] env`, which win), its output directory and this worker's name."""
         env = {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
-        env.update(self.tree_env)
+        env.update(self.config.machine.env)
         env["QUEUE_OUT"] = str(out_dir)
         env["VQ_OUT"] = str(out_dir)
         env["QUEUE_WORKER"] = self.name

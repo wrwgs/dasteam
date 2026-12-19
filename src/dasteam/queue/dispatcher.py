@@ -994,6 +994,7 @@ class Dispatcher:
         cap_gib = shard_mem_cap_gib(cand.peak_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
         unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=float(cand.spec["cores"]))
         shard_env = self._build_shard_env(job, cand, attempt_n, token, out_dir)
+        shard_env.update(self.config.machine.env)  # this machine's variables win (`[machine] env`)
 
         token_payload = {
             "token": token,
