@@ -16,10 +16,12 @@
 /* Each variable carries its day and night values once. light-dark() follows the resolved mode;
    no night palette is repeated in CSS. `.palette-scope` resolves terminal colours independently. */
 :root { color-scheme: light dark; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-  --terminal-night: 40%; --terminal-day: 40%;
+  --terminal-night: 0%; --terminal-day: 0%;
   --terminal-night-tint: #0e0803; --terminal-day-tint: #fff3e0;
-  --term: light-dark(color-mix(in srgb, var(--panel-day) calc(100% - var(--terminal-day)), var(--terminal-day-tint)),
-                     color-mix(in srgb, var(--panel-night) calc(100% - var(--terminal-night)), var(--terminal-night-tint)));
+}
+:is(:root, .palette-scope) {
+  --term: light-dark(color-mix(in srgb, var(--bg) calc(100% - var(--terminal-day)), var(--terminal-day-tint)),
+                     color-mix(in srgb, var(--bg) calc(100% - var(--terminal-night)), var(--terminal-night-tint)));
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
@@ -1019,8 +1021,8 @@ function applySettings(cfg) {
   const first = !applied;
   applied = key;
   const rootStyle = document.documentElement.style;
-  rootStyle.setProperty("--terminal-night", `${cfg.terminal_night ?? 40}%`);
-  rootStyle.setProperty("--terminal-day", `${cfg.terminal_day ?? 40}%`);
+  rootStyle.setProperty("--terminal-night", `${cfg.terminal_night ?? 0}%`);
+  rootStyle.setProperty("--terminal-day", `${cfg.terminal_day ?? 0}%`);
   rootStyle.setProperty("--terminal-night-tint", cfg.terminal_night_tint ?? "#0e0803");
   rootStyle.setProperty("--terminal-day-tint", cfg.terminal_day_tint ?? "#fff3e0");
   if (!appearanceTouched) {
@@ -1484,7 +1486,9 @@ function cssColor(name, palette = null) {
   const c = getComputedStyle(probe).color;
   probe.remove();
   const m = c.match(/^rgba?\(\s*(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)[,\s]+(\d+(?:\.\d+)?)/);
-  return m ? "#" + [m[1], m[2], m[3]].map(x => Math.round(Number(x)).toString(16).padStart(2, "0")).join("") : c;
+  if (m) return "#" + [m[1], m[2], m[3]].map(x => Math.round(Number(x)).toString(16).padStart(2, "0")).join("");
+  const srgb = c.match(/^color\(srgb\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\s+(\d+(?:\.\d+)?)\)/);
+  return srgb ? "#" + [srgb[1], srgb[2], srgb[3]].map(x => Math.round(Number(x) * 255).toString(16).padStart(2, "0")).join("") : c;
 }
 function spark(id, values, max, color) {
   const svg = document.getElementById(id), w = 160, h = 22;

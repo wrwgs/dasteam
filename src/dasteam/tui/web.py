@@ -67,8 +67,8 @@ DEFAULT_UI: dict[str, Any] = {
     "team": None,            # the team filter a browser starts with (until it picks one)
     "theme": "system",       # light | dark | system, until a browser picks one
     "palette": "default",    # default | solarized | nord | contrast, until a browser picks one
-    "terminal_night": 40,    # percent from the panel toward terminal_night_tint for a terminal at night
-    "terminal_day": 40,      # percent from the panel toward terminal_day_tint for a terminal by day
+    "terminal_night": 0,     # percent from the palette background toward terminal_night_tint at night
+    "terminal_day": 0,       # percent from the palette background toward terminal_day_tint by day
     "terminal_night_tint": "#0e0803",  # terminal mix target at night: #rgb or #rrggbb
     "terminal_day_tint": "#fff3e0",    # terminal mix target by day: #rgb or #rrggbb
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings

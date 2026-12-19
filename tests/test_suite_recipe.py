@@ -2,10 +2,12 @@
 
 import ast
 import json
+import os
 from pathlib import Path
 import runpy
 import tempfile
 import unittest
+from unittest import mock
 
 from dasteam.queue.graph import QueueGraph
 
@@ -101,6 +103,39 @@ class TestSuiteRecipe(unittest.TestCase):
                     str(tests_dir), pattern=f"{module}.py", top_level_dir=str(tests_dir)))
         self.assertGreater(full.countTestCases(), 0)
         self.assertEqual(sharded.countTestCases(), full.countTestCases())
+
+    @mock.patch.dict(os.environ, clear=True)
+    def test_module_execution_environment_is_hermetic(self) -> None:
+        from dasteam.config import load_config
+
+        with tempfile.TemporaryDirectory() as ambient:
+            root = Path(ambient)
+            xdg = root / "xdg"
+            (xdg / "dasteam").mkdir(parents=True)
+            (xdg / "dasteam" / "config.toml").write_text(
+                '[machine]\nremote = "/ambient/git"\n', encoding="utf-8")
+            os.environ.update({
+                "HOME": str(root / "home"),
+                "XDG_CONFIG_HOME": str(xdg),
+                "XDG_DATA_HOME": str(root / "data"),
+                "DASTEAM_HOME": str(root / "shared"),
+                "DASTEAM_URL": "http://ambient.invalid",
+                "DASTEAM_TEST_PLAYWRIGHT": "/explicit/browser/tool",
+            })
+            expected = dict(os.environ)
+            harness = runpy.run_path(str(ROOT / "scripts" / "suite-shards"))
+            with harness["isolated_test_environment"]():
+                self.assertNotEqual(os.environ["XDG_CONFIG_HOME"], str(xdg))
+                self.assertNotEqual(os.environ["HOME"], str(root / "home"))
+                self.assertNotIn("DASTEAM_HOME", os.environ)
+                self.assertNotIn("DASTEAM_URL", os.environ)
+                self.assertEqual(os.environ["DASTEAM_TEST_PLAYWRIGHT"], "/explicit/browser/tool")
+                self.assertIsNone(load_config().machine.remote)
+                created = Path(os.environ["XDG_CONFIG_HOME"]) / "dasteam"
+                created.mkdir(parents=True)
+                (created / "config.toml").write_text('[machine]\nremote = "/test/git"\n', encoding="utf-8")
+                self.assertEqual(load_config().machine.remote, "/test/git")
+            self.assertEqual(dict(os.environ), expected)
 
     def test_durations_are_valid_and_only_describe_discovered_modules(self) -> None:
         document = json.loads((ROOT / "tests" / "suite-durations.json").read_text(encoding="utf-8"))

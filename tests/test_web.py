@@ -498,7 +498,7 @@ assert.equal(byId.modelbody.children.length, 0);
         from dasteam.tui.web import ui_settings
         ui, errors = ui_settings({"terminal_night": 12.5, "terminal_day": 75})
         self.assertEqual((ui["terminal_night"], ui["terminal_day"], errors), (12.5, 75.0, []))
-        for key, default in (("terminal_night", 40), ("terminal_day", 40)):
+        for key, default in (("terminal_night", 0), ("terminal_day", 0)):
             for valid in (0, 100, "37.5"):
                 self.assertEqual(ui_settings({key: valid}), ({**ui_settings({})[0], key: float(valid)}, []))
             for invalid in (-0.1, 100.1, "dark", None, True, float("nan")):
@@ -548,30 +548,34 @@ const setPalette = () => {}, setPopup = () => {}, setText = () => {};
 function getComputedStyle(probe) {
   assert.equal(probe.style.color, "var(--term)");
   const night = root.dataset.theme === "dark";
-  const panel = night ? [59, 66, 82] : [236, 239, 244];
+  const background = night ? [46, 52, 64] : [229, 233, 240];
   const depth = parseFloat(value(night ? "--terminal-night" : "--terminal-day")) / 100;
   const hex = value(night ? "--terminal-night-tint" : "--terminal-day-tint");
   const digits = hex.slice(1);
   assert.ok(/^([0-9a-f]{3}|[0-9a-f]{6})$/i.test(digits));
   const expanded = digits.length === 3 ? [...digits].map(c => c + c).join("") : digits;
   const tint = [0, 2, 4].map(i => parseInt(expanded.slice(i, i + 2), 16));
-  const channels = panel.map((channel, i) => channel + (tint[i] - channel) * depth);
+  const channels = background.map((channel, i) => channel + (tint[i] - channel) * depth);
   return { color: `rgb(${channels.join(",")})` };
 }
 eval(pick("applySettings") + "\n" + pick("cssColor"));
+applySettings({ theme: "dark", palette: "default", layout: {} });
+assert.equal(properties.get("--terminal-night"), "0%");
+assert.equal(properties.get("--terminal-day"), "0%");
+assert.equal(cssColor("--term"), "#2e3440");
 applySettings({ theme: "dark", palette: "default", terminal_night: 12.5, terminal_day: 20,
                 terminal_night_tint: "#123", terminal_day_tint: "#a1b2c3", layout: {} });
 assert.equal(properties.get("--terminal-night"), "12.5%");
 assert.equal(properties.get("--terminal-day"), "20%");
 assert.equal(properties.get("--terminal-night-tint"), "#123");
-assert.equal(cssColor("--term"), "#363e4e");
+assert.equal(cssColor("--term"), "#2a323e");
 appearanceTouched = true;
 root.dataset.theme = "light";
 applySettings({ theme: "light", palette: "default", terminal_night: 12.5, terminal_day: 37.5,
                 terminal_night_tint: "#123", terminal_day_tint: "#a1b2c3", layout: {} });
 assert.equal(properties.get("--terminal-day"), "37.5%");
 assert.equal(properties.get("--terminal-day-tint"), "#a1b2c3");
-assert.equal(cssColor("--term"), "#d0d8e2");
+assert.equal(cssColor("--term"), "#ccd4df");
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 
