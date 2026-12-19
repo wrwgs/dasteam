@@ -37,7 +37,7 @@ from dasteam.queue.scheduler import (
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
-from cluster import Cluster
+from cluster import BUSY, Cluster
 from test_git_source import _Case, _git, _repo, coordinator, over_ssh
 
 BINARY = bytes(range(256)) * 4 + b"\0\r\n\xff"
@@ -825,6 +825,53 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertEqual((job["state"], w["state"], w["exit_code"]), ("failed", "failed", results.RESULT_EXIT))
         self.assertIn("over the", w["result"]["error"])
         self.assertFalse((self.ws / "res" / "new.txt").exists())
+
+
+def _writer_of(tag: str) -> str:
+    """A writer that writes `res/new.txt` (as every job's writer here does) and a file of its own."""
+    return ("import pathlib\n"
+            f"pathlib.Path('res/new.txt').write_text('new from job {tag}')\n"
+            f"pathlib.Path('res/only-{tag}.txt').write_text('only job {tag}')\n")
+
+
+class TestTwoJobsApplyTheSamePath(_ResultsCase):
+    def test_control_both_apply_rows_run_at_once_and_exactly_one_result_is_applied(self) -> None:
+        # Two jobs submitted from one workspace (on m3's machine), each with a writer of
+        # `res/new.txt`. Apply rows of different jobs do not exclude each other (a write scope is
+        # one job's on one host): held until both writers are done, both start in one tick.
+        self.c.load["m3"] = BUSY
+        self.start()
+        self.submit("ja", writer=_writer_of("a"), machine="m3")
+        self.submit("jb", writer=_writer_of("b"), machine="m3")
+        rows = {"ja": apply_id("W", "m3"), "jb": apply_id("W", "m3")}
+
+        def both_ready() -> bool:
+            jobs = {j: self.store.get_job(j) for j in rows}
+            return all(self.row(jobs[j], "W")["state"] == "done" and rows[j] in [s["shard_id"] for s in jobs[j]["shards"]]
+                       for j in rows)
+        deadline = time.time() + 60.0
+        while not both_ready():
+            self.assertLess(time.time(), deadline, "the writers did not end")
+            self.tick()
+            time.sleep(0.05)
+        self.c.load["m3"] = _metrics(8.0, 40.0)
+        self.c.tick_workers()  # m3 has room again
+        self.tick()
+        self.assertEqual({j: self.row(self.store.get_job(j), rows[j])["state"] for j in rows},
+                         {"ja": "running", "jb": "running"})  # at once, on the submitting machine
+        jobs = {j: self.run_job(j) for j in rows}
+        applied = {j: self.row(jobs[j], "W")["result"]["apply"] for j in rows}
+        self.assertEqual(sorted(a["state"] for a in applied.values()), ["applied", "kept"], json.dumps(applied))
+        [won] = [j for j, a in applied.items() if a["state"] == "applied"]
+        [lost] = [j for j, a in applied.items() if a["state"] == "kept"]
+        self.assertEqual(applied[lost]["clashes"], ["res/new.txt"])  # the clash is named
+        self.assertIn(f"kept: clash in res/new.txt (queue apply {lost} --shard W)", "\n".join(results.summaries(jobs[lost])))
+        tag, other = won[1], lost[1]
+        # The applied result is whole; nothing of the kept one was written.
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), f"new from job {tag}")
+        self.assertEqual((self.ws / "res" / f"only-{tag}.txt").read_text(), f"only job {tag}")
+        self.assertFalse((self.ws / "res" / f"only-{other}.txt").exists())
+        self.assertEqual(sorted(p.name for p in (self.ws / "res").iterdir() if ".queue" in p.name), [])
 
 
 if __name__ == "__main__":
