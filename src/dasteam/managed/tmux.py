@@ -135,6 +135,20 @@ class Tmux:
         extra = [x for k, v in (env or {}).items() for x in ("-e", f"{k}={v}")]
         self.run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", *extra, "--", *argv)
 
+    def new_shell(self, name: str, cwd: str) -> None:
+        """A detached session `name` whose one window runs what tmux runs in a new window by
+        default (`default-command`, unset: a login shell of `default-shell`) in `cwd`. Unlike a
+        member's, its window goes when the shell exits (`remain-on-exit off`), and the session
+        with it; set in the same command, before tmux could see the shell end."""
+        self.run("new-session", "-d", "-s", name, "-c", cwd, "-x", "200", "-y", "50", ";",
+                 "set-option", "-w", "-t", f"={name}:", "remain-on-exit", "off")
+
+    def server_env(self, key: str) -> str | None:
+        """`key` in the server's global environment; None when it is not set there."""
+        p = self.run("show-environment", "-g", key, check=False)
+        line = p.stdout.strip()
+        return line.split("=", 1)[1] if p.returncode == 0 and line.startswith(f"{key}=") else None
+
     def respawn(self, name: str, cwd: str, argv: list[str], *, env: Mapping[str, str] | None = None) -> None:
         """Run `argv` again in session `name`'s pane, whose process has ended."""
         extra = [x for k, v in (env or {}).items() for x in ("-e", f"{k}={v}")]

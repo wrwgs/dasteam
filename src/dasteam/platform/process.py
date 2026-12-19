@@ -56,6 +56,30 @@ def cmdline(pid: int) -> list[str] | None:
     return out.split() or None
 
 
+def children(pid: int) -> list[tuple[int, str]]:
+    """`(pid, command name)` of each child process of `pid`, in pid order; empty when it has none
+    or it is gone."""
+    found: list[tuple[int, str]] = []
+    if sys.platform.startswith("linux") and Path("/proc").is_dir():
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            info = parent_and_name(int(entry.name))
+            if info is not None and info[0] == pid:
+                found.append((int(entry.name), info[1]))
+        return sorted(found)
+    try:
+        out = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "ppid=", "-o", "comm="], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    for line in out.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) == 3 and parts[0].isdigit() and parts[1] == str(pid):
+            found.append((int(parts[0]), os.path.basename(parts[2].strip())))
+    return sorted(found)
+
+
 def cli_process(start: int | None = None, *, helpers: frozenset[str] = frozenset(), depth: int = 6,
                 shared: Callable[[int], bool] | None = None) -> int | None:
     """The agent CLI process that runs this process, a hook or a tool command such as `msg wait`:
