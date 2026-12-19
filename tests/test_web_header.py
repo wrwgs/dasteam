@@ -1,0 +1,136 @@
+"""The page's header: one row of items that wraps, with the team selector in it; the name `dasteam`;
+no text search; a compact clock."""
+
+from __future__ import annotations
+
+import re
+import shutil
+import subprocess
+import unittest
+from html.parser import HTMLParser
+from pathlib import Path
+
+from dasteam.tui.web import ui_settings
+
+PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+
+
+class _Ids(HTMLParser):
+    """The ids of the elements in `<header>`, in document order, and every id of the page."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.depth = 0
+        self.header: list[str] = []
+        self.page: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "header":
+            self.depth += 1
+        ident = dict(attrs).get("id")
+        if ident:
+            self.page.append(ident)
+            if self.depth:
+                self.header.append(ident)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "header":
+            self.depth -= 1
+
+
+def _ids(html: str) -> _Ids:
+    p = _Ids()
+    p.feed(html)
+    return p
+
+
+def _rule(css: str, selector: str) -> str:
+    m = re.search(r"^" + re.escape(selector) + r" \{(.*?)\}", css, re.MULTILINE | re.DOTALL)
+    assert m, selector
+    return m.group(1)
+
+
+class TestWebHeader(unittest.TestCase):
+    def setUp(self) -> None:
+        self.html = PAGE.read_text(encoding="utf-8")
+        self.mobile = self.html[self.html.index("@media (max-width: 760px) {"):]
+        self.mobile = self.mobile[: self.mobile.index("\n}\n")]
+
+    def test_one_row_header_with_the_team_selector(self) -> None:
+        # On a wide screen the header holds what the second bar held (Mail, Questions, the team chips,
+        # the clock, the palette, the theme, Reset layout), after its own items, as one flex row that
+        # wraps when the width runs out: the bar's box gives its items to the header.
+        order = ["live", "cpu", "queuebtn", "modelchip", "mem", "disk", "swap", "filterbtn", "addcol", "filters",
+                 "mailbtn", "qbtn", "chips", "clock", "palette", "theme", "layoutreset"]
+        header = _ids(self.html).header
+        self.assertEqual([i for i in header if i in order], order)
+        wide = _rule(self.html, "header")
+        self.assertIn("display: flex;", wide)
+        self.assertIn("flex-wrap: wrap;", wide)
+        self.assertEqual(_rule(self.html, ".filters").strip(), "display: contents;")
+        # On a phone the same box is the Filter sheet, behind the header's Filter button.
+        self.assertIn("\n  .filters { display: none; }", self.mobile)
+        self.assertIn('\n  body[data-popup="filter"] .filters { display: flex;', self.mobile)
+
+    def test_the_page_is_named_dasteam(self) -> None:
+        self.assertIn("<title>dasteam</title>", self.html)
+        self.assertIn("<h1>dasteam</h1>", self.html)
+        self.assertNotIn("dasteam top", self.html)
+
+    def test_no_text_search(self) -> None:
+        # The search box and the query it set are gone, with what read them; the team selector stays,
+        # with `[web] team` as the team a browser starts with.
+        self.assertNotIn("search", _ids(self.html).page)
+        for gone in ("ui.query", "input.search", "function matches(", "treeMatches", ".spacer"):
+            self.assertNotIn(gone, self.html)
+        for kept in ('id="chips"', "function setTopic(", "dasteam-topic", "cfg.team"):
+            self.assertIn(kept, self.html)
+        self.assertEqual(ui_settings({"team": "Perf"})[0]["team"], "perf")
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_a_selected_team_filters_every_card(self) -> None:
+        # Each card's list, as its render function selects it: one team's entries while that team is
+        # selected (the machine's alerts too), every entry with none.
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
+const ui = { topic: null }, rank = () => 0, PRIO_RANK = {};  // the tasks' order is not under test
+eval([page.match(/^const inTopic = .*$/m)[0], page.match(/^const rosterInTopic = .*$/m)[0]].join("\n").replace(/^const /gm, "var ") + "\n" + fn("topicTree"));
+// The statement of `name` in the body of `render` that declares the card's list `list`.
+const pick = (render, list) => {
+  const stmt = fn(render).match(new RegExp("^\\s*const " + list + " = [^;]*;", "m"))[0];
+  return eval("(s, g) => { " + stmt + " return " + list + "; }");
+};
+const lists = { jobs: pick("renderJobs", "jobs"), roster: pick("renderRoster", "rs"), alerts: pick("renderAlerts", "as"),
+                tasks: pick("renderTasks", "ts"), messages: pick("renderMessages", "ms"), prs: pick("renderPRs", "trees"),
+                terminals: pick("termSync", "teams") };
+const s = { token: "k", jobs: [{ team: "a" }, { team: "b" }], roster: [{ topics: ["a"] }, { topics: ["b"] }],
+            alerts: [{ topic: "a" }, { topic: "b" }, { topic: null }], tasks: [{ topic: "a", state: "assigned", id: 1 }, { topic: "b", state: "assigned", id: 2 }],
+            messages: [{ topic: "a" }, { topic: "b" }], managed: [{ topic: "a" }, { topic: "b" }] };
+const g = { trees: [{ topics: ["a"], children: [] }, { topics: ["b"], children: [] }] };
+const counts = () => Object.fromEntries(Object.entries(lists).map(([k, f]) => [k, f(s, g).length]));
+assert.deepEqual(counts(), { jobs: 2, roster: 2, alerts: 3, tasks: 2, messages: 2, prs: 2, terminals: 2 });
+ui.topic = "a";
+assert.deepEqual(counts(), { jobs: 1, roster: 1, alerts: 2, tasks: 1, messages: 1, prs: 1, terminals: 1 });
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_compact_clock(self) -> None:
+        # The header's clock is the snapshot's time with its zone's abbreviation, without the zone's name.
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const lines = page.match(/^\s*setText\("clock", .*\);$/gm);
+assert.equal(lines.length, 1, String(lines));
+const texts = {}, setText = (id, t) => { texts[id] = t; };
+const s = { clock: "22:15 PST", timezone: "America/Los_Angeles" };
+eval(lines[0]);
+assert.equal(texts.clock, "22:15 PST");
+"""
+        subprocess.run(["node", "-e", script, str(PAGE)], check=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

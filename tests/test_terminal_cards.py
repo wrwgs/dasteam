@@ -54,9 +54,9 @@ const el = (tag, attrs, ...kids) => {
   n.textContent += kids.flat().filter(k => typeof k === "string").join(""); return n;
 };
 let activePopup = null; const setPopup = k => { activePopup = k; };
-const ui = { topic: "t", query: "", openKids: new Set(), openAsleep: new Set() };
+const ui = { topic: "t", openKids: new Set(), openAsleep: new Set() };
 const texts = {}, setText = (id, t) => { texts[id] = t; };
-const shortModel = x => x, age = x => String(x), matches = () => true, memberCard = () => null, toggleKids = () => {}, toggleAsleep = () => {};
+const shortModel = x => x, age = x => String(x), memberCard = () => null, toggleKids = () => {}, toggleAsleep = () => {};
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
 const layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
 const controls = [], termControl = (c, action, b) => controls.push([c.name, action, b === c.rowStart]);
