@@ -640,12 +640,12 @@ assert.equal(nodes.find(n => n.tag === "textarea").value, "draft");
 assert.ok(nodes.find(n => n.attrs.class === "qbody md").kids.includes("Ship it?"));
 for (const id of ["qbtn", "qbadge", "sec-questions", "qmodal"]) assert.ok(page.includes(`id="${id}"`), id);
 // Mail and Questions are one set of elements (ids unique in the page), served in the page's row of
-// controls before the team selector: mail, then questions, then the chips; that row is in the header.
+// controls before the team selector: mail, then questions, then the teamselect; that row is in the header.
 const ids = [...page.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
 assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i), []);
 const second = page.match(/<div class="filters" id="filters">[\s\S]*?id="appearance-btn"/)[0];
 const at = id => second.indexOf(`id="${id}"`);
-assert.ok(at("pageactions") > 0 && at("pageactions") < at("mailbtn") && at("mailbtn") < at("qbtn") && at("qbtn") < at("chips"), second);
+assert.ok(at("pageactions") > 0 && at("pageactions") < at("mailbtn") && at("mailbtn") < at("qbtn") && at("qbtn") < at("teamselect"), second);
 const header = page.match(/<header>[\s\S]*?<\/header>/)[0];
 assert.ok(header.includes(second));
 // The page moves them by the narrow-layout query, the same query as the mobile stylesheet, which
@@ -662,7 +662,7 @@ const document = {
 };
 const place = eval(page.match(/^function placePageActions\(.*?^}/ms)[0] + "\nplacePageActions");
 place(true); place(false);
-assert.deepEqual(calls, [["append", "header .hactions", "pageactions"], ["before", "chips", "pageactions"]]);
+assert.deepEqual(calls, [["append", "header .hactions", "pageactions"], ["before", "teamselect", "pageactions"]]);
 assert.ok(/placePageActions\(narrowLayout\(\)\)/.test(page) && /addEventListener\("change", \(\) => placePageActions\(narrowLayout\(\)\)\)/.test(page));
 assert.ok(page.includes('fetch("api/questions/answer"'));
 """

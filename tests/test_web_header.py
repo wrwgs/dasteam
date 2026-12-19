@@ -57,11 +57,11 @@ class TestWebHeader(unittest.TestCase):
         self.mobile = self.mobile[: self.mobile.index("\n}\n")]
 
     def test_one_row_header_with_the_team_selector(self) -> None:
-        # On a wide screen the header holds what the second bar held (Mail, Questions, the team chips,
-        # the clock, Appearance, Reset layout and + Column), after its own items, as one flex row that
+        # On a wide screen the header holds what the second bar held (Mail, Questions, the native team
+        # selector, the clock, Appearance, Reset layout and + Column), after its own items, as one flex row that
         # wraps when the width runs out: the bar's box gives its items to the header.
         order = ["live", "cpu", "queuebtn", "modelchip", "mem", "disk", "swap", "filterbtn", "filters",
-                 "mailbtn", "qbtn", "chips", "clock", "appearance-btn", "layoutreset", "addcol"]
+                 "mailbtn", "qbtn", "teamselect", "clock", "appearance-btn", "layoutreset", "addcol"]
         header = _ids(self.html).header
         self.assertEqual([i for i in header if i in order], order)
         wide = _rule(self.html, "header")
@@ -83,9 +83,48 @@ class TestWebHeader(unittest.TestCase):
         self.assertNotIn("search", _ids(self.html).page)
         for gone in ("ui.query", "input.search", "function matches(", "treeMatches", ".spacer"):
             self.assertNotIn(gone, self.html)
-        for kept in ('id="chips"', "function setTopic(", "dasteam-topic", "cfg.team"):
+        for kept in ('id="teamselect"', "function setTopic(", "dasteam-topic", "cfg.team"):
             self.assertIn(kept, self.html)
         self.assertEqual(ui_settings({"team": "Perf"})[0]["team"], "perf")
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_team_select_scales_and_preserves_open_choice(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+assert.equal((page.match(/<select\b[^>]*id="teamselect"/g) || []).length, 1);
+assert.equal(page.includes('id="chips"'), false, "no second team-button container");
+assert.equal((page.match(/setTopic\(/g) || []).length, 2, "one declaration and one native change handler");
+const select = { dataset: {}, children: [], value: "",
+                 replaceChildren(...nodes) { this.children = nodes; } };
+const nodes = { teamselect: select, filterbtn: { classList: { toggle() {} } } };
+const replaced = [], ui = { topic: null };
+let activePopup = null;
+const document = { activeElement: null, getElementById: id => nodes[id] };
+const el = (tag, attrs, ...children) => ({ tag, ...attrs, children });
+const replace = (id, ...nodes) => { replaced.push(id); select.replaceChildren(...nodes.flat().filter(n => n != null)); };
+const setText = () => {};
+eval(page.match(/^function renderFilters\(s\) \{.*?^\}/ms)[0]);
+const teams = Array.from({ length: 40 }, (_, i) => `team${String(i + 1).padStart(2, "0")}`);
+const s = { roster: [{ topics: teams }], messages: [], clock: "" };
+renderFilters(s);
+assert.equal(select.children.length, 41, "all teams plus forty team options, not forty team buttons");
+assert.equal(select.children.every(o => o.tag === "option"), true);
+assert.deepEqual(select.children.slice(1).map(o => o.value), teams);
+assert.equal(replaced.includes("chips"), false);
+ui.topic = "team40"; renderFilters(s);
+assert.equal(select.value, "team40");
+const openOptions = select.children;
+document.activeElement = select;
+select.value = "team03";  // the user's pending choice while the native popup is open
+ui.topic = "team17"; s.roster[0].topics.push("newteam");
+renderFilters(s);
+assert.strictEqual(select.children, openOptions, "a refresh leaves the open option list alone");
+assert.equal(select.value, "team03", "a refresh does not reset the open selection");
+document.activeElement = null; renderFilters(s);
+assert.equal(select.value, "team17", "blur reconciles the committed topic");
+assert.equal(select.children.length, 42, "blur also reconciles newly arrived teams");
+""", str(PAGE)], check=True)
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_a_selected_team_filters_every_card(self) -> None:
