@@ -87,7 +87,10 @@ prio   = "low"                          # the job's class when the submitter pas
 - `warn`: the job is queued and the message printed on stderr.
 - `prio`: the first matching rule gives the job its class (`medium` or `low`; `high` always needs `--reason` and an architect) unless the submitter passed `--prio`.
 - A rule needs `match` or `label` (both must match when both are given); every rule but `prio` needs a `message`. A bad regex, an unknown key or action is an error when the file is loaded.
-- `no_build_ancestry = true` additionally selects only task shards with no build among their direct or transitive `after` ancestors. A matching build shard is not selected, and an unrelated build elsewhere in the job changes nothing. The condition has the same meaning for a bare command, an ad-hoc manifest and a compiled node or recipe.
+Two optional conditions select shards by their direct or transitive `after` ancestry for bare commands, ad-hoc manifests and compiled nodes or recipes. An unrelated build elsewhere in the job changes neither condition.
+
+- `no_build_ancestry = true` selects only task shards with no build among their ancestors. A matching build shard is not selected.
+- `no_build_ancestry_any_kind = true` makes the same ancestry test, also for a build shard: it ignores the candidate shard's own kind and selects any build or task shard with no build among its ancestors.
 
 ```toml
 [[submit.rule]]
@@ -95,6 +98,14 @@ match = '^check '
 no_build_ancestry = true
 action = "refuse"
 message = "the check needs its producer in the same job"
+```
+
+```toml
+[[submit.rule]]
+match = '^inspect '
+no_build_ancestry_any_kind = true
+action = "refuse"
+message = "the inspection needs its producer in the same job"
 ```
 
 ## Rules & Contracts

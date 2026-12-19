@@ -16,7 +16,8 @@ from .manifest import paths_overlap
 from .scheduler import shard_specs
 
 RULE_ACTIONS = ("refuse", "warn", "prio")
-RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message", "no_build_ancestry"})
+RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message",
+                       "no_build_ancestry", "no_build_ancestry_any_kind"})
 # A rule may lower a job's default class; `high` needs a reason and an architect's approval.
 RULE_PRIOS = ("medium", "low")
 
@@ -50,6 +51,7 @@ class SubmitRule:
     label: re.Pattern[str] | None = None
     prio: str | None = None
     no_build_ancestry: bool = False
+    no_build_ancestry_any_kind: bool = False
 
     def applies(self, cmd_text: str, job_label: str) -> bool:
         if self.match is not None and not self.match.search(cmd_text):
@@ -103,9 +105,12 @@ def parse_submit_rules(raw: Any, source: str) -> list[SubmitRule]:
         message = item.get("message")
         if action != "prio" and (not isinstance(message, str) or not message.strip()):
             raise UsageError(f"{where}: action {action!r} needs a 'message'")
-        no_build_ancestry = item.get("no_build_ancestry", False)
-        if not isinstance(no_build_ancestry, bool):
-            raise UsageError(f"{where}: 'no_build_ancestry' must be a boolean")
+        conditions = {}
+        for key in ("no_build_ancestry", "no_build_ancestry_any_kind"):
+            value = item.get(key, False)
+            if not isinstance(value, bool):
+                raise UsageError(f"{where}: '{key}' must be a boolean")
+            conditions[key] = value
         rules.append(SubmitRule(
             action=action,
             message=" ".join(str(message or "").split()),
@@ -113,7 +118,8 @@ def parse_submit_rules(raw: Any, source: str) -> list[SubmitRule]:
             unless=_compile(where, "unless", item.get("unless")),
             label=label,
             prio=prio,
-            no_build_ancestry=no_build_ancestry,
+            no_build_ancestry=conditions["no_build_ancestry"],
+            no_build_ancestry_any_kind=conditions["no_build_ancestry_any_kind"],
         ))
     return rules
 
@@ -123,8 +129,8 @@ def cmd_text(cmd: list[str] | str) -> str:
     return cmd if isinstance(cmd, str) else " ".join(cmd)
 
 
-def _without_build_ancestry(manifest: dict[str, Any]) -> set[str]:
-    """Return task shards with no build among their direct or transitive `after` ancestors.
+def _has_build_ancestor(manifest: dict[str, Any]) -> dict[str, bool]:
+    """For each shard, whether a build is among its direct or transitive `after` ancestors.
 
     The manifest has already been validated, so every shard is reached and every ancestor's flag is
     known before its descendants are visited.
@@ -141,7 +147,6 @@ def _without_build_ancestry(manifest: dict[str, Any]) -> set[str]:
 
     pending = deque(s["id"] for s in shards if indegree[s["id"]] == 0)
     has_build_ancestor: dict[str, bool] = {}
-    selected: set[str] = set()
     while pending:
         sid = pending.popleft()
         sh = by_id[sid]
@@ -149,13 +154,11 @@ def _without_build_ancestry(manifest: dict[str, Any]) -> set[str]:
             by_id[dep].get("kind") == "build" or has_build_ancestor[dep]
             for dep in sh.get("after") or []
         )
-        if sh.get("kind") != "build" and not has_build_ancestor[sid]:
-            selected.add(sid)
         for child in children[sid]:
             indegree[child] -= 1
             if indegree[child] == 0:
                 pending.append(child)
-    return selected
+    return has_build_ancestor
 
 
 @dataclass
@@ -172,12 +175,14 @@ def apply_submit_rules(
     submission unless `allow` (a reason) is given; `warn` rules return their messages; the first
     matching `prio` rule names the job's class when the submitter passed none."""
     out = RuleOutcome(prio=None, notes=[], allowed=[])
-    without_build = (_without_build_ancestry(manifest)
-                     if any(rule.no_build_ancestry for rule in rules) else set())
+    build_ancestor = (_has_build_ancestor(manifest)
+                      if any(rule.no_build_ancestry or rule.no_build_ancestry_any_kind for rule in rules) else {})
     for rule in rules:
         hits = [s["id"] for s in manifest.get("shards", [])
                 if rule.applies(cmd_text(s["cmd"]), label)
-                and (not rule.no_build_ancestry or s["id"] in without_build)]
+                and (not rule.no_build_ancestry
+                     or (s.get("kind") != "build" and not build_ancestor[s["id"]]))
+                and (not rule.no_build_ancestry_any_kind or not build_ancestor[s["id"]])]
         if not hits:
             continue
         more = f" (and {len(hits) - 1} more shards)" if len(hits) > 1 else ""
