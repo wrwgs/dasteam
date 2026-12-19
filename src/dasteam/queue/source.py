@@ -1,10 +1,11 @@
 """A job's sources as a commit on the queue's git server (`docs/machines.md`, "Git server").
 
 Submit (`snapshot`) turns the Git checkout that holds a job's workspace into one commit, as the
-workspace is: tracked changes, untracked files and deletions, ignored files left out by the
-checkout's own ignore rules. The commit is made through a temporary index and a temporary object
-directory, with the checkout's objects as alternates: the submitter's index, `HEAD`, branch and
-object store are never written. The commit's parent is `HEAD`.
+workspace is: its tree is the checkout's tree as it is (`gittree.write_tree`: tracked changes,
+untracked files and deletions, ignored files left out by the checkout's own ignore rules, written
+through a temporary index and a temporary object directory, so the submitter's index, `HEAD`,
+branch and object store are never written), the tree whose name is the checkout's source identity
+(`gittree.identity`). The commit's parent is `HEAD`.
 
 The git server is one bare repository per project under the queue's `git_root` on the dispatcher's
 host. A project is named by the smallest root commit of `HEAD`'s history, so every clone and
@@ -28,7 +29,6 @@ from __future__ import annotations
 import os
 import re
 import shutil
-import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
@@ -36,11 +36,11 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..util import UsageError
+from .gittree import GITLINK_REASON, GitError, git, toplevel, write_tree
 
 INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
 INCOMING_TTL_S = 86400.0
-GITLINK_MODE = "160000"
 _COMMITTER = {
     "GIT_AUTHOR_NAME": "dasteam queue", "GIT_AUTHOR_EMAIL": "queue@dasteam.invalid",
     "GIT_COMMITTER_NAME": "dasteam queue", "GIT_COMMITTER_EMAIL": "queue@dasteam.invalid",
@@ -49,10 +49,6 @@ _COMMITTER = {
 
 class SnapshotRefused(UsageError):
     """The workspace cannot become a job's commit as it is (an untracked file over the limit)."""
-
-
-class GitError(Exception):
-    """A git command failed; the message carries its stderr."""
 
 
 @dataclass(frozen=True)
@@ -69,37 +65,6 @@ class Snapshot:
     def manifest_source(self) -> dict[str, str]:
         """What the job's manifest records (`source`)."""
         return {"project": self.project, "commit": self.commit, "tree": self.tree, "root": self.root}
-
-
-def git_env(**extra: str) -> dict[str, str]:
-    """The environment for a queue git command: the caller's without its `GIT_*` variables (a
-    shard's or hook's `GIT_DIR` must not redirect the queue), no optional locks, plus `extra`."""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env.update(extra)
-    return env
-
-
-def git(*args: str, cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,
-        input: bytes | None = None) -> bytes:
-    """Run git with `args`; its stdout, or `GitError` with its stderr."""
-    try:
-        res = subprocess.run(["git", *args], cwd=cwd, env=env if env is not None else git_env(),
-                             input=input, capture_output=True, check=False)
-    except OSError as e:
-        raise GitError(f"git {args[0] if args else ''}: {e}") from e
-    if res.returncode != 0:
-        detail = os.fsdecode(res.stderr).strip().replace("\n", " ")[:400]
-        raise GitError(f"git {_verb(args)}: {detail or f'exit {res.returncode}'}")
-    return res.stdout
-
-
-def _verb(args: tuple[str, ...]) -> str:
-    """The git subcommand of `args` (after the global options `-C`, `-c`, `--git-dir`)."""
-    i = 0
-    while i < len(args) and args[i].startswith("-"):
-        i += 2 if args[i] in ("-C", "-c", "--git-dir") else 1
-    return args[i] if i < len(args) else ""
 
 
 def bare_path(git_root: str | os.PathLike[str], project: str) -> Path:
@@ -173,16 +138,9 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
     under `git_root` (module docstring); else None and the reason the job has no commit.
     Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`, else for untracked
     files totalling more than `max_untracked_total_bytes`."""
-    ws = os.path.realpath(workspace)
-    try:
-        top = git("-C", ws, "rev-parse", "--show-toplevel").decode().strip()
-    except GitError:
-        return None, "the workspace is not in a Git checkout"
-    root = os.path.realpath(top)
-    try:
-        git("-C", root, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
-    except GitError:
-        return None, "HEAD has no commit"
+    root, why = toplevel(workspace)
+    if root is None:
+        return None, why
     try:
         if git("-C", root, "ls-files", "--unmerged"):
             return None, "the index has unmerged entries"
@@ -197,27 +155,13 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
                 f"untracked files in {root} total {_mib(total)}, over the "
                 f"{_mib(max_untracked_total_bytes)} limit for a job's commit (submit_untracked_total_mib); "
                 "add them to .gitignore or commit them")
-        common = git("-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
-        index = git("-C", root, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
         project = project_of(root)
         bare = ensure_bare(bare_path(git_root, project))
         with tempfile.TemporaryDirectory(prefix="queue-snapshot-") as td:
-            tmp_index = os.path.join(td, "index")
-            if os.path.isfile(index):
-                # git's stat cache, so only changed files are hashed. The copy keeps the index's
-                # mtime: git rechecks the content of an entry not older than its index ("racily
-                # clean"), which a copy dated now would hide (a same-size edit within the second of
-                # the last index write would be missed).
-                shutil.copy2(index, tmp_index)
-            objects = os.path.join(td, "objects")
-            os.mkdir(objects)
-            env = git_env(GIT_INDEX_FILE=tmp_index, GIT_OBJECT_DIRECTORY=objects,
-                          GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(common, "objects"), **_COMMITTER)
-            git("-C", root, "add", "--all", "--", ".", env=env)
-            staged = git("-C", root, "ls-files", "--stage", "-z", env=env)
-            if any(entry.startswith(GITLINK_MODE.encode() + b" ") for entry in staged.split(b"\0")):
-                return None, "the tree holds a submodule (gitlink)"
-            tree = git("-C", root, "write-tree", env=env).decode().strip()
+            tree, env = write_tree(root, td)
+            if tree is None:
+                return None, GITLINK_REASON
+            env.update(_COMMITTER)
             commit = git("-C", root, "commit-tree", tree, "-p", "HEAD", "-m", f"queue snapshot of {root}",
                          env=env).decode().strip()
             incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"

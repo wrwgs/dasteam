@@ -22,7 +22,7 @@ from ..platform.containment import (
 )
 from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
-from . import archive, checkouts, gittree, mirror, source
+from . import archive, checkouts, gittree, mirror
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
@@ -277,7 +277,7 @@ def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str,
         path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
                                  sync=bool(tree.get("sync")))
         mapped = mirror.rewrite_run_spec(spec, str(src.get("root")), str(path))
-    except (checkouts.CheckoutError, source.GitError, mirror.MirrorError, OSError) as e:
+    except (checkouts.CheckoutError, gittree.GitError, mirror.MirrorError, OSError) as e:
         return str(e)
     return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree")}, how
 

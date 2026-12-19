@@ -1619,8 +1619,8 @@ class Dispatcher:
     def _fetch_from(self, jobs: list[dict[str, Any]], remaining: dict[tuple[str, str], float]):
         """The plan's `fetch_from` (archive transfer): for a build whose outputs a host lacks, a
         host that has them made from known sources, and when their archive is packed there (0
-        packed, a running pack's remaining time, `PACK_FIRST_S` asked and not started, None not
-        asked); a host whose pack failed is none. None when transfer is off."""
+        packed, a running pack's remaining time, None not started: the plan takes the pack's own
+        estimate); a host whose pack failed is none. None when transfer is off."""
         if self._archive_dir() is None:
             return None
         by_id = {j["id"]: j for j in jobs}
@@ -1640,9 +1640,9 @@ class Dispatcher:
                 elif pack["state"] == "done":
                     packed_in = 0.0
                 elif pack["state"] == "running":
-                    packed_in = remaining.get((job_id, pack["shard_id"]), archive.PACK_FIRST_S)
+                    packed_in = remaining.get((job_id, pack["shard_id"]))
                 elif pack["state"] in ("pending", "ready"):
-                    packed_in = archive.PACK_FIRST_S
+                    packed_in = None
                 else:
                     continue  # its pack failed: none from there
                 order = math.inf if packed_in is None else packed_in

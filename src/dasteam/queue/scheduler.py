@@ -1052,6 +1052,19 @@ def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, workspa
             "profile": f"queue-archive/{action}", "workload": None, **more}
 
 
+def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, src_host: str, workspace: str,
+                     source: str) -> dict[str, Any]:
+    """The row that packs build `build`'s outputs made from sources of identity `source` on
+    `src_host` (`host` is `src_host`: `B#pack@S`), or that fetches them from there to `host`
+    (`B@H`, after that pack)."""
+    key = archive_key(specs, build, workspace, source)
+    if host == src_host:
+        return _archive_spec(specs[build], pack_id(build, host), "pack", key, workspace,
+                             kind="task", after=[], built_from=source)
+    return _archive_spec(specs[build], instance_id(build, host), "unpack", key, workspace,
+                         after=[pack_id(build, src_host)])
+
+
 def builds_before(specs: dict[str, dict[str, Any]], sid: str) -> frozenset[str]:
     """The builds shard `sid` comes after, directly or through other shards of any kind (`specs`:
     `shard_specs`): the outputs it needs."""
@@ -1081,14 +1094,12 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if PACK_MARK in sid:  # it packs the outputs the build made on its host
             src = (rows.get((base, host)) or {}).get("source")
             if src:
-                specs[sid] = _archive_spec(specs[base], sid, "pack", archive_key(specs, base, ws, src), ws,
-                                           kind="task", after=[], built_from=src)
+                specs[sid] = archive_row_spec(specs, base, host, host, ws, src)
             continue
         src_host = fetch_source((rows.get((base, host)) or {}).get("via"))
         src = (rows.get((base, src_host)) or {}).get("source") if src_host else None
         if src_host and src:  # it fetches them from the archive `src_host` packs
-            specs[sid] = _archive_spec(specs[base], sid, "unpack", archive_key(specs, base, ws, src), ws,
-                                       after=[pack_id(base, src_host)])
+            specs[sid] = archive_row_spec(specs, base, host, src_host, ws, src)
         else:
             specs[sid] = {**specs[base], "id": sid, "instance_of": base}
     return specs
@@ -2230,9 +2241,10 @@ def plan(
     outputs cannot reach a second host, so a job with builds is placed as one unit.
     `fetch_from` (with `host_builds`; archive transfer, docs/queue.md): for a build whose outputs
     host h lacks, `(job id, build shard id, h)` -> `(source host, seconds until its archive is
-    packed: 0.0 packed, the remaining time of a pack running, None not asked)` when another host
+    packed: 0.0 packed, the remaining time of a pack running, None not started)` when another host
     may ship them, else None. A missing build then comes by archive when that is done sooner than
-    building it there (`PlanResult.fetch`; a pack not asked for is asked once, `PlanResult.packs`)."""
+    building it there, by the pack's and the fetch's own estimates on their hosts (`PlanResult.fetch`;
+    a pack the job has no row for is asked once, `PlanResult.packs`)."""
     worker_states: list[_WorkerState] = []
     if workers is None:
         cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
@@ -2509,14 +2521,15 @@ def plan(
                                        frozenset(sid for sid, s in specs.items() if s.get("kind") == "build"))
         return got
 
-    def _shard_cand(job_id: str, sid: str) -> CandidateShard:
-        """Shard `sid` of the job as a candidate, for its estimates: a ready shard's own, any other
-        made once, so that each asks its estimate on a host once."""
+    def _shard_cand(job_id: str, sid: str, spec: dict[str, Any] | None = None) -> CandidateShard:
+        """Shard `sid` of the job (of spec `spec`, by default its own) as a candidate, for its
+        estimates: a ready shard's own, any other made once, so that each asks its estimate on a
+        host once."""
         got = shard_cands.get((job_id, sid))
         if got is None:
             job = jobs_by_id[job_id]
             specs, home, _ = _facts(job_id)
-            spec = planning_spec(specs[sid], str(job["manifest"].get("workspace") or ""))
+            spec = planning_spec(specs[sid] if spec is None else spec, str(job["manifest"].get("workspace") or ""))
             got = shard_cands[(job_id, sid)] = CandidateShard(
                 job_id=job_id, shard_id=sid, who=job["who"], team=job.get("team", "default"),
                 prio=effective_prio(job), spec=spec, ready_at=0.0, bound_gib=0.0, need_cores=0.0,
@@ -2694,16 +2707,34 @@ def plan(
                 src = None
                 if got is None:
                     fetched = _fetch_s(c.job_id, b, w.host)
-                    if fetched is not None and max(before, fetched[1]) + FETCH_FIRST_S < done_at[b]:
+                    if fetched is not None and max(before, fetched[1]) + fetched[2] < done_at[b]:
                         src = fetched[0]
-                        done_at[b] = max(before, fetched[1]) + FETCH_FIRST_S
+                        done_at[b] = max(before, fetched[1]) + fetched[2]
                     missing[b] = (done_at[b], src)
         return max(done_at.values(), default=0.0), missing
 
-    def _fetch_s(job_id: str, b: str, host: str) -> tuple[str, float] | None:
-        """The host build `b`'s outputs may be fetched from to `host`, and when their archive is
-        packed: 0 packed, a pack's remaining time, else a pack's estimate (asked in this pass
-        already, or to be asked); None when none may."""
+    def _archive_s(job_id: str, b: str, host: str, src: str) -> float | None:
+        """The predicted duration of the row that packs build `b`'s outputs on `src` (`host` is
+        `src`) or fetches them from there to `host`, on its host: its own estimate there, from its
+        history (`queue-archive:pack`, `queue-archive:unpack`), `PACK_FIRST_S` or `FETCH_FIRST_S`
+        before its first run (`archive_row_spec`). None without the identity of the sources `b`
+        was built from on `src`."""
+        specs = _facts(job_id)[0]
+        sid = pack_id(b, src) if host == src else instance_id(b, host)
+        spec = specs.get(sid)
+        if spec is None or spec.get("archive") is None:
+            row = next((r for r in jobs_by_id[job_id].get("build_hosts") or []
+                        if r["build_id"] == b and r["host"] == src), None)
+            if row is None or not row.get("source"):
+                return None
+            spec = archive_row_spec(specs, b, host, src, str(jobs_by_id[job_id]["manifest"].get("workspace") or ""),
+                                    str(row["source"]))
+        return _shard_cand(job_id, sid, spec).est_on(host).expected_s
+
+    def _fetch_s(job_id: str, b: str, host: str) -> tuple[str, float, float] | None:
+        """The host build `b`'s outputs may be fetched from to `host`, when their archive is
+        packed (0 packed, a running pack's remaining time, else the pack's estimate, `_archive_s`)
+        and the fetch's estimate on `host`; None when none may."""
         if fetch_from is None:
             return None
         got = fetch_from(job_id, b, host)
@@ -2711,8 +2742,13 @@ def plan(
             return None
         src, packed_in = got
         if packed_in is None:
-            packed_in = packs_in_flight.get((job_id, b, src), PACK_FIRST_S)
-        return src, max(0.0, float(packed_in))
+            packed_in = packs_in_flight.get((job_id, b, src))
+            if packed_in is None:
+                packed_in = _archive_s(job_id, b, src, src)
+        fetch_s = _archive_s(job_id, b, host, src)
+        if packed_in is None or fetch_s is None:
+            return None
+        return src, max(0.0, float(packed_in)), fetch_s
 
     def _best(hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
         return min(hosts, key=lambda w: (finish[w.host], -w.cpu_avail, not w.is_local))
@@ -2720,7 +2756,8 @@ def plan(
     def _ask(c: CandidateShard, host: str, missing: dict[str, tuple[float, str | None]]) -> None:
         """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
         per (job, build, host) in this pass, which the placements after it see in flight; one
-        fetched from a host whose archive is neither packed nor asked for asks that pack once."""
+        fetched from a host whose archive is neither packed, packing nor asked for (no row
+        `B#pack@S`) asks that pack once."""
         for b, (done_at, src) in missing.items():
             in_flight[(c.job_id, b, host)] = done_at
             res.host_builds.append((c.job_id, b, host))
@@ -2728,8 +2765,11 @@ def plan(
                 continue
             res.fetch[(c.job_id, b, host)] = src
             pk = (c.job_id, b, src)
-            if pk not in packs_in_flight and fetch_from is not None and fetch_from(c.job_id, b, host) == (src, None):
-                packs_in_flight[pk] = PACK_FIRST_S
+            if (pk not in packs_in_flight and fetch_from is not None and fetch_from(c.job_id, b, host) == (src, None)
+                    and not any(sh["shard_id"] == pack_id(b, src) for sh in jobs_by_id[c.job_id]["shards"])):
+                pack_s = _archive_s(c.job_id, b, src, src)
+                assert pack_s is not None  # `_fetch_s` chose this source with it
+                packs_in_flight[pk] = pack_s
                 res.packs.append(pk)
 
     unplaceable: set[tuple[str, str]] = set()

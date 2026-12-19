@@ -22,8 +22,9 @@ from dasteam.queue import archive
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import LOCAL_HOST
-from dasteam.queue.worker import QueueWorker
+from dasteam.queue.worker import WORKER_STALE_S, QueueWorker, worker_state_key
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
+from dasteam.util import now_ts
 
 from test_archive import zstd_on_path
 from test_host_trees import BUILD, TempDirCase, _metrics
@@ -172,6 +173,40 @@ class TestArchiveTransfer(TempDirCase):
         self.assertEqual((self.ws / "result").read_text(), f"built from v1 in {self.ws / 'pkg'}")
         miss = [e for e in self.events() if e["ev"] == "archive_miss"]
         self.assertEqual([(e["shard"], e["state"]) for e in miss], [(f"B@{LOCAL_HOST}", "skipped")])
+
+    def test_a_pack_on_a_worker_that_goes_offline_builds_instead(self) -> None:
+        # mac2 built B and is asked to pack it, then goes offline (its state stale, no more ticks)
+        # before the pack starts: its outputs went with it, so the pack ends and the fetch waiting
+        # for it is built at home.
+        def until(cond, what: str, worker: bool) -> dict:
+            deadline = time.time() + 60.0
+            while time.time() < deadline:
+                self.disp.tick()
+                job = self.store.get_job("j-at")
+                if cond(job):
+                    return job
+                if worker:
+                    self.worker.tick()
+                time.sleep(0.05)
+            self.fail(f"timed out waiting for {what}: {json.dumps(self.store.get_job('j-at')['shards'])}")
+
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            self.worker.tick()
+            self.submit()
+            job = until(lambda j: self.row(j, "B")["state"] == "done", "B", worker=True)
+            self.assertIn(self.row(job, "B#pack@mac2")["state"], ("pending", "ready"))  # asked, not started
+            with self.store._tx(write=True) as conn:
+                conn.execute("UPDATE queue_meta SET updated_at = ? WHERE queue_name = ? AND key = ?",
+                             (now_ts() - (WORKER_STALE_S + 10.0), "default", worker_state_key("mac2")))
+            job = until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job", worker=False)
+        self.assertEqual(job["state"], "done")
+        self.assertEqual(self.row(job, "B#pack@mac2")["state"], "cancelled")
+        rows = {(r["build_id"], r["host"]): r for r in job["build_hosts"]}
+        self.assertEqual(rows[("B", LOCAL_HOST)]["state"], "done")
+        self.assertNotIn(("B", "mac2"), rows)  # its outputs went with it
+        self.assertEqual((self.ws / "result").read_text(), f"built from v1 in {self.ws / 'pkg'}")
+        self.assertFalse(list(self.remote.glob("archives/*.tar.zst")))
 
 
 class TestSchema46(TempDirCase):
