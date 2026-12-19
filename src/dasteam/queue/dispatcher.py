@@ -1160,7 +1160,7 @@ class Dispatcher:
                 r["state"] == "done" and r["host"] == worker_name for r in job.get("build_hosts") or [])
             run_spec["snapshot"] = snapshot
             run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
-                                  if k in ("project", "commit", "tree", "root")}
+                                  if k in ("project", "commit", "tree", "root", "repositories")}
             run_spec.update(self._writes_back_fields(job, cand.spec, attempt_n, home=False))
 
         self._check_collection_at_start(default)
@@ -1768,13 +1768,17 @@ class Dispatcher:
 
     def _archive_fields(self, job: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         """What a run of a job with builds carries for archive transfer: that the runner records the
-        source identity of its tree (`source_identity`, `source_root`), and for a pack or fetch row
+        source identity of its tree (`source_identity`, `source_root`, `source_repositories`), and for a pack or fetch row
         its action and the archive directory. Nothing when transfer is off."""
         adir = self._archive_dir()
         shards = job["manifest"].get("shards") or []
         if adir is None or no_build_job(shards) or spec.get("apply"):  # an apply row reads no build
             return {}
         out: dict[str, Any] = {"source_identity": True, "source_root": str(job["manifest"].get("workspace") or "")}
+        src = job["manifest"].get("source")
+        repos = (src.get("repositories") or {}) if isinstance(src, dict) else {}
+        if repos:  # their contents are part of what a build read (`gittree.joined_identity`)
+            out["source_repositories"] = {str(n): str(r.get("root")) for n, r in repos.items()}
         if spec.get("archive"):
             out.update(archive=spec["archive"], archive_dir=str(adir))
         return out
