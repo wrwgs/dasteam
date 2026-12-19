@@ -87,6 +87,15 @@ prio   = "low"                          # the job's class when the submitter pas
 - `warn`: the job is queued and the message printed on stderr.
 - `prio`: the first matching rule gives the job its class (`medium` or `low`; `high` always needs `--reason` and an architect) unless the submitter passed `--prio`.
 - A rule needs `match` or `label` (both must match when both are given); every rule but `prio` needs a `message`. A bad regex, an unknown key or action is an error when the file is loaded.
+- `no_build_ancestry = true` additionally selects only task shards with no build among their direct or transitive `after` ancestors. A matching build shard is not selected, and an unrelated build elsewhere in the job changes nothing. The condition has the same meaning for a bare command, an ad-hoc manifest and a compiled node or recipe.
+
+```toml
+[[submit.rule]]
+match = '^check '
+no_build_ancestry = true
+action = "refuse"
+message = "the check needs its producer in the same job"
+```
 
 ## Rules & Contracts
 - **`${VAR}` interpolation**: works inside strings, arrays, and tables under `[defaults]`, `[nodes]`, and `[generators]`; unset variables fail fast at compile time. `${QUEUE_TOML_DIR}` is the directory of the `queue.toml` itself, for scripts kept beside it.

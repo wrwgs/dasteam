@@ -7,6 +7,7 @@ from __future__ import annotations
 import math
 import os
 import re
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -15,7 +16,7 @@ from .manifest import paths_overlap
 from .scheduler import shard_specs
 
 RULE_ACTIONS = ("refuse", "warn", "prio")
-RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message"})
+RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message", "no_build_ancestry"})
 # A rule may lower a job's default class; `high` needs a reason and an architect's approval.
 RULE_PRIOS = ("medium", "low")
 
@@ -48,6 +49,7 @@ class SubmitRule:
     unless: re.Pattern[str] | None = None
     label: re.Pattern[str] | None = None
     prio: str | None = None
+    no_build_ancestry: bool = False
 
     def applies(self, cmd_text: str, job_label: str) -> bool:
         if self.match is not None and not self.match.search(cmd_text):
@@ -101,6 +103,9 @@ def parse_submit_rules(raw: Any, source: str) -> list[SubmitRule]:
         message = item.get("message")
         if action != "prio" and (not isinstance(message, str) or not message.strip()):
             raise UsageError(f"{where}: action {action!r} needs a 'message'")
+        no_build_ancestry = item.get("no_build_ancestry", False)
+        if not isinstance(no_build_ancestry, bool):
+            raise UsageError(f"{where}: 'no_build_ancestry' must be a boolean")
         rules.append(SubmitRule(
             action=action,
             message=" ".join(str(message or "").split()),
@@ -108,6 +113,7 @@ def parse_submit_rules(raw: Any, source: str) -> list[SubmitRule]:
             unless=_compile(where, "unless", item.get("unless")),
             label=label,
             prio=prio,
+            no_build_ancestry=no_build_ancestry,
         ))
     return rules
 
@@ -115,6 +121,41 @@ def parse_submit_rules(raw: Any, source: str) -> list[SubmitRule]:
 def cmd_text(cmd: list[str] | str) -> str:
     """The command a rule's regexes see: a string as given, an argv joined by spaces."""
     return cmd if isinstance(cmd, str) else " ".join(cmd)
+
+
+def _without_build_ancestry(manifest: dict[str, Any]) -> set[str]:
+    """Return task shards with no build among their direct or transitive `after` ancestors.
+
+    The manifest has already been validated, so every shard is reached and every ancestor's flag is
+    known before its descendants are visited.
+    """
+    shards = manifest.get("shards", [])
+    by_id = {s["id"]: s for s in shards}
+    children = {s["id"]: [] for s in shards}
+    indegree = {}
+    for sh in shards:
+        after = sh.get("after") or []
+        indegree[sh["id"]] = len(after)
+        for dep in after:
+            children[dep].append(sh["id"])
+
+    pending = deque(s["id"] for s in shards if indegree[s["id"]] == 0)
+    has_build_ancestor: dict[str, bool] = {}
+    selected: set[str] = set()
+    while pending:
+        sid = pending.popleft()
+        sh = by_id[sid]
+        has_build_ancestor[sid] = any(
+            by_id[dep].get("kind") == "build" or has_build_ancestor[dep]
+            for dep in sh.get("after") or []
+        )
+        if sh.get("kind") != "build" and not has_build_ancestor[sid]:
+            selected.add(sid)
+        for child in children[sid]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                pending.append(child)
+    return selected
 
 
 @dataclass
@@ -131,8 +172,12 @@ def apply_submit_rules(
     submission unless `allow` (a reason) is given; `warn` rules return their messages; the first
     matching `prio` rule names the job's class when the submitter passed none."""
     out = RuleOutcome(prio=None, notes=[], allowed=[])
+    without_build = (_without_build_ancestry(manifest)
+                     if any(rule.no_build_ancestry for rule in rules) else set())
     for rule in rules:
-        hits = [s["id"] for s in manifest.get("shards", []) if rule.applies(cmd_text(s["cmd"]), label)]
+        hits = [s["id"] for s in manifest.get("shards", [])
+                if rule.applies(cmd_text(s["cmd"]), label)
+                and (not rule.no_build_ancestry or s["id"] in without_build)]
         if not hits:
             continue
         more = f" (and {len(hits) - 1} more shards)" if len(hits) > 1 else ""
