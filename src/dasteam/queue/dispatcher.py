@@ -1009,6 +1009,7 @@ class Dispatcher:
             "reap_grace_s": self.qcfg.reap_grace_s,
             "who": job["who"],
             "env": shard_env,
+            "unset_env": list(cand.spec.get("unset_env") or []),
             "claim_path": str(claim_p),
             "receipt_path": str(receipt_p),
             "log_path": str(log_p),
@@ -1140,7 +1141,8 @@ class Dispatcher:
             "cap_gib": cap_gib,
             "who": job["who"],
             "env": shard_env,
-            "unset_env": self.graph.dispatcher_unset_env() if self.graph else [],
+            # The project's variables the submitter did not have: the worker's own never reach the job.
+            "unset_env": list(cand.spec.get("unset_env") or []),
             "shared_io": shared_io,
             "log_path": str(log_p) if shared_io else None,
             "out_dir": str(out_dir) if (shared_io and out_dir is not None) else None,
@@ -1394,6 +1396,8 @@ class Dispatcher:
                                "private_shadow": self._private_shadow_event(history, cand, bound_gib)}
         if cand.spec.get("key_workload") and cand.spec.get("kind") == "build":
             out["kind"] = "build"
+        if cand.pin is not None:  # its job's pin: the only host it may be placed on
+            out["pin"] = self._host_label(cand.pin)
         if cand.placed is not None:  # the plan's choice of its host (`scheduler.plan`, placement)
             out["placed"] = {**cand.placed, "host": self._host_label(cand.placed["host"]),
                              "finish_s": {self._host_label(h): v for h, v in cand.placed["finish_s"].items()}}
@@ -3326,6 +3330,7 @@ class Dispatcher:
             estimate=estimate,
             host_builds=host_builds,
             fetch_from=self._fetch_from(plan_jobs, remaining),
+            local_name=self.config.queue_local_name,
         )
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
