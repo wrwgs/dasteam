@@ -24,8 +24,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   `nfs_meta_exec_ms`: the NFS metadata ops per second and their mean execute time on the run's
   host over the run (all processes there, not only the run's), absent without such ops.
 - `build_closure`: once all of a job's build shards succeed, their first-start to last-end
-  elapsed seconds, sum of shard wall seconds, count, job host and whether their final attempts
-  all ran on one host. This elapsed time includes scheduling gaps and parallelism; it is not
+  elapsed seconds, sum of shard wall seconds, count, and the host of their final attempts when
+  they all ran on one host (`host`, null when they ran on several; `single_host` records which).
+  This elapsed time includes scheduling gaps and parallelism; it is not
   the build DAG's critical path. Join build `end` events by job/shard/attempt to recover their
   optional `work_done` outcome (false = no work, true = work, absent = unknown).
 - `tree_preparation`: worker tree setup and action (`synced`, `reused`, `used`), file count,
