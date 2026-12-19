@@ -8,6 +8,8 @@ whatever host ran it. Pure plans over the dispatcher host and one worker."""
 
 from __future__ import annotations
 
+import math
+import random
 import unittest
 from typing import Any
 from unittest import mock
@@ -18,7 +20,9 @@ from dasteam.queue.dispatcher import LOCAL_WORKER_NAME
 from dasteam.queue.scheduler import (
     LOCAL_HOST,
     Accounts,
+    CandidateShard,
     History,
+    PlanEstimate,
     PlanResult,
     RunningShardView,
     WorkerView,
@@ -90,6 +94,111 @@ def _history(build_s: float) -> History:
     rows = [{"key_exact": "cmd:B", "key_family": "fam:B", "anon_gib": 0.5, "mean_gib": None, "mean_cores": 1.0,
              "wall_s": build_s, "exit_code": 0, "recorded_at": NOW - 100.0 + i} for i in range(5)]
     return History(rows)
+
+
+def _memory_candidate(
+    cid: str,
+    *,
+    typical: float = 1.0,
+    bound: float = 2.0,
+    mean: float | None = 0.5,
+    mapped: float | None = None,
+    checkout: str | None = None,
+    combined_typical: float | None = None,
+    combined_bound: float | None = None,
+    exclusive: bool = False,
+) -> CandidateShard:
+    spec = _spec(cid)
+    spec["pools"] = {"exclusive": 1} if exclusive else {}
+    est = PlanEstimate(
+        typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=0.0, expected_s=30.0,
+        mapped_gib=mapped, checkout=checkout,
+        combined_typical_gib=combined_typical, combined_bound_gib=combined_bound,
+        combined_mean_gib=mean if combined_bound is not None else None,
+    )
+    return CandidateShard(
+        job_id="candidate", shard_id=cid, who="alice", team="default", prio="medium", spec=spec,
+        ready_at=NOW, bound_gib=bound, need_cores=0.0, expected_s=30.0, typical_gib=typical,
+        mean_gib=mean, in_tree=False, est=est,
+    )
+
+
+def _work_end(
+    worker: WorkerView,
+    at_s: float,
+    *,
+    freed: float,
+    typical: float,
+    bound: float,
+    mean: float | None,
+    checkout: str | None = None,
+    mapped: float | None = None,
+    resident: float = 0.0,
+    combined_typical: float | None = None,
+    combined_bound: float | None = None,
+) -> scheduler._WorkEnd:
+    r = _running(str(worker.name), 1, ends_in_s=at_s, cores=0.0)[0]
+    r.mem_gib, r.typical_gib, r.bound_gib, r.mean_gib = freed, typical, bound, mean
+    r.checkout, r.mapped_gib, r.mapped_resident_gib = checkout, mapped, resident
+    r.combined_typical_gib = combined_typical
+    r.combined_bound_gib = combined_bound
+    r.combined_mean_gib = mean if combined_bound is not None else None
+    return scheduler._WorkEnd(at_s, r.mem_item, (r.checkout, r.mapped_gib, r.mapped_resident_gib), r.mem_gib)
+
+
+def _test_memory_timeline(w: WorkerView, work: list[scheduler._WorkEnd]) -> list[tuple[int, float, float]]:
+    """The room before each distinct end and after the last, independently of production's cache."""
+    timeline = []
+    room, i, at = w.avail_room_gib, 0, 0.0
+    while i < len(work):
+        timeline.append((i, at, room))
+        at = work[i].at_s
+        while i < len(work) and work[i].at_s == at:
+            room += work[i].freed_gib
+            i += 1
+    timeline.append((len(work), at, room))
+    return timeline
+
+
+def _binary_memory_s(
+    w: WorkerView, c: CandidateShard, work: list[scheduler._WorkEnd], cfg: QueueConfig,
+) -> float:
+    return scheduler._memory_s(w, c, work=work, timeline=_test_memory_timeline(w, work), cfg=cfg)
+
+
+def _linear_memory_s(
+    w: WorkerView, c: CandidateShard, work: list[scheduler._WorkEnd], cfg: QueueConfig,
+) -> float:
+    """The original linear admission walk, independently retaining the first accepting end."""
+    work = sorted(work, key=lambda end: end.at_s)
+    part = scheduler.candidate_mapped(c, worker=w.name, is_local=w.is_local, host_trees=w.host_trees)
+    write_scope = c.write_scope(LOCAL_HOST if w.is_local else str(w.name))
+    room, i, t = w.avail_room_gib, 0, 0.0
+    while True:
+        active = work[i:]
+        why = scheduler._check_admission(
+            c,
+            cpu_avail=math.inf,
+            avail_room_gib=room,
+            active_mem_items=[end.mem_item for end in active],
+            active_writes=[],
+            cand_write_scope=write_scope,
+            running_pools={},
+            total_running_count=len(active),
+            worker_running_count=len(active),
+            cfg=cfg,
+            worker=w.name,
+            mapped_parts=[end.part for end in active],
+            cand_part=part,
+        )
+        if why is None:
+            return t
+        if not active:
+            return math.inf
+        t = active[0].at_s
+        while i < len(work) and work[i].at_s == t:
+            room += work[i].freed_gib
+            i += 1
 
 
 class TestBacklog(unittest.TestCase):
@@ -215,6 +324,99 @@ class TestMemoryPlacement(unittest.TestCase):
         self.assertEqual(first.placed[("j", "T1")]["host"], "mac2")
         self.assertEqual(_started_on(first), _started_on(second))
         self.assertEqual(_started_on(second), {"mac2": 1})
+
+    def test_memory_wait_matches_an_independent_linear_walk_on_seeded_timelines(self) -> None:
+        """Exact waits on 300 reproducible timelines; every seventh timeline can never admit.
+
+        Freed room is nonnegative, matching the running shard memory from which _WorkEnd is built.
+        """
+        comparisons = immediate = delayed = never = tied = mapped = 0
+        for seed in range(300):
+            rng = random.Random(seed)
+            never_fits = seed % 7 == 0
+            worker = _view(
+                LOCAL_WORKER_NAME, 4.0,
+                avail_room_gib=0.0 if never_fits else rng.choice([0.25, 0.75, 1.0, 2.0, 4.0, 8.0, 20.0]),
+            )
+            ends = sorted(rng.choice([0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0])
+                          for _ in range(rng.randrange(0, 16)))
+            tied += len(set(ends)) < len(ends)
+            work = []
+            for at_s in ends:
+                typical = rng.choice([0.0, 0.125, 0.5, 1.0, 2.0, 4.0, 8.0])
+                bound = typical + rng.choice([0.0, 0.25, 1.0, 3.0])
+                mean = None if rng.random() < 0.25 else typical / 2.0
+                checkout = rng.choice([None, None, "alpha", "beta"])
+                size = None if checkout is None else rng.choice([0.0, 0.5, 2.0, 5.0])
+                resident = 0.0 if size is None else rng.choice([0.0, size / 2.0, size, size + 1.0])
+                split = rng.random() < 0.35
+                combined_typical = typical + 0.25 if split else None
+                combined_bound = max(bound, typical + 1.0) if split else None
+                work.append(_work_end(
+                    worker, at_s,
+                    freed=0.0 if never_fits else rng.choice([0.0, 0.25, 0.5, 1.0, 2.0, 4.0]),
+                    typical=typical, bound=bound, mean=mean,
+                    checkout=checkout, mapped=size, resident=resident,
+                    combined_typical=combined_typical, combined_bound=combined_bound,
+                ))
+            cfg = QueueConfig(mem_pending_factor=rng.choice([1.0, 1.25, 1.5, 2.0]))
+            for number in range(5):
+                typical = rng.choice([0.125, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0])
+                bound = typical + rng.choice([0.0, 0.5, 2.0, 5.0]) + (20.0 if never_fits else 0.0)
+                checkout = rng.choice([None, "alpha", "beta", "candidate-only"])
+                size = None if checkout is None else rng.choice([0.0, 0.5, 2.0, 5.0])
+                split = rng.random() < 0.35
+                candidate = _memory_candidate(
+                    f"C{number}", typical=typical, bound=bound,
+                    mean=None if rng.random() < 0.25 else typical / 2.0,
+                    mapped=size, checkout=checkout,
+                    combined_typical=typical + 0.25 if split else None,
+                    combined_bound=max(bound, typical + 1.0) if split else None,
+                )
+                expected = _linear_memory_s(worker, candidate, work, cfg)
+                got = _binary_memory_s(worker, candidate, work, cfg)
+                with self.subTest(seed=seed, candidate=number):
+                    self.assertEqual(
+                        got, expected,
+                        f"seed={seed}, candidate={number}, room={worker.avail_room_gib}, work={work!r}",
+                    )
+                comparisons += 1
+                never += math.isinf(expected)
+                immediate += expected == 0.0
+                delayed += not math.isinf(expected) and expected > 0.0
+                mapped += checkout is not None or any(end.part[0] is not None for end in work)
+        self.assertEqual(comparisons, 1500)
+        self.assertGreater(never, 0)
+        self.assertGreater(immediate, 0)
+        self.assertGreater(delayed, 0)
+        self.assertGreater(tied, 0)
+        self.assertGreater(mapped, 0)
+
+    def test_memory_wait_search_observes_the_active_count_limit(self) -> None:
+        worker = _view(LOCAL_WORKER_NAME, 4.0, avail_room_gib=20.0)
+        work = [_work_end(worker, 4.0, freed=1.0, typical=1.0, bound=1.0, mean=0.5) for _ in range(2)]
+        candidate = _memory_candidate("exclusive", exclusive=True)
+        with mock.patch.object(scheduler, "_check_admission", wraps=scheduler._check_admission) as check:
+            expected = _linear_memory_s(worker, candidate, work, QueueConfig())
+            got = _binary_memory_s(worker, candidate, work, QueueConfig())
+        self.assertEqual((got, expected), (4.0, 4.0))
+        self.assertGreaterEqual(check.call_count, 4)
+
+    def test_memory_wait_differential_control_exposes_nonmonotone_admission(self) -> None:
+        worker = _view(LOCAL_WORKER_NAME, 4.0, avail_room_gib=20.0)
+        work = [_work_end(worker, float(i), freed=1.0, typical=1.0, bound=1.0, mean=0.5)
+                for i in range(1, 4)]
+        candidate = _memory_candidate("counterexample")
+
+        def nonmonotone(_candidate: CandidateShard, **kwargs: Any) -> str | None:
+            return None if len(kwargs["active_mem_items"]) in (1, 3) else "mem"
+
+        with mock.patch.object(scheduler, "_check_admission", side_effect=nonmonotone):
+            linear = _linear_memory_s(worker, candidate, work, QueueConfig())
+            binary = _binary_memory_s(worker, candidate, work, QueueConfig())
+        # Admission accepts now (three active), rejects after one end, then accepts after two.
+        # The linear walk therefore returns 0; binary search finds only the later accepting point.
+        self.assertEqual((linear, binary), (0.0, 2.0))
 
     def test_memory_wait_search_is_logarithmic_in_the_placed_work(self) -> None:
         # Every placement adds a predicted end. With four GiB on either host, later candidates
