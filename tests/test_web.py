@@ -91,6 +91,32 @@ class TestWeb(unittest.TestCase):
         self.assertEqual([g["trees"][0]["topics"], g["trees"][0]["children"][0]["topics"]], [["t1", "t2"], ["t2"]])
 
     @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
+    def test_events_merge_after_a_render_error(self) -> None:
+        # The stream's first event is a whole snapshot, later ones only the sections that changed. A
+        # render that throws on the first must not make the next event replace the snapshot: the page
+        # would then read the sections it lacks ("Cannot read properties of undefined (reading 'map')").
+        page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
+        script = r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const nodes = {}, document = { getElementById: id => (nodes[id] ||= { className: "", textContent: "" }),
+                               addEventListener() {} };
+const setText = (id, t) => { document.getElementById(id).textContent = t; };
+let es = null;
+class EventSource { constructor() { es = this; } close() {} }
+let snap = null, activeES = null, fail = true;
+const accept = s => { snap = s; if (fail) { fail = false; throw new TypeError("render failed"); } };
+eval(page.match(/^function connect\(.*?^}/ms)[0]);
+connect(); es.onopen();
+es.onmessage({ data: JSON.stringify({ roster: [], t: 1 }) });
+assert.equal(nodes.err.textContent, "TypeError: render failed");
+es.onmessage({ data: JSON.stringify({ t: 2 }) });
+assert.deepEqual(snap, { roster: [], t: 2 });
+assert.equal(nodes.err.textContent, "");
+"""
+        subprocess.run(["node", "-e", script, str(page)], check=True)
+
+    @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
     def test_pr_trees_by_team(self) -> None:
         page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
         script = r"""

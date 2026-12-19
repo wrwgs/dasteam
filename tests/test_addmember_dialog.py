@@ -45,15 +45,15 @@ assert.match(own.promptNote.textContent, /team's template/);
 
 // The form is a two-column grid of label and field pairs: a hidden directory picker takes no cell, so a
 // filler beside it would shift every later label into the field column ("model", "LLM gateway", ...).
-const cells = a.form.children.filter(c => !/tbridge|tdirpicker|tactions/.test(c.className));
+const cells = [...a.form.children].filter(c => !/tbridge|tdirpicker|tactions/.test(c.className));
 assert.equal(cells.length % 2, 0);
 cells.forEach((c, i) => assert.equal(c.tag === "label", i % 2 === 0, `cell ${i} is ${c.tag}`));
 assert.match(page, /\.taddform \.tdirpicker \{ grid-column: 1 \/ -1;/);
 
 // A host configured after the form was built appears with the next snapshot; the selection stays.
-assert.deepEqual(a.f.host.children.map(o => o.value), [""]);
+assert.deepEqual([...a.f.host.children].map(o => o.value), [""]);
 addSync(a, { ...t, ssh_hosts: ["dev3"] });
-assert.deepEqual(a.f.host.children.map(o => o.value), ["", "dev3"]);
+assert.deepEqual([...a.f.host.children].map(o => o.value), ["", "dev3"]);
 a.f.host.value = "dev3";
 addSync(a, { ...t, ssh_hosts: ["dev3", "dev4"] });
 assert.equal(a.f.host.value, "dev3");

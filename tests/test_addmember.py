@@ -28,7 +28,7 @@ const pick = re => page.match(re)[0];
 const fn = name => pick(new RegExp("^(?:async )?function " + name + "\\(.*?^}", "ms"));
 class Node_ {
   constructor(tag) {
-    this.nodeType = 1; this.tag = tag; this.attrs = {}; this.children = []; this.parentNode = null;
+    this.nodeType = 1; this.tag = tag; this.attrs = {}; this.kids = []; this.parentNode = null;
     this.className = ""; this.dataset = {}; this._text = null; this.on = {}; this.hidden = false;
     this.disabled = false; if (["input", "textarea"].includes(tag)) this.value = "";
   }
@@ -38,16 +38,21 @@ class Node_ {
     for (let k of ks.flat()) {
       if (k == null) continue;
       if (typeof k !== "object") k = { text: String(k), textContent: String(k) };
-      if (k.parentNode) k.parentNode.children = k.parentNode.children.filter(x => x !== k);
-      k.parentNode = this; this.children.push(k);
+      if (k.parentNode) k.parentNode.kids = k.parentNode.kids.filter(x => x !== k);
+      k.parentNode = this; this.kids.push(k);
       if (this.tag === "select" && k.tag === "option" && this.value === undefined) this.value = k.value;
     }
   }
-  remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
-  replaceChildren(...ks) { for (const k of this.children) k.parentNode = null; this.children = []; this.append(...ks); }
-  set textContent(t) { this._text = String(t); this.children = []; }
-  get textContent() { return this._text != null ? this._text : this.children.map(c => c.textContent || "").join(""); }
-  all() { return [this, ...this.children.filter(c => c.tag).flatMap(c => c.all())]; }
+  // As in a browser, `children` is a collection (indexed, iterable), not an Array: no `map` or `slice`.
+  get children() {
+    const c = Object.create({ item(i) { return this[i] ?? null; }, *[Symbol.iterator]() { for (let i = 0; i < this.length; i++) yield this[i]; } });
+    this.kids.forEach((k, i) => { c[i] = k; }); c.length = this.kids.length; return Object.freeze(c);
+  }
+  remove() { if (this.parentNode) this.parentNode.kids = this.parentNode.kids.filter(x => x !== this); this.parentNode = null; }
+  replaceChildren(...ks) { for (const k of this.kids) k.parentNode = null; this.kids = []; this.append(...ks); }
+  set textContent(t) { this._text = String(t); this.kids = []; }
+  get textContent() { return this._text != null ? this._text : this.kids.map(c => c.textContent || "").join(""); }
+  all() { return [this, ...this.kids.filter(c => c.tag).flatMap(c => c.all())]; }
 }
 const document = { createElement: t => new Node_(t), createTextNode: t => ({ text: t, textContent: t }) };
 const stored = new Map();
@@ -87,7 +92,7 @@ const button = (root, text) => root.all().find(n => n.tag === "button" && text.t
 const t = team("t", "Template for {name}");
 const first = addCard(t);
 assert.equal(first.f.prompt.value, "Template for {name}");
-assert.deepEqual(first.f.host.children.map(o => o.value), ["", "box"]);
+assert.deepEqual([...first.f.host.children].map(o => o.value), ["", "box"]);
 assert.equal(first.f.host.value, "");  // default: this machine
 fill(first, "/work/t", "Edited first prompt");
 first.f.host.value = "box";
@@ -133,7 +138,7 @@ await first.browse.on.click();
 assert.equal(calls.at(-1)[0], "term/t/dirs?path=%2Fwork%2Ft");
 assert.equal(calls.at(-1)[1].headers["X-Dasteam-Token"], snap.token);
 assert.equal(first.picker.hidden, false);
-assert.deepEqual(first.dirList.children.map(n => n.textContent), ["docs", "src"]);
+assert.deepEqual([...first.dirList.children].map(n => n.textContent), ["docs", "src"]);
 await button(first.dirList, /^src$/).on.click();
 assert.equal(first.dirPath.textContent, "/work/t/src");
 await first.dirUp.on.click();
