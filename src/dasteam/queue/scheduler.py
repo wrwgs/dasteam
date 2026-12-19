@@ -1652,6 +1652,12 @@ class PlanResult:
     # The ready shards that can never start: a build they need failed on every host that may run
     # them (`host_builds` "failed"); each `(job id, shard id)`, its reason `host-build-failed`.
     build_failed: list[tuple[str, str]] = field(default_factory=list)
+    # Of `host_builds`, those that come by archive (only with `plan(fetch_from=...)`): `(job id,
+    # build shard id, host)` -> the host whose outputs are packed. Not named: built there.
+    fetch: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    # The packs this tick's fetches need that are not packed nor asked for: each `(job id, build
+    # shard id, source host)` once.
+    packs: list[tuple[str, str, str]] = field(default_factory=list)
     # Each ready shard placed this tick: (job id, shard id) -> its placement (`CandidateShard.placed`,
     # or its unit's for a job placed as one unit).
     placed: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
@@ -2066,6 +2072,7 @@ def plan(
     estimate: Callable[[CandidateShard, str | None], PlanEstimate] | None = None,
     capabilities: frozenset[str] = frozenset(),
     host_builds: Callable[[str, str, str], tuple[str, float] | None] | None = None,
+    fetch_from: Callable[[str, str, str], tuple[str, float | None] | None] | None = None,
 ) -> PlanResult:
     """Pure 4-stage scheduling planner returning shards to start and per-shard wait reasons.
     `queue_mem_room_gib`: memory left under the kernel's limit for the queue's shards, if any.
@@ -2081,7 +2088,12 @@ def plan(
     its predicted duration there after its own builds), `("failed", None)` (it failed there: never)
     or None (not there); given, a second host may build them (`ready_s`), each shard is placed on
     its own and `PlanResult.host_builds` names the builds a placement needs on a host. None: build
-    outputs cannot reach a second host, so a job with builds is placed as one unit."""
+    outputs cannot reach a second host, so a job with builds is placed as one unit.
+    `fetch_from` (with `host_builds`; archive transfer, docs/queue.md): for a build whose outputs
+    host h lacks, `(job id, build shard id, h)` -> `(source host, seconds until its archive is
+    packed: 0.0 packed, the remaining time of a pack running, None not asked)` when another host
+    may ship them, else None. A missing build then comes by archive when that is done sooner than
+    building it there (`PlanResult.fetch`; a pack not asked for is asked once, `PlanResult.packs`)."""
     worker_states: list[_WorkerState] = []
     if workers is None:
         cpu_budget = max(1.0, cfg.target_cpu * cores_effective - max(0.0, outside_busy_cores))
@@ -2337,6 +2349,7 @@ def plan(
     shard_cands: dict[tuple[str, str], CandidateShard] = {(c.job_id, c.shard_id): c for c in candidates}
     not_started: dict[str, list[CandidateShard]] = {}
     in_flight: dict[tuple[str, str, str], float] = {}  # builds requested in this pass, by when done
+    packs_in_flight: dict[tuple[str, str, str], float] = {}  # packs asked in this pass, by when done
     home_waiting: dict[str, float] = {}  # per job: its waiting work that runs only home (`_home_waiting`)
     before_memo: dict[tuple[str, str], frozenset[str]] = {}  # (`_builds_before`)
     job_facts: dict[str, tuple[dict[str, dict[str, Any]], dict[str, str], frozenset[str]]] = {}
@@ -2514,17 +2527,19 @@ def plan(
             got = before_memo[(job_id, sid)] = frozenset(acc)
         return got
 
-    def _ready_s(c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, float]]:
+    def _ready_s(c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, tuple[float, str | None]]]:
         """When the outputs of the builds `c` needs (`_builds_before`) are on `w`, and each build
         `w` lacks and is not building with its own finish time: 0 for those it has, the remaining
         time of one it runs, never for one that failed there, else its predicted duration there
-        after the builds before it there (a second host builds them). Without `host_builds` the
-        plan places a job with builds as one unit: 0."""
+        after the builds before it there (a second host builds them), or, sooner, after them and
+        its archive's pack, its fetch there (`_fetch_s`). Each missing one maps to its finish and
+        the host it is fetched from (None: built there). Without `host_builds` the plan places a
+        job with builds as one unit: 0."""
         if host_builds is None:
             return 0.0, {}
         need = sorted(_builds_before(c.job_id, c.shard_id), key=lambda b: (len(_builds_before(c.job_id, b)), b))
         done_at: dict[str, float] = {}
-        missing: dict[str, float] = {}
+        missing: dict[str, tuple[float, str | None]] = {}
         for b in need:  # each after the builds before it
             o = _shard_cand(c.job_id, b)
             state = host_builds(c.job_id, b, w.host)
@@ -2538,21 +2553,48 @@ def plan(
             elif (c.job_id, b, w.host) in in_flight:
                 done_at[b] = in_flight[(c.job_id, b, w.host)]
             else:  # not there: built after its own builds there (asked for already, or now)
-                done_at[b] = o.est_on(w.name).expected_s + max(
-                    (done_at[d] for d in _builds_before(c.job_id, b)), default=0.0)
+                before = max((done_at[d] for d in _builds_before(c.job_id, b)), default=0.0)
+                done_at[b] = o.est_on(w.name).expected_s + before
+                src = None
                 if got is None:
-                    missing[b] = done_at[b]
+                    fetched = _fetch_s(c.job_id, b, w.host)
+                    if fetched is not None and max(before, fetched[1]) + cfg.archive_fetch_s < done_at[b]:
+                        src = fetched[0]
+                        done_at[b] = max(before, fetched[1]) + cfg.archive_fetch_s
+                    missing[b] = (done_at[b], src)
         return max(done_at.values(), default=0.0), missing
+
+    def _fetch_s(job_id: str, b: str, host: str) -> tuple[str, float] | None:
+        """The host build `b`'s outputs may be fetched from to `host`, and when their archive is
+        packed: 0 packed, a pack's remaining time, else a pack's estimate (asked in this pass
+        already, or to be asked); None when none may."""
+        if fetch_from is None:
+            return None
+        got = fetch_from(job_id, b, host)
+        if got is None:
+            return None
+        src, packed_in = got
+        if packed_in is None:
+            packed_in = packs_in_flight.get((job_id, b, src), cfg.archive_pack_s)
+        return src, max(0.0, float(packed_in))
 
     def _best(hosts: list[_WorkerState], finish: dict[str, float]) -> _WorkerState:
         return min(hosts, key=lambda w: (finish[w.host], -w.cpu_avail, not w.is_local))
 
-    def _ask(c: CandidateShard, host: str, missing: dict[str, float]) -> None:
+    def _ask(c: CandidateShard, host: str, missing: dict[str, tuple[float, str | None]]) -> None:
         """Ask for the builds `c` needs on `host` that are not there and not asked for: each once
-        per (job, build, host) in this pass, which the placements after it see in flight."""
-        for b, done_at in missing.items():
+        per (job, build, host) in this pass, which the placements after it see in flight; one
+        fetched from a host whose archive is neither packed nor asked for asks that pack once."""
+        for b, (done_at, src) in missing.items():
             in_flight[(c.job_id, b, host)] = done_at
             res.host_builds.append((c.job_id, b, host))
+            if src is None:
+                continue
+            res.fetch[(c.job_id, b, host)] = src
+            pk = (c.job_id, b, src)
+            if pk not in packs_in_flight and fetch_from is not None and fetch_from(c.job_id, b, host) == (src, None):
+                packs_in_flight[pk] = cfg.archive_pack_s
+                res.packs.append(pk)
 
     unplaceable: set[tuple[str, str]] = set()
     for c in sorted(pool_cands, key=_fair_order):

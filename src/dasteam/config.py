@@ -87,6 +87,13 @@ class QueueConfig:
     # Optional shared directory path mounted at the same path on dispatcher + remote workers
     # (e.g. over Thunderbolt NFSv4) for remote shard logs and $QUEUE_OUT.
     remote_dir: str | None = None
+    # Archive transfer (docs/queue.md, "Archive transfer"): a second host may get a build's
+    # outputs as one archive on `remote_dir` instead of building them, when its sources are the
+    # same. Off: outputs reach a second host only by building them there.
+    archive_transfer: bool = False
+    archive_cache_gib: float = 20.0  # the archives kept on `remote_dir`, least recently used out first
+    archive_pack_s: float = 60.0  # first estimates of a pack and of a fetch, before their history
+    archive_fetch_s: float = 30.0
     job_cap: int | None = None  # None: admission alone limits the running jobs
     max_shard_mem_cap_gib: float = 24.0
     shard_cap_margin: float = 1.25
@@ -452,6 +459,9 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "ramp_s",
         "delivered_window_s",
         "log_archive_gib",
+        "archive_cache_gib",
+        "archive_pack_s",
+        "archive_fetch_s",
         "aging_s",
         "aging_every",
         "reap_grace_s",
@@ -528,6 +538,10 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "remote_dir" in raw:
         qc.remote_dir = str(raw["remote_dir"]).strip() or None
+    if "archive_transfer" in raw:
+        qc.archive_transfer = _bool(name, "archive_transfer", raw["archive_transfer"])
+    if qc.archive_cache_gib < 0 or qc.archive_pack_s <= 0 or qc.archive_fetch_s <= 0:
+        raise ValueError(f"queues.{name}: archive_cache_gib must be >= 0, archive_pack_s and archive_fetch_s positive")
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):
         qc.class_weights = {str(k): float(v) for k, v in raw["class_weights"].items()}
     if "nice_by_prio" in raw and isinstance(raw["nice_by_prio"], dict):
