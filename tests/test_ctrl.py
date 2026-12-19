@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import contextlib
 import io
 import os
 import socket
@@ -16,6 +17,7 @@ from dasteam import ctrl
 from dasteam.config import load_config
 from dasteam.platform import singleton
 from dasteam.store.db import LocalStore
+from dasteam.queue.cli import run_cli as queue_cli
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -126,6 +128,137 @@ class TestCtrl(unittest.TestCase):
         self.assertEqual(self.run_ctrl("up", "bogus")[0], 64)
         (self.home / "config.toml").write_text('[monitor]\nmanager = "Priam"\ntopic = "t"\n', encoding="utf-8")
         self.assertEqual(load_config(home=self.home, allow_unsafe_fs=True).monitor, {"manager": "Priam", "topic": "t"})
+
+    def test_configured_worker_command_and_real_lifecycle(self) -> None:
+        checkout = self.home / "checkout"
+        (self.home / "bare").mkdir()
+        self.run_ctrl("up", "worker")  # no worker table: explicit request names why
+        self.assertIn("no worker configured under [queues.default.worker", self.run_ctrl("up", "worker")[1])
+        (self.home / "config.toml").write_text(
+            "[queues.q.worker]\n"
+            f'checkouts = "{checkout}"\nname = "native"\n'
+            f'mirror_root = "{self.home}/mirror"\ncache_dirs = ["{self.home}/cache"]\n'
+            "cache_cap = 1.5\ncheckout_limit = 2\n"
+            "[queues.q]\nmem_kill_gib = 0.125\n[machine]\nexclusive = true\n"
+            f'remote = "{self.home}/bare"\n', encoding="utf-8")
+        self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        wcfg = self.cfg.queue_config("q").worker
+        self.assertTrue(wcfg.present)
+        self.assertEqual([wcfg.checkouts, wcfg.name, wcfg.mirror_root, wcfg.cache_cap, wcfg.checkout_limit],
+                         [str(checkout), "native", str(self.home / "mirror"), 1.5, 2])
+        c = ctrl.Ctrl(self.cfg, "q")
+        self.assertEqual(c.lock_path("worker"), self.home / "worker-q-native.lock")
+        self.assertEqual(c.command("worker")[-3:], ["--queue", "q", "worker"])
+        self.assertFalse(self.run_ctrl("down", "worker")[0] == 1)
+        rc, out = self.run_ctrl("up", "worker")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("worker: started, pid", out)
+        self.assertIn("worker: running", self.run_ctrl("status", "worker")[1])
+        rc, out = self.run_ctrl("up", "worker")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("worker: running", out)
+        rc, out = self.run_ctrl("restart", "worker")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("worker: stopped pid", out)
+        self.assertIn("worker: started, pid", out)
+        self.assertEqual(self.run_ctrl("down", "worker")[0], 0)
+        self.assertEqual(self.run_ctrl("status", "worker")[0], 0)
+
+    def test_worker_table_reaches_queue_worker_with_cli_precedence(self) -> None:
+        from dasteam.queue.worker import QueueWorker
+
+        checkout = self.home / "checkout"
+        (self.home / "bare").mkdir()
+        (self.home / "cache").mkdir()
+        flag_checkout = self.home / "flag-checkout"
+        (self.home / "config.toml").write_text(
+            "[queues.q.worker]\n"
+            f'checkouts = "{checkout}"\nname = "configured"\n'
+            f'mirror_root = "{self.home}/mirror"\ncache_dirs = ["{self.home}/cache"]\n'
+            "cache_cap = 1.5\ncheckout_limit = 2\n[machine]\nexclusive = true\n"
+            f'remote = "{self.home}/bare"\n', encoding="utf-8")
+        cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        store = LocalStore(cfg)
+        try:
+            worker = QueueWorker(store, cfg, qcfg_override=cfg.queue_config("q"), work_home=self.home)
+            self.assertEqual(worker.name, "configured")
+            self.assertEqual(worker.checkouts.url, str(self.home / "bare"))
+            self.assertEqual(worker.mirror_root, str(self.home / "mirror"))
+            self.assertEqual(worker.checkouts.limit, 2)
+            self.assertIsNotNone(worker.cache_pruner)
+            self.assertTrue(worker.config.machine.exclusive)
+            flag = QueueWorker(store, cfg, name="flagged", checkouts_dir=flag_checkout,
+                               mirror_root=str(self.home / "flag-mirror"), cache_dirs=[],
+                               qcfg_override=cfg.queue_config("q"), work_home=self.home)
+            self.assertEqual(flag.name, "flagged")
+            self.assertEqual(flag.checkouts.limit, 2)
+            self.assertEqual(str(flag.checkouts.root), str(flag_checkout))
+            self.assertEqual(flag.mirror_root, str(self.home / "flag-mirror"))
+            self.assertIsNone(flag.cache_pruner)
+            self.assertTrue(flag.config.machine.exclusive)
+        finally:
+            store.close()
+
+    def test_worker_table_expands_home_and_cache_cap_flag_overrides_through_cli(self) -> None:
+        from dasteam.queue.worker import QueueWorker
+
+        (self.home / "bare").mkdir()
+        (self.home / "config.toml").write_text(
+            "[queues.q.worker]\n"
+            f'checkouts = "~/checkouts"\nname = "configured"\n'
+            "mirror_root = \"~/mirror\"\ncache_dirs = [\"~/cache\"]\n"
+            "cache_cap = 1.5\ncheckout_limit = 2\n"
+            f'[machine]\nremote = "{self.home}/bare"\n', encoding="utf-8")
+        cfg = load_config(home=self.home, allow_unsafe_fs=True)
+        settings = cfg.queue_config("q").worker
+        self.assertEqual(settings.checkouts, os.path.expanduser("~/checkouts"))
+        self.assertEqual(settings.mirror_root, os.path.expanduser("~/mirror"))
+        self.assertEqual(settings.cache_dirs, [os.path.expanduser("~/cache")])
+        store = LocalStore(cfg)
+        workers = []
+
+        def remember(worker, *args, **kwargs):
+            workers.append(worker)
+            return original_init(worker, *args, **kwargs)
+
+        original_init = QueueWorker.__init__
+        try:
+            with mock.patch.object(QueueWorker, "__init__", remember), mock.patch.object(QueueWorker, "serve", return_value=0):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = queue_cli(["--home", str(self.home), "--queue", "q", "worker", "--once"])
+                self.assertEqual(rc, 0, out.getvalue())
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                    rc = queue_cli(["--home", str(self.home), "--queue", "q", "worker", "--once", "--cache-cap", "2.5"])
+                self.assertEqual(rc, 0, out.getvalue())
+        finally:
+            store.close()
+        self.assertEqual(len(workers), 2)
+        expected_checkouts = os.path.abspath(os.path.expanduser("~/checkouts"))
+        for worker, cap in zip(workers, [1.5, 2.5]):
+            self.assertIsNotNone(worker.cache_pruner)
+            self.assertEqual(worker.cache_pruner.cap_bytes, int(cap * (1024 ** 3)))
+            self.assertEqual(worker.checkouts_dir, Path(expected_checkouts))
+            self.assertEqual(worker.mirror_root, os.path.expanduser("~/mirror"))
+            self.assertEqual(worker.cache_dirs, [os.path.expanduser("~/cache")])
+
+    def test_worker_table_options_are_strict_and_do_not_start_a_worker(self) -> None:
+        for fragment, reason in [
+            ("enabled = true", "unsupported key 'enabled'"),
+            ("cache_cap = -1", "nonnegative finite number"),
+            ("checkout_limit = -1", "nonnegative integer"),
+            ("cache_dirs = [3]", "list of strings"),
+        ]:
+            with self.subTest(fragment=fragment):
+                (self.home / "config.toml").write_text(f"[queues.q.worker]\ncheckouts = \"/tmp/checkouts\"\n{fragment}\n", encoding="utf-8")
+                with self.assertRaises(ValueError) as error:
+                    load_config(home=self.home, allow_unsafe_fs=True)
+                self.assertIn(reason, str(error.exception))
+        (self.home / "config.toml").write_text("", encoding="utf-8")
+        self.assertIn("no worker configured under [queues.default.worker", self.run_ctrl("up", "worker")[1])
+        self.assertNotIn("worker q", self.run_ctrl("status", "--queue", "q")[1])
+
 
 class TestEventAlertsExpire(unittest.TestCase):
     def test_event_alerts_are_resolved_when_old(self) -> None:

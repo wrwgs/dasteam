@@ -120,21 +120,34 @@ class QueueWorker:
         checkouts_dir: str | Path | None = None,
         mirror_root: str | None = None,
         cache_dirs: list[str] | None = None,
-        cache_cap_gib: float = cache_prune.DEFAULT_CAP_GIB,
+        cache_cap_gib: float | None = None,
         host_cgroups: bool = False,
         checkout_limit: int | None = None,
     ) -> None:
-        """`host_cgroups` (`queue worker --host-cgroups`): this worker owns its host's queue
-        cgroups, as `[local] host_cgroups` in its home's config says (either suffices).
-        `checkouts_dir` (`--checkouts`): where its checkouts live (`checkouts`); with the git server
-        of its machine's config (`[machine] remote`) it is required: every shard a worker runs is
-        in a checkout of its job's commit. `checkout_limit` (`--checkout-limit`): the ready
-        checkouts it keeps, else its queue config's `checkout_limit`."""
+        """Host cgroup ownership: `[local] host_cgroups` from home or `queue worker --host-cgroups`.
+        Worker-local overrides come from `[queues.<queue>.worker]`, with each CLI flag taking
+        precedence individually. A worker needs that table's `checkouts` directory, whether given
+        as `checkouts` or `--checkouts`, and `[machine] remote`, because every shard runs in a
+        checkout of its job's commit. `--checkout-limit` bounds ready checkouts, not queue admission.
+        """
         self.store = store
         self.config = config
-        self.name = validate_worker_name(name or socket.gethostname())
         self.queue_name = queue_name
         self.qcfg: QueueConfig = qcfg_override or config.queue_config(queue_name)
+        worker_cfg = self.qcfg.worker
+        if name is None:
+            name = worker_cfg.name
+        if checkouts_dir is None:
+            checkouts_dir = worker_cfg.checkouts
+        if mirror_root is None:
+            mirror_root = worker_cfg.mirror_root
+        if cache_dirs is None:
+            cache_dirs = worker_cfg.cache_dirs
+        if cache_cap_gib is None:
+            cache_cap_gib = worker_cfg.cache_cap
+        if checkout_limit is None:
+            checkout_limit = worker_cfg.checkout_limit
+        self.name = validate_worker_name(name or socket.gethostname())
         self.containment = containment or select_containment_backend(
             prefer_cgroup=host_cgroups or config.local.host_cgroups,
             queue=f"{queue_name}-w-{self.name}",
@@ -167,6 +180,7 @@ class QueueWorker:
         self.mirror_root = (mirror_root if mirror_root is not None else os.environ.get(mirror.ROOT_ENV, "")) or None
         # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
+        cache_cap_gib = cache_prune.DEFAULT_CAP_GIB if cache_cap_gib is None else cache_cap_gib
         if not 0 <= cache_cap_gib < float("inf"):
             raise UsageError("--cache-cap must be a nonnegative number of GiB")
         self.cache_pruner = cache_prune.CachePruner(
