@@ -9,7 +9,7 @@ kind       = "task"
 cmd        = ["python3", "-W", "error::ResourceWarning", "-W", "error::RuntimeWarning", "-m", "unittest", "discover", "-s", "tests"]
 env        = { PYTHONPATH = "src" }
 outputs    = []
-cores      = 2
+cores      = 1
 expected_s = 360
 long       = "full unittest suite"
 requires   = ["torch", "node"]

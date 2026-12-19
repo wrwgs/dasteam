@@ -18,7 +18,7 @@ class TestSuiteRecipe(unittest.TestCase):
         self.assertEqual(shard["kind"], "task")
         self.assertEqual(shard["after"], [])
         self.assertEqual(shard["writes"], [])
-        self.assertEqual(shard["cores"], 2)
+        self.assertEqual(shard["cores"], 1)
         self.assertEqual(shard["requires"], ["node", "torch"])
         self.assertEqual(shard["long"], "full unittest suite")
         self.assertEqual(shard["env"]["PYTHONPATH"], "src")
