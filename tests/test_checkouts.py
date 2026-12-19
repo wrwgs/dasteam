@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -110,28 +111,34 @@ class TestCheckoutPool(_Case):
         self.assertFalse(path.exists())
         self.assertEqual(_git(mirror, "for-each-ref", "--format=%(refname)", refs).strip(), "")
 
-    def test_submit_and_fetch_still_work_after_the_server_refs_are_swept(self) -> None:
+    def test_real_history_survives_server_snapshot_expiry_and_a_ready_mirror_keeps_its_checkout(self) -> None:
         first = self.commit(**{"src.txt": "v2"})
         source.promote(self.git_root, first, "j1")
         self.prepare("j1", first)
         self.pool.release(set(), time.time())
         bare = source.bare_path(self.git_root, first.project)
         source.sweep(self.git_root, lambda job: False, time.time())
-        self.assertEqual(_git(bare, "for-each-ref", "--format=%(refname)").strip(), "")
+        parent = _git(self.ws, "rev-parse", "HEAD").strip()
+        self.assertEqual(_git(bare, "for-each-ref", "--format=%(refname)").split(),
+                         [f"refs/queue/base/{parent}"])
 
-        second = self.commit(**{"src.txt": "v3"})  # push.negotiate also tolerates an empty advertisement
+        second = self.commit(**{"src.txt": "v3"})  # the base still negotiates this push
         source.promote(self.git_root, second, "j2")
-        source.sweep(self.git_root, lambda job: False, time.time())
-        self.assertEqual(_git(bare, "for-each-ref", "--format=%(refname)").strip(), "")
-        old = time.time() - 21 * 86400
-        for obj in (bare / "objects").glob("[0-9a-f][0-9a-f]/*"):
-            if obj.is_file():
-                os.utime(obj, (old, old))
-        _git(bare, "gc", "--quiet")  # old stores prune these; queue stores retain live checkouts
         path, _ = self.prepare("j2", second)
+        self.pool.release(set(), time.time())  # its mirror now owns the snapshot objects itself
+        source.sweep(self.git_root, lambda job: False, time.time())
+        self.assertEqual(_git(bare, "for-each-ref", "--format=%(refname)").split(),
+                         [f"refs/queue/base/{parent}"])
+        _git(bare, "gc", "--quiet", "--prune=now")  # default policy: ended-job snapshots may go
+        with self.assertRaises(subprocess.CalledProcessError):
+            _git(bare, "cat-file", "-e", second.commit)
+        self.assertEqual(_git(bare, "cat-file", "-e", f"{parent}^{{commit}}"), "")
+        path2, _ = self.prepare("j2", second)  # no server fetch: the ready mirror still has them
+        self.assertEqual(path2, path)
         self.assertEqual((path / "src.txt").read_text(), "v3")
-        self.assertEqual(_git(bare, "rev-parse", second.commit).strip(), second.commit)
-        self.assertEqual(_git(bare, "config", "--get", "gc.pruneExpire").strip(), "never")
+        got = subprocess.run(["git", "--git-dir", str(bare), "config", "--get", "gc.pruneExpire"],
+                             capture_output=True, check=False)
+        self.assertEqual(got.returncode, 1)
 
     def test_jobs_at_once_get_their_own_checkouts_and_the_closest_is_taken(self) -> None:
         far = self.commit(**{"doc/a": "x", "doc/b": "y", "src.txt": "far"})

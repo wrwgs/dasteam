@@ -1741,8 +1741,9 @@ class Dispatcher:
         return history
 
     def _sweep_sources(self, now: float) -> None:
-        """Every `SOURCE_SWEEP_S`, delete the git server's refs of jobs that ended and stale
-        incoming refs (`source.sweep`). A failure is logged and retried at the next sweep."""
+        """Every `SOURCE_SWEEP_S`, delete the git server's refs of jobs that ended, stale
+        incoming refs and expired history-base refs (`source.sweep`). A failure is logged and
+        retried at the next sweep."""
         if not self.qcfg.git_root or now - self._source_sweep_at < SOURCE_SWEEP_S:
             return
         self._source_sweep_at = now
