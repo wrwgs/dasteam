@@ -19,7 +19,10 @@ size and mode only (`core.checkStat=minimal`): a host that reads the checkout ov
 filesystem sees other device and inode numbers, and would otherwise read every file again.
 
 No identity (None and the reason) when the workspace is not in a Git checkout, `HEAD` has no
-commit, the checkout holds a submodule (its content is not in the tree), or git fails.
+commit, the checkout holds a populated submodule (a gitlink whose directory holds files: its
+content is not in the tree), or git fails. A gitlink whose directory is empty or absent (a
+submodule never initialized) stays in the tree as it is: a checkout of the tree has the same
+empty directory.
 """
 
 from __future__ import annotations
@@ -32,7 +35,7 @@ import time
 from collections.abc import Mapping
 
 GITLINK_MODE = b"160000"
-GITLINK_REASON = "the tree holds a submodule (gitlink)"
+GITLINK_REASON = "the tree holds a populated submodule (gitlink)"
 
 
 class GitError(Exception):
@@ -117,7 +120,7 @@ def toplevel(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]
 
 def write_tree(top: str, tmp: str) -> tuple[str | None, dict[str, str]]:
     """The tree of the checkout at `top` as it is (module docstring), written through a temporary
-    index and object directory in the empty directory `tmp`; None when it holds a submodule
+    index and object directory in the empty directory `tmp`; None when it holds a populated submodule
     (`GITLINK_REASON`). Also the environment that reads those objects, for further git commands
     on the tree while `tmp` exists. Raises `GitError` or `OSError`."""
     common = git("-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
@@ -131,9 +134,19 @@ def write_tree(top: str, tmp: str) -> tuple[str | None, dict[str, str]]:
                   GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(common, "objects"))
     git("-C", top, "-c", "core.checkStat=minimal", "-c", "core.trustctime=false", "add", "--all", "--", ".", env=env)
     staged = git("-C", top, "ls-files", "--stage", "-z", env=env)
-    if any(e.startswith(GITLINK_MODE + b" ") for e in staged.split(b"\0")):
+    links = [e.split(b"\t", 1)[1] for e in staged.split(b"\0") if e.startswith(GITLINK_MODE + b" ")]
+    if any(_populated(os.path.join(top, os.fsdecode(p))) for p in links):
         return None, env
     return git("-C", top, "write-tree", env=env).decode().strip(), env
+
+
+def _populated(path: str) -> bool:
+    """Whether the directory `path` (a gitlink's) holds anything."""
+    try:
+        with os.scandir(path) as it:
+            return next(it, None) is not None
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def identity(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]:
