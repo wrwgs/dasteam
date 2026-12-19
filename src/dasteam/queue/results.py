@@ -707,6 +707,25 @@ def _prune(dirs: _Dirs, path: str, declared: list[str]) -> None:
         parts = parts[:-1]
 
 
+def reader(root: str, into: str) -> str:
+    """An empty bare repository at `into` that borrows the objects of the checkout at `root` (as
+    its alternates), into which a machine fetches results from the git server (`fetch`) to apply
+    them to that checkout or print their patches: the checkout's own object store is not written,
+    and the fetch sends only what it lacks of the job's commit and the result."""
+    git("init", "--quiet", "--bare", into)
+    common = git("-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
+    with open(os.path.join(into, "objects", "info", "alternates"), "w", encoding="utf-8") as f:
+        f.write(os.path.join(common, "objects") + "\n")
+    return into
+
+
+def fetch(bare: str, url: str, commit: str) -> None:
+    """Fetch result `commit` (with its parent, the job's commit) from the project's repository
+    `url` on the git server into `bare` (`reader`); `GitError` when the server no longer has it or
+    cannot be reached."""
+    git("--git-dir", bare, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, commit)
+
+
 def diff_text(bare: str, commit: str) -> bytes:
     """Result `commit`'s patch as `git diff --binary` prints it (for `git apply --3way`)."""
     return git("--git-dir", bare, "diff", "--binary", "--no-renames", f"{commit}^", commit)

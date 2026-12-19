@@ -1628,7 +1628,9 @@ class Dispatcher:
         "Writes and results back"). A writer whose writes come back (`result_writers`): its
         declared paths, the ref of its result, the job's commit and the results of the writers it
         runs after (`overlays`, in order: its base, and in a checkout what is applied there before
-        it starts); on the dispatcher's host also the repository root and the git server. A
+        it starts); on the dispatcher's host also the repository root and the git server's bare
+        repository by path (that host is the coordinator, where `git_root` is; a worker pushes to
+        its own `[machine] remote`, a submitter's `queue apply` fetches from its own). A
         shard in a checkout that writes nothing it declared: the overlays and the job's declared
         writes (`job_paths`: what is no undeclared write). An apply row: the result it applies.
         Nothing for a job without results, nor at home for a shard that is no writer."""

@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -37,7 +38,6 @@ from ..util import (
     wait_slice_s,
 )
 from . import blocked, cache_prune, capabilities, checks, results, source
-from .gittree import git
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
@@ -662,18 +662,29 @@ def _gone(owner: str | None) -> bool:
     return False
 
 
-def _apply_results(store: Any, qcfg: Any, args: argparse.Namespace) -> int:
-    """`queue apply`: each kept result of the job (or of `--shard`), applied to its workspace by
-    the same check as the dispatcher's apply (`results.apply_result`), on this host; the outcome
-    is recorded on the writer's row. `--diff` prints the patches instead. Exit 1 when a result
-    still clashes, expired or cannot be applied."""
+def _apply_results(store: Any, remote: str | None, args: argparse.Namespace) -> int:
+    """`queue apply`: each kept result of the job (or of `--shard`), fetched from the git server
+    this machine names (`remote`, its `[machine] remote`) and applied to its workspace by the same
+    check as the dispatcher's apply (`results.apply_result`), on this host; the outcome is
+    recorded on the writer's row. `--diff` prints the patches instead. Exit 1 when a result still
+    clashes, expired or cannot be applied."""
     job = store.get_job(job_id=args.job_id)
     if not job:
         raise UsageError(f"job {args.job_id!r} not found")
     src = job["manifest"].get("source")
-    if not isinstance(src, dict) or not qcfg.git_root:
+    if not isinstance(src, dict):
         raise UsageError(f"job {args.job_id} has no commit on a git server: it has no results")
-    bare = str(source.bare_path(qcfg.git_root, str(src["project"])))
+    if not remote:
+        raise UsageError(f"this machine names no git server ([machine] remote): the results of job {args.job_id} "
+                         "cannot be fetched here")
+    with tempfile.TemporaryDirectory(prefix="queue-apply-") as td:
+        bare = results.reader(str(src["root"]), td)
+        return _apply_fetched(store, job, src, bare, source.project_url(remote, str(src["project"])), args)
+
+
+def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: str, url: str,
+                   args: argparse.Namespace) -> int:
+    """`_apply_results` with each result fetched from `url` into the reader `bare` before use."""
     rows = [sh for sh in job["shards"] if not sh.get("instance_of") and isinstance(sh.get("result"), dict)
             and sh["result"].get("commit") and not sh["result"].get("home")]
     unknown = sorted(set(args.shard) - {sh["shard_id"] for sh in rows})
@@ -692,9 +703,10 @@ def _apply_results(store: Any, qcfg: Any, args: argparse.Namespace) -> int:
     for sh in rows:
         sid, commit = sh["shard_id"], str(sh["result"]["commit"])
         try:
-            git("--git-dir", bare, "cat-file", "-e", f"{commit}^{{commit}}")
-        except source.GitError:
-            print(f"{sid}: the result {commit[:12]} expired on the git server", file=sys.stderr)
+            results.fetch(bare, url, commit)
+        except source.GitError as e:
+            print(f"{sid}: the result {commit[:12]} expired on the git server, or it cannot be reached: {e}",
+                  file=sys.stderr)
             rc = 1
             continue
         if args.diff:
@@ -1441,7 +1453,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "apply":
-            return _apply_results(store, qcfg, args)
+            return _apply_results(store, config.machine.remote, args)
 
         if args.cmd == "unpin":
             print(f"queue: {REMOTE_IGNORED}", file=sys.stderr)
