@@ -2829,12 +2829,13 @@ class Dispatcher:
             build_rows = [sh for sh in job["shards"] if sh["shard_id"] in build_ids]
             if newly_done and build_rows and all(sh.get("state") == "done" and sh.get("started_at") is not None
                                                 and sh.get("ended_at") is not None for sh in build_rows):
-                hosts = {str(sh.get("attempt_host") or LOCAL_HOST) for sh in build_rows}
+                hosts = {self._run_host(sh) for sh in build_rows}
                 starts = [float(sh["started_at"]) for sh in build_rows]
                 ends = [float(sh["ended_at"]) for sh in build_rows]
+                single_host = len(hosts) == 1
                 self.events.event("build_closure", now, job=job["id"],
-                                  host=self._host_label(job.get("host") or LOCAL_HOST),
-                                  single_host=len(hosts) == 1, build_shards=len(build_rows),
+                                  host=self._host_label(next(iter(hosts))) if single_host else None,
+                                  single_host=single_host, build_shards=len(build_rows),
                                   elapsed_s=round(max(ends) - min(starts), 3),
                                   shard_wall_s=round(sum(float(sh.get("wall_s") or 0.0) for sh in build_rows), 3))
             term = job_terminal_state(job)
