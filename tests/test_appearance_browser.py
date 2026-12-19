@@ -21,6 +21,9 @@ class TestAppearanceBrowser(unittest.TestCase):
         subprocess.run(["node", "-e", TEAM_SELECT_BROWSER, str(PAGE)], check=True, env=os.environ)
 
 
+    def test_header_control_spacing(self) -> None:
+        subprocess.run(["node", "-e", HEADER_SPACING_BROWSER, str(PAGE)], check=True, env=os.environ)
+
 BROWSER = r"""
 const assert = require("node:assert/strict");
 const http = require("node:http");
@@ -233,6 +236,84 @@ const server = http.createServer((req, res) => {
           && (await page.locator("#messages .subj").allTextContents()).join() === "beta-message",
           "phone selection remains visible in the header and filtered card");
     console.log(`Team select Chromium checks: ${checks}/12`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+HEADER_SPACING_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const path = require("node:path");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+const html = fs.readFileSync(process.env.DASTEAM_TEST_HTML || process.argv[1], "utf8");
+const server = http.createServer((req, res) => {
+  if (req.url === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (req.url === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    await page.route("**/events*", route => route.abort());
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.evaluate(() => {
+      for (const id of ["mailbtn", "qbtn"]) document.getElementById(id).hidden = false;
+      renderFilters({ roster: [{ topics: ["alpha", "beta"] }], messages: [], clock: "11:50 PST" });
+    });
+    const measure = scope => page.evaluate(scope => {
+      const gapLimit = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--header-gap")) || 8;
+      const controls = [...document.querySelector(scope).querySelectorAll("button, select, #clock")]
+        .filter(e => e.getClientRects().length && !e.hidden)
+        .map(e => { const r = e.getBoundingClientRect(); return { id: e.id || e.textContent.trim(),
+          x: r.x, y: r.y, right: r.right, bottom: r.bottom, width: r.width, height: r.height }; });
+      const groups = new Map();
+      for (const r of controls) {
+        const key = Math.round((r.y + r.height / 2) / 8);
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(r);
+      }
+      const rows = [...groups.values()].map(row => row.sort((a, b) => a.x - b.x)), gaps = [];
+      for (const row of rows) for (let i = 1; i < row.length; i++) {
+        gaps.push({ between: `${row[i - 1].id}|${row[i].id}`, px: Math.round((row[i].x - row[i - 1].right) * 100) / 100 });
+      }
+      return { scope, width: innerWidth, gapLimit, rows: rows.map(row => row.map(r => r.id)),
+               gaps, outside: controls.filter(r => r.x < -0.5 || r.right > innerWidth + 0.5).map(r => r.id) };
+    }, scope);
+    const dir = process.env.DASTEAM_TEST_SCREENSHOT_DIR, label = process.env.DASTEAM_TEST_SCREENSHOT_LABEL || "measurement";
+    if (dir) fs.mkdirSync(dir, { recursive: true });
+    const shot = async width => {
+      if (dir) await page.screenshot({ path: path.join(dir, `header-spacing-${label}-${width}.png`) });
+    };
+    const results = [];
+    for (const width of [1440, 1024]) {
+      await page.setViewportSize({ width, height: 700 });
+      await page.evaluate(() => placePageActions(false));
+      results.push(await measure("header"));
+      await shot(width);
+    }
+    await page.setViewportSize({ width: 390, height: 812 });
+    await page.evaluate(() => placePageActions(true));
+    results.push(await measure("header"));
+    await shot(390);
+    await page.click("#filterbtn");
+    results.push(await measure("#filters"));
+    if (dir) await page.screenshot({ path: path.join(dir, `header-spacing-${label}-390-sheet.png`) });
+    for (const r of results) console.log("Header spacing", JSON.stringify(r));
+    const gaps = results.flatMap(r => r.gaps.map(g => ({ ...g, width: r.width, scope: r.scope, limit: r.gapLimit })));
+    console.log(`Header adjacent gaps: ${gaps.map(g => `${g.width}px ${g.scope} ${g.between}=${g.px}`).join("; ")}`);
+    const wrong = gaps.filter(g => g.px < -0.01 || g.px > g.limit + 0.01);
+    if (!process.env.DASTEAM_TEST_SCREENSHOT_ONLY) {
+      assert.deepEqual(wrong, [], "every adjacent control gap is nonnegative and at most --header-gap");
+      assert.deepEqual(results.flatMap(r => r.outside.map(id => ({ width: r.width, scope: r.scope, id }))), [],
+                       "no control leaves its viewport");
+      console.log(`Header spacing Chromium layouts: ${results.length}/4 (1440, 1024, 390, phone sheet), ${gaps.length} adjacent gaps`);
+    } else console.log("Header screenshot measurements only; no verdict");
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));
