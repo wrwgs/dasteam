@@ -145,6 +145,71 @@ class TestPackUnpack(ArchiveCase):
         self.assertIsNone(archive.record(self.archives, self.key()))
         self.assertFalse(self.archives.exists() and any(self.archives.iterdir()))
 
+    def stable_build_identity(self) -> None:
+        """Keep the build's tree object, as a checkout or a source snapshot preserves it."""
+        _git(self.home, "add", ".")
+        _git(self.home, "commit", "--quiet", "-m", "build sources")
+        self.built_from = self.ident(self.home)
+
+    def test_pack_refusal_names_changed_sources_and_declared_outputs(self) -> None:
+        (self.home / "pkg/build-output.txt").write_text("built output")
+        self.stable_build_identity()
+        (self.home / "dep/B.lean").write_text("def b := 9")
+        (self.home / "dep/New.lean").write_text("def new := 1")
+        (self.home / "pkg/build-output.txt").write_text("changed output")
+        ok, what = archive.pack(self.archives, self.key(), self.home, ["pkg/build-output.txt"],
+                                self.ident(self.home), self.built_from)
+        self.assertFalse(ok)
+        self.assertIn("dep/B.lean", what)
+        self.assertIn("dep/New.lean", what)
+        self.assertIn("pkg/build-output.txt", what)
+        self.assertIn("declared outputs are not ignored by git", what)
+
+    def test_declared_outputs_are_mapped_from_pack_root_to_repository_root(self) -> None:
+        (self.home / "pkg/build-output.txt").write_text("built output")
+        self.stable_build_identity()
+        (self.home / "pkg/build-output.txt").write_text("changed output")
+        ok, what = archive.pack(self.archives, self.key(), self.home / "pkg", ["build-output.txt"],
+                                self.ident(self.home / "pkg"), self.built_from)
+        self.assertFalse(ok)
+        self.assertIn("declared outputs are not ignored by git", what)
+
+    def test_a_nested_pack_root_dot_does_not_cover_unrelated_repository_paths(self) -> None:
+        self.stable_build_identity()
+        (self.home / "dep/B.lean").write_text("def b := 9")
+        ok, what = archive.pack(self.archives, self.key(), self.home / "pkg", ["."],
+                                self.ident(self.home / "pkg"), self.built_from)
+        self.assertFalse(ok)
+        self.assertNotIn("declared outputs are not ignored by git", what)
+
+    def test_pack_refusal_bounds_paths_and_reports_the_remainder(self) -> None:
+        self.stable_build_identity()
+        for i in range(7):
+            (self.home / f"pkg/Z{i}.lean").write_text(f"def z{i} := {i}")
+        ok, what = self.pack()
+        self.assertFalse(ok)
+        self.assertIn("changed paths", what)
+        self.assertIn("pkg/Z0.lean, pkg/Z1.lean, pkg/Z2.lean, pkg/Z3.lean, pkg/Z4.lean", what)
+        self.assertIn("2 more", what)
+        self.assertNotIn("Z5.lean", what)
+        self.assertNotIn("Z6.lean", what)
+        self.assertNotIn("declared outputs are not ignored by git", what)
+
+    def test_unknown_source_pack_refusal_is_unchanged(self) -> None:
+        ok, what = archive.pack(self.archives, self.key(), self.home, OUTPUTS, self.ident(self.home), None)
+        self.assertEqual((ok, what), (False, "the tree's sources changed since its build (or are unknown): not packed"))
+
+    def test_command_line_pack_refusal_is_exit_65_with_paths(self) -> None:
+        self.stable_build_identity()
+        (self.home / "pkg/A.lean").write_text("def a := 10")
+        env = {**os.environ, archive.IDENT_ENV: self.ident(self.home),
+               "PYTHONPATH": str(Path(archive.__file__).resolve().parents[2])}
+        refused = subprocess.run([sys.executable, "-m", "dasteam.queue.archive", "pack", "--dir", str(self.archives),
+                                  "--key", self.key(), "--root", str(self.home), "--built-from", self.built_from,
+                                  "--", *OUTPUTS], env=env, capture_output=True, text=True)
+        self.assertEqual(refused.returncode, archive.ARCHIVE_MISS_EXIT, refused.stdout)
+        self.assertIn("pkg/A.lean", refused.stdout)
+
     def test_without_zstd_nothing_is_packed_or_unpacked_and_the_binary_is_named(self) -> None:
         self.assertTrue(self.pack()[0])
         tgt = self.target()

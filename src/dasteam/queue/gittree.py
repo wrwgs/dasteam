@@ -149,6 +149,30 @@ def identity(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]
     return (tree, None) if tree is not None else (None, GITLINK_REASON)
 
 
+def changed_paths(workspace: str | os.PathLike[str], before: str | None, after: str | None) -> list[str] | None:
+    """Sorted paths differing between two Git tree identities, or None when Git cannot resolve them.
+
+    `after` names the current workspace, so reconstruct its tree in a temporary object directory for
+    the diff and require it to agree. `before` must name an object which still exists; otherwise the
+    caller keeps its ordinary unknown-source behavior. Their paths are relative to the Git toplevel,
+    not necessarily to `workspace`.
+    """
+    if before is None or after is None:
+        return None
+    top, why = toplevel(workspace)
+    if top is None:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="queue-source-changes-") as td:
+            current, env = write_tree(top, td)
+            if current != after:
+                return None
+            out = git("-C", top, "diff-tree", "-r", "-z", "--name-only", "--no-renames", before, after, env=env)
+    except (GitError, OSError):
+        return None
+    return sorted((os.fsdecode(part) for part in out.split(b"\0") if part), key=os.fsencode)
+
+
 def same_sources(a: str | None, b: str | None) -> bool:
     """Whether identities `a` and `b` (`identity`) are both known and equal. An unknown identity
     agrees with nothing."""
