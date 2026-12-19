@@ -124,13 +124,14 @@ class _BusyCase(unittest.TestCase):
     def join_subagent(self, name: str = "Hector.step") -> None:
         self.store.join_session(session_id="h-sub", agent=name, topics=[], status="testing")
 
-    def detect_as_parent(self) -> None:
-        os.environ.update({"CLAUDE_CODE_SESSION_ID": "h", "DASTEAM_AS": "Hector"})
+    def detect_as_root_or_subagent(self) -> None:
+        """A real captured pair: root and child shells share both values and all variable names."""
+        os.environ.update({
+            "CLAUDE_CODE_SESSION_ID": "h",
+            "CLAUDE_CODE_CHILD_SESSION": "1",
+            "DASTEAM_AS": "Hector",
+        })
         os.environ.pop("QUEUE_WHO", None)
-
-    def detect_as_subagent(self) -> None:
-        self.detect_as_parent()  # inherited, exactly as a CLI sub-agent starts
-        os.environ["CLAUDE_CODE_CHILD_SESSION"] = "1"
 
     def set_busy(self, active: bool = True, age_s: float = 0.0) -> None:
         self.store.set_queue_meta("default", "last_tick", {"t": now_ts() - age_s, "busy": {
@@ -144,11 +145,16 @@ class _BusyCase(unittest.TestCase):
 
 
 class TestAdmission(_BusyCase):
-    def test_subagent_session_records_itself_and_receives_the_room_mail(self) -> None:
+    def test_explicit_subagent_identity_owns_results_and_room_mail(self) -> None:
         self.join_subagent()
-        self.detect_as_subagent()
+        self.detect_as_root_or_subagent()
+        rc, out, _ = self.submit_detected("--who", "Hector.step")
+        self.assertEqual(rc, 0)
+        job = self.store.get_job(out.split()[0])
+        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector.step", "Hector.step", "t"))
+
         self.set_busy()
-        rc, _, _ = self.submit_detected("--label", "subagent suite")
+        rc, _, _ = self.submit_detected("--who", "Hector.step", "--label", "subagent suite")
         self.assertEqual(rc, EX_BUSY)
         self.assertEqual([(w["who"], w["topic"]) for w in self.store.room_waiters(queue_name="default")],
                          [("Hector.step", "t")])
@@ -158,30 +164,24 @@ class TestAdmission(_BusyCase):
         self.assertEqual(room[0]["to"], ["Hector.step"])
         self.assertIn("subagent suite", room[0]["body"])
 
-    def test_member_session_records_the_member_over_inherited_agent_environment(self) -> None:
-        self.detect_as_parent()
-        os.environ["DASTEAM_AS"] = "Priam"  # ambient inheritance is not an explicit queue override
-        rc, out, _ = self.submit_detected()
-        self.assertEqual(rc, 0)
-        job = self.store.get_job(out.split()[0])
-        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector", "Hector", "t"))
-
-    def test_subagent_session_is_the_default_result_recipient(self) -> None:
+    def test_root_with_its_own_child_is_refused_without_an_explicit_identity(self) -> None:
         self.join_subagent()
-        self.detect_as_subagent()
-        rc, out, _ = self.submit_detected()
-        self.assertEqual(rc, 0)
-        job = self.store.get_job(out.split()[0])
-        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector.step", "Hector.step", "t"))
+        self.detect_as_root_or_subagent()
+        rc, _, err = self.submit_detected()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Hector.step", err)
+        self.assertIn("--who", err)
+        self.assertEqual(self.active_jobs(), [])
 
-        rc, out, _ = self.submit_detected("--notify", "Priam")
-        self.assertEqual(rc, 0)
-        job = self.store.get_job(out.split()[0])
-        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector.step", "Priam", "t"))
+        self.store.join_session(session_id="h-sub-2", agent="Hector.other", topics=[], status="testing")
+        rc, _, err = self.submit_detected()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Hector.other", err)
+        self.assertEqual(self.active_jobs(), [])
 
-    def test_explicit_submitter_overrides_win_and_ambient_agent_does_not(self) -> None:
+    def test_explicit_overrides_win_and_approval_decision_follows_the_submitter(self) -> None:
         self.join_subagent()
-        self.detect_as_subagent()
+        self.detect_as_root_or_subagent()
         os.environ["QUEUE_WHO"] = "Paris"
         rc, out, _ = self.submit_detected()
         self.assertEqual(rc, 0)
@@ -191,26 +191,22 @@ class TestAdmission(_BusyCase):
         self.assertEqual(rc, 0)
         self.assertEqual(self.store.get_job(out.split()[0])["who"], "Priam")
 
-        os.environ.pop("QUEUE_WHO")
-        os.environ["DASTEAM_AS"] = "Priam"
+        rc, out, _ = self.submit_detected("--who", "Hector.step", "--prio", "high", "--reason", "release blocker")
+        self.assertEqual(rc, 0)
+        jid = out.split()[0]
+        job = self.store.get_job(jid)
+        self.assertEqual((job["who"], job["notify_to"]), ("Hector.step", "Hector.step"))
+        self.assertIn("Hector.step asks for high priority", self.mail("approval")[-1]["body"])
+        self.assertEqual(self.q("approve", jid, "--who", "Priam")[0], 0)
+        self.assertEqual(self.mail("approval")[-1]["to"], ["Hector.step"])
+
+    def test_no_children_keeps_root_resolution_unchanged(self) -> None:
+        self.detect_as_root_or_subagent()
+        os.environ["DASTEAM_AS"] = "Priam"  # ambient inheritance is not an explicit queue override
         rc, out, _ = self.submit_detected()
         self.assertEqual(rc, 0)
-        self.assertEqual(self.store.get_job(out.split()[0])["who"], "Hector.step")
-
-        os.environ.pop("CLAUDE_CODE_CHILD_SESSION")
-        os.environ["DASTEAM_AS"] = "Hector.step"
-        rc, out, _ = self.submit_detected()
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.store.get_job(out.split()[0])["who"], "Hector.step")
-
-    def test_an_ambiguous_subagent_session_is_refused_not_credited_to_its_parent(self) -> None:
-        self.join_subagent()
-        self.store.join_session(session_id="h-sub-2", agent="Hector.other", topics=[], status="testing")
-        self.detect_as_subagent()
-        rc, _, err = self.submit_detected()
-        self.assertNotEqual(rc, 0)
-        self.assertIn("--who", err)
-        self.assertEqual(self.active_jobs(), [])
+        job = self.store.get_job(out.split()[0])
+        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector", "Hector", "t"))
 
     def test_a_busy_queue_refuses_with_76_and_subscribes_the_submitter(self) -> None:
         self.set_busy()

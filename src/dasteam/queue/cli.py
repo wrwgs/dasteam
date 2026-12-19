@@ -84,12 +84,10 @@ def _waiter(store: Any) -> str | None:
 
 
 def _session_who(store: Any, ctx: Any) -> str | None:
-    """The active session's identity, including a sub-agent inside its parent's CLI session.
+    """Resolve an unambiguous CLI session, never guessing between a root and its children.
 
-    Claude sub-agents inherit the parent's session id and mark that inheritance with
-    CLAUDE_CODE_CHILD_SESSION. Their `msg join --subagent-id` registration is the only
-    authoritative name: a unique registered child identifies the caller, while several are
-    ambiguous and must be named explicitly rather than credited to their parent.
+    Claude root and sub-agent shells share the session id and child-session marker. Consequently
+    active registered children make an unscoped call ambiguous even when there is only one child.
     """
     if not ctx.session_id:
         return None
@@ -100,23 +98,13 @@ def _session_who(store: Any, ctx: Any) -> str | None:
         return sess["agent_disp"]
     children = [s for s in store.subagent_sessions(parent=sess["agent_disp"])
                 if s.get("parent_session") == ctx.session_id]
-    ambient = os.environ.get("DASTEAM_AS", "")
-    named = next((c for c in children if c["agent"].lower() == ambient.lower()), None)
-    if named:
-        return named["agent"]
-    if not getattr(ctx, "is_subagent", False):
-        return sess["agent_disp"]
     if not children:
-        raise UsageError(
-            f"submitter unknown: CLI session {ctx.session_id} is a sub-agent without an active msg registration; "
-            "pass --who NAME or set QUEUE_WHO"
-        )
-    if len(children) == 1:
-        return children[0]["agent"]
+        return sess["agent_disp"]
     names = ", ".join(sorted(c["agent"] for c in children))
     raise UsageError(
-        f"submitter ambiguous: CLI session {ctx.session_id} has active sub-agents {names}; "
-        "pass --who NAME or set QUEUE_WHO"
+        f"submitter ambiguous: CLI session {ctx.session_id} has active sub-agents {names}, and root and "
+        "sub-agent shells cannot be distinguished; pass --who NAME (root: its own name; sub-agent: its name) "
+        "or set QUEUE_WHO"
     )
 
 

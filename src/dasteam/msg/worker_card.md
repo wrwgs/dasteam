@@ -1,6 +1,7 @@
 ## Start
 1. Join: `msg join --as {name} --topic {topic} --status "{title}"`; add `--subagent-id <id>` from your "Team mailbox" start notice when you have one.
 2. Take the task: `msg task update {task} --state in_progress --as {name}`.
+3. Name every queue call explicitly: `export QUEUE_WHO={name}` (or pass `--who {name}` on commands that accept it).
 
 Pass `--as {name}` on every `msg` command. This card is all you need of the team rules; read a project file only when a line below names it.
 
