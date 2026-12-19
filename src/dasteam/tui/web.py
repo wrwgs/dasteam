@@ -454,6 +454,7 @@ class Dashboard:
             t["clis"] = list(MANAGED_CLIS)
             t["proxy_clis"] = [c for c in MANAGED_CLIS if ADAPTERS[c].proxy]
             t["proxies"] = list(PROXIES)
+            t["ssh_hosts"] = mg.ssh_hosts(t["topic"])
             for m in t["members"]:
                 m.pop("prompt", None)
         return teams
@@ -783,7 +784,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     self._json(res, code)
                     return
                 if add:
-                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args", "proxy")
+                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args", "proxy", "host")
                               if k in req}
                     code, res = dash.bridge_call(add.group(1).lower(), "/add", fields, timeout=MOVE_WAIT_S + 60.0)
                     self._json(res, code)
