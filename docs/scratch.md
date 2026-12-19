@@ -187,12 +187,35 @@ build-output-only trees, use tier 1's dirfd/`O_NOFOLLOW`, one-device removal. Ea
 verified archives are appended to the same JSONL log. **No removal starts before every required
 bundle has passed its restore control.**
 
+## Lake cache plan (read-only)
+
+`msg scratch plan --cache DIR [--min-age 24h] [--limit 1000] [--out plan.json] --as NAME` writes a
+per-host, reviewable census of one Lake cache. It changes neither the cache nor the existing
+`cache_prune` callers, and there is **no cache apply command**: `msg scratch apply` accepts only the
+tier-1 and tier-2 plan kinds above. The existing pruner is described in [machines.md](machines.md#lake-cache-pruning).
+
+The planner opens every path component with `O_NOFOLLOW`, opens `artifacts/` relative to the cache
+directory, requires both to be on one device, and scans only that directory's direct entries. A
+regular file needs Lake's `16 lowercase hex digits plus optional extension` name, link count 1, and
+both mtime and ctime at least the minimum age old. Atime is never read as use: it says nothing
+reliable about disuse, and even mtime and ctime are only a conservative churn grace period. Nested
+entries, `outputs/` mappings, directories, symlinks, linked files, young files, and files beyond the
+plan limit are not candidates. Every one is listed in `excluded` with its reason; the limit selects
+oldest `max(mtime, ctime)` first rather than silently widening into an unlimited plan.
+
+Each planned record has its name, device, inode, link count, mtime, ctime, apparent bytes and
+`st_blocks * 512` allocated bytes. Totals distinguish all eligible entries from those selected by
+the limit, including zero-eligible runs. They are exact accounting totals for that scan, not a
+promise of physical reclamation (shared extents need separate attribution), not a live-build
+quiescence claim, and not an apply authorization. Repeating a dry run is idempotent.
+
 ## Cost
 
 The walk is one `lstat` per entry and one FIEMAP per inode with blocks, so it is linear in the
 entries of the trees walked. It reads no source contents; dependency records do read Git alternates,
 linked-worktree metadata, and local remote URLs in Git config. Dependency records are part of that
 same pass; planning and partial snapshot reuse add no walk.
+A cache plan adds one `lstat` per direct entry of its single `artifacts/` directory and walks no other files.
 A tier-2 plan or apply runs one `git ls-remote` per remote branch a remote-preserved checkout rests on,
 and none for a checkout whose tips are all a landed HEAD or ancestors of a remote default branch.
 Each apply adds one whole-root dependency walk for all of its candidates, linear in entries under

@@ -8,6 +8,7 @@ How dasteam runs across containers and hosts: where the state lives, how a secon
 - [Shared installs](#shared-installs)
 - [Remote workers](#remote-workers)
 - [Host trees](#host-trees)
+- [Git server and checkouts](#git-server-and-checkouts)
 - [Local mirrors of network directories](#local-mirrors-of-network-directories)
 - [Lake cache pruning](#lake-cache-pruning)
 - [Platform metrics](#platform-metrics)
@@ -79,6 +80,20 @@ A worker started with `--persistent-trees N`, else whose queue config sets `pers
 - When the job ends, its generation goes back to `ready` where an ordinary tree would be removed, across worker restarts alike. A refresh that failed evicts it; an interrupted one is redone by the next lease.
 - The pool is `DIR/.generations.json`, the trees are under `DIR/.generations/`. `queue workers` shows ready/all/limit and the measured size of the ready ones.
 
+## Git server and checkouts
+
+With `[queues.<q>] git_root` set, a job is a commit: submit turns the Git checkout holding the job's workspace into one commit on the queue's git server, and a worker started with `--git-url` runs the job there in a checkout of that commit instead of a host tree. The dispatcher's host still runs from the submitter's tree, and a job without builds still runs in the shared workspace on a remote host. A job without a commit is placed as in a queue without a git server: its shards are spread per shard, a job with builds in host trees.
+
+- **The git server** is one bare repository per project under `git_root` on the dispatcher's host. A project is named by the smallest root commit of its history, so every clone and worktree of one repository shares one object store and a submit sends only the objects the server lacks.
+- **Submit records the tree as it is**: tracked changes, untracked files and deletions, with the checkout's own ignore rules (ignored files such as build outputs are not inputs). The commit is made through a temporary index and a temporary object directory, with the checkout's objects as alternates, so the submitter's index, `HEAD`, branch and object store are never written. The temporary index is a copy of the submitter's that keeps its mtime, so git's stat cache spares hashing unchanged files and its check of racily clean entries still sees an edit that kept a file's size and time. The commit's parent is `HEAD`.
+- **Refs.** The commit is pushed to `refs/queue/incoming/<time>-<nonce>` before the job is inserted, so no job names a commit the server lacks, and moved to `refs/queue/<job>` once the store has assigned the id. Every hour the dispatcher deletes the refs of jobs no longer queued or running and incoming refs older than a day; git's garbage collection takes the objects.
+- **Size limits.** An untracked file larger than `submit_untracked_max_mib` (default 50) refuses the submit, naming the file, its size and the limit: add it to `.gitignore` or commit it. So do untracked, not ignored files that together total more than `submit_untracked_total_mib` (default 500), naming the total, the limit and the setting. The per-file limit is checked first; nothing is queued and no ref is made.
+- **No commit.** A workspace outside a Git checkout, a `HEAD` without a commit, unmerged index entries, a gitlink in the tree (a submodule or an embedded repository, whose content would not be in the commit) or a failure of git or the server leave the job without a commit; submit says why on stderr and the job is placed as in a queue without a git server (in host trees, spread per shard).
+- **Checkouts.** Under `--host-trees DIR/.checkouts/` the worker keeps per project a bare mirror fetched from `<git-url>/<project>.git` and a pool of worktrees of it (table `DIR/.checkouts.json`). The job's first shard on the host fetches the commit (only the objects the mirror lacks) and leases the ready checkout of the project with the fewest files differing from it (ties: the most recently used), else adds one; it is switched with `checkout --force` and cleaned with `clean -ffd`, which removes the last job's tracked and untracked writes and keeps ignored files, so `.lake` and `target` stay and the next build is incremental. Later shards of the job reuse it; the checkout root takes the place of the submitter's repository root in the shard's working directory, environment and command, and `QUEUE_SOURCE_TREE` is the commit's tree. Paths outside the repository (toolchains, artifacts, a paired aptos-core through `APTOS_CORE_ROOT`) are read and written where a host-tree run reaches them.
+- **Pool size.** As many checkouts of a project are leased as jobs of it run on the host at once. When a job ends its checkout goes back to ready; ready ones over `--checkout-limit` (else the queue's `checkout_limit`, default 4) go, least recently used first, and so does one whose preparation never finished.
+- **Failures.** A checkout that cannot be fetched or prepared exits 69, as an unusable host tree does: the job runs no more shards in a tree on that worker and its builds run home.
+- **What a checkout loses**: git keeps the executable bit and symbolic links, not other modes, owners, empty directories or extended attributes.
+
 ## Local mirrors of network directories
 
 A worker reading the workspace over NFS pays a round trip for every file open; a tool that opens thousands of build outputs through a search path pays it per process. Put `dasteam mirror` in front of such a tool in the project's script:
@@ -97,12 +112,23 @@ To deploy, set `DASTEAM_MIRROR_ROOT` in the environment of `queue worker` to a d
 
 ## Lake cache pruning
 
-Lake never prunes its artifact cache (`LAKE_CACHE_DIR`). The monitor prunes the caches `[monitor] lake_caches` names, and a worker each `--cache-dir`, every 10 minutes on a thread of its own, under a cap (`lake_cache_cap_gib` or `--cache-cap`, default 200 GiB):
+Lake itself has no selective eviction. The current `queue.cache_prune` implementation is unchanged
+by the read-only cache planner in [scratch.md](scratch.md#lake-cache-plan-read-only). Its callers
+are per host: the dispatcher host's monitor handles `[monitor] lake_caches`, and each worker handles
+its own `--cache-dir`, both every 10 minutes on their own threads. `dasteam tree gc --cache DIR`
+invokes the same pruner directly. Together these callers cover only the directories configured on
+each host; the monitor does not enumerate or prune a worker's cache.
 
-- One walk of `artifacts/` sums its size. While it is over the cap, entries with link count 1 (no tree uses them: builds restore artifacts by hard link) last used at least an hour ago go, least recently used first, each logged to `<logs>/lake-cache-prune.log` (a worker's: `lake-cache-prune-<name>.log`).
-- Linked entries are never removed. When the rest cannot meet the cap, one `lake_cache_over_cap` alert stays open until a run meets it.
-- `outputs/` mappings stay: one naming a removed artifact costs one rebuild.
-- `dasteam tree gc --cache DIR [--cap GIB]` prunes now.
+The current rule is cap-driven (`lake_cache_cap_gib` or `--cache-cap`, default 200 GiB), so it does
+nothing while the walked artifact size is within the cap. Over it, link-count-1 entries whose newest
+of **atime**, mtime and ctime is at least one hour old are removed, least recently used first.
+Linked entries and `outputs/` mappings stay; inability to meet the cap raises
+`lake_cache_over_cap`, and per-entry results go to `<logs>/lake-cache-prune.log` (a worker's:
+`lake-cache-prune-<name>.log`). This timestamp is called last use by the current implementation,
+but atime is not a reliable use record, and ctime can refresh when the last external hard link is
+removed.
+
+The read-only planner is a census (`msg scratch plan --cache DIR`): it does not invoke `cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration. An apply would need a cross-host build lease; none is planned, see #199.
 
 ## Platform metrics
 
