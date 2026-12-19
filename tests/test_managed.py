@@ -6,6 +6,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import re
 import threading
 import os
 import shutil
@@ -1125,6 +1126,92 @@ class TestBridge(unittest.TestCase):
         self.assertEqual(http_json(self.url, "GET", "/raw/Hermes?path=src/a.py", token=self.token)[0], 400)
         self.assertEqual(http_json(self.url, "GET", "/raw/Hermes?path=src/a.py")[0], 403)
 
+    def shell_ws(self, number: int) -> websocket.WebSocket:
+        return websocket.connect(self.url, f"/shells/{number}?cols=100&rows=30", headers={"Authorization": f"Bearer {self.token}"})
+
+    def wait_for(self, what: str, cond: Any, timeout: float = 15.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not cond():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.05)
+
+    def test_plain_shells_open_attach_list_and_close(self) -> None:
+        # tmux's own default for a new window: a login shell of `default-shell` (here /bin/sh, so the
+        # test does not depend on the user's shell and its start files).
+        self.h.tmux.run("set-option", "-g", "default-shell", "/bin/sh")
+        home = self.h.env["HOME"]
+        self.assertEqual(http_json(self.url, "POST", "/shells", {})[0], 403)  # the bridge token, as for a member
+        code, res = http_json(self.url, "POST", "/shells", {}, token=self.token)
+        self.assertEqual((code, res), (200, {"name": "shell-1", "number": 1, "cwd": home}), res)
+        code, res = http_json(self.url, "POST", "/shells", {}, token=self.token)
+        self.assertEqual((code, res["name"]), (200, "shell-2"), res)
+        self.assertIn("_shell-1", self.h.tmux.panes())
+
+        # Its terminal: a login shell ($0 starts with "-") in the server's $HOME, attached like a member's.
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, "/shells/1")
+        self.assertEqual(cm.exception.status, 403)
+        ws = self.shell_ws(1)
+        try:
+            ws.send_binary(b'echo "X$((6*7))Y:$0:$PWD"\r')
+            seen = read_until(ws, f":{home}".encode())
+            self.assertRegex(seen.decode("utf-8", "replace"), r"X42Y:-[a-z]*sh:" + re.escape(home))
+        finally:
+            ws.close()
+            ws.release()
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            self.shell_ws(9)
+        self.assertEqual(cm.exception.status, 404)
+
+        # Not a member: apart from the members in `list` and the published state; no registration.
+        self.bridge.publish()
+        team = self.mg.list(local=False)[0]
+        self.assertEqual([m["name"] for m in team["members"]], ["Hermes"])
+        self.assertEqual([(x["name"], x["number"], x["session"]["running"]) for x in team["shells"]],
+                         [("shell-1", 1, True), ("shell-2", 2, True)])
+        self.assertEqual([m["name"] for m in self.h.store.list_managed_members(topic="alpha")], ["Hermes"])
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.h.env, clear=True), redirect_stdout(out), \
+                mock.patch("dasteam.managed.cli.Managed", lambda store, config: self.mg):
+            run_cli(["--home", str(self.h.home), "managed", "list"])
+        self.assertIn("  plain shells, not members: shell-1, shell-2", out.getvalue())
+        self.assertNotIn("_shell", out.getvalue())
+
+        # Closing an idle shell ends it; the next one opened takes the lowest free number again.
+        code, res = http_json(self.url, "POST", "/shells/1/close", {"force": False}, token=self.token)
+        self.assertEqual((code, res), (200, {"name": "shell-1", "closed": True, "running": []}), res)
+        self.assertNotIn("_shell-1", self.h.tmux.panes())
+        self.assertEqual(http_json(self.url, "POST", "/shells/1/close", {}, token=self.token)[0], 404)
+        self.assertEqual(http_json(self.url, "POST", "/shells/2/close", {"force": "yes"}, token=self.token)[0], 400)
+        self.assertEqual(http_json(self.url, "POST", "/shells/2/close", {})[0], 403)
+        self.assertEqual(http_json(self.url, "POST", "/shells", {}, token=self.token)[1]["name"], "shell-1")
+
+        # A busy shell (a program runs in it) stays, naming it, unless forced.
+        self.h.tmux.run("send-keys", "-t", "=_shell-2:", "sleep 300", "Enter")
+        pid = self.h.tmux.panes()["_shell-2"].pid
+        self.wait_for("sleep did not start", lambda: process.children(pid))
+        code, res = http_json(self.url, "POST", "/shells/2/close", {"force": False}, token=self.token)
+        self.assertEqual((code, res), (200, {"name": "shell-2", "closed": False, "running": ["sleep"]}), res)
+        self.assertIn("_shell-2", self.h.tmux.panes())
+        code, res = http_json(self.url, "POST", "/shells/2/close", {"force": True}, token=self.token)
+        self.assertEqual((code, res["closed"]), (200, True), res)
+        self.assertNotIn("_shell-2", self.h.tmux.panes())
+
+        # A shell that exits takes its session with it (no dead pane is left, unlike a member's).
+        self.h.tmux.run("send-keys", "-t", "=_shell-1:", "exit", "Enter")
+        self.wait_for("the exited shell's session stayed", lambda: "_shell-1" not in self.h.tmux.panes())
+
+        # `restore` treats only members; `destroy` names an open shell as it is shown.
+        http_json(self.url, "POST", "/shells", {}, token=self.token)
+        res = self.mg.restore()
+        self.assertEqual([m["name"] for m in res["members"]], ["Hermes"])
+        self.assertIn("_shell-1", self.h.tmux.panes())
+        with self.assertRaisesRegex(UsageError, r"2 session\(s\) still run: Hermes, shell-1"):
+            self.mg.destroy()
+        self.h.tmux.kill_server()  # the server is gone: restore recreates the members' sessions only
+        self.mg.restore()
+        self.assertEqual(sorted(self.h.tmux.panes()), ["Hermes"])
+
     def test_attach_relays_bytes_and_resizes_and_detaches_only(self) -> None:
         with self.assertRaises(websocket.WebSocketError) as cm:
             websocket.connect(self.url, "/attach/Hermes")
@@ -1380,6 +1467,68 @@ class TestDashboardRelay(unittest.TestCase):
                 self.assertEqual((r.getheader("Content-Type"), body), ("image/png", b"\x89PNG\r\n"))
                 self.assertIn("sandbox", r.getheader("Content-Security-Policy"))
             c.close()
+
+    def test_plain_shells_through_the_guarded_routes(self) -> None:
+        self.h.tmux.run("set-option", "-g", "default-shell", "/bin/sh")
+        host, port = self.url.removeprefix("http://").split(":")
+
+        def post(path: str, body: Any, token: str | None, origin: dict[str, str] | None = None) -> tuple[int, Any]:
+            c = http.client.HTTPConnection(host, int(port), timeout=30)
+            try:
+                hdrs = {"Content-Type": "application/json", **(self.origin if origin is None else origin)}
+                if token:
+                    hdrs["X-Dasteam-Token"] = token
+                c.request("POST", path, body=json.dumps(body).encode(), headers=hdrs)
+                r = c.getresponse()
+                return r.status, json.loads(r.read())
+            finally:
+                c.close()
+
+        # Opening: the page's token and origin, as for a member's control.
+        self.assertEqual(post("/term/alpha/shells", {}, None)[0], 403)
+        self.assertEqual(post("/term/alpha/shells", {}, "stale")[0], 403)
+        self.assertEqual(post("/term/alpha/shells", {}, self.dash.token, {"Origin": "http://evil.example"})[0], 403)
+        self.assertNotIn("_shell-1", self.h.tmux.panes())
+        code, res = post("/term/alpha/shells", {}, self.dash.token)
+        self.assertEqual((code, res.get("name")), (200, "shell-1"), res)
+        self.assertEqual(post("/term/beta/shells", {}, self.dash.token)[0], 404)
+        self.bridge.publish()
+        team = self.dash.managed_teams()[0]
+        self.assertEqual(([m["name"] for m in team["members"]], [x["name"] for x in team["shells"]]), (["Hermes"], ["shell-1"]))
+
+        # Its terminal: refused without the Origin or the token, as a member's.
+        path = f"/term/alpha/shells/1?token={self.dash.token}&cols=90&rows=20"
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, path)
+        self.assertEqual(cm.exception.status, 403)
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, "/term/alpha/shells/1?token=stale", headers=self.origin)
+        self.assertEqual(cm.exception.status, 403)
+        with self.assertRaises(websocket.WebSocketError) as cm:
+            websocket.connect(self.url, f"/term/alpha/shells/7?token={self.dash.token}", headers=self.origin)
+        self.assertEqual(cm.exception.status, 404)
+        ws = websocket.connect(self.url, path, headers=self.origin)
+        try:
+            ws.send_binary(b'echo "X$((6*7))Y"\r')
+            read_until(ws, b"X42Y")
+        finally:
+            ws.close()
+            ws.release()
+
+        # Closing: guarded alike; a busy shell is named, then ended when forced.
+        self.h.tmux.run("send-keys", "-t", "=_shell-1:", "sleep 300", "Enter")
+        pid = self.h.tmux.panes()["_shell-1"].pid
+        deadline = time.monotonic() + 15
+        while not process.children(pid):
+            self.assertLess(time.monotonic(), deadline, "sleep did not start")
+            time.sleep(0.05)
+        self.assertEqual(post("/term/alpha/shells/1/close", {"force": True}, None)[0], 403)
+        code, res = post("/term/alpha/shells/1/close", {"force": False}, self.dash.token)
+        self.assertEqual((code, res.get("closed"), res.get("running")), (200, False, ["sleep"]), res)
+        self.assertEqual(post("/term/alpha/shells/1/close", {"force": 1}, self.dash.token)[0], 400)
+        code, res = post("/term/alpha/shells/1/close", {"force": True}, self.dash.token)
+        self.assertEqual((code, res.get("closed")), (200, True), res)
+        self.assertNotIn("_shell-1", self.h.tmux.panes())
 
 
 class TestOlderDaemon(unittest.TestCase):

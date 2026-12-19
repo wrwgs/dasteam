@@ -54,6 +54,10 @@ STATIC = {"xterm.js": "text/javascript; charset=utf-8", "xterm.css": "text/css; 
           "markdown-it.js": "text/javascript; charset=utf-8", "purify.js": "text/javascript; charset=utf-8",
           "highlight.js": "text/javascript; charset=utf-8"}
 TERM_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/([A-Za-z0-9][A-Za-z0-9_-]*)")
+# A team's plain shells (docs/managed.md): `/term/<topic>/shells` opens one, `.../shells/<N>` is its
+# terminal and `.../shells/<N>/close` ends it; relayed to the bridge's `/shells` routes.
+SHELLS_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/shells")
+SHELL_RE = re.compile(SHELLS_RE.pattern + r"/([1-9][0-9]{0,5})")
 SECTIONS = ("queue", "prs", "alerts", "tasks", "team", "messages")
 AREAS = ("top", "left", "right")
 PALETTE_NAMES = ("default", "solarized", "nord", "contrast")
@@ -444,9 +448,9 @@ class Dashboard:
 
     def managed_teams(self) -> list[dict[str, Any]]:
         """The managed teams for the Terminals section: per member its session as its host
-        published it (none: the host is offline), the team's first-prompt template and the
-        built-in one used when it has none, and for the Add member popup the CLIs a member runs,
-        those that take a gateway, the gateways, and the SSH hosts as configured now."""
+        published it (none: the host is offline), its plain shells (`shells`), the team's first-prompt
+        template and the built-in one used when it has none, and for the Add member popup the CLIs a
+        member runs, those that take a gateway, the gateways, and the SSH hosts as configured now."""
         mg = Managed(self.store, self.config)
         try:
             teams = mg.list(local=False)
@@ -630,8 +634,9 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 return not required
             return self._name_ok(re.sub(r"^[a-z]+://", "", origin).split("/", 1)[0])
 
-        def _terminal(self, topic: str, name: str, query: str) -> None:
-            """Relay a card's terminal to the bridge of the team's host (`/attach/<NAME>`)."""
+        def _terminal(self, topic: str, target: str, query: str) -> None:
+            """Relay a card's terminal to the bridge of the team's host: `target` is the bridge's
+            route, a member's `/attach/<NAME>` or a plain shell's `/shells/<N>`."""
             params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
             if not self._origin_ok(required=True):
                 self._json({"error": "forbidden origin"}, 403)
@@ -645,7 +650,7 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                 cols, rows = 80, 24
             try:
                 url, token = dash.bridge(topic)
-                upstream = websocket.connect(url, f"/attach/{name}?cols={cols}&rows={rows}",
+                upstream = websocket.connect(url, f"{target}?cols={cols}&rows={rows}",
                                              headers={"Authorization": f"Bearer {token}"})
             except (NotFound, Conflict) as e:
                 self._json({"error": str(e)}, 404 if isinstance(e, NotFound) else 409)
@@ -721,7 +726,10 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     return
                 elif (m := TERM_RE.fullmatch(path)) and websocket.is_upgrade(self.headers):
                     self.close_connection = True
-                    self._terminal(m.group(1).lower(), m.group(2), query)
+                    self._terminal(m.group(1).lower(), f"/attach/{m.group(2)}", query)
+                elif (m := SHELL_RE.fullmatch(path)) and websocket.is_upgrade(self.headers):
+                    self.close_connection = True
+                    self._terminal(m.group(1).lower(), f"/shells/{m.group(2)}", query)
                 elif path.startswith("/static/") and path[len("/static/"):] in STATIC:
                     name = path[len("/static/"):]
                     self._send(200, static(name), STATIC[name])
@@ -769,8 +777,10 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             path = self.path.split("?", 1)[0]
             control = re.fullmatch(TERM_RE.pattern + "/control", path)
             add = re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/add", path)
+            shell_open = SHELLS_RE.fullmatch(path)
+            shell_close = re.fullmatch(SHELL_RE.pattern + "/close", path)
             if path not in ("/api/send", "/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
-                            "/api/jobs/cancel") and not control and not add:
+                            "/api/jobs/cancel") and not control and not add and not shell_open and not shell_close:
                 self._json({"error": "not found"}, 404)
                 return
             try:
@@ -792,6 +802,18 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args", "proxy", "host")
                               if k in req}
                     code, res = dash.bridge_call(add.group(1).lower(), "/add", fields, timeout=MOVE_WAIT_S + 60.0)
+                    self._json(res, code)
+                    return
+                if shell_open:
+                    code, res = dash.bridge_call(shell_open.group(1).lower(), "/shells", {}, timeout=60.0)
+                    self._json(res, code)
+                    return
+                if shell_close:
+                    force = req.get("force", False)
+                    if not isinstance(force, bool):
+                        raise UsageError("force is true or false")
+                    code, res = dash.bridge_call(shell_close.group(1).lower(), f"/shells/{shell_close.group(2)}/close",
+                                                 {"force": force}, timeout=60.0)
                     self._json(res, code)
                     return
                 if path == "/api/alerts/resolve":
