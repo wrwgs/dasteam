@@ -448,6 +448,21 @@ The event that consumes an attempt's receipt (`end`; `kill`, `preempt` and `tree
 
 A receipt the worker made itself (a shard killed at its memory cap, a start that failed) has only the phase keys it reached. The `times` of an attempt come from different hosts' clocks: compare only differences taken on one host, or state the skew. Cost: one object of at most ten numbers, at most about 450 bytes, per consuming event.
 
+### `worker`: the coordinator's worker and `dasteam_ctrl`
+
+A queue may opt into a worker outside `queue worker` by setting `[queues.<q>.worker]`:
+
+```toml
+[queues.default.worker]
+checkouts = "/var/lib/dasteam/checkouts"
+```
+
+The table's presence, not an `enabled` key, marks this host a build server for that queue. With no table, `up` starts no worker and `up worker` explicitly says so. `down worker`, `status worker` and `restart worker` preserve lock ownership and manual stop behavior. The actual singleton is `<home>/worker-<q>-<name>.lock`, already acquired by `queue worker`; the controller uses that path, and a second copy cannot start.
+
+Every table row names only worker-local values: `checkouts` (the directory of its Git mirrors and checkouts), `name` (defaults to hostname), `mirror_root`, `cache_dirs`, `cache_cap` and `checkout_limit`. Any other key is rejected. The worker reads it directly; command-line `--checkouts`, `--name`, `--mirror-root`, `--cache-dir`, `--cache-cap` and `--checkout-limit` each override that one value (`--cache-dir` replaces the table's list). More than one `cache_dirs` entry is allowed; the worker prunes a cache only for a listed directory. The queue's target CPU/memory/group limits remain in `[queues.<q>]` rather than duplicated here; `[machine] env`, `[machine] exclusive` and `[local] host_cgroups` stay in their own keys. `[machine] remote` names the git server and must be set independently.
+
+This supports a hand `queue worker`, a service script and `dasteam_ctrl` on the same configuration. It does not introduce a bootstrap executor or special coordinator execution path: the coordinator still schedules without running shards, and a missing worker remains a worker whose heartbeat is absent. The worker's own heartbeat, `worker:<name>:state`, receipt acknowledgement and `MachineServices` continue to own those responsibilities. The controller does not supervise shards or start a service for them. See [machines.md](machines.md#remote-workers) for the single lock and lifecycle.
+
 ## Queue settings
 
 `config.toml`, per queue (`[queues.<name>]`; the defaults apply to `default` when there is no table):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import socket
@@ -60,6 +61,17 @@ REMOVED_QUEUE_KEYS = {
     "tree_max_files": "removed: a worker runs every shard in a checkout of its job's commit, not a host tree",
     "persistent_tree_limit": "removed: a worker's checkouts are kept from job to job (checkout_limit)",
 }
+
+
+@dataclass
+class WorkerSettings:
+    present: bool = False
+    checkouts: str | None = None
+    name: str | None = None
+    mirror_root: str | None = None
+    cache_dirs: list[str] = field(default_factory=list)
+    cache_cap: float | None = None
+    checkout_limit: int | None = None
 
 
 @dataclass
@@ -198,6 +210,8 @@ class QueueConfig:
     # dispatcher says so once at its start. Like any key the parser does not know, they change
     # nothing.
     ignored: dict[str, str] = field(default_factory=dict)
+    # `[queues.<q>.worker]`: only the worker-local data, never a copy of the queue's limits.
+    worker: WorkerSettings = field(default_factory=WorkerSettings)
 
     def workload_enabled(self, profile: str | None) -> bool:
         """Whether this profile can use its admitted workload identity."""
@@ -505,6 +519,35 @@ def _bool(queue: str, key: str, value: Any) -> bool:
     return value
 
 
+def _worker_cfg(name: str, raw: Any) -> WorkerSettings:
+    """Only worker-local settings: the queue's scheduling limits remain in [queues.<q>]."""
+    if raw is None:
+        return WorkerSettings()
+    if not isinstance(raw, dict):
+        raise ValueError(f"worker must be a table [queues.{name}.worker]")
+    allowed = {"checkouts", "name", "mirror_root", "cache_dirs", "cache_cap", "checkout_limit"}
+    unknown = sorted(set(raw) - allowed)
+    if unknown:
+        raise ValueError(f"queues.{name}.worker: unsupported key {unknown[0]!r}; use only {sorted(allowed)}")
+    strings = {}
+    for key in ("checkouts", "name", "mirror_root"):
+        value = raw.get(key)
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"queues.{name}.worker.{key} must be a non-empty string")
+        strings[key] = os.path.expanduser(value) if value is not None else None
+    dirs = raw.get("cache_dirs", [])
+    if not isinstance(dirs, list) or not all(isinstance(d, str) and d.strip() for d in dirs):
+        raise ValueError(f"queues.{name}.worker.cache_dirs must be a list of strings")
+    cap = raw.get("cache_cap")
+    if cap is not None and ((type(cap) not in (int, float)) or not math.isfinite(cap) or cap < 0):
+        raise ValueError(f"queues.{name}.worker.cache_cap must be a nonnegative finite number")
+    limit = raw.get("checkout_limit")
+    if limit is not None and ((type(limit) is not int) or limit < 0):
+        raise ValueError(f"queues.{name}.worker.checkout_limit must be a nonnegative integer")
+    return WorkerSettings(present=True, **strings, cache_dirs=[os.path.expanduser(d) for d in dirs],
+                          cache_cap=cap, checkout_limit=limit)
+
+
 def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
     qc = QueueConfig(name=name)
     for k in (
@@ -630,6 +673,7 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         for sname, sspec in raw["services"].items():
             if isinstance(sspec, dict) and sspec.get("cmd"):
                 qc.managed_services[str(sname)] = dict(sspec)
+    qc.worker = _worker_cfg(name, raw.get("worker"))
     return qc
 
 

@@ -1084,9 +1084,9 @@ def build_parser() -> StrictQueueParser:
                           "the git server of this machine's [machine] remote")
     pwk.add_argument("--mirror-root", dest="mirror_root", metavar="DIR",
                      help="the mirror store of `dasteam mirror`, which the worker collects (default: $DASTEAM_MIRROR_ROOT)")
-    pwk.add_argument("--cache-dir", dest="cache_dirs", action="append", default=[], metavar="DIR",
+    pwk.add_argument("--cache-dir", dest="cache_dirs", action="append", metavar="DIR",
                      help="a Lake cache of this host, pruned every 10 minutes under --cache-cap (repeatable)")
-    pwk.add_argument("--cache-cap", dest="cache_cap", type=float, default=cache_prune.DEFAULT_CAP_GIB, metavar="GIB",
+    pwk.add_argument("--cache-cap", dest="cache_cap", type=float, default=None, metavar="GIB",
                      help="size cap of each --cache-dir's artifacts in GiB (default: %(default)s)")
     pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
                      help="ready checkouts kept from one job to the next "
