@@ -3,7 +3,8 @@
 Connects to the authoritative dispatcher's store (typically over `DASTEAM_URL` HTTP/SSE
 against `dasteam daemon`), publishes local host + cgroup capacity & running-unit telemetry
 to `worker:<name>:state`, and executes declarative `run` / `kill` / `ack_receipts` /
-`ack_limits` instructions from `worker:<name>:cmd`.
+`ack_limits` / `ack_services` instructions from `worker:<name>:cmd`. It starts and keeps the
+shared services of its machine's config (`services.py`).
 
 The dispatcher remains the single scheduler and SQLite writer; workers never mutate
 job/shard tables directly.
@@ -29,14 +30,16 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sample
+from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sample, process_table
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import cache_prune, checkouts, mirror
+from . import cache_prune, checkouts, mirror, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
-from .scheduler import MEMORY_KILL_EXIT, memory_short, reclaim_admission_backpressure, reclaim_thrashing
+from .services import MachineServices
+from .scheduler import (MEMORY_KILL_EXIT, host_capacity, memory_short, reclaim_admission_backpressure,
+                        reclaim_thrashing)
 
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
@@ -139,6 +142,10 @@ class QueueWorker:
             mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
             cpu_limit_cores=self.qcfg.cpu_limit_cores,
         )
+        # The shared services of this machine's config (`services.py`): this worker starts and
+        # keeps them, and no shard owns them.
+        self.services = MachineServices(self.qcfg)
+        self.containment.shared_services = self.services.process_names()
         self.work_home = (work_home or config.home).expanduser()
         self.attempts_dir = self.work_home / "worker-attempts" / queue_name / self.name
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
@@ -366,7 +373,16 @@ class QueueWorker:
         )
         tree: dict[str, Any] | None = None
         src = spec.get("source") if isinstance(spec.get("source"), dict) else None
-        if spec.get("tree") != "host" or src is None:
+        apply = spec.get("apply") if isinstance(spec.get("apply"), dict) else None
+        if apply is not None:
+            # An apply row of a job submitted on this machine: it runs in the submitter's workspace,
+            # with the result fetched from this machine's git server (`results`).
+            if not self.config.machine.remote:
+                apply = None
+            else:
+                spec = {**spec, "apply": {**apply, "bare": None,
+                                          "url": source.project_url(self.config.machine.remote, str(apply["project"]))}}
+        if apply is None and (spec.get("tree") != "host" or src is None):
             self._receipts[token] = {
                 "token": token, "exit_code": 127, "timed_out": False, "unit_oom": False, "oom_killed": False,
                 "wall_s": 0.01, "peak_gib": 0.0, "cpu_s": 0.0, "ended_at": now,
@@ -375,11 +391,12 @@ class QueueWorker:
             }
             self._done_tokens.add(token)
             return
-        # The runner leases and prepares the job's checkout (`checkouts`), which needs the commit
-        # fetched first, and maps the checkout root into the run there.
-        tree = {"checkout": True, "checkouts": str(self.checkouts_dir), "url": self.checkouts.url,
-                "limit": self.checkouts.limit, "source": src, "job": job_id,
-                "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None}
+        if apply is None:
+            # The runner leases and prepares the job's checkout (`checkouts`), which needs the
+            # commit fetched first, and maps the checkout root into the run there.
+            tree = {"checkout": True, "checkouts": str(self.checkouts_dir), "url": self.checkouts.url,
+                    "limit": self.checkouts.limit, "source": src, "job": job_id,
+                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None}
         if shared_io and spec.get("log_path") and spec.get("out_dir"):
             log_p = Path(str(spec["log_path"]))
             out_dir = Path(str(spec["out_dir"]))
@@ -427,6 +444,7 @@ class QueueWorker:
             # A shard of a job with a commit in a checkout: the results it brings in and returns (`results`).
             **({"writes_back": spec["writes_back"]} if tree is not None and tree.get("checkout")
                and isinstance(spec.get("writes_back"), dict) else {}),
+            **({"apply": spec["apply"]} if apply is not None else {}),
             "reap_grace_s": float(spec.get("reap_grace_s", self.qcfg.reap_grace_s)),
             "cap_gib": cap_gib,
             "shared_io": shared_io,
@@ -639,6 +657,8 @@ class QueueWorker:
             self._done_tokens.add(tok)
         for rid in cmd.get("ack_limits") or []:
             self._limits_restored.pop(str(rid), None)
+        for rid in cmd.get("ack_services") or []:
+            self.services.restarted.pop(str(rid), None)
         probes = cmd.get("capabilities")
         probes = {str(k): str(v) for k, v in probes.items()} if isinstance(probes, dict) else None
         if probes:
@@ -861,22 +881,15 @@ class QueueWorker:
         queue_busy = self._queue_cpu.busy_cores()
         queue_busy_cores = queue_ema_cores if queue_busy is None else queue_busy
         outside_busy = max(0.0, total_busy_cores - queue_busy_cores - protected_busy)
-        cpu_budget = max(1.0, self.qcfg.target_cpu * metrics.cores_effective - outside_busy)
-        if self.qcfg.cpu_limit_cores is not None and self.qcfg.cpu_limit_cores > 0:
-            cpu_budget = min(cpu_budget, float(self.qcfg.cpu_limit_cores))
-
         headroom = float(metrics.mem_headroom_gib or 0.0)
         queue_mem_room = self.containment.queue_mem_room_gib()
         queue_working_set = self.containment.queue_working_set_gib()
         queue_priv = self.containment.queue_mem_priv_gib()
         if queue_priv is None:
             queue_priv = sum(float(u["mem_gib"]) for u in units_pub.values())
-        host_avail = headroom - self.qcfg.mem_reserve_gib
-        avail_room = (
-            min(host_avail, queue_mem_room - self.qcfg.mem_cgroup_reserve_gib)
-            if queue_mem_room is not None
-            else host_avail
-        )
+        cpu_budget, avail_room = host_capacity(self.qcfg, cores_effective=metrics.cores_effective,
+                                               outside_busy_cores=outside_busy, mem_headroom_gib=headroom,
+                                               queue_mem_room_gib=queue_mem_room)
 
         mem_psi = self.containment.queue_mem_pressure()
         cg_kill_floor = min(self.qcfg.mem_kill_gib, 2.0, self.qcfg.mem_cgroup_reserve_gib * 0.5)
@@ -938,6 +951,11 @@ class QueueWorker:
             active_cmd_tokens = set(run_map.keys()) if isinstance(run_map, dict) else set()
             self._done_tokens = self._done_tokens & (active_cmd_tokens | kill_tokens | set(self._receipts.keys()))
 
+        # 5. This machine's services: started again when gone, measured outside the shards.
+        shard_pgids = {int(e["pgid"]) for e in self._units.values() if e.get("pgid")}
+        table = process_table() if self.services.names else []
+        self.services.ensure(table, shard_pgids, now)
+
         state: dict[str, Any] = {
             "mapped_v1_by_tree": _mapped_by_tree(units_pub),
             "name": self.name,
@@ -949,6 +967,8 @@ class QueueWorker:
             "containment": self.containment.name,
             "cores_effective": round(metrics.cores_effective, 2),
             "cpu_budget": round(cpu_budget, 2),
+            "exclusive": self.config.machine.exclusive,  # it takes exclusive shards (`[machine]`)
+            "machine": self.config.queue_local_name,  # the jobs submitted here are applied here
             "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
             "queue_busy_cores": round(queue_busy_cores, 2),
@@ -970,6 +990,8 @@ class QueueWorker:
             "units": units_pub,
             "receipts": dict(self._receipts),
             "limits_restored": dict(self._limits_restored),
+            "services_mem_gib": self.services.mem_gib(table, shard_pgids),
+            "services_restarted": dict(self.services.restarted),
         }
         if (isinstance(self.store, RemoteStore) and self._events_ready.is_set() and self.config.url
                 and self.config.url.startswith(("http://", "https://"))):
@@ -1119,6 +1141,7 @@ class QueueWorker:
 
     def serve(self, *, interval_s: float = 2.0, once: bool = False) -> int:
         self._acquire_lock()
+        self.services.start_all()
         print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
         self._rehydrate_existing()
         if not once:

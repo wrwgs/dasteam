@@ -28,6 +28,7 @@ from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
 
+from cluster import Cluster
 from test_git_source import _Case, _git, _repo, _transfer_counts, coordinator, over_ssh
 
 
@@ -435,36 +436,30 @@ class _CheckoutJobCase(_Case):
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
                                                  cpu_limit_cores=1.0, git_root=str(self.git_root))
         self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        self.c = Cluster(self.store, self.cfg, self.tmp, lock=False, coordinator=False)
         self.trees = self.tmp / "trees"
         self.worker: QueueWorker | None = None
 
+    @property
+    def disp(self) -> Dispatcher:
+        return self.c.disp
+
     def make_worker(self, remote: str | None) -> QueueWorker:
         """Worker m2, on a machine whose config names the git server `remote` (None: none)."""
-        self.worker = QueueWorker(
-            self.store, dataclasses.replace(self.cfg, machine=MachineConfig(remote=remote)), name="m2",
-            queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
-            work_home=self.tmp / "home2", checkouts_dir=self.trees, mirror_root=str(self.tmp / "mirror"),
-        )
+        self.worker = self.c.add_worker(
+            "m2", cfg=dataclasses.replace(self.cfg, machine=MachineConfig(remote=remote)),
+            work_home=self.tmp / "home2", checkouts_dir=self.trees, mirror_root=str(self.tmp / "mirror"))
+        self.c.load["m2"] = _metrics()
         return self.worker
 
     def run_one(self, job_id: str) -> dict:
         """Register the worker, then submit and run one job."""
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
-            self.disp.tick()
-            self.worker.tick()  # registered: the dispatcher's next command names its git URL
-            self.submit(job_id)
-            return self.run_job(job_id)
+        self.c.tick()  # registered: the dispatcher's next command names its git URL
+        self.submit(job_id)
+        return self.run_job(job_id)
 
     def tearDown(self) -> None:
-        if self.worker is not None and self.worker._trash_thread is not None:
-            self.worker._trash_thread.join(30.0)
-        if self.worker is not None:
-            self.worker._release_lock()
-        if self.disp._source_sweep_thread is not None:
-            self.disp._source_sweep_thread.join(60.0)
-        self.disp._release_lock()
+        self.c.close()
         self.store.close()
         super().tearDown()
 
@@ -493,12 +488,10 @@ class _CheckoutJobCase(_Case):
     def run_job(self, job_id: str) -> dict:
         deadline = time.time() + 30.0
         while time.time() < deadline:
-            self.disp.tick()
-            self.worker.tick()
+            self.c.tick()
             job = self.store.get_job(job_id)
             if job["state"] in ("done", "failed", "cancelled"):
-                self.disp.tick()
-                self.worker.tick()  # the job ended: the worker releases its checkout
+                self.c.tick()  # the job ended: the worker releases its checkout
                 return job
             time.sleep(0.05)
         self.fail(f"timed out: {json.dumps(self.store.get_job(job_id)['shards'])}")
@@ -641,8 +634,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
 
     def test_the_job_runs_in_a_checkout_of_its_commit_and_the_next_one_reuses_it(self) -> None:
         (self.ws / "src.txt").write_text("v2")  # uncommitted: in the job's commit
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             snap = self.submit("j-co")
             (self.ws / "src.txt").write_text("v3")  # after submit: not seen
@@ -677,8 +669,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
         return next(ln for ln in log.splitlines() if ln.startswith("aptos "))
 
     def test_aptos_core_outside_the_repository_is_read_where_it_is(self) -> None:
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit("j-co")
             in_checkout = self.run_job("j-co")
@@ -686,17 +677,24 @@ class TestEndToEndCheckout(_CheckoutJobCase):
         self.assertIn(f"{self.trees}/.checkouts/", log)
         self.assertEqual(self.aptos_line(in_checkout), f"aptos {self.aptos / 'Cargo.toml'} aptos v7")
 
-    def test_a_checkout_that_cannot_be_had_moves_the_job_home(self) -> None:
+    def test_a_checkout_that_cannot_be_had_marks_the_host_unusable_for_the_job(self) -> None:
         self.worker.checkouts = checkouts.CheckoutPool(self.trees, str(self.tmp / "nowhere"), limit=2)
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+        with mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit("j-co")
-            job = self.run_job("j-co")
-        self.assertEqual((job["state"], job["tree_unusable"]), ("done", ["m2"]))
-        self.assertEqual({s["tree"] for s in job["shards"]}, {"home"})
+            deadline = time.time() + 30.0
+            while not self.store.get_job("j-co")["tree_unusable"]:
+                self.assertLess(time.time(), deadline, json.dumps(self.store.get_job("j-co")["shards"]))
+                self.c.tick()
+                time.sleep(0.05)
+            self.c.tick()
+        job = self.store.get_job("j-co")
+        self.assertEqual(job["tree_unusable"], ["m2"])
+        # No other host to run it: B waits, and m2 is not asked again.
+        self.assertEqual(next(sh for sh in job["shards"] if sh["shard_id"] == "B")["state"], "ready")
         prep = [e for e in map(json.loads, self.disp.events.path.read_text().splitlines())
                 if e.get("ev") == "tree_preparation" and e.get("ok") is False]
+        self.assertEqual(len(prep), 1)
         self.assertIn("git fetch: fatal:", prep[0]["reason"])
 
 
@@ -763,6 +761,12 @@ class TestMachineConfig(unittest.TestCase):
     def test_a_remote_that_is_not_a_string_is_refused(self) -> None:
         with self.assertRaisesRegex(ValueError, "machine.remote must be a git URL or a directory"):
             self.load("[machine]\nremote = false\n")
+
+    def test_a_machine_takes_exclusive_shards_only_when_its_config_says_so(self) -> None:
+        self.assertFalse(self.load("").machine.exclusive)
+        self.assertTrue(self.load("[machine]\nexclusive = true\n").machine.exclusive)
+        with self.assertRaisesRegex(ValueError, "machine.exclusive must be true or false"):
+            self.load('[machine]\nexclusive = "yes"\n')
 
     def test_the_per_worker_table_of_the_queue_is_no_longer_read(self) -> None:
         qc = self.load('[queues.default.workers.m2]\ngit_url = "ssh://h/srv/git"\n').queue_config("default")

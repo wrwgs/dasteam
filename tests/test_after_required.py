@@ -22,6 +22,7 @@ from dasteam.queue.graph import QueueGraph
 from dasteam.queue.manifest import validate_manifest
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import EX_USAGE, UsageError
+from cluster import git_server_toml, git_workspace
 
 QUEUE = "default"
 BUILD = {"id": "b", "kind": "build", "cmd": ["true"], "outputs": ["out"]}
@@ -32,9 +33,10 @@ class _Case(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(os.path.realpath(self.tmp.name))
-        self.ws = self.root / "ws"
-        self.ws.mkdir()
+        self.ws = git_workspace(self.root / "ws")
         self.home = self.root / "home"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(git_server_toml(self.root / "git"))
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.cfg.queues[QUEUE] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8)
         self.store = LocalStore(self.cfg)

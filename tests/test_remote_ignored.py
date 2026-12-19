@@ -14,7 +14,6 @@ from unittest import mock
 
 from dasteam.config import DasteamConfig, QueueConfig, load_config
 from dasteam.daemon.server import start_daemon
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
@@ -44,7 +43,9 @@ class _Base(unittest.TestCase):
         git_root = self.root / "git"
         self.home.mkdir()
         (self.home / "config.toml").write_text(
-            f"[machine]\nremote = \"{git_root}\"\n[queues.default]\ngit_root = \"{git_root}\"\n")
+            f"[machine]\nremote = \"{git_root}\"\n[queues.default]\ngit_root = \"{git_root}\"\n"
+            # A queue.toml's nodes go to the queue of its project, named as its directory.
+            f"[queues.ws]\ngit_root = \"{git_root}\"\n")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8,
                                                  git_root=str(git_root))
@@ -85,14 +86,13 @@ class TestPlacement(_Base):
     def started_on_worker(self, script: dict) -> list[str]:
         """The shards a fake remote worker is given over three real dispatcher ticks, while the
         dispatcher's own host can start nothing."""
-        disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
+        disp = Dispatcher(self.store, self.cfg, queue_name="default")
         worker = FakeTreeWorker(self.store, "mac2", script)
         try:
-            with mock.patch.object(disp.sampler, "sample", return_value=SWAPPING):
-                for _ in range(3):
-                    worker.tick()
-                    disp.tick()
+            for _ in range(3):
                 worker.tick()
+                disp.tick()
+            worker.tick()
         finally:
             disp._release_lock()
         return worker.started

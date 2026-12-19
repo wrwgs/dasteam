@@ -1,16 +1,15 @@
 """The queue's event log: one JSON object per line in `<logs>/queue-<name>.jsonl`, to learn from
 how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 
-- `tick`: every dispatcher tick: CPU (budget, used by the queue, busy in total, beside the queue,
-  of that protected by the kernel), memory (available, headroom, queue private usage, room under
-  the queue's limit, statistical room clamped/unclamped, typical + quadrature tail commitment,
-  cgroup PSI and host/cgroup memory breakdown; `mem_model`, here and per worker: what admission
-  assumed of that machine's running shards, see `scheduler.mem_model_summary`), swap-out, running and waiting shards with wait
-  reasons, and any aged hold with its shadow time; `delivered`: the work delivered over the
-  trailing window (`window_s`, `rated_s` standard shard-seconds, `unrated_s` wall seconds of
-  commands without standards, and both by worker in `by_worker`, `local` for this host; see
-  `delivered.py`); `nfs`, top-level for this host and per worker: NFS client activity since the
-  last sample by mount point (`platform.metrics.nfs_interval_summary`), absent without NFS ops.
+- `tick`: every dispatcher tick: per worker (`workers`) its CPU, memory and swap and its
+  machine's services' memory (`services_mem_gib`, by name) as its heartbeat reports them and
+  `mem_model` (what admission assumed of that machine's running shards, see
+  `scheduler.mem_model_summary`), running and waiting shards with wait reasons, and any aged hold
+  with its shadow time; `delivered`: the work delivered over the trailing window (`window_s`,
+  `rated_s` standard shard-seconds, `unrated_s` wall seconds of commands without standards, and
+  both by worker in `by_worker`; see `delivered.py`); `nfs`, per worker: NFS client activity
+  since the last sample by mount point (`platform.metrics.nfs_interval_summary`), absent without
+  NFS ops.
 - `window`: a delivered-work window closed (windows are aligned to multiples of `window_s` in
   epoch time): its `start`, `window_s`, `rated_s`, `unrated_s`, `by_worker`, and `running_mean`,
   the mean number of running shards over its ticks.
@@ -49,7 +48,7 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 
 The series log `<logs>/queue-<name>-series.jsonl` has one line per finished shard run whose
 receipt carries a series, to model how each command uses resources over its run: `t`, `job`,
-`shard`, `attempt`, `worker` (null on the dispatcher's host), `who`, `key_exact`, `key_family`,
+`shard`, `attempt`, `worker` (null in an event from before every shard ran on a worker), `who`, `key_exact`, `key_family`,
 `kind`, declared `cores`, `wall_s`, `exit`, `peak_gib`, `mean_gib`, `peak_at_s`, `started_at`, the `end` event's
 `nfs_meta_ops_s` and `nfs_meta_exec_ms` when present, and `series`:
 `interval_s` and, one value per slot of that many seconds from the start, `mem_gib` (largest

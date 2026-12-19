@@ -355,25 +355,18 @@ def _delivered_text(d: dict[str, Any]) -> str:
 
 
 def _job_worker_tag(job: dict[str, Any], st: Style) -> str:
-    """Where a job with remote shards runs: `@moderato`, or on several hosts each with its
-    running shards and measured CPU, `[@moderato×50 3.6c+@local×47 8.6c]` (`loc` while the
-    local host's name is not known)."""
+    """Where a job runs: `@moderato`, or on several hosts each with its running shards and
+    measured CPU, `[@moderato×50 3.6c+@allegro×47 8.6c]`."""
     jw = job.get("workers") or {}
     if not jw:
         return ""
-    local_r = int(job.get("local_running") or 0)
-    if len(jw) == 1 and local_r == 0:
+    if len(jw) == 1:
         wname = next(iter(jw))
         return st.paint(f"@{wname}", "cyan") + " "
     times = "×" if st.glyphs else "x"
     by_host = job.get("cpu_by_host") or {}
-    local_name = job.get("local_name")
-    hosts = [(f"@{w}", n, by_host.get(w, 0.0)) for w, n in sorted(jw.items())]
-    if local_r > 0:
-        hosts.append((f"@{local_name}" if local_name else "loc", local_r,
-                      by_host.get(local_name, 0.0) if local_name else None))
-    bits = [(f"{h}{times}{n}" if n > 1 or h == "loc" else h) + ("" if c is None else " " + fmt_cores(c))
-            for h, n, c in hosts]
+    bits = [(f"@{w}{times}{n}" if n > 1 else f"@{w}") + " " + fmt_cores(by_host.get(w, 0.0))
+            for w, n in sorted(jw.items())]
     return st.paint("[" + "+".join(bits) + "]", "cyan") + " "
 
 

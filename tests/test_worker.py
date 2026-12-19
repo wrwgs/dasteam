@@ -16,10 +16,11 @@ from unittest import mock
 
 from dasteam.config import DasteamConfig, QueueConfig, load_config
 from dasteam.daemon.server import start_daemon
+from dasteam.platform.metrics import HostSampler
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.cli import run_cli
-from dasteam.queue.dispatcher import LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, size_inputs, validate_manifest
 from dasteam.queue.rundata import records_from_logs
 from dasteam.queue.runstore import RunStoreReader, runs_path
@@ -47,6 +48,7 @@ from dasteam.tui.snapshot import collect as collect_snapshot
 from dasteam.tui.top import Style, render_frame
 from dasteam.util import now_ts
 from test_git_source import submit_commit, worker_config
+from cluster import COORDINATOR
 
 
 def _fake_metrics(
@@ -149,8 +151,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "id": sid,
             "kind": kind,
             "cmd": ["echo", sid],
-            # A build outside the job's repository (`outside`): only the dispatcher's host runs it.
-            "cwd": "/tmp" if kind == "build" else "/ws",
+            "cwd": "/ws",
             "cores": cores,
             "expected_s": 60.0,
             "mem_gib": mem_gib,
@@ -169,16 +170,18 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             "created_at": ready_at,
             # Its commit, as submit records it: a worker runs a shard only in a checkout of one.
             "manifest": {"shards": [spec], "source": {"project": "ws", "commit": "0" * 40, "tree": "1" * 40,
-                                                      "root": "/ws"}},
+                                                      "root": "/ws"},
+                         # A build's job is pinned to the dispatcher's host (its placement name): only it runs it.
+                         **({"pin": {"host": COORDINATOR, "reason": "test"}} if kind == "build" else {})},
             "shards": [{"shard_id": sid, "state": "ready", "ready_at": ready_at}],
         }
 
     def test_build_stays_local_and_task_balances_to_remote(self) -> None:
         cfg = QueueConfig(max_starts_per_tick=4)
         local = WorkerView(
-            name=LOCAL_WORKER_NAME,
+            name=COORDINATOR,
+            checkouts=True,
             allow_exclusive=True,
-            is_local=True,
             cpu_budget=10.0,
             cpu_used=8.0,  # 2 cores free: the build takes them, the task would wait here
             avail_room_gib=10.0,
@@ -186,7 +189,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         remote = WorkerView(
             name="mac2",
             allow_exclusive=False,
-            is_local=False,
             checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
@@ -199,25 +201,22 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = plan(
             jobs=jobs,
             running=[],
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=20.0,
             accounts=Accounts(),
             history=History(),
             cfg=cfg,
             now=110.0,
-            workers=[local, remote],
+            workers=[local, remote]
         )
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
-        self.assertEqual(placed[("j1", "b1")], LOCAL_WORKER_NAME)
+        self.assertEqual(placed[("j1", "b1")], COORDINATOR)
         self.assertEqual(placed[("j2", "t1")], "mac2")
 
     def _local(self, running: list[RunningShardView] | None = None, **kw) -> WorkerView:
         running = running or []
         args = dict(
-            name=LOCAL_WORKER_NAME,
+            name=COORDINATOR,
             allow_exclusive=True,
-            is_local=True,
+            checkouts=True,
             cpu_budget=16.0,
             cpu_used=sum(r.counted_cores for r in running),
             avail_room_gib=24.0,
@@ -231,7 +230,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         args = dict(
             name="mac2",
             allow_exclusive=False,
-            is_local=False,
             checkouts=True,
             cpu_budget=16.0,
             cpu_used=sum(r.counted_cores for r in running),
@@ -247,46 +245,37 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             job_id=jid, shard_id="r", who="bob", team="default", prio="medium",
             writes=writes or [], pools=pools or {}, bound_gib=2.0, mem_gib=1.0, counted_cores=2.0,
             started_at=90.0, expected_s=60.0, worker=worker,
-            tree="home" if worker in (None, LOCAL_WORKER_NAME) else "host",  # a worker runs it in a checkout
         )
 
-    def _plan(self, jobs: list[dict], running: list[RunningShardView], workers: list[WorkerView] | None):
+    def _plan(self, jobs: list[dict], running: list[RunningShardView], workers: list[WorkerView]):
         return plan(
             jobs=jobs,
             running=running,
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=24.0,
             accounts=Accounts(),
             history=History(),
             cfg=QueueConfig(max_starts_per_tick=8),
             now=110.0,
-            workers=workers,
+            workers=workers
         )
 
     def test_writes_in_a_checkout_hold_only_it_and_exclusive_is_per_host(self) -> None:
-        remote_running = self._running("j0", "mac2", writes=["/tmp/shared_out"])
+        remote_running = self._running("j0", "mac2", writes=["/ws/shared_out"])
         workers = [self._local(), self._remote([remote_running])]
         jobs = [
             self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
-            self._make_job("j_wr", "wr1", kind="task", writes=["/tmp/shared_out/file"]),
+            self._make_job("j_wr", "wr1", kind="task", writes=["/ws/shared_out/file"]),
             self._make_job("j_ok", "ok1", kind="task"),
         ]
         res = self._plan(jobs, [remote_running], workers)
         # The exclusive shard needs only its own host empty: a shard running on the remote worker
         # does not hold it back, and the drain of the local host leaves the remote worker running.
+        # The writer runs in its own job's checkout on mac2: the write lock j0 holds in its
+        # checkout there does not hold it.
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
-        self.assertEqual(placed, {("j_ex", "ex1"): LOCAL_WORKER_NAME, ("j_ok", "ok1"): "mac2"})
-        # The writer, whose writes do not come back as a result, runs home: there it waits for the
-        # exclusive shard.
-        self.assertEqual(res.blocked_reasons[("j_wr", "wr1")], "drain-for-exclusive")
-        # The write lock j0 holds in its checkout on mac2 does not hold the workspace's writer.
-        res = self._plan(jobs[1:], [remote_running], [self._local(), self._remote([remote_running])])
-        self.assertEqual({(c.job_id, c.shard_id): c.worker for c in res.starts},
-                         {("j_wr", "wr1"): LOCAL_WORKER_NAME, ("j_ok", "ok1"): "mac2"})
+        self.assertEqual(placed, {("j_ex", "ex1"): COORDINATOR, ("j_wr", "wr1"): "mac2", ("j_ok", "ok1"): "mac2"})
 
     def test_waiting_exclusive_drains_only_its_host(self) -> None:
-        local_busy = self._running("j0", LOCAL_WORKER_NAME)
+        local_busy = self._running("j0", COORDINATOR)
         jobs = [
             self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
             self._make_job("j_t", "t1", kind="task"),
@@ -297,12 +286,12 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         placed = {(c.job_id, c.shard_id): c.worker for c in res.starts}
         # A task of the lead's class moves to the remote worker; a strictly higher class still
         # starts on the draining host.
-        self.assertEqual(placed, {("j_t", "t1"): "mac2", ("j_hi", "hi1"): LOCAL_WORKER_NAME})
+        self.assertEqual(placed, {("j_t", "t1"): "mac2", ("j_hi", "hi1"): COORDINATOR})
         self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
         self.assertEqual(res.blocked_reasons[("j_b", "b1")], "drain-for-exclusive")
 
     def test_running_exclusive_blocks_only_its_host(self) -> None:
-        local_ex = self._running("j0", LOCAL_WORKER_NAME, pools={"exclusive": 1})
+        local_ex = self._running("j0", COORDINATOR, pools={"exclusive": 1})
         jobs = [
             self._make_job("j_t", "t1", kind="task"),
             self._make_job("j_b", "b1", kind="build", prio="high"),
@@ -330,42 +319,40 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = self._plan(jobs, [remote_running], [self._local(), self._remote([remote_running])])
         # The local host is empty, so either the exclusive shard or the higher-class build starts
         # there; a start committed this tick counts against the host, so not both.
-        self.assertEqual([c.worker for c in res.starts], [LOCAL_WORKER_NAME])
+        self.assertEqual([c.worker for c in res.starts], [COORDINATOR])
         (waiting,) = {("j_ex", "ex1"), ("j_hi", "hi1")} - {(c.job_id, c.shard_id) for c in res.starts}
         self.assertEqual(res.blocked_reasons[waiting], "pool:exclusive")
         res = self._plan(jobs[:1], [remote_running], [self._local(), self._remote([remote_running])])
-        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("j_ex", LOCAL_WORKER_NAME)])
+        self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("j_ex", COORDINATOR)])
 
     def test_single_host_exclusive_drains_the_whole_queue(self) -> None:
-        busy = self._running("j0", None)
+        busy = self._running("j0", COORDINATOR)
         jobs = [
             self._make_job("j_ex", "ex1", kind="task", pools={"exclusive": 1}),
             self._make_job("j_t", "t1", kind="task"),
             self._make_job("j_lo", "lo1", kind="task", prio="low"),
             self._make_job("j_hi", "hi1", kind="task", prio="high"),
         ]
-        for workers in (None, [self._local([busy])]):
-            res = self._plan(jobs, [busy], workers)
-            self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_hi", "hi1")])
-            self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
-            self.assertEqual(res.blocked_reasons[("j_t", "t1")], "drain-for-exclusive")
-            self.assertEqual(res.blocked_reasons[("j_lo", "lo1")], "drain-for-exclusive")
+        res = self._plan(jobs, [busy], [self._local([busy])])
+        self.assertEqual([(c.job_id, c.shard_id) for c in res.starts], [("j_hi", "hi1")])
+        self.assertEqual(res.blocked_reasons[("j_ex", "ex1")], "pool:exclusive")
+        self.assertEqual(res.blocked_reasons[("j_t", "t1")], "drain-for-exclusive")
+        self.assertEqual(res.blocked_reasons[("j_lo", "lo1")], "drain-for-exclusive")
         # A running exclusive shard holds every candidate, of any class, ahead of a write lock.
-        ex = self._running("j0", None, pools={"exclusive": 1}, writes=["/tmp/x"])
+        ex = self._running("j0", COORDINATOR, pools={"exclusive": 1}, writes=["/tmp/x"])
         jobs = [*jobs[1:], self._make_job("j_w", "w1", kind="task", writes=["/tmp/x/y"])]
-        for workers in (None, [self._local([ex])]):
-            res = self._plan(jobs, [ex], workers)
-            self.assertEqual(res.starts, [])
-            for key in (("j_t", "t1"), ("j_lo", "lo1"), ("j_hi", "hi1"), ("j_w", "w1")):
-                self.assertEqual(res.blocked_reasons[key], "pool:exclusive")
+        res = self._plan(jobs, [ex], [self._local([ex])])
+        self.assertEqual(res.starts, [])
+        for key in (("j_t", "t1"), ("j_lo", "lo1"), ("j_hi", "hi1"), ("j_w", "w1")):
+            self.assertEqual(res.blocked_reasons[key], "pool:exclusive")
 
     def test_local_backpressure_and_build_aged_hold_do_not_stall_remote_tasks(self) -> None:
         cfg = QueueConfig(aging_s=100.0, max_starts_per_tick=4)
         # Local has backpressure -> build waits on reclaim, task runs on healthy remote
         local_bp = WorkerView(
-            name=LOCAL_WORKER_NAME,
+            name=COORDINATOR,
+            checkouts=True,
             allow_exclusive=True,
-            is_local=True,
             cpu_budget=16.0,
             cpu_used=0.0,
             avail_room_gib=20.0,
@@ -374,7 +361,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         remote_ok = WorkerView(
             name="mac2",
             allow_exclusive=False,
-            is_local=False,
             checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
@@ -387,14 +373,11 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = plan(
             jobs=jobs,
             running=[],
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=20.0,
             accounts=Accounts(),
             history=History(),
             cfg=cfg,
             now=110.0,
-            workers=[local_bp, remote_ok],
+            workers=[local_bp, remote_ok]
         )
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt", "mac2")])
         self.assertEqual(res.blocked_reasons[("jb", "b1")], "reclaim")
@@ -413,7 +396,7 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         res = self._plan_aged_hold(task_mem_gib=2.0)
         self.assertEqual(res.aged_hold_for, ("jb_aged", "b_aged"))
         self.assertEqual(res.shadow_s, 150.0)
-        self.assertEqual(res.placed[("jt2", "t2")]["finish_s"], {LOCAL_WORKER_NAME: 210.0, "mac2": 60.0})
+        self.assertEqual(res.placed[("jt2", "t2")]["finish_s"], {COORDINATOR: 210.0, "mac2": 60.0})
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("jt2", "mac2")])
 
     def _plan_aged_hold(self, *, task_mem_gib: float) -> PlanResult:
@@ -424,7 +407,6 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         remote_ok = WorkerView(
             name="mac2",
             allow_exclusive=False,
-            is_local=False,
             checkouts=True,
             cpu_budget=16.0,
             cpu_used=0.0,
@@ -436,9 +418,9 @@ class TestMultiWorkerScheduler(unittest.TestCase):
             started_at=100.0, expected_s=300.0, worker=None,
         )
         local_tight = WorkerView(
-            name=LOCAL_WORKER_NAME,
+            name=COORDINATOR,
+            checkouts=True,
             allow_exclusive=True,
-            is_local=True,
             cpu_budget=16.0,
             cpu_used=4.0,
             avail_room_gib=4.0,
@@ -451,14 +433,11 @@ class TestMultiWorkerScheduler(unittest.TestCase):
         return plan(
             jobs=jobs,
             running=[local_busy],
-            cores_effective=16.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=10.0,
             accounts=Accounts(),
             history=History(),
             cfg=cfg,
             now=250.0,
-            workers=[local_tight, remote_ok],
+            workers=[local_tight, remote_ok]
         )
 
 
@@ -555,9 +534,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
     def test_remote_worker_delivery(self) -> None:
         self._run_workload_worker(collection_only=False, restart_dispatcher=False)
 
-    def test_build_closure_mixed_workers(self) -> None:
-        self._run_workload_worker(collection_only=False, mixed_build_hosts=True)
-
     def test_collection_only_restart_and_optional_shadow_failure(self) -> None:
         predict = ShadowRecorder.predict
         failures = []
@@ -579,7 +555,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
         self._run_workload_worker(collection_only=True, stop_during_run="expire")
 
     def _run_workload_worker(self, *, collection_only: bool, stop_during_run: str = "",
-                             mixed_build_hosts: bool = False, restart_dispatcher: bool = True) -> None:
+                             restart_dispatcher: bool = True) -> None:
         if not hasattr(time, "CLOCK_BOOTTIME"):
             self.enterContext(mock.patch("dasteam.queue.collection_window._elapsed_ns", time.monotonic_ns))
         with tempfile.TemporaryDirectory() as td:
@@ -614,7 +590,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 cfg2 = DasteamConfig(home=home2, url=url, daemon_token="tok-e2e")
                 rstore = RemoteStore(cfg2, url)
 
-                disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
+                disp = Dispatcher(store1, cfg1, queue_name="default")
                 worker = QueueWorker(
                     rstore,
                     worker_config(cfg2, root / "git"),
@@ -630,11 +606,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                 # The dispatcher host has 0.3 GiB of memory room beside the reserve, too little for
                 # a shard of 0.5 GiB even when it is empty: the job is bound to mac2
                 with mock.patch.object(
-                    disp.sampler, "sample", return_value=_fake_metrics(cores=8.0, cpu_busy_pct=70.0, mem_avail_gib=12.0, mem_headroom_gib=1.3)
-                ), mock.patch.object(
                     worker.sampler, "sample", return_value=_fake_metrics(cores=16.0, cpu_busy_pct=5.0, mem_avail_gib=40.0, mem_headroom_gib=38.0)
                 ):
-                    # Worker registers itself first
                     worker.tick()
 
                     # Submit DAG: build -> task; the job is bound to mac2 and runs there whole, in
@@ -679,21 +652,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                             },
                         ],
                     }
-                    if mixed_build_hosts:
-                        local_build_dir = root / "local-build"
-                        local_build_dir.mkdir()
-                        raw["shards"].insert(0, {
-                            "id": "build_local",
-                            "kind": "build",
-                            "cmd": ["python3", "-c", "print('built locally')"],
-                            "cwd": str(local_build_dir),
-                            "outputs": [str(local_build_dir / "built")],
-                            "cores": 1,
-                            "mem_gib": 0.1,
-                            "no_writes": True,
-                        })
-                        raw["shards"][1]["outputs"] = [str(work_dir / "remote-built")]
-                        raw["shards"][1]["no_writes"] = True
                     manifest, _ = validate_manifest(raw, base_dir=work_dir, queue_cfg=cfg1.queue_config("default"))
                     size_inputs(manifest)
                     task_spec = next(s for s in manifest["shards"] if s["id"] == "task1")
@@ -737,10 +695,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                                         return_value=time.time_ns() + 120_000_000_000):
                                             self.assertFalse(disp._collection_open())
                                         self.assertFalse(window_path.exists())
-                                    sampler = disp.sampler
-                                    disp = Dispatcher(store1, cfg1, queue_name="default",
-                                                      containment=PosixPgidBackend())
-                                    disp.sampler = sampler
+                                    disp = Dispatcher(store1, cfg1, queue_name="default")
                                     disp._acquire_lock()
                                     if stop_during_run:
                                         self.assertFalse(disp._collection_open())
@@ -749,8 +704,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                                 self.assertIn(task_spec["key_workload"],
                                               [tokens[0] for tokens in other_tokens if tokens])
                             saw_remote_running = True
-                            # Dispatcher must NOT treat worker:mac2 as a foreign dispatcher
-                            self.assertEqual(disp.foreign_running_shards(), {})
                         if job["state"] in ("done", "failed", "cancelled"):
                             break
                         time.sleep(0.1)
@@ -769,9 +722,6 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     tsh = next(s for s in job["shards"] if s["shard_id"] == "task1")
                     self.assertEqual((bsh["attempt_host"], tsh["attempt_host"]),
                                      (f"{REMOTE_HOST_PREFIX}mac2", f"{REMOTE_HOST_PREFIX}mac2"))
-                    if mixed_build_hosts:
-                        local_bsh = next(s for s in job["shards"] if s["shard_id"] == "build_local")
-                        self.assertFalse(str(local_bsh["attempt_host"]).startswith(REMOTE_HOST_PREFIX))
                     self.assertTrue(saw_remote_running)
                     self.assertTrue(saw_cpu_used)
                     if not restart_dispatcher:
@@ -797,9 +747,8 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertTrue(remote_run["series"]["mem_gib"])
                     events = [json.loads(line) for line in disp.events.path.read_text().splitlines()]
                     [closure] = [event for event in events if event["ev"] == "build_closure"]
-                    expected_closure = (None, False, 2) if mixed_build_hosts else ("mac2", True, 1)
                     self.assertEqual((closure["host"], closure["single_host"], closure["build_shards"]),
-                                     expected_closure)
+                                     ("mac2", True, 1))
                     [tree_prep] = [event for event in events if event.get("shard") == "build1"
                                    and event["ev"] == "tree_preparation"]
                     self.assertTrue(tree_prep["ok"])
@@ -850,25 +799,21 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
                     self.assertIn("online", buf.getvalue())
 
                     # Dashboard snapshot & terminal `dasteam top` surface remote worker summary & @mac2 tag
-                    snap = collect_snapshot(store1, cfg1, disp.sampler, queue_name="default")
-                    # The local host's row comes first, under its configured name.
-                    self.assertEqual([(w["name"], w["local"]) for w in snap["queue"]["workers"]],
-                                     [(cfg1.queue_local_name, True), ("mac2", False)])
-                    frame = render_frame(store1, cfg1, disp.sampler, queue_name="default", style=Style())
-                    self.assertIn(f"workers: @{cfg1.queue_local_name} ", frame)
-                    self.assertIn(" | @mac2 ", frame)
+                    snap = collect_snapshot(store1, cfg1, HostSampler(), queue_name="default")
+                    self.assertEqual([w["name"] for w in snap["queue"]["workers"]], ["mac2"])
+                    frame = render_frame(store1, cfg1, HostSampler(), queue_name="default", style=Style())
+                    self.assertIn("workers: @mac2 ", frame)
                     self.assertEqual(snap["queue"]["delivered"]["window_s"], 300.0)
                     # Roll back both optional settings against the same durable keys.
                     disp._release_lock()
                     cfg1.queues["default"].workload_identity = False
                     cfg1.queues["default"].workload_model_collect = False
-                    disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
+                    disp = Dispatcher(store1, cfg1, queue_name="default")
                     disp._acquire_lock()
                     self.assertIsNone(disp._workload_run_store)
                     self.assertIsNone(disp._workload_switch)
                     self.assertEqual(disp._current_history(time.time()).memory_key(expected), expected["key_exact"])
-                    if not mixed_build_hosts:
-                        self.assertIn("delivered 0 s / 5 min (+", frame)
+                    self.assertIn("delivered 0 s / 5 min (+", frame)
             finally:
                 if worker._trash_thread is not None:
                     worker._trash_thread.join(30.0)
@@ -890,7 +835,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             cfg1 = load_config(home=home1)
             cfg1.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
             store1 = LocalStore(cfg1)
-            disp = Dispatcher(store1, cfg1, queue_name="default", containment=PosixPgidBackend())
+            disp = Dispatcher(store1, cfg1, queue_name="default")
             worker = QueueWorker(
                 store1,
                 worker_config(cfg1, root / "git"),
@@ -905,7 +850,7 @@ class TestEndToEndRemoteWorker(unittest.TestCase):
             local_bp_metrics = _fake_metrics(cores=8.0, mem_avail_gib=20.0, mem_headroom_gib=18.0, swap_out_mib_s=8.0)
             remote_ok_metrics = _fake_metrics(cores=16.0, mem_avail_gib=32.0, mem_headroom_gib=30.0)
 
-            with mock.patch.object(disp.sampler, "sample", return_value=local_bp_metrics), mock.patch.object(
+            with mock.patch.object(
                 worker.sampler, "sample", return_value=remote_ok_metrics
             ):
                 worker.tick()

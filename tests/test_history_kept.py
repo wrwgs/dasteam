@@ -18,7 +18,6 @@ from typing import Any
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.predictor import default_estimate
@@ -46,7 +45,7 @@ class Setup:
         self.cfg = load_config(home=root / "home", allow_unsafe_fs=True)
         self.cfg.queues[QUEUE] = QueueConfig(name=QUEUE)
         self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+        self.disp = Dispatcher(self.store, self.cfg, queue_name=QUEUE)
         self.read = 0  # history rows the store returned since the last `take_read()`
         for name in ("load_shard_history", "shard_history_after"):
             fn = getattr(self.store, name, None)
@@ -96,8 +95,7 @@ class Setup:
             (QUEUE, now - WINDOW_S))])
 
     def tick(self) -> None:
-        with mock.patch.object(self.disp.sampler, "sample", return_value=metrics()), \
-                contextlib.redirect_stderr(io.StringIO()):
+        with contextlib.redirect_stderr(io.StringIO()):
             self.disp.tick()
 
     def close(self) -> None:

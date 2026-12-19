@@ -129,8 +129,8 @@ class QueueConfig:
     # Shared services (e.g. a compile server); no shard owns them, and `dasteam top` shows
     # their memory, with everything they run, as `services`. `services = ["name", ...]` names
     # ones running outside the queue (accounting only); a `[queues.<q>.services.<name>]` table
-    # with `cmd` (and optional `env`, `procs`) is a managed service: `queue serve` starts it
-    # outside every shard and starts it again whenever its process is gone.
+    # with `cmd` (and optional `env`, `procs`) is a managed service: the machine's worker starts it
+    # outside every shard and starts it again whenever its process is gone (`queue/services.py`).
     services: list[str] = field(default_factory=list)
     managed_services: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Admission control (`queue busy`): the queue becomes busy when the work its admitted jobs
@@ -231,10 +231,14 @@ class MachineConfig:
 
     `env`: variables every shard this machine runs gets, over the shard's own (on the
     dispatcher's host and on a worker alike): a per-machine directory such as a tool cache,
-    which a job reaches through the variable and never declares as a write."""
+    which a job reaches through the variable and never declares as a write.
+
+    `exclusive`: this machine's build server takes exclusive shards (`pools.exclusive`), each
+    alone on it; a machine that does not say so takes none (the dispatcher's host included)."""
 
     remote: str | None = None
     env: dict[str, str] = field(default_factory=dict)
+    exclusive: bool = False
 
 
 def _machine_cfg(raw: Any) -> MachineConfig:
@@ -248,8 +252,11 @@ def _machine_cfg(raw: Any) -> MachineConfig:
     env = raw.get("env") or {}
     if not isinstance(env, dict) or not all(isinstance(k, str) and k and isinstance(v, str) for k, v in env.items()):
         raise ValueError(f"machine.env must be a table of variable names and strings, not {env!r}")
+    exclusive = raw.get("exclusive", False)
+    if not isinstance(exclusive, bool):
+        raise ValueError(f"machine.exclusive must be true or false, not {exclusive!r}")
     return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None,
-                         env={k: os.path.expanduser(v) for k, v in env.items()})
+                         env={k: os.path.expanduser(v) for k, v in env.items()}, exclusive=exclusive)
 
 
 @dataclass

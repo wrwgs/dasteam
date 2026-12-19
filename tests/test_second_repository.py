@@ -17,18 +17,14 @@ from typing import Any
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import cli as queue_cli
 from dasteam.queue import gittree, source
 from dasteam.queue.checkouts import CheckoutPool
-from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.graph import QueueGraph
-from dasteam.queue.scheduler import home_reasons
-from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
-from dasteam.util import UsageError
+from dasteam.util import EX_USAGE, UsageError
+from cluster import Cluster
 from test_git_source import _git, _repo
-from test_job_env import _events, _metrics
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -117,27 +113,37 @@ class TestSubmit(_Case):
         source.sweep(self.git_root, lambda j: False, time.time())
         self.assertNotIn(ref, _git(bare, "for-each-ref", "--format=%(refname)"))
 
-    def test_a_second_repository_inside_the_workspace_leaves_the_job_without_a_commit(self) -> None:
-        jid, notes = self.submit(self.ws)
-        self.assertNotIn("source", self.job(jid)["manifest"])
-        self.assertIn("repository paired (PAIRED_ROOT=", notes)
-        self.assertIn("it runs only on the dispatcher's host", notes)
+    def assert_refused(self, rc: int, err: str) -> None:
+        self.assertEqual(rc, EX_USAGE, err)
+        self.assertIn("the job is not queued", err)
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
 
-    def test_a_write_or_a_cwd_outside_the_jobs_repositories_keeps_the_shard_home_with_a_note(self) -> None:
+    def test_a_second_repository_inside_the_workspace_refuses_the_submit(self) -> None:
+        rc, _, err = self.try_submit(self.ws)
+        self.assert_refused(rc, err)
+        self.assertIn("repository paired (PAIRED_ROOT=", err)
+        self.assertIn("no commit for this job", err)
+
+    def test_a_write_or_a_cwd_outside_the_jobs_repositories_refuses_the_submit_naming_what_to_change(self) -> None:
         cache = self.root / "cache"
         shard = {"kind": "task", "after": [], "cores": 1, "expected_s": 5, "cmd": ["true"]}
-        jid, notes = self.submit(self.paired, [
+        rc, _, err = self.try_submit(self.paired, [
             {**shard, "id": "w", "outputs": [str(cache)]}, {**shard, "id": "c", "cwd": str(self.root)},
             # In the second repository it is the job's.
             {**shard, "id": "in", "kind": "build", "cwd": str(self.paired), "outputs": [str(self.paired / "target")]}])
-        job = self.job(jid)
-        self.assertIn("source", job["manifest"])
+        self.assert_refused(rc, err)
         for sid, where in (("w", f"a write {cache}"), ("c", f"its working directory {self.root}")):
-            self.assertIn(f"shard {sid} runs only on the dispatcher's host: {where} lies outside the job's "
-                          "repositories", notes)
-        self.assertIn("[machine] env", notes)
-        self.assertNotIn("shard in ", notes)
-        self.assertEqual(home_reasons(job), {"w": "outside", "c": "outside"})
+            self.assertIn(f"shard {sid}: {where} lies outside the job's repositories", err)
+        self.assertIn("[machine] env", err)
+        self.assertIn("queue.toml's [repositories]", err)
+        self.assertNotIn("shard in:", err)
+
+    def test_a_task_writing_in_the_second_repository_refuses_the_submit(self) -> None:
+        shard = {"kind": "task", "after": [], "cores": 1, "expected_s": 5, "cmd": ["true"]}
+        rc, _, err = self.try_submit(self.paired, [{**shard, "id": "w", "outputs": [str(self.paired / "out")]}])
+        self.assert_refused(rc, err)
+        self.assertIn("shard w: it declares a write in a second repository, and results come back only into the "
+                      "job's own repository", err)
 
     def test_a_queue_toml_naming_a_variable_it_does_not_declare_is_refused(self) -> None:
         (self.root / "bad.toml").write_text('[env]\noptional = ["A"]\n[repositories]\npaired = { env = "B" }\n')
@@ -149,34 +155,16 @@ class TestOnAWorker(_Case):
     def run_on_worker(self, shards: list[dict[str, Any]] | None = None, after_submit: Any = None) -> tuple[str, Path]:
         """Submit a job (`submit`) and run it to its end on an in-process worker; its id and the
         worker's checkouts directory."""
-        disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
-        checkouts = self.root / "w" / "checkouts"
-        worker = QueueWorker(self.store, self.cfg, name="w2", queue_name="default",
-                             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                             containment=PosixPgidBackend(), work_home=self.root / "w", checkouts_dir=checkouts)
-        disp._acquire_lock()
-        try:
-            # The dispatcher's host under swap backpressure: the shards go to the worker.
-            with mock.patch.object(disp.sampler, "sample", return_value=_metrics(swap_out_mib_s=8.0)), \
-                    mock.patch.object(worker.sampler, "sample", return_value=_metrics()):
-                worker.tick()
-                jid, _ = self.submit(self.paired, shards)
-                if after_submit is not None:
-                    after_submit()
-                deadline = time.time() + 60.0
-                while self.job(jid)["state"] not in ("done", "failed"):
-                    self.assertLess(time.time(), deadline, "the job did not end")
-                    disp.tick()
-                    worker.tick()
-                    time.sleep(0.1)
-        finally:
-            for p in [*disp._runner_procs, *worker._runner_procs]:
-                p.wait(timeout=30.0)
-            disp._reap_runners()
-            disp._release_lock()
-        self.assertEqual(self.job(jid)["state"], "done")
-        self.assertEqual({e.get("worker") for e in _events(disp, "end")}, {"w2"})
-        return jid, checkouts
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c:
+            w = c.add_worker("w2")
+            c.tick_workers()
+            jid, _ = self.submit(self.paired, shards)
+            if after_submit is not None:
+                after_submit()
+            c.run(jid)
+            self.assertEqual(self.job(jid)["state"], "done")
+            self.assertEqual(c.ran_on(), {"w2"})
+        return jid, w.checkouts_dir
 
     def test_a_build_in_the_second_repository_runs_on_a_worker_and_a_later_shard_reads_its_output(self) -> None:
         # As a Cargo build of the paired repository and a shard that runs the binary it made.
@@ -195,32 +183,8 @@ class TestOnAWorker(_Case):
         self.assertFalse((self.paired / "target").exists())  # the submitter's checkout is not written
 
     def test_the_job_runs_against_the_second_repositorys_state_at_submit_in_a_checkout_of_it(self) -> None:
-        disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
-        checkouts = self.root / "w" / "checkouts"
-        worker = QueueWorker(self.store, self.cfg, name="w2", queue_name="default",
-                             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                             containment=PosixPgidBackend(), work_home=self.root / "w", checkouts_dir=checkouts)
-        disp._acquire_lock()
-        try:
-            # The dispatcher's host under swap backpressure: the shard goes to the worker.
-            with mock.patch.object(disp.sampler, "sample", return_value=_metrics(swap_out_mib_s=8.0)), \
-                    mock.patch.object(worker.sampler, "sample", return_value=_metrics()):
-                worker.tick()
-                jid, _ = self.submit(self.paired)
-                (self.paired / "lib.txt").write_text("after submit")  # not what the job runs against
-                deadline = time.time() + 60.0
-                while self.job(jid)["state"] not in ("done", "failed"):
-                    self.assertLess(time.time(), deadline, "the job did not end")
-                    disp.tick()
-                    worker.tick()
-                    time.sleep(0.1)
-        finally:
-            for p in [*disp._runner_procs, *worker._runner_procs]:
-                p.wait(timeout=30.0)
-            disp._reap_runners()
-            disp._release_lock()
-        self.assertEqual(self.job(jid)["state"], "done")
-        self.assertEqual({e.get("worker") for e in _events(disp, "end")}, {"w2"})
+        # Not what the job runs against.
+        jid, checkouts = self.run_on_worker(after_submit=lambda: (self.paired / "lib.txt").write_text("after submit"))
         seen = json.loads((self.root / "seen.json").read_text())
         self.assertEqual((seen["lib"], seen["new"]), ("dirty", "untracked"))
         self.assertTrue(seen["root"].startswith(str(checkouts) + "/"), seen["root"])

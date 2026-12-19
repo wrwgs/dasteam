@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam.config import DasteamConfig, MachineConfig, load_config
+from dasteam.config import DasteamConfig, MachineConfig, default_local_name, load_config
 from dasteam.queue import gittree, results, source
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.store.db import LocalStore
@@ -110,10 +110,13 @@ def worker_config(cfg: DasteamConfig, remote: str | Path = "ssh://coordinator/gi
     return dataclasses.replace(cfg, machine=MachineConfig(remote=str(remote)))
 
 
-def commit_workspace(ws: Path, git_root: Path, manifest: dict[str, Any]) -> source.Snapshot:
+def commit_workspace(ws: Path, git_root: Path, manifest: dict[str, Any],
+                     machine: str | None = None) -> source.Snapshot:
     """Record in `manifest`, as submit does, the commit of the workspace `ws` on the git server
-    `git_root` (a worker runs a shard only in a checkout of one); `ws` is made a Git checkout of
-    its files first when it is none. Promote it with `source.promote` once the job exists."""
+    `git_root` (a worker runs a shard only in a checkout of one) and the machine it was submitted
+    on (`machine`, by default this one's default name: its results are applied there); `ws` is
+    made a Git checkout of its files first when it is none. Promote it with `source.promote` once
+    the job exists."""
     if not (ws / ".git").exists():
         _git(ws, "init", "--quiet", "-b", "main")
         _git(ws, "add", "-A")
@@ -121,7 +124,7 @@ def commit_workspace(ws: Path, git_root: Path, manifest: dict[str, Any]) -> sour
     snap, why = source.snapshot(ws, git_root, ensure_project=coordinator(git_root),
                                 max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
     assert snap is not None, why
-    manifest["source"] = snap.manifest_source()
+    manifest["source"] = {**snap.manifest_source(), "machine": machine or default_local_name()}
     results.classify_writes(manifest, snap.root)
     return snap
 
@@ -713,13 +716,14 @@ class TestSubmitCli(_Case):
         self.assertEqual(_git(bare, "rev-parse", f"refs/queue/{job['id']}").strip(), src["commit"])
         self.assertEqual(_ls_tree(bare, src["commit"])["a.txt"], ("100644", "a2"))
 
-    def test_without_a_remote_in_the_machine_config_the_job_has_no_commit_and_the_store_is_not_asked(self) -> None:
+    def test_without_a_remote_in_the_machine_config_the_submit_is_refused_and_the_store_is_not_asked(self) -> None:
         self.configure(None)
         with mock.patch.object(LocalStore, "queue_project", side_effect=AssertionError("asked")):
             rc, err = self.submit()
-        self.assertEqual((rc, err), (0, ""))
-        [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
-        self.assertNotIn("source", job["manifest"])
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("this machine names no git server: set [machine] remote in its config; the job is not queued",
+                      err)
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
         self.assertFalse(self.git_root.exists())
 
     def test_a_store_daemon_without_queue_project_refuses_the_submit(self) -> None:
@@ -736,14 +740,13 @@ class TestSubmitCli(_Case):
         self.assertEqual(self.store.list_jobs(queue_name="default", active_only=False, limit=10), [])
         self.assertFalse(self.git_root.exists())
 
-    def test_a_coordinator_that_refuses_the_project_leaves_the_job_without_a_commit(self) -> None:
+    def test_a_coordinator_that_refuses_the_project_refuses_the_submit(self) -> None:
         with mock.patch.object(LocalStore, "queue_project", lambda store, **kw: "no room"):
             rc, err = self.submit()
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, EX_USAGE)
         self.assertIn("the coordinator has no repository for project", err)
         self.assertIn("no room", err)
-        [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
-        self.assertNotIn("source", job["manifest"])
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
         self.assertFalse(self.git_root.exists())  # the submitter created nothing
 
     def test_the_store_creates_and_promotes_on_its_own_host(self) -> None:
@@ -779,14 +782,13 @@ class TestSubmitCli(_Case):
         [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
         self.assertIn("source", job["manifest"])
 
-    def test_without_a_commit_the_job_is_queued_with_the_reason(self) -> None:
+    def test_without_a_commit_the_submit_is_refused_with_the_reason(self) -> None:
         _repo(self.ws / "nested", {"n.txt": "n"})
         rc, err = self.submit()
-        self.assertEqual(rc, 0)
+        self.assertEqual(rc, EX_USAGE)
         self.assertIn("no commit for this job (the tree holds a populated submodule (gitlink)): "
-                      "it runs only on the dispatcher's host", err)
-        [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
-        self.assertNotIn("source", job["manifest"])
+                      "a job runs from a commit of its workspace; the job is not queued", err)
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=True, limit=10), [])
 
 
 if __name__ == "__main__":

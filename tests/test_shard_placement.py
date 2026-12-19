@@ -2,9 +2,9 @@
 where it would finish first, start = max(drain, ready) plus its predicted duration there, drain
 being the core-seconds ahead of it on that host over the host's cores and ready the time until the
 build outputs it needs are there; an exact tie goes to the host with more free cores; a shard is
-placed again each tick until it starts, and a started one never moves; writing tasks of a job with
-builds, and the shards after them, stay home; build times come from the history of the command,
-whatever host ran it. Pure plans over the dispatcher host and one worker."""
+placed again each tick until it starts, and a started one never moves; build times come from the
+history of the command, whatever host ran it. Pure plans over the coordinator's worker and one
+other."""
 
 from __future__ import annotations
 
@@ -16,9 +16,7 @@ from unittest import mock
 
 from dasteam.config import QueueConfig
 from dasteam.queue import scheduler
-from dasteam.queue.dispatcher import LOCAL_WORKER_NAME
 from dasteam.queue.scheduler import (
-    LOCAL_HOST,
     Accounts,
     CandidateShard,
     History,
@@ -26,9 +24,9 @@ from dasteam.queue.scheduler import (
     PlanResult,
     RunningShardView,
     WorkerView,
-    home_reasons,
     plan,
 )
+from cluster import COORDINATOR
 
 NOW = 1000.0
 WS = "/ws"
@@ -62,10 +60,9 @@ def _running(name: str, n: int, *, ends_in_s: float, cores: float = 1.0) -> list
 
 
 def _view(name: str, cores: float, running: list[RunningShardView] | None = None, **kw: Any) -> WorkerView:
-    local = name == LOCAL_WORKER_NAME
     running = running or []
     args: dict[str, Any] = dict(
-        name=name, allow_exclusive=local, is_local=local, checkouts=not local, cpu_budget=cores,
+        name=name, allow_exclusive=name == COORDINATOR, checkouts=True, cpu_budget=cores,
         cpu_used=sum(r.counted_cores for r in running), avail_room_gib=60.0, running=running, max_starts=0)
     args.update(kw)
     return WorkerView(**args)
@@ -90,8 +87,7 @@ def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], *, history: His
                         job_id=job["id"], shard_id=run, who="alice", team="default", prio="medium", writes=[],
                         pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0, started_at=NOW,
                         expected_s=left, worker=host))
-    return plan(jobs=jobs, running=running, cores_effective=32.0,
-                outside_busy_cores=0.0, mem_headroom_gib=60.0, accounts=Accounts(), history=history or History(),
+    return plan(jobs=jobs, running=running, accounts=Accounts(), history=history or History(),
                 cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers)
 
 
@@ -102,8 +98,8 @@ def _started_on(res: PlanResult) -> dict[str | None, int]:
     return out
 
 
-# Build outputs on the dispatcher host only.
-BUILT_HOME = {LOCAL_HOST: 0.0}
+# Build outputs on the coordinator only.
+BUILT_HOME = {COORDINATOR: 0.0}
 
 
 def _history(build_s: float) -> History:
@@ -188,8 +184,8 @@ def _linear_memory_s(
 ) -> float:
     """The original linear admission walk, independently retaining the first accepting end."""
     work = sorted(work, key=lambda end: end.at_s)
-    part = scheduler.candidate_mapped(c, worker=w.name, is_local=w.is_local)
-    write_scope = c.write_scope(LOCAL_HOST if w.is_local else str(w.name))
+    part = scheduler.candidate_mapped(c, worker=w.name)
+    write_scope = c.write_scope(str(w.name))
     room, i, t = w.avail_room_gib, 0, 0.0
     while True:
         active = work[i:]
@@ -220,11 +216,11 @@ def _linear_memory_s(
 
 class TestBacklog(unittest.TestCase):
     """2026-12-18 00:46 PST: 737 one-core shards waited for one host while the other had 15 free
-    cores. Here the dispatcher host (22 cores) is full for 30 more minutes; mac2 has 16 cores, 1
+    cores. Here the coordinator (22 cores) is full for 30 more minutes; mac2 has 16 cores, 1
     busy for a minute."""
 
     def workers(self) -> list[WorkerView]:
-        return [_view(LOCAL_WORKER_NAME, 22.0, _running(LOCAL_WORKER_NAME, 22, ends_in_s=1800.0)),
+        return [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)),
                 _view("mac2", 16.0, _running("mac2", 1, ends_in_s=60.0))]
 
     def test_a_backlog_of_a_job_without_builds_spreads_to_the_free_host(self) -> None:
@@ -232,7 +228,7 @@ class TestBacklog(unittest.TestCase):
         res = _plan([job], self.workers())
         self.assertEqual(_started_on(res), {"mac2": 15})
         hosts = [p["host"] for p in res.placed.values()]
-        # Until the dispatcher host frees, mac2 takes them all (737 x 30 s over 16 cores < 1800 s).
+        # Until the coordinator frees, mac2 takes them all (737 x 30 s over 16 cores < 1800 s).
         self.assertEqual(hosts.count("mac2"), 737)
 
     def test_a_backlog_behind_a_build_goes_to_the_free_host_which_builds_once(self) -> None:
@@ -248,50 +244,40 @@ class TestBacklog(unittest.TestCase):
         self.assertEqual({p["ready_s"] for p in res.placed.values()}, {600.0})
 
     def test_tasks_that_finish_sooner_at_home_stay_home(self) -> None:
-        # The dispatcher host frees in 10 s; a build on mac2 takes 600 s: nothing moves.
-        workers = [_view(LOCAL_WORKER_NAME, 22.0, _running(LOCAL_WORKER_NAME, 22, ends_in_s=10.0)),
+        # The coordinator frees in 10 s; a build on mac2 takes 600 s: nothing moves.
+        workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=10.0)),
                    _view("mac2", 16.0)]
         job = _job("j", [_spec("B", kind="build"), *[_spec(f"T{i}", after=["B"]) for i in range(20)]],
                    states={"B": "done"})
         res = _plan([job], workers, history=_history(600.0), built=BUILT_HOME)
         self.assertEqual(res.host_builds, [])
-        self.assertEqual({p["host"] for p in res.placed.values()}, {LOCAL_HOST})
+        self.assertEqual({p["host"] for p in res.placed.values()}, {COORDINATOR})
 
 
 class TestDrain(unittest.TestCase):
     def test_a_later_job_sees_the_queue_of_the_one_ahead_of_it(self) -> None:
         # X's 32 one-core shards of 60 s, ready first, spread over both idle 4-core hosts (16
         # each: 240 s of work ahead on each); Y's shard then starts nowhere before 240 s.
-        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 4.0)]
+        workers = [_view(COORDINATOR, 4.0), _view("mac2", 4.0)]
         x = _job("x", [_spec(f"X{i}", expected_s=60.0) for i in range(32)])
         y = dict(_job("y", [_spec("Y1", expected_s=60.0)]), created_at=950.0)
         y["shards"][0]["ready_at"] = 950.0
         res = _plan([x, y], workers)
-        self.assertEqual(_started_on(res), {LOCAL_WORKER_NAME: 4, "mac2": 4})
+        self.assertEqual(_started_on(res), {COORDINATOR: 4, "mac2": 4})
         self.assertNotIn("y", {c.job_id for c in res.starts})
         hosts = [res.placed[("x", f"X{i}")]["host"] for i in range(32)]
-        self.assertEqual((hosts.count(LOCAL_HOST), hosts.count("mac2")), (16, 16))
+        self.assertEqual((hosts.count(COORDINATOR), hosts.count("mac2")), (16, 16))
         self.assertEqual(res.placed[("y", "Y1")]["start_s"], 240.0)
-        self.assertEqual(res.placed[("y", "Y1")]["finish_s"], {LOCAL_HOST: 300.0, "mac2": 300.0})
+        self.assertEqual(res.placed[("y", "Y1")]["finish_s"], {COORDINATOR: 300.0, "mac2": 300.0})
 
     def test_running_work_counts_by_its_remaining_time_over_the_hosts_cores(self) -> None:
         # Here 4 one-core shards end in 100 s on 4 cores (drain 100 s); mac2 has 1 of 8 cores
         # busy for 400 s (drain 50 s): the 30 s shard finishes sooner there.
-        workers = [_view(LOCAL_WORKER_NAME, 4.0, _running(LOCAL_WORKER_NAME, 4, ends_in_s=100.0)),
+        workers = [_view(COORDINATOR, 4.0, _running(COORDINATOR, 4, ends_in_s=100.0)),
                    _view("mac2", 8.0, _running("mac2", 1, ends_in_s=400.0))]
         res = _plan([_job("j", [_spec("T1")])], workers)
-        self.assertEqual(res.placed[("j", "T1")]["finish_s"], {LOCAL_HOST: 130.0, "mac2": 80.0})
+        self.assertEqual(res.placed[("j", "T1")]["finish_s"], {COORDINATOR: 130.0, "mac2": 80.0})
         self.assertEqual(_started_on(res), {"mac2": 1})
-
-    def test_writes_held_on_another_host_delay_the_start_everywhere(self) -> None:
-        # A running shard on mac2 writes /ws/out for 500 s more: a shard writing it starts nowhere
-        # before then, and waits.
-        r = _running("mac2", 1, ends_in_s=500.0)[0]
-        r.writes = [f"{WS}/out"]
-        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 8.0, [r])]
-        res = _plan([_job("j", [_spec("W", writes=[f"{WS}/out"])])], workers)
-        self.assertEqual(res.placed[("j", "W")]["start_s"], 500.0)
-        self.assertEqual(res.blocked_reasons[("j", "W")], "writes")
 
 
 class TestMemoryPlacement(unittest.TestCase):
@@ -304,31 +290,31 @@ class TestMemoryPlacement(unittest.TestCase):
 
     def test_free_cores_without_memory_go_to_the_other_host(self) -> None:
         workers = [
-            _view(LOCAL_WORKER_NAME, 4.0, [self.blocker(LOCAL_WORKER_NAME, ends_in_s=100.0)],
+            _view(COORDINATOR, 4.0, [self.blocker(COORDINATOR, ends_in_s=100.0)],
                   avail_room_gib=2.0),
             _view("mac2", 4.0, avail_room_gib=2.0),
         ]
         res = _plan([_job("j", [_spec("T1")])], workers)
         placed = res.placed[("j", "T1")]
         self.assertEqual(placed["host"], "mac2")
-        self.assertEqual(placed["finish_s"], {LOCAL_HOST: 130.0, "mac2": 30.0})
+        self.assertEqual(placed["finish_s"], {COORDINATOR: 130.0, "mac2": 30.0})
         self.assertEqual(_started_on(res), {"mac2": 1})
 
     def test_memory_freeing_first_predicts_the_earlier_start(self) -> None:
         workers = [
-            _view(LOCAL_WORKER_NAME, 4.0, [self.blocker(LOCAL_WORKER_NAME, ends_in_s=40.0)],
+            _view(COORDINATOR, 4.0, [self.blocker(COORDINATOR, ends_in_s=40.0)],
                   avail_room_gib=2.0),
             _view("mac2", 4.0, [self.blocker("mac2", ends_in_s=80.0)], avail_room_gib=2.0),
         ]
         res = _plan([_job("j", [_spec("T1")])], workers)
         placed = res.placed[("j", "T1")]
-        self.assertEqual((placed["host"], placed["start_s"]), (LOCAL_HOST, 40.0))
-        self.assertEqual(placed["finish_s"], {LOCAL_HOST: 70.0, "mac2": 110.0})
+        self.assertEqual((placed["host"], placed["start_s"]), (COORDINATOR, 40.0))
+        self.assertEqual(placed["finish_s"], {COORDINATOR: 70.0, "mac2": 110.0})
         self.assertEqual(res.starts, [])
 
     def test_the_same_memory_facts_place_the_same_way_on_the_next_tick(self) -> None:
         workers = [
-            _view(LOCAL_WORKER_NAME, 4.0, [self.blocker(LOCAL_WORKER_NAME, ends_in_s=100.0)],
+            _view(COORDINATOR, 4.0, [self.blocker(COORDINATOR, ends_in_s=100.0)],
                   avail_room_gib=2.0),
             _view("mac2", 4.0, avail_room_gib=2.0),
         ]
@@ -356,7 +342,7 @@ class TestMemoryPlacement(unittest.TestCase):
             rng = random.Random(seed)
             never_fits = seed % 7 == 0
             worker = _view(
-                LOCAL_WORKER_NAME, 4.0,
+                COORDINATOR, 4.0,
                 avail_room_gib=0.0 if never_fits else rng.choice([0.25, 0.75, 1.0, 2.0, 4.0, 8.0, 20.0]),
             )
             ends = sorted(rng.choice([0.0, 1.0, 2.0, 3.0, 5.0, 8.0, 13.0])
@@ -414,7 +400,7 @@ class TestMemoryPlacement(unittest.TestCase):
         self.assertGreater(mapped, 0)
 
     def test_memory_wait_search_observes_the_active_count_limit(self) -> None:
-        worker = _view(LOCAL_WORKER_NAME, 4.0, avail_room_gib=20.0)
+        worker = _view(COORDINATOR, 4.0, avail_room_gib=20.0)
         work = [_work_end(worker, 4.0, freed=1.0, typical=1.0, bound=1.0, mean=0.5) for _ in range(2)]
         candidate = _memory_candidate("exclusive", exclusive=True)
         with mock.patch.object(scheduler, "_check_admission", wraps=scheduler._check_admission) as check:
@@ -424,7 +410,7 @@ class TestMemoryPlacement(unittest.TestCase):
         self.assertGreaterEqual(check.call_count, 4)
 
     def test_memory_wait_differential_control_exposes_nonmonotone_admission(self) -> None:
-        worker = _view(LOCAL_WORKER_NAME, 4.0, avail_room_gib=20.0)
+        worker = _view(COORDINATOR, 4.0, avail_room_gib=20.0)
         work = [_work_end(worker, float(i), freed=1.0, typical=1.0, bound=1.0, mean=0.5)
                 for i in range(1, 4)]
         candidate = _memory_candidate("counterexample")
@@ -444,7 +430,7 @@ class TestMemoryPlacement(unittest.TestCase):
         # search many of those ends before admission accepts them. The old linear walk made
         # Theta(ready**2 * hosts) admission calls; the logarithmic search stays below 16 per shard.
         n = 128
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, avail_room_gib=4.0),
+        workers = [_view(COORDINATOR, 2.0, avail_room_gib=4.0),
                    _view("mac2", 2.0, avail_room_gib=4.0)]
         job = _job("j", [_spec(f"T{i}") for i in range(n)])
         with mock.patch.object(scheduler, "_check_admission", wraps=scheduler._check_admission) as check:
@@ -458,12 +444,11 @@ class TestBuildRows(unittest.TestCase):
     plan without them, in which a job with builds was placed as one unit."""
 
     def test_a_task_after_a_build_done_at_home_asks_for_it_where_it_goes(self) -> None:
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
+        workers = [_view(COORDINATOR, 2.0, _running(COORDINATOR, 2, ends_in_s=5000.0)),
                    _view("mac2", 16.0)]
         job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
-        job["build_hosts"] = [{"build_id": "B", "host": LOCAL_HOST, "state": "done", "run": "B"}]
-        res = plan(jobs=[job], running=[r for w in workers for r in w.running], cores_effective=32.0,
-                   outside_busy_cores=0.0, mem_headroom_gib=60.0, accounts=Accounts(), history=_history(600.0),
+        job["build_hosts"] = [{"build_id": "B", "host": COORDINATOR, "state": "done", "run": "B"}]
+        res = plan(jobs=[job], running=[r for w in workers for r in w.running], accounts=Accounts(), history=_history(600.0),
                    cfg=QueueConfig(max_starts_per_tick=0), now=NOW, workers=workers)
         self.assertEqual(res.host_builds, [("j", "B", "mac2")])
         self.assertEqual(res.starts, [])
@@ -471,7 +456,7 @@ class TestBuildRows(unittest.TestCase):
 
     def test_a_job_without_rows_has_its_builds_nowhere(self) -> None:
         # Its build B is done but recorded on no host: a task after it asks for it where it goes.
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
+        workers = [_view(COORDINATOR, 2.0, _running(COORDINATOR, 2, ends_in_s=5000.0)),
                    _view("mac2", 16.0)]
         job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
         res = _plan([job], workers, history=_history(600.0))
@@ -481,9 +466,9 @@ class TestBuildRows(unittest.TestCase):
 
 class TestPooledHistory(unittest.TestCase):
     def test_a_host_without_runs_of_its_own_uses_the_build_time_of_the_others(self) -> None:
-        # The build ran only on the dispatcher host, and the history has no host: on mac2 its time
+        # The build ran only on the coordinator, and the history has no host: on mac2 its time
         # is the command's, 600 s, and the task finishes there at 600 + 30 s.
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
+        workers = [_view(COORDINATOR, 2.0, _running(COORDINATOR, 2, ends_in_s=5000.0)),
                    _view("mac2", 16.0)]
         job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
         res = _plan([job], workers, history=_history(600.0), built=BUILT_HOME)
@@ -494,18 +479,18 @@ class TestPooledHistory(unittest.TestCase):
         self.assertEqual(placed["finish_s"]["mac2"], 630.0)
 
     def test_a_build_in_flight_counts_its_remaining_time(self) -> None:
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
+        workers = [_view(COORDINATOR, 2.0, _running(COORDINATOR, 2, ends_in_s=5000.0)),
                    _view("mac2", 16.0)]
         job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
         res = _plan([job], workers, history=_history(600.0),
-                    built={LOCAL_HOST: 0.0, "mac2": 200.0})
+                    built={COORDINATOR: 0.0, "mac2": 200.0})
         self.assertEqual(res.host_builds, [])
         self.assertEqual(res.placed[("j", "T1")]["ready_s"], 200.0)
 
 
 class TestInFlightReadiness(unittest.TestCase):
     def test_each_missing_build_keeps_its_own_finish_time(self) -> None:
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
+        workers = [_view(COORDINATOR, 2.0, _running(COORDINATOR, 2, ends_in_s=5000.0)),
                    _view("mac2", 16.0)]
         short = _spec("B1", kind="build", expected_s=100.0)
         long = _spec("B2", kind="build", expected_s=600.0)
@@ -514,116 +499,66 @@ class TestInFlightReadiness(unittest.TestCase):
         res = _plan([job], workers, built=BUILT_HOME)
         self.assertEqual(res.placed[("j", "T1")]["ready_s"], 600.0)
         self.assertEqual(res.placed[("j", "T2")]["ready_s"], 100.0)
-        self.assertEqual(res.placed[("j", "T2")]["finish_s"][LOCAL_HOST], 5030.0)
+        self.assertEqual(res.placed[("j", "T2")]["finish_s"][COORDINATOR], 5030.0)
         self.assertEqual(res.placed[("j", "T2")]["finish_s"]["mac2"], 130.0)
 
 
-class TestBinding(unittest.TestCase):
-    def test_a_writing_task_of_a_job_with_builds_stays_home(self) -> None:
-        # Each shard on its own: the writer and the shard after it run home, the other task moves.
-        workers = [_view(LOCAL_WORKER_NAME, 2.0, _running(LOCAL_WORKER_NAME, 2, ends_in_s=5000.0)),
-                   _view("mac2", 16.0)]
-        job = _job("j", [_spec("B", kind="build"),
-                         _spec("W", after=["B"], writes=[f"{WS}/out"]),
-                         _spec("U", after=["W"]),
-                         _spec("T", after=["B"])],
-                   states={"B": "done", "U": "pending"})
-        res = _plan([job], workers, history=_history(60.0), built=BUILT_HOME)
-        self.assertEqual(res.placed[("j", "W")]["host"], LOCAL_HOST)
-        self.assertEqual(res.placed[("j", "T")]["host"], "mac2")
-        self.assertEqual(res.host_waits["hosts"]["mac2"]["why"].get("home-only"), [1, 1.0])
-
-    def test_the_reasons_a_shard_stays_home(self) -> None:
-        # A build stays home for no reason of its own: its outputs stay in the host's checkouts of
-        # the job's repositories, wherever in them it writes (O, in a second repository). A shard
-        # that runs or writes outside all of them stays home (X: a cache; Z: a cwd elsewhere).
-        job = _job("j", [_spec("B", kind="build"), _spec("O", kind="build", cwd="/paired", writes=["/paired/target"]),
-                         _spec("P", after=["O"]), _spec("W", after=["B"], writes=[f"{WS}/out"]),
-                         _spec("U", after=["W"]), _spec("V", after=["U"]), _spec("T", after=["B"]),
-                         _spec("X", kind="build", writes=["/cache/x"]), _spec("Y", after=["X"]), _spec("Z", cwd="/tmp")])
-        job["manifest"]["source"] = {**COMMIT, "repositories": {"paired": {"env": "PAIRED_ROOT", "root": "/paired"}}}
-        self.assertEqual(home_reasons(job), {"W": "writes", "U": "writes", "V": "writes",
-                                             "X": "outside", "Y": "outside", "Z": "outside"})
-        # Without builds too: no host runs a shard in the shared workspace, so a writer whose
-        # writes do not come back as a result runs where they land.
-        self.assertEqual(home_reasons(_job("k", [_spec("W", writes=[f"{WS}/out"])])), {"W": "writes"})
-
-    def test_a_shard_outside_the_jobs_repositories_waits_for_the_dispatchers_host(self) -> None:
-        # The dispatcher host is full for 50 minutes, mac2 empty: the shard inside goes there, the
-        # build writing a cache outside waits for the dispatcher's host.
-        workers = [_view(LOCAL_WORKER_NAME, 4.0, _running(LOCAL_WORKER_NAME, 4, ends_in_s=3000.0)), _view("mac2", 8.0)]
-        res = _plan([_job("j", [_spec("I", kind="build"), _spec("X", kind="build", writes=["/cache/x"])])], workers)
-        self.assertEqual(_started_on(res), {"mac2": 1})
-        self.assertEqual(res.placed[("j", "X")]["host"], LOCAL_HOST)
-        self.assertEqual(res.host_waits["hosts"]["mac2"]["why"], {"home-only": [1, 1.0]})
-
-
 class TestEveryJobACommit(unittest.TestCase):
-    def test_a_job_without_a_commit_runs_only_on_the_dispatchers_host(self) -> None:
-        # The dispatcher host is full for 50 minutes, mac2 empty: a job with a commit goes there.
+    def test_a_worker_takes_no_shard_of_a_job_without_a_commit(self) -> None:
+        # The coordinator is full for 50 minutes, mac2 empty: a job with a commit goes there.
         def workers() -> list[WorkerView]:
-            return [_view(LOCAL_WORKER_NAME, 4.0, _running(LOCAL_WORKER_NAME, 4, ends_in_s=3000.0)), _view("mac2", 8.0)]
+            return [_view(COORDINATOR, 4.0, _running(COORDINATOR, 4, ends_in_s=3000.0)), _view("mac2", 8.0)]
         self.assertEqual(_started_on(_plan([_job("j", [_spec("T1")])], workers())), {"mac2": 1})
-        # Without one a worker has no checkout to run it in: it waits for the dispatcher's host.
+        # Without one no worker has a checkout to run it in: it is placed nowhere.
         job = _job("j", [_spec("T1")])
         del job["manifest"]["source"]
         res = _plan([job], workers())
         self.assertEqual(_started_on(res), {})
-        self.assertEqual(res.placed[("j", "T1")]["host"], LOCAL_HOST)
-        self.assertEqual(res.host_waits["hosts"]["mac2"]["why"], {"no-commit": [1, 1.0]})
-        self.assertEqual(home_reasons(job), {"T1": "no-commit"})
-
-    def test_the_pending_work_of_a_job_without_a_commit_counts_on_the_dispatchers_host(self) -> None:
-        # K1 (4 cores, 3000 s) waits for K0 and will run only on the dispatcher's host: a shard
-        # of another job finishes there after it, so it goes to mac2.
-        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 4.0)]
-        k = _job("k", [_spec("K0"), _spec("K1", cores=4, expected_s=3000.0, after=["K0"])],
-                 states={"K0": "done", "K1": "pending"})
-        del k["manifest"]["source"]
-        res = _plan([k, _job("j", [_spec("T1")])], workers)
-        self.assertEqual(res.placed[("j", "T1")]["finish_s"], {LOCAL_HOST: 3030.0, "mac2": 30.0})
+        self.assertNotIn(("j", "T1"), res.placed)
+        for host in (COORDINATOR, "mac2"):
+            self.assertEqual(res.host_waits["hosts"][host]["why"], {"no-commit": [1, 1.0]})
 
 
 class TestTie(unittest.TestCase):
     def test_an_exact_tie_goes_to_the_host_with_more_free_cores(self) -> None:
-        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 8.0)]
+        workers = [_view(COORDINATOR, 4.0), _view("mac2", 8.0)]
         res = _plan([_job("j", [_spec("T1")])], workers)
         self.assertEqual(_started_on(res), {"mac2": 1})
         placed = res.placed[("j", "T1")]
-        self.assertEqual(placed["finish_s"], {LOCAL_HOST: 30.0, "mac2": 30.0})
+        self.assertEqual(placed["finish_s"], {COORDINATOR: 30.0, "mac2": 30.0})
         self.assertEqual(placed["host"], "mac2")
 
 
     def test_a_small_finish_difference_is_not_an_exact_tie(self) -> None:
-        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 8.0)]
+        workers = [_view(COORDINATOR, 4.0), _view("mac2", 8.0)]
         job = _job("j", [_spec("B", kind="build"), _spec("T1", after=["B"])], states={"B": "done"})
         res = _plan(
             [job], workers,
-            built={LOCAL_HOST: 0.0, "mac2": 0.0004},
+            built={COORDINATOR: 0.0, "mac2": 0.0004},
         )
-        self.assertEqual(res.placed[("j", "T1")]["host"], LOCAL_HOST)
-        self.assertEqual(_started_on(res), {LOCAL_WORKER_NAME: 1})
+        self.assertEqual(res.placed[("j", "T1")]["host"], COORDINATOR)
+        self.assertEqual(_started_on(res), {COORDINATOR: 1})
 
 
 class TestRevision(unittest.TestCase):
     def test_an_unstarted_shard_is_placed_again_and_a_started_one_never_moves(self) -> None:
         specs = [_spec("A", expected_s=1000.0), _spec("B", expected_s=1000.0)]
-        # Tick 1: the dispatcher host is full, mac2 free but paced to one start: A starts on mac2,
+        # Tick 1: the coordinator is full, mac2 free but paced to one start: A starts on mac2,
         # B is placed there too and waits.
-        workers = [_view(LOCAL_WORKER_NAME, 4.0, _running(LOCAL_WORKER_NAME, 4, ends_in_s=3000.0)),
+        workers = [_view(COORDINATOR, 4.0, _running(COORDINATOR, 4, ends_in_s=3000.0)),
                    _view("mac2", 8.0, max_starts=1)]
         res = _plan([_job("j", specs)], workers)
         self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("A", "mac2")])
         tick1 = res
-        # Tick 2: A runs on mac2, mac2 has filled up and the dispatcher host is free: B goes
+        # Tick 2: A runs on mac2, mac2 has filled up and the coordinator is free: B goes
         # home, A stays where it runs.
         a = RunningShardView(job_id="j", shard_id="A", who="alice", team="default", prio="medium", writes=[],
                              pools={}, bound_gib=0.5, mem_gib=0.5, counted_cores=1.0, started_at=NOW,
                              expected_s=1000.0, worker="mac2")
-        workers = [_view(LOCAL_WORKER_NAME, 4.0),
+        workers = [_view(COORDINATOR, 4.0),
                    _view("mac2", 8.0, [a, *_running("mac2", 7, ends_in_s=3000.0)])]
         res = _plan([_job("j", specs, states={"A": "running"}, running=True)], workers)
-        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("B", LOCAL_WORKER_NAME)])
+        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("B", COORDINATOR)])
         self.assertEqual(tick1.placed[("j", "B")]["host"], "mac2")
         self.assertNotIn(("j", "A"), res.placed)
 

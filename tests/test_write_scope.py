@@ -1,17 +1,16 @@
-"""Write sets conflict only in the tree where both runs land.
+"""Write sets conflict only in the tree where both runs land: one job's on one host (Q2).
 
-A run in the shared workspace and a build instance in a worker's per-job host tree may write the
-same submitted paths without conflict. Runs in one host tree still exclude each other, as do runs
-in the shared workspace.
+Runs of different jobs, or of one job on different hosts, may write the same submitted paths
+without conflict. Runs of one job on one host still exclude each other.
 """
 
 from __future__ import annotations
 
 import unittest
 
-from dasteam.queue.dispatcher import LOCAL_WORKER_NAME
-from dasteam.queue.scheduler import LOCAL_HOST, RunningShardView, WorkerView
+from dasteam.queue.scheduler import RunningShardView, WorkerView
 from test_shard_placement import _job, _plan, _running, _spec, _view
+from cluster import COORDINATOR
 
 WS = "/ws"
 OUT = f"{WS}/out"
@@ -40,7 +39,7 @@ def _writer(worker: str, *, job_id: str = "writer", host_tree: bool = False) -> 
 def _workers(running: list[RunningShardView] | None = None) -> list[WorkerView]:
     running = running or []
     return [
-        _view(LOCAL_WORKER_NAME, 4.0, [r for r in running if r.worker == LOCAL_WORKER_NAME]),
+        _view(COORDINATOR, 4.0, [r for r in running if r.worker == COORDINATOR]),
         _view("m2", 4.0, [r for r in running if r.worker == "m2"]),
     ]
 
@@ -50,25 +49,25 @@ class TestWriteScope(unittest.TestCase):
         # The d7e2 shape: identical paths, a writer in the submitter's workspace, and B@m2
         # writing in m2's host tree for its job.
         job = _instance_job("smoke", ["B"], "m2")
-        res = _plan([job], _workers([_writer(LOCAL_WORKER_NAME)]))
+        res = _plan([job], _workers([_writer(COORDINATOR)]))
         key = ("smoke", "B@m2")
         self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("B@m2", "m2")])
         self.assertNotIn(key, res.blocked_reasons)
 
     def test_placement_does_not_delay_host_tree_for_workspace_writer(self) -> None:
         job = _job("placement", [_spec("B", kind="build", writes=[OUT])])
-        res = _plan([job], _workers([_writer(LOCAL_WORKER_NAME)]))
+        res = _plan([job], _workers([_writer(COORDINATOR)]))
         placed = res.placed[("placement", "B")]
         self.assertEqual(placed["host"], "m2")
         self.assertEqual(placed["start_s"], 0.0)
         self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("B", "m2")])
 
     def test_host_tree_writer_does_not_hold_local_writer(self) -> None:
-        job = _instance_job("local", ["B"], LOCAL_HOST)
+        job = _instance_job("local", ["B"], COORDINATOR)
         running = _writer("m2", job_id="remote", host_tree=True)
         res = _plan([job], _workers([running]))
-        key = ("local", f"B@{LOCAL_HOST}")
-        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [(f"B@{LOCAL_HOST}", LOCAL_WORKER_NAME)])
+        key = ("local", f"B@{COORDINATOR}")
+        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [(f"B@{COORDINATOR}", COORDINATOR)])
         self.assertNotIn(key, res.blocked_reasons)
 
     def test_distinct_jobs_on_one_worker_do_not_conflict(self) -> None:
@@ -79,12 +78,17 @@ class TestWriteScope(unittest.TestCase):
         })
         self.assertEqual(res.blocked_reasons, {})
 
-    def test_local_writers_conflict(self) -> None:
-        job = _instance_job("local", ["B"], LOCAL_HOST)
-        res = _plan([job], _workers([_writer(LOCAL_WORKER_NAME)]))
-        key = ("local", f"B@{LOCAL_HOST}")
+    def test_writers_of_different_jobs_on_one_host_do_not_conflict(self) -> None:
+        job = _instance_job("local", ["B"], COORDINATOR)
+        res = _plan([job], _workers([_writer(COORDINATOR)]))
+        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [(f"B@{COORDINATOR}", COORDINATOR)])
+        self.assertNotIn(("local", f"B@{COORDINATOR}"), res.blocked_reasons)
+
+    def test_a_writer_of_the_same_job_on_its_host_conflicts(self) -> None:
+        job = _instance_job("same", ["B"], COORDINATOR)
+        res = _plan([job], _workers([_writer(COORDINATOR, job_id="same")]))
         self.assertEqual(res.starts, [])
-        self.assertEqual(res.blocked_reasons[key], "writes")
+        self.assertEqual(res.blocked_reasons[("same", f"B@{COORDINATOR}")], "writes")
 
     def test_writers_of_one_job_on_one_host_conflict(self) -> None:
         job = _instance_job("same", ["B1", "B2"], "m2")
@@ -95,25 +99,15 @@ class TestWriteScope(unittest.TestCase):
         self.assertEqual(len(blocked), 1)
         self.assertEqual(next(iter(blocked))[0], "same")
 
-    def test_aged_workspace_hold_does_not_hold_host_tree_writer(self) -> None:
-        held = _instance_job("held", ["B"], LOCAL_HOST, prio="high")
+    def test_an_aged_hold_does_not_hold_another_jobs_writer(self) -> None:
+        held = _instance_job("held", ["B"], COORDINATOR, prio="high")
         held["created_at"] = 0.0
         held["shards"][-1]["ready_at"] = 0.0
         remote = _instance_job("remote", ["B"], "m2")
-        res = _plan([held, remote], _workers([_writer(LOCAL_WORKER_NAME)]))
-        self.assertEqual(res.aged_hold_for, ("held", f"B@{LOCAL_HOST}"))
+        res = _plan([held, remote], _workers([_writer(COORDINATOR, job_id="held")]))
+        self.assertEqual(res.aged_hold_for, ("held", f"B@{COORDINATOR}"))
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("remote", "m2")])
         self.assertNotIn(("remote", "B@m2"), res.blocked_reasons)
-
-    def test_aged_workspace_hold_still_holds_workspace_writer(self) -> None:
-        held = _instance_job("held", ["B"], LOCAL_HOST, prio="high")
-        held["created_at"] = 0.0
-        held["shards"][-1]["ready_at"] = 0.0
-        local = _instance_job("local", ["B"], LOCAL_HOST)
-        res = _plan([held, local], _workers([_writer(LOCAL_WORKER_NAME)]))
-        self.assertEqual(res.aged_hold_for, ("held", f"B@{LOCAL_HOST}"))
-        self.assertEqual(res.starts, [])
-        self.assertEqual(res.blocked_reasons[("local", f"B@{LOCAL_HOST}")], "aged-hold-writes")
 
 
 if __name__ == "__main__":

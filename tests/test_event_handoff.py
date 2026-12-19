@@ -46,7 +46,7 @@ class TestEventHandoff(unittest.TestCase):
             root = Path(os.path.realpath(td))
             cfg = load_config(home=root / "home", allow_unsafe_fs=True)
             store = LocalStore(cfg)
-            disp = Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
+            disp = Dispatcher(store, cfg, queue_name="default")
             calls = 0
 
             class BrokenEvents:
@@ -100,7 +100,7 @@ class TestEventHandoff(unittest.TestCase):
             remote_store = RemoteStore(remote_cfg, url)
             store = LocalStore(cfg)
             worker = QueueWorker(remote_store, worker_config(remote_cfg, root / "git"), name="mac2", queue_name="default", qcfg_override=qcfg, containment=PosixPgidBackend(), work_home=root / "worker", checkouts_dir=root / "worker" / "checkouts")
-            disp = Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
+            disp = Dispatcher(store, cfg, queue_name="default")
             worker_thread = threading.Thread(target=worker.serve, kwargs={"interval_s": 30.0}, daemon=True)
             disp_thread = threading.Thread(target=disp.serve, kwargs={"interval_s": 30.0}, daemon=True)
             started_threads: list[threading.Thread] = []
@@ -121,13 +121,12 @@ class TestEventHandoff(unittest.TestCase):
                         base_dir=ws, queue_cfg=qcfg)
                     submit_commit(store, root / "git", manifest, job_id="event", queue_name="default", who="alice",
                                   team="default", prio="medium", label="event")
-                    with mock.patch.object(disp.sampler, "sample", return_value=_metrics(swap_out_mib_s=8.0)):
-                        disp_thread.start()
-                        started_threads.append(disp_thread)
-                        deadline = time.monotonic() + 5.0
-                        while (store.get_job("event") or {}).get("state") != "done":
-                            self.assertLess(time.monotonic(), deadline, "remote handoffs waited for a heartbeat")
-                            time.sleep(0.01)
+                    disp_thread.start()
+                    started_threads.append(disp_thread)
+                    deadline = time.monotonic() + 5.0
+                    while (store.get_job("event") or {}).get("state") != "done":
+                        self.assertLess(time.monotonic(), deadline, "remote handoffs waited for a heartbeat")
+                        time.sleep(0.01)
                 events = [json.loads(line) for line in disp.events.path.read_text(encoding="utf-8").splitlines()]
                 (start,) = [event for event in events if event.get("ev") == "start"]
                 (end,) = [event for event in events if event.get("ev") == "end"]

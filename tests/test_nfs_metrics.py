@@ -200,32 +200,27 @@ class _FakeNfs:
 
 
 class TestNfsLogging(unittest.TestCase):
-    def test_worker_and_local_samples_reach_the_tick_event_and_top(self) -> None:
+    def test_a_workers_samples_reach_the_tick_event_and_top(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = load_config(home=root / "home", allow_unsafe_fs=True)
             cfg.queues["default"] = QueueConfig(mem_reserve_gib=0.0, mem_kill_gib=0.0)
             store = LocalStore(cfg)
-            disp = Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
+            disp = Dispatcher(store, cfg, queue_name="default")
             worker = QueueWorker(store, worker_config(cfg), name="nfsbox", queue_name="default", containment=PosixPgidBackend(),
                                  work_home=root / "w", checkouts_dir=root / "w" / "checkouts")
-            local = {"/mnt/l": {"ops_s": 3.0, "meta": {"ops_s": 3.0, "rtt_ms": 0.5, "exec_ms": 0.6}}}
             worker.nfs_sampler = _FakeNfs(EXPECTED)  # type: ignore[assignment]
-            disp.nfs_sampler = _FakeNfs(local)  # type: ignore[assignment]
             self.assertEqual(worker.tick()["nfs"], EXPECTED)
             summary = disp.tick()
             [tick] = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"tick"' in ln]
-            self.assertEqual(tick["nfs"], local)
             self.assertEqual(tick["workers"]["nfsbox"]["nfs"], EXPECTED)
             line = _format_workers_line([{"name": "nfsbox", **summary["workers"]["nfsbox"]}], Style(False))
             self.assertIn("nfs meta 6ms", line)
 
             worker.nfs_sampler = _FakeNfs(None)  # type: ignore[assignment]
-            disp.nfs_sampler = _FakeNfs(None)  # type: ignore[assignment]
             self.assertNotIn("nfs", worker.tick())
             disp.tick()
             tick = [json.loads(ln) for ln in disp.events.path.read_text().splitlines() if '"ev":"tick"' in ln][-1]
-            self.assertNotIn("nfs", tick)
             self.assertNotIn("nfs", tick["workers"]["nfsbox"])
 
     def test_runner_receipt_carries_the_hosts_metadata_latency_over_the_run(self) -> None:

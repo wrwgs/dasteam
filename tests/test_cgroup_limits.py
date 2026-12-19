@@ -1,5 +1,5 @@
-"""The queue keeps its cgroup limits: the dispatcher and each worker read them every tick and
-write back one that something outside the queue changed (`ContainmentBackend.restore_limits`).
+"""The queue keeps its cgroup limits: each worker reads them every tick and writes back one that
+something outside the queue changed (`ContainmentBackend.restore_limits`); the dispatcher logs it.
 
 Every cgroup here is a directory in the test's own temporary directory, and every store and log
 is under its own temporary home: nothing reaches the machine's cgroups or a live queue.
@@ -75,37 +75,9 @@ class TestQueueKeepsItsCgroupLimits(unittest.TestCase):
         write.assert_not_called()
         self.assertEqual(self._limits(backend), SET)
 
-    def test_dispatcher_restores_a_changed_limit_at_its_next_tick(self) -> None:
-        backend = self._cgroup("testq")
-        disp = Dispatcher(self._store(), self.cfg, queue_name="testq", containment=backend)
-        disp._acquire_lock()
-        try:
-            for n in LIMITS:  # unchanged files are not written: their times stay
-                os.utime(backend.root / n, ns=(1_000_000_000, 1_000_000_000))
-            disp.tick()
-            self.assertEqual({n: (backend.root / n).stat().st_mtime_ns for n in LIMITS},
-                             dict.fromkeys(LIMITS, 1_000_000_000))
-            self.assertEqual(self._events(), [])
-            # What a process outside the queue did to the live queue's cgroup.
-            (backend.root / "cpu.max").write_text("max 100000", encoding="utf-8")
-            (backend.root / "memory.high").write_text("max", encoding="utf-8")
-            err = io.StringIO()
-            with redirect_stderr(err):
-                disp.tick()
-            self.assertEqual(self._limits(backend), SET)
-            self.assertEqual(self._events(), [
-                {"ev": "limits_restored", "file": "memory.high", "old": "max", "new": SET["memory.high"]},
-                {"ev": "limits_restored", "file": "cpu.max", "old": "max 100000", "new": SET["cpu.max"]},
-            ])
-            self.assertEqual(sum("restored to" in ln for ln in err.getvalue().splitlines()), 2, err.getvalue())
-            disp.tick()
-            self.assertEqual(len(self._events()), 2)
-        finally:
-            disp._release_lock()
-
     def test_worker_restores_a_changed_limit_and_the_dispatcher_logs_it_once(self) -> None:
-        dbackend, wbackend = self._cgroup("testq"), self._cgroup("testq-w-w1")
-        disp = Dispatcher(self._store(), self.cfg, queue_name="testq", containment=dbackend)
+        wbackend = self._cgroup("testq-w-w1")
+        disp = Dispatcher(self._store(), self.cfg, queue_name="testq")
         worker = QueueWorker(self._store(), worker_config(self.cfg), name="w1", queue_name="testq",
                              qcfg_override=QueueConfig(name="testq"), containment=wbackend, work_home=self.home, checkouts_dir=self.home / "checkouts")
         disp._acquire_lock()

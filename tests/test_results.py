@@ -23,7 +23,6 @@ from pathlib import Path
 from unittest import mock
 
 from dasteam.config import MachineConfig, QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import cli, results, source
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
@@ -31,15 +30,14 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
     CandidateShard,
     apply_id,
-    home_reasons,
     _WorkerState,
     job_terminal_state,
     shard_specs,
-    writes_home_wait,
 )
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
+from cluster import BUSY, Cluster
 from test_git_source import _Case, _git, _repo, coordinator, over_ssh
 
 BINARY = bytes(range(256)) * 4 + b"\0\r\n\xff"
@@ -90,6 +88,8 @@ def _git_state(ws: Path) -> tuple[bytes, str, str, str]:
 
 
 # -- the result functions alone ------------------------------------------------------------------
+
+COORDINATOR = "coordinator"  # the coordinator's build server (`Cluster`)
 
 class TestResultFunctions(_Case):
     """`make_result` and `apply_result` on two clones of one repository: the writer's tree and the
@@ -405,26 +405,24 @@ with mock.patch.object(results.os, "rename", kill_after_rename):
                                 commit=self.snap.commit, overlays=[], paths=["res"], job="j1", shard="W",
                                 max_file_bytes=10, max_total_bytes=2**30)
 
-    def test_classify_writes_keeps_outside_and_ignored_writes_home(self) -> None:
+    def test_classify_writes_names_outside_and_ignored_writes(self) -> None:
         manifest = {"workspace": str(self.ws), "source": self.snap.manifest_source(), "shards": [
             {"id": "W", "kind": "task", "writes": [str(self.ws / "res")]},
             {"id": "O", "kind": "task", "writes": [str(self.tmp / "elsewhere")]},
             {"id": "I", "kind": "task", "writes": [str(self.ws / "out" / "log")]},
             {"id": "B", "kind": "build", "writes": [str(self.ws / "out")]},
         ]}
-        results.classify_writes(manifest, self.snap.root)
+        unreturned = results.classify_writes(manifest, self.snap.root)
         self.assertEqual(manifest["source"]["writes"], {"W": ["res"], "I": ["out/log"], "B": ["out"]})
-        self.assertEqual(manifest["source"]["writes_home"], {"O": "writes-outside", "I": "writes-ignored"})
+        self.assertEqual(unreturned, {"O": "writes-outside", "I": "writes-ignored"})
 
 
 # -- placement -----------------------------------------------------------------------------------
 
-def _job(shards: list[dict], rows: list[dict] | None = None, *, source_writes: bool = True) -> dict:
+def _job(shards: list[dict], rows: list[dict] | None = None) -> dict:
     src = {"project": "p", "commit": "c" * 40, "tree": "t" * 40, "root": "/ws"}
-    if source_writes:
-        src["writes"] = {s["id"]: [os.path.relpath(w, "/ws") for w in s.get("writes") or []] for s in shards
-                         if all(w.startswith("/ws") for w in s.get("writes") or [])}
-        src["writes_home"] = {s["id"]: "writes-outside" for s in shards if s["id"] not in src["writes"]}
+    src["writes"] = {s["id"]: [os.path.relpath(w, "/ws") for w in s.get("writes") or []] for s in shards
+                     if all(w.startswith("/ws") for w in s.get("writes") or [])}
     return {"id": "j1", "manifest": {"workspace": "/ws", "source": src, "shards": shards},
             "shards": rows if rows is not None else [{"shard_id": s["id"], "state": "pending"} for s in shards]}
 
@@ -439,53 +437,32 @@ SHARDS = [
 
 
 class TestPlacement(unittest.TestCase):
-    def test_a_writer_whose_writes_come_back_is_not_bound_home_nor_is_a_shard_after_it(self) -> None:
-        # O writes outside the job's repositories: it runs only on the dispatcher's host (`outside`).
-        self.assertEqual(home_reasons(_job(SHARDS)), {"O": "outside", "P": "outside"})
-
-    def test_a_job_submitted_before_results_keeps_its_writers_home(self) -> None:
-        self.assertEqual(home_reasons(_job(SHARDS, source_writes=False)),
-                         {"W": "writes", "S": "writes", "O": "outside", "P": "outside"})
-
     def test_a_worker_without_checkouts_takes_no_shard(self) -> None:
         job = _job(SHARDS)
         specs = shard_specs(job)
         cand = CandidateShard(job_id="j1", shard_id="S", who="a", team="t", prio="medium", spec=specs["S"],
                               ready_at=0.0, bound_gib=0.5, need_cores=1.0, expected_s=1.0, has_commit=True)
-        base = dict(name="m2", allow_exclusive=False, is_local=False,
+        base = dict(name="m2", allow_exclusive=False,
                     cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=10.0, active_mem_items=[],
                     running=[], running_count=0, backpressure=None, max_starts=4)
         self.assertEqual(_WorkerState(**base, checkouts=False).ineligible_reason(cand, None), "no-checkouts")
         self.assertIsNone(_WorkerState(**base, checkouts=True).ineligible_reason(cand, None))
 
-    def test_a_shard_after_a_writer_that_ran_elsewhere_waits_home_until_its_result_is_applied(self) -> None:
-        rows = [{"shard_id": "B", "state": "done"}, {"shard_id": "W", "state": "done",
-                                                      "result": {"commit": "r" * 40, "n_files": 1}},
-                {"shard_id": "S", "state": "ready"}]
-        job = _job(SHARDS[:3], rows)
-        specs = shard_specs(job)
-        self.assertEqual(writes_home_wait(job, specs, "S"), "writes-applying:W")
-        rows[1]["result"]["apply"] = {"state": "kept", "clashes": ["res/b.txt"]}
-        self.assertEqual(writes_home_wait(job, specs, "S"), "writes-kept:W")
-        rows[1]["result"]["apply"] = {"state": "applied"}
-        self.assertIsNone(writes_home_wait(job, specs, "S"))
-        rows[1]["result"] = {"commit": "r" * 40, "home": True, "apply": {"state": "applied"}}
-        self.assertIsNone(writes_home_wait(job, specs, "S"))  # it ran home: its writes are there
-
     def test_a_job_ends_only_once_its_apply_rows_have_ended(self) -> None:
         rows = [{"shard_id": s, "state": "done"} for s in ("B", "W", "S")]
-        rows.append({"shard_id": apply_id("W"), "state": "ready", "instance_of": "W"})
+        rows.append({"shard_id": apply_id("W", COORDINATOR), "state": "ready", "instance_of": "W"})
         job = _job(SHARDS[:3], rows)
         self.assertIsNone(job_terminal_state(job))
         rows[-1]["state"] = "done"
         self.assertEqual(job_terminal_state(job), "done")
-        self.assertEqual(shard_specs(job)[apply_id("W")]["writes"], ["/ws/res"])
+        self.assertEqual(shard_specs(job)[apply_id("W", COORDINATOR)]["writes"], ["/ws/res"])
 
 
 # -- end to end: a dispatcher and two workers with checkouts -------------------------------------
 
 class _ResultsCase(_Case):
-    """A dispatcher on a queue with a git server (one core, so builds go to the workers), and
+    """A dispatcher on a queue with a git server, the coordinator's build server (one core, so
+    builds go to the workers; results are applied there, on the submitting machine), and
     workers m2 (16 cores, 10 GiB free) and m3 (8 cores, 40 GiB free), both with checkouts.
     A job: build B, writer W after it (declares `res`), and the `extra` shards."""
 
@@ -497,24 +474,31 @@ class _ResultsCase(_Case):
                                                  cpu_limit_cores=1.0, git_root=str(self.git_root),
                                                  submit_untracked_max_mib=1.0)
         self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
-        worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)))
-        self.workers = {name: QueueWorker(
-            self.store, worker_cfg, name=name, queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
-            work_home=self.tmp / f"home-{name}", checkouts_dir=self.tmp / f"checkouts-{name}",
-            mirror_root=str(self.tmp / f"mirror-{name}")) for name in ("m2", "m3")}
-        self.metrics = {"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)}
+        self.c = Cluster(self.store, self.cfg, self.tmp, lock=False)
+        self.c.load[self.c.coordinator] = _metrics(16.0, 40.0)
+        for name in ("m2", "m3"):  # each on its own machine, of its name
+            worker_cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)),
+                                             queue_local_name=name)
+            self.c.add_worker(name, cfg=worker_cfg, work_home=self.tmp / f"home-{name}",
+                              checkouts_dir=self.tmp / f"checkouts-{name}", mirror_root=str(self.tmp / f"mirror-{name}"))
+        self.c.load.update({"m2": _metrics(16.0, 10.0), "m3": _metrics(8.0, 40.0)})
+
+    @property
+    def disp(self) -> Dispatcher:
+        return self.c.disp
+
+    @property
+    def workers(self) -> dict[str, QueueWorker]:
+        return self.c.workers
 
     def tearDown(self) -> None:
-        for w in self.workers.values():
-            if w._trash_thread is not None:
-                w._trash_thread.join(30.0)
-            w._release_lock()
-        self.disp._release_lock()
+        self.c.close()
         self.store.close()
         super().tearDown()
 
-    def submit(self, job_id: str, extra: list[dict] | None = None, writer: str = WRITER) -> dict:
+    def submit(self, job_id: str, extra: list[dict] | None = None, writer: str = WRITER,
+               machine: str | None = None) -> dict:
+        """`machine`: the machine it is submitted on (by default the dispatcher's)."""
         raw = {
             "workspace": str(self.ws),
             "shards": [
@@ -530,7 +514,8 @@ class _ResultsCase(_Case):
                                                                       cpu_limit_cores=None))
         snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
-        manifest["source"] = snap.manifest_source()
+        # As submit records it: its results are applied on that machine.
+        manifest["source"] = {**snap.manifest_source(), "machine": machine or self.cfg.queue_local_name}
         results.classify_writes(manifest, snap.root)
         self.store.submit_job(job_id=job_id, queue_name="default", who="alice", team="default", prio="medium",
                               label="results", manifest=manifest)
@@ -538,11 +523,7 @@ class _ResultsCase(_Case):
         return manifest
 
     def tick(self) -> None:
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics(16.0, 40.0)):
-            self.disp.tick()
-        for name, w in self.workers.items():
-            with mock.patch.object(w.sampler, "sample", return_value=self.metrics[name]):
-                w.tick()
+        self.c.tick()
 
     def run_job(self, job_id: str, *, before: callable | None = None) -> dict:
         """Tick until the job ends; `before(job)` runs once, before every tick."""
@@ -569,7 +550,7 @@ class _ResultsCase(_Case):
         return Path(self.row(job, sid)["log_path"]).read_text()
 
     def events(self, ev: str) -> list[dict]:
-        return [e for e in map(json.loads, self.disp.events.path.read_text().splitlines()) if e.get("ev") == ev]
+        return self.c.events(ev)
 
 
 class TestResultsEndToEnd(_ResultsCase):
@@ -585,7 +566,7 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertEqual((w["result"]["apply"]["state"], w["result"]["n_files"]), ("applied", 6))
         self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b changed")
-        self.assertEqual(self.row(job, apply_id("W"))["state"], "done")
+        self.assertEqual(self.row(job, apply_id("W", COORDINATOR))["state"], "done")
         self.assertEqual(_git_state(self.ws), before)  # the apply wrote no index, HEAD, stash or branch
         self.assertEqual([e["shard"] for e in self.events("writes_applied")], ["W"])
 
@@ -629,6 +610,35 @@ class TestResultsEndToEnd(_ResultsCase):
         # The workspace's index, HEAD, branch and object store are as before: only its files changed.
         self.assertEqual((_git_state(self.ws), _git(self.ws, "count-objects", "-v")), before)
 
+    def test_a_result_is_applied_by_the_worker_of_the_machine_the_job_was_submitted_on(self) -> None:
+        # Submitted on m3's machine (its workspace is there): W runs on m2, its apply on m3.
+        self.start()
+        self.submit("j5", machine="m3")
+        job = self.run_job("j5")
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        self.assertEqual(self.row(job, "W")["attempt_host"], f"{REMOTE_HOST_PREFIX}m2")
+        ap = self.row(job, apply_id("W", "m3"))
+        self.assertEqual((ap["state"], ap["attempt_host"], ap["tree"]), ("done", f"{REMOTE_HOST_PREFIX}m3", "home"))
+        self.assertNotIn(apply_id("W", COORDINATOR), [s["shard_id"] for s in job["shards"]])
+        self.assertEqual(self.row(job, "W")["result"]["apply"]["state"], "applied")
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
+
+    def test_a_result_of_a_machine_without_a_worker_online_is_kept_for_queue_apply_there(self) -> None:
+        self.start()
+        self.submit("j6", machine="laptop")
+        job = self.run_job("j6")
+        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+        self.assertFalse([s for s in job["shards"] if s.get("instance_of") == "W"])  # no apply row
+        self.assertFalse((self.ws / "res" / "new.txt").exists())
+        self.assertIn("kept: no worker of machine laptop is online (queue apply j6 --shard W)",
+                      "\n".join(results.summaries(job)))
+        # `queue apply` on that machine takes the result the dispatcher kept.
+        args = argparse.Namespace(job_id="j6", shard=[], force=False, diff=False)
+        out = self._capture(lambda: self.assertEqual(cli._apply_results(self.store, str(self.git_root), args), 0))
+        self.assertIn("W: applied 6 files", out)
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
+        self.assertEqual(self.row(self.store.get_job("j6"), "W")["result"]["apply"]["state"], "applied")
+
     def test_control_2_force_overwrites_the_clashing_files_and_names_them(self) -> None:
         self.start()
         self.submit("j2f")
@@ -650,7 +660,8 @@ class TestResultsEndToEnd(_ResultsCase):
         # The apply row's receipt (kept) handled again, late: it holds no claim, so writes nothing.
         job = self.store.get_job("j11")
         updates: list[dict] = []
-        self.disp._take_result(job, self.row(job, apply_id("W")), {"id": apply_id("W"), "instance_of": "W"},
+        aid = apply_id("W", COORDINATOR)
+        self.disp._take_result(job, self.row(job, aid), {"id": aid, "instance_of": "W"},
                                {"apply": {"state": "kept", "clashes": ["res/b.txt"]}}, updates, time.time(),
                                worker=None, state="done")
         if updates:
@@ -671,20 +682,19 @@ class TestResultsEndToEnd(_ResultsCase):
             fn()
         return buf.getvalue()
 
-    def test_control_3_a_shard_after_the_writer_sees_its_writes_on_another_host_and_at_home(self) -> None:
+    def test_control_3_a_shard_after_the_writer_sees_its_writes_on_another_host(self) -> None:
         self.start()
         # S may not run on m2 (a test's stand-in for a host that cannot take it): it runs on m3.
-        # H writes outside the repository: it runs at home, after W's result was applied there.
         self.submit("j3", extra=[
             {"id": "S", "kind": "task", "after": ["W"], "cores": 1, "mem_gib": 0.5, "expected_s": 30,
              "cmd": [sys.executable, "-c", READER]},
-            {"id": "H", "kind": "task", "after": ["W"], "outputs": [str(self.tmp / "outside")], "cores": 1,
-             "mem_gib": 0.5, "expected_s": 30, "cmd": [sys.executable, "-c", READER]},
         ])
         real = _WorkerState.ineligible_reason
 
         def not_s_on_m2(w: _WorkerState, cand: CandidateShard, target: str | None) -> str | None:
-            return "test:not-m2" if (w.name, cand.shard_id) == ("m2", "S") else real(w, cand, target)
+            if (w.name, cand.shard_id) == ("m2", "S"):
+                return "test:elsewhere"
+            return real(w, cand, target)
         with mock.patch.object(_WorkerState, "ineligible_reason", not_s_on_m2):
             job = self.run_job("j3")
         self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
@@ -693,32 +703,6 @@ class TestResultsEndToEnd(_ResultsCase):
         sees = "sees new from v1 | b changed | False | new.txt | True | False\n"
         self.assertIn(sees, self.log(job, "S"))  # in m3's checkout, without the undeclared write
         self.assertIn("checkouts-m3/.checkouts/", self.log(job, "S"))
-        self.assertEqual(self.row(job, "H")["tree"], "home")
-        self.assertIn(sees, self.log(job, "H"))
-        self.assertGreaterEqual(float(self.row(job, "H")["started_at"]),
-                                float(self.row(job, apply_id("W"))["ended_at"]))
-
-    def test_a_writer_at_home_writes_there_and_a_shard_after_it_on_a_worker_sees_its_result(self) -> None:
-        self.start()
-        self.submit("j3h", extra=[{"id": "S", "kind": "task", "after": ["W"], "cores": 1, "mem_gib": 0.5,
-                                   "expected_s": 30, "cmd": [sys.executable, "-c", READER]}])
-        real = _WorkerState.ineligible_reason
-
-        def placed(w: _WorkerState, cand: CandidateShard, target: str | None) -> str | None:
-            if (cand.shard_id == "W" and not w.is_local) or (cand.shard_id == "S" and w.name != "m3"):
-                return "test:placed"
-            return real(w, cand, target)
-        with mock.patch.object(_WorkerState, "ineligible_reason", placed):
-            job = self.run_job("j3h")
-        self.assertEqual(job["state"], "done", json.dumps(job["shards"]))
-        w = self.row(job, "W")
-        self.assertEqual(w["tree"], "home")
-        self.assertEqual((w["result"]["home"], w["result"]["apply"]["state"], w["result"]["n_files"]),
-                         (True, "applied", 6))
-        self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])  # nothing to apply
-        self.assertTrue((self.ws / "stray.txt").exists())  # at home every write lands, as before
-        self.assertEqual(self.row(job, "S")["attempt_host"], f"{REMOTE_HOST_PREFIX}m3")
-        self.assertIn("sees new from v1 | b changed | False | new.txt | True | False\n", self.log(job, "S"))
 
     def test_the_diff_of_a_result_and_the_sweep_of_its_refs(self) -> None:
         self.start()
@@ -752,7 +736,7 @@ class TestResultsEndToEnd(_ResultsCase):
         w = self.row(job, "W")
         self.assertEqual((job["state"], w["state"], w["attempt_host"]), ("failed", "failed", f"{REMOTE_HOST_PREFIX}m2"))
         self.assertEqual(w["result"]["apply"], {"state": "kept", "clashes": [], "reason": "the shard failed"})
-        self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])
+        self.assertNotIn(apply_id("W", COORDINATOR), [s["shard_id"] for s in job["shards"]])
         self.assertFalse((self.ws / "res" / "new.txt").exists())
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b1")
         self.assertIn("writes of W: kept: the shard failed (queue apply j8 --shard W)", "\n".join(results.summaries(job)))
@@ -841,6 +825,53 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertEqual((job["state"], w["state"], w["exit_code"]), ("failed", "failed", results.RESULT_EXIT))
         self.assertIn("over the", w["result"]["error"])
         self.assertFalse((self.ws / "res" / "new.txt").exists())
+
+
+def _writer_of(tag: str) -> str:
+    """A writer that writes `res/new.txt` (as every job's writer here does) and a file of its own."""
+    return ("import pathlib\n"
+            f"pathlib.Path('res/new.txt').write_text('new from job {tag}')\n"
+            f"pathlib.Path('res/only-{tag}.txt').write_text('only job {tag}')\n")
+
+
+class TestTwoJobsApplyTheSamePath(_ResultsCase):
+    def test_control_both_apply_rows_run_at_once_and_exactly_one_result_is_applied(self) -> None:
+        # Two jobs submitted from one workspace (on m3's machine), each with a writer of
+        # `res/new.txt`. Apply rows of different jobs do not exclude each other (a write scope is
+        # one job's on one host): held until both writers are done, both start in one tick.
+        self.c.load["m3"] = BUSY
+        self.start()
+        self.submit("ja", writer=_writer_of("a"), machine="m3")
+        self.submit("jb", writer=_writer_of("b"), machine="m3")
+        rows = {"ja": apply_id("W", "m3"), "jb": apply_id("W", "m3")}
+
+        def both_ready() -> bool:
+            jobs = {j: self.store.get_job(j) for j in rows}
+            return all(self.row(jobs[j], "W")["state"] == "done" and rows[j] in [s["shard_id"] for s in jobs[j]["shards"]]
+                       for j in rows)
+        deadline = time.time() + 60.0
+        while not both_ready():
+            self.assertLess(time.time(), deadline, "the writers did not end")
+            self.tick()
+            time.sleep(0.05)
+        self.c.load["m3"] = _metrics(8.0, 40.0)
+        self.c.tick_workers()  # m3 has room again
+        self.tick()
+        self.assertEqual({j: self.row(self.store.get_job(j), rows[j])["state"] for j in rows},
+                         {"ja": "running", "jb": "running"})  # at once, on the submitting machine
+        jobs = {j: self.run_job(j) for j in rows}
+        applied = {j: self.row(jobs[j], "W")["result"]["apply"] for j in rows}
+        self.assertEqual(sorted(a["state"] for a in applied.values()), ["applied", "kept"], json.dumps(applied))
+        [won] = [j for j, a in applied.items() if a["state"] == "applied"]
+        [lost] = [j for j, a in applied.items() if a["state"] == "kept"]
+        self.assertEqual(applied[lost]["clashes"], ["res/new.txt"])  # the clash is named
+        self.assertIn(f"kept: clash in res/new.txt (queue apply {lost} --shard W)", "\n".join(results.summaries(jobs[lost])))
+        tag, other = won[1], lost[1]
+        # The applied result is whole; nothing of the kept one was written.
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), f"new from job {tag}")
+        self.assertEqual((self.ws / "res" / f"only-{tag}.txt").read_text(), f"only job {tag}")
+        self.assertFalse((self.ws / "res" / f"only-{other}.txt").exists())
+        self.assertEqual(sorted(p.name for p in (self.ws / "res").iterdir() if ".queue" in p.name), [])
 
 
 if __name__ == "__main__":

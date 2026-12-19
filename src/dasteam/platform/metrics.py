@@ -268,31 +268,6 @@ def _linux_meminfo() -> dict[str, float]:
     return out
 
 
-def linux_mem_breakdown() -> dict[str, float] | None:
-    """Detailed host memory breakdown (GiB) from /proc/meminfo on Linux, or None elsewhere."""
-    if sys.platform != "linux":
-        return None
-    mi = _linux_meminfo()
-    if not mi:
-        return None
-    out: dict[str, float] = {}
-    if "AnonPages" in mi:
-        out["anon"] = round(mi["AnonPages"], 2)
-    if "Active(file)" in mi and "Inactive(file)" in mi:
-        out["file"] = round(mi["Active(file)"] + mi["Inactive(file)"], 2)
-    if "Mapped" in mi:
-        out["mapped"] = round(mi["Mapped"], 2)
-    if "SReclaimable" in mi:
-        out["slab_recl"] = round(mi["SReclaimable"], 2)
-    if "SUnreclaim" in mi:
-        out["slab_unrecl"] = round(mi["SUnreclaim"], 2)
-    if "PageTables" in mi:
-        out["pagetables"] = round(mi["PageTables"], 2)
-    if "SwapTotal" in mi and "SwapFree" in mi:
-        out["swap_used"] = round(max(0.0, mi["SwapTotal"] - mi["SwapFree"]), 2)
-    return out or None
-
-
 def _linux_pswpout_bytes() -> float:
     page_sz = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
     try:

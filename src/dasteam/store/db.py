@@ -167,10 +167,11 @@ CREATE TABLE IF NOT EXISTS shards (
 );
 
 -- Where a job's build outputs are: one row per (job, build shard, host) that has them, builds
--- them or was asked to (docs/queue.md, "Build outputs per host"). `host`: `__local__` (the
--- dispatcher's host) or a worker's name; `run`: the shard row that builds them there, the build
--- itself or its instance `<build>@<host>`; `state`: pending (asked for, not started), running,
--- done, failed; `tree`: where it ran (`home`, the workspace, or `host`, the worker's copy of it).
+-- them or was asked to (docs/queue.md, "Build outputs per host"). `host`: a worker's name (`__local__`
+-- or the dispatcher's host name in a row from before every shard ran on a worker); `run`: the shard
+-- row that builds them there, the build itself or its instance `<build>@<host>`; `state`: pending
+-- (asked for, not started), running, done, failed; `tree`: where it ran (`host`, the worker's
+-- checkout; `home`, the workspace, in an old row).
 -- A row of a host whose outputs were lost (its worker went away, its tree was unusable) is
 -- deleted. `via`: how they come there, `build` (null) or `fetch:<host>` (the archive that host
 -- packs, docs/queue.md "Archive transfer"); `source`: the source identity of the tree they were

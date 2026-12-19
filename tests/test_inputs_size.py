@@ -10,7 +10,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 import zlib
 from dataclasses import replace
@@ -19,13 +18,13 @@ from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
 from dasteam.queue.cli import run_cli as queue_cli
-from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue import manifest as qm
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.rundata import NeighbourTracker, records_from_logs, record_from_series
 from dasteam.queue.runstore import RunStoreReader, decode, encode, runs_path
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
+from cluster import Cluster, git_server_toml, git_workspace
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -133,9 +132,12 @@ class TestInputsThroughSubmitAndDispatch(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
         self.ws = Path(self.tmp.name) / "ws"
-        (self.ws / ".git").mkdir(parents=True)
+        self.ws.mkdir()
         (self.ws / "a.lean").write_bytes(b"a" * 1000)
         (self.ws / "b.lean").write_bytes(b"b" * 24)
+        git_workspace(self.ws)
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(git_server_toml(Path(self.tmp.name) / "git"))
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.cfg.queues["default"] = QueueConfig(name="default", mem_reserve_gib=0.0, mem_kill_gib=0.0)
         self.store = LocalStore(self.cfg)
@@ -178,16 +180,9 @@ class TestInputsThroughSubmitAndDispatch(unittest.TestCase):
 
         # taken once: a change of an input after the submit does not reach the record
         (self.ws / "a.lean").write_bytes(b"a" * 5000)
-        disp = Dispatcher(self.store, self.cfg, queue_name="default")
-        disp._acquire_lock()
-        try:
-            for _ in range(100):
-                disp.tick()
-                if self.store.get_job(jid)["state"] in ("done", "failed"):
-                    break
-                time.sleep(0.2)
-        finally:
-            disp._release_lock()
+        with Cluster(self.store, self.cfg, self.ws.parent) as c:
+            c.run(jid)
+        disp = c.disp
         self.assertEqual(self.store.get_job(jid)["state"], "done")
         lines = {ln["shard"]: ln for ln in map(json.loads, disp.series_log.path.read_text().splitlines())}
         self.assertEqual(lines["use"]["inputs_size"], want)

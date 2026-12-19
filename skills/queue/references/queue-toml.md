@@ -23,11 +23,7 @@ required         = ["REPO_ROOT"]    # required at compile time; the submitter's 
 optional         = ["EXTRA_ROOT"]   # the submitter's value if set, else the shard runs without it (never the host's)
 dispatcher_unset = ["REPO_ROOT"]    # stripped from `queue serve` env to protect live checkouts
 
-[services.sccache]                  # started once by `queue serve` outside shard containment
-cmd      = ["sccache", "--start-server"]
-procs    = ["sccache"]              # process names whose trees are its memory (default: cmd's name)
-env      = { SCCACHE_IDLE_TIMEOUT = "0" }
-optional = true
+# [services] is retired (ignored with a note): a shared service is the machine's, in its config.toml
 
 [defaults]
 cwd_base   = "${REPO_ROOT}"         # base dir for relative cwd/outputs/inputs (default: file dir)
@@ -110,7 +106,7 @@ message = "the inspection needs its producer in the same job"
 
 ## Rules & Contracts
 - **`${VAR}` interpolation**: works inside strings, arrays, and tables under `[defaults]`, `[nodes]`, and `[generators]`; unset variables fail fast at compile time. `${QUEUE_TOML_DIR}` is the directory of the `queue.toml` itself, for scripts kept beside it.
-- **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after` (required for a node that is no build: the build nodes it needs, or `[]` when it needs none), `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`), `inputs` (the files whose size determines the shard's cost, e.g. the source files it checks; each must exist or lie in an ancestor's `outputs`; their count and total size are taken once at submit and recorded with each run for the resource model; an input not yet written, a directory or one that cannot be `stat`-ed counts as unknown), `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s; it does not lift the queue's 1800s ceiling per shard, which kills), `pools` (e.g. `{ gpu = 1 }`; `{ exclusive = 1 }` empties the dispatcher host for the shard (remote workers continue) and needs an architect's approval), `profile` (optional history profile name for resource learning), `mem_cap_gib`, `env`, `label`.
+- **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after` (required for a node that is no build: the build nodes it needs, or `[]` when it needs none), `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`), `inputs` (the files whose size determines the shard's cost, e.g. the source files it checks; each must exist or lie in an ancestor's `outputs`; their count and total size are taken once at submit and recorded with each run for the resource model; an input not yet written, a directory or one that cannot be `stat`-ed counts as unknown), `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s; it does not lift the queue's 1800s ceiling per shard, which kills), `pools` (e.g. `{ gpu = 1 }`; `{ exclusive = 1 }` empties one host whose machine allows it for the shard (the others continue) and needs an architect's approval), `profile` (optional history profile name for resource learning), `mem_cap_gib`, `env`, `label`.
 - **Write-set safety**: two nodes whose `outputs` overlap must have a transitive `after` edge; concurrent overlapping writes are rejected at compile time.
 - **Memory**: never declare RAM guesses; `queue` learns private-memory bounds automatically from measured runs.
 - **Generator contract**: `queue` runs `cmd` in `cwd_base`, passing each `--param k=v` as both CLI flags `--<k> <v>` and env var `QUEUE_PARAM_<K>=<v>`. The script prints JSON to stdout as `{"shards": [...]}` (or a bare JSON list `[...]`). Generated shards with no `after` automatically depend on the generator's `after` nodes; a generator without `after` writes `after` into each shard that is no build.
@@ -163,7 +159,7 @@ max_shard_mem_cap_gib = 24.0
 
 # Servers agents run outside the queue (e.g. a language server) are not a queue's: they have their
 # own top-level table. `dasteam top` shows them as `local`. The listener of the member whose session
-# started one (the dispatcher for orphans) stops it once its process tree outgrows the cap or it used
+# started one stops it once its process tree outgrows the cap or it used
 # no CPU for the idle time (SIGTERM, then SIGKILL), and mails that member.
 # [local]
 # servers = ["my-lsp", "my-lsp-daemon"]   # process names
@@ -174,8 +170,9 @@ max_shard_mem_cap_gib = 24.0
                                # this home's own config.toml only (a worker: or `queue worker --host-cgroups`);
                                # without it, no cgroups are touched.
 
-# Or a managed shared service: `queue serve` starts it outside every shard, starts it again when
-# its process is gone (alert `service_restarted`), shows its memory, and no shard owns it.
+# Or a managed shared service of this machine: its worker starts it outside every shard, starts it
+# again when its process is gone (alert `service_restarted`), reports its memory, and no shard owns it.
+# optional = false makes a failed start stop the worker.
 # [queues.default.services.sccache]
 # cmd = ["sccache", "--start-server"]
 # env = { SCCACHE_IDLE_TIMEOUT = "0" }   # never idle out, so no shard starts its own server
