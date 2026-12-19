@@ -188,8 +188,7 @@ bundle has passed its restore control.**
 `msg scratch plan --cache DIR [--min-age 24h] [--limit 1000] [--out plan.json] --as NAME` writes a
 per-host, reviewable census of one Lake cache. It changes neither the cache nor the existing
 `cache_prune` callers, and there is **no cache apply command**: `msg scratch apply` accepts only the
-tier-1 and tier-2 plan kinds above. The existing pruner and the gaps an apply would have to close
-are described in [machines.md](machines.md#lake-cache-pruning).
+tier-1 and tier-2 plan kinds above. The existing pruner is described in [machines.md](machines.md#lake-cache-pruning).
 
 The planner opens every path component with `O_NOFOLLOW`, opens `artifacts/` relative to the cache
 directory, requires both to be on one device, and scans only that directory's direct entries. A

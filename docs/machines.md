@@ -113,20 +113,7 @@ Linked entries and `outputs/` mappings stay; inability to meet the cap raises
 but atime is not a reliable use record, and ctime can refresh when the last external hard link is
 removed.
 
-A future apply of the conservative new plan must not reuse those exclusions. At minimum it needs
-all of the following, none of which the read-only planner supplies:
-
-- mtime **and** ctime at least the configured age at both plan and apply, with atime excluded;
-- the same direct-entry Lake name/type/link rule, then an immediate pre-unlink revalidation of
-  regular type, device, inode, link count, size, mtime, ctime and age, with open-file and symlink
-  checks and no nested symlink or device traversal;
-- an apply-wide queue/monitor lease covering **every host that shares the cache**, preventing new
-  Lake/Lean build starts and proving there are no active builds on each host. The current callers
-  hold no such shared lease: their second `lstat` and one-hour grace do not close Lake's
-  resolve-then-restore race. Unknown or stale host state must skip, never proceed.
-
-Until those controls exist, use only `msg scratch plan --cache DIR` for review; it does not invoke
-`cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration.
+The read-only planner is a census (`msg scratch plan --cache DIR`): it does not invoke `cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration. An apply would need a cross-host build lease; none is planned, see #199.
 
 ## Platform metrics
 
