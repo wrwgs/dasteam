@@ -515,6 +515,10 @@ class TestGitServerGc(_CheckoutJobCase):
         _unpack(self.bare)
         for loose in (self.bare / "objects").glob("??/*"):
             os.utime(loose, (time.time() - 15 * 86400,) * 2)
+        # What the fetches read is the job's real-history base, which its base ref keeps reachable;
+        # the job's own commit goes unreachable when the sweep deletes its ref, and git's gc may
+        # then prune it (it is older than the expiry), which a fetch of it must not be held to.
+        base = _git(self.bare, "rev-parse", f"{first.commit}^").strip()
         real_gc_auto = source.gc_auto
         outcomes: list[tuple[bool, str]] = []
 
@@ -529,7 +533,7 @@ class TestGitServerGc(_CheckoutJobCase):
                                             max_untracked_total_bytes=2**30)
                 mirror = self.tmp / f"fetch{i}.git"
                 _git(self.tmp, "init", "--quiet", "--bare", str(mirror))
-                got = subprocess.run(["git", "--git-dir", str(mirror), "fetch", "--quiet", str(bare), first.commit],
+                got = subprocess.run(["git", "--git-dir", str(mirror), "fetch", "--quiet", str(bare), base],
                                      capture_output=True, check=False)
                 outcomes.append((during, f"{why} / {got.returncode} {got.stderr.decode().strip()}"
                                  if snap is None or got.returncode else "ok"))
