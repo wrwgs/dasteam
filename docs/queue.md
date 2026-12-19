@@ -145,9 +145,6 @@ checkouts that share files are both charged. A job running in a per-job host tre
 on its own key, because it maps its own copy. The per-shard kill cap stays on the combined
 peak (`mem_peak_gib` over `anon_gib`).
 
-The Allegro queue in force sets `mem_reserve_gib` 3.0, `mem_kill_gib` 2.0 and
-`mem_cgroup_reserve_gib` 6.0. The code defaults in the table below stay 8, 4 and 2.
-
 ## Workload metadata
 
 A shard in a job manifest, a static queue node, or a generator's output may declare a stable logical workload
@@ -306,9 +303,9 @@ A build's outputs are on the host that ran it, in the workspace there (the dispa
 
 Why per host: a job's builds held a whole job on one host, so its shards waited for that host's cores while the other host was free (the 737 one-core shards of 2026-12-18 00:46 PST). With outputs kept per host, a shard goes where it finishes first, paying for a build there when that is still sooner.
 
-Why: on 2026-12-18 moderato sat idle for 51 core-h of 6.2 h with work queued, 46 of them while that work was bound to allegro by a whole-job binding (737 one-core shards at 00:46 PST with 15 free cores on moderato); and the previous predicted wait was off by 228 s at p90. A shard placed by the work queued ahead of it on each host fills the free host; the drain term is the simple, all-jobs measure of that queue.
+Why: on 2026-12-18 one host sat idle for 51 core-h of 6.2 h with work queued, 46 of them while that work was bound to the other host by a whole-job binding (737 one-core shards at 00:46 PST with 15 free cores on the idle host); and the previous predicted wait was off by 228 s at p90. A shard placed by the work queued ahead of it on each host fills the free host; the drain term is the simple, all-jobs measure of that queue.
 
-The plan records its choice: the `start` event of a shard placed on its own carries `placed` (`host`, its predicted `start_s` and `run_s` there, `ready_s` when its builds were not there, and `finish_s` per eligible host); a build asked for on a host is the `host_build` event (`job`, `build`, `host`, `shard`: the instance). Jobs bound to a host before build outputs were kept per host (`jobs.host`, shown as `@host`) are placed per shard like any other. For a job queued or running at the upgrade (schema 43), the migration writes a `done` row for each build shard that is `done` and whose row records where it ran (`attempt_host`) and its tree, on that host (`run_host`), and for no other build: a shard placed where such a build ran asks for nothing, while a build without that record, or not done, runs again where a shard needs its outputs. A job that has ended gets no rows.
+The plan records its choice: the `start` event of a shard placed on its own carries `placed` (`host`, its predicted `start_s` and `run_s` there, `ready_s` when its builds were not there, and `finish_s` per eligible host); a build asked for on a host is the `host_build` event (`job`, `build`, `host`, `shard`: the instance). For a job queued or running at the upgrade (schema 43), the migration writes a `done` row for each build shard that is `done` and whose row records where it ran (`attempt_host`) and its tree, on that host (`run_host`), and for no other build: a shard placed where such a build ran asks for nothing, while a build without that record, or not done, runs again where a shard needs its outputs. A job that has ended gets no rows.
 
 ### Archive transfer
 
@@ -391,7 +388,7 @@ All in `$DASTEAM_HOME/logs` unless noted:
 
 | File | What |
 |---|---|
-| `queue-<name>.jsonl` | Event log: `tick`, `start`, `end`, `wait`, `host_waits`, `preempt`, `cancel`, `lost`, `kill`, `window`, `busy`, `room`, `prio`, `job_placed`, `job_moved`, `limits_restored`, ... (rotated at 64 MiB) |
+| `queue-<name>.jsonl` | Event log: `tick`, `start`, `end`, `wait`, `host_waits`, `preempt`, `cancel`, `lost`, `kill`, `window`, `busy`, `room`, `prio`, `limits_restored`, ... (rotated at 64 MiB) |
 | `queue-<name>-series.jsonl` | Each run's memory and CPU per time slot, for modeling (rotated at 256 MiB) |
 | `queue-<name>-shadow.jsonl` | Shadow predictions beside outcomes ([prediction.md](prediction.md#shadow-predictions-and-calibration)) |
 | `archive/` | Rotated logs, compressed, oldest removed past `log_archive_gib` (2) |

@@ -320,19 +320,19 @@ class TestPlacementFields(TempDirCase):
 
 
 # ------------------------------------------------------------------
-# Schema 28 (jobs.host) and 29 (no placement estimates); instance rows from before
+# Schema 29 (no placement estimates) and 47 (no `jobs.host`); instance rows from before
 # ------------------------------------------------------------------
 
 class TestSchema(TempDirCase):
     def upgraded(self, version: int) -> None:
-        """A store at `version` (27: without `jobs.host`; 28: with the placement estimates)
-        migrates to 30: `jobs.host`, and neither `jobs.placed_core_s` nor `shards.start_core_s`."""
+        """A store at `version` (27: without `jobs.host`; 28: with it and the placement estimates)
+        migrates to the current version: neither `jobs.host`, `jobs.placed_core_s` nor
+        `shards.start_core_s`."""
         cfg = load_config(home=self.tmp / f"home{version}")
         LocalStore(cfg).close()
         conn = sqlite3.connect(cfg.db_path)
-        if version == 27:
-            conn.execute("ALTER TABLE jobs DROP COLUMN host")
-        else:
+        if version == 28:
+            conn.execute("ALTER TABLE jobs ADD COLUMN host TEXT")
             conn.execute("ALTER TABLE jobs ADD COLUMN placed_core_s REAL")
             conn.execute("ALTER TABLE shards ADD COLUMN start_core_s REAL")
         conn.execute(f"PRAGMA user_version = {version}")
@@ -344,14 +344,13 @@ class TestSchema(TempDirCase):
             self.assertGreaterEqual(SCHEMA_VERSION, 30)
             cols = {r["name"] for r in store.query_sql("SELECT name FROM pragma_table_info('jobs')")}
             cols |= {r["name"] for r in store.query_sql("SELECT name FROM pragma_table_info('shards')")}
-            self.assertEqual(({"host", "placed_core_s", "start_core_s"} & cols), {"host"})
+            # Version 47 drops `jobs.host`: nothing binds a job to a host.
+            self.assertEqual(({"host", "placed_core_s", "start_core_s"} & cols), set())
             manifest = {"workspace": "/w", "shards": [{"id": "b", "cmd": "x"}]}
             store.submit_job(job_id="j1", queue_name="default", who="alice", team="default", prio="medium",
                              label="x", manifest=manifest)
-            self.assertIsNone(store.get_job("j1")["host"])
-            store.update_job_state(job_id="j1", state="running", host="mac2",
-                                   shards=[{"shard_id": "b", "state": "running"}])
-            self.assertEqual(store.get_job("j1")["host"], "mac2")
+            store.update_job_state(job_id="j1", state="running", shards=[{"shard_id": "b", "state": "running"}])
+            self.assertNotIn("host", store.get_job("j1"))
         finally:
             store.close()
 
@@ -422,7 +421,7 @@ class TestSchema(TempDirCase):
         for jid, jstate in (("live", "running"), ("ended", "done")):
             store.submit_job(job_id=jid, queue_name="default", who="alice", team="default", prio="medium",
                              label="x", manifest={"workspace": "/ws", "shards": specs})
-            store.update_job_state(job_id=jid, state=jstate, host="mac2",
+            store.update_job_state(job_id=jid, state=jstate,
                                    shards=[{"shard_id": k, **v} for k, v in states.items()])
         store.close()
         conn = sqlite3.connect(cfg.db_path)
@@ -441,16 +440,12 @@ class TestSchema(TempDirCase):
                  ("B6", LOCAL_HOST, "done", "B6", "home", 1.0, 2.0)])
             self.assertEqual(ended["build_hosts"], [])
 
-            def built(job_id: str, build: str, host: str) -> tuple[str, float | None] | None:
-                row = next((r for r in live["build_hosts"] if (r["build_id"], r["host"]) == (build, host)), None)
-                return None if row is None else (row["state"], 0.0)
-
             def placed(task: str) -> PlanResult:
                 # The job with its builds and that one task to place.
                 job = {**live, "shards": [s for s in live["shards"] if s["shard_id"][0] == "B" or s["shard_id"] == task]}
                 # The dispatcher host is full for 30 minutes: the shard goes to mac2.
                 workers = [_view(LOCAL_WORKER_NAME, 22.0, _running(LOCAL_WORKER_NAME, 22, ends_in_s=1800.0)), _view("mac2", 16.0)]
-                return _plan([job], workers, history=_history(600.0), host_builds=built)
+                return _plan([job], workers, history=_history(600.0))
 
             res = placed("T1")
             self.assertEqual(res.host_builds, [])
@@ -462,7 +457,7 @@ class TestSchema(TempDirCase):
             # A build done at home: placed on the dispatcher host, nothing is asked.
             res = _plan([{**live, "shards": [s for s in live["shards"] if s["shard_id"] in ("B6", "T3")]}],
                         [_view(LOCAL_WORKER_NAME, 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=1800.0))],
-                        history=_history(600.0), host_builds=built)
+                        history=_history(600.0))
             self.assertEqual((res.host_builds, [c.shard_id for c in res.starts]), ([], ["T3"]))
         finally:
             store.close()
@@ -590,7 +585,7 @@ class TestEndToEndJobTree(TempDirCase):
             job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job")
             self.disp.tick()
             self.worker.tick()  # the job ended: the worker removes its tree
-        self.assertEqual((job["state"], job["host"]), ("done", None))
+        self.assertEqual(job["state"], "done")
         tree = mirror.job_tree_path(self.trees, "j-ht", str(self.ws))
         for sid in ("B", "T1", "T2"):
             r = self.row(job, sid)

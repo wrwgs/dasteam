@@ -45,7 +45,7 @@ from ..queue.scheduler import MEMORY_KILL_EXIT, run_host
 from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 47
+SCHEMA_VERSION = 48
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -129,7 +129,6 @@ CREATE TABLE IF NOT EXISTS jobs (
     started_at  REAL,
     ended_at    REAL,
     archived    INTEGER NOT NULL DEFAULT 0,
-    host        TEXT,
     submitted   TEXT,
     tree_unusable TEXT
 );
@@ -818,7 +817,10 @@ class LocalStore:
         version 46 adds the nullable `build_hosts.via` (how a host gets a build's outputs: built,
         or fetched as another host's archive), `build_hosts.source` (the source identity they
         were made from) and `shards.archive_source` (the source identity an archive row packs or
-        fetches); version 47 adds the nullable `shards.result` (a writing shard's result and the
+        fetches); version 47 drops `jobs.host`, the host a job was bound to as one unit, which
+        nothing writes since build outputs are kept per host (version 43) and nothing reads since
+        every shard is placed on its own (a dispatcher from before 47 must be stopped before the
+        change); version 48 adds the nullable `shards.result` (a writing shard's result and the
         state of its apply).
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. From version 28 to 42 nothing wrote
@@ -926,7 +928,7 @@ class LocalStore:
                 conn.execute("ALTER TABLE shards ADD COLUMN tree TEXT")
             if "archive_source" not in shcols:  # version 46
                 conn.execute("ALTER TABLE shards ADD COLUMN archive_source TEXT")
-            if "result" not in shcols:  # version 47
+            if "result" not in shcols:  # version 48
                 conn.execute("ALTER TABLE shards ADD COLUMN result TEXT")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
@@ -934,8 +936,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approved_by TEXT")
             if "busy_admission" not in jcols:  # version 21
                 conn.execute("ALTER TABLE jobs ADD COLUMN busy_admission TEXT")
-            if "host" not in jcols:  # version 28
-                conn.execute("ALTER TABLE jobs ADD COLUMN host TEXT")
+            if "host" in jcols:  # version 47
+                conn.execute("ALTER TABLE jobs DROP COLUMN host")
             if "placed_core_s" in jcols:  # version 29
                 conn.execute("ALTER TABLE jobs DROP COLUMN placed_core_s")
             if "submitted" not in jcols:  # version 30
@@ -4939,14 +4941,11 @@ class LocalStore:
         ended_at: float | None = None,
         archived: bool | None = None,
         shards: list[dict[str, Any]] | None = None,
-        host: str | None = None,
         instances: list[dict[str, Any]] | None = None,
         build_hosts: list[dict[str, Any]] | None = None,
         tree_unusable: list[str] | None = None,
     ) -> None:
-        """Update a job and its shards in one transaction. `host`: the host the job is bound to
-        (written with its first start, or when it moves home); nothing writes it since build
-        outputs are kept per host. `instances`: instance rows to add before `shards` updates them
+        """Update a job and its shards in one transaction. `instances`: instance rows to add before `shards` updates them
         (`shard_id` `B@H`, `instance_of` `B`; one that exists already is left to `shards`).
         `build_hosts`: rows of the `build_hosts` table to write (`build_id`, `host`, and `state`,
         `run`, `tree`, `started_at`, `ended_at`, `via`, `source`), or to delete (`state` None). `tree_unusable`: the
@@ -4969,9 +4968,6 @@ class LocalStore:
                          json.dumps(b["source"], sort_keys=True) if b.get("source") else None))
             sets: list[str] = []
             params: list[Any] = []
-            if host is not None:
-                sets.append("host = ?")
-                params.append(host)
             if tree_unusable is not None:
                 sets.append("tree_unusable = ?")
                 params.append(json.dumps(sorted(set(tree_unusable))))

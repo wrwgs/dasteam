@@ -982,10 +982,8 @@ class Dispatcher:
         return shard_env
 
     def _spawn_shard(self, job: dict[str, Any], cand: CandidateShard, bound_gib: float, now: float,
-                     shadow: dict[str, Any] | None, default: dict[str, Any], history: History, *,
-                     bind_host: str | None = None) -> None:
-        """Start a shard on the local host. `bind_host`: the host the job is bound to by this start,
-        its first (`jobs.host`)."""
+                     shadow: dict[str, Any] | None, default: dict[str, Any], history: History) -> None:
+        """Start a shard on the local host."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
@@ -1082,7 +1080,6 @@ class Dispatcher:
             job_id=job["id"],
             state="running",
             started_at=now,
-            host=bind_host,
             shards=[{
                 "shard_id": cand.shard_id,
                 "state": "running",
@@ -1108,11 +1105,8 @@ class Dispatcher:
         shadow: dict[str, Any] | None,
         default: dict[str, Any],
         history: History,
-        *,
-        bind_host: str | None = None,
     ) -> dict[str, Any]:
-        """Assign a shard to a remote `queue worker` and return its declarative `run` spec.
-        `bind_host`: the host the job is bound to by this start, its first (`jobs.host`)."""
+        """Assign a shard to a remote `queue worker` and return its declarative `run` spec."""
         sh_row = next(s for s in job["shards"] if s["shard_id"] == cand.shard_id)
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
@@ -1202,7 +1196,6 @@ class Dispatcher:
             job_id=job["id"],
             state="running",
             started_at=now,
-            host=bind_host,
             shards=[{
                 "shard_id": cand.shard_id,
                 "state": "running",
@@ -3491,20 +3484,8 @@ class Dispatcher:
                 self._note_workload_failure("estimate for admission", exc)
                 return legacy
 
-        # Where each job's build outputs are (`build_hosts`), for placement: a running build by its
-        # predicted remaining time, as the running shard that builds them counts it.
+        # A running build's predicted remaining time, as the running shard that builds it counts it.
         remaining = {(r.job_id, r.shard_id): r.remaining_s(now) for r in running_views}
-        outputs = {(j["id"], r["build_id"], r["host"]): r for j in plan_jobs for r in j.get("build_hosts") or []}
-
-        def host_builds(job_id: str, build: str, host: str) -> tuple[str, float | None] | None:
-            row = outputs.get((job_id, build, host))
-            if row is None:
-                return None
-            if row["state"] == "running":
-                left = remaining.get((job_id, row["run"]))
-                return ("running", left) if left is not None else ("pending", None)
-            return (row["state"], 0.0 if row["state"] == "done" else None)
-
         plan_res = plan(
             jobs=plan_jobs,
             running=running_views,
@@ -3519,7 +3500,6 @@ class Dispatcher:
             queue_mem_room_gib=queue_mem_room,
             workers=worker_views,
             estimate=estimate,
-            host_builds=host_builds,
             fetch_from=self._fetch_from(plan_jobs, remaining),
             local_name=self.config.queue_local_name,
         )
@@ -3558,14 +3538,6 @@ class Dispatcher:
         if not skip_starts:
             for cand in plan_res.starts:
                 j = jobs_by_id[cand.job_id]
-                # The first start of a job binds it to its host, in the start's transaction.
-                bind = plan_res.placements.get(cand.job_id) if not j.get("host") else None
-                if bind is not None:
-                    j["host"] = bind["host"]
-                    self.events.event(
-                        "job_placed", now, job=j["id"], who=j["who"], host=self._host_label(bind["host"]),
-                        wait_s=bind["wait_s"], run_s=bind["run_s"],
-                        finish_s={self._host_label(h): v for h, v in bind["finish_s"].items()})
                 attempt_n = int(next(s for s in j["shards"] if s["shard_id"] == cand.shard_id)["attempts"]) + 1
                 key = (j["id"], cand.shard_id)
                 local = cand.worker in (None, LOCAL_WORKER_NAME)
@@ -3586,14 +3558,13 @@ class Dispatcher:
                         history, cand, machine, key, now, tagged, legacy_estimate, workload_estimate)
                     if payload is not None:
                         default["workload_model"] = payload
-                bind_host = None if bind is None else bind["host"]
                 comparison = workload_comparisons.get(key)
                 if local:
-                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, history, bind_host=bind_host)
+                    self._spawn_shard(j, cand, cand.bound_gib, now, shadow, default, history)
                 else:
                     spec_run = self._dispatch_remote_shard(
                         j, cand, cand.bound_gib, machine, online_workers[machine], now, shadow, default,
-                        history, bind_host=bind_host)
+                        history)
                     next_runs.setdefault(machine, {})[spec_run["token"]] = spec_run
                     if cand.tree == "host" and machine in tree_jobs:
                         tree_jobs[machine].add(j["id"])

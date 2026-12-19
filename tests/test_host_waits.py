@@ -2,8 +2,13 @@
 whose host it is, those it starts, and why each other one does not start there
 (`PlanResult.host_waits`); the dispatcher logs it as the `host_waits` event when it changes, at
 most once per `HOST_WAITS_EVERY_TICKS` ticks (docs/queue.md, "Why a host takes no work"). It is
-for the log only: the plan decides as before (the decisions of `SCENARIOS` seeded scenarios
-were recorded from the planner before the summary, in `host_waits_decisions_main.json`)."""
+for the log only: it changes no decision (the decisions of `SCENARIOS` seeded scenarios are
+recorded in `host_waits_decisions_main.json`, by `record_main_decisions`; the planner before the
+summary decided the same). The record was made again when the whole-job placement went, on the
+same scenarios (the draw that bound a job to a host now marks it running): of 300 scenarios 210
+decide as before, and each of the 90 that changed has a job with builds, which the old plan placed
+as one unit (in 70 of them bound to a host); of 2,102 start and wait entries 264 changed, 220 of
+them of such jobs and 44 of jobs beside them on the hosts those units no longer hold."""
 
 from __future__ import annotations
 
@@ -40,10 +45,10 @@ def _spec(sid: str, *, kind: str = "task", cores: int = 2, mem_gib: float = 2.0,
 
 
 def _job(jid: str, specs: list[dict[str, Any]], *, states: list[str] | None = None, prio: str = "medium",
-         ready_at: float = 900.0, host: str | None = None, who: str = "alice") -> dict[str, Any]:
+         ready_at: float = 900.0, running: bool = False, who: str = "alice") -> dict[str, Any]:
     states = states or ["ready"] * len(specs)
-    return {"id": jid, "state": "running" if host else "queued", "prio": prio, "who": who, "team": "default",
-            "created_at": ready_at, "host": host, "manifest": {"workspace": WS, "shards": specs},
+    return {"id": jid, "state": "running" if running else "queued", "prio": prio, "who": who, "team": "default",
+            "created_at": ready_at, "manifest": {"workspace": WS, "shards": specs},
             "shards": [{"shard_id": s["id"], "state": st, "ready_at": ready_at} for s, st in zip(specs, states)]}
 
 
@@ -74,7 +79,7 @@ def _plan(jobs: list[dict[str, Any]], workers: list[WorkerView], cfg: QueueConfi
 
 def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueConfig]:
     """A seeded plan input over the dispatcher host and up to two workers, mixing what decides
-    where a shard may start: capabilities, home-only builds, bound jobs, writes, the exclusive
+    where a shard may start: capabilities, home-only builds, writes, the exclusive
     pool, backpressure, pacing, aging, job caps, memory and CPU."""
     rng = random.Random(seed)
     names = [LOCAL_WORKER_NAME, *["mac2", "mac3"][: rng.randint(0, 2)]]
@@ -107,9 +112,11 @@ def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueC
                 cwd="/elsewhere" if kind == "build" and rng.random() < 0.3 else WS,
                 after=[f"s{k - 1}"] if k and rng.random() < 0.3 else None))
         states = ["pending" if s["after"] else "ready" for s in specs]
-        host = rng.choice([None, None, None, *names])
+        # Running (it has started) one time in 3 + len(names): the draw that chose the host such a
+        # job was bound to before every shard was placed on its own, so the scenarios stay the same.
+        running = rng.randrange(3 + len(names)) >= 3
         jobs.append(_job(f"j{j}", specs, states=states, prio=rng.choice(["high", "medium", "medium", "low"]),
-                         ready_at=float(rng.choice([100, 500, 700, 950])), host=host,
+                         ready_at=float(rng.choice([100, 500, 700, 950])), running=running,
                          who=rng.choice(["alice", "bob", "carol"])))
     cfg = QueueConfig(max_starts_per_tick=rng.choice([0, 2, 4, 8]), aging_s=float(rng.choice([180, 450])),
                       job_cap=rng.choice([None, None, 2, 3]))
@@ -117,12 +124,11 @@ def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueC
 
 
 def _decisions(res: PlanResult) -> dict[str, Any]:
-    """What the plan decides, as JSON: its starts (host and tree), wait reasons, bindings, aged
-    hold and drain."""
+    """What the plan decides, as JSON: its starts (host and tree), wait reasons, aged hold and
+    drain."""
     return json.loads(json.dumps({
         "starts": [[c.job_id, c.shard_id, c.worker, c.tree] for c in res.starts],
         "blocked": sorted([j, s, why] for (j, s), why in res.blocked_reasons.items()),
-        "placements": res.placements,
         "aged_hold_for": res.aged_hold_for,
         "shadow_s": res.shadow_s,
         "draining": res.draining,
@@ -136,7 +142,7 @@ def record_main_decisions() -> None:
 
 
 class TestPlanDecidesAsBefore(unittest.TestCase):
-    def test_seeded_scenarios_decide_as_the_planner_before_the_summary(self) -> None:
+    def test_seeded_scenarios_decide_as_recorded(self) -> None:
         main = json.loads(FIXTURE.read_text())
         self.assertEqual(len(main), SCENARIOS)
         for seed in range(SCENARIOS):
@@ -147,7 +153,9 @@ class TestPlanDecidesAsBefore(unittest.TestCase):
         for seed in range(SCENARIOS):
             for entry in _plan(*_scenario(seed)).host_waits["hosts"].values():
                 reasons.update(entry["why"])
-        for why in ("needs:torch", "home-only", "bound-to-other-host", "target-other-host", "cpu", "mem",
+        # `bound-to-other-host` comes only from an instance row (`B@H`), which the scenarios do not
+        # make: `test_each_host_counts_what_it_could_take_and_why_it_took_none` reaches it.
+        for why in ("needs:torch", "home-only", "target-other-host", "cpu", "mem",
                     "writes", "pace", "cpu_throttled", "reclaim", "jobcap", "kind-not-accepted", "no-host-trees"):
             self.assertIn(why, reasons)
 
@@ -157,16 +165,19 @@ class TestHostWaitsSummary(unittest.TestCase):
         # The dispatcher host has torch and 4 free cores; mac2 has no torch and 16 free cores.
         local = _view(LOCAL_WORKER_NAME, cpu_budget=4.0, capabilities=frozenset({"torch"}))
         mac2 = _view("mac2", host_trees=True)
+        # The instance of build x on the dispatcher host (`x@__local__`) runs only there.
+        bound = _job("bound", [_spec("x", kind="build", cores=8)], states=["done"], ready_at=300.0)
+        bound["shards"].append({"shard_id": f"x@{LOCAL_HOST}", "instance_of": "x", "state": "ready", "ready_at": 300.0})
         jobs = [
             _job("torch", [_spec("t", cores=2, requires=["torch"])], ready_at=100.0),
             _job("outside", [_spec("b", kind="build", cores=2, cwd="/elsewhere")], ready_at=200.0),
-            _job("bound", [_spec("x", kind="build", cores=8)], host=LOCAL_HOST, ready_at=300.0),
+            bound,
             _job("free", [_spec("f", cores=1)], ready_at=400.0),
         ]
         res = _plan(jobs, [local, mac2])
         started = {(c.job_id, c.worker) for c in res.starts}
         self.assertEqual(started, {("torch", LOCAL_HOST), ("outside", LOCAL_HOST), ("free", "mac2")})
-        self.assertEqual(res.blocked_reasons, {("bound", "x"): "cpu"})
+        self.assertEqual(res.blocked_reasons, {("bound", f"x@{LOCAL_HOST}"): "cpu"})
         hw = res.host_waits
         self.assertEqual(hw["ready"], [4, 13.0])
         self.assertEqual(hw["untargeted"], [0, 0.0])

@@ -156,7 +156,7 @@ class TestNoRequiresPlacesAsBefore(unittest.TestCase):
 
         def job(jid: str, specs: list[dict], created: float) -> dict:
             return {"id": jid, "state": "queued", "prio": "medium", "who": "alice", "team": "default",
-                    "created_at": created, "host": None, "manifest": {"workspace": "/w", "shards": specs},
+                    "created_at": created, "manifest": {"workspace": "/w", "shards": specs},
                     "shards": [{"shard_id": s["id"], "state": "pending" if s["after"] else "ready", "ready_at": created}
                                for s in specs]}
 
@@ -173,7 +173,7 @@ class TestNoRequiresPlacesAsBefore(unittest.TestCase):
             res = plan(jobs=json.loads(json.dumps(jobs)), running=[], cores_effective=16.0, outside_busy_cores=0.0,
                        mem_headroom_gib=20.0, accounts=Accounts(), history=History(),
                        cfg=QueueConfig(max_starts_per_tick=8), now=200.0, workers=workers, estimate=est)
-            return ([(c.job_id, c.shard_id, c.worker) for c in res.starts], res.placements, res.blocked_reasons)
+            return ([(c.job_id, c.shard_id, c.worker) for c in res.starts], res.placed, res.blocked_reasons)
 
         self.assertEqual(run(frozenset({"torch", "cuda"})), run(frozenset()))
 

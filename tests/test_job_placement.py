@@ -236,7 +236,7 @@ class TestPlacement(_Case):
         than here, where B would run first (60 s). No build runs a second time."""
         self.submit("j", BUILD_JOB)
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"]), ("done", None))
+        self.assertEqual(job["state"], "done")
         self.assertEqual(sorted(self.worker.started), ["B", "T1", "T2"])  # the build once, on mac2
         for sid, r in self.rows(job).items():
             self.assertEqual((self.on_mac2(r), r["tree"]), (True, "host"), sid)
@@ -266,7 +266,7 @@ class TestPlacement(_Case):
         self.submit("j", shards)
         job = self.ticks("j")
         rows = self.rows(job)
-        self.assertEqual((job["state"], job["host"], sorted(self.worker.started)), ("done", None, ["B", "T1", "T2"]))
+        self.assertEqual((job["state"], sorted(self.worker.started)), ("done", ["B", "T1", "T2"]))
         self.assertFalse(self.on_mac2(rows["E"]))
         inst = rows[f"B@{LOCAL_HOST}"]
         self.assertEqual((inst["instance_of"], inst["state"], inst["tree"], inst["attempts"]), ("B", "done", "home", 1))
@@ -282,7 +282,7 @@ class TestPlacement(_Case):
         shared workspace; nothing binds the job."""
         self.submit("j", NO_BUILD_JOB)
         job = self.ticks("j")
-        self.assertEqual((job["state"], job["host"], self.worker.started), ("done", None, ["t1"]))
+        self.assertEqual((job["state"], self.worker.started), ("done", ["t1"]))
         self.assertEqual(self.placed("j", "t2")["finish_s"], {self.cfg.queue_local_name: 30.0, "mac2": 33.8})
         self.assertEqual({r["tree"] for r in self.rows(job).values()}, {"home"})
         self.assertNotIn("tree", self.worker.runs[0])
@@ -315,71 +315,10 @@ def _pspec(sid: str, after: list[str] | None = None, kind: str = "task") -> dict
             "key_family": f"fam:{sid}"}
 
 
-def _pjob(jid: str, rows: list[dict], *, host: str | None = None, after: dict[str, list[str]] | None = None) -> dict:
-    """Its first shard is a build: the job is placed as one unit."""
-    return {"id": jid, "state": "running", "prio": "medium", "who": "alice", "team": "default", "created_at": 100.0,
-            "host": host,
-            "manifest": {"workspace": "/w", "shards": [
-                _pspec(r["shard_id"], (after or {}).get(r["shard_id"]), "build" if i == 0 else "task")
-                for i, r in enumerate(rows)]},
-            "shards": rows}
-
-
-class TestPredictedDuration(unittest.TestCase):
-    """`plan()` alone, both hosts empty: a job with builds is placed as one unit, its predicted
-    duration on a host the longer of its critical path and its work over the host's budget, by the
-    plan's estimate there."""
-
-    Q = _pjob("Q", [{"shard_id": "q1", "state": "ready", "ready_at": 100.0},
-                    {"shard_id": "q2", "state": "pending"}, {"shard_id": "q3", "state": "pending"}],
-              after={"q2": ["q1"], "q3": ["q1"]})
-
-    def place(self, jobs: list[dict], local_cores: float, mac2_factor: float = 1.0) -> dict:
-        asked: list[tuple[str, str | None]] = []
-
-        def stub(cand: Any, worker: str | None) -> PlanEstimate:
-            asked.append((cand.job_id, worker))
-            return PlanEstimate(typical_gib=1.0, bound_gib=1.0, mean_gib=None, cores=1.0,
-                                expected_s=100.0 * (mac2_factor if worker == "mac2" else 1.0))
-
-        workers = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
-                              is_local=True, cpu_budget=local_cores, avail_room_gib=20.0),
-                   WorkerView(name="mac2", accepts=frozenset({"task"}), host_trees=True, cpu_budget=8.0,
-                              avail_room_gib=20.0)]
-        res = plan(jobs=jobs, running=[], cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=20.0,
-                   accounts=Accounts(), history=History(), cfg=QueueConfig(max_starts_per_tick=8), now=200.0,
-                   workers=workers, estimate=stub)
-        self.asked = asked
-        return res.placements
-
-    def test_the_critical_path_on_a_wide_host(self) -> None:
-        """q1, then q2 beside q3: 200 s on both hosts (300 core-s over 4 cores is less): a tie, to
-        mac2, which has more free cores (8 against 4)."""
-        placed = self.place([self.Q], 4.0)["Q"]
-        self.assertEqual((placed["host"], placed["run_s"], placed["finish_s"]),
-                         ("mac2", 200.0, {LOCAL_HOST: 200.0, "mac2": 200.0}))
-
-    def test_the_work_over_the_budget_on_a_narrow_host(self) -> None:
-        """Over 1 core the work takes 300 s: mac2 (200 s) finishes sooner; twice slower there
-        (400 s), it loses."""
-        self.assertEqual(self.place([self.Q], 1.0)["Q"]["finish_s"], {LOCAL_HOST: 300.0, "mac2": 200.0})
-        self.assertEqual(self.place([self.Q], 1.0)["Q"]["host"], "mac2")
-        self.assertEqual(self.place([self.Q], 1.0, 2.0)["Q"]["host"], LOCAL_HOST)
-
-    def test_a_bound_job_is_weighed_on_its_host_only(self) -> None:
-        """P, bound to mac2, is not weighed for binding, but its work not started counts on mac2: it
-        asks its estimates there only; Q asks one per shard and host."""
-        p = _pjob("P", [{"shard_id": "p1", "state": "running"}, {"shard_id": "p2", "state": "pending"}],
-                  host="mac2", after={"p2": ["p1"]})
-        placed = self.place([p, self.Q], 4.0)
-        self.assertEqual(set(placed), {"Q"})
-        self.assertEqual(sorted(set(self.asked)), [("P", "mac2"), ("Q", LOCAL_HOST), ("Q", "mac2")])
-
-
 class TestBackpressure(unittest.TestCase):
-    """`plan()` alone. The dispatcher host (4 cores) runs the build p1 of P, bound there, whose p2 (4 cores,
-    600 s) waits for it: 3 cores are free now, but the host is taken for 600 s. Q (2 cores, 60 s)
-    is new. mac2 (8 cores) is under backpressure."""
+    """`plan()` alone. The dispatcher host (4 cores) runs the build p1 of P (1 core, 600 s), whose
+    p2 waits for it: 3 cores are free now, but 150 s of work is ahead there. Q (2 cores, 60 s) is
+    new. mac2 (8 cores) is under backpressure."""
 
     @staticmethod
     def spec(sid: str, cores: int, expected_s: float, after: list[str] | None = None) -> dict:
@@ -387,11 +326,11 @@ class TestBackpressure(unittest.TestCase):
 
     def plan(self, mac2_backpressure: str, mac2_running: list[RunningShardView]) -> Any:
         p = {"id": "P", "state": "running", "prio": "medium", "who": "alice", "team": "default", "created_at": 100.0,
-             "host": LOCAL_HOST, "manifest": {"workspace": "/w", "shards": [
+             "manifest": {"workspace": "/w", "shards": [
                  dict(self.spec("p1", 1, 600.0), kind="build"), self.spec("p2", 4, 600.0, ["p1"])]},
              "shards": [{"shard_id": "p1", "state": "running"}, {"shard_id": "p2", "state": "pending"}]}
         q = {"id": "Q", "state": "queued", "prio": "medium", "who": "alice", "team": "default", "created_at": 150.0,
-             "host": None, "manifest": {"workspace": "/w", "shards": [self.spec("q1", 2, 60.0)]},
+             "manifest": {"workspace": "/w", "shards": [self.spec("q1", 2, 60.0)]},
              "shards": [{"shard_id": "q1", "state": "ready", "ready_at": 150.0}]}
         p1 = RunningShardView(job_id="P", shard_id="p1", who="alice", team="default", prio="medium", writes=[],
                               pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=1.0, started_at=200.0,
@@ -407,7 +346,7 @@ class TestBackpressure(unittest.TestCase):
 
     def test_a_throttled_host_is_chosen_when_its_load_ends_soon(self) -> None:
         """mac2 is throttled (CPU) by F, 8 cores ending in 20 s: Q's finish there (20 + 60 s) is
-        sooner than here (after P's 600 s), so Q waits for mac2 rather than start here now."""
+        sooner than here (after the 150 s ahead), so Q waits for mac2 rather than start here now."""
         f = RunningShardView(job_id="F", shard_id="f", who="bob", team="default", prio="medium", writes=[], pools={},
                              bound_gib=1.0, mem_gib=0.5, counted_cores=8.0, started_at=190.0, expected_s=30.0,
                              worker="mac2")
@@ -479,8 +418,8 @@ class _Blocked(_Case):
 
     def unbound_waiting(self, job_id: str, sid: str) -> None:
         job = self.store.get_job(job_id)
-        self.assertEqual((job["host"], self.rows(job)[sid]["state"], self.rows(job)[sid]["blocked_why"]),
-                         (None, "ready", "cpu"), job_id)
+        self.assertEqual((self.rows(job)[sid]["state"], self.rows(job)[sid]["blocked_why"]),
+                         ("ready", "cpu"), job_id)
 
 
 class TestBacklogSpreads(_Blocked):
@@ -502,7 +441,7 @@ class TestBacklogSpreads(_Blocked):
         self.until(lambda: all(self.store.get_job(j)["state"] == "done" for j in jobs))
         for jid in jobs:
             job = self.store.get_job(jid)
-            self.assertEqual((job["host"], all(self.on_mac2(r) for r in job["shards"])), (None, True), jid)
+            self.assertTrue(all(self.on_mac2(r) for r in job["shards"]), jid)
         self.assertEqual(self.rows(self.store.get_job("l"))["L"]["state"], "running")  # home still busy
         self.release()
 
@@ -530,7 +469,6 @@ class TestBacklogSpreads(_Blocked):
             conn.execute("UPDATE queue_meta SET updated_at = ? WHERE queue_name = ? AND key = ?",
                          (now_ts() - (WORKER_STALE_S + 10.0), QUEUE, worker_state_key("mac2")))
         self.rounds(2, worker=False)
-        self.assertIsNone(self.store.get_job("j")["host"])
         self.flag.touch()
         self.until(lambda: self.store.get_job("j")["state"] == "done", worker=False)
         self.assertFalse(self.on_mac2(self.rows(self.store.get_job("j"))["X"]))
@@ -647,7 +585,7 @@ class TestLostWorker(_Case):
         self.assertEqual({s: rows[s]["state"] for s in rows}, {"B": "done", "T1": "done", "T2": "running"})
         job = self.lose_mac2("j")
         rows = self.rows(job)
-        self.assertEqual((job["state"], job["host"]), ("done", None))
+        self.assertEqual(job["state"], "done")
         for sid in ("B", "T1"):  # done on mac2, kept
             self.assertEqual((self.on_mac2(rows[sid]), rows[sid]["attempts"]), (True, 1), sid)
         self.assertEqual((self.on_mac2(rows["T2"]), rows["T2"]["state"], rows["T2"]["tree"]), (False, "done", "home"))
