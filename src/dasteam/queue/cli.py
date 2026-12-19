@@ -47,7 +47,7 @@ from .manifest import (
     validate_manifest,
 )
 from .calibration import Calibrator
-from .eventlog import shadow_log_path
+from .eventlog import QueueEventLog, shadow_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
 from .model_status import panel, text_lines
 from .shadow import ShadowScore, accuracy_lines
@@ -919,8 +919,10 @@ def build_parser() -> StrictQueueParser:
     pw.add_argument("--who", help=WHO_HELP + " (decides the default --slice)")
 
     # cancel
-    pc = sub.add_parser("cancel", help="request cancellation of job or shard")
+    pc = sub.add_parser("cancel", help="request cancellation of job or shard",
+                        description="Request cancellation as the job's submitter, or a manager or architect of its team.")
     pc.add_argument("target", help="JOB_ID or JOB_ID/SHARD")
+    pc.add_argument("--who", help=WHO_HELP)
 
     # apply
     pap = sub.add_parser("apply", help="apply a job's kept results (writes) to its workspace")
@@ -1025,7 +1027,9 @@ def build_parser() -> StrictQueueParser:
     ph = sub.add_parser("hold", help="hold queue admission (requires --reason)")
     ph.add_argument("--reason", required=True)
     ph.add_argument("--allow", action="append", default=[])
-    sub.add_parser("resume", help="clear queue hold")
+    ph.add_argument("--who", help=WHO_HELP)
+    pr = sub.add_parser("resume", help="clear queue hold")
+    pr.add_argument("--who", help=WHO_HELP)
 
     # load
     sub.add_parser("load", help="compact host & queue load snapshot")
@@ -1309,11 +1313,17 @@ def run_cli(argv: list[str] | None = None) -> int:
                 include_archived=args.all,
             )
             tick = store.get_queue_meta(queue_name=queue_name, key="last_tick")
+            hold = store.get_queue_meta(queue_name=queue_name, key="hold")
+            hold_s = ""
+            if hold and hold.get("active"):
+                who = f" by {hold['who']}" if hold.get("who") else ""
+                reason = f": {hold['reason']}" if hold.get("reason") else ""
+                hold_s = f" [HOLD{who}{reason}]"
             if args.json:
-                print(json.dumps({"queue": queue_name, "tick": tick, "jobs": jobs}, indent=2))
+                print(json.dumps({"queue": queue_name, "tick": tick, "hold": hold, "jobs": jobs}, indent=2))
                 return 0
             if tick:
-                hold_s = " [HOLD]" if tick.get("hold") else ""
+                hold_s = hold_s or (" [HOLD]" if tick.get("hold") else "")
                 hold_s += _waiting_words(tick)
                 slab = tick.get("mem_slab_gib")
                 slab_s = f" slab {slab:.1f}G" if slab is not None else ""
@@ -1324,6 +1334,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                     f"| cpu {tick.get('cpu_used', 0):.1f}/{tick.get('cpu_budget', 0):.1f} "
                     f"| mem {tick.get('mem_avail_gib', 0):.1f}G avail{slab_s} ({tick.get('mem_room_gib', 0):.1f}G room){w_s}"
                 )
+            elif hold_s:
+                print(f"queue={queue_name}{hold_s}")
             if not jobs:
                 print("(queue idle)")
                 return 0
@@ -1394,7 +1406,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "cancel":
             jid, sid = (args.target.split("/", 1) + [None])[:2]
-            res = store.request_cancel(job_id=jid, shard_id=sid)
+            res = store.request_cancel(job_id=jid, shard_id=sid, by=_resolve_who(store, args.who))
             print(json.dumps(res) if args.json else f"cancel requested: {args.target}")
             return 0
 
@@ -1535,17 +1547,23 @@ def run_cli(argv: list[str] | None = None) -> int:
             return _run_data(config, queue_name, args)
 
         if args.cmd == "hold":
-            meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "at": now_ts()}
+            who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="hold")
+            meta = {"active": True, "reason": args.reason, "allow": list(args.allow), "who": who, "at": now_ts()}
             store.set_queue_meta(queue_name=queue_name, key="hold", value=meta)
+            QueueEventLog(config.logs_dir, queue_name).event(
+                "hold", meta["at"], by=who, reason=args.reason, allow=list(args.allow))
             store.create_alert(
                 kind="queue_hold",
-                detail=f"queue {queue_name} placed on HOLD: {args.reason} (allow={args.allow})",
+                detail=f"queue {queue_name} placed on HOLD by {who}: {args.reason} (allow={args.allow})",
             )
-            print(json.dumps(meta) if args.json else f"queue {queue_name} HOLD active: {args.reason}")
+            print(json.dumps(meta) if args.json else f"queue {queue_name} HOLD active by {who}: {args.reason}")
             return 0
 
         if args.cmd == "resume":
+            who = store.authorize_queue_hold(by=_resolve_who(store, args.who), action="resume")
+            hold = store.get_queue_meta(queue_name=queue_name, key="hold") or {}
             store.delete_queue_meta(queue_name=queue_name, key="hold")
+            QueueEventLog(config.logs_dir, queue_name).event("resume", now_ts(), by=who, held_by=hold.get("who"))
             print(f"queue {queue_name} resumed")
             return 0
 

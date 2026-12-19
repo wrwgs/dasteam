@@ -71,7 +71,7 @@ The whole arrangement is one record per browser (`localStorage`, `dasteam-layout
 A record of another form (an older page's) is not used: the browser starts from the default.
 
 - **Default.** For a new browser: two columns sharing the window's width to the pixel, less the vertical scrollbar (whose room the page keeps, scrolling or not), so the page does not scroll sideways unless a card's minimum width needs more (the Queue's 520 px, a terminal's 660 px); the first with Team, Queue and PRs, the second with Messages, Tasks and Alerts, less the cards `[web] layout` does not name. No terminal card is open.
-- **Reset layout**, in the filter row beside the theme button, restores the default arrangement; the open terminal cards stay open, placed as when they open.
+- **Reset layout**, in the page's header beside the theme button, restores the default arrangement; the open terminal cards stay open, placed as when they open.
 
 ## Phone
 
