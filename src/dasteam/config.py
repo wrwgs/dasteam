@@ -95,6 +95,13 @@ class QueueConfig:
     tree_prepare_timeout_s: float = 600.0  # separate limit for remote host-tree preparation
     tree_max_files: int = 60000  # regular-file limit for host-tree preparation
     persistent_tree_limit: int = 0  # persistent host-tree generations a worker keeps (0: none)
+    # The git server (`queue/source.py`): the directory of the bare repositories on the
+    # dispatcher's host (None: jobs carry no commit), and the largest untracked file and the
+    # total of the untracked files a job's commit takes; more refuses the submit.
+    git_root: str | None = None
+    submit_untracked_max_mib: float = 50.0
+    submit_untracked_total_mib: float = 500.0
+    checkout_limit: int = 4  # ready checkouts a worker with a git URL keeps (`queue/checkouts.py`)
     ramp_s: float = 30.0
     # Length of the windows delivered work is summed over (tick `delivered`, `window` events).
     delivered_window_s: float = 300.0
@@ -456,6 +463,9 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         "tree_prepare_timeout_s",
         "tree_max_files",
         "persistent_tree_limit",
+        "submit_untracked_max_mib",
+        "submit_untracked_total_mib",
+        "checkout_limit",
         "ramp_s",
         "delivered_window_s",
         "log_archive_gib",
@@ -476,6 +486,12 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         raise ValueError(f"queues.{name}.tree_max_files must be positive")
     if qc.persistent_tree_limit < 0:
         raise ValueError(f"queues.{name}.persistent_tree_limit must not be negative")
+    if qc.checkout_limit < 0:
+        raise ValueError(f"queues.{name}.checkout_limit must not be negative")
+    if qc.submit_untracked_max_mib <= 0:
+        raise ValueError(f"queues.{name}.submit_untracked_max_mib must be positive")
+    if qc.submit_untracked_total_mib <= 0:
+        raise ValueError(f"queues.{name}.submit_untracked_total_mib must be positive")
     qc.ignored = {k: why for k, why in REMOVED_QUEUE_KEYS.items() if k in raw}
     if "max_starts_per_tick" in raw:
         qc.max_starts_per_tick = int(raw["max_starts_per_tick"])
@@ -535,6 +551,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "remote_dir" in raw:
         qc.remote_dir = str(raw["remote_dir"]).strip() or None
+    if "git_root" in raw:
+        qc.git_root = os.path.expanduser(str(raw["git_root"]).strip()) or None
     if "class_weights" in raw and isinstance(raw["class_weights"], dict):
         qc.class_weights = {str(k): float(v) for k, v in raw["class_weights"].items()}
     if "nice_by_prio" in raw and isinstance(raw["nice_by_prio"], dict):

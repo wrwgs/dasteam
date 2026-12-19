@@ -22,7 +22,7 @@ from ..platform.containment import (
 )
 from ..platform.metrics import NfsSampler, mapped_file_sample, nfs_meta_overall, ru_maxrss_gib
 from ..util import atomic_write_text, now_ts
-from . import mirror
+from . import checkouts, mirror, source
 from .scheduler import TIMEOUT_EXIT, TREE_UNUSABLE_EXIT
 
 # The variables the queue sets for one shard (the dispatcher's `_build_shard_env`, a worker's
@@ -161,11 +161,21 @@ def run_gate(argv: list[str]) -> int:
         prep_start = time.monotonic()
         prep_started_at = now_ts()
         prep_path = Path(str(spec["receipt_path"]) + ".tree-prep")
-        # A shard of a job placed on this worker runs in its per-job copy of the workspace. Until
-        # a shard of the job has finished in it, a shard syncs it or reuses it; after that it must
-        # be the tree its job's shards ran in,
-        # with the snapshot they saw.
-        if tree.get("sync"):
+        # A shard of a job placed on this worker runs in its per-job copy of the workspace, or in a
+        # checkout of its commit. Until a shard of the job has finished in it, a shard syncs it or
+        # reuses it; after that it must be the tree its job's shards ran in, with the snapshot
+        # (or commit) they saw.
+        if tree.get("checkout"):
+            # A job with a commit: its checkout (`checkouts`), the checkout root mapped into the run.
+            got = _checkout_run(tree, spec)
+            if isinstance(got, str):
+                print(f"dasteam tree: cannot use a checkout of {(tree.get('source') or {}).get('commit')}: {got}",
+                      flush=True)
+                atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
+                                  "file_count": None, "reason": got, "ok": False}))
+                return TREE_UNUSABLE_EXIT
+            spec, rec, how = got
+        elif tree.get("sync"):
             try:
                 rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
                                          max_files=int(spec.get("tree_max_files", 60000)),
@@ -189,12 +199,14 @@ def run_gate(argv: list[str]) -> int:
                 return TREE_UNUSABLE_EXIT
             how = "used"
         source_tree = mirror.source_tree_id(rec.get("source_tree"))
-        print(f"dasteam tree: {tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
+        print(f"dasteam tree: {rec.get('path') or tree['path']} snapshot {rec['snapshot']} {how}", flush=True)
         tree_prep_record = {"duration_s": round(time.monotonic() - prep_start, 3),
                             "started_at": round(prep_started_at, 3), "ended_at": round(now_ts(), 3),
                             "file_count": rec.get("file_count"), "action": how, "ok": True,
                             "snapshot_bytes": rec.get("snapshot_bytes"),
                             "source_bytes_copied": rec.get("source_bytes_copied") if how == "synced" else 0}
+        if tree.get("checkout"):
+            tree_prep_record.update(path=rec["path"], snapshot=rec["snapshot"])
 
     cwd = spec.get("cwd") or os.getcwd()
     os.chdir(cwd)
@@ -227,6 +239,21 @@ def run_gate(argv: list[str]) -> int:
         atomic_write_text(claim_path, json.dumps(claim_data))
     os.execvpe(cmd[0], cmd, env)
     return 127  # unreachable
+
+
+def _checkout_run(tree: dict[str, Any], spec: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any], str] | str:
+    """The run `spec` mapped into its job's checkout, the checkout's record (`path`, `snapshot`:
+    the commit, `source_tree`) and how it was had (`checkouts.CheckoutPool.prepare`); or why
+    there is none."""
+    src = tree.get("source") or {}
+    pool = checkouts.CheckoutPool(tree["host_trees"], str(tree["url"]), int(tree.get("limit") or 0))
+    try:
+        path, how = pool.prepare(str(tree["job"]), str(src.get("project")), str(src.get("commit")),
+                                 sync=bool(tree.get("sync")))
+        mapped = mirror.rewrite_run_spec(spec, str(src.get("root")), str(path))
+    except (checkouts.CheckoutError, source.GitError, mirror.MirrorError, OSError) as e:
+        return str(e)
+    return mapped, {"path": str(path), "snapshot": src.get("commit"), "source_tree": src.get("tree")}, how
 
 
 def _read_work_outcome(path: Path) -> tuple[dict[str, Any], str | None]:

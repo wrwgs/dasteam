@@ -238,11 +238,11 @@ Each host runs the probes at its start (the dispatcher for its own host; each wo
 The dispatcher (`queue serve`) is the queue's single scheduler and its only writer of queue state. Each tick (every 5 s, and sooner when a shard ends) runs a pure plan in four stages:
 
 1. **Job cap.** A higher class drains first at the job cap, which is off unless `job_cap` is set.
-2. **Aging and backfill.** A shard that waited `aging_s` (180 s; `medium` after twice that, `low` never) holds room for itself against same-or-lower priorities, checked every `aging_every` (10) dispatches. Under a hold, a shard starts only by EASY backfill: it writes nothing the held shard writes, and ends before the held shard's predicted start or leaves it its CPU, memory and pools.
+2. **Aging and backfill.** A shard that waited `aging_s` (180 s; `medium` after twice that, `low` never) holds room for itself against same-or-lower priorities, checked every `aging_every` (10) dispatches. Under a hold, a shard starts only by EASY backfill: it writes nothing the held shard writes in the same landing tree, and ends before the held shard's predicted start or leaves it its CPU, memory and pools.
 3. **Fair share and admission.** Candidates are taken by hierarchical weighted fair share (team, then class 6:3:1, then member) over a 30-minute window, with a CPU overrun penalty after the ramp (`ramp_s`, 30 s). Each is admitted against the CPU budget and the memory room of its host ([prediction.md](prediction.md#admission)). Starts per tick are paced: a worker with a queue memory cgroup admits as many as its budgets allow, others four (`max_starts_per_tick` overrides; 0 removes pacing).
 4. **Wait reasons.** Each ready shard that does not start records why (`shards.blocked_why`), shown as a glyph and words: `◔` CPU busy or throttled, `▤` memory short or reclaim, `✎` a write lock, `⊘` a pool, `⇠` room held for an older job, `⇡` a higher class waits, `◆` an exclusive job waits for its host to empty, `≡` the job cap, `⋯` start pacing, `?` an architect's approval, `↯` preempted, `⚙` a capability no online host has, `⚒` its builds run on the host it was placed on (or, failing, a build it needs failed on every host that may run it: the shard fails).
 
-Shards that write the same path, or an ancestor or descendant of it, never run together.
+Shards that write the same path, or an ancestor or descendant of it, never run together in the same landing tree. The shared submitter workspace is one scope; a worker's per-job host tree is another, identified by the job and worker. Consequently, a workspace writer does not exclude a host-tree writer of the same submitted paths, and host-tree writers of different jobs do not exclude each other. Writers in one job's tree on one worker still exclude each other.
 
 The dispatcher keeps the history of finished runs from tick to tick and reads only the runs recorded since its last tick; it rebuilds from the whole 7-day window only when a row was deleted or changed, the table's last id went back, a run was recorded out of order, or the clock went back.
 
@@ -264,7 +264,7 @@ finish(s, h) = start(s, h) + dur(s, h)
 - **memory** is 0 when admission has memory room now, otherwise the first predicted end of the host's running work or of work placed there earlier in the pass at which the same admission memory check admits the shard. At each end the walk removes that work's reservation and returns the measured memory of a running shard to the host's room.
 - **The least finish wins**, comparing the exact predicted finish times without rounding. An exact tie goes to the host with more free cores, then to the dispatcher's host; times rounded in a placement report are display only, not inputs to this comparison.
 - **Revised each tick.** A shard that has not started is placed again at the next tick, by the work then; a started shard never moves.
-- **Admission bounds the start from below:** a shard whose writes overlap those of a running shard on any host starts nowhere before that shard has ended; a host under backpressure (CPU throttling, memory reclaim, swapping) admits nothing before its first predicted end, and never while nothing runs there; a host running an exclusive shard, nothing before its running shards have ended; a host draining for an exclusive shard ahead, nothing before that shard has run there too. A host that would not admit the shard even when empty (its memory room) is never chosen. Memory and cores are admitted as before ([prediction.md](prediction.md#admission)).
+- **Admission bounds the start from below:** a shard whose writes overlap those of a running shard in the same landing tree starts there only after that shard has ended; a host under backpressure (CPU throttling, memory reclaim, swapping) admits nothing before its first predicted end, and never while nothing runs there; a host running an exclusive shard, nothing before its running shards have ended; a host draining for an exclusive shard ahead, nothing before that shard has run there too. A host that would not admit the shard even when empty (its memory room) is never chosen. Memory and cores are admitted as before ([prediction.md](prediction.md#admission)).
 
 On a remote worker a shard of a job with builds runs in that worker's per-job copy of the workspace ([machines.md](machines.md#host-trees)); a shard of a job that names no build runs in the shared workspace on a worker that accepts its kind.
 
@@ -409,6 +409,10 @@ The `worker_received_at` and `worker_launch_at` keys are present only for a run 
 | `tree_prepare_timeout_s` | 600 | Separate remote host-tree preparation ceiling in seconds |
 | `tree_max_files` | 60000 | Maximum regular files in a remote host-tree snapshot |
 | `persistent_tree_limit` | 0 | Host-tree generations a worker keeps for `persistent_tree` jobs, unless started with `--persistent-trees` ([machines.md](machines.md#persistent-generations)) |
+| `git_root` | unset | Directory of the git server's bare repositories on the dispatcher's host; set, a job is submitted as a commit ([machines.md](machines.md#git-server-and-checkouts)) |
+| `submit_untracked_max_mib` | 50 | Largest untracked file a job's commit takes; a larger one refuses the submit |
+| `submit_untracked_total_mib` | 500 | Most the untracked, not ignored files together may total in a job's commit; more refuses the submit |
+| `checkout_limit` | 4 | Ready checkouts a worker with `--git-url` keeps, unless started with `--checkout-limit` |
 | `max_starts_per_tick` | auto | Start pacing |
 | `job_cap` | none | Running jobs at once |
 | `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |

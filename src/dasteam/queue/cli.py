@@ -34,7 +34,7 @@ from ..util import (
     now_ts,
     wait_slice_s,
 )
-from . import blocked, cache_prune, capabilities, checks
+from . import blocked, cache_prune, capabilities, checks, source
 from .dispatcher import BUSY_STALE_S, REMOTE_HOST_PREFIX, Dispatcher
 from .graph import QueueGraph, discover_queue_file
 from .manifest import (
@@ -458,6 +458,15 @@ def _submit_manifest(
     if reasons:
         manifest["reasons"] = reasons
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
+    snap = None
+    if qcfg.git_root:  # the job's commit on the git server (`queue/source.py`), before the job exists
+        snap, why = source.snapshot(manifest["workspace"], qcfg.git_root,
+                                    max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
+                                    max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
+        if snap is not None:
+            manifest["source"] = snap.manifest_source()
+        else:
+            notes.append(f"no commit for this job ({why}): it runs without one, in host trees spread per shard")
     job = store.submit_job(
         queue_name=queue_name,
         who=who,
@@ -474,6 +483,11 @@ def _submit_manifest(
         busy_admission=busy_admission,
     )
     jid = job["id"]  # the store assigns the id
+    if snap is not None:
+        try:
+            source.promote(qcfg.git_root, snap, jid)
+        except source.GitError as e:  # the incoming ref keeps the commit until the sweep
+            notes.append(f"the job's commit stays under {snap.incoming}: {e}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:
@@ -844,6 +858,13 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--persistent-trees", dest="persistent_trees", type=int, metavar="N",
                      help="with --host-trees: host trees kept from one job to the next for persistent_tree jobs "
                           "(default: the queue config's persistent_tree_limit, else 0)")
+    pwk.add_argument("--git-url", dest="git_url", metavar="URL",
+                     help="with --host-trees: the queue's git server as this host reaches it (a git URL or path "
+                          "whose <project>.git are the dispatcher's bare repositories); a job that names a commit "
+                          "then runs in a checkout of it instead of a host tree")
+    pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
+                     help="with --git-url: ready checkouts kept from one job to the next "
+                          "(default: the queue config's checkout_limit)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
 
@@ -1275,6 +1296,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 tree_env=_parse_tree_env(args.tree_env),
                 host_cgroups=bool(args.host_cgroups),
                 persistent_trees=args.persistent_trees,
+                git_url=args.git_url,
+                checkout_limit=args.checkout_limit,
             )
             try:
                 return wk.serve(interval_s=args.interval, once=args.once)
