@@ -80,6 +80,20 @@ def _ls_tree(repo: Path, rev: str) -> dict[str, tuple[str, str]]:
     return out
 
 
+def _ensure_config_calls(bare: Path) -> list[tuple[str, ...]]:
+    calls: list[tuple[str, ...]] = []
+    real_git = source.git
+
+    def recording_git(*args: str, **kwargs) -> bytes:
+        if "config" in args:
+            calls.append(args)
+        return real_git(*args, **kwargs)
+
+    with mock.patch.object(source, "git", recording_git):
+        source.ensure_bare(bare)
+    return calls
+
+
 class _Case(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
@@ -282,6 +296,37 @@ class TestConfig(_Case):
 
 
 class TestRefs(_Case):
+    def test_ensure_bare_makes_no_config_calls_when_already_current(self) -> None:
+        bare = source.ensure_bare(self.git_root / "current.git")
+        config = bare / "config"
+        before = config.read_bytes()
+        got_any = subprocess.run(["git", "--git-dir", str(bare), "config", "--get",
+                                  "uploadpack.allowAnySHA1InWant"], capture_output=True, check=False)
+        self.assertEqual(got_any.returncode, 1)
+
+        self.assertEqual(_ensure_config_calls(bare), [])
+        self.assertEqual(_ensure_config_calls(bare), [])
+        self.assertEqual(config.read_bytes(), before)
+
+    def test_ensure_bare_migrates_legacy_config_once(self) -> None:
+        bare = source.ensure_bare(self.git_root / "legacy.git")
+        _git(bare, "config", "uploadpack.allowAnySHA1InWant", "false")
+        _git(bare, "config", "gc.pruneExpire", "never")
+        _git(bare, "config", "--unset-all", "uploadpack.allowReachableSHA1InWant")
+
+        calls = _ensure_config_calls(bare)
+        writes = [call for call in calls if "--get" not in call]
+        self.assertEqual(len(writes), 2, calls)
+        self.assertEqual(_git(bare, "config", "--get", "uploadpack.allowAnySHA1InWant").strip(), "false")
+        self.assertEqual(_git(bare, "config", "--get", "uploadpack.allowReachableSHA1InWant").strip(), "true")
+        got_expiry = subprocess.run(["git", "--git-dir", str(bare), "config", "--get", "gc.pruneExpire"],
+                                    capture_output=True, check=False)
+        self.assertEqual(got_expiry.returncode, 1, (got_expiry.stdout, got_expiry.stderr))
+        before = (bare / "config").read_bytes()
+        self.assertEqual(_ensure_config_calls(bare), [])
+        self.assertEqual(_ensure_config_calls(bare), [])
+        self.assertEqual((bare / "config").read_bytes(), before)
+
     def test_promote_then_sweep_keeps_active_jobs_and_fresh_incoming_refs(self) -> None:
         ws = _repo(self.tmp / "ws", {"a.txt": "a"})
         snaps = []
@@ -394,15 +439,8 @@ class TestRefs(_Case):
                                    "fetch", "--quiet", str(bare), commit],
                                   env=env, capture_output=True, check=False)
 
-        # An upgrade restores the default expiry and keeps unrestricted held-object fetches.
+        # Protocol v2 fetches held objects without unrestricted wants from older protocols.
         _git(bare, "config", "uploadpack.allowAnySHA1InWant", "false")
-        _git(bare, "config", "gc.pruneExpire", "never")
-        source.ensure_bare(bare)
-        self.assertEqual(_git(bare, "config", "--get", "uploadpack.allowAnySHA1InWant").strip(), "true")
-        self.assertEqual(_git(bare, "config", "--get", "uploadpack.allowReachableSHA1InWant").strip(), "true")
-        got = subprocess.run(["git", "--git-dir", str(bare), "config", "--get", "gc.pruneExpire"],
-                             capture_output=True, check=False)
-        self.assertEqual(got.returncode, 1, (got.stdout, got.stderr))
 
         mirror = self.tmp / "active.git"
         _git(self.tmp, "init", "--quiet", "--bare", str(mirror))

@@ -118,9 +118,39 @@ def _base_used_path(bare: Path, parent: str) -> Path:
     return bare.with_name(f"{bare.name}.base-last-used") / parent
 
 
+def _bare_config_is_current(path: Path) -> bool:
+    """Whether the local config certainly needs no migration, without starting git. Unrecognized
+    indirection takes the git-checked path below; this fast path only avoids repeated subprocesses
+    for an ordinary bare repository whose reachable-want setting is present and has no expiry."""
+    if (path / "config.worktree").exists():
+        return False
+    try:
+        lines = (path / "config").read_text().splitlines()
+    except OSError:
+        return False
+    section = ""
+    reachable_want = False
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("["):
+            if not line.endswith("]"):
+                return False
+            section = line[1:-1].strip().lower()
+            if section.startswith("include"):
+                return False
+        elif section == "uploadpack" and line.split("=", 1)[0].strip().lower() == "allowreachablesha1inwant":
+            reachable_want = True
+        elif section == "gc" and line.split("=", 1)[0].strip().lower() == "pruneexpire":
+            return False
+    return reachable_want
+
+
 def ensure_bare(path: Path) -> Path:
     """The bare repository at `path`, created on first use. Protocol-v2 fetches may name any
-    object still held, and ordinary garbage collection uses git's default expiry."""
+    object still held (a want is not a protection boundary), and ordinary garbage collection uses
+    git's default expiry. An existing repository is configured only to migrate legacy settings."""
     if not (path / "HEAD").is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=f".{path.name}-", dir=path.parent))
@@ -135,14 +165,19 @@ def ensure_bare(path: Path) -> Path:
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
-    git("--git-dir", str(path), "config", "uploadpack.allowReachableSHA1InWant", "true")
-    git("--git-dir", str(path), "config", "uploadpack.allowAnySHA1InWant", "true")
+    if _bare_config_is_current(path):
+        return path
     try:
-        git("--git-dir", str(path), "config", "--get", "gc.pruneExpire")
+        git("--git-dir", str(path), "config", "--get", "uploadpack.allowReachableSHA1InWant")
+    except GitError:
+        git("--git-dir", str(path), "config", "uploadpack.allowReachableSHA1InWant", "true")
+    try:
+        prune_expire = git("--git-dir", str(path), "config", "--get", "gc.pruneExpire").decode().strip()
     except GitError:
         pass
     else:
-        git("--git-dir", str(path), "config", "--unset-all", "gc.pruneExpire")
+        if prune_expire.lower() == "never":
+            git("--git-dir", str(path), "config", "--unset-all", "gc.pruneExpire")
     return path
 
 
