@@ -167,11 +167,23 @@ def run_gate(argv: list[str]) -> int:
         print(f"dasteam thp: cannot disable transparent huge pages: {thp_err}", flush=True)
 
     tree = spec.get("tree")
+    claim_path = Path(spec["claim_path"])
+    try:
+        claim_data = json.loads(claim_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        # `run_gate` is also exercised directly, without a parent runner's claim. A normal
+        # `run_attempt` always creates it before opening the gate.
+        claim_data = None
+
     tree_prep_record = None
     source_tree = None
     if tree:
-        prep_start = time.monotonic()
-        prep_started_at = now_ts()
+        # The parent's preparation deadline starts before the gated child. Use its start for
+        # duration accounting too, so process startup and gate delay cannot hide preparation time.
+        prep_start = (float(claim_data["start_mono"]) if claim_data is not None and "start_mono" in claim_data
+                      else time.monotonic())
+        prep_started_at = (float(claim_data["started_at"]) if claim_data is not None and "started_at" in claim_data
+                           else now_ts())
         prep_path = Path(str(spec["receipt_path"]) + ".tree-prep")
         # A shard of a job placed on this worker runs in its per-job copy of the workspace, or in a
         # checkout of its commit. Until a shard of the job has finished in it, a shard syncs it or
@@ -285,13 +297,6 @@ def run_gate(argv: list[str]) -> int:
         atomic_write_text(prep_path, json.dumps(tree_prep_record))
     # The claim is durable before the gate opens. Add the actual exec point atomically so the
     # parent can distinguish worker/startup and tree preparation from the command itself.
-    claim_path = Path(spec["claim_path"])
-    try:
-        claim_data = json.loads(claim_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        # `run_gate` is also exercised directly, without a parent runner's claim. A normal
-        # `run_attempt` always creates it before opening the gate.
-        claim_data = None
     if claim_data is not None:
         claim_data["exec_at"] = round(now_ts(), 3)
         atomic_write_text(claim_path, json.dumps(claim_data))
@@ -493,6 +498,7 @@ def run_attempt(token_path: str | Path) -> int:
         "pgid": pgid,
         "host": socket.gethostname(),
         "started_at": start_ts,
+        "start_mono": start_mono,
     }
     atomic_write_text(claim_path, json.dumps(claim_data))
 
