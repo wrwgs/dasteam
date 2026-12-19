@@ -205,7 +205,24 @@ are recorded only after execution and are excluded from predictor inputs.
 - A submitter's third job of the same command family within 10 minutes is told to submit independent runs as one manifest.
 - Shards without `profile` whose command has fewer than 3 runs while its family has 20 or more under 5 or more commands get one note per job.
 - A finished job's result adds at most three hints: cores used under half or over twice the declaration, shards over `long_step_s` without `long`, a successful single shard under 10 s.
-- Project rules (`[[submit.rule]]`: `match`/`unless` regexes over the command, `label` over the job label) refuse (overridable with a stored `--allow "<reason>"`), warn, or set the default class. The optional `no_build_ancestry = true` condition selects only non-build shards with no direct or transitive build predecessor, for bare commands, manifests and recipes alike; an unrelated build in the job changes nothing.
+- Project rules (`[[submit.rule]]`: `match`/`unless` regexes over the command, `label` over the job label) refuse (overridable with a stored `--allow "<reason>"`), warn, or set the default class. Two optional conditions select by direct or transitive `after` ancestry. `no_build_ancestry = true` selects only non-build shards with no build ancestor; `no_build_ancestry_any_kind = true` makes the same ancestry test, also for a build shard: it ignores the candidate shard's own kind and selects any build or task shard with no build ancestor. Both apply to bare commands, manifests and recipes, and an unrelated build in the job changes nothing.
+
+For example, the first rule selects only task checks, while the second also selects a build-kind inspection without a build predecessor:
+
+```toml
+[[submit.rule]]
+match = '^check '
+no_build_ancestry = true
+action = "refuse"
+message = "the check needs its producer in the same job"
+
+[[submit.rule]]
+match = '^inspect '
+no_build_ancestry_any_kind = true
+action = "refuse"
+message = "the inspection needs its producer in the same job"
+```
+
 
 ## Priorities, approval and exclusive shards
 
