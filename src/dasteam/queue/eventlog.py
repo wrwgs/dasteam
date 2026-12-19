@@ -24,8 +24,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   `nfs_meta_exec_ms`: the NFS metadata ops per second and their mean execute time on the run's
   host over the run (all processes there, not only the run's), absent without such ops.
 - `build_closure`: once all of a job's build shards succeed, their first-start to last-end
-  elapsed seconds, sum of shard wall seconds, count, job host and whether their final attempts
-  all ran on one host. This elapsed time includes scheduling gaps and parallelism; it is not
+  elapsed seconds, sum of shard wall seconds, count, and the host of their final attempts when
+  they all ran on one host (`host`, null when they ran on several; `single_host` records which).
+  This elapsed time includes scheduling gaps and parallelism; it is not
   the build DAG's critical path. Join build `end` events by job/shard/attempt to recover their
   optional `work_done` outcome (false = no work, true = work, absent = unknown).
 - `tree_preparation`: worker tree setup and action (`synced`, `reused`, `used`), file count,
@@ -196,6 +197,9 @@ class _JsonlLog:
         self.path = path
         self.archive = archive
         self.observer = observer
+        # The dispatcher's tick and its background threads (the git server sweep) append to the same
+        # log: the rotation (size check, archive, replace) and the write are one step.
+        self._append_lock = threading.Lock()
 
     def _rotate_bytes(self) -> int:
         raise NotImplementedError
@@ -203,17 +207,18 @@ class _JsonlLog:
     def _append(self, record: dict[str, Any]) -> dict[str, Any]:
         line = json.dumps(record, separators=(",", ":"), default=str) + "\n"
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                if self.path.stat().st_size + len(line) > self._rotate_bytes():
-                    prev = self.path.with_name(self.path.name + ".1")
-                    if self.archive is not None and prev.exists():
-                        self.archive.add(prev)
-                    os.replace(self.path, prev)
-            except FileNotFoundError:
-                pass
-            with self.path.open("a", encoding="utf-8") as f:
-                f.write(line)
+            with self._append_lock:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    if self.path.stat().st_size + len(line) > self._rotate_bytes():
+                        prev = self.path.with_name(self.path.name + ".1")
+                        if self.archive is not None and prev.exists():
+                            self.archive.add(prev)
+                        os.replace(self.path, prev)
+                except FileNotFoundError:
+                    pass
+                with self.path.open("a", encoding="utf-8") as f:
+                    f.write(line)
         except OSError:
             pass
         if self.observer is not None:

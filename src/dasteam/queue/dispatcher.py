@@ -260,6 +260,7 @@ class Dispatcher:
         self.run_store: RunStoreWriter | None = None
         self._run_store_failed = False
         self._source_sweep_at = 0.0  # the last sweep of the git server's job refs (`_sweep_sources`)
+        self._source_sweep_thread: threading.Thread | None = None
         self._workload_run_store: RunStoreWriter | None = None
         self._workload_run_store_failed = False
         # The model's predictions beside the default's, logged with each outcome (`shadow.py`).
@@ -1882,24 +1883,41 @@ class Dispatcher:
         return history
 
     def _sweep_sources(self, now: float) -> None:
-        """Every `SOURCE_SWEEP_S`, delete the git server's refs of jobs that ended, stale
-        incoming refs and expired history-base refs (`source.sweep`). A failure is logged and
-        retried at the next sweep."""
+        """Every `SOURCE_SWEEP_S`, on a thread of its own (one run at a time; the tick does not
+        wait for it): delete the git server's refs of jobs that ended, stale incoming refs and
+        expired history-base refs (`source.sweep`), then run git's garbage collection of every
+        bare repository in the foreground (`source.gc`), one log line per repository. A failure
+        is logged and retried at the next sweep."""
         if not self.qcfg.git_root or now - self._source_sweep_at < SOURCE_SWEEP_S:
             return
+        if self._source_sweep_thread is not None and self._source_sweep_thread.is_alive():
+            return
         self._source_sweep_at = now
+        git_root = self.qcfg.git_root
 
         def active(job_id: str) -> bool:
             job = self.store.get_job(job_id=job_id)
             return job is not None and job.get("state") in ("queued", "running")
 
-        try:
-            deleted = source.sweep(self.qcfg.git_root, active, now)
-        except (source.GitError, OSError) as e:
-            print(f"queue: git server sweep failed: {e}", file=sys.stderr, flush=True)
-            return
-        if deleted:
-            self.events.event("source_sweep", now, deleted=deleted)
+        def log(line: str) -> None:
+            print(f"queue: {line}", file=sys.stderr, flush=True)
+
+        def run() -> None:
+            try:
+                deleted = source.sweep(git_root, active, now)
+            except Exception as e:  # git, the file system or the store: the next sweep retries
+                log(f"git server sweep failed: {e}")
+            else:
+                if deleted:
+                    self.events.event("source_sweep", now, deleted=deleted)
+            try:
+                source.gc(git_root, log)
+            except Exception as e:
+                log(f"git server gc failed: {e}")
+
+        self._source_sweep_thread = threading.Thread(target=run, name=f"dispatcher-source-sweep-{self.queue_name}",
+                                                     daemon=True)
+        self._source_sweep_thread.start()
 
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
@@ -2392,6 +2410,8 @@ class Dispatcher:
                         if prev_run_spec and w_online:
                             next_runs.setdefault(wname, {})[tok] = prev_run_spec
                         active_remote_tokens.setdefault(wname, set()).add(tok)
+                        # A fresh pressure signal may still preempt this attempt during grace.
+                        remote_kill_targets[key] = (wname, tok, job, spec)
                         running_views.append(
                             RunningShardView(
                                 job_id=job["id"],
@@ -2827,12 +2847,13 @@ class Dispatcher:
             build_rows = [sh for sh in job["shards"] if sh["shard_id"] in build_ids]
             if newly_done and build_rows and all(sh.get("state") == "done" and sh.get("started_at") is not None
                                                 and sh.get("ended_at") is not None for sh in build_rows):
-                hosts = {str(sh.get("attempt_host") or LOCAL_HOST) for sh in build_rows}
+                hosts = {self._run_host(sh) for sh in build_rows}
                 starts = [float(sh["started_at"]) for sh in build_rows]
                 ends = [float(sh["ended_at"]) for sh in build_rows]
+                single_host = len(hosts) == 1
                 self.events.event("build_closure", now, job=job["id"],
-                                  host=self._host_label(job.get("host") or LOCAL_HOST),
-                                  single_host=len(hosts) == 1, build_shards=len(build_rows),
+                                  host=self._host_label(next(iter(hosts))) if single_host else None,
+                                  single_host=single_host, build_shards=len(build_rows),
                                   elapsed_s=round(max(ends) - min(starts), 3),
                                   shard_wall_s=round(sum(float(sh.get("wall_s") or 0.0) for sh in build_rows), 3))
             term = job_terminal_state(job)

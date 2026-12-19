@@ -29,9 +29,9 @@ Run the full test suite with strict warnings before committing:
 ```bash
 PYTHONPATH=src python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest discover -s tests -v
 ```
-The tests that run Node (the dashboard JavaScript) or PyTorch skip on a host without it, so a suite run as a queue job requires both capabilities, and its result shows 0 skipped:
+The tests that run Node (the dashboard JavaScript) or PyTorch skip on a host without it. Submit the whole suite through the repository's `dasteam-suite` recipe, whose single no-write, two-core shard requires both capabilities, allows a long run, uses the strict warning flags above, and must report 0 skipped:
 ```bash
-queue submit --cores 2 --cwd <tree> --no-writes --after none --requires torch --requires node --long "full suite" --label <label> -- env PYTHONPATH=src python3 -W error::ResourceWarning -W error::RuntimeWarning -m unittest discover -s tests
+queue run dasteam-suite --who <name>
 ```
-A shard that runs only some test modules requires `node` when one of them runs Node, and `torch` only when one runs PyTorch.
+Run this from the checkout to test: static recipes have no `tree` parameter, so the directory containing its `queue.toml` is the job workspace. A shard that runs only some test modules requires `node` when one of them runs Node, and `torch` only when one runs PyTorch.
 For CLI changes, also smoke-test `bin/dasteam`, `bin/msg`, and `bin/queue` with `PYTHONPATH` unset.

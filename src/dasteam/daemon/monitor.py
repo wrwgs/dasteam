@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import re
 import sys
+import threading
 import time
+from collections import deque
 from typing import Any
 
 from .. import scratch
@@ -19,13 +21,18 @@ from ..queue import cache_prune
 from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
-from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, now_ts
+from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, handle_stop_signals, now_ts
 from .github import GitHubWatcher
 
 
 # How long after a usage limit's reset a member still stopped is reported again: the time it
 # takes someone who saw the first alert to continue it.
 DOWN_RESET_GRACE_S = 600.0
+
+# At the default 30-second interval, a line for every check would add 2,880 lines a day. Log slow
+# checks individually and the distribution every 100 checks instead (about one summary per 50 minutes).
+SLOW_CHECK_S = 1.0
+CHECK_SUMMARY_EVERY = 100
 
 # A status saying its member waits (see the team skill): not idle while it waits on something the
 # monitor can see (`_waits_on`).
@@ -96,6 +103,8 @@ class TeamMonitor:
         self.dispatcher_grace_s = float(dispatcher_grace_s)
         self.sampler = HostSampler()
         self._low_mem_streak = 0
+        self._check_durations: deque[float] = deque(maxlen=CHECK_SUMMARY_EVERY)
+        self._check_count = 0
         self.github = github
         self.stall_s = float(stall_s)  # 0: no stalled-shard alerts
         self.subagent_idle_s = float(subagent_idle_s)  # 0: never remove leftover sub-agents
@@ -789,20 +798,39 @@ class TeamMonitor:
                         self.store.resolve_alert(alert_id=a["id"])
         return fired
 
+    def _record_check_duration(self, duration_s: float, fired: int) -> None:
+        self._check_durations.append(duration_s)
+        self._check_count += 1
+        if duration_s > SLOW_CHECK_S:
+            print(f"dasteam monitor: check took {duration_s:.2f} s (fired {fired})",
+                  file=sys.stderr, flush=True)
+        if self._check_count % CHECK_SUMMARY_EVERY == 0:
+            samples = sorted(self._check_durations)
+            p50 = samples[math.ceil(0.50 * len(samples)) - 1]
+            p90 = samples[math.ceil(0.90 * len(samples)) - 1]
+            print(f"dasteam monitor: {len(samples)} checks: p50 {p50:.2f} s, "
+                  f"p90 {p90:.2f} s, max {samples[-1]:.2f} s", file=sys.stderr, flush=True)
+
     def run(self, *, interval_s: float = 30.0, once: bool = False) -> int:
         if self.github is not None:
             self.github.check_interval_s = max(5.0, interval_s)
             self.github.warn_if_unusable()
-        while True:
-            try:
-                self.check_once()
-            except StoreBusy as e:
+        stop = threading.Event()
+        with handle_stop_signals(stop.set):
+            while not stop.is_set():
+                try:
+                    started = time.monotonic()
+                    fired = self.check_once()
+                    self._record_check_duration(time.monotonic() - started, len(fired))
+                except StoreBusy as e:
+                    if once:
+                        raise
+                    print(f"dasteam monitor: store busy, retrying next check: {e}", file=sys.stderr, flush=True)
                 if once:
-                    raise
-                print(f"dasteam monitor: store busy, retrying next check: {e}", file=sys.stderr, flush=True)
-            if once:
-                if self.cache_pruner is not None:  # report the run this check started
-                    self.cache_pruner.join()
-                    self._prune_caches()
-                return 0
-            time.sleep(max(5.0, interval_s))
+                    if self.cache_pruner is not None:  # report the run this check started
+                        self.cache_pruner.join()
+                        self._prune_caches()
+                    return 0
+                # Finish the current check on a signal, or wake at once when one arrives during the wait.
+                stop.wait(max(5.0, interval_s))
+        return 0
