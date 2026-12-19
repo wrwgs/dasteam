@@ -5,10 +5,11 @@ pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lif
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
 the files a member's terminal names, read-only (`/file/<NAME>?path=...`: text; `/raw/<NAME>`: the
 images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), lists host
-subdirectory names for the add-member picker (`/dirs`), and publishes the host's state every
-STATE_INTERVAL_S. It never starts the tmux server: it holds only
-tmux clients, so restarting it detaches viewers and nothing else. Every request carries the
-team's bridge token (`Authorization: Bearer ...`).
+subdirectory names for the add-member picker (`/dirs`), opens, attaches and closes plain shells,
+which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
+STATE_INTERVAL_S, with whether the code it runs is still its checkout's (`Bridge.code_state`). It
+never starts the tmux server: it holds only tmux clients, so restarting it detaches viewers and
+nothing else. Every request carries the team's bridge token (`Authorization: Bearer ...`).
 """
 
 from __future__ import annotations
@@ -33,10 +34,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from ..config import DasteamConfig
-from ..util import Conflict, NotFound, StoreBusy, UsageError
+from ..config import DasteamConfig, load_config
+from ..util import Conflict, NotFound, StoreBusy, UsageError, now_ts
 from . import websocket
-from .team import CONTROLS, MOVE_WAIT_S, STATE_INTERVAL_S, Managed
+from .team import CONTROLS, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, shell_session
 from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
@@ -57,6 +58,8 @@ RAW_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 # resize), then become the client.
 _CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"
 WILDCARD_HOSTS = ("", "0.0.0.0", "::")
+# A plain shell's routes, by its number: `/shells/<N>` (its terminal), `/shells/<N>/close`.
+SHELL_PATH = r"/shells/([1-9][0-9]{0,5})"
 
 
 def lock_name(host: str) -> str:
@@ -94,6 +97,21 @@ def configured_listen(managed: Mapping[str, Any], host: str) -> str:
     return DEFAULT_LISTEN
 
 
+def code_files() -> dict[str, tuple[int, int]]:
+    """The source files of the dasteam modules this process has loaded, each with its
+    modification time and size: what the process runs, as long as the files keep them."""
+    files = {}
+    for name, module in list(sys.modules.items()):
+        path = getattr(module, "__file__", None)
+        if (name == "dasteam" or name.startswith("dasteam.")) and path:
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            files[path] = (st.st_mtime_ns, st.st_size)
+    return files
+
+
 def set_size(fd: int, cols: int, rows: int) -> None:
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", max(1, rows), max(1, cols), 0, 0))
 
@@ -110,11 +128,43 @@ class Bridge:
         self.stop = threading.Event()
         self._controls: dict[str, threading.Lock] = {}
         self._controls_lock = threading.Lock()
+        self._shells_lock = threading.Lock()
+        self.started = now_ts()
+        self.code = code_files()  # the code this process runs, as it started
+        self.config_mtime = self._config_mtime()
         self.refresh()
+
+    def _config_mtime(self) -> int | None:
+        try:
+            return (self.config.home / "config.toml").stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def reload_config(self) -> None:
+        """Read `[managed]` again when config.toml changed, so that an add checks its execution
+        host against the SSH hosts configured now, as the dashboard offers them. A file that does
+        not load (half written) keeps the configuration in use."""
+        mtime = self._config_mtime()
+        if mtime == self.config_mtime:
+            return
+        try:
+            current = load_config(home=self.config.home, allow_unsafe_fs=self.config.allow_unsafe_fs)
+        except Exception as e:
+            print(f"dasteam managed serve: config.toml: {e}", file=sys.stderr, flush=True)
+            return
+        self.config_mtime = mtime
+        self.config.managed = current.managed
+
+    def code_state(self) -> dict[str, Any]:
+        """Whether the code this bridge runs is still its checkout's: `current` is false once a
+        loaded source file changed (an update of the checkout), and the bridge needs a restart
+        (`dasteam_ctrl restart managed`) to serve the dashboard of the new code."""
+        return {"current": code_files().items() >= self.code.items(), "started": self.started}
 
     def refresh(self) -> None:
         """Read the host's team again (it may be created, re-created or destroyed meanwhile) and
-        record where this bridge listens in it."""
+        record where this bridge listens in it; and the configuration, when it changed."""
+        self.reload_config()
         team = self.store.managed_team(host=self.mg.host)
         if team is not None and self.url and team.get("bridge_url") != self.url:
             team = self.store.update_managed_team(host=self.mg.host, bridge_url=self.url)
@@ -123,7 +173,7 @@ class Bridge:
     def publish(self) -> None:
         self.refresh()
         if self.team is not None:
-            self.mg.publish_state()
+            self.mg.publish_state(code=self.code_state())
 
     def run_publisher(self) -> None:
         while not self.stop.is_set():
@@ -162,6 +212,15 @@ class Bridge:
             return getattr(self.mg, action)(name, fresh=fresh, start_server=False)
         finally:
             lock.release()
+
+    def open_shell(self) -> dict[str, Any]:
+        """A new plain shell (`Managed.open_shell`), one open at a time, so each takes its own number."""
+        with self._shells_lock:
+            return self.mg.open_shell()
+
+    def close_shell(self, number: int, force: bool) -> dict[str, Any]:
+        with self._shells_lock:
+            return self.mg.close_shell(number, force=force)
 
     def add(self, req: dict[str, Any]) -> dict[str, Any]:
         args = req.get("args") or []
@@ -254,7 +313,7 @@ class Bridge:
                         continue
                     entries.append(entry.name)
             entries.sort(key=str.casefold)
-            return {"path": str(p), "parent": None if p.parent == p else str(p.parent),
+            return {"host": self.mg.host, "path": str(p), "parent": None if p.parent == p else str(p.parent),
                     "entries": entries[:DIR_LIST_MAX], "truncated": len(entries) > DIR_LIST_MAX}
         except OSError as e:
             if e.errno in (errno.ENOTDIR, errno.ELOOP):
@@ -417,14 +476,22 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
                 except (UsageError, StoreBusy) as e:
                     self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
                 return
+            # A member's terminal (`/attach/<NAME>`) or a plain shell's (`/shells/<N>`).
             m = re.fullmatch(r"/attach/([A-Za-z0-9][A-Za-z0-9_-]*)", path)
-            if not m or not websocket.is_upgrade(self.headers):
+            shell = re.fullmatch(SHELL_PATH, path)
+            if not (m or shell) or not websocket.is_upgrade(self.headers):
                 self._json({"error": "not found"}, 404)
                 return
-            session = bridge.mg.tmux.session_name(m.group(1))
-            if session is None:
-                self._json({"error": f"no session {m.group(1)}"}, 404)
-                return
+            if shell:
+                session = shell_session(int(shell.group(1)))
+                if session not in bridge.mg.tmux.panes():
+                    self._json({"error": f"no plain shell shell-{shell.group(1)}"}, 404)
+                    return
+            else:
+                session = bridge.mg.tmux.session_name(m.group(1))
+                if session is None:
+                    self._json({"error": f"no session {m.group(1)}"}, 404)
+                    return
             params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
             try:
                 cols, rows = int(params.get("cols", 80)), int(params.get("rows", 24))
@@ -453,6 +520,13 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
                     self._json(bridge.control(m.group(1), str(req.get("action") or ""), bool(req.get("fresh"))))
                 elif path == "/add":
                     self._json(bridge.add(req))
+                elif path == "/shells":
+                    self._json(bridge.open_shell())
+                elif m := re.fullmatch(SHELL_PATH + "/close", path):
+                    force = req.get("force", False)
+                    if not isinstance(force, bool):
+                        raise UsageError("force is true or false")
+                    self._json(bridge.close_shell(int(m.group(1)), force))
                 else:
                     self._json({"error": "not found"}, 404)
             except NotFound as e:

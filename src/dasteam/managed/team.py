@@ -26,10 +26,10 @@ from ..adapters import codex
 from ..adapters.base import AGENT_IDENTITY_ENV, SUPPORTED_CLIS, without_agent_identity
 from ..adapters.launch import MANAGED_CLIS, adapter
 from ..adapters.transcript import session_outage
-from ..platform.process import parent_and_name
+from ..platform.process import children, parent_and_name
 from ..config import DasteamConfig
 from ..levels import format_free, level_name, load_free, session_level
-from ..util import Conflict, UsageError, now_ts, validate_agent
+from ..util import Conflict, NotFound, UsageError, now_ts, validate_agent
 from .tmux import SOCKET, Tmux
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
@@ -52,6 +52,10 @@ DEFAULT_RESET_TEMPLATE = (
     "recorded; then follow the team skill's restart reference "
     "to restore your work from your status, tasks, mail and scratch trees, and continue.")
 ROOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+# A plain shell (`Managed.open_shell`): a session of the team's server that is no member, named
+# `_shell-<N>`, which no member's session can be (a root name starts with a letter or digit). The
+# session is its only record; it is shown as `shell-<N>`.
+SHELL_SESSION_RE = re.compile(r"^_shell-([1-9][0-9]{0,5})$")
 # SSH host names or aliases only: no user@host, options, whitespace, or shell punctuation. Every
 # remote host must also occur in the managed configuration, not merely match this grammar.
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,252}[A-Za-z0-9])?$")
@@ -153,6 +157,28 @@ def root_name(name: str) -> str:
     if not ROOT_NAME_RE.match(disp):
         raise UsageError(f"{disp} is a sub-agent: it lives in its parent's session and gets none")
     return disp
+
+
+def shell_session(number: int) -> str:
+    return f"_shell-{number}"
+
+
+def shell_number(session: str) -> int | None:
+    """The number of plain shell `session`; None when it is not one (a member's session)."""
+    m = SHELL_SESSION_RE.match(session)
+    return int(m.group(1)) if m else None
+
+
+def shell_entries(sessions: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The plain shells among a host state's `sessions`, by number: name, number and pane."""
+    found = sorted((n, s) for s in sessions if (n := shell_number(s)) is not None)
+    return [{"name": f"shell-{n}", "number": n, "session": sessions[s]} for n, s in found]
+
+
+def session_label(session: str) -> str:
+    """A session as it is shown: a member's by its name, a plain shell's as `shell-<N>`."""
+    n = shell_number(session)
+    return session if n is None else f"shell-{n}"
 
 
 def external_member(member: dict[str, Any]) -> dict[str, Any]:
@@ -268,10 +294,10 @@ class Managed:
     def destroy(self, *, force: bool = False) -> dict[str, Any]:
         """Unbind the topic and stop the server; refused while a member's CLI runs, unless `force`."""
         team = self.team()
-        running = sorted(name for name, p in self.tmux.panes().items() if not p.dead)
+        running = sorted(session_label(name) for name, p in self.tmux.panes().items() if not p.dead)
         if running and not force:
             raise UsageError(f"{len(running)} session(s) still run: {', '.join(running)} "
-                             f"(`dasteam managed stop NAME`, or `destroy --force` ends them)")
+                             f"(`dasteam managed stop NAME`, a plain shell's card closed, or `destroy --force` ends them)")
         self.tmux.kill_server()
         res = self.store.delete_managed_team(host=self.host)
         return {**res, "ended": running}
@@ -739,6 +765,36 @@ class Managed:
         env.pop("TMUX", None)
         return self.tmux.attach_argv(session), env
 
+    # -- plain shells -----------------------------------------------------------------------
+
+    def open_shell(self) -> dict[str, Any]:
+        """A plain shell in the team's server (docs/managed.md, "Plain shells"): what tmux runs in a
+        new window, a login shell, in the server's $HOME, in a new session `_shell-<N>` with the
+        lowest number no session has. No member: no registration, start token or prompt. The
+        caller serialises opens (two could take one number; the second then fails)."""
+        self.team()
+        self._need_server(False)
+        taken = {n for s in self.tmux.panes() if (n := shell_number(s)) is not None}
+        number = next(n for n in range(1, len(taken) + 2) if n not in taken)
+        home = self.tmux.server_env("HOME") or self.tmux.env.get("HOME") or str(Path.home())
+        self.tmux.new_shell(shell_session(number), home)
+        return {"name": f"shell-{number}", "number": number, "cwd": home}
+
+    def close_shell(self, number: int, *, force: bool = False) -> dict[str, Any]:
+        """End plain shell `number` (its session). While a process other than the shell runs in it
+        (a child of the shell, in the foreground or not) it stays, and the answer names those
+        processes, unless `force`."""
+        self.team()
+        session = shell_session(number)
+        pane = self.tmux.panes().get(session)
+        if pane is None:
+            raise NotFound(f"no plain shell shell-{number}")
+        busy = [name for _pid, name in children(pane.pid)] if pane.pid and not pane.dead else []
+        if busy and not force:
+            return {"name": f"shell-{number}", "closed": False, "running": busy}
+        self.tmux.kill_session(session)
+        return {"name": f"shell-{number}", "closed": True, "running": busy}
+
     # -- state ------------------------------------------------------------------------------
 
     def local_state(self) -> dict[str, Any]:
@@ -755,14 +811,18 @@ class Managed:
         reports = self.store.current_services(prefix=state_name(team["host"]))
         return next((r for r in reports if r.get("name") == state_name(team["host"])), None)
 
-    def publish_state(self) -> dict[str, Any]:
-        """Publish this host's state for `list` elsewhere, the monitor and the dashboard."""
+    def publish_state(self, code: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Publish this host's state for `list` elsewhere, the monitor and the dashboard; `code`,
+        from the bridge, says whether the code it runs is still that of its checkout."""
         state = self.local_state()
+        if code is not None:
+            state["code"] = code
         self.store.report_service(name=state_name(self.host), data=state, fresh_s=STATE_FRESH_S)
         return state
 
     def list(self, topic: str | None = None, *, local: bool = True) -> list[dict[str, Any]]:
-        """The managed teams (or `topic`'s), with per member its session's state."""
+        """The managed teams (or `topic`'s), with per member its session's state, and apart from
+        the members the plain shells of the team's server (`shells`, as `shell_entries`)."""
         out = []
         for team in self.store.list_managed_teams():
             if topic is not None and team["topic"] != topic.lower():
@@ -773,7 +833,9 @@ class Managed:
             for m in self.store.list_managed_members(topic=team["topic"]):
                 members.append({**external_member(m), "session": sessions.get(m["name"].lower()), "state_known": state is not None})
             out.append({"topic": team["topic"], "host": team["host"], "bridge_url": team.get("bridge_url"),
-                        "online": state is not None, "server": (state or {}).get("server"), "members": members})
+                        "online": state is not None, "server": (state or {}).get("server"),
+                        "bridge_code": (state or {}).get("code"), "members": members,
+                        "shells": shell_entries((state or {}).get("sessions") or {})})
         return out
 
     # -- the member's CLI -------------------------------------------------------------------

@@ -782,6 +782,13 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tmember.asleep > .line > :not(.tstart), .tmember.asleep > .status { opacity: .5; }
 .tmember .tnote { padding: 0 0 4px; }
 .tnote:empty { display: none; }
+/* A managed team's plain shells, after its members: an entry per shell and + Terminal. */
+.tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 2px 18px; }
+.tshells .tshellbtn { margin-left: 0; }
+.tshells .tshellbtn.bad { border-color: var(--red); color: var(--red); }
+.tshellent { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
+.tshellent:hover { border-color: var(--accent); }
+.tcard .x.armed { color: var(--red); font-size: 12px; }
 .tsess.running { color: var(--green); } .tsess.exited { color: var(--red); } .tsess.none { color: var(--faint); }
 .tsess { font-size: 12px; }
 /* A terminal card: the member's name and session state, Files, the lifecycle buttons and its x;
@@ -815,12 +822,14 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .taddform input, .taddform select, .taddform textarea { font: inherit; font-size: 12px; border: 1px solid var(--line);
   background: var(--panel); color: var(--text); border-radius: 6px; padding: 3px 6px; min-width: 0; }
 .taddform textarea { min-height: 4.5em; resize: vertical; width: 100%; }
+.taddform .tbridge { grid-column: 1 / -1; padding: 0; }
 .taddform .tactions { grid-column: 2; display: flex; gap: 8px; align-items: center; }
 .taddform .tcwd { display: flex; gap: 6px; align-items: center; }
 .taddform .tcwd input { flex: 1; }
 .taddform .tprompt { display: flex; flex-direction: column; gap: 5px; align-items: flex-start; }
 .tdirpicker { display: grid; gap: 5px; padding: 6px; border: 1px solid var(--line); border-radius: 6px; }
 .tdirpicker[hidden] { display: none; }
+.taddform .tdirpicker { grid-column: 1 / -1; }  /* its own row: hidden or shown, the label and field pairs stay in step */
 .tdirbar { display: flex; gap: 6px; align-items: center; min-width: 0; }
 .tdirbar .mono { flex: 1; overflow-wrap: anywhere; }
 .tdirlist { display: flex; flex-wrap: wrap; gap: 4px; max-height: 150px; overflow: auto; }
@@ -2014,7 +2023,7 @@ function renderRoster(s) {
     }
   setText("rcount", String(rs.length));
   const box = document.getElementById("roster");
-  if (!rs.length) {
+  if (!rs.length && !term.teams.length) {
     rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear();
     return box.replaceChildren(el("div", { class: "empty", text: "nobody here" }));
   }
@@ -2028,6 +2037,7 @@ function renderRoster(s) {
     if (!teams.has(t)) teams.set(t, []);
     teams.get(t).push(node);
   }
+  for (const t of term.teams) if (!teams.has(t.topic)) teams.set(t.topic, []);  // its + Terminal, with no member shown
   // A member with sub-agents is folded unless this browser opened it (ui.openKids). Folded, its toggle
   // shows how many sub-agents it hides: those the roster shows under the current team and search
   // filter, at every depth (a sub-agent's own sub-agents count in its parent's total). Opened, each
@@ -2084,12 +2094,27 @@ function renderRoster(s) {
       fold = [it.node, ...(open ? sleepers.map(li) : [])];
     }
     setChildren(tn.list, [...awake.map(li), ...fold]);
-    setChildren(tn.node, [tn.label, tn.list]);
+    setChildren(tn.node, [tn.label, tn.list, shellsRow(t, tn)]);
     return tn.node;
   }));
   for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
   setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
+}
+// A managed team's plain shells, apart from its members (they are none): an entry per shell, whose
+// click brings its card into view, and + Terminal, which opens a new one (shellOpen). Null for a team
+// that is not managed here. Kept per team (`tn.shells`), its children set in place.
+function shellsRow(topic, tn) {
+  const t = term.teams.find(x => x.topic === topic);
+  if (!t) return null;
+  tn.shells ||= { node: el("div", { class: "tshells" }),
+                  open: el("button", { type: "button", class: "taddbtn tshellbtn", text: "+ Terminal", title: SHELL_OPEN_TITLE,
+                                       onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } }) };
+  tn.shells.team = t;
+  const entries = (t.shells || []).map(sh => term.cards.get(termId(t.topic, "_" + sh.name))).filter(Boolean)
+    .map(c => el("span", { class: "tshellent", title: "show the shell", text: c.name, onclick: () => termShow(c) }));
+  setChildren(tn.shells.node, [...entries, tn.shells.open]);
+  return tn.shells.node;
 }
 // Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
 // those of members on the roster now, so the list does not grow with members that left.
@@ -2651,7 +2676,7 @@ document.getElementById("qmodal").addEventListener("click", e => { if (e.target.
 // team's host; closing detaches. Cards persist across snapshots (an open terminal must survive a
 // refresh); only their texts change. `teams` are the managed teams shown, `cards` their members'
 // cards by id (`termId`: team and member), `add` the Add member form of the selected team.
-const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null };
+const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null };
 function loadScript(src) {
   return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
 }
@@ -2663,8 +2688,10 @@ function loadXterm() {
   }
   return term.xterm;
 }
-function termUrl(topic, name, cols, rows) {
-  const u = new URL(`term/${encodeURIComponent(topic)}/${encodeURIComponent(name)}`, location.href);
+// The WebSocket URL of a card's terminal: `path` is the card's (`c.path`), a member's
+// `term/<topic>/<NAME>` or a plain shell's `term/<topic>/shells/<N>`.
+function termUrl(path, cols, rows) {
+  const u = new URL(path, location.href);
   u.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   u.search = new URLSearchParams({ token: snap.token, cols, rows }).toString();
   return u.toString();
@@ -3592,7 +3619,8 @@ document.addEventListener("keydown", ev => {
 // the x that closes it; the terminal fills its body. Its roster entry (managedEntry) has the session
 // state too, and Start while it is asleep.
 function termCard(topic, name) {
-  const c = { topic, name, id: termId(topic, name.toLowerCase()), open: false, ws: null, xt: null, fit: null, busy: false,
+  const c = { topic, name, id: termId(topic, name.toLowerCase()), path: `term/${encodeURIComponent(topic)}/${encodeURIComponent(name)}`,
+              shell: false, open: false, ws: null, xt: null, fit: null, busy: false,
               asleep: false, runHost: null, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
   c.fields = { team: el("span", { class: "tteam faint", title: "team" }),
                runHost: el("span", { class: "runhost faint", title: "where its CLI runs" }), sess: el("span", { class: "tsess" }),
@@ -3617,6 +3645,69 @@ function termCard(topic, name) {
     el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
   for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
   return c;
+}
+// A plain shell's card (docs/managed.md, "Plain shells"): a login shell in its own session of the team's
+// server, `_shell-<N>`, shown as `shell-<N>`; no member. Its header has its name, its team in the
+// all-teams view, Mic and the x, which ends the shell (shellClose); the terminal fills its body as in a
+// member's card, with copy, paste and the Mic alike, but no Files and no file links (a member's
+// directory is what the file card reads). It is open while its shell runs, in every browser.
+function shellCard(topic, sh) {
+  const c = { topic, name: sh.name, number: sh.number, id: termId(topic, "_" + sh.name), path: `term/${encodeURIComponent(topic)}/shells/${sh.number}`,
+              shell: true, open: false, ws: null, xt: null, fit: null, busy: false, asleep: false, runHost: null, sess: ["", "none"],
+              heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
+  c.fields = { team: el("span", { class: "tteam faint", title: "team" }) };
+  c.note = el("div", { class: "tnote" });
+  c.rowNote = el("div", { class: "tnote" });
+  c.heard = el("div", { class: "tnote tspeech" });
+  c.mic = speechMic(c);
+  c.host = el("div", { class: "tterm" });
+  c.close = el("button", { type: "button", class: "x", text: "×", title: "close: ends the shell", onclick: () => shellClose(c) });
+  c.box = el("section", { class: "tcard tshell", "aria-label": `plain shell ${sh.name} in ${topic}` },
+    el("h2", {}, el("span", { class: "tname", text: sh.name }), c.fields.team, el("span", { class: "faint", text: "shell" }),
+      el("span", { class: "tbtns" }, c.mic), c.close),
+    el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
+  for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
+  return c;
+}
+// "+ Terminal" of a managed team: the bridge opens a plain shell, and the card comes with the
+// snapshot that lists it (termSync), brought into view (`term.focusShell`).
+async function shellOpen(t, b) {
+  b.disabled = true;
+  try {
+    const res = await termPost(`term/${encodeURIComponent(t.topic)}/shells`, {});
+    const id = termId(t.topic, "_" + res.name);
+    term.closedShells.delete(id);  // its number may be one closed a moment ago
+    term.focusShell = id;
+  } catch (e) { b.title = String(e.message || e); b.classList.add("bad"); setTimeout(() => { b.classList.remove("bad"); b.title = SHELL_OPEN_TITLE; }, 5000); }
+  b.disabled = false;
+}
+const SHELL_OPEN_TITLE = "open a plain terminal: a login shell in $HOME of the team's host (not a member)";
+// A plain shell card's x ends its shell. While a process other than the shell runs in it, the bridge
+// leaves it and names them; the x asks once more ("end?", 5 s), and a second click ends it with them.
+async function shellClose(c) {
+  if (c.busy) return;
+  const force = c.close.classList.contains("armed");
+  c.close.classList.remove("armed"); c.close.textContent = "×";
+  c.busy = true;
+  try {
+    const res = await termPost(`${c.path}/close`, { force });
+    if (!res.closed) {
+      c.close.classList.add("armed"); c.close.textContent = "end?";
+      termNote(c, `${(res.running || []).join(", ")} still runs in ${c.name}: click "end?" to end it with the shell`, true);
+      setTimeout(() => { c.close.classList.remove("armed"); c.close.textContent = "×"; }, 5000);
+    } else shellGone(c);
+  } catch (e) { termNote(c, String(e.message || e), true); }
+  c.busy = false;
+}
+// A closed shell's card goes at once, and what this browser saved of it; until a snapshot no longer
+// lists the shell, it is not shown again (`term.closedShells`).
+function shellGone(c) {
+  termDetach(c);
+  c.box.remove();
+  term.cards.delete(c.id);
+  term.closedShells.add(c.id);
+  layoutStore(layoutForget(layoutRec(), [c.id]));
+  render();
 }
 // A click on a managed member's roster entry: its terminal card opens (layoutShow places it), or,
 // open, comes into view and takes the keys.
@@ -3647,7 +3738,7 @@ async function termAttach(c) {
   // the file in the file card (termFileLinks).
   const openLink = (_ev, uri) => {
     if (/^https?:/i.test(uri)) window.open(uri, "_blank", "noopener");
-    else if (/^file:/i.test(uri)) openFile(c, decodeURIComponent(new URL(uri).pathname), null);
+    else if (/^file:/i.test(uri) && !c.shell) openFile(c, decodeURIComponent(new URL(uri).pathname), null);
   };
   const over = uri => () => { c.overLink = ev => openLink(ev, uri); }, off = () => { c.overLink = null; };
   c.overLink = null;
@@ -3661,7 +3752,7 @@ async function termAttach(c) {
   });
   c.fit = new FitAddon.FitAddon(); c.xt.loadAddon(c.fit);
   c.xt.loadAddon(new WebLinksAddon.WebLinksAddon(openLink, { hover: (_ev, uri) => over(uri)(), leave: off }));
-  c.xt.registerLinkProvider(termFileLinks(c));
+  if (!c.shell) c.xt.registerLinkProvider(termFileLinks(c));  // the file card reads from a member's directory
   c.xt.onSelectionChange(() => { if (c.xt && c.xt.hasSelection()) term.selected = c; });
   termLinkClicks(c);
   c.xt.open(c.host); c.fit.fit();
@@ -3681,7 +3772,7 @@ async function termAttach(c) {
 // bridge (`termLinkStep` says when to connect and when to drop it). Terminal bytes come binary; a
 // text message is the server's heartbeat, which only says the link is alive.
 function termConnect(c) {
-  const ws = new WebSocket(termUrl(c.topic, c.name, c.xt.cols, c.xt.rows));
+  const ws = new WebSocket(termUrl(c.path, c.xt.cols, c.xt.rows));
   ws.binaryType = "arraybuffer"; c.ws = ws;
   ws.onopen = () => { if (c.ws === ws) termLink(c, "open"); };
   ws.onmessage = e => {
@@ -3749,18 +3840,22 @@ function addCard(team) {
     ...(team.proxies || []).map(x => el("option", { value: x, text: x }))]);
   const proxyable = () => { f.proxy.disabled = !(team.proxy_clis || []).includes(f.cli.value); if (f.proxy.disabled) f.proxy.value = ""; };
   f.cli.addEventListener("change", proxyable); proxyable();
-  const saved = addSaved(team), template = team.prompt_template || "";
-  f.host = el("select", { name: "host" }, [el("option", { value: "", text: "this machine" }),
-    ...(team.ssh_hosts || []).map(x => el("option", { value: x, text: x }))]);
-  f.host.value = saved.host || "";
+  // The first prompt shows the template the host fills in: the team's, else the built-in one.
+  const saved = addSaved(team), own = !!team.prompt_template;
+  const template = team.prompt_template || team.default_prompt_template || "";
+  f.host = el("select", { name: "host" }, el("option", { value: "", text: "this machine" }));
   f.prompt = el("textarea", { name: "prompt" });
   f.prompt.value = saved.prompt === null ? template : saved.prompt;
   f.cwd = input("cwd", { required: "", placeholder: "absolute, same path on each host", value: saved.cwd });
-  const a = { team, f, template, saved, dirGeneration: 0, dirParent: null, cwdPath: null };
-  a.reset = el("button", { type: "button", text: "Reset to team template", onclick: () => {
+  const a = { team, f, template, saved, dirGeneration: 0, dirParent: null, cwdPath: null,
+              templateName: own ? "the team's template" : "the built-in template (the team has none of its own)" };
+  a.promptNote = el("span", { class: "muted" });
+  f.prompt.addEventListener("input", () => addPromptNote(a));
+  a.reset = el("button", { type: "button", text: own ? "Reset to the team's template" : "Reset to the built-in template", onclick: () => {
     f.prompt.value = template;
     a.saved = { cwd: a.saved.cwd, prompt: null, host: a.saved.host };
     addWrite(team.topic, a.saved);
+    addPromptNote(a);
   } });
   a.browse = el("button", { type: "button", text: "Browse…", title: "choose a directory on the team's host",
                             onclick: () => addBrowse(a) });
@@ -3773,36 +3868,68 @@ function addCard(team) {
   a.dirPath = el("span", { class: "mono" });
   a.dirList = el("div", { class: "tdirlist" });
   a.dirNote = el("span", { class: "muted" });
+  a.dirWhere = el("div", { class: "muted" });
   a.picker = el("div", { class: "tdirpicker" },
-    el("div", { class: "tdirbar" }, a.dirUp, a.dirPath, a.dirSelect), a.dirList, a.dirNote);
+    el("div", { class: "tdirbar" }, a.dirUp, a.dirPath, a.dirSelect), a.dirWhere, a.dirList, a.dirNote);
   a.picker.hidden = true;
   a.note = el("span", { class: "muted" });
   a.button = el("button", { type: "submit", text: "Add member" });
+  a.bridgeNote = el("div", { class: "tnote bad tbridge" });
   const row = (label, field) => [el("label", { text: label }), field];
-  a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } },
+  a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } }, a.bridgeNote,
     // Blank: the CLI's model names the member in the theme of the team's names (docs/managed.md).
     row("name", input("name", { pattern: "[A-Za-z0-9][A-Za-z0-9_-]*", placeholder: "blank: the model picks one in the team's theme" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
     row("Run on", f.host),
-    row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), el("span"), a.picker,
+    row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), a.picker,
     row("model", input("model", { placeholder: "the CLI's default" })), row("LLM gateway", f.proxy),
-    row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset)),
+    row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset, a.promptNote)),
     row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
     el("div", { class: "tactions" }, a.button, a.note));
   a.box = a.form;
+  addPromptNote(a);
+  addSync(a, team);
   return a;
 }
+// Whether the first prompt is the template (sent as none: the host fills it in) or the user's text.
+function addPromptNote(a) {
+  a.promptNote.textContent = a.f.prompt.value.trim() === a.template.trim()
+    ? `${a.templateName}, filled in on the host` : "edited: this text is the first prompt";
+}
+// What the form takes from each snapshot: the SSH hosts as configured now (the selection kept while
+// it is one of them), and whether the team's bridge can serve the form: it is online and runs the
+// code of its checkout. A bridge started before an update answers Browse and Add as the old code
+// did; it reports no code state when it is older than the check itself.
+function addSync(a, team) {
+  a.team = team;
+  const f = a.f, hosts = team.ssh_hosts || [];
+  if (f.host.children.slice(1).map(o => o.value).join("\n") !== hosts.join("\n")) {
+    const want = f.host.value || addSaved(team).host || "";
+    f.host.replaceChildren(el("option", { value: "", text: "this machine" }), ...hosts.map(x => el("option", { value: x, text: x })));
+    f.host.value = hosts.includes(want) ? want : "";
+  }
+  const code = team.bridge_code, restart = `restart it there: dasteam_ctrl restart managed`;
+  a.bridgeNote.textContent = !team.online ? `the bridge on ${team.host} is offline: start it there: dasteam_ctrl up managed`
+    : !code ? `the bridge on ${team.host} runs code older than this dashboard (it reports no code state), so Browse and Add may fail: ${restart}`
+    : !code.current ? `the bridge on ${team.host} runs code older than its checkout, so Browse and Add may fail: ${restart}` : "";
+}
+// The directory picker lists on the team's host (the bridge's); a member on an SSH host runs in the
+// same path there. It starts at the working directory given (the last used one), else at the home
+// directory, and at the home directory when the given one cannot be listed.
 async function addBrowse(a, path = null) {
   if (path === null && !a.picker.hidden) { a.picker.hidden = true; return; }
   a.picker.hidden = false;
-  const generation = ++a.dirGeneration;
+  const generation = ++a.dirGeneration, given = a.f.cwd.value.trim();
+  const start = path === null ? (given.startsWith("/") ? given : "") : path;
   a.dirList.replaceChildren(); a.dirNote.textContent = "loading…";
   a.dirSelect.disabled = true; a.dirUp.disabled = true;
   try {
-    const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/dirs`, { path: path === null ? a.saved.cwd : path });
+    const res = await termGet(`term/${encodeURIComponent(a.team.topic)}/dirs`, { path: start });
     if (generation !== a.dirGeneration) return;
     a.cwdPath = res.path; a.dirParent = res.parent;
     a.dirPath.textContent = res.path;
+    const on = a.f.host.value;
+    a.dirWhere.textContent = res.host ? `directories on ${res.host}` + (on && on !== res.host ? `; ${on} runs the member in the same path` : "") : "";
     a.dirUp.disabled = !res.parent; a.dirSelect.disabled = false;
     for (const name of res.entries) {
       const to = (res.path === "/" ? "" : res.path) + "/" + name;
@@ -3810,7 +3937,13 @@ async function addBrowse(a, path = null) {
     }
     a.dirNote.textContent = res.truncated ? "more directories are not shown" : "";
   } catch (e) {
-    if (generation === a.dirGeneration) { a.dirPath.textContent = ""; a.dirNote.textContent = String(e.message || e); }
+    if (generation !== a.dirGeneration) return;
+    if (path === null && start) {
+      await addBrowse(a, "");
+      if (a.cwdPath !== null) a.dirNote.textContent = `${start}: ${e.message || e}; showing the home directory`;
+      return;
+    }
+    a.cwdPath = null; a.dirPath.textContent = ""; a.dirWhere.textContent = ""; a.dirNote.textContent = String(e.message || e);
   }
 }
 async function submitAdd(a) {
@@ -3828,6 +3961,7 @@ async function submitAdd(a) {
     a.saved = { cwd: body.cwd, prompt: body.prompt, host: body.host };
     addWrite(a.team.topic, a.saved);
     a.note.textContent = "";
+    addPromptNote(a);
     f.name.value = ""; f.model.value = ""; f.args.value = "";
     if (activePopup === "addmember") setPopup(null);
   } catch (e) { a.note.className = "tnote bad"; a.note.textContent = String(e.message || e); }
@@ -3869,19 +4003,34 @@ function termSync(s) {
       c.asleep = memberAsleep(m);
       f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
     }
-    // the team's saved cards: its prefix and a member's key, which has no "/"
-    gone.push(...saved.filter(id => id.startsWith(prefix) && !id.slice(prefix.length).includes("/") && !here.has(id)));
+    // Its plain shells (`_shell-<N>` keys, which no member's can be): open while they run. While its
+    // host is offline they are not known: their cards go, but this browser keeps their places.
+    for (const sh of t.shells || []) {
+      const id = termId(t.topic, "_" + sh.name);
+      here.add(id);
+      if (term.closedShells.has(id)) continue;
+      seen.add(id);
+      if (!term.cards.has(id)) term.cards.set(id, shellCard(t.topic, sh));
+      term.cards.get(id).fields.team.textContent = ui.topic ? "" : t.topic;
+      if (!layoutRec().open.includes(id)) layoutStore(layoutOpen(layoutRec(), id, true));
+    }
+    const known = id => t.online || !id.slice(prefix.length).startsWith("_");
+    // the team's saved cards: its prefix and a member's or shell's key, which has no "/"
+    gone.push(...saved.filter(id => id.startsWith(prefix) && !id.slice(prefix.length).includes("/") && !here.has(id) && known(id)));
+    for (const id of term.closedShells) if (id.startsWith(prefix) && !here.has(id)) term.closedShells.delete(id);
   }
   for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); term.cards.delete(id); }
-  if (gone.length) layoutStore(layoutForget(rec, gone));
+  if (gone.length) layoutStore(layoutForget(layoutRec(), gone));
   const open = new Set(layoutRec().open);
   for (const c of term.cards.values()) if (!c.open && open.has(c.id)) termAttach(c);
+  const focus = term.focusShell && term.cards.get(term.focusShell);
+  if (focus) { term.focusShell = null; requestAnimationFrame(() => termShow(focus)); }
   // Add member is a popup (the Team header's button): its form is built once per team.
   if (team && !term.add) {
     term.add = addCard(team);
     document.getElementById("addbody").replaceChildren(term.add.box);
     setText("addhost", `runs \`dasteam managed add\` on ${team.host}`);
-  }
+  } else if (team) addSync(term.add, team);
 }
 function render() {
   if (!snap) return;
@@ -3894,7 +4043,8 @@ function render() {
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
   // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.
   const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, m.host, sessionText(m), memberAsleep(m),
-    !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open])]);
+    !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open]),
+    (t.shells || []).map(x => x.name).filter(n => term.cards.has(termId(t.topic, "_" + n)))]);  // the shells with a card (none closed here)
   section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
