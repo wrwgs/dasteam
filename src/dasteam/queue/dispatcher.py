@@ -66,6 +66,7 @@ from .scheduler import (
     effective_prio,
     LOCAL_HOST,
     extract_error_lines,
+    PACK_MARK,
     build_dirs,
     instance_host,
     instance_id,
@@ -2691,9 +2692,14 @@ class Dispatcher:
             shard_updates.extend(advance_dag(job, now))
             if job["state"] in ("queued", "running"):
                 shard_updates.extend(self._end_instances(job, now))
-            for sh in job["shards"]:  # an instance waiting on a worker the job's tree is unusable on ends
+            # An instance waiting on a worker the job's tree is unusable on ends; so does a pack
+            # waiting on a worker that is gone (its outputs went with it): the fetch waiting for
+            # it is built instead (`archive_miss`).
+            for sh in job["shards"]:
                 if (sh.get("instance_of") and sh["state"] in ("pending", "ready")
-                        and instance_host(sh["shard_id"]) in (job.get("tree_unusable") or ())):
+                        and (instance_host(sh["shard_id"]) in (job.get("tree_unusable") or ())
+                             or (PACK_MARK in sh["shard_id"] and instance_host(sh["shard_id"]) != LOCAL_HOST
+                                 and instance_host(sh["shard_id"]) not in online_workers))):
                     sh["state"], sh["ended_at"] = "cancelled", now
                     shard_updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": now})
             # The build runs that ended or went back to wait this tick (`build_hosts`).
