@@ -1,0 +1,123 @@
+"""Git for the queue: its one git command (`git`), and the tree of a Git checkout as it is
+(docs/queue.md, "Archive transfer"; docs/machines.md, "Git server").
+
+`write_tree(top, tmp)` writes the tree the checkout at `top` would have if its working tree were
+committed now: tracked changes, untracked files and deletions included, ignored files left out by
+the checkout's own ignore rules. Submit's commit (`source.snapshot`) is made of it, and
+`identity(workspace)` names a checkout's content by it: two trees with equal identities hold the
+same sources, whether either is clean or not. It is the whole checkout's tree, not a part of it: a
+build reads more than its own directory (a Lake package reads its path dependencies). Paths
+outside the checkout (toolchains, another repository) are not in it.
+
+The tree is written through a temporary index and a temporary object directory, with the
+checkout's objects as alternates, so the checkout's index, `HEAD`, branch and object store are
+never written. The temporary index starts as a copy of the checkout's own (`copy2`, keeping its
+mtime: git's stat cache, so only changed files are read, and git's check of entries not older than
+the index, "racily clean", which a copy dated now would hide). Stat data is compared by mtime,
+size and mode only (`core.checkStat=minimal`): a host that reads the checkout over a network
+filesystem sees other device and inode numbers, and would otherwise read every file again.
+
+No identity (None and the reason) when the workspace is not in a Git checkout, `HEAD` has no
+commit, the checkout holds a submodule (its content is not in the tree), or git fails.
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+
+GITLINK_MODE = b"160000"
+GITLINK_REASON = "the tree holds a submodule (gitlink)"
+
+
+class GitError(Exception):
+    """A git command failed; the message carries its stderr."""
+
+
+def git_env(**extra: str) -> dict[str, str]:
+    """The environment for a queue git command: the caller's without its `GIT_*` variables (a
+    shard's or hook's `GIT_DIR` must not redirect the queue), no optional locks, plus `extra`."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env.update(extra)
+    return env
+
+
+def git(*args: str, cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,
+        input: bytes | None = None) -> bytes:
+    """Run git with `args` (stdin `input`, else none); its stdout, or `GitError` with its stderr."""
+    try:
+        res = subprocess.run(["git", *args], cwd=cwd, env=env if env is not None else git_env(),
+                             input=input, stdin=subprocess.DEVNULL if input is None else None,
+                             capture_output=True, check=False)
+    except OSError as e:
+        raise GitError(f"git {_verb(args)}: {e}") from e
+    if res.returncode != 0:
+        detail = os.fsdecode(res.stderr).strip().replace("\n", " ")[:400]
+        raise GitError(f"git {_verb(args)}: {detail or f'exit {res.returncode}'}")
+    return res.stdout
+
+
+def _verb(args: tuple[str, ...]) -> str:
+    """The git subcommand of `args` (after the global options `-C`, `-c`, `--git-dir`)."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in ("-C", "-c", "--git-dir") else 1
+    return args[i] if i < len(args) else ""
+
+
+def toplevel(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]:
+    """The root of the Git checkout holding `workspace` (real path) when `HEAD` has a commit, else
+    None and the reason."""
+    try:
+        top = os.path.realpath(git("-C", os.path.realpath(workspace), "rev-parse", "--show-toplevel").decode().strip())
+    except GitError:
+        return None, "the workspace is not in a Git checkout"
+    try:
+        git("-C", top, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+    except GitError:
+        return None, "HEAD has no commit"
+    return top, None
+
+
+def write_tree(top: str, tmp: str) -> tuple[str | None, dict[str, str]]:
+    """The tree of the checkout at `top` as it is (module docstring), written through a temporary
+    index and object directory in the empty directory `tmp`; None when it holds a submodule
+    (`GITLINK_REASON`). Also the environment that reads those objects, for further git commands
+    on the tree while `tmp` exists. Raises `GitError` or `OSError`."""
+    common = git("-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
+    index = git("-C", top, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
+    tmp_index = os.path.join(tmp, "index")
+    if os.path.isfile(index):
+        shutil.copy2(index, tmp_index)
+    objects = os.path.join(tmp, "objects")
+    os.mkdir(objects)
+    env = git_env(GIT_INDEX_FILE=tmp_index, GIT_OBJECT_DIRECTORY=objects,
+                  GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(common, "objects"))
+    git("-C", top, "-c", "core.checkStat=minimal", "-c", "core.trustctime=false", "add", "--all", "--", ".", env=env)
+    staged = git("-C", top, "ls-files", "--stage", "-z", env=env)
+    if any(e.startswith(GITLINK_MODE + b" ") for e in staged.split(b"\0")):
+        return None, env
+    return git("-C", top, "write-tree", env=env).decode().strip(), env
+
+
+def identity(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]:
+    """The Git tree of the checkout holding `workspace` as it is now (module docstring), or None
+    and the reason."""
+    top, why = toplevel(workspace)
+    if top is None:
+        return None, why
+    try:
+        with tempfile.TemporaryDirectory(prefix="queue-identity-") as td:
+            tree, _ = write_tree(top, td)
+    except (GitError, OSError) as e:
+        return None, f"git: {e}"
+    return (tree, None) if tree is not None else (None, GITLINK_REASON)
+
+
+def same_sources(a: str | None, b: str | None) -> bool:
+    """Whether identities `a` and `b` (`identity`) are both known and equal. An unknown identity
+    agrees with nothing."""
+    return a is not None and b is not None and a == b
