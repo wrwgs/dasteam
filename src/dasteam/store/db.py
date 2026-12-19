@@ -4729,6 +4729,18 @@ class LocalStore:
             return str(e)
         return None
 
+    def queue_has_commit(self, *, queue_name: str, project: str, commit: str) -> bool:
+        """Whether `project`'s repository under the queue's `git_root` on this host, the
+        coordinator's, holds `commit`: then submit need not push it (`source.snapshot`)."""
+        git_root = self.config.queue_config(queue_name).git_root
+        if not git_root or not re.fullmatch(r"[0-9a-f]{16}", project) or not re.fullmatch(r"[0-9a-f]{40,64}", commit):
+            return False
+        try:
+            source.git("--git-dir", str(source.bare_path(git_root, project)), "cat-file", "-e", f"{commit}^{{commit}}")
+        except (source.GitError, OSError):
+            return False
+        return True
+
     def queue_promote(self, *, queue_name: str, job_id: str, incoming: str, repository: str | None = None) -> str | None:
         """Name the commit of job `job_id`, pushed to `incoming`, as the job's (`source.promote`;
         `repository`: as that second repository's), on this host, the coordinator's. Returns why
@@ -4741,10 +4753,10 @@ class LocalStore:
         if not git_root or not isinstance(src, dict):
             what = f"job {job_id}" if repository is None else f"repository {repository} of job {job_id}"
             return f"{what} has no commit on queue {queue_name}'s git server"
-        if not incoming.startswith(source.INCOMING):
+        if not incoming.startswith(source.INCOMING) and not (incoming == "" and src.get("clean")):
             return f"{incoming!r} is no incoming ref"
         snap = source.Snapshot(project=str(src["project"]), commit=str(src["commit"]), tree=str(src["tree"]),
-                               root=str(src["root"]), incoming=incoming)
+                               root=str(src["root"]), incoming=incoming or None, clean=bool(src.get("clean")))
         try:
             source.promote(git_root, snap, job_id, repository)
         except (source.GitError, OSError) as e:
