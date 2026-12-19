@@ -3903,7 +3903,7 @@ function addPromptNote(a) {
 function addSync(a, team) {
   a.team = team;
   const f = a.f, hosts = team.ssh_hosts || [];
-  if (f.host.children.slice(1).map(o => o.value).join("\n") !== hosts.join("\n")) {
+  if ([...f.host.children].slice(1).map(o => o.value).join("\n") !== hosts.join("\n")) {
     const want = f.host.value || addSaved(team).host || "";
     f.host.replaceChildren(el("option", { value: "", text: "this machine" }), ...hosts.map(x => el("option", { value: x, text: x })));
     f.host.value = hosts.includes(want) ? want : "";
@@ -4080,9 +4080,13 @@ function connect() {
   // The first event of a stream is a whole snapshot, later ones only the sections that changed.
   let first = true;
   es.onopen = () => { first = true; live.className = "live on"; setText("livetext", "live"); };
+  // An event received is merged whether or not the page renders it: after a render error the next
+  // event's sections still complete the snapshot instead of replacing it.
   es.onmessage = e => {
-    try { const part = JSON.parse(e.data); accept(first || !snap ? part : { ...snap, ...part }); first = false;
-          setText("err", ((snap.ui || {}).errors || []).join(" · ")); }
+    let whole;
+    try { const part = JSON.parse(e.data); whole = first || !snap ? part : { ...snap, ...part }; first = false; }
+    catch (err) { setText("err", String(err)); return; }
+    try { accept(whole); setText("err", ((snap.ui || {}).errors || []).join(" · ")); }
     catch (err) { setText("err", String(err)); }
   };
   es.onerror = () => { live.className = "live off"; setText("livetext", "reconnecting…"); };
