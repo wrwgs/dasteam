@@ -96,6 +96,18 @@ class TestContainment(unittest.TestCase):
         self.assertEqual(old.shared_services, frozenset({"sccache"}))
         self.assertIsInstance(backend_for_unit({"backend": "posix", "token": "t"}, cg), PosixPgidBackend)
 
+    def test_a_unit_records_the_shared_services_for_its_runner(self) -> None:
+        # The runner, a process of its own, has only the unit: it spares what the unit names.
+        posix = PosixPgidBackend()
+        self.assertNotIn("shared_services", posix.create_unit("t1"))
+        posix.shared_services = frozenset({"sccache"})
+        unit = posix.create_unit("t2")
+        self.assertEqual(unit["shared_services"], ["sccache"])
+        self.assertEqual(backend_for_unit(unit).shared_services, frozenset({"sccache"}))
+        cg = CgroupV2Backend(self.mount / "work")
+        cg.shared_services = frozenset({"sccache"})
+        self.assertEqual(backend_for_unit(cg.create_unit("t3")).shared_services, frozenset({"sccache"}))
+
     def test_cpu_of_cgroups_weighted_above_the_queue_is_protected(self) -> None:
         for name, weight, usage in (("dasteam", 100, 50), ("init", 400, 7_000_000), ("other", 100, 9_000_000)):
             (self.mount / name).mkdir()

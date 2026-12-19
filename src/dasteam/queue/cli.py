@@ -524,7 +524,7 @@ def _submit_manifest(
               "queue has room: then submit it once, with anything else you held back", file=sys.stderr)
         return EX_BUSY
     notes = [REMOTE_IGNORED] if remote_ignored else []
-    notes += outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
+    notes += (rules_graph.notes if rules_graph else []) + outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
     serial = checks.serial_hint(
         store.list_jobs(queue_name=queue_name, who=who, include_archived=True, limit=50),
         who=who, manifest=manifest, now=now_ts(),
@@ -1510,7 +1510,7 @@ def run_cli(argv: list[str] | None = None) -> int:
         if args.cmd == "serve":
             if not isinstance(store, LocalStore):
                 raise UsageError("`queue serve` must run on the host owning state.db (unset DASTEAM_URL)")
-            disp = Dispatcher(store, config, queue_name=queue_name, graph=bg)
+            disp = Dispatcher(store, config, queue_name=queue_name)
             try:
                 return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain)
             except RuntimeError as e:  # another dispatcher, or shards running on another host

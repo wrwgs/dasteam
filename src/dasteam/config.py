@@ -129,8 +129,8 @@ class QueueConfig:
     # Shared services (e.g. a compile server); no shard owns them, and `dasteam top` shows
     # their memory, with everything they run, as `services`. `services = ["name", ...]` names
     # ones running outside the queue (accounting only); a `[queues.<q>.services.<name>]` table
-    # with `cmd` (and optional `env`, `procs`) is a managed service: `queue serve` starts it
-    # outside every shard and starts it again whenever its process is gone.
+    # with `cmd` (and optional `env`, `procs`) is a managed service: the machine's worker starts it
+    # outside every shard and starts it again whenever its process is gone (`queue/services.py`).
     services: list[str] = field(default_factory=list)
     managed_services: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Admission control (`queue busy`): the queue becomes busy when the work its admitted jobs

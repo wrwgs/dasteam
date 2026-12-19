@@ -42,8 +42,14 @@ class ContainmentBackend:
     name: str = "posix"
     # Process names of shared services (e.g. a compile server). A shard that starts one
     # leaves it running with the shard's environment; it still belongs to no shard, so the
-    # backend neither counts nor kills it (or what it runs) as the shard's.
+    # backend neither counts nor kills it (or what it runs) as the shard's. A unit records them
+    # (`shared_services`), so that the runner, which kills the shard's processes when it ends,
+    # spares them too (`backend_for_unit`).
     shared_services: frozenset[str] = frozenset()
+
+    def _shared_field(self) -> dict[str, Any]:
+        """The unit's record of the shared services (`shared_services`), when there are any."""
+        return {"shared_services": sorted(self.shared_services)} if self.shared_services else {}
 
     def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
         """A unit for one shard attempt: `mem_cap_gib` caps its memory and `cores` (what it
@@ -411,7 +417,7 @@ class CgroupV2Backend(ContainmentBackend):
                 (cg / "cpu.weight").write_text(str(max(1, min(10000, round(100 * cores)))), encoding="utf-8")
             except OSError:
                 pass
-        return {"backend": self.name, "token": token, "cgroup": str(cg)}
+        return {"backend": self.name, "token": token, "cgroup": str(cg), **self._shared_field()}
 
     def attach_current_process(self, unit: dict[str, Any]) -> None:
         cg = unit.get("cgroup")
@@ -507,7 +513,7 @@ class PosixPgidBackend(ContainmentBackend):
     name = "posix"
 
     def create_unit(self, token: str, *, mem_cap_gib: float | None = None, cores: float | None = None) -> dict[str, Any]:
-        return {"backend": self.name, "token": token, "mem_cap_gib": mem_cap_gib}
+        return {"backend": self.name, "token": token, "mem_cap_gib": mem_cap_gib, **self._shared_field()}
 
     def _descendants(self, root_pid: int | None, pgid: int | None, token: str | None) -> list[int]:
         """The shard's processes without any shared service it started (see shared_services):
@@ -672,7 +678,8 @@ def _own_cgroup(mount: Path) -> Path:
 
 def backend_for_unit(unit: dict[str, Any], current: ContainmentBackend | None = None) -> ContainmentBackend:
     """The backend that handles `unit`: the one that made it (`current` when it did). A shard
-    started before a dispatcher switched backends stays with the one it started under."""
+    started before a dispatcher switched backends stays with the one it started under. Its shared
+    services are `current`'s, else those the unit records (the runner's case)."""
     if current is not None and unit.get("backend", "posix") == current.name:
         return current
     if unit.get("backend") == "cgroupv2" and unit.get("cgroup"):
@@ -681,6 +688,8 @@ def backend_for_unit(unit: dict[str, Any], current: ContainmentBackend | None = 
         backend = PosixPgidBackend()
     if current is not None:
         backend.shared_services = current.shared_services
+    else:
+        backend.shared_services = frozenset(str(n) for n in unit.get("shared_services") or ())
     return backend
 
 

@@ -23,11 +23,7 @@ required         = ["REPO_ROOT"]    # required at compile time; the submitter's 
 optional         = ["EXTRA_ROOT"]   # the submitter's value if set, else the shard runs without it (never the host's)
 dispatcher_unset = ["REPO_ROOT"]    # stripped from `queue serve` env to protect live checkouts
 
-[services.sccache]                  # started once by `queue serve` outside shard containment
-cmd      = ["sccache", "--start-server"]
-procs    = ["sccache"]              # process names whose trees are its memory (default: cmd's name)
-env      = { SCCACHE_IDLE_TIMEOUT = "0" }
-optional = true
+# [services] is retired (ignored with a note): a shared service is the machine's, in its config.toml
 
 [defaults]
 cwd_base   = "${REPO_ROOT}"         # base dir for relative cwd/outputs/inputs (default: file dir)
@@ -163,7 +159,7 @@ max_shard_mem_cap_gib = 24.0
 
 # Servers agents run outside the queue (e.g. a language server) are not a queue's: they have their
 # own top-level table. `dasteam top` shows them as `local`. The listener of the member whose session
-# started one (the dispatcher for orphans) stops it once its process tree outgrows the cap or it used
+# started one stops it once its process tree outgrows the cap or it used
 # no CPU for the idle time (SIGTERM, then SIGKILL), and mails that member.
 # [local]
 # servers = ["my-lsp", "my-lsp-daemon"]   # process names
@@ -174,8 +170,9 @@ max_shard_mem_cap_gib = 24.0
                                # this home's own config.toml only (a worker: or `queue worker --host-cgroups`);
                                # without it, no cgroups are touched.
 
-# Or a managed shared service: `queue serve` starts it outside every shard, starts it again when
-# its process is gone (alert `service_restarted`), shows its memory, and no shard owns it.
+# Or a managed shared service of this machine: its worker starts it outside every shard, starts it
+# again when its process is gone (alert `service_restarted`), reports its memory, and no shard owns it.
+# optional = false makes a failed start stop the worker.
 # [queues.default.services.sccache]
 # cmd = ["sccache", "--start-server"]
 # env = { SCCACHE_IDLE_TIMEOUT = "0" }   # never idle out, so no shard starts its own server

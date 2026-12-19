@@ -1581,7 +1581,7 @@ function spark(id, values, max, color) {
 
 // The host's memory as the header bar splits it: the queue's shards, services, local servers
 // (as the guards report them), the rest in use, reclaimable slab (`snapshot.collect`'s
-// `queue.mem`; without it all used memory is rest); with free (headroom) they sum to the host's total. The local host's
+// `queue.mem`, the services those of this machine's worker; without it all used memory is rest); with free (headroom) they sum to the host's total. The local host's
 // machine card shows the same parts (`machineMemory`).
 function memParts(s) {
   const h = s.host, slab = h.mem_slab_gib || 0, q = s.queue.mem;
@@ -1764,9 +1764,12 @@ const MEM_WORDS = { shards: "Queue shards", services: "Services", local: "Local 
                     slab: "Slab (reclaimable)", free: "Free" };
 const REST_WORDS = "Rest: memory in use in the VM outside the queue shards, services and local servers: "
   + "the agent CLIs (on Mac 1 the dev3 container, per the owner), other containers, kernel memory and VM overhead.";
-// A machine's memory by part: the parts its worker's heartbeat reports (its shards, free).
+// A machine's memory by part: the parts its worker's heartbeat reports (its shards, its machine's
+// services, free).
 function machineMemory(w) {
-  const parts = [["shards", w.queue_priv_gib], ["free", w.mem_headroom_gib]].filter(p => p[1] != null);
+  const services = w.services_mem_gib ? Object.values(w.services_mem_gib).reduce((a, g) => a + g, 0) : null;
+  const parts = [["shards", w.queue_priv_gib], ["services", services], ["free", w.mem_headroom_gib]]
+    .filter(p => p[1] != null);
   if (!parts.length) return null;
   return el("div", { class: "mmem" }, el("div", { class: "faint", text: "Memory" }),
     kv(parts.map(([k, v]) => [MEM_WORDS[k], gib(v)])));

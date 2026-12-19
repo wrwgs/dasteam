@@ -27,7 +27,7 @@ How work is described, admitted, placed, run and contained. The `queue` skill te
 
 A **job** is a DAG of **shards**, each one command with its working directory, declared cores, expected seconds, the paths it writes and the shards it runs `after`. A job comes from one of two manifests:
 
-1. **The project's `queue.toml`**, found by walking up from the working directory (or `--file`, `QUEUE_FILE`). It declares `[env]` (required, optional: the project's variables, [carried from the submitter](#jobs-shards-and-manifests); and variables stripped from the dispatcher), `[services]`, `[defaults]`, static `[nodes]`, `[generators]` that emit shards for `--param k=v`, named `[recipes]` (`queue run build --wait`), and `[[submit.rule]]` checks. Compiling a node or recipe pulls in its transitive `after` closure. Authoring reference: [skills/queue/references/queue-toml.md](../skills/queue/references/queue-toml.md).
+1. **The project's `queue.toml`**, found by walking up from the working directory (or `--file`, `QUEUE_FILE`). It declares `[env]` (required, optional: the project's variables, [carried from the submitter](#jobs-shards-and-manifests); and variables stripped from the dispatcher), `[defaults]`, static `[nodes]`, `[generators]` that emit shards for `--param k=v`, named `[recipes]` (`queue run build --wait`), and `[[submit.rule]]` checks. Compiling a node or recipe pulls in its transitive `after` closure. Authoring reference: [skills/queue/references/queue-toml.md](../skills/queue/references/queue-toml.md).
 2. **An ad-hoc job manifest** (JSON or TOML, a file or `-` for stdin): top-level `env` and `defaults` inherited by every shard, then the shards. `queue validate <file>` checks one and prints its plan; `queue graph` dry-runs a `queue.toml` target.
 
 A single command needs no manifest: `queue submit [--cores N] --no-writes --after none -- <cmd>`.
@@ -387,7 +387,7 @@ On Linux every shard runs with transparent huge pages disabled (`prctl(PR_SET_TH
 
 ## Shared services and local servers
 
-**Shared services.** A compile server is shared by every shard. A managed service, declared in a project's `queue.toml` `[services]` or in `config.toml` `[queues.<q>.services.<name>]` (`cmd`, `env`, `procs`), is started by `queue serve` outside every shard and started again (at most once a minute, alert `service_restarted`) when it is gone. `services = [names]` names unmanaged ones. No shard owns a shared service: a server a shard started is kept out of the shard's processes, so it is neither charged to the shard nor killed when the shard ends. Its memory shows as `services` on the dashboard.
+**Shared services.** A compile server is a process of one machine, shared by the shards that run there, so it belongs to the machine's config: a managed service is declared in `config.toml` `[queues.<q>.services.<name>]` (`cmd`, `env`, `procs`), and the machine's worker starts it outside every shard and starts it again (at most once a minute, alert `service_restarted`, naming the worker) when no process of it runs outside the worker's shards; a shard's client of the same name is not the service. `services = [names]` names unmanaged ones. No shard owns a shared service: a server a shard started is kept out of the shard's processes, so it is neither charged to the shard nor killed when the shard ends. The worker's heartbeat reports each service's memory (`services_mem_gib`), and the dashboard shows it as `services` on the machine's card and, for the machine it runs on, in the header. The dispatcher starts and measures none. A project's `queue.toml` `[services]` is a retired key: a job submitted under it gets one note naming the machine config key, and it is otherwise ignored.
 
 **Local servers.** Servers agents run outside the queue (a language server) are declared with `[local] servers = [names]`. Each member's listener guards the servers its session started: one that outgrows `cap_gib` (10) or uses no CPU for `idle_minutes` (30) is stopped, its owner mailed and `local_server_stopped` raised. Their memory shows as `local`.
 
@@ -479,7 +479,7 @@ A receipt the worker made itself (a shard killed at its memory cap, a start that
 | `teams`, `pools` | `{}`, `{exclusive = 1}` | Fair-share weight per team (`teams.<topic>.weight`, 1); named pools |
 | `busy_core_h`, `room_core_h` | 0 (off), half | Admission control |
 | `pin_teams` | `[]` (none) | Teams whose jobs may [pin](#pin-one-host-for-the-queues-own-tests) a host |
-| `services` | `[]` | Shared services (names, or `[queues.<q>.services.<name>]` tables) |
+| `services` | `[]` | The machine's shared services (names, or `[queues.<q>.services.<name>]` tables), which its worker starts and keeps |
 | `remote_dir` | none | Shared directory for remote shard logs and `$QUEUE_OUT` |
 | `archive_transfer`, `archive_cache_gib` | false, 20 | [Archive transfer](#archive-transfer) of build outputs over `remote_dir`; its cache cap |
 | `delivered_window_s`, `log_archive_gib` | 300, 2 | Delivered-work window; log archive size |

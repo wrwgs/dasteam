@@ -1,8 +1,9 @@
 """The queue's event log: one JSON object per line in `<logs>/queue-<name>.jsonl`, to learn from
 how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 
-- `tick`: every dispatcher tick: per worker (`workers`) its CPU, memory and swap as its heartbeat
-  reports them and `mem_model` (what admission assumed of that machine's running shards, see
+- `tick`: every dispatcher tick: per worker (`workers`) its CPU, memory and swap and its
+  machine's services' memory (`services_mem_gib`, by name) as its heartbeat reports them and
+  `mem_model` (what admission assumed of that machine's running shards, see
   `scheduler.mem_model_summary`), running and waiting shards with wait reasons, and any aged hold
   with its shadow time; `delivered`: the work delivered over the trailing window (`window_s`,
   `rated_s` standard shard-seconds, `unrated_s` wall seconds of commands without standards, and

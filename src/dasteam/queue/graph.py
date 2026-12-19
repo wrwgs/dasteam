@@ -17,6 +17,10 @@ from .checks import SubmitRule, parse_submit_rules
 from .manifest import validate_manifest
 
 VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# The one line for a `queue.toml` with `[services]`: a retired key, accepted and ignored (a
+# `queue.toml` is versioned with its project, and the queue runs old commits of it)
+SERVICES_IGNORED = ("queue.toml [services] is ignored: a shared service belongs to the machine, whose worker "
+                    "starts it from the machine's config ([queues.<queue>.services.<name>])")
 
 
 def discover_queue_file(start: Path | None = None) -> Path | None:
@@ -61,7 +65,8 @@ class QueueGraph:
         self.project: str = str(raw.get("project") or self.path.parent.name)
         self.queue_name: str = str(raw.get("queue") or self.project or "default")
         self.env_spec: dict[str, Any] = dict(raw.get("env") or {})
-        self.services: dict[str, Any] = dict(raw.get("services") or {})
+        # Notes for every job submitted under this file (`queue submit`, `queue run`).
+        self.notes: list[str] = [SERVICES_IGNORED] if "services" in raw else []
         self.defaults: dict[str, Any] = dict(raw.get("defaults") or {})
         self.nodes: dict[str, dict[str, Any]] = dict(raw.get("nodes") or {})
         self.generators: dict[str, dict[str, Any]] = dict(raw.get("generators") or {})
@@ -308,6 +313,5 @@ class QueueGraph:
             "recipes": sorted(self.recipes.keys()),
             "generators": sorted(self.generators.keys()),
             "nodes": sorted(self.nodes.keys()),
-            "services": sorted(self.services.keys()),
             "required_env": list(self.env_spec.get("required") or []),
         }

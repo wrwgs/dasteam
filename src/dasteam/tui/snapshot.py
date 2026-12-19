@@ -265,7 +265,7 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
                     now: float) -> list[dict[str, Any]]:
     """The remote workers' chip and card data, by name: the dispatcher's summary of each worker it
     counts online (`last_tick.workers`) with what the worker's own last heartbeat (`states`) adds:
-    its host name, cores, swap, throttling, its shards' memory and its free memory (headroom), the
+    its host name, its machine, cores, swap, throttling, its shards' memory and its free memory (headroom), the
     capabilities it lacks and why, and the heartbeat's time. A worker whose heartbeat is older
     than `WORKER_STALE_S`, or that the dispatcher does not list, is offline (`_offline`); it is
     left out `OFFLINE_SHOWN_S` after its last heartbeat, and one the dispatcher does not list yet
@@ -276,7 +276,8 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
         state, seen_t = states.get(name, ({}, None))
         stale = seen_t is not None and now - seen_t > WORKER_STALE_S
         entry: dict[str, Any] = {"name": name, "queue": queue_name, **listed.get(name, {})}
-        for k in ("host", "cores_effective", "swap_out_mib_s", "throttled_cores", "queue_priv_gib", "mem_headroom_gib"):
+        for k in ("host", "machine", "cores_effective", "swap_out_mib_s", "throttled_cores", "queue_priv_gib",
+                  "mem_headroom_gib"):
             if state.get(k) is not None:
                 entry[k] = state[k]
         if entry.get("containment") is None and state.get("containment") is not None:
@@ -433,7 +434,6 @@ def collect(
     # from the dispatchers' last ticks.
     job_cpu: dict[str, dict[str, float]] = {}
     job_mem: dict[str, float] = {}
-    services_gib = 0.0
     workers: list[dict[str, Any]] = []
     states: dict[str, dict[str, tuple[dict[str, Any], float]]] = {}  # queue -> worker -> last heartbeat
     delivered: dict[str, Any] | None = None
@@ -449,7 +449,6 @@ def collect(
                     acc[str(host)] = acc.get(str(host), 0.0) + float(c)
             for jid, g in (lt.get("job_mem_gib") or {}).items():
                 job_mem[str(jid)] = float(g)
-            services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
             states[qn] = worker_states(store, qn)
             workers.extend(remote_machines(lt, states[qn], qn, now))
             delivered = _add_delivered(delivered, lt, now)
@@ -457,6 +456,9 @@ def collect(
                 model = dict(lt["model"])
         except Exception:
             pass
+    # This machine's services, as its worker measures them (`last_tick.workers`).
+    services_gib = sum(sum(float(g) for g in (w.get("services_mem_gib") or {}).values())
+                       for w in workers if w.get("online") and w.get("machine") == config.queue_local_name)
     if model is not None:
         model = model_status(config, queue_name or "default", model, now)
     # Local servers as reported by every container's guards (listeners and the dispatcher).

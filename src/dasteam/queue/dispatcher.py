@@ -1,4 +1,4 @@
-"""Single-writer `queue serve` dispatcher: DB state machine, memory protection, services, notifications."""
+"""Single-writer `queue serve` dispatcher: DB state machine, placement, notifications."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ import os
 import selectors
 import signal
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -30,16 +29,11 @@ from .runstore import RunStoreError, RunStoreWriter, runs_path
 from .shadow import ShadowRecorder
 from .workload_shadow import WorkloadReservationShadow
 from ..platform import singleton
-from ..platform.metrics import (
-    boot_id,
-    named_tree_private_gib,
-    process_table,
-)
+from ..platform.metrics import boot_id
 from ..store.client import RemoteStore
 from ..store.db import SHARD_HISTORY_WINDOW_S, LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, now_ts
 from . import archive, results
-from .graph import QueueGraph
 from .scheduler import (
     MEMORY_KILL_EXIT,
     REMOTE_HOST_PREFIX,
@@ -120,8 +114,6 @@ DEFAULT_THREAD_ENV_VARS = (
     "GOMAXPROCS",
 )
 
-# A managed service found not running is started again at most this often.
-SERVICE_RESTART_S = 60.0
 # How often the dispatcher deletes the git server's refs of ended jobs (`source.sweep`).
 SOURCE_SWEEP_S = 3600.0
 
@@ -184,7 +176,6 @@ class Dispatcher:
         config: DasteamConfig,
         *,
         queue_name: str = "default",
-        graph: QueueGraph | None = None,
     ) -> None:
         self.store = store
         self.config = config
@@ -194,23 +185,6 @@ class Dispatcher:
             # Archives are tar.zst (docs/queue.md, "Archive transfer"): no start without zstd.
             raise RuntimeError(f"queue {queue_name}: archive_transfer is on, but {missing} "
                                f"(install {archive.ZSTD} or turn archive_transfer off)")
-        self.graph = graph
-        # Shared services by name -> their process names: the project's declared services
-        # (their `procs`, by default their command's name) and the queue config's `services`
-        # (running outside the queue). No shard owns them (see ContainmentBackend.shared_services).
-        # Managed services (started and kept running by `queue serve`): the project's, then
-        # the queue config's (machine-wide), the latter winning on a name clash.
-        self._managed: dict[str, dict[str, Any]] = {**(graph.services if graph else {}), **self.qcfg.managed_services}
-        self._service_started_at: dict[str, float] = {}
-        self._service_names: dict[str, set[str]] = {}
-        for sname, sspec in self._managed.items():
-            cmd = list(sspec.get("cmd") or [])
-            names = set(sspec.get("procs") or ([os.path.basename(str(cmd[0]))] if cmd else []))
-            if names:
-                self._service_names[sname] = names
-        for name in self.qcfg.services:
-            if not any(name in names for names in self._service_names.values()):
-                self._service_names[name] = {name}
         self.logs_dir = config.logs_dir / queue_name
         archive_bytes = int(self.qcfg.log_archive_gib * 2**30)
         self.log_archive = LogArchive(config.logs_dir, queue_name, archive_bytes) if archive_bytes > 0 else None
@@ -300,6 +274,9 @@ class Dispatcher:
         # Per worker, the ids of its restored limits (its state's `limits_restored`) already
         # logged as events: each stays in its state until the worker sees it acknowledged.
         self._limits_logged: dict[str, set[str]] = {}
+        # Per worker, the ids of its services' restarts (its state's `services_restarted`)
+        # already alerted: each stays in its state until the worker sees it acknowledged.
+        self._restarts_alerted: dict[str, set[str]] = {}
         # Capabilities (`capabilities.py`): the probes of `[capabilities]`, which every worker
         # gets in its command and runs; what was last published in the queue's `capabilities` key.
         self._probes: dict[str, str] = dict(config.capabilities)
@@ -331,6 +308,31 @@ class Dispatcher:
             acks[wname] = sorted(restored)
         for wname in [w for w in self._limits_logged if w not in acks]:
             del self._limits_logged[wname]
+        return acks
+
+    def _worker_services_restarted(self, worker_states: dict[str, dict[str, Any]]) -> dict[str, list[str]]:
+        """Raise a `service_restarted` alert for each restart of a service a worker reports (its
+        state's `services_restarted`, by id: the worker starts and keeps its machine's services),
+        once, and return the ids to acknowledge to each worker (`ack_services` of its command)."""
+        acks: dict[str, list[str]] = {}
+        for wname, wstate in worker_states.items():
+            restarted = wstate.get("services_restarted") or {}
+            if not isinstance(restarted, dict) or not restarted:
+                continue
+            alerted = self._restarts_alerted.get(wname, set())
+            for rid, r in restarted.items():
+                if rid not in alerted and isinstance(r, dict):
+                    sname, t = str(r.get("service")), float(r.get("t") or 0.0)
+                    self.store.create_alert(
+                        kind="service_restarted",
+                        dedup_key=f"service_restarted:{self.queue_name}:{wname}:{sname}:{int(t // 600)}",
+                        detail=f"queue {self.queue_name!r}: service {sname!r} on {wname} was not running; "
+                               "its worker started it again",
+                    )
+            self._restarts_alerted[wname] = set(restarted)
+            acks[wname] = sorted(restarted)
+        for wname in [w for w in self._restarts_alerted if w not in acks]:
+            del self._restarts_alerted[wname]
         return acks
 
     def _acquire_lock(self) -> None:
@@ -655,58 +657,6 @@ class Dispatcher:
         except Exception:
             pass
         self._lock_fh = None
-
-    def _start_service(self, sname: str, sspec: dict[str, Any]) -> bool:
-        """Run a managed service's start command outside every shard; True if it ran."""
-        cmd = [str(c) for c in (sspec.get("cmd") or [])]
-        if not cmd:
-            return False
-        env = dict(os.environ)
-        for k in (self.graph.dispatcher_unset_env() if self.graph else []):
-            env.pop(k, None)
-        for k, v in (sspec.get("env") or {}).items():
-            env[str(k)] = str(v)
-        self._service_started_at[sname] = time.time()
-        try:
-            subprocess.run(
-                cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True, timeout=10.0, check=False,
-            )
-            return True
-        except Exception:
-            return False
-
-    def _start_managed_services(self) -> None:
-        """Start the managed services (project-declared and queue-config ones) outside shard containment."""
-        for sname, sspec in self._managed.items():
-            if not self._start_service(sname, sspec) and not sspec.get("optional", True):
-                raise RuntimeError(f"failed to start required queue service {sname!r}")
-
-    def _ensure_services(self, table: list[tuple[int, int, int, str]], shard_pgids: set[int], now: float) -> None:
-        """Start a managed service again when no process of it runs outside the shards (a
-        shard's clients of the same name do not count), at most once a minute, with an alert."""
-        for sname, sspec in self._managed.items():
-            names = self._service_names.get(sname)
-            if not names or now - self._service_started_at.get(sname, 0.0) < SERVICE_RESTART_S:
-                continue
-            want = {n[:15] for n in names}
-            if any(comm[:15] in want and pgid not in shard_pgids for _, _, pgid, comm in table):
-                continue
-            self._start_service(sname, sspec)
-            self.store.create_alert(
-                kind="service_restarted",
-                dedup_key=f"service_restarted:{self.queue_name}:{sname}:{int(now // 600)}",
-                detail=f"queue {self.queue_name!r}: service {sname!r} was not running; started it again",
-            )
-
-    def _services_mem_gib(self, table: list[tuple[int, int, int, str]], shard_pgids: set[int]) -> dict[str, float]:
-        """Current private memory of each shared service with everything it runs (a compile
-        server's compilers count here, not in any shard). Processes inside running shards are
-        skipped, since a service's clients run there under the same name."""
-        return {
-            sname: round(named_tree_private_gib(names, exclude_pgids=shard_pgids, table=table), 3)
-            for sname, names in self._service_names.items()
-        }
 
     @staticmethod
     def _workload_fields(spec: dict[str, Any], *, attempt: int | None = None) -> dict[str, Any]:
@@ -2700,6 +2650,7 @@ class Dispatcher:
         self._fail_unbuildable(jobs_by_id, plan_res.build_failed, now)
         self._evict_archives(plan_jobs, now)
         limit_acks = self._worker_limits_restored(worker_states, now)
+        service_acks = self._worker_services_restarted(worker_states)
         self._sync_worker_events(online_workers)
         # Publish declarative `worker:<name>:cmd` only when changed (avoids idle DB/SSE churn)
         all_cmd_workers = set(worker_states.keys()) | set(prev_cmds.keys()) | set(next_runs.keys()) | set(next_kills.keys()) | set(next_acks.keys())
@@ -2708,6 +2659,7 @@ class Dispatcher:
             new_kill = sorted(next_kills.get(wname, set()))
             new_ack = sorted(next_acks.get(wname, set()))
             new_limit_ack = limit_acks.get(wname, [])
+            new_service_ack = service_acks.get(wname, [])
             # A worker releases the checkouts of jobs not listed (and not running there).
             new_trees = sorted(tree_jobs[wname]) if wname in tree_jobs else None
             pcmd = prev_cmds.get(wname) or {}
@@ -2716,6 +2668,7 @@ class Dispatcher:
                 or sorted(pcmd.get("kill") or []) != new_kill
                 or sorted(pcmd.get("ack_receipts") or []) != new_ack
                 or sorted(pcmd.get("ack_limits") or []) != new_limit_ack
+                or sorted(pcmd.get("ack_services") or []) != new_service_ack
                 or pcmd.get("tree_jobs") != new_trees
                 or (pcmd.get("capabilities") or {}) != self._probes
             ):
@@ -2726,6 +2679,7 @@ class Dispatcher:
                     "kill": new_kill,
                     "ack_receipts": new_ack,
                     "ack_limits": new_limit_ack,
+                    "ack_services": new_service_ack,
                     # The probes of the capabilities, which the worker runs (`capabilities.py`).
                     "capabilities": dict(self._probes),
                 }
@@ -2767,6 +2721,8 @@ class Dispatcher:
                 "refault_mib_s": wstate.get("refault_mib_s"),
                 "scan_mib_s": wstate.get("scan_mib_s"),
                 "mem_psi": wstate.get("mem_psi"),
+                # Its machine's services, by name (the worker measures them outside its shards).
+                "services_mem_gib": wstate.get("services_mem_gib"),
                 "mem_model": mem_model_summary(w_running, self.qcfg),
                 "exclusive": holds_exclusive(w_running, w_starts),
                 "draining": wname in plan_res.draining,
@@ -2831,9 +2787,6 @@ class Dispatcher:
             self.store.update_job_state(job_id=jid, shards=upd)
 
         self.store.set_queue_meta(self.queue_name, "accounts", accounts.to_dict())
-        table = process_table() if self._service_names else []
-        if not drain:
-            self._ensure_services(table, set(), now)
         tick_summary: dict[str, Any] = {
             "t": now,
             "running_shards": len(running_views) + started_n,
@@ -2845,7 +2798,6 @@ class Dispatcher:
             "job_cpu_by_host": {j: {h: round(c, 3) for h, c in by_host.items()} for j, by_host in job_cpu_by_host.items()},
             "stalled": stalled,
             "job_mem_gib": {k: round(v, 3) for k, v in job_mem_gib.items()},
-            "services_mem_gib": self._services_mem_gib(table, set()),
             "delivered": delivered,
             "busy": busy,
             "model": self._predictor_switch.info(now),
@@ -2871,7 +2823,6 @@ class Dispatcher:
 
     def serve(self, *, interval_s: float = 5.0, once: bool = False, drain: bool = False) -> int:
         self._acquire_lock()
-        self._start_managed_services()
 
         def _on_sig(_s: int, _f: Any) -> None:
             self._stop = True

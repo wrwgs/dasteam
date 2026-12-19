@@ -3,7 +3,8 @@
 Connects to the authoritative dispatcher's store (typically over `DASTEAM_URL` HTTP/SSE
 against `dasteam daemon`), publishes local host + cgroup capacity & running-unit telemetry
 to `worker:<name>:state`, and executes declarative `run` / `kill` / `ack_receipts` /
-`ack_limits` instructions from `worker:<name>:cmd`.
+`ack_limits` / `ack_services` instructions from `worker:<name>:cmd`. It starts and keeps the
+shared services of its machine's config (`services.py`).
 
 The dispatcher remains the single scheduler and SQLite writer; workers never mutate
 job/shard tables directly.
@@ -29,13 +30,14 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sample
+from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sample, process_table
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
 from . import cache_prune, checkouts, mirror, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
+from .services import MachineServices
 from .scheduler import MEMORY_KILL_EXIT, memory_short, reclaim_admission_backpressure, reclaim_thrashing
 
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -139,6 +141,10 @@ class QueueWorker:
             mem_high_margin_gib=self.qcfg.mem_cgroup_reserve_gib,
             cpu_limit_cores=self.qcfg.cpu_limit_cores,
         )
+        # The shared services of this machine's config (`services.py`): this worker starts and
+        # keeps them, and no shard owns them.
+        self.services = MachineServices(self.qcfg)
+        self.containment.shared_services = self.services.process_names()
         self.work_home = (work_home or config.home).expanduser()
         self.attempts_dir = self.work_home / "worker-attempts" / queue_name / self.name
         self.attempts_dir.mkdir(parents=True, exist_ok=True)
@@ -650,6 +656,8 @@ class QueueWorker:
             self._done_tokens.add(tok)
         for rid in cmd.get("ack_limits") or []:
             self._limits_restored.pop(str(rid), None)
+        for rid in cmd.get("ack_services") or []:
+            self.services.restarted.pop(str(rid), None)
         probes = cmd.get("capabilities")
         probes = {str(k): str(v) for k, v in probes.items()} if isinstance(probes, dict) else None
         if probes:
@@ -949,6 +957,11 @@ class QueueWorker:
             active_cmd_tokens = set(run_map.keys()) if isinstance(run_map, dict) else set()
             self._done_tokens = self._done_tokens & (active_cmd_tokens | kill_tokens | set(self._receipts.keys()))
 
+        # 5. This machine's services: started again when gone, measured outside the shards.
+        shard_pgids = {int(e["pgid"]) for e in self._units.values() if e.get("pgid")}
+        table = process_table() if self.services.names else []
+        self.services.ensure(table, shard_pgids, now)
+
         state: dict[str, Any] = {
             "mapped_v1_by_tree": _mapped_by_tree(units_pub),
             "name": self.name,
@@ -983,6 +996,8 @@ class QueueWorker:
             "units": units_pub,
             "receipts": dict(self._receipts),
             "limits_restored": dict(self._limits_restored),
+            "services_mem_gib": self.services.mem_gib(table, shard_pgids),
+            "services_restarted": dict(self.services.restarted),
         }
         if (isinstance(self.store, RemoteStore) and self._events_ready.is_set() and self.config.url
                 and self.config.url.startswith(("http://", "https://"))):
@@ -1132,6 +1147,7 @@ class QueueWorker:
 
     def serve(self, *, interval_s: float = 2.0, once: bool = False) -> int:
         self._acquire_lock()
+        self.services.start_all()
         print(f"queue worker {self.name}: containment {self.containment.name}", file=sys.stderr, flush=True)
         self._rehydrate_existing()
         if not once:
