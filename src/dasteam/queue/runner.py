@@ -170,7 +170,7 @@ def run_gate(argv: list[str]) -> int:
                 rec = mirror.ensure_tree(tree["root"], tree["workspace"], tree["path"], job=tree.get("job"),
                                          max_files=int(spec.get("tree_max_files", 60000)),
                                          generation=bool(tree.get("generation")),
-                                         source_dirs=spec.get("source_dirs"))
+                                         source_identity=bool(spec.get("source_identity")))
             except Exception as e:
                 print(f"dasteam tree: cannot sync {tree.get('workspace')} to {tree.get('path')}: {e}", flush=True)
                 atomic_write_text(prep_path, json.dumps({"duration_s": round(time.monotonic() - prep_start, 3),
@@ -200,14 +200,13 @@ def run_gate(argv: list[str]) -> int:
     # The source identity of the tree it runs in, for archive transfer (`archive`, `gittree`): a
     # host tree's from its sync (its sources are read-only links, so it holds for the tree's life),
     # the workspace's as it is now. Recorded beside the receipt (`run_attempt` reads it).
-    ident: dict[str, str] | None = None
-    if spec.get("source_dirs") is not None:
+    ident: str | None = None
+    if spec.get("source_identity"):
         if tree:
             got = rec.get("source_ident")
-            ident = got if isinstance(got, dict) else None
+            ident = got if isinstance(got, str) else None
         else:
-            ident, why = gittree.identity(str(spec.get("source_root") or spec.get("cwd") or os.getcwd()),
-                                          spec["source_dirs"])
+            ident, why = gittree.identity(str(spec.get("source_root") or spec.get("cwd") or os.getcwd()))
             if ident is None:
                 print(f"dasteam archive: no source identity: {why}", flush=True)
         atomic_write_text(Path(str(spec["receipt_path"]) + ".source"), json.dumps({"ident": ident}))
@@ -216,7 +215,7 @@ def run_gate(argv: list[str]) -> int:
     os.chdir(cwd)
     if spec.get("archive"):  # a pack or fetch of build outputs, run here (`archive`)
         if ident is not None:
-            os.environ[archive.IDENT_ENV] = json.dumps(ident)
+            os.environ[archive.IDENT_ENV] = ident
         else:
             os.environ.pop(archive.IDENT_ENV, None)
         argv = [str(a) for a in spec["cmd"]]
@@ -484,7 +483,7 @@ def run_attempt(token_path: str | Path) -> int:
                     tree_preparation = {"duration_s": round(wall_s, 3), "file_count": None,
                                         "ok": False, "reason": "tree preparation ended without a result"}
             receipt["tree_preparation"] = tree_preparation
-        if spec.get("source_dirs") is not None:
+        if spec.get("source_identity"):
             try:
                 receipt["source_ident"] = json.loads(
                     Path(str(receipt_path) + ".source").read_text(encoding="utf-8")).get("ident")

@@ -1,10 +1,12 @@
-"""The source identity of directories of a Git checkout, as they are (docs/queue.md, "Archive
-transfer").
+"""The source identity of a Git checkout, as it is (docs/queue.md, "Archive transfer").
 
-`identity(workspace, dirs)` names the content of each directory in `dirs` by the Git tree it would
-have if the checkout's working tree were committed now: tracked changes, untracked files and
-deletions included, ignored files left out by the checkout's own ignore rules. Two trees whose
-directories carry equal identities hold the same sources there, whether either is clean or not.
+`identity(workspace)` names the content of the checkout holding `workspace` by the Git tree it
+would have if its working tree were committed now: tracked changes, untracked files and deletions
+included, ignored files left out by the checkout's own ignore rules. Two trees with equal
+identities hold the same sources, whether either is clean or not. It is the whole checkout's tree,
+not a part of it: a build reads more than its own directory (a Lake package reads its path
+dependencies), and it equals the tree of the commit submit makes of the same workspace (step 3).
+Paths outside the checkout (toolchains, another repository) are not in it.
 
 The tree is written through a temporary index and a temporary object directory, with the
 checkout's objects as alternates, so the checkout's index, `HEAD`, branch and object store are
@@ -14,8 +16,8 @@ the index, which a copy dated now would hide). Stat data is compared by mtime, s
 (`core.checkStat=minimal`): a host that reads the checkout over a network filesystem sees other
 device and inode numbers, and would otherwise read every file again.
 
-No identity (None and the reason) when the directories are not in one Git checkout, `HEAD` has no
-commit, a directory holds a submodule (its content is not in the tree), or git fails.
+No identity (None and the reason) when the workspace is not in a Git checkout, `HEAD` has no
+commit, the checkout holds a submodule (its content is not in the tree), or git fails.
 """
 
 from __future__ import annotations
@@ -24,12 +26,8 @@ import os
 import shutil
 import subprocess
 import tempfile
-from typing import Iterable
 
 GITLINK_MODE = b"160000"
-# A directory that does not exist (or holds nothing git would track) has this identity: equal on
-# both sides when both lack it.
-ABSENT = "absent"
 
 
 class GitError(Exception):
@@ -59,23 +57,10 @@ def git(*args: str, env: dict[str, str] | None = None) -> bytes:
     return res.stdout
 
 
-def identity(workspace: str | os.PathLike[str], dirs: Iterable[str]) -> tuple[dict[str, str] | None, str | None]:
-    """Each directory of `dirs` (paths relative to `workspace`, or absolute under it) by its Git
-    tree as the checkout holding `workspace` is now (module docstring), keyed by its path relative
-    to `workspace` (`.` for the workspace itself); a directory git has nothing of is `ABSENT`.
-    Else None and the reason."""
+def identity(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]:
+    """The Git tree of the checkout holding `workspace` as it is now (module docstring), or None
+    and the reason."""
     ws = os.path.realpath(workspace)
-    rels: list[str] = []
-    for d in dirs:
-        full = os.path.normpath(os.path.join(ws, d))
-        rel = os.path.relpath(full, ws)
-        if rel == os.pardir or rel.startswith(os.pardir + os.sep):
-            return None, f"{d} is outside the workspace"
-        if rel not in rels:
-            rels.append(rel)
-    rels.sort()
-    if not rels:
-        return {}, None
     try:
         top = os.path.realpath(git("-C", ws, "rev-parse", "--show-toplevel").decode().strip())
     except GitError:
@@ -84,7 +69,6 @@ def identity(workspace: str | os.PathLike[str], dirs: Iterable[str]) -> tuple[di
         git("-C", top, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
     except GitError:
         return None, "HEAD has no commit"
-    in_top = {rel: os.path.relpath(os.path.join(ws, rel), top) for rel in rels}
     try:
         common = git("-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
         index = git("-C", top, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
@@ -96,35 +80,17 @@ def identity(workspace: str | os.PathLike[str], dirs: Iterable[str]) -> tuple[di
             os.mkdir(objects)
             env = git_env(GIT_INDEX_FILE=tmp_index, GIT_OBJECT_DIRECTORY=objects,
                           GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(common, "objects"))
-            cfg = ("-c", "core.checkStat=minimal", "-c", "core.trustctime=false")
-            present = [p for rel, p in in_top.items() if os.path.isdir(os.path.join(ws, rel))]
-            if present:
-                git("-C", top, *cfg, "add", "--all", "--", *present, env=env)
-                staged = git("-C", top, "ls-files", "--stage", "-z", "--", *present, env=env)
-                if any(e.startswith(GITLINK_MODE + b" ") for e in staged.split(b"\0")):
-                    return None, "a directory holds a submodule (gitlink)"
-            tree = git("-C", top, "write-tree", env=env).decode().strip()
-            out: dict[str, str] = {}
-            for rel, p in in_top.items():
-                if p == os.curdir:
-                    out[rel] = tree
-                    continue
-                try:  # `<tree>:<path>`: a directory git tracks something in (an existing directory)
-                    out[rel] = git("-C", top, "rev-parse", "--verify", "--quiet", f"{tree}:{p}",
-                                   env=env).decode().strip()
-                except GitError:
-                    out[rel] = ABSENT
-            return out, None
+            git("-C", top, "-c", "core.checkStat=minimal", "-c", "core.trustctime=false", "add", "--all", "--", ".",
+                env=env)
+            staged = git("-C", top, "ls-files", "--stage", "-z", env=env)
+            if any(e.startswith(GITLINK_MODE + b" ") for e in staged.split(b"\0")):
+                return None, "the checkout holds a submodule (gitlink)"
+            return git("-C", top, "write-tree", env=env).decode().strip(), None
     except (GitError, OSError) as e:
         return None, f"git: {e}"
 
 
-def same_sources(a: dict[str, str] | None, b: dict[str, str] | None, dirs: Iterable[str]) -> bool:
-    """Whether identities `a` and `b` (`identity`) agree on every directory of `dirs`: both known
-    and equal there. An unknown identity agrees with nothing."""
-    if a is None or b is None:
-        return False
-    for d in dirs:
-        if d not in a or d not in b or a[d] != b[d]:
-            return False
-    return True
+def same_sources(a: str | None, b: str | None) -> bool:
+    """Whether identities `a` and `b` (`identity`) are both known and equal. An unknown identity
+    agrees with nothing."""
+    return a is not None and b is not None and a == b

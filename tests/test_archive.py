@@ -1,7 +1,12 @@
-"""Build outputs as one archive on the shared directory (`archive`): pack, unpack, eviction."""
+"""Build outputs as one archive on the shared directory (`archive`): pack, unpack, eviction.
+
+The archive's compressor is the `zstd` binary, which the test host need not have: `zstd_on_path`
+puts a stand-in first on `PATH` that frames the stream (a header on compress, checked and removed
+on decompress), so a reader that did not decompress fails as it would with zstd's format."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -10,8 +15,34 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Iterator
+from unittest import mock
 
 from dasteam.queue import archive, gittree
+
+_STAND_IN = """#!{python}
+import sys
+data = sys.stdin.buffer.read()
+magic = b"ZSTD-STAND-IN\\n"
+if "-d" in sys.argv[1:]:
+    if not data.startswith(magic):
+        sys.stderr.write("zstd: not a compressed stream\\n")
+        sys.exit(1)
+    sys.stdout.buffer.write(data[len(magic):])
+else:
+    sys.stdout.buffer.write(magic + data)
+"""
+
+
+@contextlib.contextmanager
+def zstd_on_path() -> Iterator[None]:
+    """A stand-in `zstd` first on `PATH` (module docstring), for this process and its children."""
+    with tempfile.TemporaryDirectory() as td:
+        exe = Path(td) / archive.ZSTD
+        exe.write_text(_STAND_IN.format(python=sys.executable))
+        exe.chmod(0o755)
+        with mock.patch.dict(os.environ, {"PATH": f"{td}{os.pathsep}{os.environ.get('PATH', '')}"}):
+            yield
 
 
 def _git(ws: Path, *args: str) -> None:
@@ -30,7 +61,6 @@ def _checkout(root: Path, files: dict[str, str]) -> Path:
 
 
 SOURCES = {"pkg/A.lean": "def a := 1", "pkg/lean-toolchain": "v4", "dep/B.lean": "def b := 2", ".gitignore": ".lake\n"}
-DIRS = ["dep", "pkg"]
 OUTPUTS = ["pkg/.lake"]
 
 
@@ -47,12 +77,15 @@ class ArchiveCase(unittest.TestCase):
         (self.home / "pkg/.lake/build/lib/A.olean").write_bytes(b"olean-A" * 100)
         (self.home / "pkg/.lake/build/lib/New.olean").write_bytes(b"olean-N")
         self.built_from = self.ident(self.home)
+        self.zstd = zstd_on_path()
+        self.zstd.__enter__()
 
     def tearDown(self) -> None:
+        self.zstd.__exit__(None, None, None)
         self._td.cleanup()
 
-    def ident(self, root: Path) -> dict[str, str]:
-        got, why = gittree.identity(root, DIRS)
+    def ident(self, root: Path) -> str:
+        got, why = gittree.identity(root)
         self.assertIsNone(why)
         assert got is not None
         return got
@@ -63,19 +96,20 @@ class ArchiveCase(unittest.TestCase):
         return _checkout(self.tmp / f"target-{len(list(self.tmp.iterdir()))}", files)
 
     def key(self) -> str:
-        return archive.build_key(self.built_from, DIRS, ["lake", "build"], str(self.home / "pkg"),
+        return archive.build_key(self.built_from, ["lake", "build"], str(self.home / "pkg"),
                                  [str(self.home / "pkg/.lake")], {"PATH": "/bin", "QUEUE_TOKEN": "t"}, str(self.home))
 
     def pack(self) -> tuple[bool, str]:
-        return archive.pack(self.archives, self.key(), self.home, OUTPUTS, self.ident(self.home), self.built_from, DIRS)
+        return archive.pack(self.archives, self.key(), self.home, OUTPUTS, self.ident(self.home), self.built_from)
 
 
 class TestPackUnpack(ArchiveCase):
     def test_a_dirty_tree_ships(self) -> None:
         ok, what = self.pack()
         self.assertTrue(ok, what)
+        self.assertTrue(archive.paths(self.archives, self.key())[0].name.endswith(".tar.zst"))
         tgt = self.target()
-        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)
+        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))
         self.assertTrue(ok, what)
         for rel in ("pkg/.lake/build/lib/A.olean", "pkg/.lake/build/lib/New.olean"):
             self.assertEqual((tgt / rel).read_bytes(), (self.home / rel).read_bytes())
@@ -83,24 +117,23 @@ class TestPackUnpack(ArchiveCase):
         self.assertEqual(int(src_st.st_mtime), int(tgt_st.st_mtime))
 
     def test_a_tree_differing_in_one_source_file_does_not(self) -> None:
+        # The file is outside the build's directory (pkg/): in dep/, which it reads as a path dependency.
         self.assertTrue(self.pack()[0])
         tgt = self.target({"dep/B.lean": "def b := 5"})
-        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)
+        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))
         self.assertFalse(ok)
         self.assertIn("other sources", what)
         self.assertFalse((tgt / "pkg/.lake").exists())
 
     def test_an_unknown_identity_does_not(self) -> None:
         self.assertTrue(self.pack()[0])
-        tgt = self.target()
-        self.assertFalse(archive.unpack(self.archives, self.key(), tgt, None, DIRS)[0])
+        self.assertFalse(archive.unpack(self.archives, self.key(), self.target(), None)[0])
 
     def test_a_lost_archive_is_a_miss(self) -> None:
         self.assertTrue(self.pack()[0])
-        tar_p, _ = archive.paths(self.archives, self.key())
-        tar_p.unlink()
+        archive.paths(self.archives, self.key())[0].unlink()
         tgt = self.target()
-        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)
+        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))
         self.assertFalse(ok)
         self.assertIn("not there", what)
 
@@ -112,6 +145,15 @@ class TestPackUnpack(ArchiveCase):
         self.assertIsNone(archive.record(self.archives, self.key()))
         self.assertFalse(self.archives.exists() and any(self.archives.iterdir()))
 
+    def test_without_zstd_nothing_is_packed_or_unpacked_and_the_binary_is_named(self) -> None:
+        self.assertTrue(self.pack()[0])
+        tgt = self.target()
+        with mock.patch.dict(os.environ, {"PATH": str(self.tmp / "no-bin")}):
+            self.assertIn("zstd", str(archive.zstd_missing()))
+            ok, what = archive.unpack(self.archives, self.key(), tgt, self.built_from)
+            self.assertEqual((ok, what), (False, "the zstd binary is not on PATH"))
+            self.assertFalse((tgt / "pkg/.lake").exists())
+
     def test_unpack_replaces_files_and_never_writes_through_a_hard_link(self) -> None:
         self.assertTrue(self.pack()[0])
         tgt = self.target()
@@ -119,35 +161,35 @@ class TestPackUnpack(ArchiveCase):
         cache.write_bytes(b"cached")
         (tgt / "pkg/.lake/build/lib").mkdir(parents=True)
         os.link(cache, tgt / "pkg/.lake/build/lib/A.olean")
-        self.assertTrue(archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)[0])
+        self.assertTrue(archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))[0])
         self.assertEqual(cache.read_bytes(), b"cached")
         self.assertEqual((tgt / "pkg/.lake/build/lib/A.olean").read_bytes(), b"olean-A" * 100)
 
     def test_the_key_names_no_host_tree_and_no_attempt(self) -> None:
         tgt = self.target()
-        theirs = archive.build_key(self.ident(tgt), DIRS, ["lake", "build"], str(tgt / "pkg"), [str(tgt / "pkg/.lake")],
+        theirs = archive.build_key(self.ident(tgt), ["lake", "build"], str(tgt / "pkg"), [str(tgt / "pkg/.lake")],
                                    {"PATH": "/bin", "QUEUE_TOKEN": "other"}, str(tgt))
         self.assertEqual(theirs, self.key())
 
     def test_command_line_exit_status(self) -> None:
-        env = {**os.environ, archive.IDENT_ENV: json.dumps(self.ident(self.home)),
+        env = {**os.environ, archive.IDENT_ENV: self.ident(self.home),
                "PYTHONPATH": str(Path(archive.__file__).resolve().parents[2])}
         base = [sys.executable, "-m", "dasteam.queue.archive"]
-        common = ["--dir", str(self.archives), "--key", self.key(), "--dirs", ",".join(DIRS)]
-        rc = subprocess.run([*base, "pack", *common, "--root", str(self.home), "--built-from",
-                             json.dumps(self.built_from), "--", *OUTPUTS], env=env, capture_output=True).returncode
+        common = ["--dir", str(self.archives), "--key", self.key()]
+        rc = subprocess.run([*base, "pack", *common, "--root", str(self.home), "--built-from", self.built_from,
+                             "--", *OUTPUTS], env=env, capture_output=True).returncode
         self.assertEqual(rc, 0)
         tgt = self.target({"dep/B.lean": "other"})
         miss = subprocess.run([*base, "unpack", *common, "--root", str(tgt)],
-                              env={**env, archive.IDENT_ENV: json.dumps(self.ident(tgt))}, capture_output=True)
+                              env={**env, archive.IDENT_ENV: self.ident(tgt)}, capture_output=True)
         self.assertEqual(miss.returncode, archive.ARCHIVE_MISS_EXIT, miss.stdout)
 
 
 class TestEvict(ArchiveCase):
     def _archive(self, key: str, size: int, used: float) -> None:
         self.archives.mkdir(parents=True, exist_ok=True)
-        tar_p, meta_p = archive.paths(self.archives, key)
-        tar_p.write_bytes(b"x" * size)
+        arc_p, meta_p = archive.paths(self.archives, key)
+        arc_p.write_bytes(b"x" * size)
         meta_p.write_text(json.dumps({"key": key, "size": size}))
         os.utime(meta_p, (used, used))
 
@@ -169,7 +211,7 @@ class TestEvict(ArchiveCase):
         os.utime(meta_p, (time.time() - 1000, time.time() - 1000))
         self._archive("newer", 10, time.time() - 500)
         tgt = self.target()
-        self.assertTrue(archive.unpack(self.archives, self.key(), tgt, self.ident(tgt), DIRS)[0])
+        self.assertTrue(archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))[0])
         size = archive.record(self.archives, self.key())["size"]  # type: ignore[index]
         self.assertEqual(archive.evict(self.archives, size), ["newer"])
 

@@ -67,7 +67,6 @@ from .scheduler import (
     LOCAL_HOST,
     extract_error_lines,
     PACK_MARK,
-    build_dirs,
     instance_host,
     instance_id,
     pack_id,
@@ -211,6 +210,10 @@ class Dispatcher:
         self.config = config
         self.queue_name = queue_name
         self.qcfg: QueueConfig = config.queue_config(queue_name)
+        if self.qcfg.archive_transfer and (missing := archive.zstd_missing()):
+            # Archives are tar.zst (docs/queue.md, "Archive transfer"): no start without zstd.
+            raise RuntimeError(f"queue {queue_name}: archive_transfer is on, but {missing} "
+                               f"(install {archive.ZSTD} or turn archive_transfer off)")
         self.graph = graph
         self.containment = containment or select_containment_backend(
             prefer_cgroup=config.local.host_cgroups,
@@ -1580,18 +1583,14 @@ class Dispatcher:
         return Path(self.qcfg.remote_dir).expanduser() / "archives"
 
     def _archive_fields(self, job: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
-        """What a run of a job with builds carries for archive transfer: the directories its builds
-        read (the runner records their source identity: `source_dirs`, `source_root`), and for a
-        pack or fetch row its action and the archive directory. Nothing when transfer is off."""
+        """What a run of a job with builds carries for archive transfer: that the runner records the
+        source identity of its tree (`source_identity`, `source_root`), and for a pack or fetch row
+        its action and the archive directory. Nothing when transfer is off."""
         adir = self._archive_dir()
         shards = job["manifest"].get("shards") or []
         if adir is None or no_build_job(shards):
             return {}
-        specs = shard_specs(job)
-        ws = str(job["manifest"].get("workspace") or "")
-        dirs = sorted({d for b, sp in specs.items() if sp.get("kind") == "build" and not sp.get("instance_of")
-                       for d in build_dirs(specs, b, ws)})
-        out: dict[str, Any] = {"source_dirs": dirs, "source_root": ws}
+        out: dict[str, Any] = {"source_identity": True, "source_root": str(job["manifest"].get("workspace") or "")}
         if spec.get("archive"):
             out.update(archive=spec["archive"], archive_dir=str(adir))
         return out

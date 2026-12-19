@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS shards (
 -- A row of a host whose outputs were lost (its worker went away, its tree was unusable) is
 -- deleted. `via`: how they come there, `build` (null) or `fetch:<host>` (the archive that host
 -- packs, docs/queue.md "Archive transfer"); `source`: the source identity of the tree they were
--- made in (JSON, directory -> Git tree; null: unknown, never shipped). Written only by the
+-- made in (JSON: the Git tree id of its checkout as it was; null: unknown, never shipped). Written only by the
 -- dispatcher, with the shard rows in one transaction.
 CREATE TABLE IF NOT EXISTS build_hosts (
     job_id      TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,

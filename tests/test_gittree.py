@@ -40,16 +40,14 @@ class TestIdentity(unittest.TestCase):
     def tearDown(self) -> None:
         self._td.cleanup()
 
-    def ident(self, ws: Path | None = None, dirs: tuple[str, ...] = ("pkg", "dep")) -> dict[str, str]:
-        got, why = gittree.identity(ws or self.ws, dirs)
+    def ident(self, ws: Path | None = None) -> str:
+        got, why = gittree.identity(ws or self.ws)
         self.assertIsNone(why)
         assert got is not None
         return got
 
-    def test_clean_tree_is_its_commits_subtrees(self) -> None:
-        got = self.ident()
-        self.assertEqual(got["pkg"], _git(self.ws, "rev-parse", "HEAD:pkg").strip())
-        self.assertEqual(got["dep"], _git(self.ws, "rev-parse", "HEAD:dep").strip())
+    def test_clean_tree_is_its_commits_tree(self) -> None:
+        self.assertEqual(self.ident(), _git(self.ws, "rev-parse", "HEAD^{tree}").strip())
 
     def test_dirty_tree_equals_a_tree_with_the_same_content(self) -> None:
         # The submitter's tree is dirty (a tracked edit, an untracked file, a deletion); another
@@ -61,15 +59,15 @@ class TestIdentity(unittest.TestCase):
         other = _checkout(self.tmp / "other", {**{k: v for k, v in FILES.items() if k != "dep/b.lean"},
                                                "pkg/a.lean": "a2", "pkg/new.lean": "new", "dep/c.lean": "c"})
         self.assertEqual(self.ident(), self.ident(other))
-        self.assertNotEqual(self.ident()["pkg"], _git(self.ws, "rev-parse", "HEAD:pkg").strip())
+        self.assertNotEqual(self.ident(), _git(self.ws, "rev-parse", "HEAD^{tree}").strip())
 
-    def test_one_differing_source_file_differs(self) -> None:
+    def test_an_edit_outside_the_builds_directory_differs(self) -> None:
+        # A build in pkg/ reads dep/ (a path dependency): the identity is the whole checkout's.
         other = _checkout(self.tmp / "other", {**FILES, "dep/b.lean": "b-changed"})
-        mine, theirs = self.ident(), self.ident(other)
-        self.assertEqual(mine["pkg"], theirs["pkg"])
-        self.assertNotEqual(mine["dep"], theirs["dep"])
-        self.assertTrue(gittree.same_sources(mine, theirs, ["pkg"]))
-        self.assertFalse(gittree.same_sources(mine, theirs, ["pkg", "dep"]))
+        self.assertNotEqual(self.ident(), self.ident(other))
+        self.assertNotEqual(self.ident(self.ws / "pkg"), self.ident(other / "pkg"))
+        self.assertTrue(gittree.same_sources(self.ident(), self.ident()))
+        self.assertFalse(gittree.same_sources(self.ident(), self.ident(other)))
 
     def test_same_size_edit_with_same_mtime_is_seen(self) -> None:
         # The copied index keeps its mtime: an entry as new as the index is read again.
@@ -78,7 +76,7 @@ class TestIdentity(unittest.TestCase):
         st = p.stat()
         p.write_text("z")
         os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
-        self.assertNotEqual(self.ident()["pkg"], before["pkg"])
+        self.assertNotEqual(self.ident(), before)
 
     def test_ignored_outputs_are_not_sources(self) -> None:
         before = self.ident()
@@ -97,32 +95,24 @@ class TestIdentity(unittest.TestCase):
         self.assertEqual(sorted(p for p in (self.ws / ".git/objects").rglob("*") if p.is_file()), objects)
         self.assertIn("?? pkg/new.lean", _git(self.ws, "status", "--short"))
 
-    def test_workspace_below_the_checkout_root_and_absent_directory(self) -> None:
-        got, why = gittree.identity(self.ws / "pkg", [".", "missing"])
-        self.assertIsNone(why)
-        assert got is not None
-        self.assertEqual(got["."], _git(self.ws, "rev-parse", "HEAD:pkg").strip())
-        self.assertEqual(got["missing"], gittree.ABSENT)
+    def test_a_workspace_below_the_checkout_root_has_the_checkouts_identity(self) -> None:
+        self.assertEqual(self.ident(self.ws / "pkg"), self.ident())
 
-    def test_no_identity_outside_a_checkout_or_outside_the_workspace(self) -> None:
+    def test_no_identity_outside_a_checkout(self) -> None:
         plain = self.tmp / "plain"
         plain.mkdir()
-        self.assertEqual(gittree.identity(plain, ["."]), (None, "the workspace is not in a Git checkout"))
-        got, why = gittree.identity(self.ws / "pkg", ["../dep"])
-        self.assertIsNone(got)
-        self.assertIn("outside the workspace", str(why))
+        self.assertEqual(gittree.identity(plain), (None, "the workspace is not in a Git checkout"))
 
     def test_a_submodule_has_no_identity(self) -> None:
         sub = _checkout(self.tmp / "sub", {"f": "f"})
         _git(self.ws, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", str(sub), "pkg/sub")
-        got, why = gittree.identity(self.ws, ["pkg"])
+        got, why = gittree.identity(self.ws)
         self.assertIsNone(got)
         self.assertIn("submodule", str(why))
-        self.assertTrue(gittree.same_sources(*(gittree.identity(self.ws, ["dep"])[0],) * 2, ["dep"]))
 
     def test_unknown_identity_agrees_with_nothing(self) -> None:
-        self.assertFalse(gittree.same_sources(None, None, []))
-        self.assertFalse(gittree.same_sources({"pkg": "t"}, {}, ["pkg"]))
+        self.assertFalse(gittree.same_sources(None, None))
+        self.assertFalse(gittree.same_sources("t", None))
 
 
 if __name__ == "__main__":

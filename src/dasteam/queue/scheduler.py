@@ -41,7 +41,6 @@ from __future__ import annotations
 
 import functools
 import copy
-import json
 import math
 import os
 import re
@@ -1018,30 +1017,20 @@ def fetch_source(via: str | None) -> str | None:
     return via[len("fetch:"):] if via and via.startswith("fetch:") else None
 
 
-def build_dirs(specs: dict[str, dict[str, Any]], build: str, workspace: str) -> list[str]:
-    """The directories build `build` reads, relative to `workspace`: its working directory and
-    those of the builds before it (its job's own declaration of what it reads)."""
-    ws = os.path.normpath(workspace)
-    out = {os.path.relpath(os.path.normpath(str(specs[b].get("cwd") or ws)), ws)
-           for b in {build, *builds_before(specs, build)} if b in specs}
-    return sorted(out)
-
-
-def archive_key(specs: dict[str, dict[str, Any]], build: str, workspace: str,
-                source: dict[str, str]) -> str:
+def archive_key(specs: dict[str, dict[str, Any]], build: str, workspace: str, source: str) -> str:
     """The archive key of build `build` made from sources of identity `source` (`archive.build_key`)."""
     sp = specs[build]
-    return build_key(source, build_dirs(specs, build, workspace), sp.get("cmd"), str(sp.get("cwd") or workspace),
-                     sp.get("writes") or [], {str(k): str(v) for k, v in (sp.get("env") or {}).items()}, workspace)
+    return build_key(source, sp.get("cmd"), str(sp.get("cwd") or workspace), sp.get("writes") or [],
+                     {str(k): str(v) for k, v in (sp.get("env") or {}).items()}, workspace)
 
 
-def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, dirs: list[str], workspace: str,
+def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, workspace: str,
                   **more: Any) -> dict[str, Any]:
     """The spec of a pack or fetch row of build `base` (`archive`): one core, its own command key
     (its history is its own, not the build's), the build's outputs as its writes."""
-    cmd = ["dasteam-archive", action, "--key", key, "--root", workspace, "--dirs", ",".join(dirs)]
+    cmd = ["dasteam-archive", action, "--key", key, "--root", workspace]
     if action == "pack":
-        cmd += ["--built-from", json.dumps(more.pop("built_from"), sort_keys=True), "--",
+        cmd += ["--built-from", str(more.pop("built_from")), "--",
                 *sorted(os.path.relpath(os.path.normpath(w), os.path.normpath(workspace)) for w in base.get("writes") or [])]
     return {**base, "id": sid, "instance_of": base["id"], "archive": action, "cmd": cmd, "cores": 1,
             "expected_s": PACK_FIRST_S if action == "pack" else FETCH_FIRST_S, "timeout_s": None, "long": None,
@@ -1078,14 +1067,14 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
         if PACK_MARK in sid:  # it packs the outputs the build made on its host
             src = (rows.get((base, host)) or {}).get("source")
             if src:
-                specs[sid] = _archive_spec(specs[base], sid, "pack", archive_key(specs, base, ws, src),
-                                           build_dirs(specs, base, ws), ws, kind="task", after=[], built_from=src)
+                specs[sid] = _archive_spec(specs[base], sid, "pack", archive_key(specs, base, ws, src), ws,
+                                           kind="task", after=[], built_from=src)
             continue
         src_host = fetch_source((rows.get((base, host)) or {}).get("via"))
         src = (rows.get((base, src_host)) or {}).get("source") if src_host else None
         if src_host and src:  # it fetches them from the archive `src_host` packs
-            specs[sid] = _archive_spec(specs[base], sid, "unpack", archive_key(specs, base, ws, src),
-                                       build_dirs(specs, base, ws), ws, after=[pack_id(base, src_host)])
+            specs[sid] = _archive_spec(specs[base], sid, "unpack", archive_key(specs, base, ws, src), ws,
+                                       after=[pack_id(base, src_host)])
         else:
             specs[sid] = {**specs[base], "id": sid, "instance_of": base}
     return specs
