@@ -643,7 +643,7 @@ for (const id of ["qbtn", "qbadge", "sec-questions", "qmodal"]) assert.ok(page.i
 // controls before the team selector: mail, then questions, then the chips; that row is in the header.
 const ids = [...page.matchAll(/\bid="([^"]+)"/g)].map(m => m[1]);
 assert.deepEqual(ids.filter((id, i) => ids.indexOf(id) !== i), []);
-const second = page.match(/<div class="filters" id="filters">[\s\S]*?id="theme"/)[0];
+const second = page.match(/<div class="filters" id="filters">[\s\S]*?id="appearance-btn"/)[0];
 const at = id => second.indexOf(`id="${id}"`);
 assert.ok(at("pageactions") > 0 && at("pageactions") < at("mailbtn") && at("mailbtn") < at("qbtn") && at("qbtn") < at("chips"), second);
 const header = page.match(/<header>[\s\S]*?<\/header>/)[0];

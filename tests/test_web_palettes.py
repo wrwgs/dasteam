@@ -9,7 +9,7 @@ from pathlib import Path
 
 PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 PALETTE_NAMES = ("default", "solarized", "nord", "contrast")
-PALETTE_RE = re.compile(r':root\[data-palette="([^"]+)"\]\s*\{(.*?)^\}', re.MULTILINE | re.DOTALL)
+PALETTE_RE = re.compile(r':is\(:root, \.palette-scope\)\[data-palette="([^"]+)"\]\s*\{(.*?)^\}', re.MULTILINE | re.DOTALL)
 COLOUR_RE = re.compile(r"(--[\w-]+):\s*light-dark\((#[0-9a-f]{6}),\s*(#[0-9a-f]{6})\);")
 PANEL_RE = re.compile(r"--panel-day:\s*(#[0-9a-f]{6});\s*--panel-night:\s*(#[0-9a-f]{6});")
 ROOT_RE = re.compile(r"^:root\s*\{(.*?)^\}", re.MULTILINE | re.DOTALL)

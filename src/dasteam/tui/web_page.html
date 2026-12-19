@@ -13,8 +13,8 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>dasteam</title>
 <style>
-/* Each variable carries its day and night values once. light-dark() follows the system's color scheme
-   until the existing theme button forces light or dark; no night palette is repeated for data-theme. */
+/* Each variable carries its day and night values once. light-dark() follows the resolved mode;
+   no night palette is repeated in CSS. `.palette-scope` resolves terminal colours independently. */
 :root { color-scheme: light dark; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --terminal-night: 40%; --terminal-day: 40%;
   --terminal-night-tint: #0e0803; --terminal-day-tint: #fff3e0;
@@ -23,7 +23,7 @@
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
-:root[data-palette="default"] {
+:is(:root, .palette-scope)[data-palette="default"] {
   --bg: light-dark(#f6f7f9, #0f1218); --panel-day: #ffffff; --panel-night: #171b23;
   --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#e3e6eb, #262c38);
   --text: light-dark(#1d2330, #e3e7ef); --muted: light-dark(#6b7385, #98a1b3); --faint: light-dark(#9aa1b0, #6b7385);
@@ -34,7 +34,7 @@
   --hover: light-dark(#f1f4f9, #1e2430); --chip: light-dark(#eef1f6, #232936);
 }
 /* Solarized base colours: base3/base01 by day, base03/base02/base1 by night. */
-:root[data-palette="solarized"] {
+:is(:root, .palette-scope)[data-palette="solarized"] {
   --bg: light-dark(#fdf6e3, #002b36); --panel-day: #fdf6e3; --panel-night: #073642;
   --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#eee8d5, #586e75);
   --text: light-dark(#586e75, #93a1a1); --muted: light-dark(#586e75, #93a1a1); --faint: light-dark(#657b83, #839496);
@@ -45,7 +45,7 @@
   --hover: light-dark(#eee8d5, #073642); --chip: light-dark(#eee8d5, #073642);
 }
 /* Nord Snow Storm by day and Polar Night with Frost/Aurora accents by night. */
-:root[data-palette="nord"] {
+:is(:root, .palette-scope)[data-palette="nord"] {
   --bg: light-dark(#e5e9f0, #2e3440); --panel-day: #eceff4; --panel-night: #3b4252;
   --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#d8dee9, #4c566a);
   --text: light-dark(#2e3440, #eceff4); --muted: light-dark(#4c566a, #d8dee9); --faint: light-dark(#4c566a, #d8dee9);
@@ -55,7 +55,7 @@
   --rest: light-dark(#4c566a, #4c566a); --slab: light-dark(#d8dee9, #434c5e); --free: light-dark(#eceff4, #2e3440);
   --hover: light-dark(#e5e9f0, #434c5e); --chip: light-dark(#e5e9f0, #434c5e);
 }
-:root[data-palette="contrast"] {
+:is(:root, .palette-scope)[data-palette="contrast"] {
   --bg: light-dark(#ffffff, #000000); --panel-day: #ffffff; --panel-night: #000000;
   --panel: light-dark(var(--panel-day), var(--panel-night)); --line: light-dark(#000000, #ffffff);
   --text: light-dark(#000000, #ffffff); --muted: light-dark(#000000, #ffffff); --faint: light-dark(#000000, #ffffff);
@@ -355,16 +355,30 @@ header .modelchip { display: none; }
 /* How well a high estimate holds: near the 90% target, a little low, too low, more than needed. */
 .v-good { --v: var(--green); } .v-fair { --v: var(--yellow); } .v-poor { --v: var(--red); } .v-over { --v: var(--rest); } .v-none { --v: var(--faint); }
 /* The Model card: the learned model's status for a user, opened from the header chip. */
-#modelcard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(760px, calc(100vw - 32px));
+#modelcard, #appearancecard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(760px, calc(100vw - 32px));
   max-height: calc(100vh - 80px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
   box-shadow: 0 10px 32px rgb(0 0 0 / .22); padding-bottom: 8px; }
 body[data-popup="model"] #modelcard { display: block; }
+body[data-popup="appearance"] #appearancecard { display: block; }
+#appearancecard { width: min(560px, calc(100vw - 32px)); }
+.ainner { padding: 12px 14px 14px; }
+.ainner fieldset { margin: 0; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px 10px; }
+.ainner legend { padding: 0 4px; color: var(--muted); font-size: 12px; font-weight: 600; }
+.amode { display: flex; flex-wrap: wrap; gap: 10px 18px; }
+.amode label { display: flex; align-items: center; gap: 5px; }
+.apairs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 12px; }
+.apair[data-active="true"] { border-color: var(--accent); }
+.apair .aactive { color: var(--accent); font-size: 11px; font-weight: 500; }
+.apair label { display: grid; gap: 4px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+.apair select { width: 100%; min-width: 0; border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px; padding: 4px 6px; font: inherit; }
+@media (max-width: 420px) { .apairs { grid-template-columns: 1fr; } .apair select { min-height: 38px; font-size: 15px; } }
 /* A click outside the card closes it on a wide page too (the backdrop's click closes any popup). */
 body[data-popup="model"] #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .18); }
-#modelcard .mchead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; padding: 8px 14px;
+body[data-popup="appearance"] #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .18); }
+:is(#modelcard, #appearancecard) .mchead { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 8px; padding: 8px 14px;
   background: var(--panel); border-bottom: 1px solid var(--line); }
-#modelcard .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
-#modelcard .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
+:is(#modelcard, #appearancecard) .mchead h2 { margin: 0; font-size: 14px; font-weight: 650; }
+:is(#modelcard, #appearancecard) .x { margin-left: auto; border: 0; background: none; color: var(--muted); font-size: 18px; cursor: pointer; padding: 0 4px; }
 #modelcard .msec { padding: 10px 14px 2px; }
 #modelcard h3 { margin: 0 0 6px; font-size: 11px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: .5px; }
 #modelcard .mstate { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
@@ -483,9 +497,12 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   body[data-popup="model"] #modelcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
     max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
     -webkit-overflow-scrolling: touch; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); font-size: 15px; }
-  #modelcard .mchead { padding: 12px 14px; }
-  #modelcard .mchead h2 { font-size: 15px; }
-  #modelcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
+  body[data-popup="appearance"] #appearancecard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
+    max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px));
+    -webkit-overflow-scrolling: touch; box-shadow: 0 -8px 32px rgb(0 0 0 / .28); font-size: 15px; }
+  :is(#modelcard, #appearancecard) .mchead { padding: 12px 14px; }
+  :is(#modelcard, #appearancecard) .mchead h2 { font-size: 15px; }
+  :is(#modelcard, #appearancecard) .x { font-size: 24px; min-width: 36px; min-height: 36px; }
   body[data-popup="addmember"] #addcard { left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px)); width: auto;
     max-height: none; border-radius: 16px 16px 0 0; border-bottom: 0; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); }
   #addcard .x { font-size: 24px; min-width: 36px; min-height: 36px; }
@@ -842,7 +859,6 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <div class="metric metric-swap"><span class="label">Swap out</span><span class="value" id="swap">–</span><svg class="spark" id="swapspark" width="160" height="22"></svg></div>
   <div class="hactions">
     <button type="button" class="filterbtn" id="filterbtn" data-open-popup="filter" title="Filter by team">Filter <span class="fbadge" id="filterbadge"></span></button>
-    <button type="button" class="colbtn" id="addcol" title="add an empty column at the right">+ Column</button>
   </div>
   <!-- The page's own row of controls: on a wide screen its items are the header's (one row that
        wraps); on a phone it is the Filter sheet. -->
@@ -852,11 +868,9 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
     <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
     <span id="chips" style="display:contents"></span>
     <span class="muted" id="clock"></span>
-    <select class="theme" id="palette" title="colour palette" aria-label="colour palette">
-      <option value="default">default palette</option><option value="solarized">solarized palette</option>
-      <option value="nord">nord palette</option><option value="contrast">contrast palette</option></select>
-    <button class="theme" id="theme" title="light / dark / system">theme</button>
-    <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button></div>
+    <button type="button" class="theme" id="appearance-btn" data-open-popup="appearance">Appearance</button>
+    <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button>
+    <button type="button" class="colbtn" id="addcol" title="add an empty column at the right">+ Column</button></div>
 </header>
 <div id="backdrop"></div>
 <nav class="mobbar" id="mobbar" aria-label="sections">
@@ -895,6 +909,26 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <div class="mchead"><h2>Model</h2><button type="button" class="x" id="modelclose" title="close (Esc)">×</button></div>
   <div id="modelbody"></div>
 </aside>
+<aside id="appearancecard" aria-label="Appearance">
+  <div class="mchead"><h2>Appearance</h2><button type="button" class="x" id="appearanceclose" title="close (Esc)">×</button></div>
+  <div class="ainner">
+    <fieldset><legend>Mode</legend><div class="amode">
+      <label><input type="radio" name="appearance-mode" value="system">System</label>
+      <label><input type="radio" name="appearance-mode" value="light">Light</label>
+      <label><input type="radio" name="appearance-mode" value="dark">Dark</label>
+    </div></fieldset>
+    <div class="apairs">
+      <fieldset class="apair" data-appearance-pair="light"><legend>Light pair <span class="aactive">active</span></legend>
+        <label>Page palette<select id="appearance-light-page"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option></select></label>
+        <label>Terminal palette<select id="appearance-light-terminal"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option></select></label>
+      </fieldset>
+      <fieldset class="apair" data-appearance-pair="dark"><legend>Dark pair <span class="aactive">active</span></legend>
+        <label>Page palette<select id="appearance-dark-page"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option></select></label>
+        <label>Terminal palette<select id="appearance-dark-terminal"><option value="default">default</option><option value="solarized">solarized</option><option value="nord">nord</option><option value="contrast">contrast</option></select></label>
+      </fieldset>
+    </div>
+  </div>
+</aside>
 <div id="card"></div>
 <div id="jobmenu" role="menu" aria-label="job"></div>
 <div id="qmodal" hidden role="dialog" aria-modal="true" aria-label="questions for you"><div class="qmbox">
@@ -915,11 +949,59 @@ function section(name, data, fn) {
 const hist = { cpu: [], swap: [] };
 let snap = null;
 
-// A browser's own choices of theme, palette and team win over [web] theme, palette and team.
+// A browser's own Appearance record and team win over [web] theme, palette and team.
 const PALETTE_NAMES = ["default", "solarized", "nord", "contrast"];
-let ownTheme = null, ownTopic = false, ownPalette = null;
-try { ownTheme = localStorage.getItem("dasteam-theme"); if (ownTheme) document.documentElement.dataset.theme = ownTheme; } catch (e) {}
-try { ownPalette = localStorage.getItem("dasteam-palette"); if (PALETTE_NAMES.includes(ownPalette)) setPalette(ownPalette); else ownPalette = null; } catch (e) {}
+const APPEARANCE_MODES = ["system", "light", "dark"];
+function appearanceRecord(source, cfg = {}) {
+  const configured = PALETTE_NAMES.includes(cfg.palette) ? cfg.palette : "default";
+  const mode = APPEARANCE_MODES.includes(cfg.theme) ? cfg.theme : "system";
+  const pair = () => ({ page: configured, terminal: configured });
+  const state = { v: 1, mode, pairs: { light: pair(), dark: pair() } };
+  if (source.saved) {
+    if (APPEARANCE_MODES.includes(source.saved.mode)) state.mode = source.saved.mode;
+    for (const phase of ["light", "dark"]) {
+      const saved = source.saved.pairs && source.saved.pairs[phase];
+      if (!saved) continue;
+      if (PALETTE_NAMES.includes(saved.page)) state.pairs[phase].page = saved.page;
+      if (PALETTE_NAMES.includes(saved.terminal)) state.pairs[phase].terminal = saved.terminal;
+    }
+  } else {
+    if (APPEARANCE_MODES.includes(source.theme)) state.mode = source.theme;
+    if (PALETTE_NAMES.includes(source.palette)) {
+      for (const phase of ["light", "dark"]) state.pairs[phase] = { page: source.palette, terminal: source.palette };
+    }
+  }
+  return state;
+}
+function appearanceResolve(state, osDark) {
+  const phase = state.mode === "system" ? (osDark === true ? "dark" : "light") : state.mode;
+  return { phase, ...state.pairs[phase] };
+}
+function appearanceRead() {
+  const source = { saved: null, theme: null, palette: null, migrate: false };
+  try {
+    const text = localStorage.getItem("dasteam-appearance");
+    if (text !== null) {
+      try {
+        const saved = JSON.parse(text);
+        if (saved && saved.v === 1) source.saved = saved;
+      } catch (e) {}
+    }
+    source.theme = localStorage.getItem("dasteam-theme");
+    source.palette = localStorage.getItem("dasteam-palette");
+    source.migrate = !source.saved && (source.theme !== null || source.palette !== null);
+    localStorage.removeItem("dasteam-theme");
+    localStorage.removeItem("dasteam-palette");
+  } catch (e) {}
+  return source;
+}
+const appearanceSource = appearanceRead();
+let appearanceTouched = appearanceSource.saved !== null;
+let appearance = appearanceRecord(appearanceSource);
+let ownTopic = false;
+function appearanceSave() { try { localStorage.setItem("dasteam-appearance", JSON.stringify(appearance)); } catch (e) {} }
+if (appearanceSource.migrate) appearanceSave();
+applyAppearance();
 try { const t = localStorage.getItem("dasteam-topic"); if (t !== null) { ownTopic = true; ui.topic = t || null; } } catch (e) {}
 // The roster members whose sub-agents this browser opened (by agent_key); the others are folded.
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
@@ -941,8 +1023,11 @@ function applySettings(cfg) {
   rootStyle.setProperty("--terminal-day", `${cfg.terminal_day ?? 40}%`);
   rootStyle.setProperty("--terminal-night-tint", cfg.terminal_night_tint ?? "#0e0803");
   rootStyle.setProperty("--terminal-day-tint", cfg.terminal_day_tint ?? "#fff3e0");
-  if (!ownTheme) { if (cfg.theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = cfg.theme; }
-  if (!ownPalette) setPalette(cfg.palette || "default");
+  if (!appearanceTouched) {
+    appearance = appearanceRecord(appearanceSource, cfg);
+    if (appearanceSource.migrate) appearanceSave();
+    applyAppearance();
+  }
   if (first && !ownTopic && cfg.team) ui.topic = cfg.team;
   const lists = cfg.layout || {};
   const placed = new Set([...(lists.top || []), ...(lists.left || []), ...(lists.right || [])]);
@@ -952,7 +1037,7 @@ function applySettings(cfg) {
   document.getElementById("tasksbtn").hidden = !placed.has("tasks");
   document.getElementById("msgsbtn").hidden = !placed.has("messages");
   if (!placed.has("alerts")) document.getElementById("alertsbtn").hidden = true;
-  if (activePopup && activePopup !== "filter" && !placed.has(activePopup)) setPopup(null);
+  if (activePopup && !["filter", "appearance"].includes(activePopup) && !placed.has(activePopup)) setPopup(null);
   speechLang = cfg.speech_lang || null;
   setText("err", (cfg.errors || []).join(" · "));
   for (const k in memo) delete memo[k];  // list sizes and links may have changed
@@ -1391,8 +1476,9 @@ function when(ts) {
 // A palette colour as a computed colour (`#rrggbb`): a custom property holding `light-dark(day, night)`
 // reads back as that text, not as the colour in force, so the colour is read from an element that
 // uses it. For what takes a colour as a value (a terminal's theme, an SVG attribute, a meta tag).
-function cssColor(name) {
+function cssColor(name, palette = null) {
   const probe = document.createElement("span");
+  if (palette) { probe.className = "palette-scope"; probe.dataset.palette = palette; }
   probe.style.color = `var(${name})`;
   document.body.append(probe);
   const c = getComputedStyle(probe).color;
@@ -1452,7 +1538,7 @@ function renderFilters(s) {
   setText("filterbadge", ui.topic || "");
   document.getElementById("filterclear").hidden = !active;
 }
-let activePopup = null;  // "filter" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
+let activePopup = null;  // "filter" | "appearance" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
 function setPopup(kind) {
   activePopup = kind;
   document.body.dataset.popup = kind || "";
@@ -1478,25 +1564,47 @@ document.getElementById("filterclear").addEventListener("click", () => {
   setTopic(null);
 });
 document.getElementById("backdrop").addEventListener("click", () => setPopup(null));
-document.getElementById("theme").addEventListener("click", () => cycleTheme());
-function setPalette(name) {
-  document.documentElement.dataset.palette = name;
-  document.getElementById("palette").value = name;
+function renderAppearanceControls() {
+  const active = appearanceResolve(appearance, matchMedia("(prefers-color-scheme: dark)").matches);
+  for (const mode of APPEARANCE_MODES) {
+    const radio = document.querySelector(`input[name="appearance-mode"][value="${mode}"]`);
+    radio.checked = appearance.mode === mode;
+  }
+  for (const phase of ["light", "dark"]) {
+    const field = document.querySelector(`[data-appearance-pair="${phase}"]`);
+    field.dataset.active = String(active.phase === phase);
+    field.querySelector(".aactive").hidden = active.phase !== phase;
+    for (const kind of ["page", "terminal"]) document.getElementById(`appearance-${phase}-${kind}`).value = appearance.pairs[phase][kind];
+  }
+}
+function applyAppearance() {
+  const active = appearanceResolve(appearance, matchMedia("(prefers-color-scheme: dark)").matches);
+  const root = document.documentElement;
+  root.dataset.theme = active.phase;
+  root.dataset.palette = active.page;
+  root.dataset.terminalPalette = active.terminal;
+  renderAppearanceControls();
   updateThemeColor();
 }
-document.getElementById("palette").addEventListener("change", e => {
-  ownPalette = e.target.value;
-  setPalette(ownPalette);
-  try { localStorage.setItem("dasteam-palette", ownPalette); } catch (e) {}
+document.getElementById("appearanceclose").addEventListener("click", () => setPopup(null));
+document.querySelector(".ainner").addEventListener("change", e => {
+  const t = e.target;
+  if (t.name === "appearance-mode") appearance.mode = t.value;
+  else {
+    let changed = false;
+    for (const phase of ["light", "dark"]) for (const kind of ["page", "terminal"]) {
+      if (t.id === `appearance-${phase}-${kind}`) {
+        appearance.pairs[phase][kind] = t.value;
+        changed = true;
+      }
+    }
+    if (!changed) return;
+  }
+  appearanceTouched = true;
+  appearanceSave();
+  applyAppearance();
 });
 function setTopic(t) { ui.topic = t; ownTopic = true; try { localStorage.setItem("dasteam-topic", t || ""); } catch (e) {} render(); }
-function cycleTheme() {
-  const d = document.documentElement, next = { "": "light", light: "dark", dark: "" }[d.dataset.theme || ""];
-  if (next) d.dataset.theme = next; else delete d.dataset.theme;
-  ownTheme = next || null;
-  try { next ? localStorage.setItem("dasteam-theme", next) : localStorage.removeItem("dasteam-theme"); } catch (e) {}
-  if (snap) renderHeader(snap);
-}
 
 const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"], low: ["▽", "low priority"] };
 // One compact row per job: CPU, memory, age, priority, the shard bar (done, running, rest)
@@ -2886,7 +2994,7 @@ async function termControl(c, action, b = c.buttons[action]) {
   } catch (e) { termNote(c, String(e.message || e), true); }
   c.busy = false; for (const x of all) x.disabled = false;
 }
-// A terminal takes the selected palette and the page's day/night mode. Solarized and Nord use their
+// A terminal takes the active pair's terminal palette and resolved day/night mode. Solarized and Nord use their
 // published terminal colours; default keeps xterm's set by night and the dashboard's darker set by day.
 const TERM_PALETTES = {
   default: {
@@ -2950,8 +3058,8 @@ function termTheme() {
   const root = document.documentElement;
   const v = cssColor;
   const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
-  const palette = PALETTE_NAMES.includes(root.dataset.palette) ? root.dataset.palette : "default";
-  return { background: v("--term"), foreground: v("--text"), cursor: v("--text"), cursorAccent: v("--term"),
+  const palette = PALETTE_NAMES.includes(root.dataset.terminalPalette) ? root.dataset.terminalPalette : root.dataset.palette;
+  return { background: v("--term", palette), foreground: v("--text", palette), cursor: v("--text", palette), cursorAccent: v("--term", palette),
            ...TERM_PALETTES[palette][dark ? "night" : "day"] };
 }
 function termRetheme() {
@@ -2964,8 +3072,8 @@ function updateThemeColor() {
 }
 function appearanceChanged() { updateThemeColor(); termRetheme(); }
 new MutationObserver(appearanceChanged).observe(document.documentElement,
-  { attributes: true, attributeFilter: ["data-theme", "data-palette"] });
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", appearanceChanged);
+  { attributes: true, attributeFilter: ["data-theme", "data-palette", "data-terminal-palette"] });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyAppearance);
 updateThemeColor();
 // A file path in a terminal's output, with an optional :line[:col]: absolute, from ~, ./ or ../,
 // or relative to the member's working directory. It counts as a path when it has a directory part
