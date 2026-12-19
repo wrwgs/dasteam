@@ -7,12 +7,16 @@ reported and never applied."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import errno
+import io
 import json
 import os
 import stat
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -117,6 +121,71 @@ class TestResultFunctions(_Case):
     def apply(self, commit: str, *, shard: str = "W", paths: list[str] | None = None, force: bool = False) -> dict:
         return results.apply_result(str(self.ws), self.bare, commit, job="j1", shard=shard,
                                     paths=paths or ["res"], force=force)
+
+    def queue_apply(self, commit: str, *, diff: bool) -> tuple[int, str, bytes]:
+        src = self.snap.manifest_source()
+        src["writes"], src["writes_home"] = {"W": ["res"]}, {}
+        job = {"id": "j1", "manifest": {"workspace": str(self.ws), "source": src, "shards": [
+            {"id": "B", "kind": "build", "after": [], "writes": [str(self.ws / "out")]},
+            {"id": "W", "kind": "task", "after": [], "writes": [str(self.ws / "res")]},
+        ]}, "shards": [{"shard_id": "W", "state": "done", "result": {"commit": commit}}]}
+        with tempfile.TemporaryDirectory(prefix="queue-apply-control-") as td:
+            bare = results.reader(str(self.ws), td)
+            args = argparse.Namespace(shard=[], force=False, diff=diff)
+            out = mock.Mock(buffer=io.BytesIO(), flush=lambda: None)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), mock.patch.object(sys, "stdout", out):
+                rc = cli._apply_fetched(mock.Mock(), job, src, bare, self.bare, args)
+        return rc, err.getvalue(), out.buffer.getvalue()
+
+    def test_killed_apply_reports_each_leftover_for_apply_and_diff_without_touching_it(self) -> None:
+        self.write(**{"res/b.txt": "b2"})
+        got = self.result(["res"])
+        src = str(Path(results.__file__).resolve().parents[2])
+        child = subprocess.run([sys.executable, "-I", "-c", f"""
+import os, signal, sys
+sys.path.insert(0, {src!r})
+from unittest import mock
+from dasteam.queue import results
+real_rename = results.os.rename
+def kill_after_rename(*args, **kwargs):
+    real_rename(*args, **kwargs)
+    os.kill(os.getpid(), signal.SIGKILL)
+with mock.patch.object(results.os, "rename", kill_after_rename):
+    results.apply_result({str(self.ws)!r}, {self.bare!r}, {got['commit']!r},
+                         job="j1", shard="W", paths=["res"])
+"""], capture_output=True, text=True)
+        self.assertLess(child.returncode, 0, child.stderr)
+        leftovers = sorted((self.ws / "res").glob(".queue-apply-*"))
+        self.assertEqual(len(leftovers), 2)
+        before = {p: p.read_bytes() for p in leftovers}
+        lines = []
+        for p in leftovers:
+            rel = p.relative_to(self.ws).as_posix()
+            if "-old-" in p.name:
+                lines.append(f"W: leftover {rel}: original file set aside by an interrupted apply; inspect it, "
+                             "then rename it back to its target beside it or delete it yourself\n")
+            else:
+                lines.append(f"W: leftover {rel}: staged new file from an interrupted apply; inspect it, "
+                             "then rename it to its target beside it or delete it yourself\n")
+        expected = "".join(sorted(lines))
+        rc, report, _ = self.queue_apply(got["commit"], diff=False)
+        self.assertEqual((rc, report), (1, expected))
+        rc, diff_report, patch = self.queue_apply(got["commit"], diff=True)
+        self.assertEqual((rc, diff_report), (0, expected))
+        self.assertIn(b"diff --git a/res/b.txt b/res/b.txt", patch)
+        self.assertEqual({p: p.read_bytes() for p in leftovers}, before)
+        self.assertFalse((self.ws / "res" / "b.txt").exists())
+
+    def test_clean_apply_and_diff_report_no_leftovers(self) -> None:
+        self.write(**{"res/new.txt": "new"})
+        got = self.result(["res"])
+        rc, report, _ = self.queue_apply(got["commit"], diff=False)
+        self.assertEqual((rc, report), (0, ""))
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new")
+        rc, report, patch = self.queue_apply(got["commit"], diff=True)
+        self.assertEqual((rc, report), (0, ""))
+        self.assertIn(b"diff --git a/res/new.txt b/res/new.txt", patch)
 
     def test_a_symbolic_link_in_a_parent_is_a_clash_even_forced_and_nothing_outside_is_touched(self) -> None:
         self.write(**{"res/b.txt": "b2"})

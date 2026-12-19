@@ -581,6 +581,44 @@ def apply_result(root: str, bare: str, commit: str, *, job: str, shard: str, pat
             "overwritten": overwritten[:LIST_MAX]}
 
 
+def leftover_lines(root: str, bare: str, commit: str, *, job: str, shard: str, paths: list[str]) -> list[str]:
+    """Report `.queue-apply-*` entries left by an interrupted apply in the parent directories of
+    this result's patch targets, one line each. A name with `-old-` holds an original target set
+    aside; another is staged new content. Reading goes through the same no-follow parent
+    descriptors as the apply; a missing or blocked parent has nothing to report in this
+    workspace. Nothing is restored, deleted or applied here."""
+    meta = result_meta(bare, commit)
+    files = _diff(root, git_env(GIT_DIR=bare), f"{commit}^", commit)
+    _expected(meta, files, job=job, shard=shard, paths=paths)
+    dirs = _Dirs(root)
+    got: list[str] = []
+    seen: set[str] = set()
+    try:
+        for f in files:
+            path = f["path"]
+            parent = path.rpartition("/")[0]
+            if parent in seen:
+                continue
+            seen.add(parent)
+            try:
+                pfd, _ = dirs.parent(path)
+            except (FileNotFoundError, _Blocked):
+                continue
+            for name in os.listdir(pfd):
+                if not name.startswith(_STAGE):
+                    continue
+                rel = f"{parent}/{name}" if parent else name
+                if "-old-" in name:
+                    what, how = "original file set aside by", "rename it back to"
+                else:
+                    what, how = "staged new file from", "rename it to"
+                got.append(f"{shard}: leftover {rel}: {what} an interrupted apply; inspect it, "
+                           f"then {how} its target beside it or delete it yourself")
+    finally:
+        dirs.close()
+    return sorted(got)
+
+
 def _write(root: str, bare: str, commit: str, todo: list[dict[str, str]], declared: list[str],
            seen: dict[str, os.stat_result]) -> None:
     """Write the patch's files `todo` into the workspace at `root`, all or nothing. Each added or
