@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
 import fcntl
+import select
 import shutil
 import unittest
 import termios
@@ -79,7 +81,14 @@ class TestTmuxVisibility(unittest.TestCase):
     def test_ignore_size_excludes_then_restores_latest_new_client_size(self) -> None:
         if not shutil.which("tmux"):
             self.skipTest("tmux is not installed")
-        self.assertTrue(subprocess.check_output(["tmux", "-V"], text=True).startswith("tmux 3.5a"))
+        # tmux CHANGES (FROM 3.1c TO 3.2) introduces ignore-size and #{client_flags}.
+        version = subprocess.check_output(["tmux", "-V"], text=True).strip()
+        print(f"tmux version for ignore-size validation: {version}")
+        match = re.fullmatch(r"tmux ([0-9]+)\.([0-9]+)[a-z]*", version)
+        if not match:
+            self.fail(f"unrecognized tmux version: {version!r}")
+        if (int(match.group(1)), int(match.group(2))) < (3, 2):
+            self.skipTest(f"{version}: ignore-size requires tmux >= 3.2")
 
         root = Path(tempfile.mkdtemp(prefix="dasteam-resize-test-"))
         self.addCleanup(shutil.rmtree, root, True)
@@ -88,6 +97,7 @@ class TestTmuxVisibility(unittest.TestCase):
         config = PAGE.parents[1] / "managed/tmux.conf"
         env = {**os.environ, "HOME": str(home), "TMUX_TMPDIR": str(root)}
         env.pop("TMUX", None)
+        env["TERM"] = "xterm-256color"
 
         def run(*args: str) -> str:
             return subprocess.check_output(["tmux", "-L", "resize-test", *args], env=env, text=True).strip()
@@ -104,9 +114,28 @@ class TestTmuxVisibility(unittest.TestCase):
                 if read() == expected:
                     return
                 time.sleep(0.05)
-            raise AssertionError((expected, read()))
+            raise AssertionError((expected, read(), diagnostics()))
 
         children = []
+        def diagnostics():
+            reports = []
+            for index, [child, master, *_] in enumerate(children):
+                data = b""
+                while select.select([master], [], [], 0)[0]:
+                    try:
+                        chunk = os.read(master, 65536)
+                    except OSError as e:
+                        data += f"\n{e}".encode()
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+                    if len(data) >= 65536:
+                        break
+                output = data.decode("utf-8", errors="replace")
+                reports.append(f"client {index + 1}: returncode={child.poll()}, output={output[-4096:]!r}")
+            return "; ".join(reports)
+
         def client_flags(tty: str) -> str:
             rows = run("list-clients", "-F", "#{client_name}\t#{client_flags}").splitlines()
             return next((row for row in rows if row.startswith(tty + "\t")), "")
@@ -125,17 +154,17 @@ class TestTmuxVisibility(unittest.TestCase):
             _child, _master, fd, _cols, _rows = children[0]
             tty = os.ttyname(fd)
             clients = run("list-clients", "-F", "#{client_name}\t#{client_tty}\t#{client_flags}")
-            self.assertTrue(any(line.split("\t")[0] == tty for line in clients.splitlines()), clients)
+            self.assertTrue(any(line.split("\t")[0] == tty for line in clients.splitlines()), (clients, diagnostics()))
             set_size(_master, 130, 35)
             wait_for("130x35")
             run("refresh-client", "-t", tty, "-f", "ignore-size")
-            self.assertIn("ignore-size", client_flags(tty))
+            self.assertIn("ignore-size", client_flags(tty), diagnostics())
             set_size(children[1][1], 70, 18)
             wait_for("70x18")
             set_size(_master, 40, 10)
-            self.assertEqual(dimensions(), "70x18")
+            self.assertEqual(dimensions(), "70x18", diagnostics())
             run("refresh-client", "-t", tty, "-f", "!ignore-size")
-            self.assertNotIn("ignore-size", client_flags(tty))
+            self.assertNotIn("ignore-size", client_flags(tty), diagnostics())
             set_size(_master, 42, 13)
             wait_for("42x13")
         finally:
