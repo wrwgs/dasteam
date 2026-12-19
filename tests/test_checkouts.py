@@ -505,6 +505,13 @@ class TestGitServerGc(_CheckoutJobCase):
             self.disp._source_sweep_thread.join(30.0)
         self.assertEqual(runs, [t0, t0 + SOURCE_SWEEP_S + 1])
 
+    def test_a_push_does_not_start_an_automatic_gc(self) -> None:
+        self.assertEqual(_git(self.bare, "config", "--get", "receive.autogc").strip(), "false")
+        legacy = self.bare.with_name("legacy.git")
+        _git(self.tmp, "init", "--quiet", "--bare", str(legacy))
+        source.ensure_bare(legacy)
+        self.assertEqual(_git(legacy, "config", "--get", "receive.autogc").strip(), "false")
+
     def test_pushes_and_fetches_during_the_gc_succeed(self) -> None:
         first = self.snapshot("v0")
         source.promote(self.git_root, first, "j0")

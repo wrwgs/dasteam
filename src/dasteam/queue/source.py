@@ -99,14 +99,16 @@ def _base_used_path(bare: Path, parent: str) -> Path:
 def ensure_bare(path: Path) -> Path:
     """The bare repository at `path`, created on first use. Protocol-v2 fetches may name any
     object still held (a want is not a protection boundary), and ordinary garbage collection uses
-    git's default expiry. An existing repository is written only to migrate legacy settings: a
-    repeat call reads two settings and writes none."""
+    git's default expiry. Pushes do not start their own gc: the dispatcher owns it. An existing
+    repository is written only to migrate legacy settings: a repeat call reads three settings and
+    writes none."""
     if not (path / "HEAD").is_file():
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = Path(tempfile.mkdtemp(prefix=f".{path.name}-", dir=path.parent))
         try:
             git("init", "--quiet", "--bare", str(tmp))
             git("--git-dir", str(tmp), "config", "receive.denyNonFastForwards", "false")
+            git("--git-dir", str(tmp), "config", "receive.autogc", "false")
             try:
                 os.rename(tmp, path)  # atomic: a concurrent creator's repository wins
             except OSError:
@@ -115,6 +117,10 @@ def ensure_bare(path: Path) -> Path:
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        git("--git-dir", str(path), "config", "--get", "receive.autogc")
+    except GitError:
+        git("--git-dir", str(path), "config", "receive.autogc", "false")
     try:
         git("--git-dir", str(path), "config", "--get", "uploadpack.allowReachableSHA1InWant")
     except GitError:
