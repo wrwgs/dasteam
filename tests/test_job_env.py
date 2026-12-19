@@ -31,6 +31,7 @@ from dasteam.queue.worker import QueueWorker
 from dasteam.queue.manifest import validate_manifest
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
+from test_git_source import _repo, worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -145,9 +146,10 @@ class TestSubmitterReachesTheToken(unittest.TestCase):
             root = Path(td)
             cfg = load_config(home=root / "home", allow_unsafe_fs=True)
             store = LocalStore(cfg)
-            worker = QueueWorker(store, cfg, name="w", containment=PosixPgidBackend(), work_home=root / "w")
+            worker = QueueWorker(store, worker_config(cfg), name="w", containment=PosixPgidBackend(), work_home=root / "w", checkouts_dir=root / "w" / "checkouts")
             for who in ("Alice", None):  # None: a spec from a dispatcher before it carried the submitter
-                spec = {"token": f"tok-{who}", "job_id": "j1", "shard_id": "s", "cmd": ["true"], "cwd": str(root), "env": {}}
+                spec = {"token": f"tok-{who}", "job_id": "j1", "shard_id": "s", "cmd": ["true"], "cwd": str(root), "env": {},
+                        "tree": "host", "source": {"project": "p", "commit": "0" * 40, "tree": "1" * 40, "root": str(root)}}
                 if who:
                     spec["who"] = who
                 with mock.patch("dasteam.queue.worker.subprocess.Popen"):
@@ -169,11 +171,15 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
         self.root = Path(os.path.realpath(self.tmp.name))
         self.home = self.root / "home"
         self.ws = self.root / "ws"
-        (self.ws / ".git").mkdir(parents=True)
-        (self.ws / "queue.toml").write_text(
-            '[env]\nrequired = ["VEREX_ROOT"]\noptional = ["APTOS_CORE_ROOT"]\n', encoding="utf-8")
+        self.git_root = self.root / "git"
+        # The workspace is a commit on the git server of this machine, the coordinator's.
+        _repo(self.ws, {"queue.toml": '[env]\nrequired = ["VEREX_ROOT"]\noptional = ["APTOS_CORE_ROOT"]\n'})
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(
+            f"[machine]\nremote = \"{self.git_root}\"\n[queues.default]\ngit_root = \"{self.git_root}\"\n")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
-        self.qcfg = QueueConfig(name="default", mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
+        self.qcfg = QueueConfig(name="default", mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
+                                git_root=str(self.git_root))
         self.cfg.queues["default"] = self.qcfg
         self.store = LocalStore(self.cfg)
         env = {k: v for k, v in os.environ.items()
@@ -252,9 +258,8 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
 
     def test_remote_worker_host_value_never_reaches_the_job(self) -> None:
         disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
-        worker = QueueWorker(self.store, self.cfg, name="w2", queue_name="default", accepts={"task"},
-                             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                             containment=PosixPgidBackend(), work_home=self.root / "w")
+        worker = QueueWorker(self.store, self.cfg, name="w2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                             containment=PosixPgidBackend(), work_home=self.root / "w", checkouts_dir=self.root / "w" / "checkouts")
         disp._acquire_lock()
         try:
             # The dispatcher's host under swap backpressure: every shard goes to the worker.

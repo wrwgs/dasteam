@@ -47,6 +47,18 @@ QUEUE = "default"
 PASS = [sys.executable, "-c", "pass"]
 
 
+def commit_of(ws: str | Path) -> dict[str, str]:
+    """What submit records for a job whose workspace `ws` is a commit on the git server
+    (`source.Snapshot.manifest_source`): a worker runs a shard only in a checkout of one."""
+    return {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": str(ws)}
+
+
+def with_commit(manifest: dict[str, Any], ws: str | Path) -> dict[str, Any]:
+    """`manifest` with the commit of `ws` (`commit_of`)."""
+    manifest["source"] = commit_of(ws)
+    return manifest
+
+
 def _metrics(headroom_gib: float = 38.0, busy_pct: float = 5.0) -> HostMetrics:
     return HostMetrics(
         cores_total=16, cores_effective=16.0, cpu_busy_pct=busy_pct, cpu_idle_pct=100.0 - busy_pct,
@@ -57,16 +69,16 @@ def _metrics(headroom_gib: float = 38.0, busy_pct: float = 5.0) -> HostMetrics:
 
 
 class FakeTreeWorker:
-    """A remote worker with host trees, driven by a script: for each shard id, one entry per
+    """A remote worker with checkouts, driven by a script: for each shard id, one entry per
     attempt, `(ticks, receipt)`: the attempt runs (an alive unit) for `ticks` of the worker's
     ticks after the one that started it, then ends with `receipt` (None: runs until killed); a
     shard the script does not name ends after one tick. It reads the dispatcher's command and
     publishes its state as `queue worker` does."""
 
     def __init__(self, store: LocalStore, name: str, script: dict[str, list[tuple[int, dict | None]]] | None = None,
-                 *, cpu_budget: float = 8.0, accepts: tuple[str, ...] = ("task",)) -> None:
+                 *, cpu_budget: float = 8.0) -> None:
         self.store, self.name, self.script = store, name, script or {}
-        self.cpu_budget, self.accepts = cpu_budget, accepts
+        self.cpu_budget = cpu_budget
         self.units: dict[str, dict[str, Any]] = {}  # token -> {shard, left, receipt}
         self.receipts: dict[str, dict[str, Any]] = {}
         self.seen: set[str] = set()
@@ -103,10 +115,10 @@ class FakeTreeWorker:
             self.runs.append(run)
         self.store.set_queue_meta(QUEUE, worker_state_key(self.name), {
             "name": self.name, "t": time.time(), "seen_cmd_t": float(cmd.get("t") or 0.0),
-            "accepts": list(self.accepts), "containment": "fake", "cpu_budget": self.cpu_budget,
+            "containment": "fake", "cpu_budget": self.cpu_budget,
             "mem_avail_gib": 20.0, "avail_room_gib": 20.0, "backpressure": None, "max_starts_per_tick": 4,
             "units": {tok: {"alive": True, "mem_gib": 0.1, "cpu_s": 0.5, "ema_cores": 1.0} for tok in self.units},
-            "receipts": dict(self.receipts), "host_trees": f"/trees/{self.name}", "tree_file_limit": True, "trees": {},
+            "receipts": dict(self.receipts), "checkouts": {"url": "ssh://coordinator/git"}, "trees": {},
         })
 
 
@@ -164,7 +176,7 @@ class _Case(unittest.TestCase):
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
                                         queue_cfg=qcfg, check_paths=False, cores_budget=cores_budget)
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
-                              label=job_id, manifest=manifest)
+                              label=job_id, manifest=with_commit(manifest, self.ws))
 
     def local_settled(self, job_id: str) -> bool:
         job = self.store.get_job(job_id)
@@ -278,14 +290,27 @@ class TestPlacement(_Case):
 
     def test_the_shards_of_a_job_that_names_no_build_are_placed_each_on_its_own(self) -> None:
         """t1 finishes at 30 s on both hosts: a tie, to mac2 (8 free cores against 1); t2 then has t1
-        ahead of it on mac2 (30 core-s over 8 cores) and finishes sooner here. On mac2 t1 runs in the
-        shared workspace; nothing binds the job."""
+        ahead of it on mac2 (30 core-s over 8 cores) and finishes sooner here. On mac2 t1 runs in a
+        checkout of the job's commit; nothing binds the job."""
         self.submit("j", NO_BUILD_JOB)
         job = self.ticks("j")
         self.assertEqual((job["state"], self.worker.started), ("done", ["t1"]))
         self.assertEqual(self.placed("j", "t2")["finish_s"], {self.cfg.queue_local_name: 30.0, "mac2": 33.8})
-        self.assertEqual({r["tree"] for r in self.rows(job).values()}, {"home"})
-        self.assertNotIn("tree", self.worker.runs[0])
+        self.assertEqual({sid: r["tree"] for sid, r in self.rows(job).items()}, {"t1": "host", "t2": "home"})
+        self.assertEqual(self.worker.runs[0]["tree"], "host")
+
+    def test_a_manifest_naming_persistent_tree_runs_with_a_note(self) -> None:
+        """`persistent_tree` lost its meaning (every job on a worker runs in a checkout of its
+        commit): it is ignored with a note, so an old commit of a project's `queue.toml` still runs."""
+        manifest, notes = validate_manifest({"workspace": str(self.ws), "persistent_tree": True, "shards": NO_BUILD_JOB},
+                                            base_dir=self.ws, queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+        self.assertEqual([n for n in notes if n.startswith("persistent_tree is ignored: ")], [
+            "persistent_tree is ignored: on a worker every job runs in a checkout of its commit, reused from job "
+            "to job with its build outputs"])
+        self.assertNotIn("persistent_tree", manifest)
+        self.store.submit_job(job_id="j", queue_name=QUEUE, who="Hector", team="default", prio="medium",
+                              label="j", manifest=with_commit(manifest, self.ws))
+        self.assertEqual(self.ticks("j")["state"], "done")
 
     def test_a_started_shard_never_moves(self) -> None:
         """T1 (8 cores) runs on mac2 for 3 of its ticks and T2 (8 cores) waits (`cpu`) while the
@@ -326,18 +351,18 @@ class TestBackpressure(unittest.TestCase):
 
     def plan(self, mac2_backpressure: str, mac2_running: list[RunningShardView]) -> Any:
         p = {"id": "P", "state": "running", "prio": "medium", "who": "alice", "team": "default", "created_at": 100.0,
-             "manifest": {"workspace": "/w", "shards": [
+             "manifest": {"workspace": "/w", "source": commit_of("/w"), "shards": [
                  dict(self.spec("p1", 1, 600.0), kind="build"), self.spec("p2", 4, 600.0, ["p1"])]},
              "shards": [{"shard_id": "p1", "state": "running"}, {"shard_id": "p2", "state": "pending"}]}
         q = {"id": "Q", "state": "queued", "prio": "medium", "who": "alice", "team": "default", "created_at": 150.0,
-             "manifest": {"workspace": "/w", "shards": [self.spec("q1", 2, 60.0)]},
+             "manifest": {"workspace": "/w", "source": commit_of("/w"), "shards": [self.spec("q1", 2, 60.0)]},
              "shards": [{"shard_id": "q1", "state": "ready", "ready_at": 150.0}]}
         p1 = RunningShardView(job_id="P", shard_id="p1", who="alice", team="default", prio="medium", writes=[],
                               pools={}, bound_gib=1.0, mem_gib=0.5, counted_cores=1.0, started_at=200.0,
                               expected_s=600.0)
-        workers = [WorkerView(name=LOCAL_HOST, accepts=frozenset({"build", "task"}), allow_exclusive=True,
+        workers = [WorkerView(name=LOCAL_HOST, allow_exclusive=True,
                               is_local=True, cpu_budget=4.0, cpu_used=1.0, avail_room_gib=20.0, running=[p1]),
-                   WorkerView(name="mac2", accepts=frozenset({"task"}), host_trees=True, cpu_budget=8.0,
+                   WorkerView(name="mac2", checkouts=True, cpu_budget=8.0,
                               cpu_used=sum(r.counted_cores for r in mac2_running), avail_room_gib=20.0,
                               running=mac2_running, backpressure=mac2_backpressure)]
         return plan(jobs=[p, q], running=[p1, *mac2_running], cores_effective=16.0, outside_busy_cores=0.0,

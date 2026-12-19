@@ -34,7 +34,6 @@ from dasteam.queue.scheduler import (
     mapped_tree_charge,
     mem_model_summary,
     model_plan_estimate,
-    own_host_tree,
     plan,
     running_charge,
     shard_mem_cap_gib,
@@ -215,28 +214,18 @@ class MappedCharge(unittest.TestCase):
             self.assertIsNone(git)
             self.assertEqual(key, os.path.realpath(job))
 
-    def test_running_and_waiting_host_tree_shards_share_a_key(self) -> None:
+    def test_running_and_waiting_checkout_shards_share_a_key(self) -> None:
         est = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
         cand = CandidateShard(
-            "job", "s", "t", "default", "medium", {}, 0.0, 1.0, 1.0, 30.0,
-            in_tree=True, est=est,
+            "job", "s", "t", "default", "medium", {}, 0.0, 1.0, 1.0, 30.0, est=est,
         )
-        waiting = candidate_mapped(cand, worker="w", is_local=False, host_trees=True)
-        running = running_charge(
-            est, "job",
-            private_copy=own_host_tree(is_local=False, in_tree=cand.in_tree, host_trees=True),
-            resident=0.0,
-        )
+        waiting = candidate_mapped(cand, worker="w", is_local=False)
+        running = running_charge(est, "job", private_copy=True, resident=0.0)
         self.assertEqual(waiting[0], "job:/src")
         self.assertEqual(running[0], waiting[0])
-        shared_waiting = candidate_mapped(cand, worker="w", is_local=False, host_trees=False)
-        shared_running = running_charge(
-            est, "job",
-            private_copy=own_host_tree(is_local=False, in_tree=cand.in_tree, host_trees=False),
-            resident=0.0,
-        )
-        self.assertEqual(shared_waiting[0], "/src")
-        self.assertEqual(shared_running[0], shared_waiting[0])
+        # On the dispatcher's host the job runs in the workspace, which its jobs share.
+        self.assertEqual(candidate_mapped(cand, worker=None, is_local=True)[0], "/src")
+        self.assertEqual(running_charge(est, "job", private_copy=False, resident=0.0)[0], "/src")
 
     def test_start_keeps_the_mapped_charge(self) -> None:
         est = PlanEstimate(1.0, 1.5, None, 1.0, 30.0, src="private", mapped_gib=3.0, checkout="/src")
@@ -533,10 +522,9 @@ class PrivateProfile(unittest.TestCase):
             self.assertEqual(shadow["checkout"], os.path.realpath(bare))
             cand = CandidateShard(
                 "job", "s", "t", "default", "medium", spec_a, 0.0, est_a.bound_gib, 1.0, 30.0,
-                in_tree=True, est=est_a,
+                est=est_a,
             )
-            prefixed, mapped, _resident = candidate_mapped(
-                cand, worker="moderato", is_local=False, host_trees=True)
+            prefixed, mapped, _resident = candidate_mapped(cand, worker="moderato", is_local=False)
             self.assertEqual(prefixed, f"job:{os.path.realpath(bare)}")
             self.assertEqual(mapped, est_a.mapped_gib)
             (tree / ".git").mkdir()
@@ -952,7 +940,7 @@ class FlagOffMatchesMain(unittest.TestCase):
         )
 
     def _part(self, cand: CandidateShard):
-        return candidate_mapped(cand, worker=None, is_local=True, host_trees=False)
+        return candidate_mapped(cand, worker=None, is_local=True)
 
     def test_flag_off_commitment_matches_main(self) -> None:
         summary = mem_model_summary(self.running, self.cfg)
@@ -1015,14 +1003,14 @@ class FlagOffMatchesMain(unittest.TestCase):
         self.assertLess(full, 1.0)
         def empty_host(room: float) -> _WorkerState:
             return _WorkerState(
-                name=None, accepts=frozenset(), accepts_any=True, allow_exclusive=True, is_local=True,
+                name=None, allow_exclusive=True, is_local=True,
                 cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=room,
                 active_mem_items=[], running=[], running_count=0, backpressure=None, max_starts=4)
         self.assertFalse(empty_host((bare + full) / 2.0).admits_when_empty(tiny, self.cfg))
         self.assertTrue(empty_host(full + 0.01).admits_when_empty(tiny, self.cfg))
 
         ws = _WorkerState(
-            name=None, accepts=frozenset(), accepts_any=True, allow_exclusive=True, is_local=True,
+            name=None, allow_exclusive=True, is_local=True,
             cpu_budget=8.0, cpu_avail_raw=6.0, cpu_avail=6.0, avail_room_gib=40.0,
             active_mem_items=list(self.items), running=list(self.running),
             running_count=len(self.running), backpressure=None, max_starts=4,
@@ -1031,7 +1019,7 @@ class FlagOffMatchesMain(unittest.TestCase):
         score = _worker_headroom_score(ws, self.cand, self.cfg)
         placed = _main_commitment(
             [*self.items, self.cand.item_on(ws.name)],
-            [*self.parts, candidate_mapped(self.cand, worker=ws.name, is_local=True, host_trees=False)],
+            [*self.parts, candidate_mapped(self.cand, worker=ws.name, is_local=True)],
             self.pf,
         )
         cpu_ratio = max(0.0, ws.cpu_avail - self.cand.need_cores) / ws.cpu_budget

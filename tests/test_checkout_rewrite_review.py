@@ -1,7 +1,7 @@
-"""Review controls for the worker's path rewrite onto a host tree (#2416): a run placed on a host
-tree must never keep a path into the home workspace, since a build there would then read or write
-the workspace that the home build is building. Either every such path is mapped or the rewrite
-refuses (and the instance falls back to the home build)."""
+"""Review controls for the worker's path rewrite into a checkout (#2416, written for host trees): a
+run placed in a checkout must never keep a path into the home workspace, since a build there would
+then read or write the workspace that the home build is building. Either every such path is mapped
+or the rewrite refuses (and the instance falls back to the home build)."""
 
 from __future__ import annotations
 
@@ -11,10 +11,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dasteam.queue.mirror import MirrorError
-from dasteam.queue.worker import rewrite_run_spec
+from dasteam.queue.mirror import MirrorError, rewrite_run_spec
 
-TREE = "/trees/j1/ws-abc"
+TREE = "/checkouts/.checkouts/co-1"
 
 
 def _residue(spec: dict, workspace: str) -> list[str]:
@@ -45,7 +44,7 @@ class TestRewriteLeavesNoHomePath(unittest.TestCase):
                 _mapped_or_refused(self, {"cwd": "/w/ws", "cmd": cmd}, "/w/ws")
 
     def test_the_real_path_of_a_symlinked_workspace_is_mapped_or_refused(self) -> None:
-        # The tree is synced from the workspace's real path (`ensure_tree`), and producers such as
+        # The commit is of the workspace's real path (`source.snapshot`), and producers such as
         # Verex's queue-gen embed the resolved root in their commands.
         with tempfile.TemporaryDirectory() as d:
             real = Path(d) / "real"

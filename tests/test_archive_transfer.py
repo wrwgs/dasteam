@@ -1,6 +1,6 @@
 """Archive transfer end to end (docs/queue.md, "Archive transfer"): a dispatcher and a worker
-(`mac2`, host trees) on temporary stores, a shared directory and a Git workspace. The build B runs
-on mac2 in its copy of the workspace; a writing task W of the job stays home and needs B's outputs
+(`mac2`, with checkouts) on temporary stores, a shared directory and a Git workspace. The build B
+runs on mac2 in a checkout of the job's commit; a writing task W of the job stays home and needs B's outputs
 there, which come as the archive mac2 packs, not by building B again, when the home workspace,
 dirty as it is, holds the same sources; when one source file differs, B is built at home, also
 when that file is outside B's directory (in a path dependency of it)."""
@@ -27,7 +27,14 @@ from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import now_ts
 
 from test_archive import zstd_on_path
-from test_host_trees import BUILD, TempDirCase, _metrics
+from test_git_source import submit_commit, worker_config
+from test_host_trees import TempDirCase, _metrics
+
+BUILD = (
+    "import os, pathlib\n"
+    "pathlib.Path('out').mkdir(exist_ok=True)\n"
+    "pathlib.Path('out/x').write_text('built from ' + open('src.txt').read() + ' in ' + os.getcwd())\n"
+)
 
 READ = (
     "import pathlib, sys\n"
@@ -45,6 +52,7 @@ class TestArchiveTransfer(TempDirCase):
         super().setUp()
         self.ws = self.tmp / "ws"
         self.ws.mkdir()
+        self.git_root = self.tmp / "git"
         # B builds in pkg/; dep/ stands for a path dependency it reads (as verex-move reads verex-ir).
         (self.ws / "pkg").mkdir()
         (self.ws / "dep").mkdir()
@@ -68,9 +76,8 @@ class TestArchiveTransfer(TempDirCase):
         self.store = LocalStore(self.cfg)
         self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
         self.worker = QueueWorker(
-            self.store, self.cfg, name="mac2", queue_name="default", accepts={"task"},
-            qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, remote_dir=str(self.remote)),
-            containment=PosixPgidBackend(), work_home=self.tmp / "home2", host_trees=self.tmp / "trees",
+            self.store, worker_config(self.cfg, self.git_root), name="mac2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, remote_dir=str(self.remote)),
+            containment=PosixPgidBackend(), work_home=self.tmp / "home2", checkouts_dir=self.tmp / "checkouts",
             mirror_root=str(self.tmp / "mirror"),
         )
 
@@ -97,8 +104,8 @@ class TestArchiveTransfer(TempDirCase):
         }
         manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
                                         queue_cfg=dataclasses.replace(self.qcfg, cpu_limit_cores=None))
-        self.store.submit_job(job_id="j-at", queue_name="default", who="alice", team="default", prio="medium",
-                              label="archive", manifest=manifest)
+        submit_commit(self.store, self.git_root, manifest, job_id="j-at", queue_name="default", who="alice",
+                      team="default", prio="medium", label="archive")
 
     def tick_until(self, cond, what: str, timeout: float = 60.0) -> dict:
         deadline = time.time() + timeout
@@ -140,7 +147,7 @@ class TestArchiveTransfer(TempDirCase):
         self.assertIsNotNone(rows[("B", "mac2")]["source"])
         # W read mac2's outputs, unpacked at home: B never ran here.
         self.assertIn("built from v1 in ", (self.ws / "result").read_text())
-        self.assertIn(str(self.tmp / "trees"), (self.ws / "result").read_text())
+        self.assertIn(str(self.tmp / "checkouts"), (self.ws / "result").read_text())
         self.assertEqual((self.row(job, "B#pack@mac2")["state"], self.row(job, f"B@{LOCAL_HOST}")["state"]),
                          ("done", "done"))
         self.assertIn("unpacked", Path(self.row(job, f"B@{LOCAL_HOST}")["log_path"]).read_text())

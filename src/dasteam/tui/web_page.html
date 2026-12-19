@@ -1529,7 +1529,7 @@ function workerChip(w) {
   const mem = w.mem_avail_gib != null ? ` · ${gib(w.mem_avail_gib)}` + (w.avail_room_gib != null ? ` (${w.avail_room_gib.toFixed(0)}G room)` : "") : "";
   const excl = w.exclusive ? "held by an exclusive shard" : w.draining ? "draining for a waiting exclusive shard" : null;
   const bp = w.backpressure_words || w.backpressure;
-  const tip = (w.local ? `local host ${w.name} (${w.containment || "local"})` : `worker ${w.name} (${w.containment || "remote"}, accepts ${(w.accepts || ["task"]).join(",")})`)
+  const tip = (w.local ? `local host ${w.name} (${w.containment || "local"})` : `worker ${w.name} (${w.containment || "remote"})`)
     + ` · queue CPU measured ${cores(w.cpu_meas)} of ${cores(w.cpu_budget || 0)} budget`
     + (excl ? ` · ${excl}` : "") + (bp ? ` · backpressure: ${bp}` : "");
   return el("span", { class: "wchip", title: tip, card: open, onclick: ev => pinCard(ev) },
@@ -1555,7 +1555,6 @@ function machineCard(w) {
     ["Machine", w.local ? "local host (the dispatcher's)" : "remote worker" + (w.host && w.host !== w.name ? ` on ${w.host}` : "")],
     [on ? "Heartbeat" : "Last heartbeat", seen],
     ["Containment", w.containment],
-    ["Accepts", !w.local && Array.isArray(w.accepts) ? w.accepts.join(", ") : null],
     ["Capabilities", caps],
     ["Lacks", lacks || null],
     ["CPU budget", on && w.cpu_budget != null ? cores(w.cpu_budget) : null],

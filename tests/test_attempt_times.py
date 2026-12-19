@@ -24,6 +24,7 @@ from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.db import LocalStore
+from test_git_source import submit_commit, worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -50,6 +51,7 @@ class _Case(unittest.TestCase):
         self.root = Path(os.path.realpath(self.tmp.name))
         self.ws = self.root / "ws"
         self.ws.mkdir()
+        self.git_root = self.root / "git"
         self.cfg = load_config(home=self.root / "home", allow_unsafe_fs=True)
         self.qcfg = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
         self.cfg.queues["default"] = self.qcfg
@@ -71,8 +73,8 @@ class _Case(unittest.TestCase):
             single_shard_manifest(cmd=[sys.executable, "-c", "pass"], cwd=str(self.ws), cores=1, mem_gib=0.5,
                                   no_writes=True, after=[]),
             base_dir=self.ws, queue_cfg=self.qcfg)
-        self.store.submit_job(job_id=job_id, queue_name="default", who="alice", team="default", prio="medium",
-                              label=job_id, manifest=m)
+        submit_commit(self.store, self.git_root, m, job_id=job_id, queue_name="default", who="alice", team="default",
+                      prio="medium", label=job_id)
 
     def assert_ordered(self, times: dict[str, float], keys: list[str]) -> None:
         self.assertEqual(sorted(times), sorted(keys))
@@ -103,9 +105,8 @@ class TestLocalAttemptTimes(_Case):
 
 class TestRemoteAttemptTimes(_Case):
     def test_end_event_carries_runner_worker_and_dispatcher_times(self) -> None:
-        worker = QueueWorker(self.store, self.cfg, name="mac2", queue_name="default", accepts={"task"},
-                             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                             containment=PosixPgidBackend(), work_home=self.root / "w")
+        worker = QueueWorker(self.store, worker_config(self.cfg, self.git_root), name="mac2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                             containment=PosixPgidBackend(), work_home=self.root / "w", checkouts_dir=self.root / "w" / "checkouts")
         # The local host under swap backpressure: the shard goes to mac2.
         with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics(swap_out_mib_s=8.0)), \
                 mock.patch.object(worker.sampler, "sample", return_value=_metrics()):
@@ -140,9 +141,8 @@ class TestWorkerRunnerWake(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
             store = LocalStore(cfg)
-            worker = QueueWorker(store, cfg, name="mac2", queue_name="default", accepts={"task"},
-                                 qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                                 containment=PosixPgidBackend(), work_home=Path(td) / "w")
+            worker = QueueWorker(store, worker_config(cfg), name="mac2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                                 containment=PosixPgidBackend(), work_home=Path(td) / "w", checkouts_dir=Path(td) / "w" / "checkouts")
             read_fd, write_fd = os.pipe()
             proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.1)"],
                                     pass_fds=(write_fd,), close_fds=True)
@@ -164,9 +164,8 @@ class TestWorkerRunnerWake(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
             store = LocalStore(cfg)
-            worker = QueueWorker(store, cfg, name="mac2", queue_name="default", accepts={"task"},
-                                 qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                                 containment=PosixPgidBackend(), work_home=Path(td) / "w")
+            worker = QueueWorker(store, worker_config(cfg), name="mac2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                                 containment=PosixPgidBackend(), work_home=Path(td) / "w", checkouts_dir=Path(td) / "w" / "checkouts")
             timer = threading.Timer(0.1, worker._wake_serve)
             timer.start()
             try:

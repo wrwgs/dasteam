@@ -162,6 +162,37 @@ class TestCheckoutPool(_Case):
                              capture_output=True, check=False)
         self.assertEqual(got.returncode, 1)
 
+    def test_the_first_shards_at_once_create_the_projects_mirror_once(self) -> None:
+        # Both shards find no mirror; each `git init` waits until the other has reached its own,
+        # or for a second: without the fetch lock both run it into one directory.
+        snap = self.commit(**{"src.txt": "v2"})
+        pool = checkouts.CheckoutPool(self.tmp / "fresh", str(self.git_root), limit=2)
+        both, inits, errors = threading.Barrier(2), [], []
+        real_git = checkouts.git
+
+        def git(*args: str) -> str:
+            if args[0] == "init":
+                inits.append(args)
+                try:
+                    both.wait(timeout=1.0)
+                except threading.BrokenBarrierError:
+                    pass
+            return real_git(*args)
+
+        def first_shard() -> None:
+            try:
+                pool.fetch(snap.project, snap.commit)
+            except Exception as e:  # noqa: BLE001 - reported below
+                errors.append(e)
+
+        with mock.patch.object(checkouts, "git", git):
+            threads = [threading.Thread(target=first_shard) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30.0)
+        self.assertEqual((len(inits), errors), (1, []))
+
     def test_jobs_at_once_get_their_own_checkouts_and_the_closest_is_taken(self) -> None:
         far = self.commit(**{"doc/a": "x", "doc/b": "y", "src.txt": "far"})
         near = self.commit(**{"doc/a": "a", "doc/b": "b", "src.txt": "near"})
@@ -194,7 +225,7 @@ class TestCheckoutPool(_Case):
     def test_a_fetch_failure_is_reported(self) -> None:
         snap = self.commit(**{"src.txt": "v2"})
         bad = checkouts.CheckoutPool(self.trees, str(self.tmp / "nowhere"), limit=2)
-        tree = {"checkout": True, "host_trees": str(self.trees), "url": bad.url, "limit": 2, "job": "j1", "sync": True,
+        tree = {"checkout": True, "checkouts": str(self.trees), "url": bad.url, "limit": 2, "job": "j1", "sync": True,
                 "source": snap.manifest_source()}
         got = runner._checkout_run(tree, {"cwd": str(self.ws), "cmd": ["true"], "env": {}})
         self.assertIsInstance(got, str)
@@ -227,7 +258,7 @@ class TestCheckoutPool(_Case):
     def test_a_fetch_that_fails_twice_leaves_the_checkout_unusable(self) -> None:
         snap = self.commit(**{"src.txt": "v2"})
         patch, tried = self.failing_fetches(2)
-        tree = {"checkout": True, "host_trees": str(self.trees), "url": self.pool.url, "limit": 2, "job": "j1",
+        tree = {"checkout": True, "checkouts": str(self.trees), "url": self.pool.url, "limit": 2, "job": "j1",
                 "sync": True, "source": snap.manifest_source()}
         with patch:
             got = runner._checkout_run(tree, {"cwd": str(self.ws), "cmd": ["true"], "env": {}})
@@ -295,9 +326,8 @@ class TestCheckoutPool(_Case):
         cfg = dataclasses.replace(load_config(home=self.tmp / "home"),
                                   machine=MachineConfig(remote=str(self.git_root)))
         store = LocalStore(cfg)
-        w = QueueWorker(store, cfg, name="m2", queue_name="default", accepts={"task"},
-                        qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                        containment=PosixPgidBackend(), work_home=self.tmp / "home2", host_trees=self.trees,
+        w = QueueWorker(store, cfg, name="m2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+                        containment=PosixPgidBackend(), work_home=self.tmp / "home2", checkouts_dir=self.trees,
                         mirror_root=str(self.tmp / "mirror"))
         try:
             err = io.StringIO()
@@ -314,7 +344,7 @@ class TestCheckoutPool(_Case):
     def test_the_run_is_mapped_into_the_checkout_and_paths_outside_the_repository_stay(self) -> None:
         snap = self.commit(**{"src.txt": "v2"})
         outside = self.tmp / "aptos-core"
-        tree = {"checkout": True, "host_trees": str(self.trees), "url": self.pool.url, "limit": 2, "job": "j1",
+        tree = {"checkout": True, "checkouts": str(self.trees), "url": self.pool.url, "limit": 2, "job": "j1",
                 "sync": True, "source": snap.manifest_source()}
         spec = {"cwd": str(self.ws / "doc"), "cmd": ["cat", f"{self.ws}/src.txt", f"{outside}/f"],
                 "env": {"APTOS_CORE_ROOT": str(outside), "WS": str(self.ws)}}
@@ -345,7 +375,7 @@ TASK = (
 
 
 class _CheckoutJobCase(_Case):
-    """A dispatcher on a queue with a git server (`git_root`) and worker m2 with host trees,
+    """A dispatcher on a queue with a git server (`git_root`) and worker m2 with checkouts,
     started by `make_worker`; `submit` queues a job with a commit."""
 
     def setUp(self) -> None:
@@ -366,9 +396,8 @@ class _CheckoutJobCase(_Case):
         """Worker m2, on a machine whose config names the git server `remote` (None: none)."""
         self.worker = QueueWorker(
             self.store, dataclasses.replace(self.cfg, machine=MachineConfig(remote=remote)), name="m2",
-            queue_name="default", accepts={"task"},
-            qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
-            work_home=self.tmp / "home2", host_trees=self.trees, mirror_root=str(self.tmp / "mirror"),
+            queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
+            work_home=self.tmp / "home2", checkouts_dir=self.trees, mirror_root=str(self.tmp / "mirror"),
         )
         return self.worker
 
@@ -600,21 +629,14 @@ class TestEndToEndCheckout(_CheckoutJobCase):
         log = Path(next(s for s in job["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
         return next(ln for ln in log.splitlines() if ln.startswith("aptos "))
 
-    def test_aptos_core_is_read_as_in_the_host_tree_run_of_the_same_commit(self) -> None:
+    def test_aptos_core_outside_the_repository_is_read_where_it_is(self) -> None:
         with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
                 mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
             self.worker.tick()
             self.submit("j-co")
             in_checkout = self.run_job("j-co")
-            checkouts_pool, self.worker.checkouts = self.worker.checkouts, None  # the same worker on host trees
-            self.submit("j-ht")
-            in_host_tree = self.run_job("j-ht")
-            self.worker.checkouts = checkouts_pool
-        logs = [Path(next(s for s in j["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
-                for j in (in_checkout, in_host_tree)]
-        self.assertIn(f"{self.trees}/.checkouts/", logs[0])
-        self.assertNotIn(".checkouts", logs[1])  # the host-tree run
-        self.assertEqual(self.aptos_line(in_checkout), self.aptos_line(in_host_tree))
+        log = Path(next(s for s in in_checkout["shards"] if s["shard_id"] == "T")["log_path"]).read_text()
+        self.assertIn(f"{self.trees}/.checkouts/", log)
         self.assertEqual(self.aptos_line(in_checkout), f"aptos {self.aptos / 'Cargo.toml'} aptos v7")
 
     def test_a_checkout_that_cannot_be_had_moves_the_job_home(self) -> None:
@@ -632,7 +654,7 @@ class TestEndToEndCheckout(_CheckoutJobCase):
 
 
 def _in_checkout(test: unittest.TestCase, job: dict, trees: Path) -> bool:
-    """Whether job's task T ran in a checkout under `trees` (else in a host tree); it ran on m2."""
+    """Whether job's task T ran in a checkout under `trees`; it ran on m2."""
     test.assertEqual(job["state"], "done", json.dumps(job["shards"]))
     t = next(s for s in job["shards"] if s["shard_id"] == "T")
     test.assertEqual((t["tree"], t["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}m2"))
@@ -655,16 +677,13 @@ class TestWorkerRemote(_CheckoutJobCase):
         state = self.store.get_queue_meta(queue_name="default", key="worker:m2:state")
         self.assertEqual(state["checkouts"]["url"], str(self.tmp / "via-m2"))
 
-    def test_a_worker_without_a_remote_runs_the_commit_in_a_host_tree(self) -> None:
-        self.make_worker(None)
-        self.assertFalse(_in_checkout(self, self.run_one("j-ht"), self.trees))
-        self.assertIsNone(self.worker.checkouts)
-
-    def test_a_remote_without_host_trees_refuses_the_worker(self) -> None:
+    def test_a_worker_without_a_checkouts_directory_or_a_remote_refuses_to_start(self) -> None:
+        why = r"a worker runs every shard in a checkout of its job's commit: it needs --checkouts DIR and the git server"
+        with self.assertRaisesRegex(UsageError, why):
+            self.make_worker(None)
         cfg = dataclasses.replace(self.cfg, machine=MachineConfig(remote=str(self.git_root)))
-        with self.assertRaisesRegex(UsageError, r"\[machine\] remote needs --host-trees"):
-            QueueWorker(self.store, cfg, name="m2", queue_name="default", accepts={"task"},
-                        qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
+        with self.assertRaisesRegex(UsageError, why):
+            QueueWorker(self.store, cfg, name="m2", queue_name="default", qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
                         containment=PosixPgidBackend(), work_home=self.tmp / "home2")
 
 

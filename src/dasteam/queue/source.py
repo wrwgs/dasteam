@@ -26,10 +26,10 @@ No queue git command runs git's automatic gc (`gittree.git`); after each sweep t
 it in the foreground for every bare repository (`gc`), which packs and prunes by git's own
 thresholds and expiry.
 
-A job gets no commit, and is placed as a job of a queue without a git server (its shards run in
-host trees or the shared workspace, spread per shard), when its workspace is not in a Git checkout,
-`HEAD` has no commit, the index has unmerged entries, the tree holds a gitlink (a submodule: its
-content would not be in the commit), or git or the server fails; `snapshot` returns the reason. An
+A job gets no commit, and runs only on the dispatcher's host (a worker runs every shard in a
+checkout of its job's commit), when its workspace is not in a Git checkout, `HEAD` has no commit,
+the index has unmerged entries, the tree holds a gitlink (a submodule: its content would not be in
+the commit), or git or the server fails; `snapshot` returns the reason. An
 untracked, not ignored file over the per-file limit, or untracked files totalling more than the
 total limit, refuse the submit (`SnapshotRefused`), naming the file or the total, its size and the
 limit; the per-file limit is checked first.

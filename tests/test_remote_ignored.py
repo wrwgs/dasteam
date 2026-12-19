@@ -22,7 +22,8 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.store.client import RemoteStore
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
-from test_job_placement import FakeTreeWorker
+from test_git_source import _repo
+from test_job_placement import FakeTreeWorker, with_commit
 
 NOTICE = "remote/per_host/host_tree/--local-only are ignored: placement is the queue's"
 # The dispatcher host under swap backpressure: nothing starts there
@@ -38,9 +39,15 @@ class _Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(os.path.realpath(self.tmp.name))
         self.home, self.ws = self.root / "home", self.root / "ws"
-        self.ws.mkdir()
+        # The workspace is a commit on the git server of this machine, the coordinator's.
+        _repo(self.ws, {"a.txt": "a"})
+        git_root = self.root / "git"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(
+            f"[machine]\nremote = \"{git_root}\"\n[queues.default]\ngit_root = \"{git_root}\"\n")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
-        self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8)
+        self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=8,
+                                                 git_root=str(git_root))
         self.store = LocalStore(self.cfg)
         self.store.create_topic("t")
         self.store.join_session(session_id="h", agent="Hector", topics=["t"], status="benchmarking")
@@ -69,7 +76,7 @@ class _Base(unittest.TestCase):
         return err
 
     def manifest_file(self, text: str) -> str:
-        path = self.root / "m.toml"
+        path = self.ws / "m.toml"
         path.write_text(text, encoding="utf-8")
         return str(path)
 
@@ -115,7 +122,7 @@ class TestPlacement(_Base):
         for sh in manifest["shards"]:
             sh["remote"] = False
         self.store.submit_job(job_id="j-old", queue_name="default", who="Hector", team="t", prio="medium",
-                              label="old", manifest=manifest)
+                              label="old", manifest=with_commit(manifest, self.ws))
         self.assertEqual(self.started_on_worker({"B": [(1, {})], "T": [(9, None)]}), ["B", "T"])
 
 

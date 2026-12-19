@@ -8,7 +8,14 @@ summary decided the same). The record was made again when the whole-job placemen
 same scenarios (the draw that bound a job to a host now marks it running): of 300 scenarios 210
 decide as before, and each of the 90 that changed has a job with builds, which the old plan placed
 as one unit (in 70 of them bound to a host); of 2,102 start and wait entries 264 changed, 220 of
-them of such jobs and 44 of jobs beside them on the hosts those units no longer hold."""
+them of such jobs and 44 of jobs beside them on the hosts those units no longer hold. It was made
+again when every shard on a worker came to run in a checkout of its job's commit, on the same
+scenarios (the draw of the kinds a worker accepted is kept), each job of index j in scenario s
+having a commit unless (s + j) % 5 == 0: with every job given a commit, 75 scenarios change (161 of
+2,064 start and wait entries): 29 have a worker without checkouts, which now takes nothing, and 46
+only workers with them, which now take every kind of shard and no job runs in the shared
+workspace; the commit-less jobs, which only the dispatcher's host takes, then change 33 scenarios
+(51 entries), 3 of them not among the 75: 78 scenarios and 197 entries in all."""
 
 from __future__ import annotations
 
@@ -45,10 +52,15 @@ def _spec(sid: str, *, kind: str = "task", cores: int = 2, mem_gib: float = 2.0,
 
 
 def _job(jid: str, specs: list[dict[str, Any]], *, states: list[str] | None = None, prio: str = "medium",
-         ready_at: float = 900.0, running: bool = False, who: str = "alice") -> dict[str, Any]:
+         ready_at: float = 900.0, running: bool = False, who: str = "alice", commit: bool = True) -> dict[str, Any]:
+    """`commit`: the job's workspace is a commit on the git server, as submit records it (a worker
+    runs a shard only in a checkout of one)."""
     states = states or ["ready"] * len(specs)
+    manifest: dict[str, Any] = {"workspace": WS, "shards": specs}
+    if commit:
+        manifest["source"] = {"project": "ws", "commit": "0" * 40, "tree": "1" * 40, "root": WS}
     return {"id": jid, "state": "running" if running else "queued", "prio": prio, "who": who, "team": "default",
-            "created_at": ready_at, "manifest": {"workspace": WS, "shards": specs},
+            "created_at": ready_at, "manifest": manifest,
             "shards": [{"shard_id": s["id"], "state": st, "ready_at": ready_at} for s, st in zip(specs, states)]}
 
 
@@ -56,7 +68,7 @@ def _view(name: str, *, running: list[RunningShardView] | None = None, **kw: Any
     local = name == LOCAL_WORKER_NAME
     running = running or []
     args: dict[str, Any] = dict(
-        name=name, accepts=frozenset({"build", "task"}) if local else frozenset({"task"}), allow_exclusive=local,
+        name=name, allow_exclusive=local,
         is_local=local, cpu_budget=16.0, cpu_used=sum(r.counted_cores for r in running), avail_room_gib=24.0,
         running=running)
     args.update(kw)
@@ -96,9 +108,11 @@ def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueC
             backpressure=rng.choice([None, None, None, None, "cpu_throttled", "reclaim"]),
             max_starts=rng.choice([None, 1, 2, 0]),
             capabilities=frozenset(rng.choice([[], ["torch"]])),
-            host_trees=name != LOCAL_WORKER_NAME and rng.random() < 0.6,
-            accepts=frozenset({"build", "task"}) if name == LOCAL_WORKER_NAME else frozenset(
-                rng.choice([["task"], ["task", "build"], ["build"]]))))
+            checkouts=name != LOCAL_WORKER_NAME and rng.random() < 0.6))
+        # The draw of the shard kinds a worker accepted before every shard ran in a checkout, so
+        # that the scenarios stay those of the record.
+        if name != LOCAL_WORKER_NAME:
+            rng.choice([["task"], ["task", "build"], ["build"]])
     jobs: list[dict[str, Any]] = []
     for j in range(rng.randint(1, 8)):
         n_shards = rng.choice([1, 1, 2, 3])
@@ -117,7 +131,7 @@ def _scenario(seed: int) -> tuple[list[dict[str, Any]], list[WorkerView], QueueC
         running = rng.randrange(3 + len(names)) >= 3
         jobs.append(_job(f"j{j}", specs, states=states, prio=rng.choice(["high", "medium", "medium", "low"]),
                          ready_at=float(rng.choice([100, 500, 700, 950])), running=running,
-                         who=rng.choice(["alice", "bob", "carol"])))
+                         who=rng.choice(["alice", "bob", "carol"]), commit=(seed + j) % 5 != 0))
     cfg = QueueConfig(max_starts_per_tick=rng.choice([0, 2, 4, 8]), aging_s=float(rng.choice([180, 450])),
                       job_cap=rng.choice([None, None, 2, 3]))
     return jobs, views, cfg
@@ -156,7 +170,7 @@ class TestPlanDecidesAsBefore(unittest.TestCase):
         # `bound-to-other-host` comes only from an instance row (`B@H`), which the scenarios do not
         # make: `test_each_host_counts_what_it_could_take_and_why_it_took_none` reaches it.
         for why in ("needs:torch", "home-only", "target-other-host", "cpu", "mem",
-                    "writes", "pace", "cpu_throttled", "reclaim", "jobcap", "kind-not-accepted", "no-host-trees"):
+                    "writes", "pace", "cpu_throttled", "reclaim", "jobcap", "no-commit", "no-checkouts"):
             self.assertIn(why, reasons)
 
 
@@ -164,7 +178,7 @@ class TestHostWaitsSummary(unittest.TestCase):
     def test_each_host_counts_what_it_could_take_and_why_it_took_none(self) -> None:
         # The dispatcher host has torch and 4 free cores; mac2 has no torch and 16 free cores.
         local = _view(LOCAL_WORKER_NAME, cpu_budget=4.0, capabilities=frozenset({"torch"}))
-        mac2 = _view("mac2", host_trees=True)
+        mac2 = _view("mac2", checkouts=True)
         # The instance of build x on the dispatcher host (`x@__local__`) runs only there.
         bound = _job("bound", [_spec("x", kind="build", cores=8)], states=["done"], ready_at=300.0)
         bound["shards"].append({"shard_id": f"x@{LOCAL_HOST}", "instance_of": "x", "state": "ready", "ready_at": 300.0})

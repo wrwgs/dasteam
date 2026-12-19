@@ -243,7 +243,7 @@ def _backpressure_glyph(host: dict[str, Any]) -> dict[str, Any]:
 OFFLINE_SHOWN_S = 3600.0
 # What an offline machine's card keeps: what does not change between heartbeats. Its last live
 # values (CPU, memory, shards, backpressure) would read as current, so they go.
-OFFLINE_KEYS = ("name", "queue", "local", "host", "accepts", "containment", "cores_effective", "capabilities")
+OFFLINE_KEYS = ("name", "queue", "local", "host", "containment", "cores_effective", "capabilities")
 
 
 def worker_states(store: LocalStore | RemoteStore, queue_name: str) -> dict[str, tuple[dict[str, Any], float]]:
@@ -293,9 +293,8 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
         for k in ("host", "cores_effective", "swap_out_mib_s", "throttled_cores", "queue_priv_gib", "mem_headroom_gib"):
             if state.get(k) is not None:
                 entry[k] = state[k]
-        for k in ("accepts", "containment"):
-            if entry.get(k) is None and state.get(k) is not None:
-                entry[k] = state[k]
+        if entry.get("containment") is None and state.get("containment") is not None:
+            entry["containment"] = state["containment"]
         caps = state.get("capabilities")
         if name in listed and not stale:
             if isinstance(entry.get("capabilities"), list) and isinstance(caps, dict) and caps.get("absent"):
