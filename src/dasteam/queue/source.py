@@ -22,6 +22,11 @@ last-used file beside the bare repository. The dispatcher's sweep (`sweep`) dele
 refs unused for `BASE_TTL_S`, except a base of an active job. Workers keep protocol v2 and can
 fetch any object the server still holds, even after its ref goes; snapshot-only objects are left
 to git's default expiry, while recent real history stays reachable and need not be pushed again.
+
+A job may have second repositories (`queue.toml` `[repositories] <name> = { env = "<VAR>" }`): the
+checkout holding the value of `<VAR>` becomes a commit of its own, taken as the workspace's is,
+pushed to its own project's repository and named `refs/queue/repos/<name>/<job>` (`repo_ref`); the
+sweep deletes those with the job's. The manifest records them under `source["repositories"]`.
 No queue git command runs git's automatic gc (`gittree.git`); after each sweep the dispatcher runs
 it in the foreground for every bare repository (`gc`), which packs and prunes by git's own
 thresholds and expiry.
@@ -44,7 +49,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..util import UsageError, atomic_write_text
 from .gittree import GITLINK_REASON, GitError, gc_auto, git, toplevel, write_tree
@@ -53,6 +58,7 @@ INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
 BASE_REFS = f"{JOB_REFS}base/"
 RESULT_REFS = f"{JOB_REFS}results/"  # a writing shard's result (`results.RESULT_REFS`)
+REPO_REFS = f"{JOB_REFS}repos/"  # a job's second repository's commit (`repo_ref`)
 INCOMING_TTL_S = 86400.0
 BASE_TTL_S = 14 * 86400.0
 _COMMITTER = {
@@ -219,21 +225,59 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming), None
 
 
-def promote(git_root: str | os.PathLike[str], snap: Snapshot, job: str) -> None:
-    """Name the job's commit and its real-history base, and drop its incoming ref atomically."""
+def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: Mapping[str, str],
+                          remote: str | os.PathLike[str], *, ensure_project: Callable[[str], str | None],
+                          max_untracked_bytes: int, max_untracked_total_bytes: int,
+                          ) -> tuple[dict[str, Snapshot] | None, str | None]:
+    """The commits of the job's second repositories (`repositories`: name -> variable), each of
+    the checkout holding the variable's value in `env`, taken and pushed as `snapshot` takes the
+    workspace's (`snap`); a variable `env` lacks names none. None and the reason when one cannot
+    be taken, or when one checkout holds another or the workspace's: then the job has no commit.
+    Raises `SnapshotRefused` as `snapshot` does."""
+    out: dict[str, Snapshot] = {}
+    roots = {"the workspace": snap.root}
+    for name, var in sorted(repositories.items()):
+        value = env.get(var)
+        if not value:
+            continue
+        got, why = snapshot(value, remote, ensure_project=ensure_project, max_untracked_bytes=max_untracked_bytes,
+                            max_untracked_total_bytes=max_untracked_total_bytes)
+        if got is None:
+            return None, f"repository {name} ({var}={value}): {why}"
+        mine = os.path.join(got.root, "")
+        for other, root in roots.items():
+            theirs = os.path.join(root, "")
+            if mine.startswith(theirs) or theirs.startswith(mine):
+                return None, f"repository {name} ({var}={value}) is the checkout {got.root}, which holds or is in that of {other} ({root})"
+        roots[f"repository {name}"] = got.root
+        out[name] = got
+    return out, None
+
+
+def promote(git_root: str | os.PathLike[str], snap: Snapshot, job: str, repository: str | None = None) -> None:
+    """Name the job's commit (`repository`: the commit of that second repository of the job) and
+    its real-history base, and drop its incoming ref atomically."""
     bare = bare_path(git_root, snap.project)
     if not re.fullmatch(r"[A-Za-z0-9._-]+", job):
         raise GitError(f"job id {job!r} is no ref name")
+    if repository is not None and not re.fullmatch(r"[A-Za-z0-9._-]+", repository):
+        raise GitError(f"repository {repository!r} is no ref name")
+    ref = job_ref(job) if repository is None else repo_ref(repository, job)
     parent = git("--git-dir", str(bare), "rev-parse", "--verify", f"{snap.commit}^").decode().strip()
     # One file per base needs no shared index or lock; replacement is atomic and survives restarts.
     atomic_write_text(_base_used_path(bare, parent), f"{time.time()}\n")
     git("--git-dir", str(bare), "update-ref", "--stdin",
-        input=(f"create {JOB_REFS}{job} {snap.commit}\ndelete {snap.incoming}\n"
+        input=(f"create {ref} {snap.commit}\ndelete {snap.incoming}\n"
                f"update {BASE_REFS}{parent} {parent}\n").encode())
 
 
 def job_ref(job: str) -> str:
     return f"{JOB_REFS}{job}"
+
+
+def repo_ref(repository: str, job: str) -> str:
+    """The ref of job `job`'s commit of its second repository `repository`."""
+    return f"{REPO_REFS}{repository}/{job}"
 
 
 def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], now: float, *,
@@ -269,6 +313,8 @@ def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], no
                 stamp = ref[len(INCOMING):].split("-", 1)[0]
                 if not stamp.isdigit() or now - int(stamp) > INCOMING_TTL_S:
                     gone.append(ref)
+            elif ref.startswith(REPO_REFS):
+                (active if is_active(ref.rsplit("/", 1)[-1]) else gone).append(ref)
             elif is_active(ref[len(JOB_REFS):]):
                 active.append(ref)
             else:

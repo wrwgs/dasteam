@@ -4729,20 +4729,24 @@ class LocalStore:
             return str(e)
         return None
 
-    def queue_promote(self, *, queue_name: str, job_id: str, incoming: str) -> str | None:
-        """Name the commit of job `job_id`, pushed to `incoming`, as the job's (`source.promote`),
-        on this host, the coordinator's. Returns why it could not, or None."""
+    def queue_promote(self, *, queue_name: str, job_id: str, incoming: str, repository: str | None = None) -> str | None:
+        """Name the commit of job `job_id`, pushed to `incoming`, as the job's (`source.promote`;
+        `repository`: as that second repository's), on this host, the coordinator's. Returns why
+        it could not, or None."""
         git_root = self.config.queue_config(queue_name).git_root
         job = self.get_job(job_id)
         src = (job or {}).get("manifest", {}).get("source")
+        if repository is not None and isinstance(src, dict):
+            src = (src.get("repositories") or {}).get(repository)
         if not git_root or not isinstance(src, dict):
-            return f"job {job_id} has no commit on queue {queue_name}'s git server"
+            what = f"job {job_id}" if repository is None else f"repository {repository} of job {job_id}"
+            return f"{what} has no commit on queue {queue_name}'s git server"
         if not incoming.startswith(source.INCOMING):
             return f"{incoming!r} is no incoming ref"
         snap = source.Snapshot(project=str(src["project"]), commit=str(src["commit"]), tree=str(src["tree"]),
                                root=str(src["root"]), incoming=incoming)
         try:
-            source.promote(git_root, snap, job_id)
+            source.promote(git_root, snap, job_id, repository)
         except (source.GitError, OSError) as e:
             return str(e)
         return None

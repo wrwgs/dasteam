@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 
 GITLINK_MODE = b"160000"
 GITLINK_REASON = "the tree holds a submodule (gitlink)"
@@ -147,6 +148,15 @@ def identity(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]
     except (GitError, OSError) as e:
         return None, f"git: {e}"
     return (tree, None) if tree is not None else (None, GITLINK_REASON)
+
+
+def joined_identity(tree: str | None, repositories: Mapping[str, str | None]) -> str | None:
+    """The source identity of a job's tree with its second repositories: the workspace's tree,
+    then `<name>:<tree>` of each second repository in name order; unknown when any part is (a
+    build's outputs are shared only between the same contents of every repository it reads)."""
+    if tree is None or any(t is None for t in repositories.values()):
+        return None
+    return " ".join([tree, *(f"{n}:{repositories[n]}" for n in sorted(repositories))])
 
 
 def same_sources(a: str | None, b: str | None) -> bool:
