@@ -717,23 +717,58 @@ eval(pick(/^const PALETTE_NAMES = .*$/m).replace("const", "var") + pick(/^const 
      + pick(/^function updateThemeColor\(\) \{.*?^\}/ms) + pick(/^function appearanceChanged\(\) .*$/m)
      + pick(/^new MutationObserver\(appearanceChanged\).*?\n[^\n]*$/ms) + pick(/^matchMedia\("\(prefers-color-scheme: dark\)"\).*$/m)
      + pick(/^updateThemeColor\(\);$/m));
-// Every palette supplies all sixteen ANSI colours and a selection colour in both modes.
-assert.deepEqual(PALETTE_NAMES, ["default", "solarized", "nord", "contrast"]);
+// Every palette supplies all sixteen ANSI colours and selection colours in both modes.
+const ANSI = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white", "brightBlack", "brightRed", "brightGreen", "brightYellow", "brightBlue", "brightMagenta", "brightCyan", "brightWhite"];
+const OFFICIAL = {
+  "rose-pine": {
+    day: { selectionBackground: "#dfdad9", selectionForeground: "#575279", colors: ["#f2e9e1", "#b4637a", "#286983", "#ea9d34", "#56949f", "#907aa9", "#d7827e", "#575279", "#9893a5", "#b4637a", "#286983", "#ea9d34", "#56949f", "#907aa9", "#d7827e", "#575279"] },
+    night: { selectionBackground: "#403d52", selectionForeground: "#e0def4", colors: ["#26233a", "#eb6f92", "#31748f", "#f6c177", "#9ccfd8", "#c4a7e7", "#ebbcba", "#e0def4", "#6e6a86", "#eb6f92", "#31748f", "#f6c177", "#9ccfd8", "#c4a7e7", "#ebbcba", "#e0def4"] },
+  },
+  dracula: {
+    day: { selectionBackground: "#cfcfde", selectionForeground: "#1f1f1f", colors: ["#fffbeb", "#cb3a2a", "#14710a", "#846e15", "#644ac9", "#a3144d", "#036a96", "#1f1f1f", "#6c664b", "#d74c3d", "#198d0c", "#9e841a", "#7862d0", "#bf185a", "#047fb4", "#2c2b31"] },
+    night: { selectionBackground: "#44475a", selectionForeground: "#f8f8f2", colors: ["#21222c", "#ff5555", "#50fa7b", "#f1fa8c", "#bd93f9", "#ff79c6", "#8be9fd", "#f8f8f2", "#6272a4", "#ff6e6e", "#69ff94", "#ffffa5", "#d6acff", "#ff92df", "#a4ffff", "#ffffff"] },
+  },
+  gruvbox: {
+    day: { selectionBackground: "#bdae93", selectionForeground: "#3c3836", colors: ["#fbf1c7", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a", "#7c6f64", "#928374", "#9d0006", "#79740e", "#b57614", "#076678", "#8f3f71", "#427b58", "#3c3836"] },
+    night: { selectionBackground: "#665c54", selectionForeground: "#ebdbb2", colors: ["#282828", "#cc241d", "#98971a", "#d79921", "#458588", "#b16286", "#689d6a", "#a89984", "#928374", "#fb4934", "#b8bb26", "#fabd2f", "#83a598", "#d3869b", "#8ec07c", "#ebdbb2"] },
+  },
+  everforest: {
+    day: { selectionBackground: "#eaedc8", selectionForeground: "#5c6a72", colors: ["#5c6a72", "#f85552", "#8da101", "#dfa000", "#3a94c5", "#df69ba", "#35a77c", "#e6e2cc", "#5c6a72", "#f85552", "#8da101", "#dfa000", "#3a94c5", "#df69ba", "#35a77c", "#e6e2cc"] },
+    night: { selectionBackground: "#543a48", selectionForeground: "#d3c6aa", colors: ["#475258", "#e67e80", "#a7c080", "#dbbc7f", "#7fbbb3", "#d699b6", "#83c092", "#d3c6aa", "#475258", "#e67e80", "#a7c080", "#dbbc7f", "#7fbbb3", "#d699b6", "#83c092", "#d3c6aa"] },
+  },
+  catppuccin: {
+    day: { selectionBackground: "#dc8a78", selectionForeground: "#eff1f5", colors: ["#5c5f77", "#d20f39", "#40a02b", "#df8e1d", "#1e66f5", "#ea76cb", "#179299", "#acb0be", "#6c6f85", "#de293e", "#49af3d", "#eea02d", "#456eff", "#fe85d8", "#2d9fa8", "#bcc0cc"] },
+    night: { selectionBackground: "#f5e0dc", selectionForeground: "#1e1e2e", colors: ["#45475a", "#f38ba8", "#a6e3a1", "#f9e2af", "#89b4fa", "#f5c2e7", "#94e2d5", "#a6adc8", "#585b70", "#f37799", "#89d88b", "#ebd391", "#74a8fc", "#f2aede", "#6bd7ca", "#bac2de"] },
+  },
+  "tokyo-night": {
+    day: { selectionBackground: "#b7c1e3", selectionForeground: "#3760bf", colors: ["#b4b5b9", "#f52a65", "#587539", "#8c6c3e", "#2e7de9", "#9854f1", "#007197", "#6172b0", "#a1a6c5", "#ff4774", "#5c8524", "#a27629", "#358aff", "#a463ff", "#007ea8", "#3760bf"] },
+    night: { selectionBackground: "#283457", selectionForeground: "#c0caf5", colors: ["#15161e", "#f7768e", "#9ece6a", "#e0af68", "#7aa2f7", "#bb9af7", "#7dcfff", "#a9b1d6", "#414868", "#ff899d", "#9fe044", "#faba4a", "#8db0ff", "#c7a9ff", "#a4daff", "#c0caf5"] },
+  },
+};
+assert.deepEqual(PALETTE_NAMES, ["default", "solarized", "nord", "contrast", "rose-pine", "dracula", "gruvbox", "everforest", "catppuccin", "tokyo-night"]);
 for (const palette of PALETTE_NAMES) for (const mode of ["day", "night"]) {
   scheme = mode === "day" ? "light" : "dark";
   Object.assign(document.documentElement.dataset, { theme: scheme, palette });
   const t = termTheme(), expected = TERM_PALETTES[palette][mode];
-  assert.equal(Object.keys(expected).length, 17);
+  assert.equal(Object.keys(expected).length, 17 + (expected.selectionForeground ? 1 : 0));
+  for (const name of ANSI) assert.match(expected[name], /^#[0-9a-f]{6}$/, `${palette} ${mode} ${name}`);
   // The page colours are the ones in force, not the `light-dark(...)` text of the variable.
   assert.deepEqual([t.background, t.foreground, t.cursor, t.cursorAccent],
                    [vars[scheme]["--term"], vars[scheme]["--text"], vars[scheme]["--text"], vars[scheme]["--term"]]);
   for (const [name, colour] of Object.entries(expected)) assert.equal(t[name], colour, `${palette} ${mode} ${name}`);
+  if (OFFICIAL[palette]) {
+    const official = OFFICIAL[palette][mode];
+    assert.deepEqual(ANSI.map(name => expected[name]), official.colors, `${palette} ${mode} official ANSI`);
+    assert.equal(expected.selectionBackground, official.selectionBackground, `${palette} ${mode} official selection background`);
+    assert.equal(expected.selectionForeground, official.selectionForeground, `${palette} ${mode} official selection foreground`);
+  }
 }
 assert.equal(TERM_PALETTES.solarized.day.blue, "#268bd2");
 assert.equal(TERM_PALETTES.nord.night.black, "#3b4252");
 assert.equal(TERM_PALETTES.contrast.day.blue, "#0000cc");
 assert.deepEqual(metas.map(m => m.content), ["#f6f7f9", "#f6f7f9"]);
 // An open terminal follows a palette or theme change; a closed card has no terminal to retheme.
+Object.assign(document.documentElement.dataset, { theme: "dark", palette: "contrast" });
 const open = { xt: { options: {} } }, closed = { xt: null };
 term.cards.set("a", open); term.cards.set("b", closed);
 assert.deepEqual(observed[0][1], { attributes: true, attributeFilter: ["data-theme", "data-palette", "data-terminal-palette"] });
