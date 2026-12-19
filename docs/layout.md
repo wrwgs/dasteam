@@ -32,7 +32,7 @@ The user places every card.
 - **Adding a column.** The **+ Column** button in the page's header adds an empty column, 340 px wide, at the right end. While empty it shows a drop zone saying "drop a card here".
 - **Empty columns.** An empty column disappears, and the columns to its right shift left. A column that becomes empty goes at once, whatever emptied it: a move, a card's **×**, the file card closing, a card `[web] layout` no longer names, a terminal card removed with its member. Only a column added with **+ Column** stays while it is empty, until a card lands in it or the next move ends.
 - **Hidden cards.** `[web] layout` names the cards shown ([dashboard.md](dashboard.md#settings-web)); a card not shown is not placed.
-- **A card shown again** (a card `[web] layout` names again, a terminal or file card opened again) goes back to its last column and position, at its last height. When that column is gone, or the card was never placed in this browser, it goes to the end of the shortest column (the leftmost of equals); a terminal card goes below the roster card ([Terminal cards](#terminal-cards)).
+- **A card shown again** (a card `[web] layout` names again, a terminal card opened again) goes back to its last column and position, at its last height. When that column is gone, or the card was never placed in this browser, it goes to the end of the shortest column (the leftmost of equals); a terminal card goes below the roster card ([Terminal cards](#terminal-cards)). The file card goes next to the terminal card it was opened from ([Terminal cards](#terminal-cards)).
 
 ## Team roster as a navigator
 
@@ -58,7 +58,7 @@ A terminal card is a view of a member's tmux session ([managed.md](managed.md#te
 
 A plain shell's card ([managed.md](managed.md#plain-shells)) is a terminal card of the same kind, `term:<team>/_shell-<N>` in the saved state (no member's key starts with `_`): it opens where a member's would (1) when its shell is opened, and is placed, sized, moved and kept like one. It differs in being open exactly while its shell runs: its **×** ends the shell, and a shell gone takes its card and what the browser saved of it with it. While its team's host is offline, its card waits with its place kept.
 
-Several terminal cards can be open at once, in any columns. The file viewer that **Files** or a path in a terminal opens is the file card, placed and sized like the others; it does not take the keys from the terminal it was opened from.
+Several terminal cards can be open at once, in any columns. The file viewer that **Files** or a path in a terminal opens is the file card, sized and moved like the others; it does not take the keys from the terminal it was opened from. It opens directly below that terminal card, in its column; when the terminal card is the top card of its column, at the top of the column to its right (to its left when that column is the rightmost; directly below it when it is the only column). It keeps its last height. While it is open it stays where it is: a link in it, or a file opened from another terminal card, shows there.
 
 ## Saved state
 

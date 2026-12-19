@@ -1,8 +1,8 @@
 """The dashboard's cards (docs/layout.md): the user's columns of cards, one saved record per browser.
 A card has a minimum size; a move goes anywhere and removes the columns it leaves empty, a column
 added with the button stays until the next move ends; a card shown for the first time goes to the
-end of the shortest column, a terminal card below the roster and its terminals, and a card shown
-again to its last place; terminal cards are saved by team and member; Reset gives the default; a
+end of the shortest column, a terminal card below the roster and its terminals, the file card next
+to the terminal card it was opened from, and a card shown again to its last place; terminal cards are saved by team and member; Reset gives the default; a
 phone has one column; applying an arrangement moves only the cards whose place changed."""
 
 from __future__ import annotations
@@ -193,6 +193,62 @@ assert.deepEqual(ids(L.layoutForget(rec, [bob])), [0, 1, 4, 5, 6]);
 const saved = { v: 2, next: 3, places: {}, open: [], cols: [{ id: 0, w: 400, cards: [{ id: "team", h: null }] }, { id: 1, w: 400, cards: [] },
                                                           { id: 2, w: 400, cards: [], kept: true }] };
 assert.deepEqual(ids(L.layoutLoad(JSON.stringify(saved))), [0, 2]);
+""")
+
+    # The file card opens next to the terminal card it was opened from (`openers`): default columns,
+    # Ada's terminal below the roster (column 0), Bob's on top of column 1.
+    FILE = r"""
+const ada = "term:t/ada", bob = "term:t/bob", file = { file: ada };
+const open = (rec, id, shown) => L.layoutReconcile(L.layoutOpen(rec, id, true), shown, flat);
+let rec = open(open(L.layoutDefault(BASE, 1600), ada, [...BASE, ada]), bob, [...BASE, ada, bob]);
+rec = L.layoutMove(rec, bob, 1, 0);
+const shown = [...BASE, ada, bob];
+assert.deepEqual(cols(rec), [["team", ada, "queue", "prs"], [bob, "messages", "tasks", "alerts"]]);
+const tall = { 0: 0, 1: 900 }, height = id => tall[id];
+"""
+
+    def test_the_file_card_opens_below_its_terminal_card(self) -> None:
+        # Below the top of its column: directly below it, whatever the columns' heights (the shortest
+        # column is not the rule here).
+        self.node(self.FILE + r"""
+const r = L.layoutReconcile(rec, [...shown, "file"], id => ({ 0: 900, 1: 0 })[id], file);
+assert.deepEqual(cols(r), [["team", ada, "file", "queue", "prs"], [bob, "messages", "tasks", "alerts"]]);
+""")
+
+    def test_the_file_card_of_a_top_card_opens_on_top_of_the_right_column(self) -> None:
+        self.node(self.FILE + r"""
+const r = L.layoutReconcile(L.layoutMove(rec, bob, 0, 0), [...shown, "file"], height, { file: bob });
+assert.deepEqual(cols(r), [[bob, "team", ada, "queue", "prs"], ["file", "messages", "tasks", "alerts"]]);
+""")
+
+    def test_the_file_card_of_a_top_card_in_the_rightmost_column_opens_on_top_of_the_left_one(self) -> None:
+        self.node(self.FILE + r"""
+let r = L.layoutReconcile(rec, [...shown, "file"], height, { file: bob });
+assert.deepEqual(cols(r), [["file", "team", ada, "queue", "prs"], [bob, "messages", "tasks", "alerts"]]);
+// Closed, it keeps its height; opened again from another terminal card, it goes next to that one.
+r = L.layoutSizeCard(L.layoutReconcile(rec, [...shown, "file"], height, file), "file", 500);
+r = L.layoutReconcile(r, shown, height, file);
+assert.deepEqual(r.places.file, { col: 0, at: 2, h: 500 });
+r = L.layoutReconcile(r, [...shown, "file"], height, { file: bob });
+assert.deepEqual([cols(r)[0], r.cols[0].cards[0]], [["file", "team", ada, "queue", "prs"], { id: "file", h: 500 }]);
+// Open, it stays where it is: a file opened from it, or from another terminal, does not move it.
+assert.deepEqual(cols(L.layoutReconcile(r, [...shown, "file"], height, file)), cols(r));
+""")
+
+    def test_the_file_card_of_the_top_card_of_the_only_column_opens_below_it(self) -> None:
+        self.node(self.FILE + r"""
+const one = { v: 2, next: 1, places: {}, open: [ada], cols: [{ id: 0, w: 700, cards: [{ id: ada, h: null }, { id: "team", h: null }] }] };
+assert.deepEqual(cols(L.layoutReconcile(one, [ada, "team", "file"], flat, file)), [[ada, "file", "team"]]);
+""")
+
+    def test_without_an_opener_the_placement_is_unchanged(self) -> None:
+        # No opener, or one not placed: back at its last place, else the end of the shortest column;
+        # other cards are not placed by an opener.
+        self.node(self.FILE + r"""
+assert.deepEqual(cols(L.layoutReconcile(rec, [...shown, "file"], height))[0], ["team", ada, "queue", "prs", "file"]);
+assert.deepEqual(cols(L.layoutReconcile(rec, [...shown, "file"], height, { file: "term:t/gone" }))[0], ["team", ada, "queue", "prs", "file"]);
+const noQueue = L.layoutReconcile(rec, shown.filter(id => id !== "queue"), height);
+assert.deepEqual(cols(L.layoutReconcile(noQueue, shown, height, file))[0], ["team", ada, "queue", "prs"]);
 """)
 
     def test_a_new_terminal_card_goes_below_the_roster(self) -> None:
