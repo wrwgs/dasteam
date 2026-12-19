@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Generate measured dasteam unittest shards, or run and measure test modules."""
+"""Generate measured dasteam unittest shards, or run modules in a HOME/XDG-isolated environment."""
 
 from __future__ import annotations
 
 import argparse
 import ast
 from collections import Counter
+from contextlib import contextmanager
 import json
+import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 import unittest
 
@@ -126,17 +129,45 @@ class TimingResult(unittest.TextTestResult):
         super().stopTest(test)
 
 
+@contextmanager
+def isolated_test_environment():
+    """No user or agent configuration reaches a test before it creates its own.
+
+    The DASTEAM_TEST_* names are explicit test-tool inputs, not runtime configuration.
+    """
+    original = dict(os.environ)
+    try:
+        for name in list(os.environ):
+            if name.startswith("DASTEAM_") and not name.startswith("DASTEAM_TEST_"):
+                del os.environ[name]
+        with tempfile.TemporaryDirectory(prefix="dasteam-suite-") as temporary:
+            root = Path(temporary)
+            os.environ.update({
+                "HOME": str(root / "home"),
+                "XDG_CONFIG_HOME": str(root / "config"),
+                "XDG_DATA_HOME": str(root / "data"),
+                "XDG_STATE_HOME": str(root / "state"),
+                "XDG_CACHE_HOME": str(root / "cache"),
+            })
+            (root / "home").mkdir()
+            yield
+    finally:
+        os.environ.clear()
+        os.environ.update(original)
+
+
 def run_modules(names: list[str], timings: Path | None = None) -> int:
     """Run selected modules as one unittest run, preserving its standard report."""
-    tests_dir = ROOT / "tests"
-    loader = unittest.TestLoader()
-    suite = unittest.TestSuite()
-    for name in names:
-        if name not in module_names():
-            raise ValueError(f"not a discovered test module: {name}")
-        suite.addTests(loader.discover(str(tests_dir), pattern=f"{name}.py", top_level_dir=str(tests_dir)))
-    runner = unittest.TextTestRunner(resultclass=TimingResult)
-    result = runner.run(suite)
+    with isolated_test_environment():
+        tests_dir = ROOT / "tests"
+        loader = unittest.TestLoader()
+        suite = unittest.TestSuite()
+        for name in names:
+            if name not in module_names():
+                raise ValueError(f"not a discovered test module: {name}")
+            suite.addTests(loader.discover(str(tests_dir), pattern=f"{name}.py", top_level_dir=str(tests_dir)))
+        runner = unittest.TextTestRunner(resultclass=TimingResult)
+        result = runner.run(suite)
     if timings is not None:
         document = {
             "version": 1,
