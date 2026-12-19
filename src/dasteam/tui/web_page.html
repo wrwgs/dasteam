@@ -1977,7 +1977,9 @@ function memberEntry(r, fold) {
 function managedEntry(c, r, fold) {
   return el("div", { class: "member tmember" + (c.asleep ? " asleep" : ""), title: c.open ? "show the terminal" : "open the terminal",
       onclick: () => termShow(c) },
-    el("div", { class: "line" }, memberParts(r, fold), el("span", { class: "tsess " + c.sess[1], text: c.sess[0] }),
+    el("div", { class: "line" }, memberParts(r, fold),
+      c.runHost ? el("span", { class: "runhost faint", title: "where its CLI runs", text: `on ${c.runHost}` }) : null,
+      el("span", { class: "tsess " + c.sess[1], text: c.sess[0] }),
       el("span", { class: "tmark" + (c.open ? " on" : ""), title: c.open ? "its terminal card is open" : "its terminal card is closed",
                    text: c.open ? "▣" : "□" }),
       c.asleep ? c.rowStart : null),
@@ -3591,8 +3593,9 @@ document.addEventListener("keydown", ev => {
 // state too, and Start while it is asleep.
 function termCard(topic, name) {
   const c = { topic, name, id: termId(topic, name.toLowerCase()), open: false, ws: null, xt: null, fit: null, busy: false,
-              asleep: false, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
-  c.fields = { team: el("span", { class: "tteam faint", title: "team" }), sess: el("span", { class: "tsess" }),
+              asleep: false, runHost: null, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
+  c.fields = { team: el("span", { class: "tteam faint", title: "team" }),
+               runHost: el("span", { class: "runhost faint", title: "where its CLI runs" }), sess: el("span", { class: "tsess" }),
                act: el("span", { class: "num faint", title: "last activity" }) };
   c.buttons = {};
   for (const [a, title] of Object.entries(TERM_CONTROLS))
@@ -3607,7 +3610,7 @@ function termCard(topic, name) {
   c.mic = speechMic(c);
   c.host = el("div", { class: "tterm" });
   c.box = el("section", { class: "tcard", "aria-label": `terminal of ${name} in ${topic}` },
-    el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.sess, c.fields.act,
+    el("h2", {}, el("span", { class: "tname", text: name }), c.fields.team, c.fields.runHost, c.fields.sess, c.fields.act,
       el("span", { class: "tbtns" }, c.mic, c.filesBtn, c.buttons.start, c.buttons.stop, c.buttons.restart, c.buttons.reset,
         el("label", { title: "Start and Restart resume the conversation unless fresh" }, c.fresh, " fresh")),
       el("button", { type: "button", class: "x", text: "×", title: "close the terminal (the member keeps running)", onclick: () => termClose(c) })),
@@ -3716,8 +3719,8 @@ function termDetach(c) {
   c.host.replaceChildren();
   termNote(c, "");
 }
-// The add form's two remembered values are per team and stay in this browser. No page or bridge
-// credential is part of this record; the prompt still goes to the host only as part of an add.
+// The add form's remembered cwd, execution host and prompt are per team and stay in this browser.
+// No page or bridge credential is part of this record; fields still go to the host only as part of an add.
 function addRead() {
   try {
     const all = JSON.parse(localStorage.getItem("dasteam-add-member") || "{}");
@@ -3726,9 +3729,11 @@ function addRead() {
 }
 function addSaved(team) {
   const all = addRead(), s = Object.prototype.hasOwnProperty.call(all, team.topic) ? all[team.topic] : null;
+  const hosts = team.ssh_hosts || [];
   return s && typeof s === "object" ? { cwd: typeof s.cwd === "string" ? s.cwd : "",
-                                        prompt: typeof s.prompt === "string" ? s.prompt : null }
-                                      : { cwd: "", prompt: null };
+                                        prompt: typeof s.prompt === "string" ? s.prompt : null,
+                                        host: hosts.includes(s.host) ? s.host : null }
+                                      : { cwd: "", prompt: null, host: null };
 }
 function addWrite(topic, saved) {
   const all = Object.assign(Object.create(null), addRead());
@@ -3745,13 +3750,16 @@ function addCard(team) {
   const proxyable = () => { f.proxy.disabled = !(team.proxy_clis || []).includes(f.cli.value); if (f.proxy.disabled) f.proxy.value = ""; };
   f.cli.addEventListener("change", proxyable); proxyable();
   const saved = addSaved(team), template = team.prompt_template || "";
+  f.host = el("select", { name: "host" }, [el("option", { value: "", text: "this machine" }),
+    ...(team.ssh_hosts || []).map(x => el("option", { value: x, text: x }))]);
+  f.host.value = saved.host || "";
   f.prompt = el("textarea", { name: "prompt" });
   f.prompt.value = saved.prompt === null ? template : saved.prompt;
-  f.cwd = input("cwd", { required: "", placeholder: `absolute, on ${team.host}`, value: saved.cwd });
+  f.cwd = input("cwd", { required: "", placeholder: "absolute, same path on each host", value: saved.cwd });
   const a = { team, f, template, saved, dirGeneration: 0, dirParent: null, cwdPath: null };
   a.reset = el("button", { type: "button", text: "Reset to team template", onclick: () => {
     f.prompt.value = template;
-    a.saved = { cwd: a.saved.cwd, prompt: null };
+    a.saved = { cwd: a.saved.cwd, prompt: null, host: a.saved.host };
     addWrite(team.topic, a.saved);
   } });
   a.browse = el("button", { type: "button", text: "Browse…", title: "choose a directory on the team's host",
@@ -3775,6 +3783,7 @@ function addCard(team) {
     // Blank: the CLI's model names the member in the theme of the team's names (docs/managed.md).
     row("name", input("name", { pattern: "[A-Za-z0-9][A-Za-z0-9_-]*", placeholder: "blank: the model picks one in the team's theme" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
+    row("Run on", f.host),
     row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), el("span"), a.picker,
     row("model", input("model", { placeholder: "the CLI's default" })), row("LLM gateway", f.proxy),
     row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset)),
@@ -3808,7 +3817,7 @@ async function submitAdd(a) {
   const f = a.f, prompt = f.prompt.value.trim();
   const body = { name: f.name.value.trim() || null, cli: f.cli.value, role: f.role.value.trim(), cwd: f.cwd.value.trim(),
                  model: f.model.value.trim() || null, args: f.args.value.split(/\s+/).filter(Boolean),
-                 proxy: f.proxy.value || null,
+                 proxy: f.proxy.value || null, host: f.host.value || null,
                  // the template unchanged: the team's own, filled in on the host
                  prompt: prompt && prompt !== a.template.trim() ? prompt : null };
   a.button.disabled = true; a.note.className = "muted";
@@ -3816,7 +3825,7 @@ async function submitAdd(a) {
                                  : "adding… (asking the model for a name in the team's theme)";
   try {
     const res = await termPost(`term/${encodeURIComponent(a.team.topic)}/add`, body);
-    a.saved = { cwd: body.cwd, prompt: body.prompt };
+    a.saved = { cwd: body.cwd, prompt: body.prompt, host: body.host };
     addWrite(a.team.topic, a.saved);
     a.note.textContent = "";
     f.name.value = ""; f.model.value = ""; f.args.value = "";
@@ -3852,6 +3861,8 @@ function termSync(s) {
       here.add(id); seen.add(id);
       if (!term.cards.has(id)) term.cards.set(id, termCard(t.topic, m.name));
       const c = term.cards.get(id), f = c.fields;
+      c.runHost = m.host || null;
+      f.runHost.textContent = c.runHost ? `on ${c.runHost}` : "";
       c.sess = sessionText(m);
       f.sess.textContent = c.sess[0]; f.sess.className = "tsess " + c.sess[1];
       f.team.textContent = ui.topic ? "" : t.topic;
@@ -3882,7 +3893,7 @@ function render() {
   section("prs", s.prs, () => renderPRs(s));
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
   // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.
-  const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, sessionText(m), memberAsleep(m),
+  const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, m.host, sessionText(m), memberAsleep(m),
     !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open])]);
   section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));

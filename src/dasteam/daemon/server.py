@@ -105,6 +105,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "rehost_managed_team",
     "delete_managed_team",
     "add_managed_member",
+    "update_managed_member_start_token",
     "managed_member",
     "list_managed_members",
     "team_member_names",
