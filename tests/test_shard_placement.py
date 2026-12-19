@@ -325,6 +325,12 @@ class TestMemoryPlacement(unittest.TestCase):
         self.assertEqual(_started_on(first), _started_on(second))
         self.assertEqual(_started_on(second), {"mac2": 1})
 
+    def test_work_end_requires_nonnegative_freed_memory(self) -> None:
+        """The memory walk's binary search relies on every end adding nonnegative room."""
+        self.assertEqual(scheduler._WorkEnd(0.0, (), (None, None, 0.0)).freed_gib, 0.0)
+        with self.assertRaisesRegex(ValueError, "freed_gib must be nonnegative"):
+            scheduler._WorkEnd(0.0, (), (None, None, 0.0), freed_gib=-0.5)
+
     def test_memory_wait_matches_an_independent_linear_walk_on_seeded_timelines(self) -> None:
         """Exact waits on 300 reproducible timelines; every seventh timeline can never admit.
 

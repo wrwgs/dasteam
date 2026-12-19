@@ -2015,11 +2015,16 @@ class _WorkerState:
 @dataclass(frozen=True)
 class _WorkEnd:
     """One predicted end in a host's memory walk. `freed_gib` is the measured memory a running
-    shard returns to the host's room; work placed earlier in the pass has not used host memory yet."""
+    shard returns to the host's room; work placed earlier in the pass has not used host memory yet.
+    Nonnegative freed memory keeps the room monotone for the binary search in `_memory_s`."""
     at_s: float
     mem_item: tuple[float, ...]
     part: tuple[str | None, float | None, float]
     freed_gib: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.freed_gib >= 0.0:
+            raise ValueError("freed_gib must be nonnegative")
 
 
 def _memory_s(
