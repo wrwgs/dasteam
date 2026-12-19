@@ -117,6 +117,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "submit_job",
     "queue_project",
     "queue_promote",
+    "queue_has_commit",
     "get_job",
     "list_jobs",
     "active_queue_names",

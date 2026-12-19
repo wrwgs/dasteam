@@ -20,7 +20,7 @@ from typing import Any
 from unittest import mock
 
 from dasteam.config import DasteamConfig, MachineConfig, load_config
-from dasteam.queue import results, source
+from dasteam.queue import gittree, results, source
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_USAGE, UnknownMethod
@@ -219,6 +219,69 @@ class TestSnapshot(_Case):
                  sorted(p.name for p in (git_dir / "objects").rglob("*") if p.is_file()))
         self.assertEqual(after, before)
 
+    def snap(self, **kw: Any) -> source.Snapshot:
+        got, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                   max_untracked_bytes=2**20, max_untracked_total_bytes=2**30, **kw)
+        assert got is not None, why
+        return got
+
+    def test_a_snapshot_walks_the_checkouts_directories_once(self) -> None:
+        # As `git status`: one listing of the untracked files, the tracked ones by their stat data.
+        (self.ws / "a.txt").write_text("a2")
+        (self.ws / "c.txt").write_text("c1")
+        run = gittree._run
+        walks: list[tuple[str, ...]] = []
+
+        def counting(args, **kw):
+            if any(a in args for a in ("--others", "--all", "-A", "status")):
+                walks.append(tuple(args))
+            return run(args, **kw)
+        with mock.patch.object(gittree, "_run", counting):
+            snap = self.snap()
+        self.assertEqual(len(walks), 1, walks)
+        tree = _ls_tree(source.bare_path(self.git_root, snap.project), snap.commit)
+        self.assertEqual((tree["a.txt"], tree["c.txt"]), (("100644", "a2"), ("100644", "c1")))
+
+    def test_a_clean_snapshot_reads_no_file_and_is_head(self) -> None:
+        # A tracked file no one may read, its stat data unchanged: a snapshot that read it would fail.
+        # The files are older than the index first (none "racily clean", which git reads again).
+        past = time.time() - 10
+        for f in ("a.txt", "b.txt", ".gitignore", "sub/tool.sh"):
+            os.utime(self.ws / f, (past, past))
+        _git(self.ws, "update-index", "--refresh")
+        unreadable = self.ws / "b.txt"
+        os.chmod(unreadable, 0)
+        try:
+            self.assertFalse(os.access(unreadable, os.R_OK))  # not root: the mechanism holds
+            snap = self.snap()
+        finally:
+            os.chmod(unreadable, 0o644)
+        head = _git(self.ws, "rev-parse", "HEAD").strip()
+        self.assertEqual((snap.commit, snap.clean, snap.tree), (head, True, _git(self.ws, "rev-parse", "HEAD^{tree}").strip()))
+
+    def test_a_clean_snapshot_the_server_has_is_not_pushed_and_its_job_names_head(self) -> None:
+        with over_ssh(self.tmp, self.git_root) as (url, log):
+            first = source.snapshot(self.ws, url, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
+                                    max_untracked_total_bytes=2**30, has_commit=lambda p, c: False)[0]
+            assert first is not None
+            self.assertIsNotNone(first.incoming)  # the server lacked it: pushed
+            pushed = log.read_text()
+            bare = source.bare_path(self.git_root, first.project)
+            has = lambda p, c: subprocess.run(["git", "--git-dir", str(bare), "cat-file", "-e", c],  # noqa: E731
+                                              capture_output=True).returncode == 0
+            second = source.snapshot(self.ws, url, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
+                                     max_untracked_total_bytes=2**30, has_commit=has)[0]
+            assert second is not None
+            self.assertEqual(log.read_text(), pushed)  # no git command reached the server
+        head = _git(self.ws, "rev-parse", "HEAD").strip()
+        self.assertEqual((second.commit, second.incoming, second.clean), (head, None, True))
+        source.promote(self.git_root, second, "j1")
+        self.assertEqual(_git(bare, "rev-parse", "refs/queue/j1").strip(), head)
+        self.assertEqual(_git(bare, "rev-parse", f"refs/queue/base/{head}").strip(), head)
+        # The sweep keeps the job's commit (a root commit here: it has no parent) and goes on.
+        source.sweep(self.git_root, lambda j: j == "j1", time.time())
+        self.assertIn("refs/queue/j1", _git(bare, "for-each-ref", "--format=%(refname)"))
+
     def test_a_same_size_edit_in_the_second_of_the_last_index_write_is_seen(self) -> None:
         # The index records a.txt unsmudged (written well after the file), then is dated back to the
         # file's mtime: its entry is "racily clean". The edit keeps size and mtime (ctime is not
@@ -339,7 +402,31 @@ class TestSnapshot(_Case):
         self.assertEqual(source.snapshot(empty, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30), (None, "HEAD has no commit"))
         _repo(self.ws / "nested", {"n.txt": "n"})  # an embedded repository: a gitlink
         self.assertEqual(source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
-                         (None, "the tree holds a submodule (gitlink)"))
+                         (None, "the tree holds a populated submodule (gitlink)"))
+
+    def test_a_submodule_never_initialized_stays_in_the_commit_and_its_checkout_matches(self) -> None:
+        # A gitlink whose directory is empty: a checkout of the commit has the same empty directory.
+        sub = _repo(self.tmp / "sub", {"s.txt": "s"})
+        link = _git(sub, "rev-parse", "HEAD").strip()
+        (self.ws / "vendor").mkdir()
+        _git(self.ws, "update-index", "--add", "--cacheinfo", f"160000,{link},vendor")
+        _git(self.ws, "commit", "--quiet", "-m", "a submodule")
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                    max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        self.assertIsNotNone(snap, why)
+        assert snap is not None
+        self.assertEqual(_git(source.bare_path(self.git_root, snap.project), "ls-tree", snap.commit, "vendor").split()[:3],
+                         ["160000", "commit", link])
+        out = self.tmp / "checkout"
+        _git(self.tmp, "clone", "--quiet", "--no-checkout", str(source.bare_path(self.git_root, snap.project)), str(out))
+        _git(out, "checkout", "--quiet", "--detach", snap.commit)
+        self.assertEqual((sorted(os.listdir(out / "vendor")), gittree.identity(out)[0]),
+                         ([], snap.tree))
+        # Populated, its files are not in the tree: no commit.
+        (self.ws / "vendor" / "s.txt").write_text("s")
+        self.assertEqual(source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                         max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
+                         (None, "the tree holds a populated submodule (gitlink)"))
 
     def test_unmerged_entries_give_no_commit(self) -> None:
         _git(self.ws, "checkout", "--quiet", "-b", "other")
@@ -696,7 +783,7 @@ class TestSubmitCli(_Case):
         _repo(self.ws / "nested", {"n.txt": "n"})
         rc, err = self.submit()
         self.assertEqual(rc, 0)
-        self.assertIn("no commit for this job (the tree holds a submodule (gitlink)): "
+        self.assertIn("no commit for this job (the tree holds a populated submodule (gitlink)): "
                       "it runs only on the dispatcher's host", err)
         [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
         self.assertNotIn("source", job["manifest"])

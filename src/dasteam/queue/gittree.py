@@ -19,7 +19,10 @@ size and mode only (`core.checkStat=minimal`): a host that reads the checkout ov
 filesystem sees other device and inode numbers, and would otherwise read every file again.
 
 No identity (None and the reason) when the workspace is not in a Git checkout, `HEAD` has no
-commit, the checkout holds a submodule (its content is not in the tree), or git fails.
+commit, the checkout holds a populated submodule (a gitlink whose directory holds files: its
+content is not in the tree), or git fails. A gitlink whose directory is empty or absent (a
+submodule never initialized) stays in the tree as it is: a checkout of the tree has the same
+empty directory.
 """
 
 from __future__ import annotations
@@ -29,9 +32,10 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 
 GITLINK_MODE = b"160000"
-GITLINK_REASON = "the tree holds a submodule (gitlink)"
+GITLINK_REASON = "the tree holds a populated submodule (gitlink)"
 
 
 class GitError(Exception):
@@ -114,11 +118,23 @@ def toplevel(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]
     return top, None
 
 
-def write_tree(top: str, tmp: str) -> tuple[str | None, dict[str, str]]:
+def untracked(top: str) -> list[str]:
+    """The untracked files of the checkout at `top` that its ignore rules do not exclude (relative
+    paths; an embedded repository as its directory with a trailing `/`): the one walk of its
+    directories a snapshot makes, as `git status` does."""
+    return [os.fsdecode(p) for p in git("-C", top, "ls-files", "-z", "--others", "--exclude-standard").split(b"\0") if p]
+
+
+def write_tree(top: str, tmp: str, untracked_files: list[str] | None = None) -> tuple[str | None, dict[str, str]]:
     """The tree of the checkout at `top` as it is (module docstring), written through a temporary
-    index and object directory in the empty directory `tmp`; None when it holds a submodule
+    index and object directory in the empty directory `tmp`; None when it holds a populated submodule
     (`GITLINK_REASON`). Also the environment that reads those objects, for further git commands
-    on the tree while `tmp` exists. Raises `GitError` or `OSError`."""
+    on the tree while `tmp` exists. `untracked_files`: `untracked(top)`, when the caller has it.
+
+    The work is what `git status` does: the tracked entries are refreshed by their stat data
+    (`add --update`: a file whose mtime, size and mode match its entry is not read), the
+    untracked files listed are added by name (`update-index --add`: no second walk), and no
+    other file is read. Raises `GitError` or `OSError`."""
     common = git("-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()
     index = git("-C", top, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
     tmp_index = os.path.join(tmp, "index")
@@ -128,11 +144,28 @@ def write_tree(top: str, tmp: str) -> tuple[str | None, dict[str, str]]:
     os.mkdir(objects)
     env = git_env(GIT_INDEX_FILE=tmp_index, GIT_OBJECT_DIRECTORY=objects,
                   GIT_ALTERNATE_OBJECT_DIRECTORIES=os.path.join(common, "objects"))
-    git("-C", top, "-c", "core.checkStat=minimal", "-c", "core.trustctime=false", "add", "--all", "--", ".", env=env)
+    files = untracked(top) if untracked_files is None else untracked_files
+    if any(f.endswith("/") for f in files):  # an embedded repository: a populated gitlink
+        return None, env
+    stat = ("-c", "core.checkStat=minimal", "-c", "core.trustctime=false")
+    git("-C", top, *stat, "add", "--update", env=env)  # the whole checkout: `-C top`
+    if files:
+        git("-C", top, *stat, "update-index", "--add", "-z", "--stdin", env=env,
+            input=b"".join(os.fsencode(f) + b"\0" for f in files))
     staged = git("-C", top, "ls-files", "--stage", "-z", env=env)
-    if any(e.startswith(GITLINK_MODE + b" ") for e in staged.split(b"\0")):
+    links = [e.split(b"\t", 1)[1] for e in staged.split(b"\0") if e.startswith(GITLINK_MODE + b" ")]
+    if any(_populated(os.path.join(top, os.fsdecode(p))) for p in links):
         return None, env
     return git("-C", top, "write-tree", env=env).decode().strip(), env
+
+
+def _populated(path: str) -> bool:
+    """Whether the directory `path` (a gitlink's) holds anything."""
+    try:
+        with os.scandir(path) as it:
+            return next(it, None) is not None
+    except (FileNotFoundError, NotADirectoryError):
+        return False
 
 
 def identity(workspace: str | os.PathLike[str]) -> tuple[str | None, str | None]:
@@ -171,6 +204,15 @@ def changed_paths(workspace: str | os.PathLike[str], before: str | None, after: 
     except (GitError, OSError):
         return None
     return sorted((os.fsdecode(part) for part in out.split(b"\0") if part), key=os.fsencode)
+
+
+def joined_identity(tree: str | None, repositories: Mapping[str, str | None]) -> str | None:
+    """The source identity of a job's tree with its second repositories: the workspace's tree,
+    then `<name>:<tree>` of each second repository in name order; unknown when any part is (a
+    build's outputs are shared only between the same contents of every repository it reads)."""
+    if tree is None or any(t is None for t in repositories.values()):
+        return None
+    return " ".join([tree, *(f"{n}:{repositories[n]}" for n in sorted(repositories))])
 
 
 def same_sources(a: str | None, b: str | None) -> bool:
