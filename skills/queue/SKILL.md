@@ -78,9 +78,9 @@ A job's result is mailed to its submitter: a failure at once, successes together
 | `queue wait` returns "run again" (exit 75; sub-agents, every 3 minutes) | Run the same command again | Anything in between |
 | You need every result at once | `--each-result`, or `--notify <Name>` | |
 | Someone else should get the result | `--notify <Name> [--on-fail-only]` | "Queued" or "saw job X" mail |
-| No joined session in this shell | `--who <Name>` (or `QUEUE_WHO`) | A job without a submitter: it is refused |
+| No joined session in this shell | `--who <Name>` (or the prefix `QUEUE_WHO=<Name> queue ...`) | A job without a submitter: it is refused |
 
-Identity precedence is `--who`, `QUEUE_WHO`, the active registered CLI session, then `DASTEAM_AS`. A sub-agent exports `QUEUE_WHO` as its own name (or passes `--who` on commands that accept it) for every queue call. A root with active registered sub-agents must do the same: root and sub-agent shells cannot be distinguished, so an unscoped submit is refused rather than credited to even an only child. With no active children, root resolution is unchanged; inherited `DASTEAM_AS` does not redirect a registered session. `--notify` independently chooses the result recipient.
+Identity precedence is `--who`, `QUEUE_WHO`, the active registered CLI session, then `DASTEAM_AS`. A sub-agent names itself on every queue command that acts (`run`, `submit`, `wait`, `prio`, `approve`, `deny`): `--who <Name>`, or the one-call prefix `QUEUE_WHO=<Name> queue ...` (an `export` does not persist between Claude Code tool calls). A root with active registered sub-agents must do the same: root and sub-agent shells cannot be distinguished, so an unscoped acting command is refused rather than credited to even an only child. Read-only commands (`list`, `show`, `status`, `workers`, `load`, `graph`, `validate`, ...) use no identity and are never refused; `list --who` only filters by submitter. With no active children, root resolution is unchanged; inherited `DASTEAM_AS` does not redirect a registered session. `--notify` independently chooses the result recipient.
 
 ## What the tool tells you
 - **A refusal** naming a `queue.toml` rule: run what it says instead. Override only with `--allow "<reason>"`; the reason is stored with the job.

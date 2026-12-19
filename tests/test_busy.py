@@ -18,7 +18,7 @@ from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import BUSY_STALE_S, Dispatcher
 from dasteam.queue.scheduler import Accounts, History, busy_after, plan, waiting_core_s
 from dasteam.store.db import LocalStore
-from dasteam.util import EX_BUSY, now_ts
+from dasteam.util import EX_BUSY, EX_TEMPFAIL, WAIT_SLICE_S, now_ts
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -207,6 +207,43 @@ class TestAdmission(_BusyCase):
         self.assertEqual(rc, 0)
         job = self.store.get_job(out.split()[0])
         self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector", "Hector", "t"))
+
+    def test_read_only_commands_need_no_identity_and_acting_ones_refuse(self) -> None:
+        self.join_subagent()
+        self.detect_as_root_or_subagent()
+        rc, out, _ = self.submit_detected("--who", "Hector.step")
+        self.assertEqual(rc, 0)
+        jid = out.split()[0]
+        for argv in (("list",), ("list", "--shards"), ("list", "--all"), ("show", jid), ("show", jid, "--full"),
+                     ("status", jid), ("workers",), ("history",)):
+            rc, _, err = self.q(*argv)
+            self.assertEqual((rc, err), (0, ""), argv)
+        for argv in (("prio", jid, "low"), ("approve", jid), ("deny", jid, "no"), ("wait", jid)):
+            with mock.patch("dasteam.queue.cli._wait_for_job", return_value=(0, {})) as waited:
+                rc, _, err = self.q(*argv)
+            self.assertNotEqual(rc, 0, argv)
+            self.assertIn("submitter ambiguous", err, argv)
+            self.assertIn("QUEUE_WHO=NAME", err, argv)
+            self.assertFalse(waited.called, argv)
+        self.assertEqual(self.store.get_job(jid)["prio"], "medium")
+
+    def test_wait_takes_who_and_needs_none_for_an_explicit_slice(self) -> None:
+        self.join_subagent()
+        self.detect_as_root_or_subagent()
+        rc, out, _ = self.submit_detected("--who", "Hector.step")
+        jid = out.split()[0]
+
+        def slice_of(*argv: str) -> float:
+            with mock.patch("dasteam.queue.cli._wait_for_job", return_value=(EX_TEMPFAIL, {})) as waited:
+                rc, _, err = self.q("wait", jid, *argv)
+            self.assertEqual((rc, err), (EX_TEMPFAIL, ""), argv)
+            return waited.call_args.kwargs["slice_s"]
+
+        self.assertEqual(slice_of("--who", "Hector.step"), WAIT_SLICE_S)
+        self.assertEqual(slice_of("--who", "Hector"), 0.0)
+        self.assertEqual(slice_of("--slice", "5"), 5.0)  # an explicit slice needs no identity
+        os.environ["QUEUE_WHO"] = "Hector.step"  # the one-call prefix form
+        self.assertEqual(slice_of(), WAIT_SLICE_S)
 
     def test_a_busy_queue_refuses_with_76_and_subscribes_the_submitter(self) -> None:
         self.set_busy()

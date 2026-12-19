@@ -75,12 +75,16 @@ class StrictQueueParser(argparse.ArgumentParser):
         raise SystemExit(EX_USAGE)
 
 
-def _waiter(store: Any) -> str | None:
-    """Who is waiting, when known (for `wait_slice_s`); a wait needs no identity."""
-    try:
-        return _resolve_who(store, None)
-    except UsageError:
-        return None
+WHO_HELP = "who acts: your own name (or prefix the command with QUEUE_WHO=NAME); default: your CLI session"
+
+
+def _wait_slice(store: Any, args: argparse.Namespace) -> float:
+    """The slice of `queue wait` (`wait_slice_s`). `--slice` or `DASTEAM_WAIT_SLICE` decides it
+    without an identity; otherwise the waiter's identity does (a sub-agent's default slice), so an
+    ambiguous CLI session is refused, while no identity at all waits without a slice."""
+    if args.slice is not None or os.environ.get("DASTEAM_WAIT_SLICE"):
+        return wait_slice_s(None, args.slice)
+    return wait_slice_s(_known_who(store, args.who))
 
 
 def _session_who(store: Any, ctx: Any) -> str | None:
@@ -104,16 +108,19 @@ def _session_who(store: Any, ctx: Any) -> str | None:
     raise UsageError(
         f"submitter ambiguous: CLI session {ctx.session_id} has active sub-agents {names}, and root and "
         "sub-agent shells cannot be distinguished; pass --who NAME (root: its own name; sub-agent: its name) "
-        "or set QUEUE_WHO"
+        "or prefix the command with QUEUE_WHO=NAME"
     )
 
 
-def _resolve_who(store: Any, explicit: str | None) -> str:
-    """Resolve the submitter once for ownership, refusals, approvals and default result mail.
+def _known_who(store: Any, explicit: str | None) -> str | None:
+    """Who acts, when any source names someone; None when none does. Raises UsageError when the
+    CLI session is ambiguous (`_session_who`).
 
     Explicit --who and QUEUE_WHO win. Otherwise the active CLI session wins over DASTEAM_AS,
     which is ambient inherited state, not a queue-specific override; DASTEAM_AS remains the
-    fallback for a script or caller without an active registered session.
+    fallback for a script or caller without an active registered session. Only a command that
+    uses the identity calls this: a read-only command (list, show, status, workers, ...) never
+    resolves one, so it is never refused for an ambiguous session.
     """
     if explicit:
         return explicit
@@ -121,10 +128,17 @@ def _resolve_who(store: Any, explicit: str | None) -> str:
         return os.environ["QUEUE_WHO"]
     if who := _session_who(store, detect_cli_session()):
         return who
-    if os.environ.get("DASTEAM_AS"):
-        return os.environ["DASTEAM_AS"]
+    return os.environ.get("DASTEAM_AS") or None
+
+
+def _resolve_who(store: Any, explicit: str | None) -> str:
+    """Resolve the submitter once for ownership, refusals, approvals and default result mail
+    (`_known_who`); refused when no source names one."""
+    if who := _known_who(store, explicit):
+        return who
     raise UsageError(
-        "submitter unknown: pass --who NAME (or set QUEUE_WHO / DASTEAM_AS, or submit from a joined msg session)"
+        "submitter unknown: pass --who NAME or prefix the command with QUEUE_WHO=NAME "
+        "(or set DASTEAM_AS, or submit from a joined msg session)"
     )
 
 
@@ -730,7 +744,7 @@ def build_parser() -> StrictQueueParser:
     pr = sub.add_parser("run", help="compile a queue.toml recipe/node and submit (1-call workflow)")
     pr.add_argument("target", help="recipe, generator, or node name from queue.toml")
     pr.add_argument("--param", action="append", default=[], help="generator param key=value (repeatable)")
-    pr.add_argument("--who", help="submitter identity (auto-detected from session)")
+    pr.add_argument("--who", help=WHO_HELP)
     pr.add_argument("--team", help="the job's team (default: yours; `default` if you are in none)")
     pr.add_argument("--prio", choices=("high", "medium", "low"), help="default medium, or a queue.toml rule's")
     pr.add_argument("--reason", metavar="WHY", help=REASON_HELP)
@@ -748,7 +762,7 @@ def build_parser() -> StrictQueueParser:
     # submit
     ps = sub.add_parser("submit", help="submit a Job Manifest or single command")
     ps.add_argument("--manifest", "-m", help="manifest JSON/TOML path or '-' for stdin")
-    ps.add_argument("--who")
+    ps.add_argument("--who", help=WHO_HELP)
     ps.add_argument("--team", help="the job's team (default: yours; `default` if you are in none)")
     ps.add_argument("--prio", choices=("high", "medium", "low"), help="default medium, or a queue.toml rule's")
     ps.add_argument("--reason", metavar="WHY", help=REASON_HELP)
@@ -794,7 +808,7 @@ def build_parser() -> StrictQueueParser:
 
     # list
     pl = sub.add_parser("list", help="compact active queue view")
-    pl.add_argument("--who")
+    pl.add_argument("--who", help="only this submitter's jobs (a filter: list needs no identity)")
     pl.add_argument("--shards", action="store_true")
     pl.add_argument("--all", action="store_true")
 
@@ -815,6 +829,7 @@ def build_parser() -> StrictQueueParser:
     pw.add_argument("--slice", type=float, metavar="S",
                     help="return after S seconds if still running (exit 75: run the same command again); "
                          "default for a sub-agent, whose CLI cuts long foreground commands; 0: never")
+    pw.add_argument("--who", help=WHO_HELP + " (decides the default --slice)")
 
     # cancel
     pc = sub.add_parser("cancel", help="request cancellation of job or shard")
@@ -836,18 +851,18 @@ def build_parser() -> StrictQueueParser:
     ppr.add_argument("job_id")
     ppr.add_argument("prio", choices=("high", "medium", "low"))
     ppr.add_argument("--reason", metavar="WHY", help=REASON_HELP)
-    ppr.add_argument("--who", help="your identity (auto-detected from session)")
+    ppr.add_argument("--who", help=WHO_HELP)
 
     # approve / deny (architects)
     pa = sub.add_parser("approve", help="architect: grant a job's exclusive shards or high priority")
     pa.add_argument("job_id")
     pa.add_argument("--note", default="", help="a word for the submitter")
-    pa.add_argument("--who", help="your identity (auto-detected from session)")
+    pa.add_argument("--who", help=WHO_HELP)
     pdn = sub.add_parser("deny", help="architect: refuse a job's exclusive shards (the job is cancelled) "
                                       "or high priority (it runs as medium)")
     pdn.add_argument("job_id")
     pdn.add_argument("reason", nargs="+")
-    pdn.add_argument("--who", help="your identity (auto-detected from session)")
+    pdn.add_argument("--who", help=WHO_HELP)
 
     # serve
     psv = sub.add_parser("serve", help="run single-writer queue dispatcher")
@@ -1261,7 +1276,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "wait":
             rc, final = _wait_for_job(store, args.job_id, quiet=args.quiet or args.json, long_step_s=qcfg.long_step_s,
-                                      slice_s=wait_slice_s(_waiter(store), args.slice))
+                                      slice_s=_wait_slice(store, args))
             if args.json:
                 print(json.dumps(final, indent=2))
             return rc
