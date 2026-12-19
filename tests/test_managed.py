@@ -340,11 +340,11 @@ class TestManagedTmux(unittest.TestCase):
         self.assertEqual(env["DASTEAM_HOME"], str(self.h.home))
         self.assertTrue(env["TMUX"].startswith(str(self.h.tmux.socket_path())))
         # The member's CLI may join its team from its session, and from nowhere else.
-        self.assertIsNone(join_refusal(self.h.store, "hermes", ["alpha"], env))
-        self.assertRegex(join_refusal(self.h.store, "Hermes", ["alpha"], {}) or "",
+        self.assertIsNone(join_refusal(self.h.store, "hermes", ["alpha"], env, hostname="h1"))
+        self.assertRegex(join_refusal(self.h.store, "Hermes", ["alpha"], {}, hostname="h1") or "",
                          "alpha is a managed team: its member Hermes joins from its own session")
-        self.assertIsNotNone(join_refusal(self.h.store, "Ares", ["alpha"], env))  # Hermes's session
-        self.assertIsNone(join_refusal(self.h.store, "Hermes", ["other"], {}))
+        self.assertIsNotNone(join_refusal(self.h.store, "Ares", ["alpha"], env, hostname="h1"))  # Hermes's session
+        self.assertIsNone(join_refusal(self.h.store, "Hermes", ["other"], {}, hostname="h1"))
         with self.assertRaisesRegex(UsageError, "already a member|already has a session"):
             self.add("hermes")
         with self.assertRaisesRegex(UsageError, "no such directory"):

@@ -168,11 +168,33 @@ def _tmux_socket(tmux_env: str | None) -> str | None:
     return tmux_env.rsplit(",", 2)[0] if tmux_env else None
 
 
-def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, str]) -> str | None:
+def _ssh_config_hostname(alias: str) -> str | None:
+    """The effective `HostName` of `alias` in the joining machine's current OpenSSH config.
+
+    OpenSSH only evaluates its configuration here; it does not connect. An unavailable `ssh`, a
+    failed query, or a reply without a hostname decides nothing, so the caller refuses the join.
+    """
+    try:
+        proc = subprocess.run(["ssh", "-G", alias], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, timeout=5.0, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        key, sep, value = line.partition(" ")
+        if key == "hostname" and sep and value.strip():
+            return value.strip()
+    return None
+
+
+def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, str], *,
+                 hostname: str) -> str | None:
     """Why root member `agent` may not join `topics` here: a managed team's root member joins
     only from its own session in the team's server (`DASTEAM_MANAGED` and `$TMUX`, as `dasteam
-    managed run` sets them). A registration with an execution host instead joins over SSH with
-    only `DASTEAM_MANAGED`; the local socket cannot hold on that host. None when it may."""
+    managed run` sets them). A registration with an execution host instead joins over SSH: the
+    reported hostname must be its registered alias or that alias's effective OpenSSH `HostName`.
+    A local registration still requires the socket. None when it may join."""
     for topic in topics:
         team = store.managed_team(topic=topic)
         if team is None:
@@ -182,8 +204,10 @@ def join_refusal(store: Any, agent: str, topics: list[str], env: Mapping[str, st
         sock = _tmux_socket(env.get("TMUX"))
         if member is not None and mine:
             if member.get("host"):
-                continue
-            if sock is not None and Path(sock).name == team["socket"]:
+                registered = member["host"]
+                if hostname == registered or hostname == _ssh_config_hostname(registered):
+                    continue
+            elif sock is not None and Path(sock).name == team["socket"]:
                 continue
         where = f"`dasteam managed attach {member['name']}` on {team['host']}" if member else \
             f"`dasteam managed add {agent} --cli ... --role ... --cwd ...` on {team['host']}"
@@ -334,14 +358,15 @@ class Managed:
     def run_argv(self, topic: str, name: str, *, fresh: bool, reset: bool = False,
                  host: str | None = None, cwd: str | None = None) -> list[str]:
         """The command a member's local pane runs. A local member runs `dasteam managed run` as
-        before; a remote member runs one quoted remote command through fixed SSH options. Only
-        DASTEAM_MANAGED is set inline: the remote environment and the store are already configured."""
-        store_args = ["--home", str(self.config.home)] + (["--url", self.config.url] if self.config.url else [])
+        before; a remote member runs one quoted remote command through fixed SSH options. The
+        remote command is the plain `dasteam` on that host's PATH: only DASTEAM_MANAGED is set
+        inline, and the remote environment and store are already configured."""
         how = ["--reset"] if reset else ["--fresh"] if fresh else []
-        argv = [*self.dasteam, *store_args, "managed", "run", name, "--team", topic, *how]
         if host is None:
-            return argv
+            store_args = ["--home", str(self.config.home)] + (["--url", self.config.url] if self.config.url else [])
+            return [*self.dasteam, *store_args, "managed", "run", name, "--team", topic, *how]
         remote = self.remote_host(topic, host)
+        argv = ["dasteam", "managed", "run", name, "--team", topic, *how]
         command = shlex.join(["env", f"{MANAGED_ENV}={topic}/{name}", *argv])
         if cwd is not None:
             command = f"cd -- {shlex.quote(cwd)} && exec {command}"

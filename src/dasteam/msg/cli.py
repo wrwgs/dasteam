@@ -898,6 +898,7 @@ def run_cli(argv: list[str] | None = None) -> int:
             if not agent:
                 raise UsageError("--as NAME is required for `msg join`")
             topics = list(args.topic or [])
+            hostname = socket.gethostname()
             is_sub = "." in agent
             if args.subagent and not is_sub:
                 raise UsageError("a sub-agent is named <member>.<name>")
@@ -933,7 +934,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 )
             else:
                 # A managed team's root member runs in its session, so its card has a terminal.
-                refusal = join_refusal(store, agent, topics, os.environ)
+                refusal = join_refusal(store, agent, topics, os.environ, hostname=hostname)
                 if refusal:
                     raise UsageError(refusal)
                 sid = args.session or ctx.session_id or f"local-{os.getpid()}"
@@ -948,7 +949,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 agent=agent,
                 topics=topics,
                 cli=ctx.cli,
-                host=socket.gethostname(),
+                host=hostname,
                 role=args.role,
                 thread_id=ctx.thread_id,
                 pid=os.getpid(),

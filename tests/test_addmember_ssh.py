@@ -64,30 +64,36 @@ class TestCommandAndRegistration(SSHMemberCase):
 
     def test_remote_command_exact_and_local_default_unchanged(self) -> None:
         self.config.home = Path("/home/shared state/it's here")
+        self.config.url = "http://127.0.0.1:8765"
         self.mg.dasteam = ["/opt/dasteam with 'quote'/bin/dasteam"]
         local = self.mg.run_argv("alpha", "Hermes", fresh=True)
         self.assertEqual(local, ["/opt/dasteam with 'quote'/bin/dasteam", "--home", "/home/shared state/it's here",
-                                 "managed", "run", "Hermes", "--team", "alpha", "--fresh"])
+                                 "--url", "http://127.0.0.1:8765", "managed", "run", "Hermes", "--team", "alpha",
+                                 "--fresh"])
         self.assertNotIn("ssh", local)
 
         cwd = "/home/work shared/it's \"quoted\""
         remote = self.mg.run_argv("alpha", "Hermes", fresh=True, host="box", cwd=cwd)
-        command = f"cd -- {shlex.quote(cwd)} && exec {shlex.join(['env', 'DASTEAM_MANAGED=alpha/Hermes', *local])}"
+        remote_argv = ["dasteam", "managed", "run", "Hermes", "--team", "alpha", "--fresh"]
+        command = f"cd -- {shlex.quote(cwd)} && exec {shlex.join(['env', 'DASTEAM_MANAGED=alpha/Hermes', *remote_argv])}"
         self.assertEqual(remote, ["ssh", "-t", "-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0",
                                   "-o", "ServerAliveInterval=30", "box", command])
         self.assertEqual(len(remote), 10)
-        self.assertNotIn("DASTEAM_HOME=", command)
-        self.assertNotIn("DASTEAM_URL=", command)
         self.assertEqual(shlex.split(command.split(" && exec ", 1)[0]), ["cd", "--", cwd])
 
-        resumed = self.mg.run_argv("alpha", "Hermes", fresh=False, host="box", cwd=cwd)
-        local_resume = self.mg.run_argv("alpha", "Hermes", fresh=False)
-        expected_resume = f"cd -- {shlex.quote(cwd)} && exec {shlex.join(['env', 'DASTEAM_MANAGED=alpha/Hermes', *local_resume])}"
-        self.assertEqual(resumed[-1], expected_resume)
-        self.assertEqual(shlex.split(resumed[-1].split(" && exec ", 1)[1]),
-                         ["env", "DASTEAM_MANAGED=alpha/Hermes", *local_resume])
-        reset = self.mg.run_argv("alpha", "Hermes", fresh=False, reset=True, host="box", cwd=cwd)
-        self.assertEqual(shlex.split(reset[-1])[-1], "--reset")
+        for fresh, reset, suffix in ((False, False, []), (False, True, ["--reset"])):
+            with self.subTest(fresh=fresh, reset=reset):
+                argv = self.mg.run_argv("alpha", "Hermes", fresh=fresh, reset=reset, host="box", cwd=cwd)
+                remote_argv = ["dasteam", "managed", "run", "Hermes", "--team", "alpha", *suffix]
+                self.assertEqual(shlex.split(argv[-1].split(" && exec ", 1)[1]),
+                                 ["env", "DASTEAM_MANAGED=alpha/Hermes", *remote_argv])
+        for argv in (remote, self.mg.run_argv("alpha", "Hermes", fresh=False, host="box", cwd=cwd),
+                     self.mg.run_argv("alpha", "Hermes", fresh=False, reset=True, host="box", cwd=cwd)):
+            self.assertNotIn(str(self.config.home), argv[-1])
+            self.assertNotIn(self.config.url, argv[-1])
+            self.assertNotIn(self.mg.dasteam[0], argv[-1])
+            self.assertNotIn("--home", argv[-1])
+            self.assertNotIn("--url", argv[-1])
 
     def test_add_registers_and_launches_remote_without_executing_ssh(self) -> None:
         self.mg.tmux.running.return_value = True
@@ -135,18 +141,42 @@ class TestCommandAndRegistration(SSHMemberCase):
 
 
 class TestRemoteJoinRule(SSHMemberCase):
-    def test_only_remote_registration_omits_the_local_socket_requirement(self) -> None:
+    def setUp(self) -> None:
+        super().setUp()
         self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd="/w")
         self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd="/w", host="box")
-        socket = "/tmp/dasteam,123,0"
-        self.assertIsNotNone(join_refusal(self.store, "Local", ["alpha"], {"DASTEAM_MANAGED": "alpha/Local"}))
-        self.assertIsNone(join_refusal(self.store, "Local", ["alpha"],
-                                      {"DASTEAM_MANAGED": "alpha/Local", "TMUX": socket}))
-        self.assertIsNone(join_refusal(self.store, "Remote", ["alpha"], {"DASTEAM_MANAGED": "alpha/Remote"}))
-        self.assertIsNotNone(join_refusal(self.store, "Remote", ["alpha"], {"DASTEAM_MANAGED": "alpha/Other"}))
-        self.assertIsNotNone(join_refusal(self.store, "Nobody", ["alpha"],
-                                         {"DASTEAM_MANAGED": "alpha/Nobody", "TMUX": socket}))
-        self.assertIsNotNone(join_refusal(self.store, "Nobody", ["alpha"], {"DASTEAM_MANAGED": "alpha/Nobody"}))
+        self.socket = "/tmp/dasteam,123,0"
+
+    def refusal(self, name: str, hostname: str, *, managed: str | None = None, tmux: bool = False) -> str | None:
+        env = {"DASTEAM_MANAGED": managed or f"alpha/{name}"}
+        if tmux:
+            env["TMUX"] = self.socket
+        return join_refusal(self.store, name, ["alpha"], env, hostname=hostname)
+
+    def test_local_socket_rule_is_unchanged(self) -> None:
+        self.assertIsNotNone(self.refusal("Local", "box"))
+        self.assertIsNone(self.refusal("Local", "box", tmux=True))
+        self.assertIsNotNone(self.refusal("Local", "box", managed="alpha/Other", tmux=True))
+
+    def test_remote_registration_requires_its_hostname(self) -> None:
+        resolved = mock.Mock(returncode=0, stdout="hostname box.example\n", stderr="")
+        with mock.patch("dasteam.managed.team.subprocess.run", return_value=resolved) as run:
+            self.assertIsNone(self.refusal("Remote", "box"))
+            run.assert_not_called()
+            self.assertIsNone(self.refusal("Remote", "box.example"))
+            self.assertIsNotNone(self.refusal("Remote", "other"))
+            self.assertEqual(run.call_count, 2)
+            run.assert_called_with(["ssh", "-G", "box"], stdin=mock.ANY, stdout=mock.ANY, stderr=mock.ANY,
+                                   text=True, timeout=mock.ANY, check=False)
+        self.assertIsNotNone(self.refusal("Remote", "box", managed="alpha/Other"))
+
+    def test_unmatched_or_unresolvable_remote_host_is_refused(self) -> None:
+        with mock.patch("dasteam.managed.team.subprocess.run",
+                        return_value=mock.Mock(returncode=0, stdout="hostname box.example\n", stderr="")):
+            self.assertIsNotNone(self.refusal("Remote", "other.example"))
+        with mock.patch("dasteam.managed.team.subprocess.run", side_effect=OSError("ssh missing")):
+            self.assertIsNotNone(self.refusal("Remote", "other"))
+        self.assertIsNotNone(self.refusal("Nobody", "box", tmux=True))
 
 
 class TestBridgeAndDashboard(SSHMemberCase):
