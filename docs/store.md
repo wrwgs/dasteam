@@ -59,17 +59,17 @@ Opening the store migrates it forward in place under `PRAGMA user_version`, in o
 
 ### Deploying a change that migrates
 
-Every process that opens the store with the new code migrates it, and `queue`, `msg` and `dasteam` on every host run the one shared checkout: pulling the checkout is the moment of the migration, not the dispatcher's restart. A new schema must never meet an old dispatcher (a step may drop a column the old code still reads). The procedure, in order:
+Every process that opens the store with the new code migrates it, and `queue`, `msg` and `dasteam` on every host run the one shared checkout: moving the checkout is the moment of the migration, not the dispatcher's restart. A new schema must never meet an old dispatcher (a step may drop a column the old code still reads). The procedure, in order:
 
 1. Back up the store and the config while it is quiet: the store with sqlite's online backup from `python3 -I` (`Connection.backup`), then `PRAGMA integrity_check` on the copy, the config copied, both mode 600, in the state directory under a name with the date.
 2. `queue hold --reason ...` (staff only): running jobs finish, nothing new starts. Wait until no shard is running.
-3. Stop the dispatcher (`dasteam_ctrl down dispatcher`), or do the pull and `dasteam_ctrl restart dispatcher` in one command so no `queue` or `msg` call runs between them; then pull.
+3. Stop the dispatcher (`dasteam_ctrl down dispatcher`), or move the checkout and `dasteam_ctrl restart dispatcher` in one command so no `queue` or `msg` call runs between them; then move it: `git fetch` and `git switch --detach <sha>` of the commit to deploy (the live checkout has no branch checked out, see below).
 4. Start the dispatcher (`dasteam_ctrl up dispatcher`), then restart each worker whose code changed (a worker container shares the checkout files and takes the new code at its restart). Check `queue workers` (online, capabilities, checkouts) and the dispatcher log.
 5. `queue resume`.
 
 A change that only adds (a column, an index, a table) keeps old processes working on the migrated file, so step 3's order is then a precaution; a change that drops or renames is only safe in this order.
 
-The shared checkout moves only by the pull of a deploy. A `reference-transaction` hook in the live checkout's `.git/hooks` (not in the repository; install it again after a fresh clone) appends one line to `logs/live-checkout-refs.log` of the state directory for every committed move of `HEAD` or a branch made from inside the live checkout: the time, the ref, the old and new commit, the pid, the user and the command lines of the process and its ancestors. When the checkout is not where the last deploy left it, read that log first. The hook reads `/proc` only, calls no git and no network, and always exits 0:
+The live checkout has no branch checked out: its `HEAD` is detached at the deployed commit and moves only by step 3's `git switch --detach` of a deploy. A branch there was moved twice on 12-19 by a Graphite `gt submit` run from a scratch worktree of the same repository (it resets the checked-out trunk branch with `git reset --keep`), which for minutes put unreleased code under every `queue` and `msg` call and queued jobs without a commit; with no branch checked out there is none to reset. Agents run no `gt` in any worktree of this repository: `git push` and `gh pr create` only. A `reference-transaction` hook in the live checkout's `.git/hooks` (not in the repository; install it again after a fresh clone) appends one line to `logs/live-checkout-refs.log` of the state directory for every committed move of `HEAD` or a branch made from inside the live checkout: the time, the ref, the old and new commit, the pid, the user and the command lines of the process and its ancestors. When the checkout is not where the last deploy left it, read that log first. The hook reads `/proc` only, calls no git and no network, and always exits 0:
 
 ```sh
 #!/bin/sh
