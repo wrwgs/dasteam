@@ -1015,16 +1015,27 @@ function layoutHide(rec, id) {
   const col = rec.cols[at[0]], [card] = col.cards.splice(at[1], 1);
   rec.places[id] = { col: col.id, at: at[1], h: card.h };
 }
-// A card into the arrangement (in place): back at its last place, at its last height, when its
-// column is still there; else a terminal card in the roster's column, directly below the roster card
-// and the terminal cards directly below it (so they stack in the order they opened), and any other
-// card, or a terminal card while the roster is not placed, at the end of the shortest column
-// (`height(column id)` in px; the leftmost of equals); a new column when there is none.
-function layoutShow(rec, id, height) {
+// A card into the arrangement (in place). A card opened from a placed card (`opener`, its id: the
+// file card from its terminal card) goes next to it, at its last height: directly below it, or, when
+// the opener is the top card of its column, at the top of the column to its right (to its left from
+// the rightmost column; directly below it when it is the only column). Any other card goes back to
+// its last place, at its last height, when its column is still there; else a terminal card in the
+// roster's column, directly below the roster card and the terminal cards directly below it (so they
+// stack in the order they opened), and any other card, or a terminal card while the roster is not
+// placed, at the end of the shortest column (`height(column id)` in px; the leftmost of equals); a
+// new column when there is none.
+function layoutShow(rec, id, height, opener) {
   const p = rec.places[id];
   delete rec.places[id];
-  let col = p ? rec.cols.find(c => c.id === p.col) : null;
-  let at = col ? Math.min(p.at, col.cards.length) : null;
+  const by = opener ? layoutFind(rec, opener) : null;
+  let col = null, at = null;
+  if (by) {
+    const [i, j] = by, side = i + 1 < rec.cols.length ? i + 1 : i - 1;
+    [col, at] = j === 0 && side >= 0 ? [rec.cols[side], 0] : [rec.cols[i], j + 1];
+  } else if (p) {
+    col = rec.cols.find(c => c.id === p.col) || null;
+    at = col ? Math.min(p.at, col.cards.length) : null;
+  }
   const team = !col && id.startsWith("term:") ? layoutFind(rec, "team") : null;
   if (team) {
     col = rec.cols[team[0]];
@@ -1035,14 +1046,15 @@ function layoutShow(rec, id, height) {
   col.cards.splice(at == null ? col.cards.length : at, 0, { id, h: p ? p.h : null });
 }
 // The arrangement of the cards shown (`shown`, ids in order): those placed that are not shown leave,
-// keeping their places, and those shown that are not placed come in (layoutShow); a column left
-// empty goes (layoutTidy), before the cards come in, so a card whose column went comes in by the rule.
-function layoutReconcile(rec, shown, height) {
+// keeping their places, and those shown that are not placed come in (layoutShow, next to their
+// opener when `openers` names one: card id to the opener's id); a column left empty goes
+// (layoutTidy), before the cards come in, so a card whose column went comes in by the rule.
+function layoutReconcile(rec, shown, height, openers = {}) {
   rec = layoutCopy(rec);
   const want = new Set(shown);
   for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id)) layoutHide(rec, id);
   layoutTidy(rec, false);
-  for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height);
+  for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height, openers[id]);
   return layoutTidy(rec, false);
 }
 // A move: card `id` to column `col` (an id), at position `at` among that column's other cards. The
@@ -3038,7 +3050,8 @@ function layoutHeight(id) {
 function layoutUpdate() {
   if (!snap) return;
   const rec = layoutRec(), shown = layoutShown(rec);
-  layoutStore(layoutReconcile(rec, shown, layoutHeight));
+  // The file card opens next to the terminal card it was opened from (fileGo).
+  layoutStore(layoutReconcile(rec, shown, layoutHeight, fileView.card ? { file: fileView.card.id } : {}));
   applyLayout(narrowLayout() ? { phone: true, cols: [{ id: -1, width: 0, cards: layoutPhone(shown).map(id => ({ id, h: null })) }] }
     : { phone: false, cols: layoutState.rec.cols.map(c => ({ id: c.id, width: layoutColWidth(c), cards: c.cards })) });
 }
