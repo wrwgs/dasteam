@@ -1501,9 +1501,7 @@ const PRIO = { high: ["▲", "high priority"], medium: ["●", "medium priority"
 // with the running count beside it and done/total under it, who, label.
 function jobWorkerBadge(j) {
   const entries = Object.entries(j.workers || {});
-  if (!entries.length) {
-    return j.placed_on ? el("span", { class: "wtag", title: `placed on ${j.placed_on}`, text: `@${j.placed_on}` }) : null;
-  }
+  if (!entries.length) return null;
   const loc = j.local_running || 0, ln = j.local_name;
   const locTag = ln ? (loc > 1 ? `@${ln}×${loc}` : `@${ln}`) : `loc×${loc}`;
   const text = (entries.length === 1 && loc === 0)
@@ -1748,7 +1746,6 @@ function jobCard(j) {
   const wStr = wEntries.length ? wEntries.map(([w, n]) => `@${w} (${n})`).concat(j.local_running ? [`${j.local_name ? "@" + j.local_name : "local"} (${j.local_running})`] : []).join(", ") : null;
   return [el("div", { class: "chead", text: j.label }),
     kv([["job", j.id], ["by", j.who], ["team", j.team], ["priority", j.prio], ["submitted", when(j.created_at)],
-        ["host", j.placed_on || "not placed yet"],
         ["shards", Object.entries(by).map(([k, n]) => `${n} ${k}`).join(", ")],
         ["workers", wStr],
         ["CPU", cores(j.cpu_cores) + (Object.keys(j.cpu_by_host || {}).length > 1 ? ` (${cpuSplit(j)})` : "")], ["memory", gib(j.mem_gib)]]),
