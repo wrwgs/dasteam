@@ -112,12 +112,23 @@ To deploy, set `DASTEAM_MIRROR_ROOT` in the environment of `queue worker` to a d
 
 ## Lake cache pruning
 
-Lake never prunes its artifact cache (`LAKE_CACHE_DIR`). The monitor prunes the caches `[monitor] lake_caches` names, and a worker each `--cache-dir`, every 10 minutes on a thread of its own, under a cap (`lake_cache_cap_gib` or `--cache-cap`, default 200 GiB):
+Lake itself has no selective eviction. The current `queue.cache_prune` implementation is unchanged
+by the read-only cache planner in [scratch.md](scratch.md#lake-cache-plan-read-only). Its callers
+are per host: the dispatcher host's monitor handles `[monitor] lake_caches`, and each worker handles
+its own `--cache-dir`, both every 10 minutes on their own threads. `dasteam tree gc --cache DIR`
+invokes the same pruner directly. Together these callers cover only the directories configured on
+each host; the monitor does not enumerate or prune a worker's cache.
 
-- One walk of `artifacts/` sums its size. While it is over the cap, entries with link count 1 (no tree uses them: builds restore artifacts by hard link) last used at least an hour ago go, least recently used first, each logged to `<logs>/lake-cache-prune.log` (a worker's: `lake-cache-prune-<name>.log`).
-- Linked entries are never removed. When the rest cannot meet the cap, one `lake_cache_over_cap` alert stays open until a run meets it.
-- `outputs/` mappings stay: one naming a removed artifact costs one rebuild.
-- `dasteam tree gc --cache DIR [--cap GIB]` prunes now.
+The current rule is cap-driven (`lake_cache_cap_gib` or `--cache-cap`, default 200 GiB), so it does
+nothing while the walked artifact size is within the cap. Over it, link-count-1 entries whose newest
+of **atime**, mtime and ctime is at least one hour old are removed, least recently used first.
+Linked entries and `outputs/` mappings stay; inability to meet the cap raises
+`lake_cache_over_cap`, and per-entry results go to `<logs>/lake-cache-prune.log` (a worker's:
+`lake-cache-prune-<name>.log`). This timestamp is called last use by the current implementation,
+but atime is not a reliable use record, and ctime can refresh when the last external hard link is
+removed.
+
+The read-only planner is a census (`msg scratch plan --cache DIR`): it does not invoke `cache_prune`, apply its totals, start a monitor or worker, or alter cache configuration. An apply would need a cross-host build lease; none is planned, see #199.
 
 ## Platform metrics
 
