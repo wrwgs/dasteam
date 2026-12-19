@@ -598,6 +598,9 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
     for key in ("high", "exclusive"):
         if reasons.get(key):
             lines.append(f"  {key}: {reasons[key]}" + (f" ({status})" if status else ""))
+    pin = (job.get("manifest") or {}).get("pin")
+    if pin:  # its shards run only on that host
+        lines.append(f"  pinned to {pin['host']}: {pin['reason']}")
     if reasons.get("allow"):
         lines.append(f"  allowed: {reasons['allow']}")
     for ch in (job.get("manifest") or {}).get("prio_changes") or []:
@@ -632,9 +635,9 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: in
     lines = [_format_job_oneline(job), *_reason_lines(job)]
     for sid, words in (waits or {}).items():
         lines.append(f"  {sid} {words}")
-    for sh in job["shards"]:  # waiting for a host with the capabilities it requires
+    for sh in job["shards"]:  # waiting for a host with the capabilities it requires, or its pinned host
         why = str(sh.get("blocked_why") or "")
-        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:")):
+        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:", "pinned:")):
             lines.append(f"  {sh['shard_id']} {blocked.describe(why)[1]}")
     for sh in job["shards"]:
         st = sh["state"]
@@ -658,6 +661,19 @@ def _defined_capabilities(store: Any, queue_name: str) -> dict[str, str]:
     meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
     probes = meta.get("probes") if isinstance(meta, dict) else None
     return {str(k): str(v) for k, v in probes.items()} if isinstance(probes, dict) else {}
+
+
+def _queue_hosts(store: Any, queue_name: str) -> set[str]:
+    """The names of the queue's hosts a pin may name: the dispatcher's (which it publishes at its
+    start, with its capabilities) and every registered worker's, online or not."""
+    meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
+    local = meta.get("local") if isinstance(meta, dict) else None
+    hosts = {str(local["name"])} if isinstance(local, dict) and local.get("name") else set()
+    for row in store.list_queue_meta(queue_name=queue_name, prefix="worker:"):
+        parts = str(row.get("key") or "").split(":")
+        if len(parts) == 3 and parts[2] == "state":
+            hosts.add(parts[1])
+    return hosts
 
 
 def _capability_words(published: Any, probes: dict[str, str]) -> str:
@@ -784,6 +800,10 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--long", dest="long_reason")
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
     ps.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP + "; for a single command, its shard is exclusive")
+    ps.add_argument("--pin", metavar="HOST",
+                    help="place the job's shards only on this host (the queue's own tests only: ordinary work "
+                         "never names a host); needs --pin-reason")
+    ps.add_argument("--pin-reason", metavar="WHY", help="why the job is pinned (required with --pin)")
     ps.add_argument("--local-only", action="store_true", help=argparse.SUPPRESS)  # accepted, ignored
     ps.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
     ps.add_argument("--wait", action="store_true")
@@ -1179,10 +1199,15 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if raw["shards"][0]["kind"] != "build" and args.after is None:
                     raise UsageError(single_after_missing(raw["label"]))
                 base = Path(args.cwd).expanduser().resolve()
+            if args.pin is not None:  # the flags state the manifest's pin
+                raw["pin"] = args.pin
+            if args.pin_reason is not None:
+                raw["pin_reason"] = args.pin_reason
 
             manifest, warns = validate_manifest(
                 raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
                 capabilities=_defined_capabilities(store, queue_name),
+                hosts=_queue_hosts(store, queue_name) if raw.get("pin") is not None else None,
             )
             if args.verbose:
                 for w in warns:

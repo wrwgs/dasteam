@@ -1,0 +1,180 @@
+"""A job may be pinned to one host (`queue submit --pin HOST --pin-reason WHY`, or `pin` and
+`pin_reason` at the top of a manifest), for the queue's own tests only: its shards are placed only
+on that host, by the filter that places a shard only where its `requires` are
+(`ineligible_reason`), even where another host would finish sooner. The reason is required; a
+host that is neither the dispatcher's nor a registered worker is refused at submit; while the
+pinned host is offline the shards wait with the reason in `queue show`. The pin is kept in the
+job's manifest, shown by `queue show` and in each start event."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import time
+import unittest
+
+from dasteam.queue.cli import run_cli as queue_cli
+from dasteam.queue.manifest import validate_manifest
+from dasteam.queue.worker import worker_state_key
+from dasteam.util import EX_USAGE, UsageError
+from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, _Case
+from test_requires import _CapCase, _SubmitCase
+
+WHY = "dasteam's own placement test"
+
+
+class _PinCase(_Case):
+    def submit_pinned(self, job_id: str, shards: list[dict], host: str) -> None:
+        manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards, "pin": host, "pin_reason": WHY},
+                                        base_dir=self.ws, queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+        self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
+                              label=job_id, manifest=manifest)
+
+    def show(self, job_id: str) -> str:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(queue_cli(["--home", str(self.root / "home"), "show", job_id]), 0)
+        return out.getvalue()
+
+
+class TestPinnedHereWhereTheWorkerIsSooner(_PinCase):
+    """The dispatcher host has 1 core, mac2 8: unpinned, a job of width 2 goes to mac2
+    (`test_job_placement.TestPlacement`)."""
+
+    def test_a_job_pinned_to_the_dispatcher_host_runs_here(self) -> None:
+        here = self.cfg.queue_local_name
+        self.submit_pinned("j", BUILD_JOB, here)
+        job = self.ticks("j")
+        self.assertEqual((job["state"], self.worker.started), ("done", []))
+        for sid in ("B", "T1", "T2"):
+            self.assertEqual(list(self.placed("j", sid)["finish_s"]), [here])  # mac2 is not weighed
+        self.assertEqual({e["pin"] for e in self.events("start") if e["job"] == "j"}, {here})
+
+
+class TestPinnedToTheWorkerWhereHereTies(_PinCase):
+    """Both hosts have 8 cores: unpinned, a job ties and goes home (`test_job_placement.TestTie`)."""
+
+    local_cores = 8.0
+
+    def test_a_job_pinned_to_the_worker_runs_there(self) -> None:
+        self.submit_pinned("j", BUILD_JOB, "mac2")
+        job = self.ticks("j")
+        self.assertEqual((job["state"], sorted(self.worker.started)), ("done", ["B", "T1", "T2"]))
+        self.assertEqual(self.placed("j", "B")["finish_s"], {"mac2": 30.0})
+        self.assertEqual({e["pin"] for e in self.events("start") if e["job"] == "j"}, {"mac2"})
+
+    def test_a_job_pinned_to_an_offline_host_waits_with_the_reason(self) -> None:
+        """mac3 is not online (here: never registered; submit refuses that, the plan sees an
+        offline one alike): the job waits, never fails, and runs nowhere else."""
+        self.submit_pinned("j", NO_BUILD_JOB, "mac3")
+        self.rounds(3)
+        job = self.store.get_job("j")
+        self.assertEqual(job["state"], "queued")
+        self.assertEqual({s["blocked_why"] for s in job["shards"]}, {"pinned:mac3"})
+        self.assertEqual(self.worker.started, [])
+        shown = self.show("j")
+        self.assertIn(f"pinned to mac3: {WHY}", shown)
+        self.assertIn("t1 pinned to mac3: it is not online", shown)
+
+
+class TestPinnedHostMayNotRunIt(_CapCase):
+    """mac2 lacks torch, which t1 requires: pinned to mac2, t1 waits with mac2's reason, although
+    the dispatcher host has torch; t2 runs on mac2."""
+
+    local_has_torch = True
+
+    def test_the_shard_waits_with_the_pinned_hosts_reason(self) -> None:
+        manifest, _ = validate_manifest({"workspace": str(self.ws), "pin": "mac2", "pin_reason": WHY,
+                                         "shards": self.requiring(NO_BUILD_JOB, t1=["torch"])},
+                                        base_dir=self.ws, queue_cfg=self.cfg.queue_config(QUEUE), check_paths=False)
+        self.store.submit_job(job_id="j", queue_name=QUEUE, who="Hector", team="default", prio="medium",
+                              label="j", manifest=manifest)
+        self.until(lambda: self.rows(self.store.get_job("j"))["t2"]["state"] == "done")
+        self.rounds(2)
+        rows = self.rows(self.store.get_job("j"))
+        self.assertEqual((rows["t1"]["state"], rows["t1"]["blocked_why"]), ("ready", "pinned:mac2:needs:torch"))
+        self.assertTrue(self.on_mac2(rows["t2"]))
+        self.assertIn("t1 pinned to mac2, which may not run it: it lacks torch", self.show("j"))
+
+
+class TestSubmit(_SubmitCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.dispatcher_defines({})  # the dispatcher published its host's name
+        self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
+
+    def pinned(self, *pin: str) -> tuple[int, str]:
+        return self.submit("--cwd", str(self.ws), "--no-writes", "--after", "none", *pin, "--", "true")
+
+    def stored(self) -> dict:
+        [job] = self.store.list_jobs(queue_name=QUEUE, active_only=True, limit=10)
+        return job
+
+    def nothing_stored(self) -> None:
+        self.assertEqual(self.store.list_jobs(queue_name=QUEUE, active_only=True, limit=10), [])
+
+    def test_a_pin_without_a_reason_is_refused(self) -> None:
+        rc, err = self.pinned("--pin", "mac2")
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("pin 'mac2' needs a reason", err)
+        self.nothing_stored()
+        rc, err = self.pinned("--pin", "mac2", "--pin-reason", "  ")
+        self.assertEqual(rc, EX_USAGE)
+        self.nothing_stored()
+
+    def test_a_reason_without_a_pin_is_refused(self) -> None:
+        rc, err = self.pinned("--pin-reason", WHY)
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("'pin_reason' without 'pin'", err)
+        self.nothing_stored()
+
+    def test_an_unknown_host_is_refused_naming_the_hosts(self) -> None:
+        rc, err = self.pinned("--pin", "mac9", "--pin-reason", WHY)
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn(f"pin 'mac9': not a host of this queue (hosts: {', '.join(sorted([self.cfg.queue_local_name, 'mac2']))})",
+                      err)
+        self.nothing_stored()
+
+    def test_the_pin_is_recorded_on_the_job_and_shown(self) -> None:
+        self.assertEqual(self.pinned("--pin", "mac2", "--pin-reason", WHY)[0], 0)
+        job = self.stored()
+        self.assertEqual(job["manifest"]["pin"], {"host": "mac2", "reason": WHY})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(queue_cli(["--home", str(self.home), "show", job["id"]]), 0)
+        self.assertIn(f"pinned to mac2: {WHY}", out.getvalue())
+
+    def test_the_dispatcher_host_may_be_named(self) -> None:
+        self.assertEqual(self.pinned("--pin", self.cfg.queue_local_name, "--pin-reason", WHY)[0], 0)
+        self.assertEqual(self.stored()["manifest"]["pin"]["host"], self.cfg.queue_local_name)
+
+    def test_a_manifest_pin_is_the_flags(self) -> None:
+        path = self.root / "m.json"
+        path.write_text(json.dumps({"label": "m", "workspace": str(self.ws), "pin": "mac2", "pin_reason": WHY,
+                                    "shards": [{"id": "t", "cmd": ["true"], "after": []}]}))
+        self.assertEqual(self.submit("--manifest", str(path))[0], 0)
+        self.assertEqual(self.stored()["manifest"]["pin"], {"host": "mac2", "reason": WHY})
+
+    def test_a_manifest_pin_is_checked_like_the_flags(self) -> None:
+        path = self.root / "m.json"
+        for extra, words in (({"pin": "mac2"}, "needs a reason"), ({"pin": "mac9", "pin_reason": WHY}, "not a host")):
+            path.write_text(json.dumps({"label": "m", "workspace": str(self.ws), **extra,
+                                        "shards": [{"id": "t", "cmd": ["true"], "after": []}]}))
+            rc, err = self.submit("--manifest", str(path))
+            self.assertEqual(rc, EX_USAGE)
+            self.assertIn(words, err)
+        self.nothing_stored()
+
+    def test_a_job_without_a_pin_is_stored_as_before(self) -> None:
+        self.assertEqual(self.pinned()[0], 0)
+        self.assertNotIn("pin", self.stored()["manifest"])
+
+    def test_a_pin_must_be_a_host_name(self) -> None:
+        with self.assertRaisesRegex(UsageError, "'pin' must be a host name"):
+            validate_manifest({"workspace": str(self.ws), "pin": ["mac2"], "pin_reason": WHY,
+                               "shards": [{"id": "t", "cmd": "x", "after": []}]}, base_dir=self.ws, check_paths=False)
+
+
+if __name__ == "__main__":
+    unittest.main()

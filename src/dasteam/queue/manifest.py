@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import QueueConfig
-from ..util import SHARD_ID_RE, UsageError
+from ..util import SHARD_ID_RE, UsageError, flatten_one_line
 
 BUILD_MARKERS = (
     "lakefile.toml",
@@ -505,6 +505,32 @@ def unknown_capabilities(sid: str, unknown: list[str], defined: Collection[str])
             f"(defined: {known})")
 
 
+def unknown_pin_host(host: str, known: Collection[str]) -> str:
+    """The refusal of a pin to a host that is neither the dispatcher's nor a registered worker."""
+    names = ", ".join(sorted(known)) if known else "none"
+    return f"pin {host!r}: not a host of this queue (hosts: {names})"
+
+
+def job_pin(raw: dict[str, Any], hosts: Collection[str] | None) -> dict[str, str] | None:
+    """The job's `pin` and `pin_reason` (top level) as stored: `{"host", "reason"}` (the reason on
+    one line), None without a pin. A pin without a reason, a reason without a pin, or (with
+    `hosts`, the queue's hosts by name) a host not among them is refused."""
+    host, reason = raw.get("pin"), raw.get("pin_reason")
+    if host is None and reason is None:
+        return None
+    if not isinstance(host, str) or not host.strip():
+        raise UsageError("manifest 'pin_reason' without 'pin': name the host" if host is None
+                         else "manifest 'pin' must be a host name")
+    host = host.strip()
+    reason = flatten_one_line(reason) if isinstance(reason, str) else ""
+    if not reason:
+        raise UsageError(f"pin {host!r} needs a reason (--pin-reason, or 'pin_reason' in the manifest): "
+                         "a pin is for the queue's own tests; ordinary work never names a host")
+    if hosts is not None and host not in hosts:
+        raise UsageError(unknown_pin_host(host, hosts))
+    return {"host": host, "reason": reason}
+
+
 def no_build_job(shards: list[dict[str, Any]]) -> bool:
     """Whether a job names no build shard: on a remote worker it runs in the shared workspace,
     with no host tree to build."""
@@ -621,6 +647,7 @@ def validate_manifest(
     history_lookup: Any = None,
     label: str | None = None,
     capabilities: Collection[str] | None = None,
+    hosts: Collection[str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Validate & normalize a Job Manifest into canonical JSON.
 
@@ -636,6 +663,10 @@ def validate_manifest(
     them is refused, naming the defined ones. The normalized shard keeps `requires` (sorted,
     each name once) only when it names one, so a shard without it is stored as before.
 
+    A job may state `pin` (a host's name) with `pin_reason` (top level; `job_pin`): its shards are
+    placed only on that host. With `hosts` (the queue's hosts by name) a host not among them is
+    refused; the normalized manifest keeps `pin` (`{"host", "reason"}`) only when it names one.
+
     Returns (normalized_manifest, warnings). Raises UsageError on invalid schema/DAG/rules.
     """
     qcfg = queue_cfg or QueueConfig()
@@ -645,6 +676,7 @@ def validate_manifest(
     if ver not in (1, 2):
         raise UsageError(f"unsupported manifest version {ver!r} (expected 1 or 2)")
 
+    pin = job_pin(raw, hosts)
     persistent_tree = raw.get("persistent_tree", False)
     if not isinstance(persistent_tree, bool):
         raise UsageError("manifest 'persistent_tree' must be a boolean")
@@ -946,4 +978,6 @@ def validate_manifest(
     }
     if persistent_tree:  # runs in a persistent host-tree generation where a worker has one (`generations`)
         normalized["persistent_tree"] = True
+    if pin is not None:  # its shards are placed only on that host (`scheduler.plan`)
+        normalized["pin"] = pin
     return normalized, warnings

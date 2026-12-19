@@ -17,6 +17,7 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
 | Tests of a tree you already built | Still one manifest with the builds the tests need as its first shards, each test `"after"` its build (a no-op or a cache hit when built) |
 | Every shard that is no build | States `"after"`: the build shards of its own job it needs, or `"after": []` when it needs none; `queue submit` refuses a shard without it |
 | A command that needs installed software only some hosts have (PyTorch: `queue train-eval`, `queue train-init`; Node; also tests that skip without it) | Its shard states `"requires": ["torch"]` (single command: `--requires torch`, repeated per name), names the dispatcher's `[capabilities]` defines (`queue workers` lists them and which host has each); the job runs only on a host that has them, and waits (`queue show`: `needs torch: ...`) while none online does. Never a host name |
+| A test of the queue itself (dasteam's own tests only) that must run on one named host | `--pin HOST --pin-reason WHY` (manifest: top-level `pin` and `pin_reason`); the reason is required, the host must be the dispatcher's or a registered worker. Ordinary work never pins |
 | The same check on several trees or commits | One manifest or several jobs, **submitted together**, not one after the other |
 
 ### Manifest (JSON or TOML)
