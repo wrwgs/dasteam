@@ -1009,6 +1009,7 @@ class Dispatcher:
             "reap_grace_s": self.qcfg.reap_grace_s,
             "who": job["who"],
             "env": shard_env,
+            "unset_env": list(cand.spec.get("unset_env") or []),
             "claim_path": str(claim_p),
             "receipt_path": str(receipt_p),
             "log_path": str(log_p),
@@ -1140,7 +1141,8 @@ class Dispatcher:
             "cap_gib": cap_gib,
             "who": job["who"],
             "env": shard_env,
-            "unset_env": self.graph.dispatcher_unset_env() if self.graph else [],
+            # The project's variables the submitter did not have: the worker's own never reach the job.
+            "unset_env": list(cand.spec.get("unset_env") or []),
             "shared_io": shared_io,
             "log_path": str(log_p) if shared_io else None,
             "out_dir": str(out_dir) if (shared_io and out_dir is not None) else None,

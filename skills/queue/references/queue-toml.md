@@ -19,8 +19,8 @@ project = "myproj"
 queue   = "myproj"                  # logical queue name in state.db
 
 [env]
-required         = ["REPO_ROOT"]    # required at compile time; forwarded to every shard
-optional         = ["EXTRA_ROOT"]   # forwarded if set
+required         = ["REPO_ROOT"]    # required at compile time; the submitter's value reaches every shard
+optional         = ["EXTRA_ROOT"]   # the submitter's value if set, else the shard runs without it (never the host's)
 dispatcher_unset = ["REPO_ROOT"]    # stripped from `queue serve` env to protect live checkouts
 
 [services.sccache]                  # started once by `queue serve` outside shard containment
