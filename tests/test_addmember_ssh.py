@@ -42,18 +42,22 @@ class SSHMemberCase(unittest.TestCase):
 
 
 class TestCommandAndRegistration(SSHMemberCase):
-    def test_host_round_trip_null_default_and_additive_migration(self) -> None:
+    def test_host_and_start_token_round_trip_null_default_and_additive_migration(self) -> None:
         local = self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd="/w")
         remote = self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd="/w",
-                                              host="box")
+                                              host="box", start_token="current-start")
         self.assertIsNone(local["host"])
+        self.assertIsNone(local["start_token"])
         self.assertEqual(remote["host"], "box")
-        self.assertEqual([(m["name"], m["host"]) for m in self.store.list_managed_members(topic="alpha")],
-                         [("Local", None), ("Remote", "box")])
+        self.assertEqual(remote["start_token"], "current-start")
+        self.assertEqual([(m["name"], m["host"], m["start_token"])
+                          for m in self.store.list_managed_members(topic="alpha")],
+                         [("Local", None, None), ("Remote", "box", "current-start")])
 
         self.store.close()
         conn = sqlite3.connect(self.config.db_path)
         conn.execute("ALTER TABLE managed_members DROP COLUMN host")
+        conn.execute("ALTER TABLE managed_members DROP COLUMN start_token")
         conn.execute("PRAGMA user_version = 43")
         conn.commit()
         conn.close()
@@ -61,21 +65,23 @@ class TestCommandAndRegistration(SSHMemberCase):
         migrated = self.store.managed_member(topic="alpha", name="Remote")
         self.assertIsNotNone(migrated)
         self.assertIsNone(migrated["host"])
+        self.assertIsNone(migrated["start_token"])
 
     def test_remote_command_exact_and_local_default_unchanged(self) -> None:
         self.config.home = Path("/home/shared state/it's here")
         self.config.url = "http://127.0.0.1:8765"
         self.mg.dasteam = ["/opt/dasteam with 'quote'/bin/dasteam"]
-        local = self.mg.run_argv("alpha", "Hermes", fresh=True)
+        local = self.mg.run_argv("alpha", "Hermes", fresh=True, start_token="local-start")
         self.assertEqual(local, ["/opt/dasteam with 'quote'/bin/dasteam", "--home", "/home/shared state/it's here",
                                  "--url", "http://127.0.0.1:8765", "managed", "run", "Hermes", "--team", "alpha",
                                  "--fresh"])
         self.assertNotIn("ssh", local)
 
         cwd = "/home/work shared/it's \"quoted\""
-        remote = self.mg.run_argv("alpha", "Hermes", fresh=True, host="box", cwd=cwd)
+        remote = self.mg.run_argv("alpha", "Hermes", fresh=True, host="box", cwd=cwd, start_token="current-start")
         remote_argv = ["dasteam", "managed", "run", "Hermes", "--team", "alpha", "--fresh"]
-        command = f"cd -- {shlex.quote(cwd)} && exec {shlex.join(['env', 'DASTEAM_MANAGED=alpha/Hermes', *remote_argv])}"
+        prefix = ["env", "DASTEAM_MANAGED=alpha/Hermes", "DASTEAM_MANAGED_START=current-start"]
+        command = f"cd -- {shlex.quote(cwd)} && exec {shlex.join([*prefix, *remote_argv])}"
         self.assertEqual(remote, ["ssh", "-t", "-o", "BatchMode=yes", "-o", "NumberOfPasswordPrompts=0",
                                   "-o", "ServerAliveInterval=30", "box", command])
         self.assertEqual(len(remote), 10)
@@ -83,12 +89,14 @@ class TestCommandAndRegistration(SSHMemberCase):
 
         for fresh, reset, suffix in ((False, False, []), (False, True, ["--reset"])):
             with self.subTest(fresh=fresh, reset=reset):
-                argv = self.mg.run_argv("alpha", "Hermes", fresh=fresh, reset=reset, host="box", cwd=cwd)
+                argv = self.mg.run_argv("alpha", "Hermes", fresh=fresh, reset=reset, host="box", cwd=cwd,
+                                        start_token="current-start")
                 remote_argv = ["dasteam", "managed", "run", "Hermes", "--team", "alpha", *suffix]
-                self.assertEqual(shlex.split(argv[-1].split(" && exec ", 1)[1]),
-                                 ["env", "DASTEAM_MANAGED=alpha/Hermes", *remote_argv])
-        for argv in (remote, self.mg.run_argv("alpha", "Hermes", fresh=False, host="box", cwd=cwd),
-                     self.mg.run_argv("alpha", "Hermes", fresh=False, reset=True, host="box", cwd=cwd)):
+                self.assertEqual(shlex.split(argv[-1].split(" && exec ", 1)[1]), [*prefix, *remote_argv])
+        for argv in (remote, self.mg.run_argv("alpha", "Hermes", fresh=False, host="box", cwd=cwd,
+                                              start_token="current-start"),
+                     self.mg.run_argv("alpha", "Hermes", fresh=False, reset=True, host="box", cwd=cwd,
+                                      start_token="current-start")):
             self.assertNotIn(str(self.config.home), argv[-1])
             self.assertNotIn(self.config.url, argv[-1])
             self.assertNotIn(self.mg.dasteam[0], argv[-1])
@@ -100,20 +108,60 @@ class TestCommandAndRegistration(SSHMemberCase):
         self.mg.tmux.session_name.return_value = None
         member = self.mg.add("Hermes", cli="claude", role="developer", cwd=self.tmp.name, host="box")
         self.assertEqual(member["host"], "box")
+        self.assertTrue(member["start_token"])
+        self.assertNotEqual(member["start_token"], "current-start")
         self.assertEqual(self.store.managed_member(topic="alpha", name="Hermes")["host"], "box")
         name, cwd, argv = self.mg.tmux.new_session.call_args.args
         self.assertEqual((name, cwd), ("Hermes", self.tmp.name))
-        expected = self.mg.run_argv("alpha", "Hermes", fresh=True, host="box", cwd=self.tmp.name)
+        expected = self.mg.run_argv("alpha", "Hermes", fresh=True, host="box", cwd=self.tmp.name,
+                                    start_token=member["start_token"])
         self.assertEqual(argv, expected)
+        self.assertIsNone(self.mg.tmux.new_session.call_args.kwargs.get("env"))
+
+    def test_local_start_uses_token_pane_environment(self) -> None:
+        self.mg.tmux.running.return_value = True
+        self.mg.tmux.session_name.return_value = None
+        member = self.mg.add("Local", cli="claude", role="developer", cwd=self.tmp.name)
+        self.assertTrue(member["start_token"])
+        self.assertEqual(self.mg.tmux.new_session.call_args.kwargs["env"],
+                         {"DASTEAM_MANAGED_START": member["start_token"]})
+        local = self.mg.tmux.new_session.call_args.args[2]
+        self.assertNotIn(member["start_token"], local)
+
+    def test_start_and_restore_rotate_token_only_when_they_respawn(self) -> None:
+        self.mg.tmux.running.return_value = True
+        self.mg.tmux.session_name.return_value = None
+        member = self.mg.add("Local", cli="claude", role="developer", cwd=self.tmp.name)
+        first = member["start_token"]
+        self.mg.tmux.session_name.return_value = "Local"
+        self.mg.tmux.panes.return_value = {"Local": mock.Mock(dead=False, pid=123)}
+        with self.assertRaisesRegex(UsageError, "Local is running"):
+            self.mg.start("Local")
+        self.assertEqual(self.store.managed_member(topic="alpha", name="Local")["start_token"], first)
+
+        self.mg.tmux.panes.return_value = {"Local": mock.Mock(dead=True)}
+        self.mg.start("Local")
+        second = self.store.managed_member(topic="alpha", name="Local")["start_token"]
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.mg.tmux.respawn.call_args.kwargs["env"], {"DASTEAM_MANAGED_START": second})
+
+        self.mg.tmux.panes.return_value = {"Local": mock.Mock(dead=False)}
+        self.assertEqual(self.mg.restore()["members"], [{"name": "Local", "action": "running"}])
+        self.assertEqual(self.store.managed_member(topic="alpha", name="Local")["start_token"], second)
+        self.mg.tmux.panes.return_value = {"Local": mock.Mock(dead=True)}
+        self.assertEqual(self.mg.restore()["members"], [{"name": "Local", "action": "respawned"}])
+        third = self.store.managed_member(topic="alpha", name="Local")["start_token"]
+        self.assertNotIn(third, (first, second))
+        self.assertEqual(self.mg.tmux.respawn.call_args.kwargs["env"], {"DASTEAM_MANAGED_START": third})
 
     def test_host_grammar_rejected(self) -> None:
         for bad in ("box;id", "box -oProxyCommand=id", "user@box", "-oBatchMode=no", "box/name", ""):
             with self.subTest(bad=bad), self.assertRaises(UsageError):
-                self.mg.run_argv("alpha", "Hermes", fresh=True, host=bad)
+                self.mg.run_argv("alpha", "Hermes", fresh=True, host=bad, start_token="current-start")
 
     def test_host_not_in_the_teams_configured_list_rejected(self) -> None:
         with self.assertRaisesRegex(UsageError, "not a configured SSH host"):
-            self.mg.run_argv("alpha", "Hermes", fresh=True, host="global")
+            self.mg.run_argv("alpha", "Hermes", fresh=True, host="global", start_token="current-start")
         with self.assertRaisesRegex(UsageError, "not a configured SSH host"):
             self.mg.add("Hermes", cli="claude", role="developer", cwd=self.tmp.name, host="global")
         self.assertIsNone(self.store.managed_member(topic="alpha", name="Hermes"))
@@ -143,40 +191,58 @@ class TestCommandAndRegistration(SSHMemberCase):
 class TestRemoteJoinRule(SSHMemberCase):
     def setUp(self) -> None:
         super().setUp()
-        self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd="/w")
-        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd="/w", host="box")
+        self.store.add_managed_member(topic="alpha", name="Local", cli="claude", role="developer", cwd="/w",
+                                      start_token="local-start")
+        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd="/w", host="box",
+                                      start_token="current-start")
         self.socket = "/tmp/dasteam,123,0"
 
-    def refusal(self, name: str, hostname: str, *, managed: str | None = None, tmux: bool = False) -> str | None:
+    def refusal(self, name: str, *, token: str | None = None, managed: str | None = None,
+                tmux: bool = False) -> str | None:
         env = {"DASTEAM_MANAGED": managed or f"alpha/{name}"}
+        if token is not None:
+            env["DASTEAM_MANAGED_START"] = token
         if tmux:
             env["TMUX"] = self.socket
-        return join_refusal(self.store, name, ["alpha"], env, hostname=hostname)
+        return join_refusal(self.store, name, ["alpha"], env)
 
     def test_local_socket_rule_is_unchanged(self) -> None:
-        self.assertIsNotNone(self.refusal("Local", "box"))
-        self.assertIsNone(self.refusal("Local", "box", tmux=True))
-        self.assertIsNotNone(self.refusal("Local", "box", managed="alpha/Other", tmux=True))
+        self.assertIsNotNone(self.refusal("Local", token="local-start"))
+        self.assertIsNone(self.refusal("Local", tmux=True))
+        self.assertIsNone(self.refusal("Local", token="local-start", tmux=True))
+        self.assertIsNotNone(self.refusal("Local", managed="alpha/Other", token="local-start", tmux=True))
 
-    def test_remote_registration_requires_its_hostname(self) -> None:
-        resolved = mock.Mock(returncode=0, stdout="hostname box.example\n", stderr="")
-        with mock.patch("dasteam.managed.team.subprocess.run", return_value=resolved) as run:
-            self.assertIsNone(self.refusal("Remote", "box"))
+    def test_remote_current_start_token_joins(self) -> None:
+        with mock.patch("dasteam.managed.team.subprocess.run") as run:
+            self.assertIsNone(self.refusal("Remote", token="current-start"))
+            self.assertIsNotNone(self.refusal("Remote", managed="alpha/Other", token="current-start"))
+            self.assertIsNotNone(self.refusal("Nobody", token="current-start", tmux=True))
             run.assert_not_called()
-            self.assertIsNone(self.refusal("Remote", "box.example"))
-            self.assertIsNotNone(self.refusal("Remote", "other"))
-            self.assertEqual(run.call_count, 2)
-            run.assert_called_with(["ssh", "-G", "box"], stdin=mock.ANY, stdout=mock.ANY, stderr=mock.ANY,
-                                   text=True, timeout=mock.ANY, check=False)
-        self.assertIsNotNone(self.refusal("Remote", "box", managed="alpha/Other"))
 
-    def test_unmatched_or_unresolvable_remote_host_is_refused(self) -> None:
-        with mock.patch("dasteam.managed.team.subprocess.run",
-                        return_value=mock.Mock(returncode=0, stdout="hostname box.example\n", stderr="")):
-            self.assertIsNotNone(self.refusal("Remote", "other.example"))
-        with mock.patch("dasteam.managed.team.subprocess.run", side_effect=OSError("ssh missing")):
-            self.assertIsNotNone(self.refusal("Remote", "other"))
-        self.assertIsNotNone(self.refusal("Nobody", "box", tmux=True))
+    def test_remote_older_start_token_is_refused(self) -> None:
+        self.assertIsNotNone(self.refusal("Remote", token="older-start"))
+
+    def test_remote_missing_start_token_is_refused(self) -> None:
+        self.assertIsNotNone(self.refusal("Remote"))
+
+    def test_restart_and_reset_invalidate_the_old_start_token(self) -> None:
+        self.mg.tmux.running.return_value = True
+        self.mg.tmux.session_name.return_value = "Remote"
+        self.mg.tmux.panes.return_value = {"Remote": mock.Mock(dead=True)}
+        for control in (self.mg.restart, self.mg.reset):
+            with self.subTest(control=control.__name__), mock.patch.object(self.mg, "stop"), \
+                    mock.patch.object(self.store, "update_managed_member_start_token",
+                                      wraps=self.store.update_managed_member_start_token) as rotate:
+                previous = self.store.managed_member(topic="alpha", name="Remote")["start_token"]
+                control("Remote")
+                rotate.assert_called_once()
+                current = self.store.managed_member(topic="alpha", name="Remote")["start_token"]
+                self.assertTrue(current)
+                self.assertNotEqual(current, previous)
+                self.assertIsNotNone(self.refusal("Remote", token=previous))
+                self.assertIsNone(self.refusal("Remote", token=current))
+                argv = self.mg.tmux.respawn.call_args.args[2]
+                self.assertIn(f"DASTEAM_MANAGED_START={current}", shlex.split(argv[-1]))
 
 
 class TestBridgeAndDashboard(SSHMemberCase):

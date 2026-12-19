@@ -934,7 +934,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 )
             else:
                 # A managed team's root member runs in its session, so its card has a terminal.
-                refusal = join_refusal(store, agent, topics, os.environ, hostname=hostname)
+                refusal = join_refusal(store, agent, topics, os.environ)
                 if refusal:
                     raise UsageError(refusal)
                 sid = args.session or ctx.session_id or f"local-{os.getpid()}"
