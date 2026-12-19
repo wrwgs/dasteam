@@ -1,0 +1,21 @@
+# Dasteam development jobs. The client compiles recipes; the dispatcher runs their manifests.
+version = 1
+project = "dasteam"
+queue   = "default"
+
+[nodes.dasteam-suite]
+after      = []
+kind       = "task"
+cmd        = ["python3", "-W", "error::ResourceWarning", "-W", "error::RuntimeWarning", "-m", "unittest", "discover", "-s", "tests"]
+env        = { PYTHONPATH = "src" }
+outputs    = []
+cores      = 2
+expected_s = 360
+long       = "full unittest suite"
+requires   = ["torch", "node"]
+profile    = "test/dasteam-suite"
+idempotent = true
+
+[recipes.dasteam-suite]
+label = "Dasteam full unittest suite (strict warnings, Node and torch)"
+nodes = ["dasteam-suite"]
