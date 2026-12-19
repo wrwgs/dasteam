@@ -75,7 +75,7 @@ def _metrics(cores: float = 16.0, avail_gib: float = 40.0) -> HostMetrics:
 
 
 def _workspace_files() -> dict[str, str]:
-    return {"src.txt": "v1", ".gitignore": "out/\n", "res/b.txt": "b1", "res/c.txt": "c1", "res/tool.sh": "echo\n"}
+    return {"src.txt": "v1", ".gitignore": "out/\n*.log\n", "res/b.txt": "b1", "res/c.txt": "c1", "res/tool.sh": "echo\n"}
 
 
 def _git_state(ws: Path) -> tuple[bytes, str, str, str]:
@@ -135,6 +135,23 @@ class TestResultFunctions(_Case):
         self.assertEqual(_git_state(self.ws), before)  # index, HEAD, stash, branch untouched
         again = results.apply_result(str(self.ws), self.bare, got["commit"])  # a repeat is a no-op
         self.assertEqual((again["state"], again["files"], again["already"]), ("applied", 0, 6))
+
+    def test_equal_inputs_give_equal_result_commits(self) -> None:
+        self.write(**{"res/new.txt": "n"})
+        first = self.result(["res"], shard="W")
+        time.sleep(1.1)  # a commit date of now would differ
+        again = results.make_result(
+            str(self.tree), url=self.bare, ref=results.result_ref("j1", "W", 2), commit=self.snap.commit,
+            overlays=[], paths=["res"], job="j1", shard="W", max_file_bytes=2**20, max_total_bytes=2**30)
+        self.assertEqual(again["commit"], first["commit"])
+
+    def test_ignored_files_under_a_declared_path_are_listed_not_returned(self) -> None:
+        self.write(**{"res/new.txt": "n", "res/run.log": "ignored", "out/x": "a build output"})
+        got = results.make_result(
+            str(self.tree), url=self.bare, ref=results.result_ref("j1", "W", 1), commit=self.snap.commit,
+            overlays=[], paths=["res"], job="j1", shard="W", max_file_bytes=2**20, max_total_bytes=2**30,
+            outputs=["out"])
+        self.assertEqual((got["files"], got["ignored"], got["n_ignored"]), ([["A", "res/new.txt"]], ["res/run.log"], 1))
 
     def test_a_clash_writes_nothing_and_names_the_file_and_force_overwrites_it(self) -> None:
         self.write(**{"res/new.txt": "n", "res/b.txt": "b2"})
@@ -295,7 +312,7 @@ class _ResultsCase(_Case):
                 {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": ".",
                  "outputs": ["out"], "cores": 4, "mem_gib": 0.5, "expected_s": 30},
                 {"id": "W", "kind": "task", "after": ["B"], "outputs": ["res"], "cores": 1, "mem_gib": 0.5,
-                 "expected_s": 30, "cmd": [sys.executable, "-c", writer]},
+                 "expected_s": 30, "idempotent": True, "cmd": [sys.executable, "-c", writer]},
                 *(extra or []),
             ],
         }
@@ -473,6 +490,70 @@ class TestResultsEndToEnd(_ResultsCase):
         self.disp._sweep_sources(now + results.RESULT_TTL_S + 1.0)
         self.disp._source_sweep_thread.join(30.0)
         self.assertEqual(refs(), [])  # expired
+
+    def test_control_6_a_failing_writer_leaves_the_workspace_untouched_and_its_result_kept(self) -> None:
+        self.start()
+        self.submit("j8", writer=WRITER + "sys.exit(3)\n")
+        job = self.run_job("j8")
+        w = self.row(job, "W")
+        self.assertEqual((job["state"], w["state"], w["attempt_host"]), ("failed", "failed", f"{REMOTE_HOST_PREFIX}mac2"))
+        self.assertEqual(w["result"]["apply"], {"state": "kept", "clashes": [], "reason": "the shard failed"})
+        self.assertNotIn(apply_id("W"), [s["shard_id"] for s in job["shards"]])
+        self.assertFalse((self.ws / "res" / "new.txt").exists())
+        self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b1")
+        self.assertIn("writes of W: kept: the shard failed (queue apply j8 --shard W)", "\n".join(results.summaries(job)))
+        args = argparse.Namespace(job_id="j8", shard=[], force=False, diff=False)
+        out = self._capture(lambda: self.assertEqual(
+            cli._apply_results(self.store, self.cfg.queue_config("default"), args), 0))
+        self.assertIn("W: applied 6 files", out)  # on request it can still be taken
+
+    def test_control_7_a_writer_preempted_once_applies_its_second_attempts_result_without_a_clash(self) -> None:
+        self.start()
+        # The first attempt writes partial files and ends as if the queue's cgroup ran out of memory
+        # (its receipt says so): it is run again, its result is dropped; the second one's applies.
+        partial = ("import os, pathlib, sys\n"
+                   "if os.environ['QUEUE_ATTEMPT'] == '1':\n"
+                   "    pathlib.Path('res/b.txt').write_text('partial')\n"
+                   "    pathlib.Path('res/new.txt').write_text('partial')\n"
+                   "    sys.exit(137)\n")
+        manifest = self.submit("j9", writer=partial + WRITER)
+        self.assertTrue(next(s for s in manifest["shards"] if s["id"] == "W").get("idempotent"))
+        key = "worker:mac2:state"
+        tick = self.tick
+
+        def oom_first_attempt() -> None:
+            tick()
+            st = self.store.get_queue_meta("default", key)
+            for tok, rec in ((st or {}).get("receipts") or {}).items():
+                if tok.startswith("j9-W-1-"):
+                    rec.update(oom_killed=True, unit_oom=False)
+                    self.store.set_queue_meta("default", key, st)
+        with mock.patch.object(self, "tick", oom_first_attempt):
+            job = self.run_job("j9")
+        w = self.row(job, "W")
+        self.assertEqual((job["state"], w["attempts"]), ("done", 2), json.dumps(job["shards"]))
+        self.assertEqual([e["requeued"] for e in self.events("preempt")], [True])
+        self.assertEqual((w["result"]["apply"]["state"], w["result"]["attempt"]), ("applied", 2))
+        self.assertEqual(w["result"]["files"].count(["M", "res/b.txt"]), 1)
+        self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b changed")
+        bare = source.bare_path(self.git_root, job["manifest"]["source"]["project"])
+        refs = lambda: _git(bare, "for-each-ref", "--format=%(refname)", results.RESULT_REFS).split()
+        self.assertEqual(refs(), ["refs/queue/results/j9/W.1", "refs/queue/results/j9/W.2"])
+        self.disp._source_sweep_at = 0.0
+        self.disp._sweep_sources(time.time())
+        self.disp._source_sweep_thread.join(30.0)
+        self.assertEqual(refs(), [])  # the job ended with every result applied: the dropped one goes too
+
+    def test_ignored_files_written_under_a_declared_path_are_named_and_not_returned(self) -> None:
+        self.start()
+        self.submit("j10", writer=WRITER + "pathlib.Path('res/run.log').write_text('ignored')\n")
+        job = self.run_job("j10")
+        w = self.row(job, "W")
+        self.assertEqual((w["result"]["ignored"], w["result"]["n_files"]), (["res/run.log"], 6))
+        self.assertNotIn(["A", "res/run.log"], w["result"]["files"])
+        self.assertFalse((self.ws / "res" / "run.log").exists())
+        self.assertIn("1 not returned (ignored): res/run.log", "\n".join(results.summaries(job)))
+        self.assertIn("ignored files under the declared writes, not returned: res/run.log", self.log(job, "W"))
 
     def test_control_4_an_undeclared_write_is_reported_and_not_applied(self) -> None:
         self.start()

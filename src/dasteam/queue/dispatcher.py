@@ -1671,13 +1671,22 @@ class Dispatcher:
             wb.update(home=True, root=str(src["root"]), url=bare)
         else:
             wb["job_paths"] = sorted({p for ps in (src.get("writes") or {}).values() for p in ps})
+            # The builds' outputs: ignored files under a declared path that are none of them are
+            # reported as not returned (`results.make_result`).
+            builds = {s["id"] for s in job["manifest"].get("shards") or [] if s.get("kind") == "build"}
+            wb["build_paths"] = sorted({p for b, ps in (src.get("writes") or {}).items() if b in builds for p in ps})
         return {"writes_back": wb}
 
     def _take_result(self, job: dict[str, Any], sh: dict[str, Any], spec: dict[str, Any], rec: dict[str, Any],
-                     shard_updates: list[dict[str, Any]], now: float, *, worker: str | None) -> None:
-        """What an ended attempt's receipt says of its writes (`results`): a writer's result (or
-        why it did not come back) and the undeclared writes in its checkout, kept on the shard's
-        row (`result`); an apply row's outcome, kept on its writer's row. Logged as events."""
+                     shard_updates: list[dict[str, Any]], now: float, *, worker: str | None, state: str) -> None:
+        """What the receipt of a shard's final attempt (`state`: done, failed, cancelled) says of
+        its writes (`results`): a writer's result (or why it did not come back) and the undeclared
+        writes in its checkout, kept on the shard's row (`result`); an apply row's outcome, kept on
+        its writer's row. Logged as events. Only a done writer's result from another host is
+        applied (`_apply_rows`): a writer that failed or was cancelled leaves its result kept, for
+        `queue apply`. An attempt that is run again (preempted, its tree unusable) never comes
+        here (its receipt's paths `continue` before): its result is dropped, and its ref goes at
+        the sweep."""
         sid = sh["shard_id"]
         if APPLY_MARK in sid:
             w = str(spec.get("instance_of"))
@@ -1706,6 +1715,8 @@ class Dispatcher:
         if res.get("home") or (res.get("commit") is None and not res.get("error")):
             res["apply"] = {"state": "applied", "files": int(res.get("n_files") or 0), "where": "home"
                             if res.get("home") else "none"}
+        elif res.get("commit") and state != "done":
+            res["apply"] = {"state": "kept", "clashes": [], "reason": f"the shard {state}"}
         res["attempt"] = sh.get("attempts")
         sh["result"] = res
         shard_updates.append({"shard_id": sid, "result": res})
@@ -1722,8 +1733,9 @@ class Dispatcher:
         instances, updates = [], []
         for sh in list(job["shards"]):
             res = sh.get("result")
-            if sh.get("instance_of") or not isinstance(res, dict) or not res.get("commit") or res.get("apply"):
-                continue
+            if (sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit")
+                    or res.get("apply")):
+                continue  # only a done writer's result is applied (`_take_result`)
             aid = apply_id(sh["shard_id"])
             row = rows.get(aid)
             if row is not None:
@@ -2331,7 +2343,7 @@ class Dispatcher:
                         )
                         if "source_ident" in rec and spec.get("kind") == "build":
                             self._run_sources[(job["id"], sid)] = rec.get("source_ident")
-                        self._take_result(job, sh, spec, rec, shard_updates, now, worker=wname)
+                        self._take_result(job, sh, spec, rec, shard_updates, now, worker=wname, state=final_sh_state)
                         self.events.event(
                             "end", now, worker=wname, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                             state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),
@@ -2672,7 +2684,7 @@ class Dispatcher:
                     )
                     if "source_ident" in rec and spec.get("kind") == "build":
                         self._run_sources[(job["id"], sid)] = rec.get("source_ident")
-                    self._take_result(job, sh, spec, rec, shard_updates, now, worker=None)
+                    self._take_result(job, sh, spec, rec, shard_updates, now, worker=None, state=final_sh_state)
                     self.events.event(
                         "end", now, job=job["id"], shard=sid, attempt=att_n, who=job["who"], prio=effective_prio(job),
                         state=final_sh_state, exit=rc, wall_s=round(wall_s, 1), cpu_s=round(cpu_s, 1),

@@ -43,9 +43,11 @@ RESULT_TTL_S = 14 * 86400.0
 RESULT_EXIT = 74
 LIST_MAX = 200
 META = "queue-result: "
+# Fixed names and dates: equal inputs give equal base and result commits.
 _COMMITTER = {
     "GIT_AUTHOR_NAME": "dasteam queue", "GIT_AUTHOR_EMAIL": "queue@dasteam.invalid",
     "GIT_COMMITTER_NAME": "dasteam queue", "GIT_COMMITTER_EMAIL": "queue@dasteam.invalid",
+    "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000",
 }
 _PUSH_TRIES = 3
 
@@ -220,12 +222,15 @@ def _diff(top: str, env: dict[str, str], a: str, b: str) -> list[dict[str, str]]
 
 def make_result(top: str, *, url: str, ref: str, commit: str, overlays: list[dict[str, Any]], paths: list[str],
                 job: str, shard: str, max_file_bytes: int, max_total_bytes: int,
-                alternates: list[str] | None = None) -> dict[str, Any]:
+                alternates: list[str] | None = None, outputs: list[str] | None = None) -> dict[str, Any]:
     """Shard `shard`'s result from the tree at `top` (module docstring), pushed to `url` as `ref`:
     `{commit, base, files: [[status, path]...] (first LIST_MAX), n_files, bytes}`; `commit` None
     when it changed nothing under `paths` (nothing is pushed). `alternates`: object directories
     besides the tree's own that hold `commit` and the overlays (the bare repository, for the
-    submitter's tree). Raises `ResultError`."""
+    submitter's tree). `outputs`, for a tree whose files do not otherwise reach the workspace (a
+    checkout): the job's build outputs; the files under `paths` the tree's ignore rules exclude,
+    other than those, are not in the result and are listed (`ignored`, first LIST_MAX, and
+    `n_ignored`). Raises `ResultError`."""
     try:
         with tempfile.TemporaryDirectory(prefix="queue-result-") as tmp:
             env = _tmp_env(tmp, [_common_objects(top), *(alternates or [])])
@@ -243,6 +248,11 @@ def make_result(top: str, *, url: str, ref: str, commit: str, overlays: list[dic
                 git("-C", top, "--literal-pathspecs", "-c", "core.checkStat=minimal", "-c", "core.trustctime=false",
                     "add", "--all", "--", *present, env=senv)
             new = _index_entries(top, senv, paths)
+            ignored: list[str] = []
+            if outputs is not None and present:
+                out = git("-C", top, "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
+                          "--exclude-standard", "--", *present, env=senv)
+                ignored = [p for p in (os.fsdecode(x) for x in out.split(b"\0") if x) if not _under(p, outputs)]
             if any(m == GITLINK_MODE.decode() for m, _, _ in new):
                 raise ResultError("a declared write holds a submodule (gitlink)")
             renv = {**env, "GIT_INDEX_FILE": os.path.join(tmp, "result.index")}
@@ -250,8 +260,9 @@ def make_result(top: str, *, url: str, ref: str, commit: str, overlays: list[dic
             _replace(top, renv, paths, new)
             tree = git("-C", top, "write-tree", env=renv).decode().strip()
             files = _diff(top, env, base, tree)
+            unreturned = {"ignored": ignored[:LIST_MAX], "n_ignored": len(ignored)} if ignored else {}
             if not files:
-                return {"commit": None, "base": base, "files": [], "n_files": 0, "bytes": 0}
+                return {"commit": None, "base": base, "files": [], "n_files": 0, "bytes": 0, **unreturned}
             sizes = _sizes(top, env, [f["new"] for f in files if f["status"] != "D"])
             total = 0
             for f in files:
@@ -270,7 +281,7 @@ def make_result(top: str, *, url: str, ref: str, commit: str, overlays: list[dic
     except (GitError, OSError) as e:
         raise ResultError(str(e)) from e
     return {"commit": rc, "base": base, "files": [[f["status"], f["path"]] for f in files[:LIST_MAX]],
-            "n_files": len(files), "bytes": total}
+            "n_files": len(files), "bytes": total, **unreturned}
 
 
 def _sizes(top: str, env: dict[str, str], oids: list[str]) -> dict[str, int]:
@@ -505,6 +516,8 @@ def summary(result: dict[str, Any] | None, job: str, shard: str) -> str | None:
     elif state == "applied":
         parts.append(f"applied {n} files" + (f" ({len(ap.get('overwritten') or [])} overwritten)"
                                               if ap.get("overwritten") else ""))
+    elif state == "kept" and ap.get("reason"):
+        parts.append(f"kept: {ap['reason']} (queue apply {job} --shard {shard})")
     elif state == "kept":
         clashes = ap.get("clashes") or []
         parts.append(f"kept: clash in {', '.join(clashes[:5])}{' ...' if len(clashes) > 5 else ''} "
@@ -515,6 +528,10 @@ def summary(result: dict[str, Any] | None, job: str, shard: str) -> str | None:
         parts.append(f"{n} files to apply")
     if und:
         parts.append(f"undeclared writes not applied: {more}")
+    ign = result.get("ignored") or []
+    if ign:
+        n = int(result.get("n_ignored") or len(ign))
+        parts.append(f"{n} not returned (ignored): {', '.join(ign[:5])}{' ...' if n > 5 else ''}")
     return f"writes of {shard}: " + "; ".join(parts)
 
 

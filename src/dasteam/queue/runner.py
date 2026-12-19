@@ -366,7 +366,11 @@ def _writes_back(spec: dict[str, Any], receipt: dict[str, Any], prep: dict[str, 
                     top, url=url, ref=str(wb["ref"]), commit=str(wb["commit"]),
                     overlays=list(wb.get("overlays") or []), paths=paths, job=str(spec.get("job_id")),
                     shard=str(spec.get("shard_id")), max_file_bytes=int(wb["max_file_bytes"]),
-                    max_total_bytes=int(wb["max_total_bytes"]), alternates=alternates)
+                    max_total_bytes=int(wb["max_total_bytes"]), alternates=alternates,
+                    outputs=[str(p) for p in wb.get("build_paths") or []] if in_checkout else None)
+                if receipt["result"].get("ignored"):
+                    note.append(f"dasteam results: {receipt['result']['n_ignored']} ignored files under the "
+                                "declared writes, not returned: " + ", ".join(receipt["result"]["ignored"][:20]))
                 if not in_checkout:
                     receipt["result"]["home"] = True
             if pool is not None and cid is not None:
