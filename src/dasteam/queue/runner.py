@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,16 @@ SHARD_ENV = (
     "QUEUE_ID", "QUEUE_SHARD", "QUEUE_ATTEMPT", "QUEUE_JOBS", "QUEUE_TOKEN", "QUEUE_OUT", "QUEUE_WORKER",
     "QUEUE_WHO", "VQ_ID", "VQ_SHARD", "VQ_JOBS", "VQ_OUT",
 )
+
+
+def inherited_env(host_env: Mapping[str, str], spec: dict[str, Any]) -> dict[str, str]:
+    """What a shard's command keeps of the environment of the host that runs it (a dispatcher or a
+    worker, the same rule on both): not the agent session that started it, not the queue's
+    per-shard variables (`SHARD_ENV`), and none of the project's variables its submitter did not
+    have (the spec's `unset_env`, from `QueueGraph.carry_project_env`): a host's own value of one of
+    those never reaches the job. The spec's `env` is applied on top of this."""
+    unset = {str(k) for k in spec.get("unset_env") or []}
+    return {k: v for k, v in without_agent_identity(host_env).items() if k not in SHARD_ENV and k not in unset}
 
 
 class RunSeries:
@@ -240,7 +251,7 @@ def run_gate(argv: list[str]) -> int:
     # The job is not the agent session that started the dispatcher: what it submits is credited to
     # the job's submitter (a token from before the spec carried one has none to set). The shard's
     # own queue variables come from its spec only (`SHARD_ENV`).
-    env = {k: v for k, v in without_agent_identity(os.environ).items() if k not in SHARD_ENV}
+    env = inherited_env(os.environ, spec)
     if spec.get("who"):
         env["QUEUE_WHO"] = str(spec["who"])
     for k, v in (spec.get("env") or {}).items():
