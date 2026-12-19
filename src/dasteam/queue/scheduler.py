@@ -22,8 +22,9 @@ Core invariants:
   tick, in stage 3's order) over the host's cores, ready the time until the build outputs it needs
   are there, and memory the first predicted end at which admission accepts its memory there; an
   exact tie goes to the host with more free cores. It is placed again each tick until
-  it starts. `home_reasons` keeps a shard on the local host: a build outside the workspace, a
-  task whose declared writes do not come back as a result, and the shards after those. On a
+  it starts. `home_reasons` keeps a shard on the local host: one whose working directory or a
+  write lies outside the job's repositories, a task whose declared writes do not come back as a
+  result, and the shards after those. On a
   remote worker every shard runs in a checkout of its job's commit; a job without one runs only
   on the local host.
 - Build outputs per host (a job's `build_hosts` rows, `build_outputs`): a shard placed
@@ -53,7 +54,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config import QueueConfig
-from .archive import FETCH_FIRST_S, PACK_FIRST_S, build_key
+from .archive import FETCH_FIRST_S, PACK_FIRST_S, build_key, rooted
 from .capabilities import needs_reason
 from .checkout import charge_key
 from .manifest import paths_inside, write_sets_overlap
@@ -1098,37 +1099,50 @@ def fetch_source(via: str | None) -> str | None:
     return via[len("fetch:"):] if via and via.startswith("fetch:") else None
 
 
-def archive_key(specs: dict[str, dict[str, Any]], build: str, workspace: str, source: str) -> str:
+def job_roots(manifest: dict[str, Any]) -> dict[str, str]:
+    """The trees a job's archives name their outputs by (`archive.rooted`): its own repository's
+    (`self`: its commit's checkout root, else its workspace) and each second repository's
+    (`repos/<name>`)."""
+    src = manifest.get("source")
+    src = src if isinstance(src, dict) else {}
+    roots = {"self": str(src.get("root") or manifest.get("workspace") or "")}
+    for name, r in sorted((src.get("repositories") or {}).items()):
+        roots[f"repos/{name}"] = str(r.get("root"))
+    return roots
+
+
+def archive_key(specs: dict[str, dict[str, Any]], build: str, roots: dict[str, str], source: str) -> str:
     """The archive key of build `build` made from sources of identity `source` (`archive.build_key`)."""
     sp = specs[build]
-    return build_key(source, sp.get("cmd"), str(sp.get("cwd") or workspace), sp.get("writes") or [],
-                     {str(k): str(v) for k, v in (sp.get("env") or {}).items()}, workspace)
+    return build_key(source, sp.get("cmd"), str(sp.get("cwd") or roots["self"]), sp.get("writes") or [],
+                     {str(k): str(v) for k, v in (sp.get("env") or {}).items()}, roots)
 
 
-def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, workspace: str,
+def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, roots: dict[str, str],
                   **more: Any) -> dict[str, Any]:
     """The spec of a pack or fetch row of build `base` (`archive`): one core, its own command key
-    (its history is its own, not the build's), the build's outputs as its writes."""
-    cmd = ["dasteam-archive", action, "--key", key, "--root", workspace]
+    (its history is its own, not the build's), the build's outputs as its writes, each named by
+    its repository (`archive.rooted`; an output in none keeps its path, and the pack refuses it)."""
+    cmd = ["dasteam-archive", action, "--key", key, *(a for label, t in roots.items() for a in ("--root", f"{label}={t}"))]
     if action == "pack":
         cmd += ["--built-from", str(more.pop("built_from")), "--",
-                *sorted(os.path.relpath(os.path.normpath(w), os.path.normpath(workspace)) for w in base.get("writes") or [])]
+                *sorted(rooted(w, roots) or os.path.normpath(w) for w in base.get("writes") or [])]
     return {**base, "id": sid, "instance_of": base["id"], "archive": action, "cmd": cmd, "cores": 1,
             "expected_s": PACK_FIRST_S if action == "pack" else FETCH_FIRST_S, "timeout_s": None, "long": None,
             "key_exact": f"queue-archive:{action}", "key_family": f"queue-archive:{action}",
             "profile": f"queue-archive/{action}", "workload": None, **more}
 
 
-def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, src_host: str, workspace: str,
+def archive_row_spec(specs: dict[str, dict[str, Any]], build: str, host: str, src_host: str, roots: dict[str, str],
                      source: str) -> dict[str, Any]:
     """The row that packs build `build`'s outputs made from sources of identity `source` on
     `src_host` (`host` is `src_host`: `B#pack@S`), or that fetches them from there to `host`
     (`B@H`, after that pack)."""
-    key = archive_key(specs, build, workspace, source)
+    key = archive_key(specs, build, roots, source)
     if host == src_host:
-        return _archive_spec(specs[build], pack_id(build, host), "pack", key, workspace,
+        return _archive_spec(specs[build], pack_id(build, host), "pack", key, roots,
                              kind="task", after=[], built_from=source)
-    return _archive_spec(specs[build], instance_id(build, host), "unpack", key, workspace,
+    return _archive_spec(specs[build], instance_id(build, host), "unpack", key, roots,
                          after=[pack_id(build, src_host)])
 
 
@@ -1157,6 +1171,7 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
     specs = {s["id"]: s for s in job["manifest"]["shards"]}
     ws = str(job["manifest"].get("workspace") or "")
     rows = {(r["build_id"], r["host"]): r for r in job.get("build_hosts") or []}
+    roots = job_roots(job["manifest"])
     for sh in job["shards"]:
         base = sh.get("instance_of")
         if base and base in specs and APPLY_MARK in sh["shard_id"]:
@@ -1168,11 +1183,11 @@ def shard_specs(job: dict[str, Any]) -> dict[str, dict[str, Any]]:
         src = sh.get("archive_source")
         if PACK_MARK in sid:  # it packs the outputs the build made on its host
             if src:
-                specs[sid] = archive_row_spec(specs, base, host, host, ws, src)
+                specs[sid] = archive_row_spec(specs, base, host, host, roots, src)
             continue
         src_host = fetch_source((rows.get((base, host)) or {}).get("via"))
         if src_host and src:  # it fetches them from the archive `src_host` packs
-            specs[sid] = archive_row_spec(specs, base, host, src_host, ws, src)
+            specs[sid] = archive_row_spec(specs, base, host, src_host, roots, src)
         else:
             specs[sid] = {**specs[base], "id": sid, "instance_of": base}
     return specs
@@ -1189,30 +1204,45 @@ def planning_spec(spec: dict[str, Any], workspace: str) -> dict[str, Any]:
     return {**spec, "workspace": workspace}
 
 
+def outside_repositories(manifest: dict[str, Any]) -> dict[str, str]:
+    """The shards whose working directory or a declared write lies in none of the job's
+    repositories (`job_roots`, and the workspace as given), by id, each with the first such path
+    named: a host's checkouts cannot hold it, so the shard runs where that path is."""
+    roots = [*job_roots(manifest).values(), str(manifest.get("workspace") or "")]
+    roots = [r for r in roots if r]
+    got: dict[str, str] = {}
+    for s in manifest.get("shards") or []:
+        for what, path in [("its working directory", str(s.get("cwd") or manifest.get("workspace") or "")),
+                           *(("a write", str(w)) for w in s.get("writes") or [])]:
+            if not any(paths_inside(path, r) for r in roots):
+                got[s["id"]] = f"{what} {path}"
+                break
+    return got
+
+
 def home_reasons(job: dict[str, Any]) -> dict[str, str]:
-    """The shards of a job that run only on the dispatcher host, by id, each with the reason: a
-    build that runs or writes outside the workspace (`build-outside`: a host's copy of the
-    workspace cannot hold its outputs, a Cargo target elsewhere, an artifact cache); a shard that
-    is no build and declares writes: in a job with a commit only one whose
-    writes cannot come back as a result (`writes-outside`: a write outside the repository;
-    `writes-ignored`: one the checkout's ignore rules exclude), else every one (`writes`: it runs
-    where its writes land, the submitter's workspace, not a host's copy of it); and every shard
-    after one of those, directly or through others (its inputs are where that one ran). A writer
-    whose writes come back (`result_writers`) runs on any host with checkouts. An exclusive shard is not
+    """The shards of a job that run only on the dispatcher host, by id, each with the reason:
+    every shard of a job without a commit (`no-commit`: no host has a checkout of it, so its work
+    is bound to the dispatcher's host); a shard whose working directory or a declared write lies outside all of the job's repositories
+    (`outside`, `outside_repositories`: a cache or a Cargo target elsewhere, which a
+    per-machine variable replaces, `[machine] env`); a shard that is no build and declares
+    writes whose writes cannot come back as a result (`writes-outside`: a write in a second
+    repository; `writes-ignored`: one the checkout's ignore rules exclude; `writes`: every one
+    of a job submitted before results); and every shard after one of those, directly or through
+    others (its inputs are where that one ran). A writer whose writes come back
+    (`result_writers`) runs on any host with checkouts, and so does every other build: its
+    outputs stay in the host's checkouts of the job's repositories. An exclusive shard is not
     among them: only hosts that allow exclusive shards take it (`ineligible_reason`)."""
     manifest = job["manifest"]
     shards = manifest.get("shards") or []
-    ws = str(manifest.get("workspace") or "")
     src = manifest.get("source")
-    by_result = isinstance(src, dict) and isinstance(src.get("writes"), dict)
+    if not isinstance(src, dict):
+        return {s["id"]: "no-commit" for s in shards}
+    by_result = isinstance(src.get("writes"), dict)
     writes_home = (src.get("writes_home") or {}) if by_result else {}
-    why: dict[str, str] = {}
+    why: dict[str, str] = {sid: "outside" for sid in outside_repositories(manifest)}
     for s in shards:
-        if s.get("kind") == "build":
-            if not (paths_inside(str(s.get("cwd") or ws), ws)
-                    and all(paths_inside(w, ws) for w in s.get("writes") or [])):
-                why[s["id"]] = "build-outside"
-        elif s.get("writes"):
+        if s["id"] not in why and s.get("kind") != "build" and s.get("writes"):
             if not by_result:
                 why[s["id"]] = "writes"
             elif s["id"] in writes_home or s["id"] not in src["writes"]:
@@ -2780,8 +2810,7 @@ def plan(
                         if r["build_id"] == b and r["host"] == src), None)
             if row is None or not row.get("source"):
                 return None
-            spec = archive_row_spec(specs, b, host, src, str(jobs_by_id[job_id]["manifest"].get("workspace") or ""),
-                                    str(row["source"]))
+            spec = archive_row_spec(specs, b, host, src, job_roots(jobs_by_id[job_id]["manifest"]), str(row["source"]))
         return _shard_cand(job_id, sid, spec).est_on(host).expected_s
 
     def _fetch_s(job_id: str, b: str, host: str) -> tuple[str, float, float] | None:

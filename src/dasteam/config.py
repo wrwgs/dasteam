@@ -227,9 +227,14 @@ class MachineConfig:
     (`queue/source.py`) as this machine reaches it, the directory of the projects' bare
     repositories: an `ssh://` (or any git) URL, or the directory itself where this machine sees it
     (the fast path). Submit pushes a job's commit there and a worker fetches it from there; None:
-    this machine's jobs carry no commit and its worker runs none in checkouts."""
+    this machine's jobs carry no commit and its worker runs none in checkouts.
+
+    `env`: variables every shard this machine runs gets, over the shard's own (on the
+    dispatcher's host and on a worker alike): a per-machine directory such as a tool cache,
+    which a job reaches through the variable and never declares as a write."""
 
     remote: str | None = None
+    env: dict[str, str] = field(default_factory=dict)
 
 
 def _machine_cfg(raw: Any) -> MachineConfig:
@@ -240,7 +245,11 @@ def _machine_cfg(raw: Any) -> MachineConfig:
     remote = raw.get("remote")
     if remote is not None and not isinstance(remote, str):
         raise ValueError(f"machine.remote must be a git URL or a directory, not {remote!r}")
-    return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None)
+    env = raw.get("env") or {}
+    if not isinstance(env, dict) or not all(isinstance(k, str) and k and isinstance(v, str) for k, v in env.items()):
+        raise ValueError(f"machine.env must be a table of variable names and strings, not {env!r}")
+    return MachineConfig(remote=os.path.expanduser((remote or "").strip().rstrip("/")) or None,
+                         env={k: os.path.expanduser(v) for k, v in env.items()})
 
 
 @dataclass
