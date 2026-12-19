@@ -289,10 +289,11 @@ On a remote worker every shard runs in a checkout of its job's commit ([machines
 
 What stays bound:
 
+- **A job without a commit**: every shard of it runs on the dispatcher's host (`no-commit`), as no worker has a checkout of it.
 - **Outside the job's repositories**: a shard whose `cwd` or a declared write lies outside them (`outside`, [above](#jobs-shards-and-manifests), "Nothing but its repositories") runs on the dispatcher's host, and so does every shard after it.
 - **Writing tasks stay home** unless their writes come back: a writer runs in a checkout on any worker and its writes come back as a result ([below](#writes-and-results-back)); one whose writes cannot come back runs where they land, the submitter's workspace on the dispatcher's host: a write outside its own repository, in a second one (`writes-outside`), one the checkout's ignore rules exclude (`writes-ignored`, checked at submit with `git check-ignore`), or any write of a job submitted before results (`writes`); so does every shard after it (its inputs are there).
 - **Exclusive shards** run only on the dispatcher's host, which drains for one waiting there, except for the builds it waits for ([below](#build-outputs-per-host)); **capabilities** bind a shard to the hosts that have every name it `requires`; a **pin** binds every shard of its job to the pinned host.
-- The work of those shards that waits for its `after` (`pending`) counts as ahead on the dispatcher's host for the shards of other jobs, as it will run nowhere else.
+- The work of the shards the first three rules keep there (`home_reasons`) that waits for its `after` (`pending`) counts as ahead on the dispatcher's host for the shards of other jobs, as it will run nowhere else.
 - **A checkout that could not be used**: when a shard cannot use its job's checkout on a worker (exit 69: it cannot be fetched or prepared, or the checkout is gone under outputs recorded there), the job runs no more shards on that worker (`jobs.tree_unusable`), its build outputs there are dropped, and the shard is placed again on the hosts left; it fails when no host is left.
 
 ### Build outputs per host
