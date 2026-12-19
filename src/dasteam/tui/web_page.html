@@ -18,6 +18,7 @@
 :root { color-scheme: light dark; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --terminal-night: 0%; --terminal-day: 0%;
   --terminal-night-tint: #0e0803; --terminal-day-tint: #fff3e0;
+  --header-gap: 8px;
 }
 :is(:root, .palette-scope) {
   --term: light-dark(color-mix(in srgb, var(--bg) calc(100% - var(--terminal-day)), var(--terminal-day-tint)),
@@ -158,7 +159,7 @@ a:hover { text-decoration: underline; }
 
 header { position: sticky; top: 0; z-index: 2; background: var(--bg); border-bottom: 1px solid var(--line);
   padding: calc(10px + env(safe-area-inset-top, 0px)) max(16px, env(safe-area-inset-right, 0px)) 10px max(16px, env(safe-area-inset-left, 0px));
-  display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
+  display: flex; flex-wrap: wrap; gap: 10px var(--header-gap); align-items: center; }
 header h1 { font-size: 15px; margin: 0; font-weight: 650; letter-spacing: .2px; }
 .live { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
@@ -374,7 +375,7 @@ table.jobs tr.joblabel td.jstate { font-size: 16px; line-height: 1.1; color: var
 #card .mlrow .num { color: var(--faint); }
 #card .mmem { margin-top: 6px; } #card .mmem .bar { margin: 2px 0 4px; }
 /* Mail to the team ([web] as): a button in the header opens the panel. */
-.hactions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.hactions { display: inline-flex; align-items: center; gap: var(--header-gap); }
 .mailbtn { border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 6px;
   padding: 4px 10px; font: inherit; font-size: 12.5px; cursor: pointer; display: inline-flex; gap: 6px; align-items: center; }
 .mailbtn:hover, .mailbtn.on { border-color: var(--accent); }
@@ -550,11 +551,11 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 
   /* Header: brand + Filter/Mail buttons, then CPU + Queue popup button, then Memory + Swap. */
   header { position: static; padding: calc(10px + env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 12px max(12px, env(safe-area-inset-left, 0px));
-    gap: 10px 12px; align-items: center; }
+    gap: 10px var(--header-gap); align-items: center; }
   header h1 { order: 1; font-size: 19px; }
   .live { order: 2; font-size: 13px; gap: 5px; }
   .dot { width: 9px; height: 9px; }
-  .hactions { order: 3; gap: 8px; }
+  .hactions { order: 3; gap: var(--header-gap); }
   .filterbtn { display: inline-flex; align-items: center; gap: 6px; min-height: 40px; padding: 6px 12px;
     border: 1px solid var(--line); background: var(--panel); color: var(--text); border-radius: 8px;
     font: inherit; font-size: 15px; font-weight: 550; cursor: pointer; }
@@ -612,12 +613,12 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 
   /* Filter popup (reuses `.filters` cleanly on mobile). */
   .filters { display: none; }
-  body[data-popup="filter"] .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 8px;
+  body[data-popup="filter"] .filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px var(--header-gap);
     position: fixed; z-index: 4; left: 10px; right: 10px; top: calc(12px + env(safe-area-inset-top, 0px));
     max-height: calc(100dvh - 24px - env(safe-area-inset-top, 0px)); overflow-y: auto;
     background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 14px;
     box-shadow: 0 12px 36px rgb(0 0 0 / .28); }
-  .fhead { display: flex; flex: 1 1 100%; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
+  .fhead { display: flex; flex: 1 1 100%; align-items: center; gap: var(--header-gap); padding-bottom: 10px; border-bottom: 1px solid var(--line); }
   .fhead .ftitle { font-size: 15px; font-weight: 650; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
   .fhead .sheet-close { margin-left: 4px; }
   .sheet-close { display: inline-flex; align-items: center; justify-content: center; margin-left: auto;
@@ -625,7 +626,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     font-size: 24px; line-height: 1; cursor: pointer; padding: 0 6px; border-radius: 8px; }
   .chip { min-height: 38px; padding: 6px 14px; border-radius: 19px; font-size: 15px; }
   .filters #teamselect { max-width: 100%; }
-  .filters #clock { font-size: 13.5px; margin-right: auto; }
+  .filters #clock { font-size: 13.5px; }
   button.theme, select.theme { min-height: 38px; padding: 6px 14px; font-size: 14.5px; border-radius: 8px; }
 
   /* Quick-tap bar for Alerts / PRs / Tasks / Messages popups. */
