@@ -36,7 +36,8 @@ from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
-from ..util import Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, owner_name, validate_agent
+from ..util import (Conflict, NotFound, StoreBusy, UnknownMethod, UsageError, fmt_ts, owner_name, serve_until_signalled,
+                    validate_agent)
 from .snapshot import MachineSeries, collect, parse_pr_links
 
 PING_S = 15.0
@@ -908,9 +909,7 @@ def serve_dashboard(
     dash.start()
     print(f"dasteam top: {terminal_link(page_url(host, server.server_address[1]), sys.stdout)}", flush=True)
     try:
-        server.serve_forever(poll_interval=0.5)
-    except KeyboardInterrupt:
-        pass
+        serve_until_signalled(server)
     finally:
         dash.close()
         server.server_close()
