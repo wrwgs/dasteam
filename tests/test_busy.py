@@ -18,7 +18,7 @@ from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.dispatcher import BUSY_STALE_S, Dispatcher
 from dasteam.queue.scheduler import Accounts, History, busy_after, plan, waiting_core_s
 from dasteam.store.db import LocalStore
-from dasteam.util import EX_BUSY, now_ts
+from dasteam.util import EX_BUSY, EX_TEMPFAIL, WAIT_SLICE_S, now_ts
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -116,6 +116,23 @@ class _BusyCase(unittest.TestCase):
         return self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.ws), "--cores", "16",
                       "--expected", "900", "--long", "a test", *extra, "--", "true")
 
+    def submit_detected(self, *extra: str) -> tuple[int, str, str]:
+        """The same job without an explicit submitter: identity comes from the CLI session."""
+        return self.q("submit", "--no-writes", "--after", "none", "--cwd", str(self.ws), "--cores", "16",
+                      "--expected", "900", "--long", "a test", *extra, "--", "true")
+
+    def join_subagent(self, name: str = "Hector.step") -> None:
+        self.store.join_session(session_id="h-sub", agent=name, topics=[], status="testing")
+
+    def detect_as_root_or_subagent(self) -> None:
+        """A real captured pair: root and child shells share both values and all variable names."""
+        os.environ.update({
+            "CLAUDE_CODE_SESSION_ID": "h",
+            "CLAUDE_CODE_CHILD_SESSION": "1",
+            "DASTEAM_AS": "Hector",
+        })
+        os.environ.pop("QUEUE_WHO", None)
+
     def set_busy(self, active: bool = True, age_s: float = 0.0) -> None:
         self.store.set_queue_meta("default", "last_tick", {"t": now_ts() - age_s, "busy": {
             "active": active, "waiting_core_h": 9.0, "busy_core_h": 8.0, "room_core_h": 4.0}})
@@ -128,6 +145,106 @@ class _BusyCase(unittest.TestCase):
 
 
 class TestAdmission(_BusyCase):
+    def test_explicit_subagent_identity_owns_results_and_room_mail(self) -> None:
+        self.join_subagent()
+        self.detect_as_root_or_subagent()
+        rc, out, _ = self.submit_detected("--who", "Hector.step")
+        self.assertEqual(rc, 0)
+        job = self.store.get_job(out.split()[0])
+        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector.step", "Hector.step", "t"))
+
+        self.set_busy()
+        rc, _, _ = self.submit_detected("--who", "Hector.step", "--label", "subagent suite")
+        self.assertEqual(rc, EX_BUSY)
+        self.assertEqual([(w["who"], w["topic"]) for w in self.store.room_waiters(queue_name="default")],
+                         [("Hector.step", "t")])
+        Dispatcher(self.store, self.cfg, queue_name="default")._mail_room(0.0)
+        room = self.mail("queue_room")
+        self.assertEqual(len(room), 1)
+        self.assertEqual(room[0]["to"], ["Hector.step"])
+        self.assertIn("subagent suite", room[0]["body"])
+
+    def test_root_with_its_own_child_is_refused_without_an_explicit_identity(self) -> None:
+        self.join_subagent()
+        self.detect_as_root_or_subagent()
+        rc, _, err = self.submit_detected()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Hector.step", err)
+        self.assertIn("--who", err)
+        self.assertEqual(self.active_jobs(), [])
+
+        self.store.join_session(session_id="h-sub-2", agent="Hector.other", topics=[], status="testing")
+        rc, _, err = self.submit_detected()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Hector.other", err)
+        self.assertEqual(self.active_jobs(), [])
+
+    def test_explicit_overrides_win_and_approval_decision_follows_the_submitter(self) -> None:
+        self.join_subagent()
+        self.detect_as_root_or_subagent()
+        os.environ["QUEUE_WHO"] = "Paris"
+        rc, out, _ = self.submit_detected()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.get_job(out.split()[0])["who"], "Paris")
+
+        rc, out, _ = self.submit_detected("--who", "Priam")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.store.get_job(out.split()[0])["who"], "Priam")
+
+        rc, out, _ = self.submit_detected("--who", "Hector.step", "--prio", "high", "--reason", "release blocker")
+        self.assertEqual(rc, 0)
+        jid = out.split()[0]
+        job = self.store.get_job(jid)
+        self.assertEqual((job["who"], job["notify_to"]), ("Hector.step", "Hector.step"))
+        self.assertIn("Hector.step asks for high priority", self.mail("approval")[-1]["body"])
+        self.assertEqual(self.q("approve", jid, "--who", "Priam")[0], 0)
+        self.assertEqual(self.mail("approval")[-1]["to"], ["Hector.step"])
+
+    def test_no_children_keeps_root_resolution_unchanged(self) -> None:
+        self.detect_as_root_or_subagent()
+        os.environ["DASTEAM_AS"] = "Priam"  # ambient inheritance is not an explicit queue override
+        rc, out, _ = self.submit_detected()
+        self.assertEqual(rc, 0)
+        job = self.store.get_job(out.split()[0])
+        self.assertEqual((job["who"], job["notify_to"], job["notify_topic"]), ("Hector", "Hector", "t"))
+
+    def test_read_only_commands_need_no_identity_and_acting_ones_refuse(self) -> None:
+        self.join_subagent()
+        self.detect_as_root_or_subagent()
+        rc, out, _ = self.submit_detected("--who", "Hector.step")
+        self.assertEqual(rc, 0)
+        jid = out.split()[0]
+        for argv in (("list",), ("list", "--shards"), ("list", "--all"), ("show", jid), ("show", jid, "--full"),
+                     ("status", jid), ("workers",), ("history",)):
+            rc, _, err = self.q(*argv)
+            self.assertEqual((rc, err), (0, ""), argv)
+        for argv in (("prio", jid, "low"), ("approve", jid), ("deny", jid, "no"), ("wait", jid)):
+            with mock.patch("dasteam.queue.cli._wait_for_job", return_value=(0, {})) as waited:
+                rc, _, err = self.q(*argv)
+            self.assertNotEqual(rc, 0, argv)
+            self.assertIn("submitter ambiguous", err, argv)
+            self.assertIn("QUEUE_WHO=NAME", err, argv)
+            self.assertFalse(waited.called, argv)
+        self.assertEqual(self.store.get_job(jid)["prio"], "medium")
+
+    def test_wait_takes_who_and_needs_none_for_an_explicit_slice(self) -> None:
+        self.join_subagent()
+        self.detect_as_root_or_subagent()
+        rc, out, _ = self.submit_detected("--who", "Hector.step")
+        jid = out.split()[0]
+
+        def slice_of(*argv: str) -> float:
+            with mock.patch("dasteam.queue.cli._wait_for_job", return_value=(EX_TEMPFAIL, {})) as waited:
+                rc, _, err = self.q("wait", jid, *argv)
+            self.assertEqual((rc, err), (EX_TEMPFAIL, ""), argv)
+            return waited.call_args.kwargs["slice_s"]
+
+        self.assertEqual(slice_of("--who", "Hector.step"), WAIT_SLICE_S)
+        self.assertEqual(slice_of("--who", "Hector"), 0.0)
+        self.assertEqual(slice_of("--slice", "5"), 5.0)  # an explicit slice needs no identity
+        os.environ["QUEUE_WHO"] = "Hector.step"  # the one-call prefix form
+        self.assertEqual(slice_of(), WAIT_SLICE_S)
+
     def test_a_busy_queue_refuses_with_76_and_subscribes_the_submitter(self) -> None:
         self.set_busy()
         rc, out, err = self.submit("Hector", "--label", "suite")
