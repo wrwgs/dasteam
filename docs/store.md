@@ -63,8 +63,8 @@ Every process that opens the store with the new code migrates it, and `queue`, `
 
 1. Back up the store and the config while it is quiet: the store with sqlite's online backup from `python3 -I` (`Connection.backup`), then `PRAGMA integrity_check` on the copy, the config copied, both mode 600, in the state directory under a name with the date.
 2. `queue hold --reason ...` (staff only): running jobs finish, nothing new starts. Wait until no shard is running.
-3. Stop the dispatcher (`dasteam_ctrl stop dispatcher`), or do the pull and `dasteam_ctrl restart dispatcher` in one command so no `queue` or `msg` call runs between them; then pull.
-4. Start the dispatcher, then restart each worker whose code changed (a worker container shares the checkout files and takes the new code at its restart). Check `queue workers` (online, capabilities, checkouts) and the dispatcher log.
+3. Stop the dispatcher (`dasteam_ctrl down dispatcher`), or do the pull and `dasteam_ctrl restart dispatcher` in one command so no `queue` or `msg` call runs between them; then pull.
+4. Start the dispatcher (`dasteam_ctrl up dispatcher`), then restart each worker whose code changed (a worker container shares the checkout files and takes the new code at its restart). Check `queue workers` (online, capabilities, checkouts) and the dispatcher log.
 5. `queue resume`.
 
 A change that only adds (a column, an index, a table) keeps old processes working on the migrated file, so step 3's order is then a precaution; a change that drops or renames is only safe in this order.
