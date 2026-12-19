@@ -164,7 +164,10 @@ class CheckoutPool:
                     cid = uuid.uuid4().hex[:16]
                     row = {"id": cid, "project": project, "path": str(self.dir / project / cid), "prepared": None}
                     rows.append(row)
-                row.update(state="leased", job=job, commit=commit, last_used=time.time())
+                # What the job's shards did to it (`results`): the results applied, the shards that
+                # ran in it and the undeclared writes reported, for this lease only.
+                row.update(state="leased", job=job, commit=commit, last_used=time.time(), applied=[], runs={},
+                           undeclared=[])
             elif row.get("commit") != commit:
                 raise CheckoutError(f"job {job} holds a checkout of {row.get('commit')}, not {commit}")
             path = Path(row["path"])
@@ -199,6 +202,42 @@ class CheckoutPool:
             return path, how
         finally:
             os.close(fd)
+
+    @contextmanager
+    def job_lock(self, job: str) -> Iterator[str]:
+        """The id of the checkout job `job` holds here, under that checkout's lock: the lock its
+        preparation holds, so that a result applied to it, or made of it, sees no other shard of
+        the job change its index (`results`). Raises `CheckoutError`."""
+        cid = next((str(r["id"]) for r in self.rows() if r.get("state") == "leased" and r.get("job") == job), None)
+        if cid is None:
+            raise CheckoutError(f"job {job} holds no checkout on this host")
+        fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield cid
+        finally:
+            os.close(fd)
+
+    def lease_record(self, cid: str) -> dict[str, Any]:
+        """The lease fields of checkout `cid` (`applied`, `runs`, `undeclared`)."""
+        with self._locked() as rows:
+            row = next((r for r in rows if r["id"] == cid), {})
+            return {k: row.get(k) for k in ("applied", "runs", "undeclared")}
+
+    def note(self, cid: str, *, applied: list[str] | None = None, run: tuple[str, float, float | None] | None = None,
+             undeclared: list[str] | None = None) -> None:
+        """Record on checkout `cid`'s lease: results now applied to it, a shard's run (its start,
+        and its end once it ended), undeclared writes reported."""
+        with self._locked() as rows:
+            row = next((r for r in rows if r["id"] == cid), None)
+            if row is None:
+                return
+            if applied:
+                row["applied"] = [*(row.get("applied") or []), *applied]
+            if run is not None:
+                row["runs"] = {**(row.get("runs") or {}), run[0]: [run[1], run[2]]}
+            if undeclared:
+                row["undeclared"] = [*(row.get("undeclared") or []), *undeclared]
 
     def release(self, keep_jobs: set[str], now: float) -> None:
         """Return the checkouts of jobs not in `keep_jobs` to `ready` (one never prepared for its

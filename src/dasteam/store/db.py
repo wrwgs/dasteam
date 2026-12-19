@@ -45,7 +45,7 @@ from ..queue.scheduler import MEMORY_KILL_EXIT, run_host
 from .alerts import AlertRouter
 from .artifacts import ArtifactStore
 
-SCHEMA_VERSION = 46
+SCHEMA_VERSION = 47
 # The window of finished runs a queue estimates from (`load_shard_history`, `shard_history_after`).
 SHARD_HISTORY_WINDOW_S = 7 * 86400.0
 # Alerts about a member being absent, idle or short of work: they resolve when the member's session ends.
@@ -158,6 +158,10 @@ CREATE TABLE IF NOT EXISTS shards (
     -- An archive row (a pack `B#pack@H`, or a fetch `B@H` of `via` `fetch:<host>`): the source
     -- identity of the outputs it packs or fetches (the Git tree id; docs/queue.md "Archive transfer").
     archive_source TEXT,
+    -- A writing shard of a job with a commit: its result (JSON: the result commit on the git
+    -- server, its files, the undeclared writes, and the state of its apply to the submitter's
+    -- workspace; docs/queue.md "Writes and results back").
+    result TEXT,
     PRIMARY KEY (job_id, shard_id)
 );
 
@@ -814,7 +818,8 @@ class LocalStore:
         version 46 adds the nullable `build_hosts.via` (how a host gets a build's outputs: built,
         or fetched as another host's archive), `build_hosts.source` (the source identity they
         were made from) and `shards.archive_source` (the source identity an archive row packs or
-        fetches).
+        fetches); version 47 adds the nullable `shards.result` (a writing shard's result and the
+        state of its apply).
         `ALTER TABLE ... ADD COLUMN` of a nullable column without a default changes the table's
         schema only and rewrites no row. From version 28 to 42 nothing wrote
         `shards.instance_of`: the instance rows of jobs from before 28 belong to jobs that ended.
@@ -921,6 +926,8 @@ class LocalStore:
                 conn.execute("ALTER TABLE shards ADD COLUMN tree TEXT")
             if "archive_source" not in shcols:  # version 46
                 conn.execute("ALTER TABLE shards ADD COLUMN archive_source TEXT")
+            if "result" not in shcols:  # version 47
+                conn.execute("ALTER TABLE shards ADD COLUMN result TEXT")
             jcols = {r[1] for r in conn.execute("PRAGMA table_info(jobs)").fetchall()}
             if "approval" not in jcols:
                 conn.execute("ALTER TABLE jobs ADD COLUMN approval TEXT")
@@ -4719,6 +4726,8 @@ class LocalStore:
                 "SELECT * FROM shards WHERE job_id = ? ORDER BY rowid ASC", (job_id,)
             ).fetchall()
             d["shards"] = [dict(s) for s in shards]
+            for s in d["shards"]:
+                s["result"] = json.loads(s["result"]) if s.get("result") else None
             d["build_hosts"] = [dict(r) for r in conn.execute(
                 "SELECT build_id, host, state, run, tree, started_at, ended_at, via, source FROM build_hosts "
                 "WHERE job_id = ? ORDER BY build_id, host", (job_id,)).fetchall()]
@@ -4768,6 +4777,23 @@ class LocalStore:
                 if j:
                     out.append(j)
             return out
+
+    def record_result_apply(self, job_id: str, shard_id: str, apply: dict[str, Any]) -> dict[str, Any]:
+        """Record the outcome of an apply of shard `shard_id`'s result by `queue apply` (the
+        submitter's host, after its job's dispatcher kept it): only the result's `apply` part is
+        written, in one transaction, so nothing else of the result is lost. The dispatcher
+        writes a result only until its apply row has ended, which is before any `queue apply`
+        (it applies a kept result). Returns the result as now stored."""
+        with self._tx(write=True) as conn:
+            row = conn.execute("SELECT result FROM shards WHERE job_id = ? AND shard_id = ?",
+                               (job_id, shard_id)).fetchone()
+            if not row or not row["result"]:
+                raise UsageError(f"shard {shard_id!r} of job {job_id!r} has no result")
+            result = json.loads(row["result"])
+            result["apply"] = apply
+            conn.execute("UPDATE shards SET result = ? WHERE job_id = ? AND shard_id = ?",
+                         (json.dumps(result, sort_keys=True), job_id, shard_id))
+            return result
 
     def request_cancel(self, job_id: str, shard_id: str | None = None) -> dict[str, Any]:
         with self._tx(write=True) as conn:
@@ -4927,10 +4953,12 @@ class LocalStore:
                     "attempt_host",
                     "tree",
                     "archive_source",
+                    "result",
                 ):
                     if col in sh:
                         sh_sets.append(f"{col} = ?")
-                        sh_params.append(sh[col])
+                        val = sh[col]
+                        sh_params.append(json.dumps(val, sort_keys=True) if col == "result" and val is not None else val)
                 if sh_sets:
                     sh_params.extend([job_id, sh["shard_id"]])
                     conn.execute(
