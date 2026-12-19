@@ -644,6 +644,12 @@ class TestResultsEndToEnd(_ResultsCase):
         self.assertFalse((self.ws / "res" / "new.txt").exists())
         self.assertIn("kept: no worker of machine laptop is online (queue apply j6 --shard W)",
                       "\n".join(results.summaries(job)))
+        # `queue apply` on that machine takes the result the dispatcher kept.
+        args = argparse.Namespace(job_id="j6", shard=[], force=False, diff=False)
+        out = self._capture(lambda: self.assertEqual(cli._apply_results(self.store, str(self.git_root), args), 0))
+        self.assertIn("W: applied 6 files", out)
+        self.assertEqual((self.ws / "res" / "new.txt").read_text(), "new from v1")
+        self.assertEqual(self.row(self.store.get_job("j6"), "W")["result"]["apply"]["state"], "applied")
 
     def test_control_2_force_overwrites_the_clashing_files_and_names_them(self) -> None:
         self.start()
