@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import sqlite3
 import time
@@ -40,6 +41,7 @@ from ..util import (
     validate_repo,
     validate_topic,
 )
+from ..queue import source
 from ..queue.eventlog import QueueEventLog
 from ..queue.scheduler import MEMORY_KILL_EXIT, run_host
 from .alerts import AlertRouter
@@ -4711,6 +4713,39 @@ class LocalStore:
         """The architects of team `topic` who have not left or retired (display names)."""
         return [r["agent"] for r in self.who(topic=topic, include_all=False)
                 if r.get("role") == "architect" and not r.get("parent") and r["state"] not in ("done", "retired")]
+
+    def queue_project(self, *, queue_name: str, project: str) -> str | None:
+        """Create `project`'s bare repository under the queue's `git_root` on this host, the
+        coordinator's, unless it exists (`source.ensure_bare`): a submitter only pushes into it.
+        Returns why it could not, or None."""
+        git_root = self.config.queue_config(queue_name).git_root
+        if not git_root:
+            return f"queue {queue_name} has no git_root"
+        if not re.fullmatch(r"[0-9a-f]{16}", project):
+            return f"{project!r} is no project name"
+        try:
+            source.ensure_bare(source.bare_path(git_root, project))
+        except (source.GitError, OSError) as e:
+            return str(e)
+        return None
+
+    def queue_promote(self, *, queue_name: str, job_id: str, incoming: str) -> str | None:
+        """Name the commit of job `job_id`, pushed to `incoming`, as the job's (`source.promote`),
+        on this host, the coordinator's. Returns why it could not, or None."""
+        git_root = self.config.queue_config(queue_name).git_root
+        job = self.get_job(job_id)
+        src = (job or {}).get("manifest", {}).get("source")
+        if not git_root or not isinstance(src, dict):
+            return f"job {job_id} has no commit on queue {queue_name}'s git server"
+        if not incoming.startswith(source.INCOMING):
+            return f"{incoming!r} is no incoming ref"
+        snap = source.Snapshot(project=str(src["project"]), commit=str(src["commit"]), tree=str(src["tree"]),
+                               root=str(src["root"]), incoming=incoming)
+        try:
+            source.promote(git_root, snap, job_id)
+        except (source.GitError, OSError) as e:
+            return str(e)
+        return None
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._tx(write=False) as conn:

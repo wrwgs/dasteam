@@ -14,6 +14,7 @@ import time
 import unittest
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from dasteam.config import load_config
@@ -94,6 +95,13 @@ def _ensure_config_calls(bare: Path) -> list[tuple[str, ...]]:
     return calls
 
 
+def coordinator(git_root: Path) -> Any:
+    """The coordinator's side of a submit (`LocalStore.queue_project`): it creates the repository."""
+    def ensure(project: str) -> None:
+        source.ensure_bare(source.bare_path(git_root, project))
+    return ensure
+
+
 class _Case(unittest.TestCase):
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
@@ -124,7 +132,7 @@ class TestSnapshot(_Case):
                   _git(self.ws, "symbolic-ref", "HEAD"), _git(self.ws, "status", "--porcelain"),
                   sorted(p.name for p in (git_dir / "objects").rglob("*") if p.is_file()))
 
-        snap, why = source.snapshot(self.ws / "sub", self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, why = source.snapshot(self.ws / "sub", self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
 
         self.assertIsNone(why)
         assert snap is not None
@@ -157,17 +165,17 @@ class TestSnapshot(_Case):
         os.utime(self.ws / ".git" / "index", ns=(past, past))
         (self.ws / "a.txt").write_text("a2")
         os.utime(self.ws / "a.txt", ns=(past, past))
-        snap, _ = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, _ = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None
         self.assertEqual(_ls_tree(source.bare_path(self.git_root, snap.project), snap.commit)["a.txt"], ("100644", "a2"))
 
     def test_a_second_same_base_submit_sends_only_its_new_objects(self) -> None:
         with _transfer_counts() as transfers:
             (self.ws / "a.txt").write_text("a2")
-            first, why1 = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+            first, why1 = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                          max_untracked_total_bytes=2**30)
             (self.ws / "a.txt").write_text("a3")
-            second, why2 = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+            second, why2 = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                           max_untracked_total_bytes=2**30)
         assert first is not None, why1
         assert second is not None, why2
@@ -180,8 +188,8 @@ class TestSnapshot(_Case):
         clone = self.tmp / "clone"
         _git(self.tmp, "clone", "--quiet", str(self.ws), str(clone))
         _git(clone, "commit", "--quiet", "--allow-empty", "-m", "c2")
-        a, _ = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
-        b, _ = source.snapshot(clone, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        a, _ = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        b, _ = source.snapshot(clone, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert a is not None and b is not None
         self.assertEqual(a.project, b.project)
         self.assertEqual([p.name for p in self.git_root.iterdir() if p.name.endswith(".git")], [f"{a.project}.git"])
@@ -192,7 +200,7 @@ class TestSnapshot(_Case):
         (self.ws / "out").mkdir()
         (self.ws / "out" / "huge.bin").write_bytes(b"x" * 4 * 2**20)  # ignored: not an input
         with self.assertRaises(source.SnapshotRefused) as cm:
-            source.snapshot(self.ws, self.git_root, max_untracked_bytes=2 * 2**20,
+            source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2 * 2**20,
                             max_untracked_total_bytes=2**30)
         self.assertEqual(str(cm.exception),
                          f"untracked file {self.ws / 'big.bin'} is 3 MiB, over the 2 MiB limit for a job's commit "
@@ -206,7 +214,7 @@ class TestSnapshot(_Case):
         (self.ws / "out").mkdir()
         (self.ws / "out" / "huge.bin").write_bytes(b"x" * 4 * 2**20)  # ignored: not counted
         with self.assertRaises(source.SnapshotRefused) as cm:
-            source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=3 * 2**20)
+            source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=3 * 2**20)
         self.assertEqual(str(cm.exception),
                          f"untracked files in {self.ws} total 3.5 MiB, over the 3 MiB limit for a job's commit "
                          "(submit_untracked_total_mib); add them to .gitignore or commit them")
@@ -215,7 +223,7 @@ class TestSnapshot(_Case):
     def test_untracked_files_just_under_the_total_ship(self) -> None:
         for i in range(3):
             (self.ws / f"part{i}.bin").write_bytes(b"x" * (900 * 1024))  # 2.64 MiB of 3
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                     max_untracked_total_bytes=3 * 2**20)
         self.assertIsNone(why)
         assert snap is not None
@@ -225,7 +233,7 @@ class TestSnapshot(_Case):
         (self.ws / "big.bin").write_bytes(b"x" * 4 * 2**20)
         (self.ws / "other.bin").write_bytes(b"x" * 900 * 1024)
         with self.assertRaises(source.SnapshotRefused) as cm:
-            source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=3 * 2**20)
+            source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=3 * 2**20)
         self.assertIn(f"untracked file {self.ws / 'big.bin'} is 4 MiB, over the 1 MiB limit", str(cm.exception))
         self.assertIn("submit_untracked_max_mib", str(cm.exception))
 
@@ -242,7 +250,7 @@ class TestSnapshot(_Case):
         before = ((git_dir / "index").read_bytes(), _git(wt, "rev-parse", "HEAD"), _git(wt, "status", "--porcelain"),
                   (self.ws / ".git" / "index").read_bytes())
 
-        snap, why = source.snapshot(wt, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, why = source.snapshot(wt, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
 
         self.assertIsNone(why)
         assert snap is not None
@@ -257,14 +265,14 @@ class TestSnapshot(_Case):
     def test_no_commit_and_why(self) -> None:
         plain = self.tmp / "plain"
         plain.mkdir()
-        self.assertEqual(source.snapshot(plain, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
+        self.assertEqual(source.snapshot(plain, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
                          (None, "the workspace is not in a Git checkout"))
         empty = self.tmp / "empty"
         empty.mkdir()
         _git(empty, "init", "--quiet")
-        self.assertEqual(source.snapshot(empty, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30), (None, "HEAD has no commit"))
+        self.assertEqual(source.snapshot(empty, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30), (None, "HEAD has no commit"))
         _repo(self.ws / "nested", {"n.txt": "n"})  # an embedded repository: a gitlink
-        self.assertEqual(source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
+        self.assertEqual(source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
                          (None, "the tree holds a submodule (gitlink)"))
 
     def test_unmerged_entries_give_no_commit(self) -> None:
@@ -276,7 +284,7 @@ class TestSnapshot(_Case):
         _git(self.ws, "commit", "--quiet", "-am", "main")
         with self.assertRaises(subprocess.CalledProcessError):
             _git(self.ws, "merge", "--quiet", "other")
-        self.assertEqual(source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
+        self.assertEqual(source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30),
                          (None, "the index has unmerged entries"))
 
 
@@ -334,7 +342,7 @@ class TestRefs(_Case):
         snaps = []
         for _ in range(3):
             (ws / "a.txt").write_text(f"a{len(snaps)}")
-            snap, _ = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+            snap, _ = source.snapshot(ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
             assert snap is not None
             snaps.append(snap)
         source.promote(self.git_root, snaps[0], "j-active")
@@ -358,7 +366,7 @@ class TestRefs(_Case):
         parent = _git(ws, "rev-parse", "HEAD").strip()
         (ws / "a.txt").write_text("first snapshot")
         with _transfer_counts() as transfers:
-            first, why1 = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+            first, why1 = source.snapshot(ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                          max_untracked_total_bytes=2**30)
         assert first is not None, why1
         source.promote(self.git_root, first, "j-first")
@@ -376,7 +384,7 @@ class TestRefs(_Case):
 
         (ws / "a.txt").write_text("second snapshot")
         with _transfer_counts() as transfers:
-            second, why2 = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+            second, why2 = source.snapshot(ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                           max_untracked_total_bytes=2**30)
         assert second is not None, why2
         pushes = [n for op, n in transfers if op == "push"]
@@ -395,7 +403,7 @@ class TestRefs(_Case):
                 _git(ws, "commit", "--quiet", "-am", f"real{i}")
             parents.append(_git(ws, "rev-parse", "HEAD").strip())
             (ws / "a.txt").write_text(f"snapshot{i}")
-            snap, why = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+            snap, why = source.snapshot(ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                        max_untracked_total_bytes=2**30)
             assert snap is not None, why
             source.promote(self.git_root, snap, f"j{i}")
@@ -428,7 +436,7 @@ class TestRefs(_Case):
     def test_protocol_v2_fetches_held_objects_with_default_gc(self) -> None:
         ws = _repo(self.tmp / "ws", {"a.txt": "a1"})
         (ws / "a.txt").write_text("active snapshot")
-        active, why = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+        active, why = source.snapshot(ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                      max_untracked_total_bytes=2**30)
         assert active is not None, why
         source.promote(self.git_root, active, "j-active")
@@ -452,7 +460,7 @@ class TestRefs(_Case):
         self.assertEqual(_git(mirror, "rev-parse", "FETCH_HEAD").strip(), active.commit)
 
         (ws / "a.txt").write_text("unreachable snapshot")
-        unreachable, why = source.snapshot(ws, self.git_root, max_untracked_bytes=2**20,
+        unreachable, why = source.snapshot(ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                           max_untracked_total_bytes=2**30)
         assert unreachable is not None, why
         _git(bare, "update-ref", "-d", unreachable.incoming)
@@ -504,6 +512,49 @@ class TestSubmitCli(_Case):
                           _git(self.ws, "rev-parse", "HEAD").strip()])
         self.assertEqual(_ls_tree(bare, src["commit"])["a.txt"], ("100644", "a2"))
         self.assertEqual(src["root"], str(self.ws))
+
+    def test_the_submitter_only_pushes_the_coordinator_creates_and_promotes(self) -> None:
+        # The store (the coordinator's side) is asked to create the repository and to name the
+        # commit; the submitter writes nothing into the git server but its push.
+        calls: list[tuple[str, dict[str, Any]]] = []
+        real_project, real_promote = LocalStore.queue_project, LocalStore.queue_promote
+
+        def project(store: LocalStore, **kw: Any) -> Any:
+            calls.append(("queue_project", kw))
+            return real_project(store, **kw)
+
+        def promote(store: LocalStore, **kw: Any) -> Any:
+            calls.append(("queue_promote", kw))
+            return real_promote(store, **kw)
+
+        with mock.patch.object(LocalStore, "queue_project", project), \
+                mock.patch.object(LocalStore, "queue_promote", promote):
+            rc, err = self.submit()
+        self.assertEqual((rc, err), (0, ""))
+        [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
+        src = job["manifest"]["source"]
+        self.assertEqual([c[0] for c in calls], ["queue_project", "queue_promote"])
+        self.assertEqual(calls[0][1], {"queue_name": "default", "project": src["project"]})
+        self.assertEqual(calls[1][1]["job_id"], job["id"])
+        self.assertTrue(calls[1][1]["incoming"].startswith(source.INCOMING))
+
+    def test_a_coordinator_that_refuses_the_project_leaves_the_job_without_a_commit(self) -> None:
+        with mock.patch.object(LocalStore, "queue_project", lambda store, **kw: "no room"):
+            rc, err = self.submit()
+        self.assertEqual(rc, 0)
+        self.assertIn("the coordinator has no repository for project", err)
+        self.assertIn("no room", err)
+        [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
+        self.assertNotIn("source", job["manifest"])
+        self.assertFalse(self.git_root.exists())  # the submitter created nothing
+
+    def test_the_store_creates_and_promotes_on_its_own_host(self) -> None:
+        self.assertIsNone(self.store.queue_project(queue_name="default", project="0123456789abcdef"))
+        self.assertTrue((self.git_root / "0123456789abcdef.git" / "HEAD").is_file())
+        self.assertIn("no project name", self.store.queue_project(queue_name="default", project="../x"))
+        self.assertIn("has no git_root", self.store.queue_project(queue_name="other", project="0123456789abcdef"))
+        self.assertIn("no commit", self.store.queue_promote(queue_name="default", job_id="nope",
+                                                            incoming=f"{source.INCOMING}1-a"))
 
     def test_a_large_untracked_file_refuses_the_submit(self) -> None:
         (self.ws / "data.bin").write_bytes(b"x" * 2 * 2**20)

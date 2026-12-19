@@ -508,6 +508,7 @@ def _submit_manifest(
     snap = None
     if qcfg.git_root:  # the job's commit on the git server (`queue/source.py`), before the job exists
         snap, why = source.snapshot(manifest["workspace"], qcfg.git_root,
+                                    ensure_project=lambda p: store.queue_project(queue_name=queue_name, project=p),
                                     max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
                                     max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
         if snap is not None:
@@ -534,11 +535,10 @@ def _submit_manifest(
         busy_admission=busy_admission,
     )
     jid = job["id"]  # the store assigns the id
-    if snap is not None:
-        try:
-            source.promote(qcfg.git_root, snap, jid)
-        except source.GitError as e:  # the incoming ref keeps the commit until the sweep
-            notes.append(f"the job's commit stays under {snap.incoming}: {e}")
+    if snap is not None:  # the coordinator names the job's commit (the incoming ref keeps it until the sweep)
+        why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming)
+        if why is not None:
+            notes.append(f"the job's commit stays under {snap.incoming}: {why}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:

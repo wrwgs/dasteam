@@ -28,7 +28,7 @@ from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 
-from test_git_source import _Case, _git, _repo, _transfer_counts
+from test_git_source import _Case, _git, _repo, _transfer_counts, coordinator
 
 
 def _loose(repo: Path) -> int:
@@ -67,7 +67,7 @@ class TestCheckoutPool(_Case):
     def commit(self, **files: str) -> source.Snapshot:
         for rel, text in files.items():
             (self.ws / rel).write_text(text)
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         return snap
 
@@ -410,7 +410,7 @@ class _CheckoutJobCase(_Case):
         manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
                                         queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
                                                                       cpu_limit_cores=None))
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
         assert snap is not None, why
         manifest["source"] = snap.manifest_source()
         self.store.submit_job(job_id=job_id, queue_name="default", who="alice", team="default", prio="medium",
@@ -446,7 +446,7 @@ class TestGitServerGc(_CheckoutJobCase):
 
     def snapshot(self, text: str) -> source.Snapshot:
         (self.ws / "many" / "0").write_text(text)
-        snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+        snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                     max_untracked_total_bytes=2**30)
         assert snap is not None, why
         return snap
@@ -529,7 +529,7 @@ class TestGitServerGc(_CheckoutJobCase):
             i = 0
             while gc.is_alive() or i == 0:
                 during = gc.is_alive()
-                snap, why = source.snapshot(self.ws, self.git_root, max_untracked_bytes=2**20,
+                snap, why = source.snapshot(self.ws, self.git_root, ensure_project=coordinator(self.git_root), max_untracked_bytes=2**20,
                                             max_untracked_total_bytes=2**30)
                 mirror = self.tmp / f"fetch{i}.git"
                 _git(self.tmp, "init", "--quiet", "--bare", str(mirror))
