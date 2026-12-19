@@ -3,11 +3,14 @@ a checkout, and jobs run end to end in checkouts on a worker."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -17,6 +20,7 @@ from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import checkouts, runner, source
+from dasteam.queue import worker as worker_module
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import QueueWorker
@@ -211,10 +215,13 @@ TASK = (
 )
 
 
-class TestEndToEndCheckout(_Case):
-    """A job with a commit, a build B and a task T after it, placed on mac2 (a worker with a git
-    URL): both run in one checkout of the job's commit; aptos-core (outside the repository, through
-    APTOS_CORE_ROOT) is read where it is, as a host-tree run reads it."""
+class _CheckoutJobCase(_Case):
+    """A dispatcher on a queue with a git server (`git_root`, and `worker_git_urls` per worker) and
+    worker mac2 with host trees, started by `make_worker`; `submit` queues a job with a commit."""
+
+    def worker_git_urls(self) -> dict[str, str]:
+        """The dispatcher's `[queues.default.workers.<name>] git_url` settings."""
+        return {}
 
     def setUp(self) -> None:
         super().setUp()
@@ -225,20 +232,36 @@ class TestEndToEndCheckout(_Case):
         self.cfg = load_config(home=self.tmp / "home1")
         self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
                                                  cpu_limit_cores=1.0, git_root=str(self.git_root))
+        self.cfg.queues["default"].worker_git_urls = self.worker_git_urls()
         self.store = LocalStore(self.cfg)
         self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
         self.trees = self.tmp / "trees"
+        self.worker: QueueWorker | None = None
+
+    def make_worker(self, git_url: str | None) -> QueueWorker:
+        """Worker mac2, started with `--git-url git_url` (None: without the flag)."""
         self.worker = QueueWorker(
             self.store, self.cfg, name="mac2", queue_name="default", accepts={"task"},
             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
             work_home=self.tmp / "home2", host_trees=self.trees, mirror_root=str(self.tmp / "mirror"),
-            git_url=str(self.git_root),
+            git_url=git_url,
         )
+        return self.worker
+
+    def run_one(self, job_id: str) -> dict:
+        """Register the worker, then submit and run one job."""
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            self.disp.tick()
+            self.worker.tick()  # registered: the dispatcher's next command names its git URL
+            self.submit(job_id)
+            return self.run_job(job_id)
 
     def tearDown(self) -> None:
-        if self.worker._trash_thread is not None:
+        if self.worker is not None and self.worker._trash_thread is not None:
             self.worker._trash_thread.join(30.0)
-        self.worker._release_lock()
+        if self.worker is not None:
+            self.worker._release_lock()
         self.disp._release_lock()
         self.store.close()
         super().tearDown()
@@ -277,6 +300,15 @@ class TestEndToEndCheckout(_Case):
                 return job
             time.sleep(0.05)
         self.fail(f"timed out: {json.dumps(self.store.get_job(job_id)['shards'])}")
+
+class TestEndToEndCheckout(_CheckoutJobCase):
+    """A job with a commit, a build B and a task T after it, placed on mac2 (a worker with a git
+    URL): both run in one checkout of the job's commit; aptos-core (outside the repository, through
+    APTOS_CORE_ROOT) is read where it is, as a host-tree run reads it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.make_worker(str(self.git_root))
 
     def test_the_job_runs_in_a_checkout_of_its_commit_and_the_next_one_reuses_it(self) -> None:
         (self.ws / "src.txt").write_text("v2")  # uncommitted: in the job's commit
@@ -344,6 +376,138 @@ class TestEndToEndCheckout(_Case):
         prep = [e for e in map(json.loads, self.disp.events.path.read_text().splitlines())
                 if e.get("ev") == "tree_preparation" and e.get("ok") is False]
         self.assertIn("git fetch: fatal:", prep[0]["reason"])
+
+
+def _in_checkout(test: unittest.TestCase, job: dict, trees: Path) -> bool:
+    """Whether job's task T ran in a checkout under `trees` (else in a host tree); it ran on mac2."""
+    test.assertEqual(job["state"], "done", json.dumps(job["shards"]))
+    t = next(s for s in job["shards"] if s["shard_id"] == "T")
+    test.assertEqual((t["tree"], t["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}mac2"))
+    return f"cwd {trees}/.checkouts/" in Path(t["log_path"]).read_text()
+
+
+class TestWorkerGitUrlFromDispatcher(_CheckoutJobCase):
+    """A worker started without `--git-url` takes its git URL from the dispatcher's command:
+    `git_root`, unless its `[queues.<q>.workers.<name>] git_url` names another or none; `--git-url`,
+    when given, wins over both."""
+
+    def test_without_the_flag_the_worker_runs_a_commit_in_a_checkout_from_git_root(self) -> None:
+        self.make_worker(None)
+        self.assertIsNone(self.worker.checkouts)  # nothing until the dispatcher's command
+        job = self.run_one("j-co")
+        self.assertTrue(_in_checkout(self, job, self.trees))
+        self.assertEqual(self.worker.checkouts.url, str(self.git_root))
+        cmd = self.store.get_queue_meta(queue_name="default", key="worker:mac2:cmd")
+        self.assertEqual(cmd["git_url"], str(self.git_root))
+        state = self.store.get_queue_meta(queue_name="default", key="worker:mac2:state")
+        self.assertEqual(state["checkouts"]["url"], str(self.git_root))
+
+    def test_the_explicit_flag_wins_over_git_root(self) -> None:
+        self.make_worker("")  # --git-url "": none, whatever the dispatcher sends
+        self.assertFalse(_in_checkout(self, self.run_one("j-ht"), self.trees))
+        self.assertIsNone(self.worker.checkouts)
+
+
+class TestWorkerGitUrlOff(_CheckoutJobCase):
+    def worker_git_urls(self) -> dict[str, str]:
+        return {"mac2": ""}  # no checkouts on mac2
+
+    def test_a_per_worker_git_url_off_runs_the_commit_in_a_host_tree(self) -> None:
+        self.make_worker(None)
+        job = self.run_one("j-ht")
+        self.assertFalse(_in_checkout(self, job, self.trees))
+        self.assertIsNone(self.worker.checkouts)
+        cmd = self.store.get_queue_meta(queue_name="default", key="worker:mac2:cmd")
+        self.assertIsNone(cmd["git_url"])
+
+    def test_the_flag_wins_over_the_per_worker_setting(self) -> None:
+        self.make_worker(str(self.git_root))
+        job = self.run_one("j-co")
+        self.assertTrue(_in_checkout(self, job, self.trees))
+
+
+class TestWorkerGitUrlOverride(_CheckoutJobCase):
+    def worker_git_urls(self) -> dict[str, str]:
+        # The server as mac2 reaches it: the same bare repositories under another path.
+        os.symlink(self.git_root, self.tmp / "via-mac2", target_is_directory=True)
+        return {"mac2": str(self.tmp / "via-mac2")}
+
+    def test_a_per_worker_git_url_replaces_git_root(self) -> None:
+        self.make_worker(None)
+        job = self.run_one("j-co")
+        self.assertTrue(_in_checkout(self, job, self.trees))
+        self.assertEqual(self.worker.checkouts.url, str(self.tmp / "via-mac2"))
+
+
+class TestWorkerGitUrlProbed(_CheckoutJobCase):
+    """The dispatcher's git URL is adopted only when it can be reached: a local path must be a
+    directory. The flag's URL is the operator's word and is not probed."""
+
+    def worker_git_urls(self) -> dict[str, str]:
+        return {"mac2": str(self.tmp / "later")}  # a server directory that does not exist yet
+
+    def beat(self) -> dict:
+        """One heartbeat of the dispatcher and the worker; the worker's state."""
+        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
+                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
+            for _ in range(2):  # registered, then the command that names the URL
+                self.disp.tick()
+                self.worker.tick()
+        return self.store.get_queue_meta(queue_name="default", key="worker:mac2:state")
+
+    def test_a_missing_server_directory_keeps_host_trees_and_is_retried_after_the_interval(self) -> None:
+        url = str(self.tmp / "later")
+        self.make_worker(None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            state = self.beat()
+            self.assertIsNone(self.worker.checkouts)
+            self.assertEqual(state["checkouts"], {"unusable": {"url": url, "reason": f"{url} is not a directory on this host"}})
+            (self.tmp / "later").mkdir()  # the server directory appears: not probed again within the interval
+            state = self.beat()
+            self.assertIsNone(self.worker.checkouts)
+            self.assertIn("unusable", state["checkouts"])
+            with mock.patch.object(worker_module, "GIT_URL_RETRY_S", 0.0):
+                state = self.beat()
+        self.assertEqual(err.getvalue().count(f"not using the git server {url}"), 1)  # one line per URL
+        self.assertEqual(self.worker.checkouts.url, url)
+        self.assertEqual(state["checkouts"]["url"], url)
+        self.assertNotIn("unusable", state["checkouts"])
+
+    def test_the_flags_url_is_not_probed(self) -> None:
+        url = str(self.tmp / "never")
+        self.make_worker(url)
+        self.assertEqual(self.worker.checkouts.url, url)
+        self.beat()
+        self.assertEqual(self.worker.checkouts.url, url)
+
+    def test_only_a_local_path_is_probed(self) -> None:
+        self.assertIsNone(checkouts.unreachable(str(self.tmp)))
+        self.assertIsNone(checkouts.unreachable(f"file://{self.tmp}"))
+        self.assertIn("not a directory", checkouts.unreachable(f"file://{self.tmp}/none"))
+        for remote in ("ssh://h/srv/git", "https://h/git", "git://h/git", "alice@h:srv/git"):
+            self.assertIsNone(checkouts.unreachable(remote), remote)
+
+
+class TestWorkerGitUrlConfig(unittest.TestCase):
+    def parse(self, text: str) -> QueueConfig:
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "config.toml").write_text(text)
+            return load_config(home=td).queue_config("default")
+
+    def test_precedence_of_the_per_worker_git_url_over_git_root(self) -> None:
+        qc = self.parse('[queues.default]\ngit_root = "/srv/git"\n'
+                        '[queues.default.workers.mac2]\ngit_url = ""\n'
+                        '[queues.default.workers.mac3]\ngit_url = "ssh://h/srv/git"\n'
+                        '[queues.default.workers.mac4]\n')
+        self.assertEqual(qc.worker_git_urls, {"mac2": "", "mac3": "ssh://h/srv/git"})
+        self.assertEqual([qc.worker_git_url(w) for w in ("mac2", "mac3", "mac4", "other")],
+                         [None, "ssh://h/srv/git", "/srv/git", "/srv/git"])
+        self.assertIsNone(self.parse('[queues.default.workers.mac3]\n').worker_git_url("mac3"))
+
+    def test_a_git_url_that_is_not_a_string_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "queues.default.workers.mac2.git_url must be"):
+            self.parse('[queues.default.workers.mac2]\ngit_url = false\n')
 
 
 if __name__ == "__main__":

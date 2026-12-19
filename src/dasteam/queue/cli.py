@@ -499,6 +499,8 @@ def _submit_manifest(
     reasons = {k: flatten_one_line(v) for k, v in reasons.items() if v}
     if reasons:
         manifest["reasons"] = reasons
+    if rules_graph is not None:  # the project's variables as the submitter has them, or absent
+        rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
     snap = None
     if qcfg.git_root:  # the job's commit on the git server (`queue/source.py`), before the job exists
@@ -598,6 +600,9 @@ def _reason_lines(job: dict[str, Any]) -> list[str]:
     for key in ("high", "exclusive"):
         if reasons.get(key):
             lines.append(f"  {key}: {reasons[key]}" + (f" ({status})" if status else ""))
+    pin = (job.get("manifest") or {}).get("pin")
+    if pin:  # its shards run only on that host
+        lines.append(f"  pinned to {pin['host']}: {pin['reason']}")
     if reasons.get("allow"):
         lines.append(f"  allowed: {reasons['allow']}")
     for ch in (job.get("manifest") or {}).get("prio_changes") or []:
@@ -632,9 +637,9 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, tail_lines: in
     lines = [_format_job_oneline(job), *_reason_lines(job)]
     for sid, words in (waits or {}).items():
         lines.append(f"  {sid} {words}")
-    for sh in job["shards"]:  # waiting for a host with the capabilities it requires
+    for sh in job["shards"]:  # waiting for a host with the capabilities it requires, or its pinned host
         why = str(sh.get("blocked_why") or "")
-        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:")):
+        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:", "pinned:")):
             lines.append(f"  {sh['shard_id']} {blocked.describe(why)[1]}")
     for sh in job["shards"]:
         st = sh["state"]
@@ -658,6 +663,19 @@ def _defined_capabilities(store: Any, queue_name: str) -> dict[str, str]:
     meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
     probes = meta.get("probes") if isinstance(meta, dict) else None
     return {str(k): str(v) for k, v in probes.items()} if isinstance(probes, dict) else {}
+
+
+def _queue_hosts(store: Any, queue_name: str) -> set[str]:
+    """The names of the queue's hosts a pin may name: the dispatcher's (which it publishes at its
+    start, with its capabilities) and every registered worker's, online or not."""
+    meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
+    local = meta.get("local") if isinstance(meta, dict) else None
+    hosts = {str(local["name"])} if isinstance(local, dict) and local.get("name") else set()
+    for row in store.list_queue_meta(queue_name=queue_name, prefix="worker:"):
+        parts = str(row.get("key") or "").split(":")
+        if len(parts) == 3 and parts[2] == "state":
+            hosts.add(parts[1])
+    return hosts
 
 
 def _capability_words(published: Any, probes: dict[str, str]) -> str:
@@ -784,6 +802,10 @@ def build_parser() -> StrictQueueParser:
     ps.add_argument("--long", dest="long_reason")
     ps.add_argument("--pool", action="append", default=[], help="named pool requirement, e.g. gpu=1")
     ps.add_argument("--exclusive", metavar="WHY", help=EXCLUSIVE_HELP + "; for a single command, its shard is exclusive")
+    ps.add_argument("--pin", metavar="HOST",
+                    help="place the job's shards only on this host (the queue's own tests only: ordinary work "
+                         "never names a host); needs --pin-reason")
+    ps.add_argument("--pin-reason", metavar="WHY", help="why the job is pinned (required with --pin)")
     ps.add_argument("--local-only", action="store_true", help=argparse.SUPPRESS)  # accepted, ignored
     ps.add_argument("--allow", metavar="WHY", help=ALLOW_HELP)
     ps.add_argument("--wait", action="store_true")
@@ -904,9 +926,11 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--git-url", dest="git_url", metavar="URL",
                      help="with --host-trees: the queue's git server as this host reaches it (a git URL or path "
                           "whose <project>.git are the dispatcher's bare repositories); a job that names a commit "
-                          "then runs in a checkout of it instead of a host tree")
+                          "then runs in a checkout of it instead of a host tree. Given, it wins over the URL the "
+                          "dispatcher sends (its [queues.<q>.workers.<name>] git_url, else its git_root); "
+                          "\"\": none")
     pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
-                     help="with --git-url: ready checkouts kept from one job to the next "
+                     help="with a git URL: ready checkouts kept from one job to the next "
                           "(default: the queue config's checkout_limit)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
@@ -1179,10 +1203,17 @@ def run_cli(argv: list[str] | None = None) -> int:
                 if raw["shards"][0]["kind"] != "build" and args.after is None:
                     raise UsageError(single_after_missing(raw["label"]))
                 base = Path(args.cwd).expanduser().resolve()
+            if args.pin is not None:  # the flags state the manifest's pin
+                raw["pin"] = args.pin
+            if args.pin_reason is not None:
+                raw["pin_reason"] = args.pin_reason
 
+            pinned = raw.get("pin") is not None  # its job's team must be in the queue's pin_teams
             manifest, warns = validate_manifest(
                 raw, base_dir=base, queue_cfg=qcfg, history_lookup=hist, label=args.label or None,
                 capabilities=_defined_capabilities(store, queue_name),
+                hosts=_queue_hosts(store, queue_name) if pinned else None,
+                team=_team(store, args, _resolve_who(store, args.who)) if pinned else None,
             )
             if args.verbose:
                 for w in warns:
@@ -1382,6 +1413,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 })
                 if isinstance(val.get("persistent_pool"), dict):
                     items[-1]["persistent_pool"] = val["persistent_pool"]
+                if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
+                    items[-1]["checkouts"] = val["checkouts"]
             if args.json:
                 print(json.dumps({"queue": queue_name, "capabilities": probes, "local": local_caps,
                                   "workers": items}, indent=2))
@@ -1402,11 +1435,16 @@ def run_cli(argv: list[str] | None = None) -> int:
                 gens = (f" generations={pool.get('ready', 0)}/{pool.get('generations', 0)}/{pool.get('limit', 0)} ready"
                         f" ({float(pool.get('ready_bytes') or 0) / 2**30:.1f}G, {pool.get('ready_size_unknown', 0)}"
                         f" unmeasured)") if pool else ""
+                co = it.get("checkouts") or {}
+                cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
+                       f" from {co.get('url')}") if co.get("url") else ""
+                if isinstance(co.get("unusable"), dict):  # the dispatcher's git URL it did not adopt
+                    cos += f" checkouts: unusable {co['unusable'].get('url')}: {co['unusable'].get('reason')}"
                 print(
                     f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
                     f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{gens}"
+                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{gens}{cos}"
                 )
             return 0
 
