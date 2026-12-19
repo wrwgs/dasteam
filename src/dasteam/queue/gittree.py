@@ -1,5 +1,6 @@
-"""Git for the queue: its one git command (`git`), and the tree of a Git checkout as it is
-(docs/queue.md, "Archive transfer"; docs/machines.md, "Git server").
+"""Git for the queue: its one git command (`git`), a repository's garbage collection by its owner
+(`gc_auto`), and the tree of a Git checkout as it is (docs/queue.md, "Archive transfer";
+docs/machines.md, "Git server").
 
 `write_tree(top, tmp)` writes the tree the checkout at `top` would have if its working tree were
 committed now: tracked changes, untracked files and deletions included, ignored files left out by
@@ -27,6 +28,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 
 GITLINK_MODE = b"160000"
 GITLINK_REASON = "the tree holds a submodule (gitlink)"
@@ -47,11 +49,36 @@ def git_env(**extra: str) -> dict[str, str]:
 
 def git(*args: str, cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,
         input: bytes | None = None) -> bytes:
-    """Run git with `args` (stdin `input`, else none); its stdout, or `GitError` with its stderr."""
+    """Run git with `args` (stdin `input`, else none); its stdout, or `GitError` with its stderr.
+    No command starts git's automatic maintenance (`gc --auto`, `maintenance run --auto`): the
+    owner of a repository runs it in the foreground (`gc_auto`)."""
+    return _run(("-c", "maintenance.auto=false", "-c", "gc.auto=0", *args), cwd=cwd, env=env, input=input)[0]
+
+
+def gc_auto(git_dir: str | os.PathLike[str]) -> str:
+    """Git's automatic garbage collection of the repository `git_dir`, in the foreground
+    (`gc --auto`, not detached): it packs and prunes only when the repository's own thresholds
+    (`gc.auto`, `gc.autoPackLimit`) are passed, by git's default expiry. The one queue git command
+    without `git`'s `gc.auto=0`, which would make it do nothing. Its caller is the repository's
+    owner and decides what it runs under (`source.gc`, `CheckoutPool.gc`). Returns the run's log
+    line: the repository, the outcome (`ok`, with git's warning if it gave one, or `failed` and
+    why) and the elapsed time."""
+    t0 = time.monotonic()
     try:
-        # The caller owns the repository's lifetime: no command may leave an automatic writer behind.
-        res = subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
-                             cwd=cwd, env=env if env is not None else git_env(),
+        _, err = _run(("-c", "maintenance.auto=false", "-c", "gc.autoDetach=false",
+                       "--git-dir", os.fspath(git_dir), "gc", "--auto", "--quiet"))
+        warning = os.fsdecode(err).strip().replace("\n", " ")[:400]
+        outcome = f"ok ({warning})" if warning else "ok"
+    except GitError as e:
+        outcome = f"failed: {e}"
+    return f"git gc --auto of {os.fspath(git_dir)}: {outcome} in {time.monotonic() - t0:.1f} s"
+
+
+def _run(args: tuple[str, ...], *, cwd: str | os.PathLike[str] | None = None, env: dict[str, str] | None = None,
+         input: bytes | None = None) -> tuple[bytes, bytes]:
+    """Run git with `args`; its stdout and stderr, or `GitError` with its stderr."""
+    try:
+        res = subprocess.run(["git", *args], cwd=cwd, env=env if env is not None else git_env(),
                              input=input, stdin=subprocess.DEVNULL if input is None else None,
                              capture_output=True, check=False)
     except OSError as e:
@@ -59,7 +86,7 @@ def git(*args: str, cwd: str | os.PathLike[str] | None = None, env: dict[str, st
     if res.returncode != 0:
         detail = os.fsdecode(res.stderr).strip().replace("\n", " ")[:400]
         raise GitError(f"git {_verb(args)}: {detail or f'exit {res.returncode}'}")
-    return res.stdout
+    return res.stdout, res.stderr
 
 
 def _verb(args: tuple[str, ...]) -> str:
