@@ -8,6 +8,8 @@ import io
 import json
 import os
 import tempfile
+import threading
+import time
 import unittest
 import zlib
 from contextlib import redirect_stderr, redirect_stdout
@@ -399,6 +401,36 @@ class TestLogArchive(unittest.TestCase):
         self.assertTrue(names and all(n.startswith("queue-q.jsonl.") and n.endswith(".gz") for n in names), names)
         lines = list(rundata._lines(log_files(log.path, self.logs / "archive")))
         self.assertEqual([json.loads(ln)["t"] for ln in lines], [float(i) for i in range(40)])
+
+    def test_appends_from_two_threads_never_rotate_at_once(self) -> None:
+        """The dispatcher's tick and its sweep thread append to one log: a rotation (size check,
+        replace) of one must not overlap the rotation or the write of the other, or both move the file
+        and lines are lost."""
+        log = QueueEventLog(self.logs, "q")
+        log.event("tick", 0.0, pad="x" * 200)
+        real_replace = os.replace
+        active = peak = 0
+        guard = threading.Lock()
+
+        def slow_replace(src: Path, dst: Path) -> None:
+            nonlocal active, peak
+            with guard:
+                active += 1
+                peak = max(peak, active)
+            time.sleep(0.2)
+            real_replace(src, dst)
+            with guard:
+                active -= 1
+
+        with mock.patch.object(QueueEventLog, "_rotate_bytes", return_value=100), \
+                mock.patch("dasteam.queue.eventlog.os.replace", slow_replace):
+            threads = [threading.Thread(target=log.event, args=("tick", float(i)), kwargs={"pad": "y" * 200})
+                       for i in (1, 2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(peak, 1, "two rotations moved the log at once")
 
     def test_without_an_archive_a_rotation_drops_the_oldest_file_as_before(self) -> None:
         log = QueueEventLog(self.logs, "q")
