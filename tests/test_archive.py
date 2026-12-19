@@ -61,7 +61,7 @@ def _checkout(root: Path, files: dict[str, str]) -> Path:
 
 
 SOURCES = {"pkg/A.lean": "def a := 1", "pkg/lean-toolchain": "v4", "dep/B.lean": "def b := 2", ".gitignore": ".lake\n"}
-OUTPUTS = ["pkg/.lake"]
+OUTPUTS = ["self/pkg/.lake"]
 
 
 class ArchiveCase(unittest.TestCase):
@@ -97,10 +97,11 @@ class ArchiveCase(unittest.TestCase):
 
     def key(self) -> str:
         return archive.build_key(self.built_from, ["lake", "build"], str(self.home / "pkg"),
-                                 [str(self.home / "pkg/.lake")], {"PATH": "/bin", "QUEUE_TOKEN": "t"}, str(self.home))
+                                 [str(self.home / "pkg/.lake")], {"PATH": "/bin", "QUEUE_TOKEN": "t"}, {"self": str(self.home)})
 
     def pack(self) -> tuple[bool, str]:
-        return archive.pack(self.archives, self.key(), self.home, OUTPUTS, self.ident(self.home), self.built_from)
+        return archive.pack(self.archives, self.key(), {"self": str(self.home)}, OUTPUTS, self.ident(self.home),
+                            self.built_from)
 
 
 class TestPackUnpack(ArchiveCase):
@@ -109,31 +110,31 @@ class TestPackUnpack(ArchiveCase):
         self.assertTrue(ok, what)
         self.assertTrue(archive.paths(self.archives, self.key())[0].name.endswith(".tar.zst"))
         tgt = self.target()
-        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))
+        ok, what = archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))
         self.assertTrue(ok, what)
         for rel in ("pkg/.lake/build/lib/A.olean", "pkg/.lake/build/lib/New.olean"):
             self.assertEqual((tgt / rel).read_bytes(), (self.home / rel).read_bytes())
-        src_st, tgt_st = (self.home / OUTPUTS[0] / "build/lib/A.olean").stat(), (tgt / OUTPUTS[0] / "build/lib/A.olean").stat()
+        src_st, tgt_st = (self.home / "pkg/.lake/build/lib/A.olean").stat(), (tgt / "pkg/.lake/build/lib/A.olean").stat()
         self.assertEqual(int(src_st.st_mtime), int(tgt_st.st_mtime))
 
     def test_a_tree_differing_in_one_source_file_does_not(self) -> None:
         # The file is outside the build's directory (pkg/): in dep/, which it reads as a path dependency.
         self.assertTrue(self.pack()[0])
         tgt = self.target({"dep/B.lean": "def b := 5"})
-        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))
+        ok, what = archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))
         self.assertFalse(ok)
         self.assertIn("other sources", what)
         self.assertFalse((tgt / "pkg/.lake").exists())
 
     def test_an_unknown_identity_does_not(self) -> None:
         self.assertTrue(self.pack()[0])
-        self.assertFalse(archive.unpack(self.archives, self.key(), self.target(), None)[0])
+        self.assertFalse(archive.unpack(self.archives, self.key(), {"self": str(self.target())}, None)[0])
 
     def test_a_lost_archive_is_a_miss(self) -> None:
         self.assertTrue(self.pack()[0])
         archive.paths(self.archives, self.key())[0].unlink()
         tgt = self.target()
-        ok, what = archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))
+        ok, what = archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))
         self.assertFalse(ok)
         self.assertIn("not there", what)
 
@@ -157,7 +158,7 @@ class TestPackUnpack(ArchiveCase):
         (self.home / "dep/B.lean").write_text("def b := 9")
         (self.home / "dep/New.lean").write_text("def new := 1")
         (self.home / "pkg/build-output.txt").write_text("changed output")
-        ok, what = archive.pack(self.archives, self.key(), self.home, ["pkg/build-output.txt"],
+        ok, what = archive.pack(self.archives, self.key(), {"self": str(self.home)}, ["self/pkg/build-output.txt"],
                                 self.ident(self.home), self.built_from)
         self.assertFalse(ok)
         self.assertIn("dep/B.lean", what)
@@ -169,7 +170,7 @@ class TestPackUnpack(ArchiveCase):
         (self.home / "pkg/build-output.txt").write_text("built output")
         self.stable_build_identity()
         (self.home / "pkg/build-output.txt").write_text("changed output")
-        ok, what = archive.pack(self.archives, self.key(), self.home / "pkg", ["build-output.txt"],
+        ok, what = archive.pack(self.archives, self.key(), {"self": str(self.home / "pkg")}, ["self/build-output.txt"],
                                 self.ident(self.home / "pkg"), self.built_from)
         self.assertFalse(ok)
         self.assertIn("declared outputs are not ignored by git", what)
@@ -177,7 +178,7 @@ class TestPackUnpack(ArchiveCase):
     def test_a_nested_pack_root_dot_does_not_cover_unrelated_repository_paths(self) -> None:
         self.stable_build_identity()
         (self.home / "dep/B.lean").write_text("def b := 9")
-        ok, what = archive.pack(self.archives, self.key(), self.home / "pkg", ["."],
+        ok, what = archive.pack(self.archives, self.key(), {"self": str(self.home / "pkg")}, ["self"],
                                 self.ident(self.home / "pkg"), self.built_from)
         self.assertFalse(ok)
         self.assertNotIn("declared outputs are not ignored by git", what)
@@ -196,7 +197,7 @@ class TestPackUnpack(ArchiveCase):
         self.assertNotIn("declared outputs are not ignored by git", what)
 
     def test_unknown_source_pack_refusal_is_unchanged(self) -> None:
-        ok, what = archive.pack(self.archives, self.key(), self.home, OUTPUTS, self.ident(self.home), None)
+        ok, what = archive.pack(self.archives, self.key(), {"self": str(self.home)}, OUTPUTS, self.ident(self.home), None)
         self.assertEqual((ok, what), (False, "the tree's sources changed since its build (or are unknown): not packed"))
 
     def test_command_line_pack_refusal_is_exit_65_with_paths(self) -> None:
@@ -205,7 +206,7 @@ class TestPackUnpack(ArchiveCase):
         env = {**os.environ, archive.IDENT_ENV: self.ident(self.home),
                "PYTHONPATH": str(Path(archive.__file__).resolve().parents[2])}
         refused = subprocess.run([sys.executable, "-m", "dasteam.queue.archive", "pack", "--dir", str(self.archives),
-                                  "--key", self.key(), "--root", str(self.home), "--built-from", self.built_from,
+                                  "--key", self.key(), "--root", f"self={self.home}", "--built-from", self.built_from,
                                   "--", *OUTPUTS], env=env, capture_output=True, text=True)
         self.assertEqual(refused.returncode, archive.ARCHIVE_MISS_EXIT, refused.stdout)
         self.assertIn("pkg/A.lean", refused.stdout)
@@ -215,7 +216,7 @@ class TestPackUnpack(ArchiveCase):
         tgt = self.target()
         with mock.patch.dict(os.environ, {"PATH": str(self.tmp / "no-bin")}):
             self.assertIn("zstd", str(archive.zstd_missing()))
-            ok, what = archive.unpack(self.archives, self.key(), tgt, self.built_from)
+            ok, what = archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.built_from)
             self.assertEqual((ok, what), (False, "the zstd binary is not on PATH"))
             self.assertFalse((tgt / "pkg/.lake").exists())
 
@@ -226,14 +227,14 @@ class TestPackUnpack(ArchiveCase):
         cache.write_bytes(b"cached")
         (tgt / "pkg/.lake/build/lib").mkdir(parents=True)
         os.link(cache, tgt / "pkg/.lake/build/lib/A.olean")
-        self.assertTrue(archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))[0])
+        self.assertTrue(archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))[0])
         self.assertEqual(cache.read_bytes(), b"cached")
         self.assertEqual((tgt / "pkg/.lake/build/lib/A.olean").read_bytes(), b"olean-A" * 100)
 
     def test_the_key_names_no_host_tree_and_no_attempt(self) -> None:
         tgt = self.target()
         theirs = archive.build_key(self.ident(tgt), ["lake", "build"], str(tgt / "pkg"), [str(tgt / "pkg/.lake")],
-                                   {"PATH": "/bin", "QUEUE_TOKEN": "other"}, str(tgt))
+                                   {"PATH": "/bin", "QUEUE_TOKEN": "other"}, {"self": str(tgt)})
         self.assertEqual(theirs, self.key())
 
     def test_command_line_exit_status(self) -> None:
@@ -241,13 +242,44 @@ class TestPackUnpack(ArchiveCase):
                "PYTHONPATH": str(Path(archive.__file__).resolve().parents[2])}
         base = [sys.executable, "-m", "dasteam.queue.archive"]
         common = ["--dir", str(self.archives), "--key", self.key()]
-        rc = subprocess.run([*base, "pack", *common, "--root", str(self.home), "--built-from", self.built_from,
+        rc = subprocess.run([*base, "pack", *common, "--root", f"self={self.home}", "--built-from", self.built_from,
                              "--", *OUTPUTS], env=env, capture_output=True).returncode
         self.assertEqual(rc, 0)
         tgt = self.target({"dep/B.lean": "other"})
-        miss = subprocess.run([*base, "unpack", *common, "--root", str(tgt)],
+        miss = subprocess.run([*base, "unpack", *common, "--root", f"self={tgt}"],
                               env={**env, archive.IDENT_ENV: self.ident(tgt)}, capture_output=True)
         self.assertEqual(miss.returncode, archive.ARCHIVE_MISS_EXIT, miss.stdout)
+
+
+class TestSecondRepository(ArchiveCase):
+    def test_outputs_in_a_second_repository_go_back_to_its_tree_wherever_it_is(self) -> None:
+        # The build wrote into the job's own repository and into its second one, `paired`; the
+        # fetching host's trees of both are elsewhere, and the one apart from the other.
+        paired = self.tmp / "paired"
+        (paired / "target/ci").mkdir(parents=True)
+        (paired / "target/ci/move").write_bytes(b"binary")
+        roots = {"self": str(self.home), "repos/paired": str(paired)}
+        writes = [str(self.home / "pkg/.lake"), str(paired / "target")]
+        key = archive.build_key(self.built_from, ["cargo", "build"], str(paired), writes, {}, roots)
+        outputs = sorted(archive.rooted(w, roots) or "" for w in writes)
+        self.assertEqual(outputs, ["repos/paired/target", "self/pkg/.lake"])
+        ok, what = archive.pack(self.archives, key, roots, outputs, self.built_from, self.built_from)
+        self.assertTrue(ok, what)
+        tgt, tgt_paired = self.target(), self.tmp / "w" / "co-1234"
+        tgt_paired.mkdir(parents=True)
+        there = {"self": str(tgt), "repos/paired": str(tgt_paired)}
+        ok, what = archive.unpack(self.archives, key, there, self.built_from)
+        self.assertTrue(ok, what)
+        self.assertEqual((tgt_paired / "target/ci/move").read_bytes(), b"binary")
+        self.assertEqual((tgt / "pkg/.lake/build/lib/New.olean").read_bytes(), b"olean-N")
+        # The key is the same from the other host's trees: it names the repositories, not the paths.
+        self.assertEqual(archive.build_key(self.built_from, ["cargo", "build"], str(tgt_paired),
+                                           [str(tgt / "pkg/.lake"), str(tgt_paired / "target")], {}, there), key)
+
+    def test_an_output_in_none_of_the_jobs_repositories_is_not_packed(self) -> None:
+        ok, what = archive.pack(self.archives, self.key(), {"self": str(self.home)}, ["/elsewhere/target"],
+                                self.built_from, self.built_from)
+        self.assertEqual((ok, what), (False, "outputs outside the job's repositories: /elsewhere/target"))
 
 
 class TestEvict(ArchiveCase):
@@ -276,7 +308,7 @@ class TestEvict(ArchiveCase):
         os.utime(meta_p, (time.time() - 1000, time.time() - 1000))
         self._archive("newer", 10, time.time() - 500)
         tgt = self.target()
-        self.assertTrue(archive.unpack(self.archives, self.key(), tgt, self.ident(tgt))[0])
+        self.assertTrue(archive.unpack(self.archives, self.key(), {"self": str(tgt)}, self.ident(tgt))[0])
         size = archive.record(self.archives, self.key())["size"]  # type: ignore[index]
         self.assertEqual(archive.evict(self.archives, size), ["newer"])
 

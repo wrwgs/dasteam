@@ -15,8 +15,6 @@ from unittest import mock
 from dasteam import ctrl
 from dasteam.config import load_config
 from dasteam.platform import singleton
-from dasteam.queue.dispatcher import Dispatcher
-from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import LocalStore
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -128,27 +126,6 @@ class TestCtrl(unittest.TestCase):
         self.assertEqual(self.run_ctrl("up", "bogus")[0], 64)
         (self.home / "config.toml").write_text('[monitor]\nmanager = "Priam"\ntopic = "t"\n', encoding="utf-8")
         self.assertEqual(load_config(home=self.home, allow_unsafe_fs=True).monitor, {"manager": "Priam", "topic": "t"})
-
-    def test_dispatcher_refuses_shards_running_on_another_host(self) -> None:
-        store = LocalStore(self.cfg)
-        try:
-            manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
-            job = store.submit_job(job_id="j1", queue_name="q", who="Dev", team="t", prio="medium", label="b", manifest=manifest)
-            sid = job["shards"][0]["shard_id"] if isinstance(job, dict) and job.get("shards") else \
-                store.list_jobs(queue_name="q")[0]["shards"][0]["shard_id"]
-            store.update_job_state(job_id="j1", state="running", shards=[
-                {"shard_id": sid, "state": "running", "attempt_host": "elsewhere", "started_at": 1.0}])
-            disp = Dispatcher(store, self.cfg, queue_name="q")
-            with self.assertRaises(RuntimeError) as cm:
-                disp.serve(once=True)
-            self.assertIn("1 on elsewhere", str(cm.exception))
-            self.assertIsNone(singleton.holder(self.home / "dispatcher-q.lock"))  # released on refusal
-            with mock.patch.object(Dispatcher, "tick", return_value={"running_shards": 0}) as tick:
-                self.assertEqual(Dispatcher(store, self.cfg, queue_name="q").serve(once=True, take_over=True), 0)
-            tick.assert_called_once()
-        finally:
-            store.close()
-
 
 class TestEventAlertsExpire(unittest.TestCase):
     def test_event_alerts_are_resolved_when_old(self) -> None:

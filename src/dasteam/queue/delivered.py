@@ -22,8 +22,6 @@ from collections.abc import Hashable
 from dataclasses import dataclass
 from typing import Any
 
-LOCAL = "local"  # the dispatcher's own host in `by_worker`
-
 
 @dataclass
 class _Run:
@@ -164,7 +162,7 @@ class DeliveredWindows:
 
     def trailing(self, now: float) -> dict[str, Any]:
         """The credits of the ticks in the trailing window (now - window_s, now]."""
-        by: dict[str, list[float]] = {LOCAL: [0.0, 0.0]}
+        by: dict[str, list[float]] = {}
         for t, credits in self._ticks:
             if t <= now - self.window_s:
                 continue

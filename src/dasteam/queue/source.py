@@ -15,21 +15,28 @@ every clone and worktree of one repository shares one object store. The submitte
 coordinator creates a project's repository (`ensure_bare`, asked through the store before the push)
 and names the job's commit (`promote`, asked through the store once the job is inserted). Submit
 pushes the commit to `refs/queue/incoming/<time>-<nonce>` before the job is inserted (so a job never
-names a commit the server lacks), then the coordinator moves that ref to `refs/queue/<job>`. The
+names a commit the server lacks), then the coordinator moves that ref to `refs/queue/<job>`. A
+clean checkout's commit is its `HEAD`, which submit does not push when the coordinator already has
+it (`queue_has_commit`): the coordinator then names it the job's directly. The
 server keeps the snapshot's real parent as `refs/queue/base/<parent>`, with an atomic per-base
 last-used file beside the bare repository. The dispatcher's sweep (`sweep`) deletes
 `refs/queue/<job>` of jobs no longer active, incoming refs older than `INCOMING_TTL_S`, and base
 refs unused for `BASE_TTL_S`, except a base of an active job. Workers keep protocol v2 and can
 fetch any object the server still holds, even after its ref goes; snapshot-only objects are left
 to git's default expiry, while recent real history stays reachable and need not be pushed again.
+
+A job may have second repositories (`queue.toml` `[repositories] <name> = { env = "<VAR>" }`): the
+checkout holding the value of `<VAR>` becomes a commit of its own, taken as the workspace's is,
+pushed to its own project's repository and named `refs/queue/repos/<name>/<job>` (`repo_ref`); the
+sweep deletes those with the job's. The manifest records them under `source["repositories"]`.
 No queue git command runs git's automatic gc (`gittree.git`); after each sweep the dispatcher runs
 it in the foreground for every bare repository (`gc`), which packs and prunes by git's own
 thresholds and expiry.
 
-A job gets no commit, and is placed as a job of a queue without a git server (its shards run in
-host trees or the shared workspace, spread per shard), when its workspace is not in a Git checkout,
-`HEAD` has no commit, the index has unmerged entries, the tree holds a gitlink (a submodule: its
-content would not be in the commit), or git or the server fails; `snapshot` returns the reason. An
+A job gets no commit, and submit refuses it (a worker runs every shard in a checkout of its
+job's commit), when its workspace is not in a Git checkout, `HEAD` has no commit,
+the index has unmerged entries, the tree holds a gitlink (a submodule: its content would not be in
+the commit), or git or the server fails; `snapshot` returns the reason. An
 untracked, not ignored file over the per-file limit, or untracked files totalling more than the
 total limit, refuse the submit (`SnapshotRefused`), naming the file or the total, its size and the
 limit; the per-file limit is checked first.
@@ -44,15 +51,16 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from ..util import UsageError, atomic_write_text
-from .gittree import GITLINK_REASON, GitError, gc_auto, git, toplevel, write_tree
+from .gittree import GITLINK_REASON, GitError, gc_auto, git, toplevel, untracked, write_tree
 
 INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
 BASE_REFS = f"{JOB_REFS}base/"
 RESULT_REFS = f"{JOB_REFS}results/"  # a writing shard's result (`results.RESULT_REFS`)
+REPO_REFS = f"{JOB_REFS}repos/"  # a job's second repository's commit (`repo_ref`)
 INCOMING_TTL_S = 86400.0
 BASE_TTL_S = 14 * 86400.0
 _COMMITTER = {
@@ -68,17 +76,21 @@ class SnapshotRefused(UsageError):
 @dataclass(frozen=True)
 class Snapshot:
     """A job's commit: its project (bare repository name), commit, tree, the checkout root it was
-    taken of, and the incoming ref that holds it on the server until `promote`."""
+    taken of, and the incoming ref that holds it on the server until `promote` (None: nothing was
+    pushed, the server had the commit). `clean`: the checkout was its `HEAD`'s tree, and the
+    commit is `HEAD` itself, real history."""
 
     project: str
     commit: str
     tree: str
     root: str
-    incoming: str
+    incoming: str | None
+    clean: bool = False
 
-    def manifest_source(self) -> dict[str, str]:
+    def manifest_source(self) -> dict[str, Any]:
         """What the job's manifest records (`source`)."""
-        return {"project": self.project, "commit": self.commit, "tree": self.tree, "root": self.root}
+        return {"project": self.project, "commit": self.commit, "tree": self.tree, "root": self.root,
+                **({"clean": True} if self.clean else {})}
 
 
 def bare_path(git_root: str | os.PathLike[str], project: str) -> Path:
@@ -135,17 +147,14 @@ def ensure_bare(path: Path) -> Path:
     return path
 
 
-def _untracked_sizes(root: str, limit_bytes: int) -> tuple[tuple[str, int] | None, int]:
-    """The first untracked, not ignored file of the checkout at `root` larger than `limit_bytes`
-    (or None), and the total size of all of them. A symbolic link is a few bytes in the commit,
-    whatever it points to."""
-    out = git("-C", root, "ls-files", "-z", "--others", "--exclude-standard")
+def _untracked_sizes(root: str, files: list[str], limit_bytes: int) -> tuple[tuple[str, int] | None, int]:
+    """The first of the untracked, not ignored files `files` of the checkout at `root`
+    (`gittree.untracked`) larger than `limit_bytes` (or None), and the total size of all of
+    them. A symbolic link is a few bytes in the commit, whatever it points to."""
     first: tuple[str, int] | None = None
     total = 0
-    for rel in out.split(b"\0"):
-        if not rel:
-            continue
-        path = os.path.join(os.fsencode(root), rel)
+    for rel in files:
+        path = os.path.join(root, rel)
         try:
             st = os.lstat(path)
         except OSError:
@@ -154,7 +163,7 @@ def _untracked_sizes(root: str, limit_bytes: int) -> tuple[tuple[str, int] | Non
             continue
         total += st.st_size
         if first is None and st.st_size > limit_bytes:
-            first = (os.fsdecode(rel), st.st_size)
+            first = (rel, st.st_size)
     return first, total
 
 
@@ -176,11 +185,14 @@ def project_of(root: str) -> str:
 
 def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], *,
              ensure_project: Callable[[str], str | None],
-             max_untracked_bytes: int, max_untracked_total_bytes: int) -> tuple[Snapshot | None, str | None]:
+             max_untracked_bytes: int, max_untracked_total_bytes: int,
+             has_commit: Callable[[str, str], bool] | None = None) -> tuple[Snapshot | None, str | None]:
     """The commit of the checkout holding `workspace`, pushed to its project's bare repository
     at the git server `remote` (module docstring), which `ensure_project(project)` has the coordinator create
     before the push (it returns why it could not, or None); else None and the reason the job has no
-    commit.
+    commit. A checkout at its `HEAD`'s tree (clean) is `HEAD` itself, and it is not pushed when
+    the server has it (`has_commit(project, commit)`, asked of the coordinator): a clean tree costs
+    what `git status` costs (`gittree.write_tree`).
     Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`, else for untracked
     files totalling more than `max_untracked_total_bytes`."""
     root, why = toplevel(workspace)
@@ -189,7 +201,8 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
     try:
         if git("-C", root, "ls-files", "--unmerged"):
             return None, "the index has unmerged entries"
-        big, total = _untracked_sizes(root, max_untracked_bytes)
+        files = untracked(root)
+        big, total = _untracked_sizes(root, files, max_untracked_bytes)
         if big is not None:
             raise SnapshotRefused(
                 f"untracked file {os.path.join(root, big[0])} is {_mib(big[1])}, over the "
@@ -205,35 +218,83 @@ def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], 
         if refused is not None:
             return None, f"the coordinator has no repository for project {project}: {refused}"
         with tempfile.TemporaryDirectory(prefix="queue-snapshot-") as td:
-            tree, env = write_tree(root, td)
+            tree, env = write_tree(root, td, files)
             if tree is None:
                 return None, GITLINK_REASON
             env.update(_COMMITTER)
-            commit = git("-C", root, "commit-tree", tree, "-p", "HEAD", "-m", f"queue snapshot of {root}",
-                         env=env).decode().strip()
-            incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"
-            git("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
-                "push", "--quiet", "--no-verify", project_url(remote, project), f"{commit}:{incoming}", env=env)
+            head, head_tree = git("-C", root, "rev-parse", "HEAD^{commit}", "HEAD^{tree}", env=env).decode().split()
+            clean = tree == head_tree
+            if clean:
+                commit = head
+            else:
+                commit = git("-C", root, "commit-tree", tree, "-p", "HEAD", "-m", f"queue snapshot of {root}",
+                             env=env).decode().strip()
+            incoming: str | None = None
+            if not (clean and has_commit is not None and has_commit(project, commit)):
+                incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"
+                git("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
+                    "push", "--quiet", "--no-verify", project_url(remote, project), f"{commit}:{incoming}", env=env)
     except GitError as e:
         return None, f"git: {e}"
-    return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming), None
+    return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming, clean=clean), None
 
 
-def promote(git_root: str | os.PathLike[str], snap: Snapshot, job: str) -> None:
-    """Name the job's commit and its real-history base, and drop its incoming ref atomically."""
+def snapshot_repositories(snap: Snapshot, repositories: Mapping[str, str], env: Mapping[str, str],
+                          remote: str | os.PathLike[str], *, ensure_project: Callable[[str], str | None],
+                          max_untracked_bytes: int, max_untracked_total_bytes: int,
+                          has_commit: Callable[[str, str], bool] | None = None,
+                          ) -> tuple[dict[str, Snapshot] | None, str | None]:
+    """The commits of the job's second repositories (`repositories`: name -> variable), each of
+    the checkout holding the variable's value in `env`, taken and pushed as `snapshot` takes the
+    workspace's (`snap`); a variable `env` lacks names none. None and the reason when one cannot
+    be taken, or when one checkout holds another or the workspace's: then the job has no commit.
+    Raises `SnapshotRefused` as `snapshot` does."""
+    out: dict[str, Snapshot] = {}
+    roots = {"the workspace": snap.root}
+    for name, var in sorted(repositories.items()):
+        value = env.get(var)
+        if not value:
+            continue
+        got, why = snapshot(value, remote, ensure_project=ensure_project, max_untracked_bytes=max_untracked_bytes,
+                            max_untracked_total_bytes=max_untracked_total_bytes, has_commit=has_commit)
+        if got is None:
+            return None, f"repository {name} ({var}={value}): {why}"
+        mine = os.path.join(got.root, "")
+        for other, root in roots.items():
+            theirs = os.path.join(root, "")
+            if mine.startswith(theirs) or theirs.startswith(mine):
+                return None, f"repository {name} ({var}={value}) is the checkout {got.root}, which holds or is in that of {other} ({root})"
+        roots[f"repository {name}"] = got.root
+        out[name] = got
+    return out, None
+
+
+def promote(git_root: str | os.PathLike[str], snap: Snapshot, job: str, repository: str | None = None) -> None:
+    """Name the job's commit (`repository`: the commit of that second repository of the job) and
+    its real-history base, and drop its incoming ref atomically."""
     bare = bare_path(git_root, snap.project)
     if not re.fullmatch(r"[A-Za-z0-9._-]+", job):
         raise GitError(f"job id {job!r} is no ref name")
-    parent = git("--git-dir", str(bare), "rev-parse", "--verify", f"{snap.commit}^").decode().strip()
+    if repository is not None and not re.fullmatch(r"[A-Za-z0-9._-]+", repository):
+        raise GitError(f"repository {repository!r} is no ref name")
+    ref = job_ref(job) if repository is None else repo_ref(repository, job)
+    # The real-history base: a clean commit is real history itself, a snapshot's is its parent.
+    parent = git("--git-dir", str(bare), "rev-parse", "--verify",
+                 f"{snap.commit}^{{commit}}" if snap.clean else f"{snap.commit}^").decode().strip()
     # One file per base needs no shared index or lock; replacement is atomic and survives restarts.
     atomic_write_text(_base_used_path(bare, parent), f"{time.time()}\n")
     git("--git-dir", str(bare), "update-ref", "--stdin",
-        input=(f"create {JOB_REFS}{job} {snap.commit}\ndelete {snap.incoming}\n"
-               f"update {BASE_REFS}{parent} {parent}\n").encode())
+        input=(f"create {ref} {snap.commit}\n" + (f"delete {snap.incoming}\n" if snap.incoming else "")
+               + f"update {BASE_REFS}{parent} {parent}\n").encode())
 
 
 def job_ref(job: str) -> str:
     return f"{JOB_REFS}{job}"
+
+
+def repo_ref(repository: str, job: str) -> str:
+    """The ref of job `job`'s commit of its second repository `repository`."""
+    return f"{REPO_REFS}{repository}/{job}"
 
 
 def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], now: float, *,
@@ -269,14 +330,19 @@ def sweep(git_root: str | os.PathLike[str], is_active: Callable[[str], bool], no
                 stamp = ref[len(INCOMING):].split("-", 1)[0]
                 if not stamp.isdigit() or now - int(stamp) > INCOMING_TTL_S:
                     gone.append(ref)
+            elif ref.startswith(REPO_REFS):
+                (active if is_active(ref.rsplit("/", 1)[-1]) else gone).append(ref)
             elif is_active(ref[len(JOB_REFS):]):
                 active.append(ref)
             else:
                 gone.append(ref)
-        protected = {
-            git("--git-dir", str(bare), "rev-parse", "--verify", f"{ref}^").decode().strip()
-            for ref in active
-        }
+        protected: set[str] = set()
+        for ref in active:  # a snapshot's base is its parent; a clean job's commit is its own base
+            for rev in (f"{ref}^", f"{ref}^{{commit}}"):
+                try:
+                    protected.add(git("--git-dir", str(bare), "rev-parse", "--verify", "--quiet", rev).decode().strip())
+                except GitError:
+                    pass  # a root commit has no parent
         expired_bases: list[str] = []
         for ref in refs:
             if not ref.startswith(BASE_REFS):

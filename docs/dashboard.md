@@ -34,12 +34,12 @@ For each managed team, the browser remembers the **Run on** choice, working dire
 
 A click (or a tap on a phone) on a host's chip in the queue header opens its card; a second click or a click elsewhere closes it. It shows what the snapshot has on that machine, and leaves a row out when its value is unknown:
 
-- local host (the dispatcher's) or remote worker and its host name; online, or offline with the age of its last heartbeat (a host is offline when its last heartbeat, the dispatcher's tick for the local host, is older than 30 s);
+- the worker and its host name; online, or offline with the age of its last heartbeat (a host is offline when its last heartbeat is older than 30 s);
 - containment, the kinds of shards a worker accepts, its capabilities in words (`probing` while it probes) and those it lacks with the reason;
 - CPU budget, CPU limit (its cores), the queue's CPU now (measured, and as counted for scheduling), throttled CPU;
 - memory available and the room the queue may still use, swap out, backpressure in words, held by or draining for an exclusive shard;
 - the jobs running on it: id, label, shards there, cores and memory there;
-- its memory by part: for the local host the parts of the header's memory bar (queue shards, services, local servers, rest, slab, free, which sum to its total), with the line “Rest: memory in use in the VM outside the queue shards, services and local servers: the agent CLIs (on Mac 1 the dev3 container, per the owner), other containers, kernel memory and VM overhead.”; for a remote worker only what its heartbeat reports (its shards' memory and free);
+- its memory by part: what its heartbeat reports (its shards' memory, its machine's services and free);
 - its queue CPU and memory available over the last hour, as two sparklines.
 
 A worker whose heartbeats stopped keeps its chip, marked offline, for an hour; its card then shows only what does not change between heartbeats. The last-hour series come from a ring buffer in the web process (one point per 30 s, the mean of that step's snapshots, at most 120 per machine); it starts empty when the page's server restarts, and the card then says since when it holds (`since the web started 12m ago`).
@@ -68,8 +68,6 @@ All optional, in `config.toml`; `listen` and `enabled` need `dasteam_ctrl restar
 # speech_lang = "en-US"     # the language of a terminal's microphone button (BCP 47); unset: the browser's
 # allowed_hosts = ["*.ts.net"]  # extra Host/Origin names the page answers (exact names or *.suffix)
 ```
-
-`[queue] local_name` sets what the page calls the dispatcher's host (default: its short host name).
 
 **Appearance** groups the choices in one popup. **Mode** is **System**, **Light** or **Dark**, always shown as the selected radio choice. A light pair and a dark pair each hold an independent **Page palette** and **Terminal palette**, chosen from `default`, `solarized`, `nord`, `contrast`, `rose-pine`, `dracula`, `gruvbox`, `everforest`, `catppuccin` or `tokyo-night`; the active pair is marked. System chooses the pair that follows the OS preference, while Light and Dark force their pair. Both pairs and the mode stay in `localStorage` as `dasteam-appearance`. On the first load, `dasteam-theme` and `dasteam-palette` migrate into that record and are removed, preserving the old choices.
 

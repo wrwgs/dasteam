@@ -55,7 +55,7 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
 | `medium` | Everything routine, including checks before a push | The default |
 | `low` | Censuses, bisects, sweeps, background gates | `--prio low`: it waits for room and never holds others |
 | `high` | A result someone is blocked on right now | `--prio high --reason "<why>"`; runs as `medium` (`high?`) until an architect of your team runs `queue approve <job>`. Submitted while the queue is busy, it starts nothing until approved, and a denial while the queue is busy refuses it as below |
-| exclusive | A measurement that needs its host quiet; it runs alone on the dispatcher host, remote workers continue (rare: interleaved A/B runs in one job need none) | `--exclusive "<why>"` with `"pools": {"exclusive": 1}`; waits for `queue approve` (`excl?` in the list, then `excl`); `queue deny` cancels it |
+| exclusive | A measurement that needs its host quiet; it runs alone on a host whose machine allows it, the others continue (rare: interleaved A/B runs in one job need none) | `--exclusive "<why>"` with `"pools": {"exclusive": 1}`; waits for `queue approve` (`excl?` in the list, then `excl`); `queue deny` cancels it |
 
 To move a queued or running job to another class: `queue prio <job> high|medium|low` (its submitter, or a manager or architect of its team). Shards not yet started run in the new class from the next plan; running shards keep theirs. `high` needs `--reason "<why>"` and runs as `medium` until approved, as at submit.
 

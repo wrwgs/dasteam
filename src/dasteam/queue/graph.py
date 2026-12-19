@@ -17,6 +17,10 @@ from .checks import SubmitRule, parse_submit_rules
 from .manifest import validate_manifest
 
 VAR_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# The one line for a `queue.toml` with `[services]`: a retired key, accepted and ignored (a
+# `queue.toml` is versioned with its project, and the queue runs old commits of it)
+SERVICES_IGNORED = ("queue.toml [services] is ignored: a shared service belongs to the machine, whose worker "
+                    "starts it from the machine's config ([queues.<queue>.services.<name>])")
 
 
 def discover_queue_file(start: Path | None = None) -> Path | None:
@@ -61,13 +65,37 @@ class QueueGraph:
         self.project: str = str(raw.get("project") or self.path.parent.name)
         self.queue_name: str = str(raw.get("queue") or self.project or "default")
         self.env_spec: dict[str, Any] = dict(raw.get("env") or {})
-        self.services: dict[str, Any] = dict(raw.get("services") or {})
+        # Notes for every job submitted under this file (`queue submit`, `queue run`).
+        self.notes: list[str] = [SERVICES_IGNORED] if "services" in raw else []
         self.defaults: dict[str, Any] = dict(raw.get("defaults") or {})
         self.nodes: dict[str, dict[str, Any]] = dict(raw.get("nodes") or {})
         self.generators: dict[str, dict[str, Any]] = dict(raw.get("generators") or {})
         self.recipes: dict[str, dict[str, Any]] = dict(raw.get("recipes") or {})
         # Checked for every shard submitted under this file (`queue submit`, `queue run`).
         self.submit_rules: list[SubmitRule] = parse_submit_rules(raw.get("submit"), str(self.path))
+        self.repositories: dict[str, str] = self._parse_repositories(raw.get("repositories"))
+
+    def _parse_repositories(self, raw: Any) -> dict[str, str]:
+        """`[repositories] <name> = { env = "<VAR>" }`: the job's second repositories, each named
+        by one of the project's variables (`project_env_names`), by name. At submit each becomes
+        a commit of its own (`source.snapshot`), checked out beside the workspace's on a worker."""
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            raise UsageError(f"{self.path}: [repositories] must be a table")
+        names = set(self.project_env_names())
+        out: dict[str, str] = {}
+        for name, entry in raw.items():
+            var = entry.get("env") if isinstance(entry, dict) else None
+            if not re.fullmatch(r"[A-Za-z0-9._-]+", str(name)) or name in (".", ".."):
+                raise UsageError(f"{self.path}: [repositories] name {name!r} is no ref component")
+            if not isinstance(var, str) or set(entry) != {"env"}:
+                raise UsageError(f"{self.path}: [repositories] {name} must be {{ env = \"<VAR>\" }}")
+            if var not in names:
+                raise UsageError(f"{self.path}: [repositories] {name} names {var}, which [env] does not declare "
+                                 "(required or optional)")
+            out[str(name)] = var
+        return out
 
     @classmethod
     def load(cls, path: str | Path) -> QueueGraph:
@@ -193,7 +221,7 @@ class QueueGraph:
             gen_name = rec.get("generator")
             if rec.get("label"):
                 label = str(rec["label"])
-            if "persistent_tree" in rec:
+            if "persistent_tree" in rec:  # retired: the manifest ignores it with a note
                 extra["persistent_tree"] = rec["persistent_tree"]
         elif target in self.generators:
             gen_name = target
@@ -285,6 +313,5 @@ class QueueGraph:
             "recipes": sorted(self.recipes.keys()),
             "generators": sorted(self.generators.keys()),
             "nodes": sorted(self.nodes.keys()),
-            "services": sorted(self.services.keys()),
             "required_env": list(self.env_spec.get("required") or []),
         }

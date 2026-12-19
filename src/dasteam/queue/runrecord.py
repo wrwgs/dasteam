@@ -29,7 +29,7 @@ class RunRecord:
 
     tokens: tuple[str, ...]  # full normalized command tokens (`manifest.normalize_cmd_tokens`)
     key_exact: str  # the shard's exact history key (project and the first 8 tokens)
-    machine: str  # worker name, or the queue's local name for the dispatcher's host
+    machine: str  # worker name (the queue's local name in a record from before every shard ran on a worker)
     start: float  # epoch seconds the run started
     wall_s: float  # wall seconds of the run
     status: str  # end state: "done", "failed" or "cancelled"

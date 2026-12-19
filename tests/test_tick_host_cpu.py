@@ -1,6 +1,6 @@
 """The tick event keeps each worker's host CPU as the worker measured it: the host's busy cores,
-the queue's, the CPU beside the queue and the throttled cores, under the names the tick event
-gives the dispatcher host's (docs/queue.md, "Host CPU in the tick event")."""
+the queue's, the CPU beside the queue and the throttled cores (docs/queue.md, "Host CPU in the tick
+event")."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker, worker_state_key
 from dasteam.store.db import LocalStore
+from test_git_source import worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -45,35 +46,31 @@ class TestWorkerHostCpuInTick(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_worker_entry_of_the_tick_event_has_its_host_cpu(self) -> None:
-        worker = QueueWorker(self.store, self.cfg, name="w1", queue_name="q", qcfg_override=self.qcfg,
-                             containment=PosixPgidBackend(), work_home=self.root / "w1")
+        worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
+                             containment=PosixPgidBackend(), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
         with mock.patch.object(worker.sampler, "sample", return_value=_metrics(5.0)), \
                 mock.patch.object(worker, "_cpu_throttled_cores", return_value=1.5):
             state = worker.tick()
         self.assertEqual(state["busy_cores"], 5.0)
-        disp = Dispatcher(self.store, self.cfg, queue_name="q", containment=PosixPgidBackend())
-        with mock.patch.object(disp.sampler, "sample", return_value=_metrics(1.0)):
-            disp.tick()
+        disp = Dispatcher(self.store, self.cfg, queue_name="q")
+        disp.tick()
         entry = _last_tick(disp)["workers"]["w1"]
         self.assertEqual(entry["busy_cores"], 5.0)
         self.assertEqual(entry["queue_busy"], state["queue_busy_cores"])
         self.assertEqual(entry["outside_busy"], state["outside_busy_cores"])
         self.assertEqual(entry["cpu_throttled_cores"], 1.5)
-        # The dispatcher host's stay where they were: at the top of the tick event.
-        self.assertEqual(_last_tick(disp)["busy_cores"], 1.0)
 
     def test_a_worker_that_does_not_report_them_has_none(self) -> None:
-        worker = QueueWorker(self.store, self.cfg, name="w1", queue_name="q", qcfg_override=self.qcfg,
-                             containment=PosixPgidBackend(), work_home=self.root / "w1")
+        worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
+                             containment=PosixPgidBackend(), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
         with mock.patch.object(worker.sampler, "sample", return_value=_metrics(5.0)):
             worker.tick()
         # A worker of an earlier version: its state has no host total.
         st = self.store.get_queue_meta("q", worker_state_key("w1"))
         st.pop("busy_cores", None)
         self.store.set_queue_meta("q", worker_state_key("w1"), st)
-        disp = Dispatcher(self.store, self.cfg, queue_name="q", containment=PosixPgidBackend())
-        with mock.patch.object(disp.sampler, "sample", return_value=_metrics(1.0)):
-            disp.tick()
+        disp = Dispatcher(self.store, self.cfg, queue_name="q")
+        disp.tick()
         entry = _last_tick(disp)["workers"]["w1"]
         self.assertNotIn("busy_cores", entry)
         self.assertIn("queue_busy", entry)

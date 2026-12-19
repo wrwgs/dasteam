@@ -9,7 +9,6 @@ import io
 import json
 import os
 import tempfile
-import time
 import unittest
 import uuid
 from pathlib import Path
@@ -23,6 +22,7 @@ from dasteam.queue.graph import QueueGraph
 from dasteam.queue.scheduler import Accounts, History, RunningShardView, effective_prio, plan
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError, now_ts
+from cluster import COMMIT, COORDINATOR, Cluster, git_server_toml, git_workspace, worker_view
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -94,9 +94,9 @@ class _CliCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
-        self.ws = Path(self.tmp.name) / "ws"
-        self.ws.mkdir()
-        (self.ws / ".git").mkdir()  # discovery stops here
+        self.ws = git_workspace(Path(self.tmp.name) / "ws")  # discovery stops here
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(git_server_toml(Path(self.tmp.name) / "git"))
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         for t in ("t", "solo"):
@@ -336,18 +336,17 @@ class TestHighPriorityApproval(_CliCase):
             return {
                 "id": jid, "who": jid, "team": "default", "prio": "high", "approval": approval, "state": "queued",
                 "created_at": now - 200, "cancel_requested": False, "cancel_shards": [],
-                "manifest": {"shards": [{"id": "s1", "cores": 15, "expected_s": 60.0, "writes": [], "pools": {},
+                "manifest": {"source": COMMIT, "shards": [{"id": "s1", "cores": 15, "expected_s": 60.0, "writes": [], "pools": {},
                                          "key_exact": f"k|{jid}", "key_family": "k|cmd"}]},
                 "shards": [{"shard_id": "s1", "state": "ready", "ready_at": now - 200}],
             }
 
         running = [RunningShardView(job_id="r", shard_id="s1", who="bob", team="default", prio="medium", writes=[],
                                     pools={}, bound_gib=2.0, mem_gib=2.0, counted_cores=8.0,
-                                    started_at=now - 60, expected_s=600.0)]
+                                    started_at=now - 60, expected_s=600.0, worker=COORDINATOR)]
 
         def _plan(job: dict) -> tuple:
-            pr = plan(jobs=[job], running=running, cores_effective=16.0, outside_busy_cores=0.0,
-                      mem_headroom_gib=64.0, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now)
+            pr = plan(jobs=[job], running=running, accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now, workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=running)])
             return pr.aged_hold_for, pr.blocked_reasons.get((job["id"], "s1"))
 
         # High holds the machine after aging_s (180 s); medium only after twice that.
@@ -382,23 +381,23 @@ class TestSubmitHints(_CliCase):
         # Another submitter's job is not part of Hector's series.
         self.assertNotIn("similar job", self.submit("Priam", cmd=("python3", "bench.py", "--seed", "9"))[2])
 
-    def test_overlapping_writes_with_another_job(self) -> None:
+    def test_overlapping_writes_with_another_job_are_no_note(self) -> None:
+        # Writes exclude each other only within one job's tree on one host (Q2).
         (self.ws / "a" / "b" / "c").mkdir(parents=True)
         q = lambda *w: self.q("submit", "--who", "Hector", "--cwd", str(self.ws), *w, "--", "true")
-        rc, out, _ = q("--writes", str(self.ws / "a" / "b" / "c"))
-        first = out.split()[0]
-        rc, out, err = q("--writes", str(self.ws / "a" / "b"))
+        q("--writes", str(self.ws / "a" / "b" / "c"))
+        rc, _, err = q("--writes", str(self.ws / "a" / "b"))
         self.assertEqual(rc, 0)
-        self.assertIn(f"writes {self.ws / 'a' / 'b'} contains job {first}'s {self.ws / 'a' / 'b' / 'c'}: "
-                      "they will not run together", err)
-        second = out.split()[0]
-        _, _, err = q("--writes", str(self.ws / "x"))
         self.assertNotIn("will not run together", err)
 
-        # `queue show` names the running shard a writes wait is for.
-        self.store.update_job_state(job_id=first, state="running", shards=[{"shard_id": "main", "state": "running"}])
-        self.store.update_job_state(job_id=second, shards=[{"shard_id": "main", "blocked_why": "writes"}])
-        self.assertIn(f"main waits for job {first}/main, which writes {self.ws / 'a' / 'b' / 'c'}", self.q("show", second)[1])
+    def test_a_writes_wait_names_the_running_shard_of_its_job(self) -> None:
+        # A shard of a job waiting for a running one of the same job (as two apply rows on one host).
+        job = {"id": "j", "manifest": {"workspace": "/ws", "shards": [
+            {"id": "W1", "writes": ["/ws/a/b/c"]}, {"id": "W2", "after": ["W1"], "writes": ["/ws/a/b"]}]},
+            "shards": [{"shard_id": "W1", "state": "running"},
+                       {"shard_id": "W2", "state": "ready", "blocked_why": "writes"}]}
+        self.assertEqual(checks.writes_holder(job, "W2"), "waits for W1, which writes /ws/a/b/c (this writes /ws/a/b)")
+        self.assertIsNone(checks.writes_holder(job, "W1"))
 
     def _record(self, key_exact: str, key_family: str, runs: int) -> None:
         for _ in range(runs):
@@ -427,17 +426,9 @@ class TestSubmitHints(_CliCase):
         self.assertNotIn("unprofiled", self.store.get_job(profiled)["manifest"]["shards"][0])
 
         # Each shard's start event says whether it was marked.
-        disp = Dispatcher(self.store, self.cfg, queue_name="default")
-        disp._acquire_lock()
-        try:
-            for _ in range(40):
-                disp.tick()
-                if not self.store.list_jobs(queue_name="default", active_only=True):
-                    break
-                time.sleep(0.25)
-        finally:
-            disp._release_lock()
-        events = [json.loads(ln) for ln in disp.events.path.read_text().splitlines()]
+        with Cluster(self.store, self.cfg, self.ws.parent) as c:
+            c.run([j["id"] for j in self.store.list_jobs(queue_name="default", active_only=True)])
+        events = [json.loads(ln) for ln in c.disp.events.path.read_text().splitlines()]
         marks = {e["job"]: e["unprofiled"] for e in events if e["ev"] == "start"}
         self.assertEqual((marks[jid], marks[profiled]), (True, False))
 

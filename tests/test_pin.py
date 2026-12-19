@@ -21,7 +21,7 @@ from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import worker_state_key
 from dasteam.util import EX_USAGE, UsageError
-from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, _Case
+from test_job_placement import BUILD_JOB, NO_BUILD_JOB, QUEUE, _Case, with_commit
 from test_requires import _CapCase, _SubmitCase
 
 WHY = "dasteam's own placement test"
@@ -38,7 +38,7 @@ class _PinCase(_Case):
                                         base_dir=self.ws, queue_cfg=pinning(self.cfg.queue_config(QUEUE)),
                                         check_paths=False, team="default")
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who="Hector", team="default", prio="medium",
-                              label=job_id, manifest=manifest)
+                              label=job_id, manifest=with_commit(manifest, self.ws))
 
     def show(self, job_id: str) -> str:
         out = io.StringIO()
@@ -48,11 +48,11 @@ class _PinCase(_Case):
 
 
 class TestPinnedHereWhereTheWorkerIsSooner(_PinCase):
-    """The dispatcher host has 1 core, mac2 8: unpinned, a job of width 2 goes to mac2
+    """The coordinator has 1 core, mac2 8: unpinned, a job of width 2 goes to mac2
     (`test_job_placement.TestPlacement`)."""
 
-    def test_a_job_pinned_to_the_dispatcher_host_runs_here(self) -> None:
-        here = self.cfg.queue_local_name
+    def test_a_job_pinned_to_the_coordinator_runs_here(self) -> None:
+        here = self.c.coordinator
         self.submit_pinned("j", BUILD_JOB, here)
         job = self.ticks("j")
         self.assertEqual((job["state"], self.worker.started), ("done", []))
@@ -89,7 +89,7 @@ class TestPinnedToTheWorkerWhereHereTies(_PinCase):
 
 class TestPinnedHostMayNotRunIt(_CapCase):
     """mac2 lacks torch, which t1 requires: pinned to mac2, t1 waits with mac2's reason, although
-    the dispatcher host has torch; t2 runs on mac2."""
+    the coordinator has torch; t2 runs on mac2."""
 
     local_has_torch = True
 
@@ -99,7 +99,7 @@ class TestPinnedHostMayNotRunIt(_CapCase):
                                         base_dir=self.ws, queue_cfg=pinning(self.cfg.queue_config(QUEUE)),
                                         check_paths=False, team="default")
         self.store.submit_job(job_id="j", queue_name=QUEUE, who="Hector", team="default", prio="medium",
-                              label="j", manifest=manifest)
+                              label="j", manifest=with_commit(manifest, self.ws))
         self.until(lambda: self.rows(self.store.get_job("j"))["t2"]["state"] == "done")
         self.rounds(2)
         rows = self.rows(self.store.get_job("j"))
@@ -114,10 +114,7 @@ class TestSubmit(_SubmitCase):
 
     def setUp(self) -> None:
         super().setUp()
-        self.home.mkdir(exist_ok=True)
-        teams = "" if self.pin_teams is None else f"pin_teams = {json.dumps(self.pin_teams)}\n"
-        (self.home / "config.toml").write_text(f"[queues.{QUEUE}]\n{teams}")
-        self.dispatcher_defines({})  # the dispatcher published its host's name
+        self.write_config("" if self.pin_teams is None else f"pin_teams = {json.dumps(self.pin_teams)}", QUEUE)
         self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
 
     def pinned(self, *pin: str) -> tuple[int, str]:
@@ -148,8 +145,7 @@ class TestSubmit(_SubmitCase):
     def test_an_unknown_host_is_refused_naming_the_hosts(self) -> None:
         rc, err = self.pinned("--pin", "mac9", "--pin-reason", WHY)
         self.assertEqual(rc, EX_USAGE)
-        self.assertIn(f"pin 'mac9': not a host of this queue (hosts: {', '.join(sorted([self.cfg.queue_local_name, 'mac2']))})",
-                      err)
+        self.assertIn("pin 'mac9': not a host of this queue (hosts: mac2)", err)
         self.nothing_stored()
 
     def test_the_pin_is_recorded_on_the_job_and_shown(self) -> None:
@@ -160,10 +156,6 @@ class TestSubmit(_SubmitCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(queue_cli(["--home", str(self.home), "show", job["id"]]), 0)
         self.assertIn(f"pinned to mac2: {WHY}", out.getvalue())
-
-    def test_the_dispatcher_host_may_be_named(self) -> None:
-        self.assertEqual(self.pinned("--pin", self.cfg.queue_local_name, "--pin-reason", WHY)[0], 0)
-        self.assertEqual(self.stored()["manifest"]["pin"]["host"], self.cfg.queue_local_name)
 
     def test_a_manifest_pin_is_the_flags(self) -> None:
         path = self.root / "m.json"
@@ -216,7 +208,7 @@ class TestSubmit(_SubmitCase):
         self.assertNotIn("pin", self.stored()["manifest"])
 
     def write_pin_teams(self, teams: list[str]) -> None:
-        (self.home / "config.toml").write_text(f"[queues.{QUEUE}]\npin_teams = {json.dumps(teams)}\n")
+        self.write_config(f"pin_teams = {json.dumps(teams)}", QUEUE)
 
     def test_a_pin_must_be_a_host_name(self) -> None:
         with self.assertRaisesRegex(UsageError, "'pin' must be a host name"):
@@ -233,9 +225,8 @@ class TestSubmitWithoutPinTeams(_SubmitCase):
         self.store.set_queue_meta(QUEUE, worker_state_key("mac2"), {"name": "mac2", "t": time.time(), "units": {}})
 
     def test_every_pin_is_refused(self) -> None:
-        for config in (f"[queues.{QUEUE}]\n", f"[queues.{QUEUE}]\npin_teams = []\n"):
-            self.home.mkdir(exist_ok=True)
-            (self.home / "config.toml").write_text(config)
+        for config in ("", "pin_teams = []"):
+            self.write_config(config, QUEUE)
             rc, err = self.submit("--cwd", str(self.ws), "--no-writes", "--after", "none",
                                   "--pin", "mac2", "--pin-reason", WHY, "--", "true")
             self.assertEqual(rc, EX_USAGE)

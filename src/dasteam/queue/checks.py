@@ -1,19 +1,18 @@
 """Checks at submission and hints at completion: a project's `[[submit.rule]]` table, `long`
-declarations against history, serial submissions, recurring commands without a `profile`, writes
-that overlap another job's, and what a finished job's shards used against what they declared."""
+declarations against history, serial submissions, recurring commands without a `profile`, and
+what a finished job's shards used against what they declared."""
 
 from __future__ import annotations
 
 import math
-import os
 import re
 from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
 from ..util import UsageError
-from .manifest import paths_overlap
-from .scheduler import shard_specs
+from .manifest import paths_inside, paths_overlap
+from .scheduler import job_roots, shard_specs
 
 RULE_ACTIONS = ("refuse", "warn", "prio")
 RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message",
@@ -30,7 +29,6 @@ SERIAL_HINT_AT = 3
 # need not have gone through the queue.
 CORES_MIN_WALL_S = 30.0
 TINY_WALL_S = 10.0
-MAX_OVERLAP_LINES = 3
 # A shard without `profile` is noted when its command has fewer runs than PROFILE_HINT_EXACT_RUNS in
 # the history window while its family has at least PROFILE_HINT_FAMILY_RUNS runs spread over at
 # least PROFILE_HINT_FAMILY_KEYS commands: a recurring command whose history fragments.
@@ -277,49 +275,60 @@ def profile_hint(manifest: dict[str, Any], history: Any) -> str | None:
             f"declare `profile` on {them} so {their} runs share one history")
 
 
-def _overlap_words(mine: str, theirs: str, job_id: str) -> str:
-    """Two overlapping paths: equal, or the shorter one is the ancestor."""
-    a, b = os.path.normpath(mine), os.path.normpath(theirs)
-    if a == b:
-        return f"writes {mine} as job {job_id} does"
-    if len(a) < len(b):
-        return f"writes {mine} contains job {job_id}'s {theirs}"
-    return f"writes {mine} is inside job {job_id}'s {theirs}"
+def outside_repositories(manifest: dict[str, Any]) -> dict[str, str]:
+    """The shards whose working directory or a declared write lies in none of the job's
+    repositories (`job_roots`, and the workspace as given), by id, each with the first such path
+    named: no host's checkouts hold it."""
+    roots = [*job_roots(manifest).values(), str(manifest.get("workspace") or "")]
+    roots = [r for r in roots if r]
+    got: dict[str, str] = {}
+    for s in manifest.get("shards") or []:
+        for what, path in [("its working directory", str(s.get("cwd") or manifest.get("workspace") or "")),
+                           *(("a write", str(w)) for w in s.get("writes") or [])]:
+            if not any(paths_inside(path, r) for r in roots):
+                got[s["id"]] = f"{what} {path}"
+                break
+    return got
 
 
-def write_overlaps(manifest: dict[str, Any], active_jobs: list[dict[str, Any]]) -> list[str]:
-    """One line for each other active job with a queued or running shard whose writes overlap a
-    write of `manifest` (an ancestor, a descendant or the same path): such shards never run
-    together."""
-    mine = [(s["id"], w) for s in manifest.get("shards", []) for w in s.get("writes") or []]
-    if not mine:
-        return []
-    multi = len(manifest.get("shards", [])) > 1
-    lines: list[str] = []
-    for job in active_jobs:
-        live = {s["shard_id"] for s in job.get("shards", []) if s.get("state") in ("pending", "ready", "running")}
-        theirs = [w for s in (job.get("manifest") or {}).get("shards", []) if s["id"] in live for w in s.get("writes") or []]
-        hit = next(((sid, m, t) for sid, m in mine for t in theirs if paths_overlap(m, t)), None)
-        if hit:
-            sid, m, t = hit
-            lines.append(f"{f'shard {sid} ' if multi else ''}{_overlap_words(m, t, job['id'])}: they will not run together")
-    if len(lines) > MAX_OVERLAP_LINES:
-        lines = lines[:MAX_OVERLAP_LINES] + [f"... and {len(lines) - MAX_OVERLAP_LINES} more jobs"]
+def submit_refusals(manifest: dict[str, Any], unreturned: dict[str, str]) -> list[str]:
+    """Why submit refuses a job with a commit, one line per shard, each naming what to change:
+    a working directory or a write outside the job's repositories (`outside_repositories`: a
+    per-machine directory is a variable of the machine's config, a second repository is named in
+    queue.toml), and a task whose writes cannot come back as a result (`unreturned`, from
+    `results.classify_writes`: one the checkout's ignore rules exclude, or one in a second
+    repository). Empty: the job may be queued."""
+    outside = outside_repositories(manifest)
+    lines = [f"shard {sid}: {where} lies outside the job's repositories (its workspace's and its queue.toml's "
+             "[repositories]): use a variable of the machine's config for a per-machine directory such as a "
+             "cache ([machine] env), or name the repository in queue.toml's [repositories]"
+             for sid, where in outside.items()]
+    for sid, why in sorted(unreturned.items()):
+        if sid in outside:
+            continue
+        if why == "writes-ignored":
+            lines.append(f"shard {sid}: it declares a write that the checkout's ignore rules exclude, which no result "
+                         "carries back: declare it a build (kind = \"build\", its outputs stay with the host that "
+                         "built it) or stop ignoring the path")
+        else:
+            lines.append(f"shard {sid}: it declares a write in a second repository, and results come back only into "
+                         "the job's own repository: declare it a build (kind = \"build\") if those are build "
+                         "outputs, or write into the job's repository")
     return lines
 
 
-def writes_holder(job: dict[str, Any], shard_id: str, active_jobs: list[dict[str, Any]]) -> str | None:
-    """For a shard waiting on `writes`: the running shard it waits for, as words, else None."""
-    mine = list((shard_specs(job).get(shard_id) or {}).get("writes") or [])
-    for other in active_jobs:
-        specs = shard_specs(other)
-        for sh in other.get("shards", []):
-            if sh.get("state") != "running" or (other["id"], sh["shard_id"]) == (job["id"], shard_id):
-                continue
-            for t in (specs.get(sh["shard_id"]) or {}).get("writes") or []:
-                m = next((m for m in mine if paths_overlap(m, t)), None)
-                if m is not None:
-                    return f"waits for job {other['id']}/{sh['shard_id']}, which writes {t} (this writes {m})"
+def writes_holder(job: dict[str, Any], shard_id: str) -> str | None:
+    """For a shard waiting on `writes`: the running shard of its job it waits for, as words, else
+    None (writes exclude each other only within one job's tree on one host)."""
+    specs = shard_specs(job)
+    mine = list((specs.get(shard_id) or {}).get("writes") or [])
+    for sh in job.get("shards", []):
+        if sh.get("state") != "running" or sh["shard_id"] == shard_id:
+            continue
+        for t in (specs.get(sh["shard_id"]) or {}).get("writes") or []:
+            m = next((m for m in mine if paths_overlap(m, t)), None)
+            if m is not None:
+                return f"waits for {sh['shard_id']}, which writes {t} (this writes {m})"
     return None
 
 

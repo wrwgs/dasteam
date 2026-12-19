@@ -7,7 +7,6 @@ import unittest
 from unittest.mock import patch
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
 from dasteam.queue import collection_window as window, workload_model
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.store.db import LocalStore
@@ -104,7 +103,7 @@ class TestCollectionWindow(unittest.TestCase):
         cfg = load_config(home=self.path.parent)
         cfg.queues["default"] = QueueConfig(workload_identity=True, workload_identity_profiles=["route"])
         with closing(LocalStore(cfg)) as store:
-            dispatcher = Dispatcher(store, cfg, queue_name="default", containment=PosixPgidBackend())
+            dispatcher = Dispatcher(store, cfg, queue_name="default")
             event = {"ev": "start", "job": "j", "shard": "one", "attempt": 1, "t": 100, "worker": "mac",
                      "key_family": "profile:route", "key_workload": "workload:v1:item",
                      "workload": {"items": ["item"]}, "tokens": ["command"]}

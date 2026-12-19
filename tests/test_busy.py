@@ -20,6 +20,7 @@ from dasteam.queue.dispatcher import BUSY_STALE_S, Dispatcher
 from dasteam.queue.scheduler import Accounts, History, busy_after, plan, waiting_core_s
 from dasteam.store.db import LocalStore
 from dasteam.util import EX_BUSY, EX_TEMPFAIL, WAIT_SLICE_S, now_ts
+from cluster import COMMIT, COORDINATOR, git_server_toml, git_workspace, worker_view
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -29,7 +30,7 @@ def _job(jid: str, shards: list[tuple[str, str]], **extra: object) -> dict:
     return {
         "id": jid, "who": "w", "team": "default", "prio": "medium", "state": "queued", "created_at": 0.0,
         "cancel_requested": False, "cancel_shards": [],
-        "manifest": {"shards": [{"id": sid, "cores": 2, "expected_s": 3600.0, "writes": [], "pools": {},
+        "manifest": {"source": COMMIT, "shards": [{"id": sid, "cores": 2, "expected_s": 3600.0, "writes": [], "pools": {},
                                  "key_exact": f"k|{jid}|{sid}", "key_family": "k|cmd"} for sid, _ in shards]},
         "shards": [{"shard_id": sid, "state": st, "ready_at": 0.0} for sid, st in shards],
         **extra,
@@ -66,8 +67,8 @@ class TestWaitingWorkAndHysteresis(unittest.TestCase):
 
     def test_a_high_job_admitted_while_busy_starts_nothing_until_approved(self) -> None:
         def why(job: dict) -> str | None:
-            res = plan(jobs=[job], running=[], cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0,
-                       accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now_ts())
+            res = plan(jobs=[job], running=[],
+                       accounts=Accounts(), history=History([]), cfg=QueueConfig(), now=now_ts(), workers=[worker_view(QueueConfig(), COORDINATOR, cores_effective=16.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=[])])
             return res.blocked_reasons.get((job["id"], "s1")), [c.shard_id for c in res.starts]
 
         held = _job("h", [("s1", "ready")], prio="high", approval="pending", busy_admission="admitted")
@@ -83,10 +84,9 @@ class _BusyCase(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
         self.home.mkdir()
-        (self.home / "config.toml").write_text(f"[queues.default]\nbusy_core_h = {self.busy_core_h}\n")
-        self.ws = Path(self.tmp.name) / "ws"
-        self.ws.mkdir()
-        (self.ws / ".git").mkdir()
+        (self.home / "config.toml").write_text(
+            git_server_toml(Path(self.tmp.name) / "git", queue_lines=f"busy_core_h = {self.busy_core_h}"))
+        self.ws = git_workspace(Path(self.tmp.name) / "ws")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         self.store.create_topic("t")

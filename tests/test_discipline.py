@@ -28,6 +28,7 @@ from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import single_shard_manifest
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
 from dasteam.util import EX_TEMPFAIL, EX_USAGE, WAIT_SLICE_S, now_ts, wait_slice_s
+from cluster import git_server_toml, git_workspace
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
 
@@ -42,6 +43,9 @@ class TestDiscipline(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name) / "home"
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(git_server_toml(Path(self.tmp.name) / "git"))
+        self.ws = git_workspace(Path(self.tmp.name) / "ws")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         for t in ("team-t", "perf"):
@@ -144,7 +148,7 @@ class TestDiscipline(unittest.TestCase):
             out = io.StringIO()
             with redirect_stdout(out), redirect_stderr(io.StringIO()), \
                     in_session("h-sid"):
-                rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.home),
+                rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.ws),
                                 "--json", *extra, "--", "true"])
             self.assertEqual(rc, 0, out.getvalue())
             jobs = self.store.list_jobs(active_only=False, limit=50)
@@ -898,13 +902,12 @@ class TestDiscipline(unittest.TestCase):
                     p.wait()
 
     @unittest.skipUnless(sys.platform == "linux", "owners are read from /proc/<pid>/environ")
-    def test_idle_timer_survives_a_rearm_and_orphans_go_to_the_dispatcher(self) -> None:
+    def test_idle_timer_survives_a_rearm(self) -> None:
         from dasteam.platform.local_guard import LocalServerGuard
-        from dasteam.queue.dispatcher import Dispatcher
         qcfg = self.local_qcfg(cap=10)
-        mine, theirs = self.local_sessions()
+        mine, _ = self.local_sessions()
         with tempfile.TemporaryDirectory() as d:
-            idle, orphan = self.start_local_server(d, 20, mine), self.start_local_server(d, 20, theirs)
+            idle = self.start_local_server(d, 20, mine)
             try:
                 first = LocalServerGuard(self.store, qcfg, session_id=mine)
                 first.check()
@@ -918,19 +921,10 @@ class TestDiscipline(unittest.TestCase):
                 second = LocalServerGuard(self.store, qcfg, session_id=mine)
                 second.check()
                 self.assertIsNotNone(second.state)
-                # Priam's server: Priam has no listener, so the dispatcher guards it ...
-                self.store.register_listener(listener_id="lp", agent="Priam", topics=["team-t"], session_id=theirs, pid=1)
-                disp = Dispatcher(self.store, load_config(home=self.home, allow_unsafe_fs=True), queue_name="default")
-                disp._local_guard.check()
-                self.assertNotIn(str(orphan.pid), disp._local_guard.state)  # ... not while Priam's listener lives
-                self.sql("DELETE FROM listeners")
-                disp._local_guard.check()
-                self.assertIn(str(orphan.pid), disp._local_guard.state)
             finally:
-                for p in (idle, orphan):
-                    if p.poll() is None:
-                        p.kill()
-                    p.wait()
+                if idle.poll() is None:
+                    idle.kill()
+                idle.wait()
 
     def test_local_memory_is_its_own_part_of_the_breakdown(self) -> None:
         from dasteam.platform.metrics import HostMetrics, named_process_trees
@@ -1070,7 +1064,7 @@ class TestDiscipline(unittest.TestCase):
         out = io.StringIO()
         with redirect_stdout(out), redirect_stderr(io.StringIO()), \
                 in_session("h-sid"):
-            rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.home),
+            rc = queue_cli(["--home", str(self.home), "submit", "--no-writes", "--after", "none", "--cwd", str(self.ws),
                             "--json", *extra, "--", "true"])
         self.assertEqual(rc, 0, out.getvalue())
         return json.loads(out.getvalue())

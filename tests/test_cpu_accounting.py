@@ -1,11 +1,10 @@
-"""The queue's own CPU is measured over the host sample's interval, so shards that end between two
-ticks are not booked as load beside the queue; `queue serve` ticks again soon after a shard ends."""
+"""A worker measures the queue's own CPU over the host sample's interval, so shards that end
+between two heartbeats are not booked as load beside the queue."""
 
 from __future__ import annotations
 
 import json
 import os
-import sys
 import tempfile
 import time
 import unittest
@@ -14,13 +13,13 @@ from typing import Any
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import CgroupV2Backend, PosixPgidBackend
+from dasteam.platform.containment import CgroupV2Backend
 from dasteam.platform.metrics import HostMetrics
-from dasteam.queue.dispatcher import MIN_REST_S, Dispatcher
-from dasteam.queue.manifest import validate_manifest
+from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.queue_cpu import QueueCpuMeter
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
+from test_git_source import worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -84,41 +83,13 @@ class TestOutsideBusy(unittest.TestCase):
         self.store.close()
         self.tmp.cleanup()
 
-    def test_cgroup_shard_that_ended_between_ticks_is_not_outside_load(self) -> None:
-        qdir = self.root / "cg" / "dasteam" / "work" / "q"
-        qdir.mkdir(parents=True)
-        stat = qdir / "cpu.stat"
-        stat.write_text("usage_usec 1000000\n")
-        disp = Dispatcher(self.store, self.cfg, queue_name="q", containment=CgroupV2Backend(qdir))
-        calls: list[float] = []
-
-        def sample(_interval: float = 0.0) -> HostMetrics:
-            t = time.monotonic()
-            calls.append(t)
-            if len(calls) == 1:
-                return _metrics(0.0)
-            # Between the samples a shard used 4 cores and ended: the host saw it, and so did the
-            # queue's cgroup, while no shard of the queue runs now.
-            used_s = 4.0 * (t - calls[0])
-            stat.write_text(f"usage_usec {1000000 + int(used_s * 1e6)}\n")
-            return _metrics(4.0 + 1.0)  # and one core of load beside the queue
-
-        with mock.patch.object(disp.sampler, "sample", side_effect=sample), _meter_at_host_samples(disp, calls):
-            disp.tick()
-            time.sleep(0.2)
-            disp.tick()
-        tick = _last_tick(disp)
-        self.assertAlmostEqual(tick["queue_busy"], 4.0, delta=0.1)
-        self.assertAlmostEqual(tick["outside_busy"], 1.0, delta=0.1)
-        self.assertAlmostEqual(tick["cpu_budget"], CORES - 1.0, delta=0.1)
-
     def test_worker_unit_that_ended_between_heartbeats_is_not_outside_load(self) -> None:
         qdir = self.root / "cg" / "dasteam" / "work" / "q-w-w1"
         qdir.mkdir(parents=True)
         stat = qdir / "cpu.stat"
         stat.write_text("usage_usec 0\n")
-        worker = QueueWorker(self.store, self.cfg, name="w1", queue_name="q", qcfg_override=self.qcfg,
-                             containment=CgroupV2Backend(qdir), work_home=self.root / "w1")
+        worker = QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
+                             containment=CgroupV2Backend(qdir), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
         calls: list[float] = []
 
         def sample(_interval: float = 0.0) -> HostMetrics:
@@ -136,82 +107,6 @@ class TestOutsideBusy(unittest.TestCase):
         self.assertAlmostEqual(state["queue_busy_cores"], 3.0, delta=0.1)
         self.assertAlmostEqual(state["outside_busy_cores"], 2.0, delta=0.1)
         self.assertAlmostEqual(state["cpu_budget"], CORES - 2.0, delta=0.1)
-
-    def test_posix_shard_that_ended_between_ticks_is_not_outside_load(self) -> None:
-        ws = self.root / "ws"
-        ws.mkdir()
-        burn = "import time\nt = time.process_time()\nwhile time.process_time() - t < 0.3: pass\n"
-        shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", burn], "cores": 1, "expected_s": 1.0, "after": []}
-        m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=self.qcfg)
-        self.store.submit_job(job_id="j", queue_name="q", who="Alice", team="default", prio="medium", label="burn",
-                              manifest=m)
-        disp = Dispatcher(self.store, self.cfg, queue_name="q", containment=PosixPgidBackend())
-        receipt = disp._attempt_paths("j", "s", 1)[2]
-        calls: list[float] = []
-
-        def sample(_interval: float = 0.0) -> HostMetrics:
-            t = time.monotonic()
-            calls.append(t)
-            if len(calls) == 1:
-                return _metrics(0.0)
-            # The shard ran and ended since: the host saw exactly its CPU over the interval.
-            cpu_s = json.loads(receipt.read_text())["cpu_s"]
-            return _metrics(cpu_s / (t - calls[0]))
-
-        disp._acquire_lock()
-        try:
-            with mock.patch.object(disp.sampler, "sample", side_effect=sample), _meter_at_host_samples(disp, calls):
-                disp.tick()  # starts the shard
-                for _ in range(100):
-                    if receipt.is_file():
-                        break
-                    time.sleep(0.05)
-                disp.tick()  # finds its receipt: it was never seen running
-        finally:
-            disp._release_lock()
-        self.assertEqual(self.store.get_job("j")["state"], "done")
-        tick = _last_tick(disp)
-        self.assertGreater(tick["queue_busy"], 0.0)
-        self.assertLess(tick["outside_busy"], 0.05)
-
-
-class TestRestBetweenTicks(unittest.TestCase):
-    def test_rest_ends_soon_after_a_shard_ends(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            ws = Path(td) / "ws"
-            ws.mkdir()
-            cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
-            qcfg = QueueConfig(name="q", mem_reserve_gib=0.0, mem_kill_gib=0.0)
-            cfg.queues["q"] = qcfg
-            shard = {"id": "s", "kind": "task", "cmd": [sys.executable, "-c", "import time; time.sleep(0.5)"],
-                     "cores": 1, "expected_s": 1.0, "after": []}
-            m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": [shard]}, queue_cfg=qcfg)
-            store = LocalStore(cfg)
-            store.submit_job(job_id="j", queue_name="q", who="Alice", team="default", prio="medium", label="nap",
-                             manifest=m)
-            disp = Dispatcher(store, cfg, queue_name="q", containment=PosixPgidBackend())
-            receipt = disp._attempt_paths("j", "s", 1)[2]
-            disp._acquire_lock()
-            try:
-                t0 = time.monotonic()
-                disp._rest(0.6)  # nothing runs: the whole interval
-                self.assertGreaterEqual(time.monotonic() - t0, 0.6)
-                disp.tick()  # starts the shard
-                self.assertEqual(len(disp._runner_procs), 1)
-                t0 = time.monotonic()
-                disp._rest(30.0)
-                rested = time.monotonic() - t0
-                self.assertTrue(receipt.is_file())
-                self.assertGreaterEqual(rested, MIN_REST_S)
-                self.assertLess(rested, 10.0)
-                disp.tick()
-                self.assertEqual(store.get_job("j")["state"], "done")
-                # its exit pipe is closed, and the runner reaped unless it was not quite gone yet
-                self.assertTrue(all(fd is None for fd in disp._runner_procs.values()))
-            finally:
-                disp._release_lock()
-                store.close()
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -270,53 +270,6 @@ class TestServiceMemory(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
-    def test_managed_service_is_started_and_restarted(self) -> None:
-        from dasteam.queue.dispatcher import Dispatcher
-        # The dispatcher finds a service by its process name on the whole host: the name is unique
-        # to this run, so a concurrent run's service is neither counted nor killed here.
-        name = unique_name()
-
-        def pids() -> list[int]:
-            out = subprocess.run(["pgrep", "-x", name], capture_output=True, text=True).stdout
-            return [int(x) for x in out.split()]
-
-        with tempfile.TemporaryDirectory() as d:
-            server = Path(d) / name
-            server.symlink_to(sys.executable)
-            daemon = "import os, sys, time\nif os.fork(): sys.exit(0)\nos.setsid(); time.sleep(60)"
-            home = Path(d) / "home"
-            home.mkdir()
-            (home / "config.toml").write_text(
-                f'[queues.q.services.fake]\ncmd = [{str(server)!r}, "-c", {daemon!r}]\n'.replace("'", '"'), encoding="utf-8")
-            cfg = load_config(home=home, allow_unsafe_fs=True)
-            self.assertIn("fake", cfg.queue_config("q").managed_services)
-            store = LocalStore(cfg)
-            try:
-                disp = Dispatcher(store, cfg, queue_name="q")
-                self.assertIn(name, disp.containment.shared_services)
-                disp._start_managed_services()
-                time.sleep(0.5)
-                first = pids()
-                self.assertEqual(len(first), 1)
-                disp._service_started_at["fake"] = 0.0  # as if started long ago
-                disp.tick()
-                self.assertEqual(pids(), first)  # running: left alone
-                self.assertNotIn("service_restarted", [a["kind"] for a in store.list_alerts()])
-                os.kill(first[0], 9)
-                time.sleep(0.3)
-                disp._service_started_at["fake"] = 0.0
-                disp.tick()
-                time.sleep(0.5)
-                second = pids()
-                self.assertEqual(len(second), 1)
-                self.assertNotEqual(second, first)
-                self.assertIn("service 'fake' was not running; started it again",
-                              [a["detail"] for a in store.list_alerts() if a["kind"] == "service_restarted"][0])
-            finally:
-                for p in pids():
-                    os.kill(p, 9)
-                store.close()
-
     def test_breakdown_adds_up_to_used_memory(self) -> None:
         m = HostMetrics(30, 30.0, 50.0, 50.0, 0, 78.0, 44.0, 34.0, 8.0, 1.0, 0.0, "normal", "b1", True,
                         mem_slab_gib=5.0, mem_headroom_gib=45.0)

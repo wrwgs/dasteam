@@ -28,6 +28,7 @@ from dasteam.store.db import LocalStore
 from dasteam.tui import web
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from dasteam.util import VALID_QUEUE_PRIOS, Conflict, NotFound, UsageError
+from cluster import git_server_toml, git_workspace
 
 PAGE = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
 
@@ -36,7 +37,7 @@ def _home(root: Path, owner: str | None = "Wolf") -> Path:
     home = root / "dasteam"
     home.mkdir(parents=True, exist_ok=True)
     web = '[web]\nlisten = "127.0.0.1:0"\n' + (f'as = "{owner}"\n' if owner else "")
-    (home / "config.toml").write_text(web, encoding="utf-8")
+    (home / "config.toml").write_text(web + git_server_toml(root / "git"), encoding="utf-8")
     return home
 
 
@@ -46,6 +47,7 @@ class _Jobs(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = _home(Path(self.tmp.name))
+        self.ws = git_workspace(Path(self.tmp.name) / "ws")
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_", "QUEUE_"))}
         self._env = mock.patch.dict(os.environ, env, clear=True)
         self._env.start()
@@ -72,7 +74,7 @@ class _Jobs(unittest.TestCase):
 
     def submit(self, who: str, label: str) -> str:
         rc, out, err = self.q("submit", "--who", who, "--team", "t", "--no-writes", "--after", "none",
-                              "--cwd", str(self.home), "--label", label, "--", "true")
+                              "--cwd", str(self.ws), "--label", label, "--", "true")
         self.assertEqual(rc, 0, err)
         return out.split()[0]
 

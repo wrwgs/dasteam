@@ -243,7 +243,7 @@ def _backpressure_glyph(host: dict[str, Any]) -> dict[str, Any]:
 OFFLINE_SHOWN_S = 3600.0
 # What an offline machine's card keeps: what does not change between heartbeats. Its last live
 # values (CPU, memory, shards, backpressure) would read as current, so they go.
-OFFLINE_KEYS = ("name", "queue", "local", "host", "accepts", "containment", "cores_effective", "capabilities")
+OFFLINE_KEYS = ("name", "queue", "host", "containment", "cores_effective", "capabilities")
 
 
 def worker_states(store: LocalStore | RemoteStore, queue_name: str) -> dict[str, tuple[dict[str, Any], float]]:
@@ -261,25 +261,11 @@ def _offline(entry: dict[str, Any], seen_t: float | None) -> dict[str, Any]:
     return {**{k: entry[k] for k in OFFLINE_KEYS if entry.get(k) is not None}, "online": False, "seen_t": seen_t}
 
 
-def local_machine(lt: dict[str, Any], queue_name: str, now: float) -> dict[str, Any] | None:
-    """The local host's chip and card data: the dispatcher's summary of it (`last_tick.local`),
-    with the tick's time as its heartbeat. A dispatcher silent for longer than a worker may be
-    (`WORKER_STALE_S`) leaves it offline."""
-    local = lt.get("local")
-    if not isinstance(local, dict) or not local.get("name"):
-        return None
-    entry = _backpressure_glyph({**local, "name": str(local["name"]), "queue": queue_name, "local": True})
-    seen_t = float(lt["t"]) if lt.get("t") is not None else None
-    if seen_t is not None and now - seen_t > WORKER_STALE_S:
-        return _offline(entry, seen_t)
-    return {**entry, "online": True, "seen_t": seen_t}
-
-
 def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], float]], queue_name: str,
                     now: float) -> list[dict[str, Any]]:
     """The remote workers' chip and card data, by name: the dispatcher's summary of each worker it
     counts online (`last_tick.workers`) with what the worker's own last heartbeat (`states`) adds:
-    its host name, cores, swap, throttling, its shards' memory and its free memory (headroom), the
+    its host name, its machine, cores, swap, throttling, its shards' memory and its free memory (headroom), the
     capabilities it lacks and why, and the heartbeat's time. A worker whose heartbeat is older
     than `WORKER_STALE_S`, or that the dispatcher does not list, is offline (`_offline`); it is
     left out `OFFLINE_SHOWN_S` after its last heartbeat, and one the dispatcher does not list yet
@@ -289,13 +275,13 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
     for name in sorted(set(listed) | set(states)):
         state, seen_t = states.get(name, ({}, None))
         stale = seen_t is not None and now - seen_t > WORKER_STALE_S
-        entry: dict[str, Any] = {"name": name, "queue": queue_name, **listed.get(name, {}), "local": False}
-        for k in ("host", "cores_effective", "swap_out_mib_s", "throttled_cores", "queue_priv_gib", "mem_headroom_gib"):
+        entry: dict[str, Any] = {"name": name, "queue": queue_name, **listed.get(name, {})}
+        for k in ("host", "machine", "cores_effective", "swap_out_mib_s", "throttled_cores", "queue_priv_gib",
+                  "mem_headroom_gib"):
             if state.get(k) is not None:
                 entry[k] = state[k]
-        for k in ("accepts", "containment"):
-            if entry.get(k) is None and state.get(k) is not None:
-                entry[k] = state[k]
+        if entry.get("containment") is None and state.get("containment") is not None:
+            entry["containment"] = state["containment"]
         caps = state.get("capabilities")
         if name in listed and not stale:
             if isinstance(entry.get("capabilities"), list) and isinstance(caps, dict) and caps.get("absent"):
@@ -311,19 +297,16 @@ def remote_machines(lt: dict[str, Any], states: dict[str, tuple[dict[str, Any], 
 def machine_jobs(machines: list[dict[str, Any]], jobs: list[dict[str, Any]],
                  states: dict[str, dict[str, tuple[dict[str, Any], float]]]) -> None:
     """Add to each online machine the jobs running on it (`jobs`, in the snapshot's job order):
-    id, label, shards there, measured cores there (`cpu_by_host`, as the job rows) and memory.
-    A remote worker's memory is its units' (its heartbeat, `states`); the local host's is the
-    job's memory less its units on online remote workers. O(machines x jobs + units)."""
-    remote_mem: dict[tuple[str, str], float] = {}  # (job, worker) -> GiB
-    remote_job_mem: dict[str, float] = {}  # job -> GiB on all remote workers
+    id, label, shards there, measured cores there (`cpu_by_host`, as the job rows) and memory, the
+    worker's units' (its heartbeat, `states`). O(machines x jobs + units)."""
+    worker_mem: dict[tuple[str, str], float] = {}  # (job, worker) -> GiB
     for m in machines:
-        if m.get("online") and not m["local"]:
+        if m.get("online"):
             state = states.get(m["queue"], {}).get(m["name"], ({}, None))[0]
             for u in (state.get("units") or {}).values():
                 if isinstance(u, dict) and u.get("alive", True) and u.get("job_id"):
                     jid, g = str(u["job_id"]), float(u.get("mem_gib") or 0.0)
-                    remote_mem[(jid, m["name"])] = remote_mem.get((jid, m["name"]), 0.0) + g
-                    remote_job_mem[jid] = remote_job_mem.get(jid, 0.0) + g
+                    worker_mem[(jid, m["name"])] = worker_mem.get((jid, m["name"]), 0.0) + g
     for m in machines:
         if not m.get("online"):
             continue
@@ -331,12 +314,8 @@ def machine_jobs(machines: list[dict[str, Any]], jobs: list[dict[str, Any]],
         for j in jobs:
             if str(j.get("queue_name") or "default") != m["queue"]:
                 continue
-            if m["local"]:
-                n = int(j.get("local_running") or 0)
-                mem = max(0.0, float(j.get("mem_gib") or 0.0) - remote_job_mem.get(j["id"], 0.0)) if n else None
-            else:
-                n = int((j.get("workers") or {}).get(m["name"], 0))
-                mem = remote_mem.get((j["id"], m["name"])) if n else None
+            n = int((j.get("workers") or {}).get(m["name"], 0))
+            mem = worker_mem.get((j["id"], m["name"])) if n else None
             if n:
                 rows.append({"id": j["id"], "label": j.get("label"), "shards": n,
                              "cores": (j.get("cpu_by_host") or {}).get(m["name"]), "mem_gib": mem})
@@ -451,13 +430,10 @@ def collect(
     slugs = {t.lower() for t in topics} if topics else None
     watches = [pw for pw in store.list_pr_watches() if slugs is None or pw["topic"] in slugs]
 
-    # Live per-job CPU (measured, in cores, by host), memory, and the hosts' capacity (the local
-    # host first, then the remote workers) from the dispatchers' last ticks.
+    # Live per-job CPU (measured, in cores, by host), memory, and the workers' capacity, by name,
+    # from the dispatchers' last ticks.
     job_cpu: dict[str, dict[str, float]] = {}
-    local_names: dict[str, str] = {}
     job_mem: dict[str, float] = {}
-    services_gib = 0.0
-    local_shards_gib: float | None = None
     workers: list[dict[str, Any]] = []
     states: dict[str, dict[str, tuple[dict[str, Any], float]]] = {}  # queue -> worker -> last heartbeat
     delivered: dict[str, Any] | None = None
@@ -473,13 +449,6 @@ def collect(
                     acc[str(host)] = acc.get(str(host), 0.0) + float(c)
             for jid, g in (lt.get("job_mem_gib") or {}).items():
                 job_mem[str(jid)] = float(g)
-            if "local_shards_mem_gib" in lt:
-                local_shards_gib = (local_shards_gib or 0.0) + float(lt["local_shards_mem_gib"])
-            services_gib += sum(float(g) for g in (lt.get("services_mem_gib") or {}).values())
-            local = local_machine(lt, qn, now)
-            if local is not None:
-                local_names[qn] = local["name"]
-                workers.append(local)
             states[qn] = worker_states(store, qn)
             workers.extend(remote_machines(lt, states[qn], qn, now))
             delivered = _add_delivered(delivered, lt, now)
@@ -487,6 +456,9 @@ def collect(
                 model = dict(lt["model"])
         except Exception:
             pass
+    # This machine's services, as its worker measures them (`last_tick.workers`).
+    services_gib = sum(sum(float(g) for g in (w.get("services_mem_gib") or {}).values())
+                       for w in workers if w.get("online") and w.get("machine") == config.queue_local_name)
     if model is not None:
         model = model_status(config, queue_name or "default", model, now)
     # Local servers as reported by every container's guards (listeners and the dispatcher).
@@ -506,13 +478,10 @@ def collect(
         # Current memory from the dispatcher's last tick; the recorded peak until it reports.
         mem = job_mem.get(j["id"], sum(float(s.get("peak_gib") or 0.0) for s in run_s))
         j_workers: dict[str, int] = {}
-        local_run = 0
         for s in run_s:
             wn = _shard_worker(s)
             if wn:
                 j_workers[wn] = j_workers.get(wn, 0) + 1
-            else:
-                local_run += 1
         kinds = {str(sp.get("id")): sp.get("kind") or "task" for sp in ((j.get("manifest") or {}).get("shards") or [])}
         ranked.append({
             **{k: v for k, v in j.items() if k != "manifest"},
@@ -524,9 +493,6 @@ def collect(
             "eff_prio": effective_prio(j),
             "exclusive": any((sp.get("pools") or {}).get("exclusive", 0) > 0
                              for sp in ((j.get("manifest") or {}).get("shards") or [])),
-            "local_running": local_run,
-            # What the dashboard calls the local host (None before its dispatcher reports one).
-            "local_name": local_names.get(str(j.get("queue") or "default")),
             "workers": j_workers,
             "done": sum(1 for s in j["shards"] if s["state"] == "done"),
             "ready": sum(1 for s in j["shards"] if s["state"] == "ready"),
@@ -541,9 +507,9 @@ def collect(
     live = {t for r in roster if r.get("state") not in ("done", "retired") for t in (r.get("topics") or [])}
 
     used = mem_used_gib(m)
-    shards_gib = local_shards_gib if local_shards_gib is not None else sum(job_mem.values())
+    shards_gib = sum(job_mem.values())
     mem = None
-    if job_mem or services_gib or local_gib or local_shards_gib:
+    if job_mem or services_gib or local_gib:
         mem = {"shards": shards_gib, "services": services_gib, "local": local_gib,
                "rest": max(0.0, used - shards_gib - services_gib - local_gib)}
 

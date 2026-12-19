@@ -1,38 +1,34 @@
-"""Host trees: writable per-job copies of the workspace (`dasteam tree sync`/`gc`), a job placed on
-a worker running there whole in one snapshot, the placement fields the queue ignores, the
-worker's path rewrite and tree removal, and schema 28."""
+"""Host trees: writable per-job copies of the workspace (`dasteam tree sync`/`gc`, until they go
+with the mirror), the placement fields the queue ignores, the path rewrite into a checkout
+(`mirror.rewrite_run_spec`), and schema 28. A worker runs no shard in a host tree: every shard runs
+in a checkout of its job's commit (`test_checkouts`)."""
 
 from __future__ import annotations
 
-import dataclasses
 import io
 import json
 import os
 import sqlite3
 import stat
 import subprocess
-import sys
 import tempfile
-import threading
-import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from dasteam.cli import run_cli as dasteam_cli
-from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend
+from dasteam.config import load_config
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import mirror
-from dasteam.queue.dispatcher import LOCAL_WORKER_NAME, REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX
 from dasteam.queue.manifest import REMOTE_IGNORED, validate_manifest
 from dasteam.queue.mirror import MirrorStore
-from dasteam.queue.scheduler import LOCAL_HOST, PlanResult
-from dasteam.queue.worker import QueueWorker, rewrite_run_spec, worker_cmd_key
+from dasteam.queue.scheduler import PlanResult
+from dasteam.queue.mirror import rewrite_run_spec
 from dasteam.store.db import SCHEMA_VERSION, LocalStore
-from dasteam.util import UsageError
-from test_shard_placement import _history, _plan, _running, _spec, _view
+from test_shard_placement import COMMIT, _history, _plan, _running, _spec, _view
+from cluster import COORDINATOR
 
 
 def _metrics(*, cores: float = 16.0, busy_pct: float = 5.0) -> HostMetrics:
@@ -382,17 +378,17 @@ class TestSchema(TempDirCase):
             store.update_job_state(
                 job_id="j1", instances=[{"shard_id": "B@mac2", "instance_of": "B"}],
                 shards=[{"shard_id": "B@mac2", "state": "ready", "ready_at": 1.0}],
-                build_hosts=[{"build_id": "B", "host": "__local__", "state": "done", "run": "B", "tree": "home"},
+                build_hosts=[{"build_id": "B", "host": "coordinator", "state": "done", "run": "B", "tree": "host"},
                              {"build_id": "B", "host": "mac2", "state": "pending", "run": "B@mac2"}],
                 tree_unusable=["w3"])
             job = store.get_job("j1")
             self.assertEqual([(s["shard_id"], s["state"], s["instance_of"]) for s in job["shards"]],
                              [("B", "ready", None), ("B@mac2", "ready", "B")])
             self.assertEqual([(r["build_id"], r["host"], r["state"], r["run"]) for r in job["build_hosts"]],
-                             [("B", "__local__", "done", "B"), ("B", "mac2", "pending", "B@mac2")])
+                             [("B", "coordinator", "done", "B"), ("B", "mac2", "pending", "B@mac2")])
             self.assertEqual(job["tree_unusable"], ["w3"])
             store.update_job_state(job_id="j1", build_hosts=[{"build_id": "B", "host": "mac2", "state": None}])
-            self.assertEqual([r["host"] for r in store.get_job("j1")["build_hosts"]], ["__local__"])
+            self.assertEqual([r["host"] for r in store.get_job("j1")["build_hosts"]], ["coordinator"])
             with store._tx(write=True) as c:
                 c.execute("DELETE FROM jobs WHERE id = 'j1'")
             self.assertEqual(store.query_sql("SELECT COUNT(*) AS n FROM build_hosts")[0]["n"], 0)
@@ -420,7 +416,7 @@ class TestSchema(TempDirCase):
         }
         for jid, jstate in (("live", "running"), ("ended", "done")):
             store.submit_job(job_id=jid, queue_name="default", who="alice", team="default", prio="medium",
-                             label="x", manifest={"workspace": "/ws", "shards": specs})
+                             label="x", manifest={"workspace": "/ws", "source": COMMIT, "shards": specs})
             store.update_job_state(job_id=jid, state=jstate,
                                    shards=[{"shard_id": k, **v} for k, v in states.items()])
         store.close()
@@ -437,14 +433,14 @@ class TestSchema(TempDirCase):
                 [(r["build_id"], r["host"], r["state"], r["run"], r["tree"], r["started_at"], r["ended_at"])
                  for r in live["build_hosts"]],
                 [("B1", "mac2", "done", "B1", "host", 10.0, 20.0), ("B2", "mac2", "done", "B2", "host", 11.0, 20.0),
-                 ("B6", LOCAL_HOST, "done", "B6", "home", 1.0, 2.0)])
+                 ("B6", "box", "done", "B6", "home", 1.0, 2.0)])  # an old record: the host it ran on
             self.assertEqual(ended["build_hosts"], [])
 
             def placed(task: str) -> PlanResult:
                 # The job with its builds and that one task to place.
                 job = {**live, "shards": [s for s in live["shards"] if s["shard_id"][0] == "B" or s["shard_id"] == task]}
                 # The dispatcher host is full for 30 minutes: the shard goes to mac2.
-                workers = [_view(LOCAL_WORKER_NAME, 22.0, _running(LOCAL_WORKER_NAME, 22, ends_in_s=1800.0)), _view("mac2", 16.0)]
+                workers = [_view(COORDINATOR, 22.0, _running(COORDINATOR, 22, ends_in_s=1800.0)), _view("mac2", 16.0)]
                 return _plan([job], workers, history=_history(600.0))
 
             res = placed("T1")
@@ -454,271 +450,14 @@ class TestSchema(TempDirCase):
             self.assertEqual([c.shard_id for c in res.starts], ["T1"])
             # A build done without a recorded host has no row: it runs again where the shard goes.
             self.assertEqual(placed("T2").host_builds, [("live", "B5", "mac2")])
-            # A build done at home: placed on the dispatcher host, nothing is asked.
+            # A build done on the dispatcher's host before: placed on that host's worker, nothing is asked.
             res = _plan([{**live, "shards": [s for s in live["shards"] if s["shard_id"] in ("B6", "T3")]}],
-                        [_view(LOCAL_WORKER_NAME, 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=1800.0))],
+                        [_view("box", 22.0), _view("mac2", 16.0, _running("mac2", 16, ends_in_s=1800.0))],
                         history=_history(600.0))
             self.assertEqual((res.host_builds, [c.shard_id for c in res.starts]), ([], ["T3"]))
         finally:
             store.close()
 
 
-# ------------------------------------------------------------------
-# End to end: a job placed on a worker with host trees runs there whole
-# ------------------------------------------------------------------
-
-BUILD = (
-    "import os, pathlib\n"
-    "pathlib.Path('out').mkdir(exist_ok=True)\n"
-    "pathlib.Path('out/x').write_text('built from ' + open('src.txt').read() + ' in ' + os.getcwd())\n"
-)
-TASK = (
-    "import os, sys\n"
-    "print('cwd', os.getcwd())\n"
-    "print('root', os.environ['WS_ROOT'])\n"
-    "print('src', open('src.txt').read())\n"
-    "print('read', open(sys.argv[1]).read())\n"
-    "print('source tree', os.environ.get('QUEUE_SOURCE_TREE'))\n"
-)
-
-
-class TestEndToEndJobTree(TempDirCase):
-    """A job of a build B and tasks T1, T2 after it, each placed on mac2: all three run in mac2's
-    copy of the workspace, one snapshot of it; the home workspace is not touched."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.ws = self.tmp / "ws"
-        self.ws.mkdir()
-        (self.ws / "src.txt").write_text("v1")
-        self.cfg = load_config(home=self.tmp / "home1")
-        # One core here, sixteen on mac2: the job (B of 4 cores: 180 core-s, 90 s on its critical
-        # path) finishes sooner there
-        self.cfg.queues["default"] = QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
-                                                 cpu_limit_cores=1.0)
-        self.store = LocalStore(self.cfg)
-        self.disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
-        self.trees = self.tmp / "trees"
-        self.worker = QueueWorker(
-            self.store, self.cfg, name="mac2", queue_name="default", accepts={"task"},
-            qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5), containment=PosixPgidBackend(),
-            work_home=self.tmp / "home2", host_trees=self.trees, mirror_root=str(self.tmp / "mirror"),
-        )
-
-    def tearDown(self) -> None:
-        if self.worker._trash_thread is not None:
-            self.worker._trash_thread.join(30.0)
-        self.worker._release_lock()
-        self.disp._release_lock()
-        self.store.close()
-        super().tearDown()
-
-    def submit(self) -> None:
-        task = [sys.executable, "-c", TASK, str(self.ws / "out" / "x")]
-        raw = {
-            "workspace": str(self.ws),
-            "env": {"WS_ROOT": str(self.ws), "QUEUE_SOURCE_TREE": "f" * 40},
-            "shards": [
-                {"id": "B", "kind": "build", "cmd": [sys.executable, "-c", BUILD], "cwd": ".",
-                 "outputs": ["out"], "cores": 4, "mem_gib": 0.5, "expected_s": 30},
-                {"id": "T1", "after": ["B"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "cmd": task},
-                {"id": "T2", "after": ["T1"], "cores": 1, "mem_gib": 0.5, "expected_s": 30, "cmd": task},
-            ],
-        }
-        # Submitted from a host of 16 cores (the declared cores are not clamped to this host's 1)
-        manifest, _ = validate_manifest(raw, base_dir=self.ws, cores_budget=16,
-                                        queue_cfg=dataclasses.replace(self.cfg.queue_config("default"),
-                                                                      cpu_limit_cores=None))
-        self.store.submit_job(job_id="j-ht", queue_name="default", who="alice", team="default", prio="medium",
-                              label="host-trees", manifest=manifest)
-
-    def tick_until(self, cond, what: str, timeout: float = 30.0) -> dict:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            self.disp.tick()
-            self.worker.tick()
-            job = self.store.get_job("j-ht")
-            if cond(job):
-                return job
-            time.sleep(0.05)
-        self.fail(f"timed out waiting for {what}: {json.dumps(self.store.get_job('j-ht')['shards'])}")
-
-    @staticmethod
-    def row(job: dict, sid: str) -> dict:
-        return next(s for s in job["shards"] if s["shard_id"] == sid)
-
-    def events(self) -> list[dict]:
-        return [json.loads(ln) for ln in self.disp.events.path.read_text().splitlines()]
-
-    def test_excess_tree_falls_back_home_with_reason(self) -> None:
-        (self.ws / "extra1").write_text("1")
-        (self.ws / "extra2").write_text("2")
-        self.disp.qcfg.tree_max_files = 2
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
-            self.worker.tick()
-            self.submit()
-            job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job")
-        # B could not use a tree on mac2: the job runs no shard in a tree there any more, all at home
-        self.assertEqual((job["state"], job["tree_unusable"]), ("done", ["mac2"]))
-        self.assertEqual({self.row(job, s)["tree"] for s in ("B", "T1", "T2")}, {"home"})
-        events = self.events()
-        prep = [e for e in events if e.get("ev") == "tree_preparation" and e.get("ok") is False]
-        self.assertEqual(len(prep), 1)
-        self.assertIn("file limit 2: found 3 regular files", prep[0]["reason"])
-        self.assertTrue(any(e.get("ev") == "tree_unusable" for e in events))
-        self.assertFalse(mirror.job_tree_path(self.trees, "j-ht", str(self.ws)).exists())
-
-    def test_the_whole_job_runs_in_one_snapshot_of_its_tree(self) -> None:
-        self._check_job_tree(_commit_workspace(self.ws))
-
-    def test_manifest_cannot_supply_identity_when_metadata_is_missing(self) -> None:
-        self._check_job_tree(None)
-
-    def _check_job_tree(self, source_tree: str | None) -> None:
-        with mock.patch.object(self.disp.sampler, "sample", return_value=_metrics()), \
-                mock.patch.object(self.worker.sampler, "sample", return_value=_metrics()):
-            self.worker.tick()
-            self.submit()
-            self.tick_until(lambda j: self.row(j, "T1")["state"] == "done", "T1")
-            (self.ws / "src.txt").write_text("v2")  # a change after the job's snapshot
-            job = self.tick_until(lambda j: j["state"] in ("done", "failed", "cancelled"), "the job")
-            self.disp.tick()
-            self.worker.tick()  # the job ended: the worker removes its tree
-        self.assertEqual(job["state"], "done")
-        tree = mirror.job_tree_path(self.trees, "j-ht", str(self.ws))
-        for sid in ("B", "T1", "T2"):
-            r = self.row(job, sid)
-            self.assertEqual((r["tree"], r["attempt_host"]), ("host", f"{REMOTE_HOST_PREFIX}mac2"), sid)
-        for sid in ("T1", "T2"):
-            log = Path(self.row(job, sid)["log_path"]).read_text()
-            self.assertIn(f"cwd {tree}\n", log)
-            self.assertIn(f"root {tree}\n", log)
-            self.assertIn(f"source tree {source_tree}\n", log)
-            self.assertIn("src v1\n", log)  # the snapshot taken at placement, also after the change
-            self.assertIn(f"read built from v1 in {tree}\n", log)  # B's output, built once, in the tree
-        self.assertFalse((self.ws / "out").exists())  # nothing ran in the home workspace
-        starts = {e["shard"]: e for e in self.events() if e["ev"] == "start"}
-        self.assertEqual({starts[s]["snapshot"] for s in ("T1", "T2")} - {None}, {starts["T2"]["snapshot"]})
-        placed = starts["B"]["placed"]  # 30 s on both: a tie, to mac2 (more free cores)
-        self.assertEqual((placed["host"], placed["finish_s"]), ("mac2", {"mac2": 30.0, self.cfg.queue_local_name: 30.0}))
-        self.assertFalse(mirror.job_trees_dir(self.trees, "j-ht").exists())
-
-
-class TestWorkerTreeEnv(TempDirCase):
-    def test_tree_env_only_for_runs_in_a_host_tree(self) -> None:
-        cfg = load_config(home=self.tmp / "home")
-        store = LocalStore(cfg)
-        cache = {"LAKE_CACHE_DIR": "/vol/lake-cache", "LAKE_ARTIFACT_CACHE": "true"}
-        w = QueueWorker(store, cfg, name="mac2", queue_name="default", containment=PosixPgidBackend(),
-                        work_home=self.tmp / "wh", host_trees=self.tmp / "trees", mirror_root=str(self.tmp / "m"),
-                        tree_env=cache)
-        try:
-            spec = {"env": {"VEREX_ROOT": "/w/ws", "LAKE_CACHE_DIR": "/home/cache"}}
-            home = w.shard_env(spec, Path("/out"), in_tree=False)
-            self.assertEqual(home, {"VEREX_ROOT": "/w/ws", "LAKE_CACHE_DIR": "/home/cache", "QUEUE_OUT": "/out",
-                                    "VQ_OUT": "/out", "QUEUE_WORKER": "mac2"})
-            self.assertFalse(any(k.startswith("LAKE_") and k not in spec["env"] for k in home))
-            tree = w.shard_env(spec, Path("/out"), in_tree=True)
-            self.assertEqual({k: tree[k] for k in cache}, cache)  # the worker's value wins
-            with self.assertRaisesRegex(UsageError, "give --host-trees too"):
-                QueueWorker(store, cfg, name="mac3", containment=PosixPgidBackend(), work_home=self.tmp / "w3",
-                            tree_env=cache)
-        finally:
-            w._release_lock()
-            store.close()
-
-
-class TestWorkerTreeRemoval(TempDirCase):
-    def test_snapshots_read_only_the_jobs_trees(self) -> None:
-        cfg = load_config(home=self.tmp / "home")
-        store = LocalStore(cfg)
-        trees = self.tmp / "trees"
-        w = QueueWorker(store, cfg, name="mac2", queue_name="default", containment=PosixPgidBackend(),
-                        work_home=self.tmp / "wh", host_trees=trees, mirror_root=str(self.tmp / "mirror"))
-        try:
-            for d, job in (("jA", "jA"), (".trash-jB-0000", "jB")):  # a tree put aside is not reported
-                (trees / d).mkdir(parents=True)
-                (trees / d / "ws.json").write_text(json.dumps({"job": job, "snapshot": f"s-{job}"}))
-            self.assertEqual(w._tree_snapshots(), {"jA": "s-jA"})
-            # the trash thread removes put-aside trees while the heartbeat lists the jobs' trees
-            stop = threading.Event()
-
-            def churn() -> None:
-                i = 0
-                while not stop.is_set():
-                    d = trees / f".trash-x-{i}"
-                    (d / "sub").mkdir(parents=True)
-                    mirror.remove_tree(d)
-                    i += 1
-
-            t = threading.Thread(target=churn, daemon=True)
-            t.start()
-            try:
-                for _ in range(300):
-                    self.assertEqual(w._tree_snapshots(), {"jA": "s-jA"})
-            finally:
-                stop.set()
-                t.join(10.0)
-        finally:
-            w._release_lock()
-            store.close()
-
-    def test_trees_of_jobs_not_listed_go(self) -> None:
-        cfg = load_config(home=self.tmp / "home")
-        store = LocalStore(cfg)
-        trees = self.tmp / "trees"
-        w = QueueWorker(store, cfg, name="mac2", queue_name="default", containment=PosixPgidBackend(),
-                        work_home=self.tmp / "wh", host_trees=trees, mirror_root=str(self.tmp / "mirror"))
-        try:
-            for j in ("jA", "jB"):
-                (mirror.job_trees_dir(trees, j) / "ws" / ".lake").mkdir(parents=True)
-            with mock.patch.object(w.sampler, "sample", return_value=_metrics()):
-                store.set_queue_meta("default", worker_cmd_key("mac2"), {"t": 1.0, "run": {}})
-                w.tick()  # a command without `tree_jobs` (an older dispatcher): nothing goes
-                self.assertEqual(sorted(p.name for p in trees.iterdir()), ["jA", "jB"])
-                store.set_queue_meta("default", worker_cmd_key("mac2"), {"t": 2.0, "run": {}, "tree_jobs": ["jA"]})
-                # The removal runs off the heartbeat: the tick returns while it is still blocked
-                release = threading.Event()
-                real_remove = mirror.remove_tree
-
-                def slow_remove(path):
-                    self.assertTrue(release.wait(10.0))
-                    real_remove(path)
-
-                with mock.patch.object(mirror, "remove_tree", slow_remove):
-                    state = w.tick()
-                    self.assertEqual([p.name for p in trees.iterdir() if not p.name.startswith(".trash-")], ["jA"])
-                    release.set()
-                    w._trash_thread.join(10.0)
-            self.assertEqual([p.name for p in trees.iterdir()], ["jA"])
-            self.assertEqual(state["host_trees"], str(trees))
-            with self.assertRaisesRegex(UsageError, "needs a mirror store"):
-                with mock.patch.dict(os.environ, {mirror.ROOT_ENV: ""}):
-                    QueueWorker(store, cfg, name="mac3", containment=PosixPgidBackend(), work_home=self.tmp / "w3",
-                                host_trees=trees)
-        finally:
-            w._release_lock()
-            store.close()
-
-
 if __name__ == "__main__":
     unittest.main()
-
-class TestTreeLimitWorkerCompatibility(unittest.TestCase):
-    def test_old_worker_cannot_start_even_a_bound_build_job(self) -> None:
-        from dasteam.queue.scheduler import CandidateShard, _WorkerState
-        candidate = CandidateShard(job_id='j', shard_id='b', who='w', team='t', prio='medium',
-                                   spec={'kind': 'build'}, ready_at=0, bound_gib=1, need_cores=1,
-                                   expected_s=1, in_tree=True, target='remote')
-        worker = _WorkerState(name='remote', accepts=frozenset(), accepts_any=False,
-                              allow_exclusive=False, is_local=False, cpu_budget=4,
-                              cpu_avail_raw=4, cpu_avail=4, avail_room_gib=4,
-                              active_mem_items=[], running=[], running_count=0,
-                              backpressure=None, max_starts=1, host_trees=False)
-        self.assertFalse(worker.eligible(candidate))
-        worker.host_trees = True
-        self.assertTrue(worker.eligible(candidate))
-        worker.host_trees = False
-        candidate.in_tree = False
-        self.assertTrue(worker.eligible(candidate))

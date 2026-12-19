@@ -252,13 +252,13 @@ assert.ok(/\n  \.member \.fold \{ min-height: 44px;/.test(mobile.slice(0, mobile
 
         self.store.set_queue_meta("default", "last_tick", {
             "t": time.time(),
-            "local": {"name": "presto", "running": 1, "cpu_meas": 1.0, "cpu_budget": 8.0, "backpressure": "cpu_throttled"},
-            "workers": {"moderato": {"running": 1, "cpu_meas": 1.0, "cpu_budget": 8.0, "backpressure": "reclaim"},
+            "workers": {"presto": {"running": 1, "cpu_meas": 1.0, "cpu_budget": 8.0, "backpressure": "cpu_throttled"},
+                        "moderato": {"running": 1, "cpu_meas": 1.0, "cpu_budget": 8.0, "backpressure": "reclaim"},
                         "vivace": {"running": 0, "cpu_meas": 0.0, "cpu_budget": 8.0, "backpressure": "swap_out"}},
         })
         workers = collect(self.store, self.cfg, HostSampler())["queue"]["workers"]
         self.assertEqual([(w["name"], w.get("backpressure_glyph"), w.get("backpressure_words")) for w in workers],
-                         [("presto", *BLOCKED["cpu_throttled"]), ("moderato", *BLOCKED["reclaim"]), ("vivace", None, None)])
+                         [("moderato", *BLOCKED["reclaim"]), ("presto", *BLOCKED["cpu_throttled"]), ("vivace", None, None)])
         page = Path(__file__).resolve().parents[1] / "src/dasteam/tui/web_page.html"
         script = r"""
 const assert = require("node:assert/strict");
@@ -268,7 +268,7 @@ const el = (tag, attrs, ...kids) => ({tag, attrs: attrs || {}, kids: kids.flat(I
 const text = n => typeof n === "string" ? n : (n.attrs.text || "") + n.kids.map(text).join("");
 const chip = eval(page.match(/^const gib = .*$/m)[0] + "\n" + page.match(/^const cores = .*$/m)[0] + "\n" +
                   page.match(/^function workerChip\(.*?^}/ms)[0] + "\nworkerChip");
-const [presto, moderato, vivace] = workers.map(chip);
+const [moderato, presto, vivace] = workers.map(chip);
 const bp = c => c.kids.find(k => k.attrs && k.attrs.class === "wbp");
 for (const [c, glyph, words] of [[presto, "◔", "CPU throttled"], [moderato, "▤", "memory reclaim"]]) {
   assert.equal(bp(c).attrs.text, glyph);
@@ -324,11 +324,10 @@ const [cores, cpuSplit, badge] = eval(page.match(/^const cores = .*?\n^const cpu
                                       page.match(/^function jobWorkerBadge\(.*?^}/ms)[0] + "\n[cores, cpuSplit, jobWorkerBadge]");
 assert.equal(cores(0), "0.0c");
 assert.equal(cores(8.64), "8.6c");
-const job = {workers: {moderato: 50}, local_running: 47, local_name: "presto", cpu_by_host: {presto: 8.6, moderato: 3.6}};
+const job = {workers: {moderato: 50, presto: 47}, cpu_by_host: {presto: 8.6, moderato: 3.6}};
 assert.equal(cpuSplit(job), "presto 8.6c · moderato 3.6c");
 assert.equal(badge(job).text, "@moderato×50+@presto×47");
-assert.equal(badge(job).title, "50 shards on moderato (3.6c), 47 on presto (8.6c)");
-assert.equal(badge({...job, local_name: null}).text, "@moderato×50+loc×47");
+assert.equal(badge(job).title, "50 shards on moderato (3.6c), 47 shards on presto (8.6c)");
 """
         subprocess.run(["node", "-e", script, str(page)], check=True)
 

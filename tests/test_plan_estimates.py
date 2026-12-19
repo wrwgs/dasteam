@@ -21,34 +21,22 @@ from typing import Any, Callable
 from unittest import mock
 
 from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import PosixPgidBackend, UnitStats
-from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import dispatcher as dispatcher_mod
-from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
+from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, bucket, write_weights
 from dasteam.queue.predictor import default_estimate, weights_path
+from test_job_placement import with_commit
 from dasteam.queue.runrecord import start_default
 from dasteam.queue.scheduler import History, default_plan_estimate, model_plan_estimate
 from dasteam.queue.worker import worker_cmd_key, worker_state_key
 from dasteam.store.db import LocalStore
+from cluster import Cluster
 
 QUEUE = "default"
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
 # A receipt of the repeated command X: 100 s at 4 cores, 3 GiB peak, 2 GiB held on average.
 X_RECEIPT = {"exit_code": 0, "wall_s": 100.0, "cpu_s": 400.0, "peak_gib": 3.0, "mean_gib": 2.0}
-
-
-def metrics(headroom_gib: float = 1.6) -> HostMetrics:
-    """The dispatcher's host: with `mem_reserve_gib` 1.0, 0.6 GiB of room, so it starts only a
-    shard declaring less (the home build), never a task of unknown memory; and fewer free cores
-    (4) than a worker (8), so a job that may run on a worker is placed there."""
-    return HostMetrics(
-        cores_total=4, cores_effective=4.0, cpu_busy_pct=5.0, cpu_idle_pct=95.0,
-        runq=1, mem_total_gib=64.0, mem_avail_gib=40.0, mem_used_gib=24.0, swap_total_gib=0.0,
-        swap_used_gib=0.0, swap_out_mib_s=0.0, pressure_level="normal", boot_id="test-boot",
-        is_container=False, mem_slab_gib=0.0, mem_headroom_gib=headroom_gib,
-    )
 
 
 def params(dims: Dims, seed: int) -> list[float]:
@@ -59,13 +47,13 @@ def params(dims: Dims, seed: int) -> list[float]:
 class FakeWorker:
     """A remote `queue worker` driven by a script: an attempt of a shard runs (an alive unit) for
     `ticks` of the worker's ticks after the one that started it, then ends with its receipt (None:
-    until killed); `script(shard, attempt)` gives `(ticks, receipt)`. With `trees` it keeps host
-    trees (the job's snapshot `snap-1`), so builds `per_host` get an instance on it."""
+    until killed); `script(shard, attempt)` gives `(ticks, receipt)`. It runs the shards in
+    checkouts (the job's snapshot `snap-1`), as every worker does."""
 
     def __init__(self, store: LocalStore, name: str, script: Callable[[str, int], tuple[int, dict | None]], *,
-                 trees: bool = False, cpu_budget: float = 8.0, room_gib: float = 20.0, max_starts: int = 4) -> None:
-        self.store, self.name, self.script, self.trees = store, name, script, trees
-        self.cpu_budget, self.room_gib, self.max_starts = cpu_budget, room_gib, max_starts
+                 cpu_budget: float = 8.0, room_gib: float = 20.0, max_starts: int = 4, exclusive: bool = False) -> None:
+        self.store, self.name, self.script = store, name, script
+        self.cpu_budget, self.room_gib, self.max_starts, self.exclusive = cpu_budget, room_gib, max_starts, exclusive
         self.units: dict[str, dict[str, Any]] = {}
         self.receipts: dict[str, dict[str, Any]] = {}
         self.seen: set[str] = set()
@@ -99,15 +87,14 @@ class FakeWorker:
             self.units[tok] = {"shard": sid, "left": ticks, "receipt": receipt}
             self.started.append(sid)
         state: dict[str, Any] = {
-            "name": self.name, "t": time.time(), "seen_cmd_t": float(cmd.get("t") or 0.0), "accepts": ["task"],
+            "name": self.name, "t": time.time(), "seen_cmd_t": float(cmd.get("t") or 0.0),
             "containment": "fake", "cpu_budget": self.cpu_budget, "mem_avail_gib": self.room_gib,
             "avail_room_gib": self.room_gib, "backpressure": None, "max_starts_per_tick": self.max_starts,
+            "exclusive": self.exclusive,
             "units": {tok: {"alive": True, "mem_gib": 0.1, "cpu_s": 0.5, "ema_cores": 1.0} for tok in self.units},
-            "receipts": dict(self.receipts),
+            "receipts": dict(self.receipts), "checkouts": {"url": "ssh://coordinator/git"},
+            "trees": {job: "snap-1" for job in Harness.JOBS},
         }
-        if self.trees:
-            state.update(host_trees=f"/trees/{self.name}", tree_file_limit=True,
-                         trees={job: "snap-1" for job in Harness.JOBS})
         self.store.set_queue_meta(QUEUE, worker_state_key(self.name), state)
 
 
@@ -134,16 +121,17 @@ class Harness:
         self.workers: dict[str, FakeWorker] = {}
         self.plans: list[dict[str, Any]] = []
         self.err = io.StringIO()
-        self.disp = self.new_dispatcher()
+        self.c = Cluster(self.store, self.cfg, root, queue_name=QUEUE, lock=False, coordinator=False)
 
-    def new_dispatcher(self) -> Dispatcher:
-        return Dispatcher(self.store, self.cfg, queue_name=QUEUE, containment=PosixPgidBackend())
+    @property
+    def disp(self) -> Dispatcher:
+        return self.c.disp
 
     def submit(self, job_id: str, shards: list[dict], *, prio: str = "medium", who: str = "alice") -> None:
         manifest, _ = validate_manifest({"workspace": str(self.ws), "shards": shards}, base_dir=self.ws,
                                         queue_cfg=self.cfg.queue_config(QUEUE))
         self.store.submit_job(job_id=job_id, queue_name=QUEUE, who=who, team="default", prio=prio,
-                              label=job_id, manifest=manifest)
+                              label=job_id, manifest=with_commit(manifest, self.ws))
 
     def _spy_plan(self, fn: Callable) -> Callable:
         @functools.wraps(fn)
@@ -157,29 +145,10 @@ class Harness:
             return res
         return spy
 
-    def local_settled(self) -> bool:
-        """Every local running shard has ended (its receipt is written)."""
-        for job_id in self.JOBS:
-            job = self.store.get_job(job_id)
-            if job is None:
-                continue
-            for sh in job["shards"]:
-                if sh["state"] != "running" or str(sh.get("attempt_host") or "").startswith(REMOTE_HOST_PREFIX):
-                    continue
-                if not self.disp._attempt_paths(job_id, sh["shard_id"], int(sh["attempts"]))[2].is_file():
-                    return False
-        return True
-
     def tick(self, *, workers: bool = True) -> dict:
-        deadline = time.time() + 30.0
-        while not self.local_settled():
-            if time.time() > deadline:
-                raise AssertionError("a local shard did not end")
-            time.sleep(0.02)
         with mock.patch.object(dispatcher_mod, "plan", self._spy_plan(dispatcher_mod.plan)), \
-                mock.patch.object(self.disp.sampler, "sample", return_value=metrics()), \
                 contextlib.redirect_stderr(self.err):
-            summary = self.disp.tick()
+            summary = self.c.tick()
         if workers:
             for w in self.workers.values():
                 w.tick()
@@ -206,7 +175,7 @@ class Harness:
         return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
 
     def close(self) -> None:
-        self.disp._release_lock()
+        self.c.close()
         self.disp._predictor_switch.close()
         self.store.close()
 
@@ -232,7 +201,7 @@ def mixed_trace(root: Path, detail: list[Any] | None = None) -> list[Any]:
         for name in ("w1", "w2"):
             h.workers[name] = FakeWorker(
                 h.store, name, lambda sid, n: ((1 if sid in ("X0", "X1") else 3), X_RECEIPT) if sid.startswith("X") else (1, {}),
-                trees=True, cpu_budget=32.0, max_starts=2)
+                cpu_budget=32.0, max_starts=2)
         for w in h.workers.values():
             w.tick()
         build = [sys.executable, "-c", "pass"]
@@ -288,8 +257,7 @@ class TestRestart(unittest.TestCase):
                         weights=True)
             h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, X_RECEIPT) if sid == "X0" else (10**6, None))
             try:
-                with contextlib.redirect_stderr(h.err):
-                    h.disp._acquire_lock()
+                h.c.take_lock(h.err)
                 h.workers["w1"].tick()
                 h.submit("j-x", [x_shard("X0"), x_shard("X1")])
                 h.tick()  # both start on w1
@@ -307,12 +275,9 @@ class TestRestart(unittest.TestCase):
                 x1 = h.plans[-1]["running"]["X1"]
                 self.assertEqual((x1.expected_s, x1.counted_cores, x1.typical_gib, x1.bound_gib),
                                  (60.0, 2.0, est["typical"], est["bound"]))
-                h.disp._release_lock()
 
                 # A restart: a second dispatcher on the same home reads the starts back.
-                h.disp = h.new_dispatcher()
-                with contextlib.redirect_stderr(h.err):
-                    h.disp._acquire_lock()
+                h.c.restart(h.err)
                 h.tick()
                 self.assertIn("queue default: est_restored 1/1", h.err.getvalue())
                 x1 = h.plans[-1]["running"]["X1"]
@@ -339,8 +304,7 @@ class TestRestart(unittest.TestCase):
 # ------------------------------------------------------------------
 
 BIG, SHORT = "zzbigpeak", "zzshortrun"
-# The model's answer without a marker: memory 0.3 GiB, 1 core, 30 s, peak 1 GiB (typical and high):
-# more than the dispatcher's host has room for (0.6 GiB), so such a shard runs on a fake worker.
+# The model's answer without a marker: memory 0.3 GiB, 1 core, 30 s, peak 1 GiB (typical and high).
 BASE = (0.3, 0.3, 1.0, 1.0, 30.0, 30.0, 1.0, 1.0)
 MARK_DIMS = Dims(buckets=64, embed=2, profiles=2, machines=2, machine_dim=1, hidden=2)
 
@@ -395,7 +359,7 @@ def model_harness(root: Path, predictor: str, markers: dict[str, dict[int, float
 def filled(h: Harness, *, room_gib: float = 20.0) -> None:
     """Worker w1 (20 GiB of room) running filler F (1 GiB declared) until the end; the dispatcher's
     host has room only for shards declaring less than 0.6 GiB."""
-    h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (10**6, None), room_gib=room_gib, trees=True)
+    h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (10**6, None), room_gib=room_gib)
     h.workers["w1"].tick()
     h.submit("j-f", [{"after": [], "id": "F", "kind": "task", "cmd": cmd("filler"), "cores": 1, "expected_s": 240, "mem_gib": 1.0}])
     h.tick()
@@ -489,9 +453,8 @@ class TestRolls(unittest.TestCase):
                 n = 3
                 h.submit("j-a", [{"after": [], "id": f"A{i}", "kind": "task", "cmd": cmd(f"a{i}", BIG), "cores": 1,
                                   "expected_s": 30} for i in range(n)])
-                # Builds writing outside the workspace: their job is placed on the dispatcher's host
                 h.submit("j-b", [{"id": f"L{i}", "kind": "build", "cmd": cmd(f"l{i}", BIG), "cores": 1,
-                                  "expected_s": 30, "outputs": [str(h.root / f"o{i}")]} for i in range(n)])
+                                  "expected_s": 30, "outputs": [str(h.ws / f"o{i}")]} for i in range(n)])
                 calls: list[Any] = []
                 real = ModelWeights.roll
 
@@ -500,23 +463,22 @@ class TestRolls(unittest.TestCase):
                     return real(self, *a, **k)
 
                 with mock.patch.object(ModelWeights, "roll", counted):
-                    # Each job not bound yet is weighed on each host that may run it: the tasks on
-                    # both hosts, the builds on the dispatcher's host only; one roll per shard and
-                    # host, which admission then takes from the candidate. All wait on mem.
+                    # Each shard is weighed on the one host that may run it, w1: one roll per shard
+                    # and host, which admission then takes from the candidate. All wait on mem.
                     h.tick()
                     est = tick_events(h)[-1]["est"]
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (3 * n, 3 * n, 0))
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2 * n, 2 * n, 0))
                     calls.clear()
                     h.tick()  # nothing started or ended
                     est = tick_events(h)[-1]["est"]
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (0, 0, 3 * n))
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (0, 0, 2 * n))
                     h.submit("j-x", [{"after": [], "id": "S", "kind": "task", "cmd": cmd("s"), "cores": 1, "expected_s": 30}])
                     calls.clear()
-                    h.tick()  # S starts on w1 (the host has room for 0.6 GiB only): its rolls, none at its start
+                    h.tick()  # S starts on w1: its roll, none at its start
                     est = tick_events(h)[-1]["est"]
                     self.assertEqual(h.store.get_job("j-x")["shards"][0]["state"], "running")
-                    # S is weighed on both hosts (two rolls); the backlog's rolls are kept
-                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (2, 2, 3 * n))
+                    # S is weighed on w1 (one roll); the backlog's rolls are kept
+                    self.assertEqual((len(calls), est["rolls"], est["memo_hits"]), (1, 1, 2 * n))
                     w1 = h.workers["w1"]
                     tok = next(t for t, u in w1.units.items() if u["shard"] == "S")
                     w1.units[tok].update(left=1, receipt=X_RECEIPT)
@@ -600,10 +562,10 @@ class TestEveryKind(unittest.TestCase):
         self.addCleanup(h.close)
         return h
 
-    def test_7_a_remote_worker_and_a_job_placed_there(self) -> None:
+    def test_7_a_a_worker_and_a_job_placed_there(self) -> None:
         h = self.harness()
-        # More free cores than the dispatcher's host: the job is placed on w1, whole
-        h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, {}), trees=True, cpu_budget=64.0)
+        # The only worker: the job is placed on w1, whole
+        h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: (1, {}), cpu_budget=64.0)
         h.workers["w1"].tick()
         h.submit("j-b", [
             {"id": "B", "kind": "build", "idempotent": True, "outputs": ["out"],
@@ -620,50 +582,25 @@ class TestEveryKind(unittest.TestCase):
 
     def test_7_b_exclusive_drain(self) -> None:
         h = self.harness()
-        flag = h.root / "flag"
-        h.submit("j-e", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c",
-                                                           f"import os, time\nwhile not os.path.exists({str(flag)!r}): time.sleep(0.02)\n"],
+        # w1 takes exclusive shards; L runs there until it is let go.
+        w1 = h.workers["w1"] = FakeWorker(h.store, "w1", lambda sid, n: ((10**6 if sid == "L" else 1), {}), exclusive=True)
+        w1.tick()
+        h.submit("j-e", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c", "pass"],
                           "cores": 1, "mem_gib": 0.1, "expected_s": 30, "profile": "lng"}])
-        h.local_settled = lambda: True  # type: ignore[method-assign]  # L runs until the flag
         h.tick()
-        claim = h.disp._attempt_paths("j-e", "L", 1)[1]
-        deadline = time.time() + 30.0
-        while not claim.is_file():  # L runs (its runner claimed it)
-            self.assertLess(time.time(), deadline)
-            time.sleep(0.02)
+        self.assertEqual(w1.started, ["L"])
         h.submit("j-h", [{"id": "E", "kind": "build", "cmd": [sys.executable, "-c", "pass"], "cores": 1,
                           "mem_gib": 0.1, "expected_s": 30, "pools": {"exclusive": 1}, "profile": "exc"}])
         summary = h.tick()
-        self.assertTrue(summary["local"]["draining"])
+        self.assertTrue(summary["workers"]["w1"]["draining"])
         self.assertEqual(h.store.get_job("j-h")["shards"][0]["state"], "ready")
-        flag.write_text("go")
-        for _ in range(200):
-            time.sleep(0.05)
+        for unit in w1.units.values():
+            unit["left"] = 1
+        for _ in range(20):
             h.tick()
             if start_events(h, "E"):
                 break
         self.assertEqual(start_events(h, "E")[-1]["est"]["src"], "model")
-
-    def test_7_b_a_shard_not_seen_yet_holds_its_place(self) -> None:
-        # A local shard whose processes the dispatcher does not see (just claimed, its command not
-        # yet started: a loaded host widens that window) runs until it is declared lost: the
-        # exclusive shard still waits for it.
-        h = self.harness()
-        flag = h.root / "flag"
-        h.submit("j-e", [{"id": "L", "kind": "build", "cmd": [sys.executable, "-c",
-                                                           f"import os, time\nwhile not os.path.exists({str(flag)!r}): time.sleep(0.02)\n"],
-                          "cores": 1, "mem_gib": 0.1, "expected_s": 30, "profile": "lng"}])
-        h.local_settled = lambda: True  # type: ignore[method-assign]  # L runs until the flag
-        h.tick()
-        h.submit("j-h", [{"id": "E", "kind": "build", "cmd": [sys.executable, "-c", "pass"], "cores": 1,
-                          "mem_gib": 0.1, "expected_s": 30, "pools": {"exclusive": 1}, "profile": "exc"}])
-        unseen = UnitStats(pids=[], mem_gib=0.0, cpu_s=0.0, alive=False)
-        with mock.patch.object(h.disp.containment, "unit_stats", return_value=unseen):
-            h.tick()
-        self.assertEqual(h.store.get_job("j-e")["shards"][0]["state"], "running")
-        self.assertIn("L", h.plans[-1]["running"])
-        self.assertEqual(h.store.get_job("j-h")["shards"][0]["state"], "ready")
-        flag.write_text("go")
 
     def test_7_c_aged_hold_with_backfill(self) -> None:
         h = self.harness(aging_s=0.0)

@@ -1,8 +1,7 @@
 """A worker's checkout pools: the trees a job with a commit (`source`) runs in on a remote host.
 
-With the git server its machine's config names (`[machine] remote`) and `--host-trees DIR`, a
-worker runs every shard of a job that names a commit, where it would otherwise run in a host tree
-(`mirror`, Writable trees), in a checkout of that commit instead. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
+A worker runs every shard in a checkout of its job's commit, fetched from the git server its
+machine's config names (`[machine] remote`), under `--checkouts DIR`. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
 (`<project>.git`), fetched from `<remote>/<project>.git`, and a pool of worktrees of that mirror
 (`<project>/<id>/`). The table `DIR/.checkouts.json` is written under a file lock, by the runner
 that prepares a checkout and by the worker that releases one; per checkout a second lock
@@ -14,6 +13,8 @@ serialises its preparation.
   `refs/dasteam/checkouts/<id>` ref in the mirror, so the next fetch can negotiate from what the
   host actually holds even when the server has swept its own refs. The number of checkouts leased
   at once is the number of jobs of the project the host runs at once; `limit` bounds ready ones.
+  A job with second repositories (`source.py`) holds one lease more per repository, of that
+  repository's project, keyed by the job and the repository's name, and released with the job's.
 - Prepare: a reused checkout is switched with `checkout --force --detach <commit>` and cleaned
   with `clean -ffd`: tracked writes and untracked files of the last job go, ignored files (build
   outputs: `.lake`, `target`) stay, so the next build is incremental. A new one is a
@@ -27,6 +28,9 @@ serialises its preparation.
   checkout goes back to `ready`; one whose preparation did not finish is evicted, as are the
   least recently used ready ones over `limit`. Eviction renames the tree to `DIR/.trash-co-*`,
   which the worker removes off its heartbeat, and prunes the mirror's worktree records.
+- The mirror's worktree records change one at a time (`worktree add`, `worktree prune`, under
+  `_worktrees_locked`): checkouts of one mirror are added at once by the shards that start
+  together, and a prune would remove the record of another's add in progress.
 """
 
 from __future__ import annotations
@@ -58,12 +62,12 @@ def _valid_name(value: object, n: int) -> bool:
 
 
 class CheckoutPool:
-    """The checkouts under `host_trees/.checkouts` (module docstring)."""
+    """The checkouts under `root/.checkouts` (module docstring)."""
 
-    def __init__(self, host_trees: str | Path, url: str, limit: int) -> None:
-        self.host_trees = Path(host_trees)
-        self.dir = self.host_trees / DIR
-        self.table = self.host_trees / TABLE
+    def __init__(self, root: str | Path, url: str, limit: int) -> None:
+        self.root = Path(root)
+        self.dir = self.root / DIR
+        self.table = self.root / TABLE
         self.url = url.rstrip("/")
         self.limit = max(0, int(limit))
 
@@ -72,7 +76,7 @@ class CheckoutPool:
     def _locked(self) -> Iterator[list[dict[str, Any]]]:
         """The table's rows under its lock; written back when changed."""
         self.dir.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.host_trees / f"{TABLE}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        fd = os.open(self.root / f"{TABLE}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
@@ -93,12 +97,16 @@ class CheckoutPool:
 
     # -- the mirror of a project -------------------------------------------------------------
     def mirror(self, project: str) -> Path:
-        """The local bare mirror of `project`, created on first use."""
+        """The local bare mirror of `project`, created on first use, under the project's fetch
+        lock: the first shards of jobs of a project on a host start at once, and two `git init`
+        of one directory fail each other."""
         if not _valid_name(project, 64):
             raise CheckoutError(f"invalid project name {project!r}")
         path = self.dir / f"{project}.git"
         if not (path / "HEAD").is_file():
-            git("init", "--quiet", "--bare", str(path))
+            with self._fetch_locked(project):
+                if not (path / "HEAD").is_file():
+                    git("init", "--quiet", "--bare", str(path))
         return path
 
     def fetch(self, project: str, commit: str) -> Path:
@@ -133,6 +141,18 @@ class CheckoutPool:
         finally:
             os.close(fd)
 
+    @contextmanager
+    def _worktrees_locked(self, mirror: Path) -> Iterator[None]:
+        """The lock that serializes the changes to the worktree records of `mirror` (`worktree add`
+        and `worktree prune`): a prune removes the record of an add in progress, whose checkout
+        does not exist yet, and that add then fails."""
+        fd = os.open(self.dir / f"{mirror.name}.worktrees.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
     def gc(self, log: Callable[[str], None]) -> None:
         """Git's automatic garbage collection (`gittree.gc_auto`) of each project's mirror, in the
         foreground under the project's fetch lock, with one line to `log` per mirror: its elapsed
@@ -157,19 +177,22 @@ class CheckoutPool:
         return sum(1 for p in out.split(b"\0") if p)
 
     # -- lease, prepare, release -------------------------------------------------------------
-    def prepare(self, job: str, project: str, commit: str, *, sync: bool) -> tuple[Path, str]:
+    def prepare(self, job: str, project: str, commit: str, *, sync: bool, repository: str = "") -> tuple[Path, str]:
         """The checkout job `job` runs in, at `commit`, and how it was had: `reused` (prepared by
         an earlier shard of the job), `switched` (a ready checkout moved to the commit) or `added`
-        (module docstring). Raises `CheckoutError` or `GitError`."""
+        (module docstring). A job holds one checkout of its workspace's commit (`repository` "")
+        and one of each of its second repositories' (`repository` its name), each its own lease,
+        released with the job's. Raises `CheckoutError` or `GitError`."""
+        what = f"job {job}" if not repository else f"job {job}'s repository {repository}"
         if sync:
             mirror = self.fetch(project, commit)
         else:
             mirror = self.mirror(project)
         with self._locked() as rows:
-            row = next((r for r in rows if r.get("state") == "leased" and r.get("job") == job), None)
+            row = next((r for r in rows if _leased(r, job, repository)), None)
             if row is None:
                 if not sync:
-                    raise CheckoutError(f"job {job} holds no checkout on this host")
+                    raise CheckoutError(f"{what} holds no checkout on this host")
                 ready = [r for r in rows if r.get("state") == "ready" and r.get("project") == project]
                 ready.sort(key=lambda r: (self._differing(mirror, r.get("prepared"), commit),
                                           -float(r.get("last_used") or 0)))
@@ -181,10 +204,10 @@ class CheckoutPool:
                     rows.append(row)
                 # What the job's shards did to it (`results`): the results applied, the shards that
                 # ran in it and the undeclared writes reported, for this lease only.
-                row.update(state="leased", job=job, commit=commit, last_used=time.time(), applied=[], runs={},
-                           undeclared=[])
+                row.update(state="leased", job=job, repository=repository, commit=commit, last_used=time.time(),
+                           applied=[], runs={}, undeclared=[])
             elif row.get("commit") != commit:
-                raise CheckoutError(f"job {job} holds a checkout of {row.get('commit')}, not {commit}")
+                raise CheckoutError(f"{what} holds a checkout of {row.get('commit')}, not {commit}")
             path = Path(row["path"])
             cid = row["id"]
         fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
@@ -195,13 +218,14 @@ class CheckoutPool:
                 if cur.get("job") == job and cur.get("prepared") == commit and cur.get("ready_for") == job:
                     return path, "reused"
                 if not sync:
-                    raise CheckoutError(f"the checkout of job {job} was not prepared at {commit}")
+                    raise CheckoutError(f"the checkout of {what} was not prepared at {commit}")
                 fresh = not (path / ".git").exists()
                 cur["prepared"] = None  # an interruption from here on evicts it at release
             if fresh:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                git("--git-dir", str(mirror), "worktree", "prune")
-                git("--git-dir", str(mirror), "worktree", "add", "--quiet", "--force", "--detach", str(path), commit)
+                with self._worktrees_locked(mirror):
+                    git("--git-dir", str(mirror), "worktree", "prune")
+                    git("--git-dir", str(mirror), "worktree", "add", "--quiet", "--force", "--detach", str(path), commit)
                 how = "added"
             else:
                 git("-C", str(path), "checkout", "--quiet", "--force", "--detach", commit)
@@ -211,8 +235,8 @@ class CheckoutPool:
             git("--git-dir", str(mirror), "update-ref", f"{CHECKOUT_REFS}{cid}", commit)
             with self._locked() as rows:
                 cur = next((r for r in rows if r["id"] == cid), None)
-                if cur is None or cur.get("job") != job:
-                    raise CheckoutError(f"the checkout of job {job} was released while it was prepared")
+                if cur is None or not _leased(cur, job, repository):
+                    raise CheckoutError(f"the checkout of {what} was released while it was prepared")
                 cur.update(prepared=commit, ready_for=job)
             return path, how
         finally:
@@ -223,7 +247,7 @@ class CheckoutPool:
         """The id of the checkout job `job` holds here, under that checkout's lock: the lock its
         preparation holds, so that a result applied to it, or made of it, sees no other shard of
         the job change its index (`results`). Raises `CheckoutError`."""
-        cid = next((str(r["id"]) for r in self.rows() if r.get("state") == "leased" and r.get("job") == job), None)
+        cid = next((str(r["id"]) for r in self.rows() if _leased(r, job, "")), None)
         if cid is None:
             raise CheckoutError(f"job {job} holds no checkout on this host")
         fd = os.open(self.dir / f"{cid}.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o644)
@@ -264,7 +288,7 @@ class CheckoutPool:
                     rows.remove(row)
                     gone.append(row)
                 else:
-                    row.update(state="ready", job=None, ready_for=None, last_used=now)
+                    row.update(state="ready", job=None, repository=None, ready_for=None, last_used=now)
             ready = sorted((r for r in rows if r.get("state") == "ready"), key=lambda r: float(r.get("last_used") or 0))
             while ready and len(ready) > self.limit:
                 row = ready.pop(0)
@@ -272,7 +296,7 @@ class CheckoutPool:
                 gone.append(row)
         for row in gone:
             try:
-                os.rename(row["path"], self.host_trees / f".trash-co-{row['id']}-{os.urandom(4).hex()}")
+                os.rename(row["path"], self.root / f".trash-co-{row['id']}-{os.urandom(4).hex()}")
             except FileNotFoundError:
                 pass
             (self.dir / f"{row['id']}.lock").unlink(missing_ok=True)
@@ -287,17 +311,24 @@ class CheckoutPool:
             except GitError:
                 pass
             try:
-                git("--git-dir", str(mirror), "worktree", "prune")
+                with self._worktrees_locked(mirror):
+                    git("--git-dir", str(mirror), "worktree", "prune")
             except GitError:
                 pass
 
     def snapshots(self) -> dict[str, str]:
-        """The commit of each prepared, leased checkout, by job (for the dispatcher)."""
+        """The commit of each prepared, leased checkout of a job's workspace, by job (for the dispatcher)."""
         return {str(r["job"]): str(r["commit"]) for r in self.rows()
-                if r.get("state") == "leased" and r.get("ready_for") == r.get("job") and r.get("prepared") == r.get("commit")}
+                if _leased(r, r.get("job"), "") and r.get("ready_for") == r.get("job")
+                and r.get("prepared") == r.get("commit")}
 
     def summary(self) -> dict[str, Any]:
         """For the worker's state (`queue workers`)."""
         rows = self.rows()
         return {"url": self.url, "limit": self.limit, "checkouts": len(rows),
                 "ready": sum(1 for r in rows if r.get("state") == "ready")}
+
+
+def _leased(row: dict[str, Any], job: Any, repository: str) -> bool:
+    """Whether `row` is the lease of job `job`'s checkout of `repository` ("" its workspace's)."""
+    return row.get("state") == "leased" and row.get("job") == job and str(row.get("repository") or "") == repository

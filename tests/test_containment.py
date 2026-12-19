@@ -16,9 +16,9 @@ from dasteam.platform.containment import (
     backend_for_unit,
 )
 from dasteam.queue.cli import build_parser as queue_parser
-from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
+from test_git_source import worker_config
 
 
 class TestContainment(unittest.TestCase):
@@ -41,34 +41,33 @@ class TestContainment(unittest.TestCase):
             self.assertIsNone(CgroupV2Backend.detect(self.mount))
 
     def test_only_a_home_that_owns_the_host_cgroups_takes_them(self) -> None:
-        # The host's queue cgroups belong to the home whose own config says so: a dispatcher or
-        # worker of any other home (a test's) never looks for them, so it cannot move itself into
-        # them or rewrite their limits, even when the environment names that home.
+        # The host's queue cgroups belong to the home whose own config says so: a worker of any
+        # other home (a test's) never looks for them, so it cannot move itself into them or
+        # rewrite their limits, even when the environment names that home.
         home = self.mount / "home"
         with mock.patch.dict(os.environ, {"DASTEAM_HOME": str(home), "DASTEAM_CGROUP": ""}), \
                 mock.patch.object(CgroupV2Backend, "detect", return_value=None) as detect:
             cfg = load_config(home=home, allow_unsafe_fs=True)
             store = LocalStore(cfg)
             try:
-                Dispatcher(store, cfg, queue_name="q")
-                QueueWorker(store, cfg, name="w", queue_name="q", work_home=self.mount / "w")
+                QueueWorker(store, worker_config(cfg), name="w", queue_name="q", work_home=self.mount / "w", checkouts_dir=self.mount / "w" / "checkouts")
             finally:
                 store.close()
             detect.assert_not_called()
             # A worker may be told so on its command line (`queue worker --host-cgroups`) ...
             store = LocalStore(cfg)
             try:
-                QueueWorker(store, cfg, name="w", queue_name="q", work_home=self.mount / "w", host_cgroups=True)
+                QueueWorker(store, worker_config(cfg), name="w", queue_name="q", work_home=self.mount / "w", checkouts_dir=self.mount / "w" / "checkouts", host_cgroups=True)
             finally:
                 store.close()
             self.assertEqual(detect.call_count, 1)
             self.assertTrue(queue_parser().parse_args(["worker", "--host-cgroups"]).host_cgroups)
-            # ... and any dispatcher or worker by its home's own config.
+            # ... and any worker by its home's own config.
             (home / "config.toml").write_text("[local]\nhost_cgroups = true\n", encoding="utf-8")
             cfg = load_config(home=home, allow_unsafe_fs=True)
             store = LocalStore(cfg)
             try:
-                Dispatcher(store, cfg, queue_name="q")
+                QueueWorker(store, worker_config(cfg), name="w", queue_name="q", work_home=self.mount / "w", checkouts_dir=self.mount / "w" / "checkouts")
             finally:
                 store.close()
             self.assertEqual(detect.call_count, 2)
@@ -96,6 +95,18 @@ class TestContainment(unittest.TestCase):
         self.assertIsInstance(old, CgroupV2Backend)
         self.assertEqual(old.shared_services, frozenset({"sccache"}))
         self.assertIsInstance(backend_for_unit({"backend": "posix", "token": "t"}, cg), PosixPgidBackend)
+
+    def test_a_unit_records_the_shared_services_for_its_runner(self) -> None:
+        # The runner, a process of its own, has only the unit: it spares what the unit names.
+        posix = PosixPgidBackend()
+        self.assertNotIn("shared_services", posix.create_unit("t1"))
+        posix.shared_services = frozenset({"sccache"})
+        unit = posix.create_unit("t2")
+        self.assertEqual(unit["shared_services"], ["sccache"])
+        self.assertEqual(backend_for_unit(unit).shared_services, frozenset({"sccache"}))
+        cg = CgroupV2Backend(self.mount / "work")
+        cg.shared_services = frozenset({"sccache"})
+        self.assertEqual(backend_for_unit(cg.create_unit("t3")).shared_services, frozenset({"sccache"}))
 
     def test_cpu_of_cgroups_weighted_above_the_queue_is_protected(self) -> None:
         for name, weight, usage in (("dasteam", 100, 50), ("init", 400, 7_000_000), ("other", 100, 9_000_000)):

@@ -13,7 +13,6 @@ from unittest import mock
 
 from dasteam.config import QueueConfig
 from dasteam.queue.checkout import charge_key, checkout_root
-from dasteam.queue.dispatcher import _live_mapped_resident
 from dasteam.queue.mem_spread import MemSpread
 from dasteam.queue.manifest import write_sets_overlap
 from dasteam.queue.scheduler import (
@@ -34,11 +33,11 @@ from dasteam.queue.scheduler import (
     mapped_tree_charge,
     mem_model_summary,
     model_plan_estimate,
-    own_host_tree,
     plan,
     running_charge,
     shard_mem_cap_gib,
 )
+from cluster import COMMIT, COORDINATOR, worker_view
 
 
 def _stamp(rows: list[dict]) -> list[dict]:
@@ -97,7 +96,7 @@ def _job(jid: str, cwd: str, *, key: str = "k|child") -> dict:
         "created_at": now,
         "cancel_requested": False,
         "cancel_shards": [],
-        "manifest": {"shards": [{
+        "manifest": {"source": COMMIT, "shards": [{
             "id": "s",
             "cores": 1,
             "expected_s": 30.0,
@@ -215,28 +214,15 @@ class MappedCharge(unittest.TestCase):
             self.assertIsNone(git)
             self.assertEqual(key, os.path.realpath(job))
 
-    def test_running_and_waiting_host_tree_shards_share_a_key(self) -> None:
+    def test_running_and_waiting_checkout_shards_share_a_key(self) -> None:
         est = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
         cand = CandidateShard(
-            "job", "s", "t", "default", "medium", {}, 0.0, 1.0, 1.0, 30.0,
-            in_tree=True, est=est,
+            "job", "s", "t", "default", "medium", {}, 0.0, 1.0, 1.0, 30.0, est=est,
         )
-        waiting = candidate_mapped(cand, worker="w", is_local=False, host_trees=True)
-        running = running_charge(
-            est, "job",
-            private_copy=own_host_tree(is_local=False, in_tree=cand.in_tree, host_trees=True),
-            resident=0.0,
-        )
+        waiting = candidate_mapped(cand, worker="w")
+        running = running_charge(est, "job", resident=0.0)
         self.assertEqual(waiting[0], "job:/src")
         self.assertEqual(running[0], waiting[0])
-        shared_waiting = candidate_mapped(cand, worker="w", is_local=False, host_trees=False)
-        shared_running = running_charge(
-            est, "job",
-            private_copy=own_host_tree(is_local=False, in_tree=cand.in_tree, host_trees=False),
-            resident=0.0,
-        )
-        self.assertEqual(shared_waiting[0], "/src")
-        self.assertEqual(shared_running[0], shared_waiting[0])
 
     def test_start_keeps_the_mapped_charge(self) -> None:
         est = PlanEstimate(1.0, 1.5, None, 1.0, 30.0, src="private", mapped_gib=3.0, checkout="/src")
@@ -249,10 +235,9 @@ class MappedCharge(unittest.TestCase):
 
     def test_host_tree_copy_does_not_share_a_key(self) -> None:
         est = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
-        self.assertEqual(running_charge(est, "job", private_copy=True, resident=1.0), ("job:/src", 3.0, 1.0))
-        self.assertEqual(running_charge(est, "job", private_copy=False, resident=0.0), ("/src", 3.0, 0.0))
+        self.assertEqual(running_charge(est, "job", resident=1.0), ("job:/src", 3.0, 1.0))
         plain = PlanEstimate(1.0, 1.0, None, 1.0, 30.0)
-        self.assertEqual(running_charge(plain, "job", private_copy=True, resident=4.0), (None, None, 0.0))
+        self.assertEqual(running_charge(plain, "job", resident=4.0), (None, None, 0.0))
 
     def test_event_omits_an_absent_charge(self) -> None:
         plain = PlanEstimate(1.0, 2.0, None, 1.0, 30.0)
@@ -263,17 +248,6 @@ class MappedCharge(unittest.TestCase):
         charged = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
         back = PlanEstimate.from_event(charged.to_event())
         self.assertEqual((back.mapped_gib, back.checkout), (3.0, "/src"))
-
-    def test_missing_live_sample_counts_as_no_resident(self) -> None:
-        with mock.patch("dasteam.platform.metrics.proc_mapped_file_gib", side_effect=[1.5, None]), \
-                mock.patch("dasteam.platform.metrics.proc_gone_or_zombie", return_value=False):
-            self.assertEqual(_live_mapped_resident([1, 2]), 0.0)
-        with mock.patch("dasteam.platform.metrics.proc_mapped_file_gib", side_effect=[1.5, None]), \
-                mock.patch("dasteam.platform.metrics.proc_gone_or_zombie", return_value=True):
-            self.assertEqual(_live_mapped_resident([1, 2]), 1.5)
-        with mock.patch("dasteam.platform.metrics.proc_mapped_file_gib", return_value=1.5):
-            self.assertEqual(_live_mapped_resident([1, 2]), 1.5)
-        self.assertEqual(_live_mapped_resident([]), 0.0)
 
 
 class PrivateProfile(unittest.TestCase):
@@ -533,10 +507,9 @@ class PrivateProfile(unittest.TestCase):
             self.assertEqual(shadow["checkout"], os.path.realpath(bare))
             cand = CandidateShard(
                 "job", "s", "t", "default", "medium", spec_a, 0.0, est_a.bound_gib, 1.0, 30.0,
-                in_tree=True, est=est_a,
+                est=est_a,
             )
-            prefixed, mapped, _resident = candidate_mapped(
-                cand, worker="moderato", is_local=False, host_trees=True)
+            prefixed, mapped, _resident = candidate_mapped(cand, worker="moderato")
             self.assertEqual(prefixed, f"job:{os.path.realpath(bare)}")
             self.assertEqual(mapped, est_a.mapped_gib)
             (tree / ".git").mkdir()
@@ -736,13 +709,11 @@ class PrivateAdmission(unittest.TestCase):
         result = plan(
             jobs=jobs,
             running=running or [],
-            cores_effective=8.0,
-            outside_busy_cores=0.0,
-            mem_headroom_gib=room,
             accounts=Accounts(),
             history=hist,
             cfg=hist.cfg,
             now=1_700_000_000.0,
+            workers=[worker_view(hist.cfg, COORDINATOR, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=room, running=running or [])]
         )
         return sorted(shard.job_id for shard in result.starts)
 
@@ -764,9 +735,9 @@ class PrivateAdmission(unittest.TestCase):
 
     def _started(self, job: dict, hist: History) -> list:
         result = plan(
-            jobs=[job], running=[], cores_effective=8.0, outside_busy_cores=0.0,
-            mem_headroom_gib=100.0, accounts=Accounts(), history=hist, cfg=hist.cfg,
+            jobs=[job], running=[], accounts=Accounts(), history=hist, cfg=hist.cfg,
             now=1_700_000_000.0,
+            workers=[worker_view(hist.cfg, COORDINATOR, cores_effective=8.0, outside_busy_cores=0.0, mem_headroom_gib=100.0, running=[])]
         )
         self.assertEqual(sorted(s.shard_id for s in result.starts), ["s", "t"])
         ests = [s.est for s in result.starts]
@@ -815,41 +786,6 @@ class PrivateAdmission(unittest.TestCase):
             self.assertEqual(self._plan(jobs, on, room=room), ["a", "b"])
             self.assertEqual(self._plan(jobs, off, room=room), ["a"])
 
-    def test_a_running_shard_shares_its_tree_charge(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = os.path.realpath(tmp)
-            (Path(tmp) / ".git").mkdir()
-            rows = _stamp(_prior() + [
-                _row("k|child", "k|f", anon=4.0, private=1.0, mapped=3.0, source="rss_adjusted")
-                for _ in range(10)
-            ])
-            hist = History(rows, QueueConfig(private_memory_admission=True, mem_reserve_gib=0.0))
-            est = default_plan_estimate(hist, _spec(tmp))
-            assert est.mapped_gib is not None
-            running = [RunningShardView(
-                job_id="live", shard_id="s", who="t", team="default", prio="medium",
-                writes=[], pools={}, bound_gib=est.bound_gib, typical_gib=est.typical_gib,
-                mean_gib=est.mean_gib,
-                mem_gib=0.0, counted_cores=1.0, started_at=1_700_000_000.0 - 10, expected_s=30.0,
-                checkout=root, mapped_gib=est.mapped_gib, mapped_resident_gib=0.0,
-                combined_typical_gib=est.combined_typical_gib,
-                combined_bound_gib=est.combined_bound_gib,
-                combined_mean_gib=est.combined_mean_gib,
-            )]
-            shared = self._two(est.typical_gib, est.bound_gib, est.mapped_gib)
-            separate = _committed_with_charge(
-                [(0.0, est.typical_gib, est.bound_gib, None), (0.0, est.typical_gib, est.bound_gib, None)],
-                [(root, est.mapped_gib, 0.0), ("/other", est.mapped_gib, 0.0)],
-                1.0,
-            )
-            self.assertLess(shared, separate)
-            self.assertEqual(
-                self._plan([_job("next", tmp)], hist, room=shared + 0.05, running=running), ["next"],
-            )
-            self.assertEqual(
-                self._plan([_job("next", tmp)], hist, room=shared - 0.05, running=running), [],
-            )
-
     def test_a_capped_bound_does_not_commit_the_charge_on_top(self) -> None:
         """A private bound already at the combined bound must not take the tree charge on top.
 
@@ -869,7 +805,7 @@ class PrivateAdmission(unittest.TestCase):
             filler = RunningShardView(
                 job_id="live", shard_id="s", who="t", team="default", prio="medium",
                 writes=[], pools={}, bound_gib=0.25, typical_gib=0.25,
-                mem_gib=0.0, counted_cores=1.0, started_at=1_700_000_000.0 - 10, expected_s=30.0,
+                mem_gib=0.0, counted_cores=1.0, started_at=1_700_000_000.0 - 10, expected_s=30.0, worker=COORDINATOR,
             )
             cand = CandidateShard(
                 "j", "s", "t", "default", "medium", _spec(tmp), 0.0, est.bound_gib, 1.0, 30.0,
@@ -921,7 +857,7 @@ class FlagOffMatchesMain(unittest.TestCase):
                 job_id=f"j{i % 3}", shard_id=f"s{i}", who="t", team="default", prio="medium",
                 writes=list(writes), pools={}, bound_gib=bound, typical_gib=typical, mean_gib=mean,
                 mem_gib=mem, counted_cores=cores, started_at=self.now - age, expected_s=expected,
-                checkout=checkout, mapped_gib=mapped, mapped_resident_gib=resident,
+                checkout=checkout, mapped_gib=mapped, mapped_resident_gib=resident, worker=COORDINATOR,
             )
             for i, (mem, typical, bound, mean, cores, age, expected, checkout, mapped, resident, writes) in enumerate(rows)
         ]
@@ -929,6 +865,7 @@ class FlagOffMatchesMain(unittest.TestCase):
         self.items = [r.mem_item for r in self.running]
         self.cand = self._candidate("c", 1.0, 2.5, 0.9, 1.0, 1.8, "/trees/a", [])
         self.held = self._candidate("h", 0.4, 1.1, None, 1.0, 0.6, "/trees/c", ["out"])
+        self.held.job_id = "j2"  # its job's s2 writes `out` on its host: the shadow waits for it
         self.assertFalse(self.cfg.private_memory_admission)
         self.assertTrue(all(len(item) < 7 for item in self.items))
         self.assertGreater(mapped_tree_charge(self.parts), 0.0)
@@ -952,7 +889,7 @@ class FlagOffMatchesMain(unittest.TestCase):
         )
 
     def _part(self, cand: CandidateShard):
-        return candidate_mapped(cand, worker=None, is_local=True, host_trees=False)
+        return candidate_mapped(cand, worker=None)
 
     def test_flag_off_commitment_matches_main(self) -> None:
         summary = mem_model_summary(self.running, self.cfg)
@@ -1001,7 +938,7 @@ class FlagOffMatchesMain(unittest.TestCase):
                 _shadow_time(
                     self.held, self.running, self.now, cpu_avail_raw=100.0,
                     avail_room_gib=room, cfg=self.cfg, held_part=held_part,
-                    held_write_scope=self.held.write_scope(),
+                    held_write_scope=self.held.write_scope(COORDINATOR),
                 ),
                 self._main_shadow(room, held_part),
             )
@@ -1015,15 +952,13 @@ class FlagOffMatchesMain(unittest.TestCase):
         self.assertLess(full, 1.0)
         def empty_host(room: float) -> _WorkerState:
             return _WorkerState(
-                name=None, accepts=frozenset(), accepts_any=True, allow_exclusive=True, is_local=True,
-                cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=room,
+                name=None, allow_exclusive=True, cpu_budget=4.0, cpu_avail_raw=4.0, cpu_avail=4.0, avail_room_gib=room,
                 active_mem_items=[], running=[], running_count=0, backpressure=None, max_starts=4)
         self.assertFalse(empty_host((bare + full) / 2.0).admits_when_empty(tiny, self.cfg))
         self.assertTrue(empty_host(full + 0.01).admits_when_empty(tiny, self.cfg))
 
         ws = _WorkerState(
-            name=None, accepts=frozenset(), accepts_any=True, allow_exclusive=True, is_local=True,
-            cpu_budget=8.0, cpu_avail_raw=6.0, cpu_avail=6.0, avail_room_gib=40.0,
+            name=None, allow_exclusive=True, cpu_budget=8.0, cpu_avail_raw=6.0, cpu_avail=6.0, avail_room_gib=40.0,
             active_mem_items=list(self.items), running=list(self.running),
             running_count=len(self.running), backpressure=None, max_starts=4,
             mapped_parts=list(self.parts),
@@ -1031,14 +966,14 @@ class FlagOffMatchesMain(unittest.TestCase):
         score = _worker_headroom_score(ws, self.cand, self.cfg)
         placed = _main_commitment(
             [*self.items, self.cand.item_on(ws.name)],
-            [*self.parts, candidate_mapped(self.cand, worker=ws.name, is_local=True, host_trees=False)],
+            [*self.parts, candidate_mapped(self.cand, worker=ws.name)],
             self.pf,
         )
         cpu_ratio = max(0.0, ws.cpu_avail - self.cand.need_cores) / ws.cpu_budget
         mem_ratio = max(0.0, ws.avail_room_gib - placed) / ws.avail_room_gib
         self.assertEqual(
             score,
-            (round(min(cpu_ratio, mem_ratio), 6), round(cpu_ratio + mem_ratio, 6), 0),
+            (round(min(cpu_ratio, mem_ratio), 6), round(cpu_ratio + mem_ratio, 6)),
         )
 
     def _main_shadow(self, room: float, held_part) -> float:
@@ -1050,7 +985,9 @@ class FlagOffMatchesMain(unittest.TestCase):
             rem = [p.mem_item for p in pending[i:]]
             parts = [(p.checkout, p.mapped_gib, p.mapped_resident_gib) for p in pending[i:]]
             need = _main_commitment([*rem, self.held.item_on(None)], [*parts, mapped], self.pf)
-            blocked = any(write_sets_overlap(p.writes, held_writes) for p in pending[i:] if p.writes)
+            # Writes exclude each other only within one job's tree on one host.
+            blocked = any(write_sets_overlap(p.writes, held_writes) for p in pending[i:]
+                          if p.writes and p.job_id == self.held.job_id)
             if self.held.need_cores <= cpu and need <= room_left and not blocked:
                 break
             t = r.remaining_s(self.now)

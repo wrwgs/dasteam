@@ -29,6 +29,7 @@ from dasteam.queue.shadow import ShadowScore, accuracy_lines
 from dasteam.queue.train_status import TrainStatus, status_path
 from dasteam.tui import top
 from dasteam.tui.snapshot import collect
+from dasteam.queue import source
 from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.manifest import normalize_cmd_tokens, size_inputs, validate_manifest
 from dasteam.queue.model_weights import Dims, ModelWeights, write_weights
@@ -37,6 +38,8 @@ from dasteam.queue.runrecord import start_default
 from dasteam.queue.runstore import RunStoreReader, runs_path
 from dasteam.queue.scheduler import History
 from dasteam.store.db import LocalStore
+from cluster import COORDINATOR, Cluster
+from test_git_source import commit_workspace
 
 TINY = Dims(buckets=8, embed=3, profiles=4, machines=2, machine_dim=2, hidden=5)
 D = (1.5, 3.0, 2.0, 40.0)  # a default's estimate: typical and high peak GiB, cores, expected s
@@ -46,6 +49,8 @@ def _params(dims: Dims, seed: int) -> list[float]:
     rng = random.Random(seed)
     return [struct.unpack("<f", struct.pack("<f", rng.uniform(-0.5, 0.5)))[0] for _ in range(dims.param_count)]
 
+
+COORDINATOR = "coordinator"  # the coordinator's build server (`Cluster`), where the shards run
 
 class TestRoll(unittest.TestCase):
     def test_roll_is_the_forward_pass_along_the_run(self) -> None:
@@ -131,12 +136,14 @@ class TestShadowLog(unittest.TestCase):
     def run_two(self, td: str, *, shadow: bool, weights: bool, shards: list[dict] | None = None,
                 version: int | None = None, predictor: str = "default",
                 workload_shadow: bool = False) -> tuple[Path, list[dict], dict, str]:
-        """Real ticks of a dispatcher until the job is done; the dispatcher stays as `self.disp`."""
+        """Real ticks of a dispatcher and the coordinator's build server until the job is done; the
+        dispatcher stays as `self.disp`."""
         ws = Path(td) / "ws"
         ws.mkdir()
+        git_root = Path(td) / "git"
         cfg = load_config(home=Path(td) / "home", allow_unsafe_fs=True)
         qcfg = QueueConfig(name="testq", mem_reserve_gib=0.0, mem_kill_gib=0.0, predictor_shadow=shadow,
-                           predictor=predictor, workload_reservation_shadow=workload_shadow)
+                           predictor=predictor, workload_reservation_shadow=workload_shadow, git_root=str(git_root))
         cfg.queues["testq"] = qcfg
         if weights:
             cfg.home.mkdir(parents=True, exist_ok=True)
@@ -151,21 +158,15 @@ class TestShadowLog(unittest.TestCase):
                        "cores": 1, "expected_s": 2.0, "after": []} for i in range(2)]
         m, _ = validate_manifest({"version": 2, "workspace": str(ws), "shards": shards}, queue_cfg=qcfg)
         size_inputs(m)  # as `queue submit` does
+        snap = commit_workspace(ws, git_root, m)
         store = LocalStore(cfg)
         store.submit_job(job_id="job-shadow", queue_name="testq", who="Alice", team="default", prio="medium",
                          label="run", manifest=m)
+        source.promote(git_root, snap, "job-shadow")
         err = io.StringIO()
-        disp = self.disp = Dispatcher(store, cfg, queue_name="testq")
-        with contextlib.redirect_stderr(err):
-            disp._acquire_lock()
-            try:
-                for _ in range(100):
-                    disp.tick()
-                    if store.get_job("job-shadow")["state"] == "done":
-                        break
-                    time.sleep(0.2)
-            finally:
-                disp._release_lock()
+        with contextlib.redirect_stderr(err), Cluster(store, cfg, Path(td), queue_name="testq") as c:
+            self.disp = c.disp
+            c.run("job-shadow")
         path = cfg.logs_dir / "queue-testq-shadow.jsonl"
         lines = [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []
         return cfg.home, lines, m, err.getvalue()
@@ -182,7 +183,7 @@ class TestShadowLog(unittest.TestCase):
                 starts = self.start_defaults(cfg.logs_dir)
                 for x in lines:
                     self.assertEqual((x["job"], x["attempt"], x["machine"], x["state"], x["steps"]),
-                                     ("job-shadow", 1, cfg.queue_local_name, "done", 11))
+                                     ("job-shadow", 1, COORDINATOR, "done", 11))
                     self.assertEqual(len(x["actual"]), 4)
                     self.assertGreater(x["actual"][3], 1.0)  # wall seconds
                     toks = normalize_cmd_tokens(specs[x["shard"]]["cmd"])
@@ -191,7 +192,7 @@ class TestShadowLog(unittest.TestCase):
                     d_in = default_estimate(History([]), specs[x["shard"]])
                     self.assertEqual(starts[x["shard"]], d_in)
                     nbs = [normalize_cmd_tokens(specs[o]["cmd"]) for o in specs if o != x["shard"]]
-                    rolls = [[round(v, 4) for v in w.roll(toks, None, n, cfg.queue_local_name, d_in, None)] for n in ([], nbs)]
+                    rolls = [[round(v, 4) for v in w.roll(toks, None, n, COORDINATOR, d_in, None)] for n in ([], nbs)]
                     self.assertIn(x["model"], rolls)
                     d = DefaultPredictor(History([])).shard_need(ShardQuery(specs[x["shard"]], tuple(toks), 0.0))
                     self.assertEqual(x["default"], [round(v, 4) for v in (d.mem_gib, d.mem_hi_gib, d.cores, d.cores_hi,
@@ -242,7 +243,7 @@ class TestShadowLog(unittest.TestCase):
             try:
                 toks = normalize_cmd_tokens(sleep)
                 for x in lines:
-                    rolls = [[round(v, 4) for v in w.roll(toks, None, [toks] * k, cfg.queue_local_name, starts[x["shard"]],
+                    rolls = [[round(v, 4) for v in w.roll(toks, None, [toks] * k, COORDINATOR, starts[x["shard"]],
                                                           None)]
                              for k in range(4)]
                     self.assertIn(x["model"], rolls)
@@ -274,7 +275,7 @@ class TestShadowLog(unittest.TestCase):
             self.assertEqual(specs["s0"]["inputs_size"], {"files": 2, "bytes": (3 << 20) + 1000, "unknown": 0})
             self.assertNotIn("inputs_size", specs["s1"])
             self.assertEqual(sorted(x["shard"] for x in lines), ["s0", "s1"])
-            machine = load_config(home=home, allow_unsafe_fs=True).queue_local_name
+            machine = COORDINATOR
             w = ModelWeights(weights_path(home, "testq"))
             try:
                 for x in lines:
@@ -350,7 +351,7 @@ class TestShadowLog(unittest.TestCase):
             evs = [json.loads(x) for x in (cfg.logs_dir / "queue-testq.jsonl").read_text().splitlines()]
             start_t = {e["shard"]: e["t"] for e in evs if e.get("ev") == "start"}
             specs = {s["id"]: s for s in m["shards"]}
-            machine = cfg.queue_local_name
+            machine = COORDINATOR
             w = ModelWeights(weights_path(home, "testq"))
             try:
                 def needs(spec: dict, t: float) -> tuple[tuple[float, ...], tuple[float, ...]]:
@@ -523,7 +524,7 @@ class TestShadowLog(unittest.TestCase):
             self.assertIsInstance(pred, ModelPredictor)
             spec = m["shards"][0]
             toks = tuple(normalize_cmd_tokens(spec["cmd"]))
-            machine = load_config(home=home, allow_unsafe_fs=True).queue_local_name
+            machine = COORDINATOR
             w = ModelWeights(weights_path(home, "testq"))
             try:
                 self.assertEqual(astuple(pred.need([ShardQuery(spec, toks, 5.0)], machine)[0]),

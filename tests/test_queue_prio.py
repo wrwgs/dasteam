@@ -17,12 +17,15 @@ from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX
 from dasteam.queue.scheduler import Accounts, History, effective_prio, plan
 from dasteam.store.db import LocalStore
 from dasteam.util import now_ts
+from cluster import COORDINATOR, git_server_toml, git_workspace, worker_view
 
 
 class TestQueuePrio(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.home = Path(self.tmp.name)
+        (self.home / "config.toml").write_text(git_server_toml(self.home / "git"))
+        self.ws = git_workspace(self.home / "ws")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         for t in ("t", "solo"):
@@ -51,7 +54,7 @@ class TestQueuePrio(unittest.TestCase):
         return rc, out.getvalue(), err.getvalue()
 
     def submit(self, who: str, *extra: str) -> str:
-        rc, out, err = self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.home), *extra, "--", "true")
+        rc, out, err = self.q("submit", "--who", who, "--no-writes", "--after", "none", "--cwd", str(self.ws), *extra, "--", "true")
         self.assertEqual(rc, 0, err)
         return out.split()[0]
 
@@ -84,8 +87,8 @@ class TestQueuePrio(unittest.TestCase):
 
         def first_start() -> list[str]:
             jobs = self.store.list_jobs(queue_name="default", active_only=True)
-            pr = plan(jobs=jobs, running=[], cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0,
-                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts())
+            pr = plan(jobs=jobs, running=[],
+                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts(), workers=[worker_view(cfg, COORDINATOR, cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=[])])
             return [s.job_id for s in pr.starts]
 
         self.assertEqual(first_start(), [older])  # room for one: the older job of the same class
@@ -101,7 +104,7 @@ class TestQueuePrio(unittest.TestCase):
 
     def test_a_job_with_a_shard_running_on_a_remote_worker_changes_class(self) -> None:
         manifest = self.home / "two.json"
-        manifest.write_text(json.dumps({"version": 1, "label": "two", "workspace": str(self.home),
+        manifest.write_text(json.dumps({"version": 1, "label": "two", "workspace": str(self.ws),
                                         "defaults": {"cores": 3, "writes": []},
                                         "shards": [{"id": "s1", "cmd": ["true"], "after": []},
                                                    {"id": "s2", "cmd": ["true"], "after": []}]}))
@@ -115,8 +118,8 @@ class TestQueuePrio(unittest.TestCase):
 
         def first_start() -> list[tuple[str, str]]:
             jobs = self.store.list_jobs(queue_name="default", active_only=True)
-            pr = plan(jobs=jobs, running=[], cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0,
-                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts())
+            pr = plan(jobs=jobs, running=[],
+                      accounts=Accounts(), history=History([]), cfg=cfg, now=now_ts(), workers=[worker_view(cfg, COORDINATOR, cores_effective=4.0, outside_busy_cores=0.0, mem_headroom_gib=64.0, running=[])])
             return [(s.job_id, s.shard_id) for s in pr.starts]
 
         self.assertEqual(first_start(), [(jid, "s2")])

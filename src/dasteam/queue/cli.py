@@ -56,21 +56,10 @@ from .shadow import ShadowScore, accuracy_lines
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
-from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines, result_writers,
-                        shard_specs)
+from .scheduler import (MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
+                        result_writers, shard_specs)
 from .workload_model import NAMESPACE as WORKLOAD_MODEL_NAMESPACE
 from .worker import WORKER_STALE_S, QueueWorker
-
-
-def _parse_tree_env(items: list[str]) -> dict[str, str]:
-    """`--tree-env NAME=VALUE` options as a mapping."""
-    out: dict[str, str] = {}
-    for item in items:
-        name, sep, value = item.partition("=")
-        if not sep or not name.strip():
-            raise UsageError(f"--tree-env takes NAME=VALUE, not {item!r}")
-        out[name.strip()] = value
-    return out
 
 
 class StrictQueueParser(argparse.ArgumentParser):
@@ -406,6 +395,27 @@ def _change_prio(store: Any, queue_name: str, args: argparse.Namespace) -> int:
     return 0
 
 
+def _snapshot_repositories(store: Any, queue_name: str, qcfg: Any, remote: str, snap: source.Snapshot,
+                           named: dict[str, str], manifest: dict[str, Any],
+                           ) -> tuple[dict[str, source.Snapshot] | None, str | None]:
+    """The commits of the job's second repositories (`named`: name -> variable,
+    `source.snapshot_repositories`), each of the checkout its variable names in the job's shards;
+    None and the reason when the job has none: one cannot be taken, or the shards name two values
+    of one variable."""
+    values: dict[str, str] = {}
+    for name, var in named.items():
+        seen = {str(v) for sh in manifest["shards"] if (v := (sh.get("env") or {}).get(var))}
+        if len(seen) > 1:
+            return None, f"repository {name}: the shards name {len(seen)} values of {var}: " + ", ".join(sorted(seen))
+        if seen:
+            values[var] = seen.pop()
+    return source.snapshot_repositories(
+        snap, named, values, remote, ensure_project=lambda p: _queue_project(store, queue_name, p),
+        has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
+        max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
+        max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
+
+
 def _rules_graph(args: argparse.Namespace, bg: QueueGraph | None, workspace: str) -> QueueGraph | None:
     """The queue.toml whose submit rules apply: --file, else the one found from the job's workspace."""
     if args.queue_file:
@@ -456,6 +466,15 @@ def _queue_project(store: Any, queue_name: str, project: str) -> str | None:
                          "coordinator: restart it on the current dasteam; nothing was submitted") from None
 
 
+def _queue_has_commit(store: Any, queue_name: str, project: str, commit: str) -> bool:
+    """Whether the coordinator's repository of `project` holds `commit` (`queue_has_commit`); a
+    store daemon from before it answers no, and the commit is pushed."""
+    try:
+        return bool(store.queue_has_commit(queue_name=queue_name, project=project, commit=commit))
+    except UnknownMethod:
+        return False
+
+
 def _submit_manifest(
     store: Any,
     args: argparse.Namespace,
@@ -463,6 +482,7 @@ def _submit_manifest(
     queue_name: str,
     qcfg: Any,
     remote: str | None,
+    machine: str,
     manifest: dict[str, Any],
     label: str | None,
     hist: History,
@@ -473,7 +493,8 @@ def _submit_manifest(
     """Check and queue a validated manifest (`queue run`, `queue submit`): the project's submit
     rules, the approval a high or exclusive job needs, and hints on stderr; then wait or print.
     `submitted` is the manifest as submitted, before validation, which the job keeps for audit
-    (`jobs.submitted`)."""
+    (`jobs.submitted`). `machine`: this machine's name (`[queue] local_name`), where the job's
+    results are applied (`source["machine"]`)."""
     who = _resolve_who(store, args.who)
     team = _team(store, args, who)
     notify_to, notify_topic = _notify_target(store, args, who, team)
@@ -486,6 +507,9 @@ def _submit_manifest(
     prio = args.prio or outcome.prio or "medium"
     approval, approved_by = _approval(store, reason=args.reason, exclusive_reason=args.exclusive,
                                       manifest=manifest, who=who, team=team, prio=prio)
+    if not remote:
+        raise UsageError("a job runs from a commit of its workspace, and this machine names no git server: "
+                         "set [machine] remote in its config; the job is not queued")
     # Admission control: while the queue is busy only a high job is admitted, at once when approved,
     # else to wait for the decision without starting (`busy_admission`); everything else is refused.
     busy = _busy_now(store, queue_name)
@@ -500,8 +524,7 @@ def _submit_manifest(
               "queue has room: then submit it once, with anything else you held back", file=sys.stderr)
         return EX_BUSY
     notes = [REMOTE_IGNORED] if remote_ignored else []
-    notes += outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
-    notes += checks.write_overlaps(manifest, store.list_jobs(queue_name=queue_name, active_only=True, limit=200))
+    notes += (rules_graph.notes if rules_graph else []) + outcome.notes + checks.drop_unneeded_long(manifest, hist, qcfg.long_step_s)
     serial = checks.serial_hint(
         store.list_jobs(queue_name=queue_name, who=who, include_archived=True, limit=50),
         who=who, manifest=manifest, now=now_ts(),
@@ -518,20 +541,34 @@ def _submit_manifest(
     if rules_graph is not None:  # the project's variables as the submitter has them, or absent
         rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
-    snap = None
-    if remote:  # the job's commit on the git server (`queue/source.py`), before the job exists
-        snap, why = source.snapshot(manifest["workspace"], remote,
-                                    ensure_project=lambda p: _queue_project(store, queue_name, p),
-                                    max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
-                                    max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
-        if snap is not None:
-            manifest["source"] = snap.manifest_source()
-            try:  # which writes come back as results (`results`)
-                results.classify_writes(manifest, snap.root)
-            except source.GitError as e:
-                notes.append(f"its writers run on this host: cannot tell which writes are ignored ({e})")
+    # The job's commit on the git server (`queue/source.py`), before the job exists.
+    snap, why = source.snapshot(manifest["workspace"], remote,
+                                ensure_project=lambda p: _queue_project(store, queue_name, p),
+                                has_commit=lambda p, c: _queue_has_commit(store, queue_name, p, c),
+                                max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
+                                max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
+    named = rules_graph.repositories if rules_graph is not None else {}
+    repos: dict[str, source.Snapshot] = {}
+    if snap is not None and named:  # the second repositories' commits (`[repositories]`)
+        got, why = _snapshot_repositories(store, queue_name, qcfg, remote, snap, named, manifest)
+        if got is None:
+            snap = None
         else:
-            notes.append(f"no commit for this job ({why}): it runs without one, in host trees spread per shard")
+            repos = got
+    if snap is None:
+        raise UsageError(f"no commit for this job ({why}): a job runs from a commit of its workspace; "
+                         "the job is not queued")
+    manifest["source"] = {**snap.manifest_source(), "machine": machine}
+    if repos:
+        manifest["source"]["repositories"] = {n: {"env": named[n], **r.manifest_source()} for n, r in repos.items()}
+    try:  # which writes come back as results (`results`)
+        unreturned = results.classify_writes(manifest, snap.root)
+    except source.GitError as e:
+        raise UsageError(f"cannot tell which of the job's writes come back as results ({e}); "
+                         "the job is not queued") from None
+    refused = checks.submit_refusals(manifest, unreturned)
+    if refused:
+        raise UsageError("; ".join(refused) + "; the job is not queued")
     job = store.submit_job(
         queue_name=queue_name,
         who=who,
@@ -548,10 +585,14 @@ def _submit_manifest(
         busy_admission=busy_admission,
     )
     jid = job["id"]  # the store assigns the id
-    if snap is not None:  # the coordinator names the job's commit (the incoming ref keeps it until the sweep)
-        why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming)
+    # The coordinator names the job's commit (the incoming ref keeps it until the sweep).
+    why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=snap.incoming or "")
+    if why is not None:
+        notes.append(f"the job's commit stays under {snap.incoming or snap.commit}: {why}")
+    for name, r in sorted(repos.items()):
+        why = store.queue_promote(queue_name=queue_name, job_id=jid, incoming=r.incoming or "", repository=name)
         if why is not None:
-            notes.append(f"the job's commit stays under {snap.incoming}: {why}")
+            notes.append(f"the commit of repository {name} stays under {r.incoming or r.commit}: {why}")
     if approval == "pending":
         _request_approval(store, queue_name, job)
     for note in notes:
@@ -791,11 +832,8 @@ def _defined_capabilities(store: Any, queue_name: str) -> dict[str, str]:
 
 
 def _queue_hosts(store: Any, queue_name: str) -> set[str]:
-    """The names of the queue's hosts a pin may name: the dispatcher's (which it publishes at its
-    start, with its capabilities) and every registered worker's, online or not."""
-    meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
-    local = meta.get("local") if isinstance(meta, dict) else None
-    hosts = {str(local["name"])} if isinstance(local, dict) and local.get("name") else set()
+    """The names of the queue's hosts a pin may name: every registered worker's, online or not."""
+    hosts: set[str] = set()
     for row in store.list_queue_meta(queue_name=queue_name, prefix="worker:"):
         parts = str(row.get("key") or "").split(":")
         if len(parts) == 3 and parts[2] == "state":
@@ -815,15 +853,12 @@ def _capability_words(published: Any, probes: dict[str, str]) -> str:
     return f" has={has}" + (f" ({absent})" if absent else "")
 
 
-def _writes_waits(store: Any, job: dict[str, Any]) -> dict[str, str]:
+def _writes_waits(job: dict[str, Any]) -> dict[str, str]:
     """For each of the job's shards waiting on `writes`: the running shard it waits for."""
     waiting = [sh["shard_id"] for sh in job["shards"] if sh["state"] == "ready" and sh.get("blocked_why") == "writes"]
-    if not waiting:
-        return {}
-    active = store.list_jobs(queue_name=job["queue_name"], active_only=True, limit=200)
     out = {}
     for sid in waiting:
-        words = checks.writes_holder(job, sid, active)
+        words = checks.writes_holder(job, sid)
         if words:
             out[sid] = words
     return out
@@ -1028,12 +1063,10 @@ def build_parser() -> StrictQueueParser:
     psv.add_argument("--interval", type=float, default=5.0)
     psv.add_argument("--once", action="store_true")
     psv.add_argument("--drain", action="store_true", help="admit nothing; exit once the running shards are done")
-    psv.add_argument("--take-over", action="store_true", help="count shards still running on another host as lost")
 
     # worker / workers
     pwk = sub.add_parser("worker", help="run headless remote queue worker (connects via DASTEAM_URL)")
     pwk.add_argument("--name", help="worker name (default: hostname)")
-    pwk.add_argument("--accepts", default="task", help="comma-separated shard kinds to accept (default: task)")
     pwk.add_argument("--target-cpu", type=float, dest="target_cpu", help="override target CPU utilization fraction")
     pwk.add_argument("--cpu-limit", type=float, dest="cpu_limit", help="override cgroup CPU core ceiling")
     pwk.add_argument("--mem-limit", type=float, dest="mem_limit", help="override cgroup memory ceiling in GiB")
@@ -1046,22 +1079,17 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--stop-shards", action="store_true", help="kill running shards on worker exit")
     pwk.add_argument("--host-cgroups", dest="host_cgroups", action="store_true",
                      help="this worker owns its host's queue cgroups (as `[local] host_cgroups = true` in its home's config)")
-    pwk.add_argument("--host-trees", dest="host_trees", metavar="DIR",
-                     help="run instances of the jobs' host builds, and the shards that use them, in per-job copies of "
-                          "the workspace under DIR (on the mirror store's filesystem)")
+    pwk.add_argument("--checkouts", dest="checkouts_dir", metavar="DIR",
+                     help="where the checkouts live: every shard runs in a checkout of its job's commit, fetched from "
+                          "the git server of this machine's [machine] remote")
     pwk.add_argument("--mirror-root", dest="mirror_root", metavar="DIR",
-                     help="with --host-trees: the mirror store (default: $DASTEAM_MIRROR_ROOT)")
+                     help="the mirror store of `dasteam mirror`, which the worker collects (default: $DASTEAM_MIRROR_ROOT)")
     pwk.add_argument("--cache-dir", dest="cache_dirs", action="append", default=[], metavar="DIR",
                      help="a Lake cache of this host, pruned every 10 minutes under --cache-cap (repeatable)")
     pwk.add_argument("--cache-cap", dest="cache_cap", type=float, default=cache_prune.DEFAULT_CAP_GIB, metavar="GIB",
                      help="size cap of each --cache-dir's artifacts in GiB (default: %(default)s)")
-    pwk.add_argument("--tree-env", dest="tree_env", action="append", default=[], metavar="NAME=VALUE",
-                     help="with --host-trees: an environment variable set only for runs in a host tree (repeatable)")
-    pwk.add_argument("--persistent-trees", dest="persistent_trees", type=int, metavar="N",
-                     help="with --host-trees: host trees kept from one job to the next for persistent_tree jobs "
-                          "(default: the queue config's persistent_tree_limit, else 0)")
     pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
-                     help="with --host-trees and the git server of this machine's [machine] remote: ready checkouts kept from one job to the next "
+                     help="ready checkouts kept from one job to the next "
                           "(default: the queue config's checkout_limit)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
@@ -1297,7 +1325,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                 capabilities=_defined_capabilities(store, queue_name),
             )
             return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote, manifest=manifest,
+                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
+                machine=config.queue_local_name, manifest=manifest,
                 label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
                 remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
             )
@@ -1353,7 +1382,8 @@ def run_cli(argv: list[str] | None = None) -> int:
                     if w != REMOTE_IGNORED:  # `_submit_manifest` prints it
                         print(f"note: {w}", file=sys.stderr)
             return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote, manifest=manifest,
+                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote,
+                machine=config.queue_local_name, manifest=manifest,
                 label=args.label or manifest.get("label"), hist=hist,
                 rules_graph=_rules_graph(args, bg, manifest["workspace"]),
                 remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
@@ -1379,14 +1409,15 @@ def run_cli(argv: list[str] | None = None) -> int:
             if tick:
                 hold_s = hold_s or (" [HOLD]" if tick.get("hold") else "")
                 hold_s += _waiting_words(tick)
-                slab = tick.get("mem_slab_gib")
-                slab_s = f" slab {slab:.1f}G" if slab is not None else ""
-                workers_map = tick.get("workers") or {}
-                w_s = f" | workers={len(workers_map)}" if workers_map else ""
+                # The workers' together (`last_tick.workers`): the scheduler's counted cores of their
+                # budgets, and their memory available.
+                workers_map = [w for w in (tick.get("workers") or {}).values() if isinstance(w, dict)]
+                used = sum(float(w.get("cpu_used") or 0.0) for w in workers_map)
+                budget = sum(float(w.get("cpu_budget") or 0.0) for w in workers_map)
+                avail = sum(float(w.get("mem_avail_gib") or 0.0) for w in workers_map)
                 print(
                     f"queue={queue_name}{hold_s} | running={tick.get('running_shards', 0)} "
-                    f"| cpu {tick.get('cpu_used', 0):.1f}/{tick.get('cpu_budget', 0):.1f} "
-                    f"| mem {tick.get('mem_avail_gib', 0):.1f}G avail{slab_s} ({tick.get('mem_room_gib', 0):.1f}G room){w_s}"
+                    f"| cpu {used:.1f}/{budget:.1f} | mem {avail:.1f}G avail | workers={len(workers_map)}"
                 )
             elif hold_s:
                 print(f"queue={queue_name}{hold_s}")
@@ -1434,7 +1465,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                             print(f"    | {ln}")
             else:
                 print(_format_job_brief(job, long_step_s=qcfg.long_step_s, tail_lines=args.tail,
-                                        waits=_writes_waits(store, job)))
+                                        waits=_writes_waits(job)))
                 for ln in results.summaries(job):
                     print(f"  {ln}")
             return 0
@@ -1480,15 +1511,14 @@ def run_cli(argv: list[str] | None = None) -> int:
         if args.cmd == "serve":
             if not isinstance(store, LocalStore):
                 raise UsageError("`queue serve` must run on the host owning state.db (unset DASTEAM_URL)")
-            disp = Dispatcher(store, config, queue_name=queue_name, graph=bg)
+            disp = Dispatcher(store, config, queue_name=queue_name)
             try:
-                return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain, take_over=args.take_over)
+                return disp.serve(interval_s=args.interval, once=args.once, drain=args.drain)
             except RuntimeError as e:  # another dispatcher, or shards running on another host
                 print(f"queue serve: {e}", file=sys.stderr)
                 return 1
 
         if args.cmd == "worker":
-            accepts = [x.strip() for x in (args.accepts or "").split(",") if x.strip()]
             wcfg = replace(qcfg)
             if args.target_cpu is not None:
                 wcfg.target_cpu = float(args.target_cpu)
@@ -1509,16 +1539,13 @@ def run_cli(argv: list[str] | None = None) -> int:
                 config,
                 name=args.name,
                 queue_name=queue_name,
-                accepts=accepts,
                 qcfg_override=wcfg,
                 stop_shards_on_exit=bool(args.stop_shards),
-                host_trees=args.host_trees,
+                checkouts_dir=args.checkouts_dir,
                 mirror_root=args.mirror_root,
                 cache_dirs=args.cache_dirs,
                 cache_cap_gib=args.cache_cap,
-                tree_env=_parse_tree_env(args.tree_env),
                 host_cgroups=bool(args.host_cgroups),
-                persistent_trees=args.persistent_trees,
                 checkout_limit=args.checkout_limit,
             )
             try:
@@ -1529,9 +1556,7 @@ def run_cli(argv: list[str] | None = None) -> int:
 
         if args.cmd == "workers":
             now = now_ts()
-            caps_meta = store.get_queue_meta(queue_name=queue_name, key=capabilities.META_KEY) or {}
             probes = _defined_capabilities(store, queue_name)
-            local_caps = caps_meta.get("local") if isinstance(caps_meta.get("local"), dict) else {}
             rows = store.list_queue_meta(queue_name=queue_name, prefix="worker:")
             items: list[dict[str, Any]] = []
             for row in rows:
@@ -1548,7 +1573,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                     "online": online,
                     "age_s": round(age_s, 1),
                     "host": val.get("host"),
-                    "accepts": val.get("accepts") or ["task"],
                     "containment": val.get("containment"),
                     "running": len(val.get("units") or {}),
                     "cpu_budget": val.get("cpu_budget"),
@@ -1559,38 +1583,28 @@ def run_cli(argv: list[str] | None = None) -> int:
                     "pressure_reason": val.get("pressure_reason"),
                     "capabilities": val.get("capabilities"),
                 })
-                if isinstance(val.get("persistent_pool"), dict):
-                    items[-1]["persistent_pool"] = val["persistent_pool"]
                 if isinstance(val.get("checkouts"), dict):  # its checkout pool and the git URL it uses
                     items[-1]["checkouts"] = val["checkouts"]
             if args.json:
-                print(json.dumps({"queue": queue_name, "capabilities": probes, "local": local_caps,
-                                  "workers": items}, indent=2))
+                print(json.dumps({"queue": queue_name, "capabilities": probes, "workers": items}, indent=2))
                 return 0
             if probes:
                 print(f"capabilities: {', '.join(sorted(probes))} (the dispatcher's [capabilities])")
-                print(f"{str(local_caps.get('name') or 'local'):<14} {'dispatcher':<12}"
-                      f"{_capability_words(local_caps.get('probed'), probes)}")
             if not items:
-                print(f"(no remote workers registered for queue {queue_name})")
+                print(f"(no workers registered for queue {queue_name})")
                 return 0
             for it in items:
                 st = "online" if it["online"] else f"stale({fmt_age(it['age_s'])})"
-                acc = ",".join(it["accepts"])
                 bp = f" [{it['backpressure']}]" if it.get("backpressure") else ""
                 pr = f" [PRESSURE:{it['pressure_reason']}]" if it.get("pressure_reason") else ""
-                pool = it.get("persistent_pool") or {}
-                gens = (f" generations={pool.get('ready', 0)}/{pool.get('generations', 0)}/{pool.get('limit', 0)} ready"
-                        f" ({float(pool.get('ready_bytes') or 0) / 2**30:.1f}G, {pool.get('ready_size_unknown', 0)}"
-                        f" unmeasured)") if pool else ""
                 co = it.get("checkouts") or {}
                 cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
                        f" from {co.get('url')}") if co.get("url") else ""
                 print(
-                    f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
+                    f"{it['name']:<14} {st:<12} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "
                     f"mem={float(it.get('mem_avail_gib') or 0):.1f}G ({float(it.get('avail_room_gib') or 0):.1f}G room) "
-                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{gens}{cos}"
+                    f"({it.get('containment') or '-'}){bp}{pr}{_capability_words(it.get('capabilities'), probes)}{cos}"
                 )
             return 0
 

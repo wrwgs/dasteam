@@ -11,7 +11,6 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from typing import Any
 from unittest import mock
 
 from dasteam import ctrl
@@ -23,14 +22,13 @@ from dasteam.adapters.base import (
 )
 from dasteam.config import QueueConfig, load_config
 from dasteam.platform.containment import PosixPgidBackend
-from dasteam.platform.metrics import HostMetrics
 from dasteam.queue import cli as queue_cli
 from dasteam.queue import runner
-from dasteam.queue.dispatcher import Dispatcher
 from dasteam.queue.worker import QueueWorker
-from dasteam.queue.manifest import validate_manifest
 from dasteam.store.db import LocalStore
 from dasteam.util import UsageError
+from cluster import Cluster
+from test_git_source import _repo, worker_config
 
 os.environ["DASTEAM_CGROUP"] = "off"  # dispatchers here must not move the test process into a real cgroup
 
@@ -114,40 +112,15 @@ class TestRunnerJobEnv(unittest.TestCase):
 
 
 class TestSubmitterReachesTheToken(unittest.TestCase):
-    def test_local_dispatcher_job_is_credited_to_its_submitter(self) -> None:
-        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, AGENT_ENV):
-            root = Path(td)
-            cfg = load_config(home=root / "home", allow_unsafe_fs=True)
-            store = LocalStore(cfg)
-            out = root / "env.json"
-            shard = {"id": "dump", "kind": "task", "cmd": [sys.executable, "-c", DUMP, str(out)], "cores": 1, "expected_s": 1,
-                     "after": []}
-            manifest, _ = validate_manifest({"version": 2, "workspace": str(root), "shards": [shard]}, queue_cfg=QueueConfig(name="q"))
-            store.submit_job(job_id="j1", queue_name="q", who="Alice", team="t", prio="medium", label="l", manifest=manifest)
-            disp = Dispatcher(store, cfg, queue_name="q")
-            disp._acquire_lock()
-            try:
-                for _ in range(80):
-                    disp.tick()
-                    if store.get_job("j1")["state"] in ("done", "failed"):
-                        break
-                    time.sleep(0.25)
-            finally:
-                disp._release_lock()
-                store.close()
-            job_env = json.loads(out.read_text())
-        self.assertEqual(job_env["QUEUE_WHO"], "Alice")
-        self.assertNotIn("CLAUDE_CODE_SESSION_ID", job_env)
-        self.assertNotIn("DASTEAM_AS", job_env)
-
     def test_remote_worker_passes_the_submitter_to_the_runner(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             cfg = load_config(home=root / "home", allow_unsafe_fs=True)
             store = LocalStore(cfg)
-            worker = QueueWorker(store, cfg, name="w", containment=PosixPgidBackend(), work_home=root / "w")
+            worker = QueueWorker(store, worker_config(cfg), name="w", containment=PosixPgidBackend(), work_home=root / "w", checkouts_dir=root / "w" / "checkouts")
             for who in ("Alice", None):  # None: a spec from a dispatcher before it carried the submitter
-                spec = {"token": f"tok-{who}", "job_id": "j1", "shard_id": "s", "cmd": ["true"], "cwd": str(root), "env": {}}
+                spec = {"token": f"tok-{who}", "job_id": "j1", "shard_id": "s", "cmd": ["true"], "cwd": str(root), "env": {},
+                        "tree": "host", "source": {"project": "p", "commit": "0" * 40, "tree": "1" * 40, "root": str(root)}}
                 if who:
                     spec["who"] = who
                 with mock.patch("dasteam.queue.worker.subprocess.Popen"):
@@ -169,11 +142,16 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
         self.root = Path(os.path.realpath(self.tmp.name))
         self.home = self.root / "home"
         self.ws = self.root / "ws"
-        (self.ws / ".git").mkdir(parents=True)
-        (self.ws / "queue.toml").write_text(
-            '[env]\nrequired = ["VEREX_ROOT"]\noptional = ["APTOS_CORE_ROOT"]\n', encoding="utf-8")
+        self.git_root = self.root / "git"
+        # The workspace is a commit on the git server of this machine, the coordinator's.
+        _repo(self.ws, {"queue.toml": '[env]\nrequired = ["VEREX_ROOT"]\noptional = ["APTOS_CORE_ROOT"]\n'})
+        self.home.mkdir()
+        (self.home / "config.toml").write_text(
+            f"[machine]\nremote = \"{self.git_root}\"\nenv = {{ TOOL_CACHE_DIR = \"/machine/cache\" }}\n"
+            f"[queues.default]\ngit_root = \"{self.git_root}\"\n")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
-        self.qcfg = QueueConfig(name="default", mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4)
+        self.qcfg = QueueConfig(name="default", mem_reserve_gib=1.0, mem_kill_gib=0.5, max_starts_per_tick=4,
+                                git_root=str(self.git_root))
         self.cfg.queues["default"] = self.qcfg
         self.store = LocalStore(self.cfg)
         env = {k: v for k, v in os.environ.items()
@@ -205,10 +183,10 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
     def submit_three(self) -> None:
         self.submit("sub", {"VEREX_ROOT": "/sub/verex", "APTOS_CORE_ROOT": "/sub/aptos"})
         self.submit("none", {"VEREX_ROOT": "/sub/verex"})
-        self.submit("own", {}, shard_env={"APTOS_CORE_ROOT": "/manifest/aptos"})
+        self.submit("own", {}, shard_env={"APTOS_CORE_ROOT": "/manifest/aptos", "TOOL_CACHE_DIR": "/manifest/cache"})
 
     def assert_envs(self) -> None:
-        keep = {*self.HOST, "PATH", "HOME"}  # only these: a failure message shows no other host variable
+        keep = {*self.HOST, "PATH", "HOME", "TOOL_CACHE_DIR"}  # only these: a failure shows no other host variable
         envs = {n: {k: v for k, v in json.loads((self.root / f"{n}.json").read_text()).items() if k in keep}
                 for n in ("sub", "none", "own")}
         self.assertEqual((envs["sub"]["VEREX_ROOT"], envs["sub"]["APTOS_CORE_ROOT"]), ("/sub/verex", "/sub/aptos"))
@@ -216,15 +194,13 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
         self.assertNotIn("APTOS_CORE_ROOT", envs["none"])  # not the host's /host/aptos
         self.assertEqual(envs["own"]["APTOS_CORE_ROOT"], "/manifest/aptos")  # the manifest's own value stays
         self.assertNotIn("VEREX_ROOT", envs["own"])
+        for env in envs.values():  # the machine's variables win over the shard's (`[machine] env`)
+            self.assertEqual(env.get("TOOL_CACHE_DIR"), "/machine/cache")
         for env in envs.values():  # the host's own variables still reach the shard
             self.assertEqual((env.get("PATH"), env.get("HOME")), (os.environ.get("PATH"), os.environ.get("HOME")))
 
-    def run_until_done(self, tick: Any) -> None:
-        deadline = time.time() + 60.0
-        while not all(j["state"] in ("done", "failed") for j in self.store.list_jobs(queue_name="default", active_only=False)):
-            self.assertLess(time.time(), deadline, "the jobs did not end")
-            tick()
-            time.sleep(0.1)
+    def run_until_done(self, c: Cluster) -> None:
+        c.run([j["id"] for j in self.store.list_jobs(queue_name="default", active_only=False)])
         self.assertEqual({j["state"] for j in self.store.list_jobs(queue_name="default", active_only=False)}, {"done"})
 
     def test_carry_records_the_submitters_value_or_the_absence(self) -> None:
@@ -238,56 +214,19 @@ class TestProjectEnvIsTheSubmitters(unittest.TestCase):
 
     def test_local_dispatcher_host_value_never_reaches_the_job(self) -> None:
         self.submit_three()
-        disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
-        disp._acquire_lock()
-        try:
-            with mock.patch.dict(os.environ, self.HOST):
-                self.run_until_done(disp.tick)
-        finally:
-            for p in list(disp._runner_procs):
-                p.wait(timeout=30.0)
-            disp._reap_runners()
-            disp._release_lock()
+        with Cluster(self.store, self.cfg, self.root) as c, mock.patch.dict(os.environ, self.HOST):
+            self.run_until_done(c)
         self.assert_envs()
 
     def test_remote_worker_host_value_never_reaches_the_job(self) -> None:
-        disp = Dispatcher(self.store, self.cfg, queue_name="default", containment=PosixPgidBackend())
-        worker = QueueWorker(self.store, self.cfg, name="w2", queue_name="default", accepts={"task"},
-                             qcfg_override=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-                             containment=PosixPgidBackend(), work_home=self.root / "w")
-        disp._acquire_lock()
-        try:
-            # The dispatcher's host under swap backpressure: every shard goes to the worker.
-            with mock.patch.dict(os.environ, self.HOST), \
-                    mock.patch.object(disp.sampler, "sample", return_value=_metrics(swap_out_mib_s=8.0)), \
-                    mock.patch.object(worker.sampler, "sample", return_value=_metrics()):
-                worker.tick()
-                self.submit_three()
-
-                def tick() -> None:
-                    disp.tick()
-                    worker.tick()
-                self.run_until_done(tick)
-        finally:
-            for p in [*disp._runner_procs, *worker._runner_procs]:
-                p.wait(timeout=30.0)
-            disp._reap_runners()
-            disp._release_lock()
-        self.assertEqual({e.get("worker") for e in _events(disp, "end")}, {"w2"})
+        with Cluster(self.store, self.cfg, self.root, coordinator=False) as c, mock.patch.dict(os.environ, self.HOST):
+            c.add_worker("w2")
+            c.tick_workers()
+            self.submit_three()
+            self.run_until_done(c)
+            self.assertEqual(c.ran_on(), {"w2"})
         self.assert_envs()
 
-
-def _metrics(*, swap_out_mib_s: float = 0.0) -> HostMetrics:
-    return HostMetrics(
-        cores_total=8, cores_effective=8.0, cpu_busy_pct=5.0, cpu_idle_pct=95.0, runq=1, mem_total_gib=64.0,
-        mem_avail_gib=40.0, mem_used_gib=24.0, swap_total_gib=0.0, swap_used_gib=0.0,
-        swap_out_mib_s=swap_out_mib_s, pressure_level="normal", boot_id="test-boot", is_container=False,
-        mem_slab_gib=0.0, mem_headroom_gib=38.0,
-    )
-
-
-def _events(disp: Dispatcher, ev: str) -> list[dict[str, Any]]:
-    return [d for d in (json.loads(ln) for ln in disp.events.path.read_text().splitlines()) if d.get("ev") == ev]
 
 
 class TestCtrlLaunchEnv(unittest.TestCase):
