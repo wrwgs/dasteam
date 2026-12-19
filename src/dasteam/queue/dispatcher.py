@@ -1394,6 +1394,8 @@ class Dispatcher:
                                "private_shadow": self._private_shadow_event(history, cand, bound_gib)}
         if cand.spec.get("key_workload") and cand.spec.get("kind") == "build":
             out["kind"] = "build"
+        if cand.pin is not None:  # its job's pin: the only host it may be placed on
+            out["pin"] = self._host_label(cand.pin)
         if cand.placed is not None:  # the plan's choice of its host (`scheduler.plan`, placement)
             out["placed"] = {**cand.placed, "host": self._host_label(cand.placed["host"]),
                              "finish_s": {self._host_label(h): v for h, v in cand.placed["finish_s"].items()}}
@@ -3326,6 +3328,7 @@ class Dispatcher:
             estimate=estimate,
             host_builds=host_builds,
             fetch_from=self._fetch_from(plan_jobs, remaining),
+            local_name=self.config.queue_local_name,
         )
         est_stats["ms"] = round(est_stats["ms"], 1)
         if est_stats["ms"] > EST_ALERT_MS:
