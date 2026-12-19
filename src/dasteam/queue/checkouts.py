@@ -1,8 +1,9 @@
 """A worker's checkout pools: the trees a job with a commit (`source`) runs in on a remote host.
 
-With `--git-url` (and `--host-trees DIR`), a worker runs every shard of a job that names a commit,
-where it would otherwise run in a host tree (`mirror`, Writable trees), in a checkout of that
-commit instead. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
+With a git URL (the dispatcher's `git_root` or its `[queues.<q>.workers.<name>] git_url`, sent in
+the worker's command; `--git-url` wins) and `--host-trees DIR`, a worker runs every shard of a job
+that names a commit, where it would otherwise run in a host tree (`mirror`, Writable trees), in a
+checkout of that commit instead. Under `DIR/.checkouts/` it keeps, per project, a local bare mirror
 (`<project>.git`), fetched from `<git-url>/<project>.git`, and a pool of worktrees of that mirror
 (`<project>/<id>/`). The table `DIR/.checkouts.json` is written under a file lock, by the runner
 that prepares a checkout and by the worker that releases one; per checkout a second lock
@@ -228,5 +229,5 @@ class CheckoutPool:
     def summary(self) -> dict[str, Any]:
         """For the worker's state (`queue workers`)."""
         rows = self.rows()
-        return {"limit": self.limit, "checkouts": len(rows),
+        return {"url": self.url, "limit": self.limit, "checkouts": len(rows),
                 "ready": sum(1 for r in rows if r.get("state") == "ready")}
