@@ -17,8 +17,9 @@ Layout, under the packing server's own archive directory on its local disk (`<ch
   the repository it lies in and its path there (`rooted`): `self/<path>` in the job's own
   repository, `repos/<name>/<path>` in its second repository `<name>`; pack and fetch get each
   label's tree (`--root <label>=<tree>`), so an output goes back to its repository's tree on the
-  fetching server wherever that tree is. Compressed by `zstd` at level 3. Written as `.tmp-<key>-<nonce>` and renamed:
-  a reader sees a whole archive or none.
+  fetching server wherever that tree is. Compressed by `zstd` at level 3. Written as `.tmp-<key>-<nonce>` and renamed,
+  without an fsync: a reader sees a whole archive or none while the server runs, and one torn by a
+  crash is refused at the fetch.
 - `<key>.json`, renamed into place after the archive: its size, the source identity it
   was built from, when and by which host. Its mtime is the archive's last use (a send touches
   it): the least recently used go first (`evict`, run by that server's worker).
@@ -215,7 +216,9 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
                 rc = z.wait()
             if rc != 0:
                 return False, f"{ZSTD} exited {rc}"
-            os.fsync(out.fileno())
+        # No fsync: the archive is made again from its build's outputs whenever it is lost, and a
+        # torn one is refused where it is fetched (`fetch`: its record's size, zstd's frame
+        # check, the tar's end), after which the build runs there instead.
         size = tmp.stat().st_size
         os.replace(tmp, arc_p)
         meta = {"key": key, "size": size, "source": ident, "outputs": sorted(set(outputs)),

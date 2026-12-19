@@ -268,6 +268,12 @@ class TestPackUnpack(ArchiveCase):
         self.assertEqual(cache.read_bytes(), b"cached")
         self.assertEqual((tgt / "pkg/.lake/build/lib/A.olean").read_bytes(), b"olean-A" * 100)
 
+    def test_a_pack_does_not_wait_for_the_disk(self) -> None:
+        # The archive is reproducible and a torn one is refused at the fetch: no fsync.
+        with mock.patch("os.fsync", side_effect=AssertionError("fsync")):
+            ok, what = self.pack()
+        self.assertTrue(ok, what)
+
     def test_a_torn_stream_is_a_miss(self) -> None:
         # The connection or the packing server goes away halfway: the stream ends early.
         self.assertTrue(self.pack()[0])
