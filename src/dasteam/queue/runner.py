@@ -259,7 +259,8 @@ def run_gate(argv: list[str]) -> int:
     if spec.get("apply"):  # a writer's result applied to the submitter's workspace, run here (`results`)
         ap = spec["apply"]
         try:
-            got = results.apply_result(str(ap["root"]), str(ap["bare"]), str(ap["commit"]))
+            got = results.apply_result(str(ap["root"]), str(ap["bare"]), str(ap["commit"]), job=str(ap["job"]),
+                                       shard=str(ap["shard"]), paths=[str(p) for p in ap["paths"]])
         except (results.ResultError, KeyError) as e:
             got = {"state": "error", "error": str(e)}
         print(f"dasteam results: {ap.get('shard')}: {got['state']}"

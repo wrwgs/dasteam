@@ -113,6 +113,106 @@ class TestResultFunctions(_Case):
             overlays=overlays or [], paths=paths, job="j1", shard=shard, max_file_bytes=2**20,
             max_total_bytes=2**30)
 
+    def apply(self, commit: str, *, shard: str = "W", paths: list[str] | None = None, force: bool = False) -> dict:
+        return results.apply_result(str(self.ws), self.bare, commit, job="j1", shard=shard,
+                                    paths=paths or ["res"], force=force)
+
+    def test_a_symbolic_link_in_a_parent_is_a_clash_even_forced_and_nothing_outside_is_touched(self) -> None:
+        self.write(**{"res/b.txt": "b2"})
+        (self.tree / "res" / "c.txt").unlink()
+        got = self.result(["res"])
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        for name in ("b.txt", "c.txt", "tool.sh"):  # the base files, where the link points
+            os.rename(self.ws / "res" / name, outside / name)
+        (self.ws / "res").rmdir()
+        os.symlink(outside, self.ws / "res")
+        for force in (False, True):
+            kept = self.apply(got["commit"], force=force)
+            self.assertEqual((kept["state"], sorted(kept["clashes"])), ("kept", ["res/b.txt", "res/c.txt"]))
+        self.assertEqual(sorted(x.name for x in outside.iterdir()), ["b.txt", "c.txt", "tool.sh"])
+        self.assertEqual((outside / "b.txt").read_text(), "b1")
+
+    def test_a_parent_that_becomes_a_symbolic_link_during_the_apply_is_not_followed(self) -> None:
+        self.write(**{"res/b.txt": "b2"})
+        got = self.result(["res"])
+        outside = self.tmp / "outside"
+        real = results._workspace_state
+
+        def swap(*a: object) -> object:  # after the check, before the write
+            state = real(*a)
+            os.rename(self.ws / "res", outside)
+            os.symlink(outside, self.ws / "res")
+            return state
+        with mock.patch.object(results, "_workspace_state", swap):
+            with self.assertRaisesRegex(results.ResultError, "res in the workspace is no directory"):
+                self.apply(got["commit"])
+        self.assertEqual((outside / "b.txt").read_text(), "b1")
+        self.assertEqual(sorted(x.name for x in outside.iterdir()), ["b.txt", "c.txt", "tool.sh"])
+
+    def test_a_write_that_fails_midway_leaves_the_workspace_as_before(self) -> None:
+        self.write(**{"res/b.txt": "b2", "res/new/n.txt": "n"})
+        (self.tree / "src.txt").unlink()
+        got = self.result(["res", "src.txt"])
+        listing = lambda: sorted(str(x.relative_to(self.ws)) for x in self.ws.rglob("*") if ".git" not in x.parts)
+        before = listing()
+        os.chmod(self.ws, 0o555)  # res/b.txt is renamed aside, then src.txt cannot be
+        try:
+            with self.assertRaisesRegex(results.ResultError, "Permission denied"):
+                self.apply(got["commit"], paths=["res", "src.txt"])
+        finally:
+            os.chmod(self.ws, 0o755)
+        self.assertEqual(listing(), before)
+        self.assertEqual(((self.ws / "res" / "b.txt").read_text(), (self.ws / "src.txt").read_text()), ("b1", "v1"))
+
+    def test_a_write_that_fails_before_any_target_is_touched_leaves_the_workspace_as_before(self) -> None:
+        self.write(**{"src.txt": "v2"})
+        (self.tree / "res" / "c.txt").unlink()
+        got = self.result(["res", "src.txt"])
+        os.chmod(self.ws, 0o555)  # src.txt cannot be written beside: res/c.txt stays too
+        try:
+            with self.assertRaisesRegex(results.ResultError, "Permission denied"):
+                self.apply(got["commit"], paths=["res", "src.txt"])
+        finally:
+            os.chmod(self.ws, 0o755)
+        self.assertEqual(((self.ws / "res" / "c.txt").read_text(), (self.ws / "src.txt").read_text()), ("c1", "v1"))
+
+    def test_a_result_that_is_not_the_expected_shards_is_refused_before_anything_is_written(self) -> None:
+        self.write(**{"res/new.txt": "n", "src.txt": "forged"})
+        got = self.result(["res", "src.txt"])  # its own record declares both
+        with self.assertRaisesRegex(results.ResultError, "changes src.txt, outside the writes declared for W"):
+            self.apply(got["commit"], paths=["res"])
+        with self.assertRaisesRegex(results.ResultError, "is the result of j1/W, not of j1/X"):
+            self.apply(got["commit"], shard="X", paths=["res", "src.txt"])
+        self.assertFalse((self.ws / "res" / "new.txt").exists())
+        self.assertEqual((self.ws / "src.txt").read_text(), "v1")
+
+    def test_a_rejected_push_fails_at_once_and_a_transport_failure_is_tried_again(self) -> None:
+        self.write(**{"res/new.txt": "n"})
+        self.result(["res"])
+        self.write(**{"res/new.txt": "other"})  # a result of another content to the same ref: rejected
+        pushes, real = [], results.git
+
+        def counted(*a: str, **k: object) -> bytes:
+            if "push" in a:
+                pushes.append(a)
+            return real(*a, **k)
+        with mock.patch.object(results, "git", counted), mock.patch.object(results.time, "sleep") as slept:
+            with self.assertRaisesRegex(results.ResultError, "rejected"):
+                self.result(["res"])
+        self.assertEqual((len(pushes), slept.call_count), (1, 0))
+        pushes.clear()
+
+        def once(*a: str, **k: object) -> bytes:
+            if "push" in a:
+                pushes.append(a)
+                if len(pushes) == 1:
+                    raise results.GitError("fatal: the remote end hung up unexpectedly")
+            return real(*a, **k)
+        with mock.patch.object(results, "git", once), mock.patch.object(results.time, "sleep") as slept:
+            got = self.result(["res"], shard="W2")
+        self.assertEqual((len(pushes), slept.call_count, got["n_files"]), (2, 1, 1))
+
     def test_only_the_declared_paths_are_in_the_result_binary_deleted_and_modes_kept(self) -> None:
         self.write(**{"res/new.txt": "n", "res/b.txt": "b2", "other.txt": "undeclared"})
         (self.tree / "res" / "c.txt").unlink()
@@ -124,7 +224,7 @@ class TestResultFunctions(_Case):
                                                 ["D", "res/c.txt"], ["M", "res/b.txt"], ["M", "res/tool.sh"]])
         self.assertEqual(got["base"], self.snap.commit)
         before = _git_state(self.ws)
-        applied = results.apply_result(str(self.ws), self.bare, got["commit"])
+        applied = self.apply(got["commit"])
         self.assertEqual((applied["state"], applied["files"]), ("applied", 6))
         self.assertEqual((self.ws / "res" / "bin.dat").read_bytes(), BINARY)
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b2")
@@ -133,7 +233,7 @@ class TestResultFunctions(_Case):
         self.assertEqual(os.readlink(self.ws / "res" / "link"), "new.txt")
         self.assertFalse((self.ws / "other.txt").exists())  # not declared: never in the result
         self.assertEqual(_git_state(self.ws), before)  # index, HEAD, stash, branch untouched
-        again = results.apply_result(str(self.ws), self.bare, got["commit"])  # a repeat is a no-op
+        again = self.apply(got["commit"])  # a repeat is a no-op
         self.assertEqual((again["state"], again["files"], again["already"]), ("applied", 0, 6))
 
     def test_equal_inputs_give_equal_result_commits(self) -> None:
@@ -157,10 +257,10 @@ class TestResultFunctions(_Case):
         self.write(**{"res/new.txt": "n", "res/b.txt": "b2"})
         got = self.result(["res"])
         (self.ws / "res" / "b.txt").write_text("edited since submit")
-        kept = results.apply_result(str(self.ws), self.bare, got["commit"])
+        kept = self.apply(got["commit"])
         self.assertEqual((kept["state"], kept["clashes"]), ("kept", ["res/b.txt"]))
         self.assertFalse((self.ws / "res" / "new.txt").exists())  # all or nothing
-        forced = results.apply_result(str(self.ws), self.bare, got["commit"], force=True)
+        forced = self.apply(got["commit"], force=True)
         self.assertEqual((forced["state"], forced["overwritten"]), ("applied", ["res/b.txt"]))
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b2")
 
@@ -168,7 +268,7 @@ class TestResultFunctions(_Case):
         self.write(**{"res/new.txt": "n"})
         got = self.result(["res"])
         (self.ws / "res" / "new.txt").write_text("n")  # another job wrote the same baseline
-        done = results.apply_result(str(self.ws), self.bare, got["commit"])
+        done = self.apply(got["commit"])
         self.assertEqual((done["state"], done["already"]), ("applied", 1))
 
     def test_a_writer_after_a_writer_of_the_same_path_has_the_first_ones_result_as_its_base(self) -> None:
@@ -179,8 +279,8 @@ class TestResultFunctions(_Case):
         self.write(**{"res/b.txt": "b3"})
         second = self.result(["res"], overlays=[{"commit": first["commit"], "paths": ["res"]}], shard="W2")
         self.assertEqual(second["files"], [["M", "res/b.txt"]])
-        self.assertEqual(results.apply_result(str(self.ws), self.bare, first["commit"])["state"], "applied")
-        self.assertEqual(results.apply_result(str(self.ws), self.bare, second["commit"])["state"], "applied")
+        self.assertEqual(self.apply(first["commit"], shard="W1")["state"], "applied")
+        self.assertEqual(self.apply(second["commit"], shard="W2")["state"], "applied")
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b3")
 
     def test_undeclared_writes_are_listed_outside_the_declared_paths(self) -> None:
@@ -408,6 +508,30 @@ class TestResultsEndToEnd(_ResultsCase):
         out = self._capture(lambda: cli._apply_results(self.store, self.cfg.queue_config("default"), args))
         self.assertIn("W: applied 6 files; overwritten, their edits lost: res/b.txt", out)
         self.assertEqual((self.ws / "res" / "b.txt").read_text(), "b changed")
+
+    def test_a_late_apply_receipt_does_not_overwrite_a_queue_apply_since(self) -> None:
+        self.start()
+        self.submit("j11")
+        (self.ws / "res" / "b.txt").write_text("edited after submit")
+        job = self.run_job("j11")
+        self.assertEqual(self.row(job, "W")["result"]["apply"]["state"], "kept")
+        args = argparse.Namespace(job_id="j11", shard=[], force=True, diff=False)
+        self._capture(lambda: cli._apply_results(self.store, self.cfg.queue_config("default"), args))
+        # The apply row's receipt (kept) handled again, late: it holds no claim, so writes nothing.
+        job = self.store.get_job("j11")
+        updates: list[dict] = []
+        self.disp._take_result(job, self.row(job, apply_id("W")), {"id": apply_id("W"), "instance_of": "W"},
+                               {"apply": {"state": "kept", "clashes": ["res/b.txt"]}}, updates, time.time(),
+                               worker=None, state="done")
+        if updates:
+            self.store.update_job_state(job_id="j11", shards=updates)
+        self.assertEqual(self.row(self.store.get_job("j11"), "W")["result"]["apply"]["state"], "applied")
+        # While one holds the claim, another is refused.
+        self.assertIsNotNone(self.store.claim_result_apply("j11", "W", owner="one"))
+        self.assertIsNone(self.store.claim_result_apply("j11", "W", owner="two"))
+        out = self._capture(lambda: self.assertEqual(
+            cli._apply_results(self.store, self.cfg.queue_config("default"), args), 1))
+        self.assertEqual(out, "")
 
     def _capture(self, fn: callable) -> str:
         import contextlib

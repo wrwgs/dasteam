@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import json
 import os
+import socket
 import sys
 import time
 from datetime import datetime
@@ -55,7 +56,7 @@ from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, runs_path
 from .scheduler import (LOCAL_HOST, MEMORY_KILL_EXIT, History, after_closure, effective_prio, extract_error_lines,
-                        shard_specs)
+                        result_writers, shard_specs)
 from .workload_model import NAMESPACE as WORKLOAD_MODEL_NAMESPACE
 from .worker import WORKER_STALE_S, QueueWorker
 
@@ -636,6 +637,21 @@ def _format_job_oneline(job: dict[str, Any], local_name: str | None = None) -> s
     )
 
 
+def _gone(owner: str | None) -> bool:
+    """Whether the `queue apply` process `owner` (`queue apply:<host>:<pid>`) of this host is gone,
+    so that its claim on a result may be taken over (`claim_result_apply`)."""
+    parts = (owner or "").split(":")
+    if len(parts) != 3 or parts[0] != "queue apply" or parts[1] != socket.gethostname():
+        return False
+    try:
+        os.kill(int(parts[2]), 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, ValueError):
+        return False
+    return False
+
+
 def _apply_results(store: Any, qcfg: Any, args: argparse.Namespace) -> int:
     """`queue apply`: each kept result of the job (or of `--shard`), applied to its workspace by
     the same check as the dispatcher's apply (`results.apply_result`), on this host; the outcome
@@ -675,12 +691,23 @@ def _apply_results(store: Any, qcfg: Any, args: argparse.Namespace) -> int:
             sys.stdout.buffer.write(results.diff_text(bare, commit))
             sys.stdout.flush()
             continue
+        owner = f"queue apply:{socket.gethostname()}:{os.getpid()}"
+        held = (sh["result"].get("apply") or {}).get("owner")
+        claimed = store.claim_result_apply(job["id"], sid, owner=owner, take_over=held if _gone(held) else None)
+        if claimed is None:
+            print(f"{sid}: being applied by {held or 'another apply'}; try again when it ended", file=sys.stderr)
+            rc = 1
+            continue
         try:
-            got = results.apply_result(str(src["root"]), bare, commit, force=args.force)
+            got = results.apply_result(str(src["root"]), bare, commit, job=str(job["id"]), shard=sid,
+                                       paths=list(result_writers(job).get(sid) or []), force=args.force)
         except results.ResultError as e:
+            store.record_result_apply(job["id"], sid, {"state": "error", "error": str(e), "by": "queue apply"},
+                                      owner=owner)
             print(f"{sid}: cannot apply: {e}", file=sys.stderr)
             rc = 1
             continue
+        store.record_result_apply(job["id"], sid, {**got, "by": "queue apply"}, owner=owner)
         if got["state"] == "applied":
             line = f"{sid}: applied {got['files']} files"
             if got.get("already"):
@@ -688,7 +715,6 @@ def _apply_results(store: Any, qcfg: Any, args: argparse.Namespace) -> int:
             if got.get("overwritten"):
                 line += f"; overwritten, their edits lost: {', '.join(got['overwritten'])}"
             print(line)
-            store.record_result_apply(job["id"], sid, {**got, "by": "queue apply"})
         else:
             print(f"{sid}: still clashes: {', '.join(got['clashes'])} (--force writes them, --diff shows the patch)")
             rc = 1

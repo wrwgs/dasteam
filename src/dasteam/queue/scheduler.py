@@ -1280,6 +1280,16 @@ def advance_dag(job: dict[str, Any], now: float) -> list[dict[str, Any]]:
     return updates
 
 
+def _apply_due(sh: dict[str, Any]) -> bool:
+    """Whether done writer `sh`'s result from another host waits for its apply row (`results`):
+    it has no apply state yet, or the row's claim."""
+    res = sh.get("result")
+    if sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit"):
+        return False
+    ap = res.get("apply") or {}
+    return not ap or (ap.get("state") == "applying" and ap.get("owner") == apply_id(sh["shard_id"]))
+
+
 def job_terminal_state(job: dict[str, Any]) -> str | None:
     """Return terminal job state if all shards are terminal, else None. Only the manifest's own
     shards decide a job's state; an instance row (a build run again on a second host) does not,
@@ -1289,8 +1299,11 @@ def job_terminal_state(job: dict[str, Any]) -> str | None:
         return None
     if any(s.get("instance_of") and s["state"] == "running" for s in job["shards"]):
         return None
-    # A writer's result is applied to the submitter's workspace before its job ends.
+    # A done writer's result is applied to the submitter's workspace before its job ends: its apply
+    # row is still to come (its result is not yet claimed) or has not ended.
     if any(APPLY_MARK in s["shard_id"] and s["state"] not in TERMINAL_SHARD_STATES for s in job["shards"]):
+        return None
+    if any(_apply_due(s) for s in job["shards"]):
         return None
     if any(s == "failed" for s in states):
         return "failed"

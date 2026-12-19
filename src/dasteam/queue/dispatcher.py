@@ -1649,7 +1649,9 @@ class Dispatcher:
         if APPLY_MARK in sid:
             w = str(spec["instance_of"])
             res = next((x.get("result") for x in job["shards"] if x["shard_id"] == w), None) or {}
-            return {"apply": {"root": str(src["root"]), "bare": bare, "commit": res.get("commit"), "shard": w}}
+            # What the result must be (the manifest's, not the commit's): `results.apply_result`.
+            return {"apply": {"root": str(src["root"]), "bare": bare, "commit": res.get("commit"), "shard": w,
+                              "job": str(job["id"]), "paths": list(writers.get(w) or [])}}
         if spec.get("instance_of"):
             return {}
         paths = writers.get(sid) or []
@@ -1697,11 +1699,15 @@ class Dispatcher:
                 "state": "error", "error": f"the apply ended without an outcome (exit {rec.get('exit_code')})"}
             if got.get("state") not in ("applied", "kept"):
                 got = {**got, "state": "error"}
-            wrow["result"] = {**wrow["result"], "apply": got}
-            shard_updates.append({"shard_id": w, "result": wrow["result"]})
+            # Written only while this row holds the claim it took (`_apply_rows`): an outcome of
+            # `queue apply` since is not overwritten.
+            stored = self.store.record_result_apply(job["id"], w, got, owner=sid)
+            if stored is not None:
+                wrow["result"] = stored
             self.events.event("writes_applied" if got["state"] == "applied" else "writes_kept", now,
                               job=job["id"], who=job["who"], shard=w, commit=wrow["result"].get("commit"),
-                              files=got.get("files"), clashes=got.get("clashes") or None, error=got.get("error"))
+                              files=got.get("files"), clashes=got.get("clashes") or None, error=got.get("error"),
+                              recorded=stored is not None)
             return
         if spec.get("instance_of") or not any(k in rec for k in ("result", "result_error", "undeclared")):
             return
@@ -1724,25 +1730,40 @@ class Dispatcher:
                           worker=worker, commit=res.get("commit"), files=res.get("n_files"),
                           bytes=res.get("bytes"), error=res.get("error"), undeclared=res.get("n_undeclared"))
 
-    def _apply_rows(self, job: dict[str, Any], now: float) -> list[dict[str, Any]]:
-        """The apply row `W#apply@__local__` of each writer whose result came from another host
-        and has no apply state yet: added ready, on the dispatcher's host (`results`). One that
-        ended without an outcome (cancelled with its job, its runner lost) leaves the result kept,
-        for `queue apply`. Returns the shard updates (the writers' too)."""
+    def _apply_rows(self, job: dict[str, Any], now: float, *, unstored: set[str]) -> list[dict[str, Any]]:
+        """The apply row `W#apply@__local__` of each done writer whose result came from another
+        host and has no apply state yet: it claims the result (`claim_result_apply`, so that a
+        `queue apply` meanwhile is refused, and one before it wins) and is added ready, on the
+        dispatcher's host (`results`). One that ended without an outcome (cancelled with its job,
+        its runner lost) leaves the result with an error, for `queue apply`. A result taken in this
+        pass (`unstored`: in the shard updates still to be written) is claimed in the next, once
+        it is in the store; the job waits for it (`job_terminal_state`). Returns the shard
+        updates."""
         rows = {x["shard_id"]: x for x in job["shards"]}
         instances, updates = [], []
         for sh in list(job["shards"]):
             res = sh.get("result")
             if (sh.get("instance_of") or sh["state"] != "done" or not isinstance(res, dict) or not res.get("commit")
-                    or res.get("apply")):
-                continue  # only a done writer's result is applied (`_take_result`)
+                    or sh["shard_id"] in unstored):
+                continue  # only a done writer's stored result is applied (`_take_result`)
             aid = apply_id(sh["shard_id"])
+            ap = res.get("apply")
+            if ap and not (ap.get("state") == "applying" and ap.get("owner") == aid):
+                continue  # it has its outcome, or `queue apply` holds it
             row = rows.get(aid)
             if row is not None:
                 if row["state"] in TERMINAL_SHARD_STATES:
-                    sh["result"] = {**res, "apply": {"state": "error", "error": f"its apply was {row['state']}"}}
-                    updates.append({"shard_id": sh["shard_id"], "result": sh["result"]})
+                    stored = self.store.record_result_apply(
+                        job["id"], sh["shard_id"], {"state": "error", "error": f"its apply was {row['state']}"},
+                        owner=aid)
+                    if stored is not None:
+                        sh["result"] = stored
                 continue
+            if not ap:
+                claimed = self.store.claim_result_apply(job["id"], sh["shard_id"], owner=aid)
+                if claimed is None:
+                    continue
+                sh["result"] = claimed
             instances.append({"shard_id": aid, "instance_of": sh["shard_id"]})
             row = rows[aid] = {"shard_id": aid, "instance_of": sh["shard_id"], "attempts": 0}
             job["shards"].append(row)
@@ -2923,7 +2944,8 @@ class Dispatcher:
                     })
 
             # A writer's result from another host is applied home (`results`); then the DAG advances.
-            shard_updates.extend(self._apply_rows(job, now))
+            shard_updates.extend(self._apply_rows(job, now, unstored={
+                u["shard_id"] for u in shard_updates if "result" in u}))
             # Advance DAG & check job terminal state
             shard_updates.extend(advance_dag(job, now))
             if job["state"] in ("queued", "running"):

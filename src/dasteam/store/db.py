@@ -4778,22 +4778,51 @@ class LocalStore:
                     out.append(j)
             return out
 
-    def record_result_apply(self, job_id: str, shard_id: str, apply: dict[str, Any]) -> dict[str, Any]:
-        """Record the outcome of an apply of shard `shard_id`'s result by `queue apply` (the
-        submitter's host, after its job's dispatcher kept it): only the result's `apply` part is
-        written, in one transaction, so nothing else of the result is lost. The dispatcher
-        writes a result only until its apply row has ended, which is before any `queue apply`
-        (it applies a kept result). Returns the result as now stored."""
+    def claim_result_apply(self, job_id: str, shard_id: str, *, owner: str,
+                           take_over: str | None = None) -> dict[str, Any] | None:
+        """Claim the apply of shard `shard_id`'s result for `owner` (its apply row, or a `queue
+        apply` process), in one transaction: its `apply` becomes `{state: applying, owner}` unless
+        another owner holds it (`applying`), or holds it as `take_over` (a `queue apply` process
+        that is gone). Either may come first: `queue apply` can start while a result has no apply
+        state, and the apply row claims it before it is added. Returns the result as now stored,
+        or None when another owner holds it."""
         with self._tx(write=True) as conn:
-            row = conn.execute("SELECT result FROM shards WHERE job_id = ? AND shard_id = ?",
-                               (job_id, shard_id)).fetchone()
-            if not row or not row["result"]:
-                raise UsageError(f"shard {shard_id!r} of job {job_id!r} has no result")
-            result = json.loads(row["result"])
-            result["apply"] = apply
-            conn.execute("UPDATE shards SET result = ? WHERE job_id = ? AND shard_id = ?",
-                         (json.dumps(result, sort_keys=True), job_id, shard_id))
+            result = self._result_row(conn, job_id, shard_id)
+            ap = result.get("apply") or {}
+            if ap.get("state") == "applying" and ap.get("owner") not in (owner, take_over):
+                return None
+            result["apply"] = {"state": "applying", "owner": owner, "since": now_ts(),
+                               "before": ap.get("state")}
+            self._put_result(conn, job_id, shard_id, result)
             return result
+
+    def record_result_apply(self, job_id: str, shard_id: str, apply: dict[str, Any], *,
+                            owner: str) -> dict[str, Any] | None:
+        """Record the outcome `apply` of an apply of shard `shard_id`'s result by `owner`, if it
+        still holds the claim (`claim_result_apply`); only the result's `apply` part is written,
+        in one transaction, so nothing else of the result is lost. Returns the result as now
+        stored, or None when `owner` holds no claim (nothing written)."""
+        with self._tx(write=True) as conn:
+            result = self._result_row(conn, job_id, shard_id)
+            ap = result.get("apply") or {}
+            if ap.get("state") != "applying" or ap.get("owner") != owner:
+                return None
+            result["apply"] = apply
+            self._put_result(conn, job_id, shard_id, result)
+            return result
+
+    @staticmethod
+    def _result_row(conn: Any, job_id: str, shard_id: str) -> dict[str, Any]:
+        row = conn.execute("SELECT result FROM shards WHERE job_id = ? AND shard_id = ?",
+                           (job_id, shard_id)).fetchone()
+        if not row or not row["result"]:
+            raise UsageError(f"shard {shard_id!r} of job {job_id!r} has no result")
+        return json.loads(row["result"])
+
+    @staticmethod
+    def _put_result(conn: Any, job_id: str, shard_id: str, result: dict[str, Any]) -> None:
+        conn.execute("UPDATE shards SET result = ? WHERE job_id = ? AND shard_id = ?",
+                     (json.dumps(result, sort_keys=True), job_id, shard_id))
 
     def authorize_queue_hold(self, *, by: str, action: str) -> str:
         """Authorize `hold` or `resume` as `by`, returning the actor's display name. Admission is

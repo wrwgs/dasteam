@@ -24,6 +24,7 @@ symbolic link). R's message records the job, the shard and the declared paths (`
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -296,16 +297,32 @@ def _sizes(top: str, env: dict[str, str], oids: list[str]) -> dict[str, int]:
     return got
 
 
+# A failed push is tried again only when git's message says the transport failed (the network,
+# the connection, the remote end gone): that may pass. A rejected ref, a denied access and a local
+# object error would fail again the same way, so they fail at once (exit `RESULT_EXIT`). The
+# final verdicts are checked first: an authentication failure also ends the connection.
+_PUSH_FINAL = re.compile(r"rejected|denied|already exists|not a valid object|bad object|missing object|"
+                         r"does not appear to be a git repository|unpack failed|corrupt", re.I)
+_PUSH_TRANSPORT = re.compile(r"connection (reset|refused|closed|timed out)|timed out|could not resolve|"
+                             r"name resolution|network is unreachable|early eof|hung up unexpectedly|"
+                             r"broken pipe|rpc failed|ssh: connect to host|kex_exchange_identification|"
+                             r"could not read from remote repository|unable to access", re.I)
+
+
+def _transport_error(message: str) -> bool:
+    return not _PUSH_FINAL.search(message) and bool(_PUSH_TRANSPORT.search(message))
+
+
 def _push(top: str, env: dict[str, str], url: str, refspec: str) -> None:
-    """Push `refspec` to `url`; a failure is tried again, `_PUSH_TRIES` times in all (a transport
-    error may pass)."""
+    """Push `refspec` to `url`; a transport failure is tried again, `_PUSH_TRIES` times in all
+    (`_transport_error`), any other fails at once."""
     for i in range(_PUSH_TRIES):
         try:
             git("-C", top, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
                 "push", "--quiet", "--no-verify", url, refspec, env=env)
             return
-        except GitError:
-            if i + 1 == _PUSH_TRIES:
+        except GitError as e:
+            if i + 1 == _PUSH_TRIES or not _transport_error(str(e)):
                 raise
             time.sleep(1.0 + i)
 
@@ -381,30 +398,95 @@ def _blob_id(data: bytes, oid_len: int) -> str:
     return h.hexdigest()
 
 
+class _Blocked(Exception):
+    """A component of a path's parent in the workspace is not a directory (a symbolic link, a
+    file): nothing is written or deleted through it, whatever `force` says."""
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_STAGE = ".queue-apply-"
+
+
+def _open_dir(root_fd: int, parts: list[str], created: list[str] | None = None) -> int:
+    """A descriptor of the directory `parts` below `root_fd`, each component opened in the one
+    before without following a symbolic link, so that no write or delete through it leaves the
+    workspace. `created`: missing components are made and recorded there (paths relative to the
+    root, in order); None: a missing one raises `FileNotFoundError`. Raises `_Blocked`."""
+    fd = os.dup(root_fd)
+    try:
+        for i, name in enumerate(parts):
+            try:
+                try:
+                    nfd = os.open(name, _DIR_FLAGS, dir_fd=fd)
+                except FileNotFoundError:
+                    if created is None:
+                        raise
+                    os.mkdir(name, 0o777, dir_fd=fd)
+                    created.append("/".join(parts[:i + 1]))
+                    nfd = os.open(name, _DIR_FLAGS, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise _Blocked("/".join(parts[:i + 1])) from e
+                raise
+            os.close(fd)
+            fd = nfd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class _Dirs:
+    """The parent directories of a patch's files, opened once each (`_open_dir`)."""
+
+    def __init__(self, root: str) -> None:
+        self.root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        self.fds: dict[str, int] = {}
+        self.created: list[str] = []
+
+    def parent(self, path: str, *, create: bool = False) -> tuple[int, str]:
+        """The descriptor of `path`'s parent and `path`'s last component."""
+        parts = path.split("/")
+        key = "/".join(parts[:-1])
+        if key not in self.fds:
+            self.fds[key] = _open_dir(self.root_fd, parts[:-1], self.created if create else None)
+        return self.fds[key], parts[-1]
+
+    def close(self) -> None:
+        for fd in self.fds.values():
+            os.close(fd)
+        os.close(self.root_fd)
+
+
 def _workspace_state(root: str, paths: list[str], oid_len: int) -> dict[str, tuple[str, str | None] | None]:
-    """Each path's state in the workspace at `root`: None (absent), (`dir`, None), or its git mode
-    and blob id (a file hashed as git would add it there, with the checkout's filters)."""
+    """Each path's state in the workspace at `root`: None (absent), (`dir`, None), (`blocked`,
+    None) when a parent component is not a directory (`_Blocked`), or its git mode and blob id (a
+    file hashed as git would add it there, with the checkout's filters)."""
     got: dict[str, tuple[str, str | None] | None] = {}
     regular: list[str] = []
-    for p in paths:
-        full = os.path.join(root, p)
-        try:
-            st = os.lstat(full)
-        except FileNotFoundError:
-            got[p] = None
-            continue
-        except NotADirectoryError:
-            got[p] = ("blocked", None)  # a parent is a file
-            continue
-        if stat.S_ISLNK(st.st_mode):
-            got[p] = ("120000", _blob_id(os.fsencode(os.readlink(full)), oid_len))
-        elif stat.S_ISDIR(st.st_mode):
-            got[p] = ("dir", None)
-        elif stat.S_ISREG(st.st_mode):
-            got[p] = ("100755" if st.st_mode & stat.S_IXUSR else "100644", None)
-            regular.append(p)
-        else:
-            got[p] = ("other", None)
+    dirs = _Dirs(root)
+    try:
+        for p in paths:
+            try:
+                pfd, name = dirs.parent(p)
+                st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+            except FileNotFoundError:
+                got[p] = None
+                continue
+            except _Blocked:
+                got[p] = ("blocked", None)
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                got[p] = ("120000", _blob_id(os.fsencode(os.readlink(name, dir_fd=pfd)), oid_len))
+            elif stat.S_ISDIR(st.st_mode):
+                got[p] = ("dir", None)
+            elif stat.S_ISREG(st.st_mode):
+                got[p] = ("100755" if st.st_mode & stat.S_IXUSR else "100644", None)
+                regular.append(p)
+            else:
+                got[p] = ("other", None)
+    finally:
+        dirs.close()
     if regular:
         out = git("-C", root, "hash-object", "--stdin-paths", input="".join(f"{p}\n" for p in regular).encode())
         for p, oid in zip(regular, out.decode().split()):
@@ -419,18 +501,39 @@ def _same(cur: tuple[str, str | None] | None, mode: str, oid: str) -> bool:
     return cur is not None and cur == (mode, oid)
 
 
-def apply_result(root: str, bare: str, commit: str, *, force: bool = False) -> dict[str, Any]:
-    """Apply result `commit` of the bare repository `bare` to the workspace whose repository root
-    is `root` (module docstring): `{state, files, already, clashes, overwritten}`. `state` is
-    `applied` (every file of the patch is now as in the result: `files` written, `already` found
-    so) or `kept` (nothing written: `clashes` names each file that is neither as in the result's
-    base nor as in the result). `force` writes the clashing files too (`overwritten`); a directory
-    where the result has a file stays a clash. Raises `ResultError` (git failed, the root is gone)."""
+def _expected(meta: dict[str, Any], files: list[dict[str, str]], *, job: str, shard: str,
+              paths: list[str]) -> None:
+    """Refuse a result that is not what the caller expects of shard `shard` of job `job` (from its
+    manifest, not from the commit): another job's or shard's, or one with a file outside the
+    shard's declared `paths`, or a path that is no plain relative path of the workspace."""
+    if meta.get("job") != job or meta.get("shard") != shard:
+        raise ResultError(f"the commit is the result of {meta.get('job')}/{meta.get('shard')}, not of {job}/{shard}")
+    for f in files:
+        p = f["path"]
+        parts = p.split("/")
+        if any(c in ("", ".", "..") or c.casefold() == ".git" for c in parts):
+            raise ResultError(f"the result names {p!r}, which is no path in the workspace")
+        if not _under(p, paths):
+            raise ResultError(f"the result changes {p}, outside the writes declared for {shard} ({', '.join(paths)})")
+
+
+def apply_result(root: str, bare: str, commit: str, *, job: str, shard: str, paths: list[str],
+                 force: bool = False) -> dict[str, Any]:
+    """Apply result `commit` of the bare repository `bare`, expected to be shard `shard`'s of job
+    `job` with declared writes `paths` (`_expected`, else nothing is touched), to the workspace
+    whose repository root is `root` (module docstring): `{state, files, already, clashes,
+    overwritten}`. `state` is `applied` (every file of the patch is now as in the result: `files`
+    written, `already` found so) or `kept` (nothing written: `clashes` names each file that is
+    neither as in the result's base nor as in the result). `force` writes the clashing files too
+    (`overwritten`); a directory where the result has a file, and a file under a parent that is
+    not a directory (a symbolic link), stay clashes. Raises `ResultError` (refused, git failed,
+    the root is gone, a write failed: then the workspace is as before)."""
     try:
         if not os.path.isdir(root):
             raise ResultError(f"the workspace's repository root {root} is gone")
         meta = result_meta(bare, commit)
         files = _diff(root, git_env(GIT_DIR=bare), f"{commit}^", commit)
+        _expected(meta, files, job=job, shard=shard, paths=paths)
         if not files:
             return {"state": "applied", "files": 0, "already": 0, "clashes": [], "overwritten": []}
         cur = _workspace_state(root, [f["path"] for f in files], len(commit))
@@ -449,7 +552,9 @@ def apply_result(root: str, bare: str, commit: str, *, force: bool = False) -> d
         if clashes:
             return {"state": "kept", "files": 0, "already": already, "clashes": clashes[:LIST_MAX],
                     "n_clashes": len(clashes), "overwritten": []}
-        _write(root, bare, commit, todo, [str(p) for p in meta.get("paths") or []])
+        _write(root, bare, commit, todo, paths)
+    except _Blocked as e:
+        raise ResultError(f"{e} in the workspace is no directory: nothing written") from e
     except (GitError, OSError, ValueError) as e:
         raise ResultError(str(e)) from e
     return {"state": "applied", "files": len(todo), "already": already, "clashes": [],
@@ -457,30 +562,106 @@ def apply_result(root: str, bare: str, commit: str, *, force: bool = False) -> d
 
 
 def _write(root: str, bare: str, commit: str, todo: list[dict[str, str]], declared: list[str]) -> None:
-    """Write the patch's files `todo` into the workspace at `root`: added and changed ones through
-    a temporary index of the result (git's modes, symbolic links and filters), deleted ones
-    unlinked, with the directories below a declared path that became empty."""
+    """Write the patch's files `todo` into the workspace at `root`, all or nothing. Each added or
+    changed file is first written beside its target under a temporary name, from a checkout of
+    the result outside the workspace (git's modes, symbolic links and filters); a failure there
+    removes them and leaves the workspace as it was. Then each target there is renamed aside and
+    each new file renamed into place; a failure there renames everything back. Only then are the
+    targets renamed aside (the deleted files among them) removed, and the directories below a
+    declared path that became empty. Every step goes through descriptors of the parent
+    directories opened without following a symbolic link (`_Dirs`)."""
     put = [f["path"] for f in todo if f["status"] != "D"]
-    gone = [f["path"] for f in todo if f["status"] == "D"]
-    for p in gone:
-        full = os.path.join(root, p)
-        try:
-            os.unlink(full)
-        except FileNotFoundError:
-            pass
-        parent = os.path.dirname(p)
-        while parent and any(d == "." or parent.startswith(d.rstrip("/") + "/") for d in declared):
-            try:
-                os.rmdir(os.path.join(root, parent))
-            except OSError:
-                break
-            parent = os.path.dirname(parent)
-    if put:
-        with tempfile.TemporaryDirectory(prefix="queue-apply-") as tmp:
+    tag = f"{_STAGE}{os.getpid()}-{time.monotonic_ns()}"
+    with tempfile.TemporaryDirectory(prefix="queue-apply-") as tmp:
+        staged = os.path.join(tmp, "result")
+        if put:
             env = git_env(GIT_DIR=bare, GIT_WORK_TREE=root, GIT_INDEX_FILE=os.path.join(tmp, "index"))
             git("read-tree", commit, env=env)
-            git("checkout-index", "-f", "-z", "--stdin", env=env, cwd=root,
+            git("checkout-index", "-f", "-z", "--stdin", f"--prefix={staged}/", env=env, cwd=root,
                 input=b"".join(os.fsencode(p) + b"\0" for p in put))
+        dirs = _Dirs(root)
+        temps: list[tuple[int, str]] = []  # written beside their targets
+        aside: list[tuple[int, str, str]] = []  # (dir, target, its name aside)
+        placed: list[tuple[int, str]] = []
+        try:
+            try:
+                for i, p in enumerate(put):
+                    pfd, name = dirs.parent(p, create=True)
+                    t = f"{tag}-{i}"
+                    src = os.path.join(staged, p)
+                    if os.path.islink(src):
+                        os.symlink(os.readlink(src), t, dir_fd=pfd)
+                    else:
+                        mode = 0o777 if os.stat(src).st_mode & stat.S_IXUSR else 0o666
+                        fd = os.open(t, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=pfd)
+                        temps.append((pfd, t))
+                        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+                            shutil.copyfileobj(inp, out)
+                        continue
+                    temps.append((pfd, t))
+                for i, f in enumerate(todo):
+                    try:
+                        pfd, name = dirs.parent(f["path"])
+                        st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        raise ResultError(f"{f['path']} became a directory during the apply")
+                    os.rename(name, f"{tag}-old-{i}", src_dir_fd=pfd, dst_dir_fd=pfd)
+                    aside.append((pfd, name, f"{tag}-old-{i}"))
+                for (pfd, t), p in zip(temps, put):
+                    name = p.rsplit("/", 1)[-1]
+                    os.rename(t, name, src_dir_fd=pfd, dst_dir_fd=pfd)
+                    placed.append((pfd, name))
+            except BaseException:
+                _undo(dirs, temps, aside, placed)
+                raise
+            for pfd, _, old in aside:
+                os.unlink(old, dir_fd=pfd)
+            for p in (f["path"] for f in todo if f["status"] == "D"):
+                _prune(dirs, p, declared)
+        finally:
+            dirs.close()
+
+
+def _undo(dirs: _Dirs, temps: list[tuple[int, str]], aside: list[tuple[int, str, str]],
+          placed: list[tuple[int, str]]) -> None:
+    """Put the workspace back as before `_write` (its failure is what is reported)."""
+    for pfd, name in reversed(placed):
+        os.unlink(name, dir_fd=pfd)
+    for pfd, name, old in reversed(aside):
+        os.rename(old, name, src_dir_fd=pfd, dst_dir_fd=pfd)
+    done = {(pfd, name) for pfd, name in placed}
+    for pfd, t in temps:
+        if (pfd, t) not in done:
+            try:
+                os.unlink(t, dir_fd=pfd)
+            except FileNotFoundError:
+                pass
+    for rel in reversed(dirs.created):
+        parts = rel.split("/")
+        pfd = _open_dir(dirs.root_fd, parts[:-1])
+        try:
+            os.rmdir(parts[-1], dir_fd=pfd)
+        finally:
+            os.close(pfd)
+
+
+def _prune(dirs: _Dirs, path: str, declared: list[str]) -> None:
+    """Remove the directories of deleted file `path` that became empty, below a declared path."""
+    parts = path.split("/")[:-1]
+    while parts and _under("/".join(parts), declared) and "/".join(parts) not in declared:
+        try:
+            pfd = _open_dir(dirs.root_fd, parts[:-1])
+        except (FileNotFoundError, _Blocked):
+            return
+        try:
+            os.rmdir(parts[-1], dir_fd=pfd)
+        except OSError:
+            return
+        finally:
+            os.close(pfd)
+        parts = parts[:-1]
 
 
 def diff_text(bare: str, commit: str) -> bytes:
