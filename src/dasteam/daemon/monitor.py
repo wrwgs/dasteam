@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 import sys
-import time
+import threading
 from typing import Any
 
 from .. import scratch
@@ -19,7 +19,7 @@ from ..queue import cache_prune
 from ..store.alerts import AlertRouter
 from ..store.client import RemoteStore
 from ..store.db import LIVE_STATES, LocalStore
-from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, now_ts
+from ..util import CAPACITY_EXEMPT_ROLES, StoreBusy, UsageError, fmt_age, fmt_ts, handle_stop_signals, now_ts
 from .github import GitHubWatcher
 
 
@@ -793,16 +793,20 @@ class TeamMonitor:
         if self.github is not None:
             self.github.check_interval_s = max(5.0, interval_s)
             self.github.warn_if_unusable()
-        while True:
-            try:
-                self.check_once()
-            except StoreBusy as e:
+        stop = threading.Event()
+        with handle_stop_signals(stop.set):
+            while not stop.is_set():
+                try:
+                    self.check_once()
+                except StoreBusy as e:
+                    if once:
+                        raise
+                    print(f"dasteam monitor: store busy, retrying next check: {e}", file=sys.stderr, flush=True)
                 if once:
-                    raise
-                print(f"dasteam monitor: store busy, retrying next check: {e}", file=sys.stderr, flush=True)
-            if once:
-                if self.cache_pruner is not None:  # report the run this check started
-                    self.cache_pruner.join()
-                    self._prune_caches()
-                return 0
-            time.sleep(max(5.0, interval_s))
+                    if self.cache_pruner is not None:  # report the run this check started
+                        self.cache_pruner.join()
+                        self._prune_caches()
+                    return 0
+                # Finish the current check on a signal, or wake at once when one arrives during the wait.
+                stop.wait(max(5.0, interval_s))
+        return 0

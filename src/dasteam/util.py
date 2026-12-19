@@ -11,7 +11,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -325,6 +326,29 @@ def die_usage(msg: str) -> None:
     raise SystemExit(EX_USAGE)
 
 
+@contextmanager
+def handle_stop_signals(stop: Callable[[], None]) -> Iterator[None]:
+    """Call `stop` on SIGTERM or SIGINT, restoring the previous handlers when the context exits.
+
+    Handlers are installed only from the main thread (elsewhere `signal.signal` raises). The callback
+    runs in Python's signal handler, so it must only do what is safe there, such as setting an event
+    or starting a thread."""
+
+    def _stop(_signum: int, _frame: Any) -> None:
+        stop()
+
+    previous: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            previous[signum] = signal.signal(signum, _stop)
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            # None: a handler not installed from Python, which cannot be reinstalled from it.
+            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
+
+
 def serve_until_signalled(
     server: socketserver.BaseServer, *, poll_interval: float = 0.5, ready: Callable[[], None] | None = None
 ) -> None:
@@ -333,25 +357,16 @@ def serve_until_signalled(
     A supervisor's stop, `docker stop` and `docker restart` send SIGTERM; Python has no default action
     for it when it runs as PID 1, so a server that does not handle it is killed after the grace period.
     Both signals stop the loop through `shutdown` (from a thread: it waits for the loop, which runs
-    here), so the process ends with the caller's status, as on Ctrl-C. The handlers are installed only
-    from the main thread (elsewhere `signal.signal` raises) and the previous ones restored on return.
+    here), so the process ends with the caller's status, as on Ctrl-C.
 
     `ready`, if given, is called once the handlers are installed and before the loop starts: a startup
     line printed from it means "ready to be stopped", so a supervisor that sends SIGTERM on reading it
     never beats the handlers (a signal arriving during `ready` stops the loop as soon as it runs)."""
 
-    def _stop(_signum: int, _frame: Any) -> None:
+    def _stop() -> None:
         threading.Thread(target=server.shutdown, name="serve-shutdown", daemon=True).start()
 
-    previous: dict[int, Any] = {}
-    if threading.current_thread() is threading.main_thread():
-        for signum in (signal.SIGTERM, signal.SIGINT):
-            previous[signum] = signal.signal(signum, _stop)
-    try:
+    with handle_stop_signals(_stop):
         if ready is not None:
             ready()
         server.serve_forever(poll_interval=poll_interval)
-    finally:
-        for signum, handler in previous.items():
-            # None: a handler not installed from Python, which cannot be reinstalled from it.
-            signal.signal(signum, signal.SIG_DFL if handler is None else handler)
