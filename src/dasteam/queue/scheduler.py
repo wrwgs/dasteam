@@ -1237,8 +1237,9 @@ def outside_repositories(manifest: dict[str, Any]) -> dict[str, str]:
 
 
 def home_reasons(job: dict[str, Any]) -> dict[str, str]:
-    """The shards of a job that run only on the dispatcher host, by id, each with the reason: a
-    shard whose working directory or a declared write lies outside all of the job's repositories
+    """The shards of a job that run only on the dispatcher host, by id, each with the reason:
+    every shard of a job without a commit (`no-commit`: no host has a checkout of it, so its work
+    is bound to the dispatcher's host); a shard whose working directory or a declared write lies outside all of the job's repositories
     (`outside`, `outside_repositories`: a cache or a Cargo target elsewhere, which a
     per-machine variable replaces, `[machine] env`); a shard that is no build and declares
     writes whose writes cannot come back as a result (`writes-outside`: a write in a second
@@ -1251,7 +1252,9 @@ def home_reasons(job: dict[str, Any]) -> dict[str, str]:
     manifest = job["manifest"]
     shards = manifest.get("shards") or []
     src = manifest.get("source")
-    by_result = isinstance(src, dict) and isinstance(src.get("writes"), dict)
+    if not isinstance(src, dict):
+        return {s["id"]: "no-commit" for s in shards}
+    by_result = isinstance(src.get("writes"), dict)
     writes_home = (src.get("writes_home") or {}) if by_result else {}
     why: dict[str, str] = {sid: "outside" for sid in outside_repositories(manifest)}
     for s in shards:

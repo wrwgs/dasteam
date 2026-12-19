@@ -571,6 +571,17 @@ class TestEveryJobACommit(unittest.TestCase):
         self.assertEqual(_started_on(res), {})
         self.assertEqual(res.placed[("j", "T1")]["host"], LOCAL_HOST)
         self.assertEqual(res.host_waits["hosts"]["mac2"]["why"], {"no-commit": [1, 1.0]})
+        self.assertEqual(home_reasons(job), {"T1": "no-commit"})
+
+    def test_the_pending_work_of_a_job_without_a_commit_counts_on_the_dispatchers_host(self) -> None:
+        # K1 (4 cores, 3000 s) waits for K0 and will run only on the dispatcher's host: a shard
+        # of another job finishes there after it, so it goes to mac2.
+        workers = [_view(LOCAL_WORKER_NAME, 4.0), _view("mac2", 4.0)]
+        k = _job("k", [_spec("K0"), _spec("K1", cores=4, expected_s=3000.0, after=["K0"])],
+                 states={"K0": "done", "K1": "pending"})
+        del k["manifest"]["source"]
+        res = _plan([k, _job("j", [_spec("T1")])], workers)
+        self.assertEqual(res.placed[("j", "T1")]["finish_s"], {LOCAL_HOST: 3030.0, "mac2": 30.0})
 
 
 class TestTie(unittest.TestCase):
