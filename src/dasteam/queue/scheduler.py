@@ -1880,6 +1880,10 @@ class PlanResult:
     packs: list[tuple[str, str, str]] = field(default_factory=list)
     # Each ready shard placed this tick: (job id, shard id) -> its placement (`CandidateShard.placed`).
     placed: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    # The builds this tick's placed shards need on their hosts and that are not there: each
+    # `(job id, build shard id, host)`. A build asked for on a host that is not among them and
+    # not started there is withdrawn (the dispatcher's `_withdraw_builds`).
+    wanted: set[tuple[str, str, str]] = field(default_factory=set)
 
 
 def _pool_conflict(
@@ -2809,13 +2813,22 @@ def plan(
         e = c.est_on(best.name)
         ahead[best.host] = _ahead(best) + e.cores * e.expected_s
         _record_end(best, c, start_s, run_s)
-        _ask(c, best.host, missing)
+        # The builds are asked for only when their outputs bind its start there: while it waits
+        # there for the work ahead, a core floor or memory longer, its placement may still change
+        # (it is revised every tick), and a build asked for now would be one it does not need.
+        if ready_s >= start_s:
+            _ask(c, best.host, missing)
         c.target = best.host
         c.placed = targets[key] = {
             "host": best.host, "start_s": _secs(start_s), "run_s": _secs(run_s),
             **({"ready_s": _secs(ready_s)} if ready_s > 0 else {}),
             "finish_s": {h: _secs(v[0] + v[1]) for h, v in options.items()}}
     res.placed = targets
+    for (job_id, sid), where in targets.items():
+        host = where.get("host")
+        for b in _builds_before(job_id, sid) if host is not None else ():
+            if (host_builds(job_id, b, host) or (None,))[0] != "done":
+                res.wanted.add((job_id, b, host))
     # A shard placed on a host its build outputs have not reached waits there for them.
     for c in pool_cands:
         if c.placed is not None and "ready_s" in c.placed:  # None: never (it failed there)

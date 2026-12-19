@@ -1261,6 +1261,47 @@ class Dispatcher:
             updates.append({"shard_id": sh["shard_id"], "state": "cancelled", "ended_at": now})
         return updates
 
+    def _withdraw_builds(self, jobs_by_id: dict[str, dict[str, Any]], wanted: set[tuple[str, str, str]],
+                         started: set[tuple[str, str]], now: float) -> None:
+        """A build asked for on a host (an instance `B@H`, built or fetched) that no shard placed
+        this tick needs there (`PlanResult.wanted`) and that has not started (nor this tick,
+        `started`) is withdrawn: its row
+        cancelled (asked again when a shard placed there needs it, `_ask_builds`) and its
+        `build_hosts` row dropped; so is a pack not started that no fetch waits for any more
+        (`host_build_withdrawn` events)."""
+        for job in jobs_by_id.values():
+            shards: list[dict[str, Any]] = []
+            builds: list[dict[str, Any]] = []
+            gone: list[str] = []
+            for sh in job["shards"]:
+                sid, base = sh["shard_id"], sh.get("instance_of")
+                if (not base or APPLY_MARK in sid or PACK_MARK in sid or sh["state"] not in ("pending", "ready")
+                        or sh.get("attempt_token") or (job["id"], sid) in started
+                        or (job["id"], base, instance_host(sid)) in wanted):
+                    continue
+                gone.append(sid)
+            if gone:
+                live = {s["shard_id"] for s in job["shards"]
+                        if s.get("instance_of") and s["shard_id"] not in gone and s["state"] not in TERMINAL_SHARD_STATES}
+                specs = shard_specs(job)
+                for sh in job["shards"]:
+                    sid = sh["shard_id"]
+                    if (PACK_MARK in sid and sh["state"] in ("pending", "ready") and not sh.get("attempt_token")
+                            and (job["id"], sid) not in started and not any(sid in ((specs.get(f) or {}).get("after") or []) for f in live)):
+                        gone.append(sid)
+            for sid in gone:
+                sh = next(s for s in job["shards"] if s["shard_id"] == sid)
+                sh.update(state="cancelled", ended_at=now)
+                shards.append({"shard_id": sid, "state": "cancelled", "ended_at": now, "blocked_why": None})
+                if PACK_MARK not in sid:
+                    row = self._build_row(job, sid, None, instance_host(sid), now)
+                    if row is not None:
+                        builds.append(row)
+                self.events.event("host_build_withdrawn", now, job=job["id"], who=job["who"], shard=sid,
+                                  host=instance_host(sid))
+            if shards:
+                self.store.update_job_state(job_id=job["id"], shards=shards, build_hosts=builds)
+
     def _build_row(self, job: dict[str, Any], sid: str, state: str | None, host: str, now: float,
                    tree: str | None = None, *, via: str | None | bool = False,
                    source: dict[str, str] | None | bool = False,
@@ -2766,6 +2807,7 @@ class Dispatcher:
                 accounts.aged_dispatches += 1
                 started_n += 1
             self._ask_builds(jobs_by_id, plan_res.host_builds, now, plan_res.fetch)
+            self._withdraw_builds(jobs_by_id, plan_res.wanted, {(c.job_id, c.shard_id) for c in plan_res.starts}, now)
         self._fail_unbuildable(jobs_by_id, plan_res.build_failed, now)
         archives_in_use = self._archives_in_use(plan_jobs)
         limit_acks = self._worker_limits_restored(worker_states, now)
