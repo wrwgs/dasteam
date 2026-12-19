@@ -24,6 +24,7 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "preempted": ("↯", "preempted"),
     "host-build": ("⚒", "its builds run on its host"),
     "host-build-failed": ("⚒", "a build it needs failed on every host that may run it"),
+    "same-key-build": ("⚒", "another job of its sources builds the same outputs"),
 }
 POOL = ("⊘", "pool")  # pool:<name>, pool:exclusive
 # needs:<names> (no online host has them), needs-all:<names> (no online host has them all):

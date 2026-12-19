@@ -39,6 +39,7 @@ from .scheduler import (
     REMOTE_HOST_PREFIX,
     TERMINAL_SHARD_STATES,
     TREE_UNUSABLE_EXIT,
+    KEYS_GONE_EXIT,
     Accounts,
     CandidateShard,
     History,
@@ -57,6 +58,8 @@ from .scheduler import (
     apply_id,
     is_apply_of,
     result_writers,
+    JobKeys,
+    job_keys,
     instance_host,
     instance_id,
     pack_id,
@@ -229,6 +232,7 @@ class Dispatcher:
         self._live_units: dict[tuple[str, str], dict[str, Any]] = {}
         # The source identity a build run reported with its receipt, until its row is written.
         self._run_sources: dict[tuple[str, str], dict[str, str] | None] = {}
+        self._keys_of: dict[str, JobKeys] = {}  # `_job_keys`, cleared each tick
         # Each running shard's estimate as made at its start, with its attempt: what the scheduler
         # plans it with for as long as it runs (the start event's `est`).
         self._start_est: dict[tuple[str, str], tuple[int, PlanEstimate]] = {}
@@ -819,7 +823,17 @@ class Dispatcher:
             # recorded there: the attempt exits TREE_UNUSABLE_EXIT, the outputs there are dropped,
             # and the next build there prepares it again).
             run_spec["tree_sync"] = not any(
-                r["state"] == "done" and r["host"] == worker_name for r in job.get("build_hosts") or [])
+                r["state"] == "done" and r["host"] == worker_name and r.get("via") != "key"
+                for r in job.get("build_hosts") or [])
+            # The checkout of its source identity, shared with the other jobs of it there, and the
+            # outputs of builds of other jobs it relies on in it (`_shared_builds`).
+            keys = self._job_keys(job).builds
+            run_spec["share_checkout"] = self._job_keys(job).shares
+            run_spec["need_keys"] = sorted({keys[r["build_id"]] for r in job.get("build_hosts") or []
+                                            if r["host"] == worker_name and r.get("via") == "key"
+                                            and r["state"] == "done" and r["build_id"] in keys})
+            if run_spec["share_checkout"] and cand.spec.get("kind") == "build" and not cand.spec.get("archive"):
+                run_spec["build_key"] = keys.get(str(cand.spec.get("instance_of") or cand.shard_id))
             run_spec["snapshot"] = snapshot
             run_spec["source"] = {k: v for k, v in job["manifest"]["source"].items()
                                   if k in ("project", "commit", "tree", "root", "repositories")}
@@ -1439,6 +1453,82 @@ class Dispatcher:
             self.store.update_job_state(job_id=job["id"], instances=instances)
         return updates
 
+    def _job_keys(self, job: dict[str, Any]) -> JobKeys:
+        """Job `job`'s checkout and build keys (`scheduler.job_keys`), once per tick."""
+        got = self._keys_of.get(job["id"])
+        if got is None:
+            got = self._keys_of[job["id"]] = job_keys(job)
+        return got
+
+    def _shared_builds(self, jobs: list[dict[str, Any]], online: dict[str, dict[str, Any]], now: float) -> set[tuple[str, str]]:
+        """A build runs once per build key per build server (docs/queue.md, "Build outputs per
+        host"), across the jobs of one source identity, which share their checkout there
+        (`checkout_key`). For each such job, before the plan: a build has outputs on every online
+        server that holds its key in a checkout the job may use (`build_keys` of its state; a row
+        `via` `key`), and such a row of a server that holds it no longer, where the job holds no
+        checkout, goes; its own build shard, ready, is done without running when its outputs are
+        on a server, and waits (`same-key-build`) while another job of its identity builds that
+        key on one. Updates `jobs` in place; returns the build shards that wait (left out of the
+        plan)."""
+        keys_on = {w: set(st.get("build_keys") or []) for w, st in online.items()}
+        trees_on = {w: set((st.get("trees") or {}).keys()) for w, st in online.items()}
+        keyed = {j["id"]: self._job_keys(j).builds for j in jobs if self._job_keys(j).shares}
+        # The builds of one key running in one checkout: a ready build of that key waits for one
+        # of them (of the ready ones, the plan starts one per tick in its own order,
+        # `CandidateShard.build_key`).
+        building: dict[tuple[str, str, str], str] = {}  # (checkout, key, host) -> the job building it there
+        for job in jobs:
+            keys = keyed.get(job["id"])
+            for r in job.get("build_hosts") or [] if keys else []:
+                if r["state"] == "running" and r.get("via") != "key" and keys.get(r["build_id"]):
+                    building[(self._job_keys(job).checkout, keys[r["build_id"]], r["host"])] = job["id"]
+        held: set[tuple[str, str]] = set()
+        for job in jobs:
+            keys = keyed.get(job["id"])
+            if not keys:
+                continue
+            ck = self._job_keys(job).checkout
+            ident = ck.removeprefix("tree:")
+            builds: list[dict[str, Any]] = []
+            shards: list[dict[str, Any]] = []
+            rows = {(r["build_id"], r["host"]): r for r in job.get("build_hosts") or []}
+            for (b, host), r in rows.items():
+                if (r.get("via") == "key" and host in online and keys.get(b) not in keys_on[host]
+                        and job["id"] not in trees_on[host]):
+                    builds.append({"build_id": b, "host": host, "state": None})
+                    job["build_hosts"] = [x for x in job["build_hosts"] if (x["build_id"], x["host"]) != (b, host)]
+            for b, key in sorted(keys.items()):
+                for host in sorted(h for h, ks in keys_on.items() if key in ks):
+                    if (rows.get((b, host)) or {}).get("state") not in ("done", "running"):
+                        row = self._build_row(job, b, "done", host, now, "host", via="key", source=ident)
+                        if row is not None:
+                            builds.append(row)
+            have = {r["build_id"] for r in job.get("build_hosts") or [] if r["state"] == "done" and r.get("via") == "key"}
+            for sh in job["shards"]:
+                sid = sh["shard_id"]
+                if sh["state"] != "ready" or sh.get("instance_of") or sid not in keys:
+                    continue
+                if sid in have:
+                    host = next(r["host"] for r in job["build_hosts"] if r["build_id"] == sid and r["state"] == "done"
+                                and r.get("via") == "key")
+                    sh.update(state="done", exit_code=0, ended_at=now, tree="host")
+                    shards.append({"shard_id": sid, "state": "done", "exit_code": 0, "ended_at": now,
+                                   "blocked_why": None, "tree": "host"})
+                    self.events.event("build_shared", now, job=job["id"], who=job["who"], shard=sid, host=host,
+                                      key=keys[sid])
+                    continue
+                other = next((j for (c, k, _h), j in sorted(building.items()) if c == ck and k == keys[sid]
+                              and j != job["id"]), None)
+                if other is not None:
+                    held.add((job["id"], sid))
+                    why = "same-key-build"
+                    if sh.get("blocked_why") != why:
+                        sh["blocked_why"] = why
+                        shards.append({"shard_id": sid, "blocked_why": why})
+            if builds or shards:
+                self.store.update_job_state(job_id=job["id"], shards=shards, build_hosts=builds)
+        return held
+
     def _archive_fields(self, job: dict[str, Any], spec: dict[str, Any]) -> dict[str, Any]:
         """What a run of a job with builds carries for archive transfer: that the runner records the
         source identity of its tree (`source_identity`, `source_root`, `source_repositories`), and for a pack or fetch row
@@ -1465,7 +1555,9 @@ class Dispatcher:
         host that has them made from known sources and that other servers can fetch from (its
         worker online and publishing its address, `[machine] ssh`), and when their archive is
         packed there (0 packed, a running pack's remaining time, None not started: the plan takes
-        the pack's own estimate); a host whose pack failed is none. None when transfer is off."""
+        the pack's own estimate); a host whose pack failed is none. None when transfer is off.
+        A host that has them as another job's build of the same key (a row `via` `key`) is a
+        source too: the job's pack runs there in the checkout that holds them (`need_keys`)."""
         if not self.qcfg.archive_transfer:
             return None
         by_id = {j["id"]: j for j in jobs}
@@ -1744,6 +1836,7 @@ class Dispatcher:
     def tick(self, *, drain: bool = False) -> dict[str, Any]:
         """Run one scheduling & monitoring tick."""
         now = now_ts()
+        self._keys_of = {}  # each job's keys, once this tick (`_job_keys`)
         self._write_lease()
         history = self._current_history(now)
         accounts = Accounts.from_dict(self.store.get_queue_meta(self.queue_name, "accounts"))
@@ -1916,6 +2009,31 @@ class Dispatcher:
                         self._live_units.pop(key, None)
                         self._lost_since.pop(key, None)
                         self._preemptions.pop(key, None)
+                        continue
+
+                    if (rc == KEYS_GONE_EXIT and sh.get("tree") == "host"
+                            and not (cancel_all or sid in cancel_shards)):
+                        # The outputs other jobs' builds left on that worker (rows `via` `key`)
+                        # are gone: a miss, like a refused fetch. The rows go, the shard is placed
+                        # again and its builds are built there. Never a failure of the shard or the job.
+                        self.events.event("build_keys_lost", now, worker=wname, job=job["id"], shard=sid,
+                                          attempt=att_n, reason=(prep or {}).get("reason", "keys gone"))
+                        for r in [r for r in job.get("build_hosts") or [] if r["host"] == wname and r.get("via") == "key"]:
+                            row = self._build_row(job, r["build_id"], None, wname, now)
+                            if row is not None:
+                                build_updates.append(row)
+                        if spec.get("instance_of"):
+                            sh["state"], sh["ended_at"] = "cancelled", now
+                        else:
+                            sh["state"] = self._requeue_state(spec_by_id, rows_by_id, sid)
+                        sh["ready_at"] = now
+                        shard_updates.append({
+                            "shard_id": sid, "state": sh["state"], "ready_at": now, "attempt_pid": None,
+                            "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
+                            **({"ended_at": now} if sh["state"] == "cancelled" else {}),
+                        })
+                        self._live_units.pop(key, None)
+                        self._lost_since.pop(key, None)
                         continue
 
                     if (rc == TREE_UNUSABLE_EXIT and sh.get("tree") == "host"
@@ -2109,6 +2227,7 @@ class Dispatcher:
                             job_id=job["id"],
                             shard_id=sid,
                             who=job["who"],
+                            checkout_key=self._job_keys(job).checkout,
                             team=job.get("team", "default"),
                             prio=effective_prio(job),
                             writes=list(spec.get("writes") or []),
@@ -2151,6 +2270,7 @@ class Dispatcher:
                             job_id=job["id"],
                             shard_id=sid,
                             who=job["who"],
+                            checkout_key=self._job_keys(job).checkout,
                             team=job.get("team", "default"),
                             prio=effective_prio(job),
                             writes=list(spec.get("writes") or []),
@@ -2216,6 +2336,7 @@ class Dispatcher:
                             job_id=job["id"],
                             shard_id=sid,
                             who=job["who"],
+                            checkout_key=self._job_keys(job).checkout,
                             team=job.get("team", "default"),
                             prio=effective_prio(job),
                             writes=list(spec.get("writes") or []),
@@ -2511,15 +2632,15 @@ class Dispatcher:
             )
 
         active_jobs = self.store.list_jobs(queue_name=self.queue_name, active_only=True, limit=200)
+        same_key_held = self._shared_builds(active_jobs, online_workers, now)
         plan_jobs = active_jobs
-        if self._pending_remote_kills:
+        withheld = set(self._pending_remote_kills) | same_key_held
+        if withheld:
             plan_jobs = []
             for j in active_jobs:
-                if any((j["id"], s["shard_id"]) in self._pending_remote_kills for s in j["shards"]):
+                if any((j["id"], s["shard_id"]) in withheld for s in j["shards"]):
                     j_copy = dict(j)
-                    j_copy["shards"] = [
-                        s for s in j["shards"] if (j["id"], s["shard_id"]) not in self._pending_remote_kills
-                    ]
+                    j_copy["shards"] = [s for s in j["shards"] if (j["id"], s["shard_id"]) not in withheld]
                     plan_jobs.append(j_copy)
                 else:
                     plan_jobs.append(j)

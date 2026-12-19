@@ -406,7 +406,10 @@ class QueueWorker:
             # commit fetched first, and maps the checkout root into the run there.
             tree = {"checkout": True, "checkouts": str(self.checkouts_dir), "url": self.checkouts.url,
                     "limit": self.checkouts.limit, "source": src, "job": job_id,
-                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None}
+                    "sync": bool(spec.get("tree_sync")), "snapshot": spec.get("snapshot"), "path": None,
+                    # Shared with the other jobs of its source identity, and the build outputs it
+                    # relies on there (`checkouts`).
+                    "share": bool(spec.get("share_checkout")), "need_keys": list(spec.get("need_keys") or [])}
         if shared_io and spec.get("log_path") and spec.get("out_dir"):
             log_p = Path(str(spec["log_path"]))
             out_dir = Path(str(spec["out_dir"]))
@@ -452,6 +455,7 @@ class QueueWorker:
             # the runner).
             **{k: spec[k] for k in ("source_identity", "source_root", "source_repositories", "archive", "archive_from") if k in spec},
             **({"archive_dir": str(self.archive_dir)} if spec.get("archive") == "pack" else {}),
+            **({"build_key": spec["build_key"]} if spec.get("build_key") else {}),
             # A shard of a job with a commit in a checkout: the results it brings in and returns (`results`).
             **({"writes_back": spec["writes_back"]} if tree is not None and tree.get("checkout")
                and isinstance(spec.get("writes_back"), dict) else {}),
@@ -1034,6 +1038,9 @@ class QueueWorker:
             state["nfs"] = nfs
         state["trees"] = self.checkouts.snapshots()  # by job: the commit its checkout is at
         state["checkouts"] = self.checkouts.summary()
+        # The build keys whose outputs a job may use here (`checkouts.CheckoutPool.keys`): a build
+        # runs once per key per server.
+        state["build_keys"] = self.checkouts.keys()
         if probes == {}:  # the dispatcher defines no capabilities
             state["capabilities"] = {"probes": {}, "has": [], "absent": {}}
         elif probes:

@@ -42,12 +42,17 @@ def _spec(sid: str, *, kind: str = "task", cores: int = 1, expected_s: float = 3
             "key_exact": f"cmd:{sid.rstrip('0123456789')}", "key_family": f"fam:{sid.rstrip('0123456789')}"}
 
 
+def _source(specs: list[dict[str, Any]]) -> dict[str, Any]:
+    """The job's commit as submit records it: with its writers' writes, which come back as results."""
+    return {**COMMIT, "writes": {s["id"]: list(s["writes"]) for s in specs if s.get("kind") != "build" and s.get("writes")}}
+
+
 def _job(jid: str, specs: list[dict[str, Any]], states: dict[str, str] | None = None,
          running: bool = False) -> dict[str, Any]:
     states = states or {}
     return {"id": jid, "state": "running" if running else "queued", "prio": "medium", "who": "alice",
             "team": "default", "created_at": 900.0,
-            "manifest": {"workspace": WS, "source": COMMIT, "shards": specs},
+            "manifest": {"workspace": WS, "source": _source(specs), "shards": specs},
             "shards": [{"shard_id": s["id"], "state": states.get(s["id"], "ready"), "ready_at": 900.0}
                        for s in specs]}
 

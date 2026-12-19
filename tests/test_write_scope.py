@@ -1,25 +1,30 @@
-"""Write sets conflict only in the tree where both runs land: one job's on one host (Q2).
+"""Write sets conflict only in the tree where both runs land: one checkout on one host (Q2).
 
-Runs of different jobs, or of one job on different hosts, may write the same submitted paths
-without conflict. Runs of one job on one host still exclude each other.
+Runs in different checkouts, or on different hosts, may write the same submitted paths without
+conflict. Runs in one checkout on one host still exclude each other: those of one job, and those
+of the jobs of one source identity that share it (`checkout_key`).
 """
 
 from __future__ import annotations
 
 import unittest
 
-from dasteam.queue.scheduler import RunningShardView, WorkerView
-from test_shard_placement import _job, _plan, _running, _spec, _view
+from dasteam.queue.scheduler import RunningShardView, WorkerView, checkout_key
+from test_shard_placement import COMMIT, _job, _plan, _running, _spec, _view
 from cluster import COORDINATOR
 
 WS = "/ws"
 OUT = f"{WS}/out"
 
 
-def _instance_job(jid: str, builds: list[str], host: str, *, prio: str = "medium") -> dict:
+def _instance_job(jid: str, builds: list[str], host: str, *, prio: str = "medium", tree: str | None = None) -> dict:
+    """A job whose builds run as instances on `host`; `tree`: its source identity, by default
+    the one every job here has."""
     specs = [_spec(build, kind="build", writes=[OUT]) for build in builds]
     job = _job(jid, specs, states={build: "done" for build in builds})
     job["prio"] = prio
+    if tree is not None:
+        job["manifest"]["source"] = {**job["manifest"]["source"], "tree": tree}
     for build in builds:
         job["shards"].append({
             "shard_id": f"{build}@{host}", "instance_of": build, "state": "ready", "ready_at": 900.0,
@@ -27,10 +32,13 @@ def _instance_job(jid: str, builds: list[str], host: str, *, prio: str = "medium
     return job
 
 
-def _writer(worker: str, *, job_id: str = "writer", host_tree: bool = False) -> RunningShardView:
+def _writer(worker: str, *, job_id: str = "writer", host_tree: bool = False, tree: str = "2" * 40) -> RunningShardView:
+    """A writer of `OUT` on `worker`, of job `job_id` of source identity `tree` (by default
+    another than the jobs' here), in that job's checkout there (`checkout_key`)."""
     run = _running(worker, 1, ends_in_s=500.0)[0]
     run.job_id = job_id
     run.writes = [OUT]
+    run.checkout_key = checkout_key({"id": job_id, "manifest": {"source": {**COMMIT, "tree": tree}, "shards": []}})
     if host_tree:
         run.tree = "host"
     return run
@@ -70,13 +78,20 @@ class TestWriteScope(unittest.TestCase):
         self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [(f"B@{COORDINATOR}", COORDINATOR)])
         self.assertNotIn(key, res.blocked_reasons)
 
-    def test_distinct_jobs_on_one_worker_do_not_conflict(self) -> None:
-        jobs = [_instance_job("one", ["B"], "m2"), _instance_job("two", ["B"], "m2")]
+    def test_jobs_of_distinct_sources_on_one_worker_do_not_conflict(self) -> None:
+        jobs = [_instance_job("one", ["B"], "m2"), _instance_job("two", ["B"], "m2", tree="3" * 40)]
         res = _plan(jobs, _workers())
         self.assertEqual({(c.job_id, c.shard_id, c.worker) for c in res.starts}, {
             ("one", "B@m2", "m2"), ("two", "B@m2", "m2"),
         })
         self.assertEqual(res.blocked_reasons, {})
+
+    def test_jobs_of_one_source_on_one_worker_conflict(self) -> None:
+        # They share the checkout of their source there: its writes are the same files.
+        jobs = [_instance_job("one", ["B"], "m2"), _instance_job("two", ["B"], "m2")]
+        res = _plan(jobs, _workers())
+        self.assertEqual(len(res.starts), 1)
+        self.assertEqual(list(res.blocked_reasons.values()), ["writes"])
 
     def test_writers_of_different_jobs_on_one_host_do_not_conflict(self) -> None:
         job = _instance_job("local", ["B"], COORDINATOR)
@@ -86,7 +101,7 @@ class TestWriteScope(unittest.TestCase):
 
     def test_a_writer_of_the_same_job_on_its_host_conflicts(self) -> None:
         job = _instance_job("same", ["B"], COORDINATOR)
-        res = _plan([job], _workers([_writer(COORDINATOR, job_id="same")]))
+        res = _plan([job], _workers([_writer(COORDINATOR, job_id="same", tree=COMMIT["tree"])]))
         self.assertEqual(res.starts, [])
         self.assertEqual(res.blocked_reasons[("same", f"B@{COORDINATOR}")], "writes")
 
@@ -104,7 +119,7 @@ class TestWriteScope(unittest.TestCase):
         held["created_at"] = 0.0
         held["shards"][-1]["ready_at"] = 0.0
         remote = _instance_job("remote", ["B"], "m2")
-        res = _plan([held, remote], _workers([_writer(COORDINATOR, job_id="held")]))
+        res = _plan([held, remote], _workers([_writer(COORDINATOR, job_id="held", tree=COMMIT["tree"])]))
         self.assertEqual(res.aged_hold_for, ("held", f"B@{COORDINATOR}"))
         self.assertEqual([(c.job_id, c.worker) for c in res.starts], [("remote", "m2")])
         self.assertNotIn(("remote", "B@m2"), res.blocked_reasons)

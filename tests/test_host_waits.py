@@ -29,7 +29,15 @@ again when the dispatcher stopped planning a host of its own and the coordinator
 a worker like any other (`coordinator`, with checkouts): 197 scenarios change, 74 of them only by
 the name of the host (`__local__`) and the tree of its starts (`home`), and 123 (312 of 2,064
 start and wait entries) with a job without a commit, which only the dispatcher's host took and
-which now waits for no worker (`no-worker`)."""
+which now waits for no worker (`no-worker`). It was made again when the jobs of one source
+identity came to share a checkout on a host (`checkout_key`): 4 scenarios change (4 of 2,064
+start and wait entries), each a build whose writes meet those of another job's build of the same
+commit in the checkout they now share, which waits for that writer (`writes`, or
+`aged-hold-writes`) instead of for memory or the aged hold. It was made again when the plan came
+to start one build of a key per checkout and tick, in its own order (`same-key-build`): 6
+scenarios change (6 of 2,064 entries), each a build of the same command and outputs as another
+job's of the same commit that the plan starts in that tick, which now waits for that build
+instead of for memory or pacing; no start changes."""
 
 from __future__ import annotations
 

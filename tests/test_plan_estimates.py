@@ -589,7 +589,9 @@ class TestEveryKind(unittest.TestCase):
                           "cores": 1, "mem_gib": 0.1, "expected_s": 30, "profile": "lng"}])
         h.tick()
         self.assertEqual(w1.started, ["L"])
-        h.submit("j-h", [{"id": "E", "kind": "build", "cmd": [sys.executable, "-c", "pass"], "cores": 1,
+        # Another build than L (its own command): one of L's build key would wait for L instead
+        # (`same-key-build`, the jobs share their source).
+        h.submit("j-h", [{"id": "E", "kind": "build", "cmd": [sys.executable, "-c", "0"], "cores": 1,
                           "mem_gib": 0.1, "expected_s": 30, "pools": {"exclusive": 1}, "profile": "exc"}])
         summary = h.tick()
         self.assertTrue(summary["workers"]["w1"]["draining"])
