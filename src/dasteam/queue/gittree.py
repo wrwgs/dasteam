@@ -49,7 +49,9 @@ def git(*args: str, cwd: str | os.PathLike[str] | None = None, env: dict[str, st
         input: bytes | None = None) -> bytes:
     """Run git with `args` (stdin `input`, else none); its stdout, or `GitError` with its stderr."""
     try:
-        res = subprocess.run(["git", *args], cwd=cwd, env=env if env is not None else git_env(),
+        # The caller owns the repository's lifetime: no command may leave an automatic writer behind.
+        res = subprocess.run(["git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", *args],
+                             cwd=cwd, env=env if env is not None else git_env(),
                              input=input, stdin=subprocess.DEVNULL if input is None else None,
                              capture_output=True, check=False)
     except OSError as e:
