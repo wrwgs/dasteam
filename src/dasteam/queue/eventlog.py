@@ -7,9 +7,7 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   `scheduler.mem_model_summary`), running and waiting shards with wait reasons, and any aged hold
   with its shadow time; `delivered`: the work delivered over the trailing window (`window_s`,
   `rated_s` standard shard-seconds, `unrated_s` wall seconds of commands without standards, and
-  both by worker in `by_worker`; see `delivered.py`); `nfs`, per worker: NFS client activity
-  since the last sample by mount point (`platform.metrics.nfs_interval_summary`), absent without
-  NFS ops.
+  both by worker in `by_worker`; see `delivered.py`).
 - `window`: a delivered-work window closed (windows are aligned to multiples of `window_s` in
   epoch time): its `start`, `window_s`, `rated_s`, `unrated_s`, `by_worker`, and `running_mean`,
   the mean number of running shards over its ticks.
@@ -19,9 +17,7 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   shard as a recurring command without a `profile` (see `checks.profile_hint`).
 - `end`: a shard attempt ended with a receipt: state, exit code, wall and CPU seconds, mean
   cores, peak and time-averaged (`mean_gib`) memory, when the peak was reached (`peak_at_s`),
-  oom_killed flag, set against what was expected and reserved; `nfs_meta_ops_s` and
-  `nfs_meta_exec_ms`: the NFS metadata ops per second and their mean execute time on the run's
-  host over the run (all processes there, not only the run's), absent without such ops.
+  oom_killed flag, set against what was expected and reserved.
 - `build_closure`: once all of a job's build shards succeed, their first-start to last-end
   elapsed seconds, sum of shard wall seconds, count, and the host of their final attempts when
   they all ran on one host (`host`, null when they ran on several; `single_host` records which).
@@ -49,8 +45,7 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 The series log `<logs>/queue-<name>-series.jsonl` has one line per finished shard run whose
 receipt carries a series, to model how each command uses resources over its run: `t`, `job`,
 `shard`, `attempt`, `worker` (null in an event from before every shard ran on a worker), `who`, `key_exact`, `key_family`,
-`kind`, declared `cores`, `wall_s`, `exit`, `peak_gib`, `mean_gib`, `peak_at_s`, `started_at`, the `end` event's
-`nfs_meta_ops_s` and `nfs_meta_exec_ms` when present, and `series`:
+`kind`, declared `cores`, `wall_s`, `exit`, `peak_gib`, `mean_gib`, `peak_at_s`, `started_at`, and `series`:
 `interval_s` and, one value per slot of that many seconds from the start, `mem_gib` (largest
 private memory sampled in the slot) and `cpu_cores` (cores used on average in the slot; the
 last slot may be partial). The runner starts with 1 s slots and doubles the interval whenever

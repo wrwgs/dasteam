@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from dasteam.queue.mirror import MirrorError, rewrite_run_spec
+from dasteam.queue.rewrite import RewriteError, rewrite_run_spec
 
 TREE = "/checkouts/.checkouts/co-1"
 
@@ -29,7 +29,7 @@ def _residue(spec: dict, workspace: str) -> list[str]:
 def _mapped_or_refused(test: unittest.TestCase, spec: dict, workspace: str, *forms: str) -> None:
     try:
         out = rewrite_run_spec(spec, workspace, TREE)
-    except (MirrorError, ValueError):
+    except (RewriteError, ValueError):
         return  # refused: the instance fails and its tasks use the home build
     for form in forms or (workspace,):
         test.assertEqual(_residue(out, form), [], f"unmapped path into the workspace {form}")
@@ -60,7 +60,7 @@ class TestRewriteLeavesNoHomePath(unittest.TestCase):
         # `<tree>/../other`, a sibling of the tree in the job's directory.
         try:
             out = rewrite_run_spec({"cwd": "/w/ws", "cmd": ["ls", "/w/ws/../other"]}, "/w/ws", TREE)
-        except (MirrorError, ValueError):
+        except (RewriteError, ValueError):
             return
         self.assertEqual(os.path.normpath(out["cmd"][1]), "/w/other")
 

@@ -8,7 +8,6 @@ How dasteam runs across containers and hosts: where the state lives, how a secon
 - [Shared installs](#shared-installs)
 - [Remote workers](#remote-workers)
 - [Git server and checkouts](#git-server-and-checkouts)
-- [Local mirrors of network directories](#local-mirrors-of-network-directories)
 - [Lake cache pruning](#lake-cache-pruning)
 - [Platform metrics](#platform-metrics)
 
@@ -18,7 +17,7 @@ How dasteam runs across containers and hosts: where the state lives, how a secon
 |---|---|
 | Native macOS or Linux (default) | SQLite WAL at `~/.local/share/dasteam/state.db`; nothing else |
 | Several containers on one Linux VM volume | `DASTEAM_HOME=/path/on/vm/volume/dasteam` in each: they share SQLite WAL directly under one kernel |
-| Mac host and Linux containers | `dasteam daemon --host 127.0.0.1 --port 7742` on the side owning `state.db`; `DASTEAM_URL=http://127.0.0.1:7742` (and `path_maps` for artifacts) on the other |
+| Mac host and Linux containers | `dasteam daemon --host 127.0.0.1 --port 7742` on the side owning `state.db`; `DASTEAM_URL=http://127.0.0.1:7742` on the other |
 | Several hosts | the coordinator owns `state.db` and runs `dasteam daemon` and the dispatcher; every host, the coordinator included, runs `queue worker` against its URL |
 
 SQLite WAL must not cross kernels: on Linux the store refuses to open `state.db` on virtiofs, NFS, SMB/CIFS, sshfs or 9p and points to `DASTEAM_URL` instead ([store.md](store.md)).
@@ -42,7 +41,7 @@ SQLite WAL must not cross kernels: on Linux the store refuses to open `state.db`
 
 ## Remote workers
 
-Every host that runs shards, the coordinator included, joins a queue as a worker (a second host may share the workspace, for example over NFSv4, mounted at the same absolute path, with `$DASTEAM_HOME` kept local to the coordinator):
+Every host that runs shards, the coordinator included, joins a queue as a worker (no directory is shared between hosts; `$DASTEAM_HOME` is the coordinator's own):
 
 ```bash
 queue worker --name m2 --url http://<dispatcher>:7742 --token <token>
@@ -54,7 +53,7 @@ The dispatcher stays the single scheduler and the only writer of the store; it p
 - A worker runs every shard in a checkout of its job's commit ([Git server and checkouts](#git-server-and-checkouts)): it starts only with `--checkouts DIR` and a machine config that names the git server (`[machine] remote`), and takes no shard of a job without a commit.
 - `dasteam_ctrl` also owns one worker sibling of the dispatcher for exactly the queues that say so in `[queues.<q>.worker]`. With no table there is no worker component. Explicit `dasteam_ctrl up worker` without a table explains the missing config instead of returning to local execution. `status worker`, `down worker` and `restart worker` use the worker's existing lock `<home>/worker-<q>-<name>.lock` and PID, with `logs/worker-<q>-<host>.log`. `up` on an existing holder changes nothing; `restart` performs the normal SIGTERM, wait, and start sequence rather than spawning a worker per job.
 
-The worker reads the real `[queues.<q>.worker]` table at construction, whether started by hand, a service script or the controller. Its **only** keys are `checkouts` (the checkout directory), `name` (default hostname), `mirror_root`, `cache_dirs` (a list of paths), `cache_cap` (each Lake cache's size in GiB), and `checkout_limit` (ready checkouts kept). `--checkouts`, `--name`, `--mirror-root`, `--cache-dir`, `--cache-cap` and `--checkout-limit` override just their corresponding values. Other keys, including an `enabled` key, are rejected. Queue admission, CPU/memory limits and start pacing stay in `[queues.<q>]`; `{exclusive}` remains `[machine].exclusive` and host cgroups remain `[local].host_cgroups`. `queue worker` joins no dispatcher for a queue lacking its config: local-name lookup applies the namespace as it does to the worker, and QCFG overrides use the same live table. `[machine] remote` remains the git server the checkouts fetch from, not a second trigger for starting a worker implicitly. `dasteam_ctrl` passes only the resolved home/endpoint and `--queue`, never another copy of the worker's flags.
+The worker reads the real `[queues.<q>.worker]` table at construction, whether started by hand, a service script or the controller. Its **only** keys are `checkouts` (the checkout directory), `name` (default hostname), `cache_dirs` (a list of paths), `cache_cap` (each Lake cache's size in GiB), and `checkout_limit` (ready checkouts kept). `--checkouts`, `--name`, `--cache-dir`, `--cache-cap` and `--checkout-limit` override just their corresponding values. Other keys, including an `enabled` key, are rejected. Queue admission, CPU/memory limits and start pacing stay in `[queues.<q>]`; `{exclusive}` remains `[machine].exclusive` and host cgroups remain `[local].host_cgroups`. `queue worker` joins no dispatcher for a queue lacking its config: local-name lookup applies the namespace as it does to the worker, and QCFG overrides use the same live table. `[machine] remote` remains the git server the checkouts fetch from, not a second trigger for starting a worker implicitly. `dasteam_ctrl` passes only the resolved home/endpoint and `--queue`, never another copy of the worker's flags.
 
 ## Lifecycle
 - The shards of a job are placed one by one, each on the host where it would finish first by the work queued ahead of it there and the time until the build outputs it needs are there ([queue.md](queue.md#placement)), so one job runs on several hosts at once. A build runs again on each host where a shard that needs its outputs is placed, once per host ([queue.md](queue.md#build-outputs-per-host)): outputs reach a second host only by being built there.
@@ -83,24 +82,6 @@ A job is a commit when the submitter's machine names the git server (`[machine] 
 - **Pool size.** As many checkouts of a project are leased as jobs of it run on the host at once. When a job ends its checkout goes back to ready; ready ones over `--checkout-limit` (else the queue's `checkout_limit`, default 4) go, least recently used first, and so does one whose preparation never finished.
 - **Failures.** A checkout that cannot be fetched or prepared exits 69: the job runs no more shards on that worker, its outputs there are dropped and its shards are placed again on the other hosts ([queue.md](queue.md#build-outputs-per-host)).
 - **What a checkout loses**: git keeps the executable bit and symbolic links, not other modes, owners, empty directories or extended attributes.
-
-## Local mirrors of network directories
-
-A worker reading the workspace over NFS pays a round trip for every file open; a tool that opens thousands of build outputs through a search path pays it per process. Put `dasteam mirror` in front of such a tool in the project's script:
-
-```bash
-dasteam mirror --env SEARCH_PATH [--env OTHER_PATH] -- <tool> <args...>
-```
-
-Each entry of the named path lists that is a directory on a network filesystem (NFS, SMB/CIFS, AFS, Ceph; detected with `statfs`) is replaced by a read-only mirror under `$DASTEAM_MIRROR_ROOT`, then the tool is exec'd (its exit status and signals are its own). Without `DASTEAM_MIRROR_ROOT` nothing changes, so the same script runs on hosts with a local workspace. If mirroring fails, the tool runs with the original value and one line on stderr says why.
-
-- **Once per job and host.** In a queue job the first shard validates the mirror against its source (`QUEUE_ID` names the job) and the job's other shards reuse that record from local disk; outside the queue every call validates.
-- **Validation** opens every source directory and file (close-to-open revalidation) and reads only files whose identity (device, inode, size, mtime) is new. Each content is stored once and each snapshot is a tree of hard links, published atomically and never changed.
-- **Collection.** Mirrors unused for 24 hours are removed by the command itself, at most once an hour; `dasteam mirror --gc [--max-idle-hours H]` collects now. Stores of earlier boots are removed whole.
-
-`dasteam tree sync <workspace> <dest>` makes a writable copy of a workspace from the mirror store by hand (source files read-only hard links into it, directories writable); a worker runs no shard in such a copy.
-
-To deploy, set `DASTEAM_MIRROR_ROOT` in the environment of `queue worker` to a directory on that host's local disk (not the network mount). The skill page [mirror.md](../skills/queue/references/mirror.md) shows its use in shard scripts; `src/dasteam/queue/mirror.py` states how each property is met.
 
 ## Lake cache pruning
 
@@ -134,4 +115,3 @@ The read-only planner is a census (`msg scratch plan --cache DIR`): it does not 
 | `ru_maxrss` | KiB | bytes |
 | Boot id | `/proc/sys/kernel/random/boot_id` | `kern.bootsessionuuid` |
 
-On Linux the dispatcher and workers also log NFS per-op latency from `/proc/self/mountstats` each tick (`dasteam top` shows each worker's mean metadata time); admission does not use it.

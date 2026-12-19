@@ -87,7 +87,7 @@ class TestArchiveTransfer(TempDirCase):
         mac2 = dataclasses.replace(mac2, machine=dataclasses.replace(mac2.machine, ssh="mac2.test"))
         self.worker = self.c.add_worker(
             "mac2", cfg=mac2, qcfg=QueueConfig(mem_reserve_gib=1.0, mem_kill_gib=0.5),
-            work_home=self.tmp / "home2", checkouts_dir=self.tmp / "checkouts", mirror_root=str(self.tmp / "mirror"))
+            work_home=self.tmp / "home2", checkouts_dir=self.tmp / "checkouts")
         self.c.load = {self.c.coordinator: _metrics(), "mac2": _metrics()}
 
     @property

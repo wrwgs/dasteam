@@ -30,11 +30,11 @@ from typing import Any
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
-from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sample, process_table
+from ..platform.metrics import HostSampler, boot_id, mapped_file_sample, process_table
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import archive, attempt_files, cache_prune, checkouts, mirror, source
+from . import archive, attempt_files, cache_prune, checkouts, source
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
 from .services import MachineServices
@@ -44,6 +44,8 @@ from .scheduler import (MEMORY_KILL_EXIT, host_capacity, memory_short, reclaim_a
 WORKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 WORKER_STALE_S = 30.0
 MAX_LOG_TAIL_BYTES = 16384
+# How often the worker runs git's garbage collection of its checkout mirrors (`_collect_host_volume`).
+GC_EVERY_S = 3600.0
 
 
 def _mapped_by_tree(units: dict[str, dict[str, Any]]) -> dict[str, float | None]:
@@ -123,7 +125,6 @@ class QueueWorker:
         work_home: Path | None = None,
         stop_shards_on_exit: bool = False,
         checkouts_dir: str | Path | None = None,
-        mirror_root: str | None = None,
         cache_dirs: list[str] | None = None,
         cache_cap_gib: float | None = None,
         host_cgroups: bool = False,
@@ -144,8 +145,6 @@ class QueueWorker:
             name = worker_cfg.name
         if checkouts_dir is None:
             checkouts_dir = worker_cfg.checkouts
-        if mirror_root is None:
-            mirror_root = worker_cfg.mirror_root
         if cache_dirs is None:
             cache_dirs = worker_cfg.cache_dirs
         if cache_cap_gib is None:
@@ -186,8 +185,6 @@ class QueueWorker:
         # dispatcher lists as in use (`archives_in_use` of its command).
         self.archive_dir = self.checkouts_dir / ARCHIVES
         self._archives_evicted_at = 0.0
-        # The mirror store of `dasteam mirror` on this host, which the worker collects.
-        self.mirror_root = (mirror_root if mirror_root is not None else os.environ.get(mirror.ROOT_ENV, "")) or None
         # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
         cache_cap_gib = cache_prune.DEFAULT_CAP_GIB if cache_cap_gib is None else cache_cap_gib
@@ -202,7 +199,6 @@ class QueueWorker:
         self._trash_thread: threading.Thread | None = None
 
         self.sampler = HostSampler()
-        self.nfs_sampler = NfsSampler()
         self._lock_fh: Any = None
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         # token -> runtime metadata
@@ -685,7 +681,6 @@ class QueueWorker:
         sample_t = time.monotonic()
         self._queue_cpu.sample(sample_t)
         protected_busy = self._protected_busy_cores(sample_t)
-        nfs = self.nfs_sampler.sample()
         throttled_cores = self._cpu_throttled_cores(now)
         refault_mib_s, scan_mib_s = self._reclaim_rates(now)
 
@@ -1047,8 +1042,6 @@ class QueueWorker:
             # Advertise only once the event stream is connected: an earlier command push would be
             # missed until the next poll. A worker-local Unix socket is not a dispatcher endpoint.
             state["events_url"] = self.config.url
-        if nfs is not None:
-            state["nfs"] = nfs
         state["trees"] = self.checkouts.snapshots()  # by job: the commit its checkout is at
         state["checkouts"] = self.checkouts.summary()
         # The build keys whose outputs a job may use here (`checkouts.CheckoutPool.keys`): a build
@@ -1114,26 +1107,19 @@ class QueueWorker:
         return rec if isinstance(rec, dict) else {}
 
     def _collect_host_volume(self, now: float) -> None:
-        """Every `mirror.GC_EVERY_S`, collect the mirror store and run git's garbage collection of
-        the checkout pool's mirrors (`CheckoutPool.gc`), in the background (the heartbeat does not
-        wait for it)."""
-        if now - self._gc_at < mirror.GC_EVERY_S:
+        """Every `GC_EVERY_S`, run git's garbage collection of the checkout pool's mirrors
+        (`CheckoutPool.gc`), in the background (the heartbeat does not wait for it)."""
+        if now - self._gc_at < GC_EVERY_S:
             return
         if self._gc_thread is not None and self._gc_thread.is_alive():
             return
         self._gc_at = now
-        root = self.mirror_root
         pool = self.checkouts
 
         def _log(line: str) -> None:
             print(f"queue worker {self.name}: {line}", file=sys.stderr, flush=True)
 
         def _collect() -> None:
-            try:
-                if root:
-                    mirror.MirrorStore(root).collect(wait=False)
-            except Exception as e:
-                _log(f"collection failed: {e}")
             try:
                 pool.gc(_log)
             except Exception as e:

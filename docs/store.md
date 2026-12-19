@@ -103,7 +103,7 @@ exit 0
 
 ## Artifacts
 
-A message body larger than `inline_body_limit` (4 KB) is stored as a file under `<artifacts_dir>/<topic>/<YYYY-MM-DD>/` (UTC date) and replaced by a preview, the path and its SHA-256; `--attach FILE` stores attachments the same way. `artifacts_dir` defaults to `$DASTEAM_HOME/artifacts`. `path_maps = [{ from = "...", to = "..." }]` lets the other side of a bridge resolve the paths natively.
+A message body larger than `inline_body_limit` (4 KB) is stored as a file under `<artifacts_dir>/<topic>/<YYYY-MM-DD>/` (UTC date) and replaced by a preview, the path and its SHA-256; `--attach FILE` stores attachments the same way. `artifacts_dir` defaults to `$DASTEAM_HOME/artifacts`. The paths are the side's that keeps them; no path is translated between machines.
 
 ## Queries
 
@@ -117,7 +117,7 @@ Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task li
 |---|---|---|
 | `home` | | The home, in the user config only |
 | `url`, `daemon_token` | | Bridge endpoint and token |
-| `artifacts_dir`, `path_maps` | `$DASTEAM_HOME/artifacts`, `[]` | Artifact files and path translation |
+| `artifacts_dir` | `$DASTEAM_HOME/artifacts` | Artifact files |
 | `timezone` | | Time zone for times in mail and alerts (also `DASTEAM_TZ`) |
 | `cache_warm_s` | 240 | Idle seconds after which a session's prompt cache counts as cold |
 | `inline_body_limit`, `wait_inline_budget` | 4096, 2048 | Bytes of a body stored inline; of a wake printed inline |
@@ -131,4 +131,4 @@ Compact, token-budgeted queries: `msg search` (FTS5), `msg thread`, `msg task li
 | `[local]` | | `servers`, `cap_gib`, `idle_minutes`; `host_cgroups` (the home's own file only) |
 | `[monitor]`, `[web]`, `[queue]`, `[queues.<name>]`, `[capabilities]` | | [monitor.md](monitor.md#settings), [dashboard.md](dashboard.md#settings-web), [queue.md](queue.md#queue-settings) |
 
-Environment: `DASTEAM_HOME`, `DASTEAM_URL`, `DASTEAM_TOKEN`, `DASTEAM_ARTIFACTS_DIR`, `DASTEAM_TZ`, `DASTEAM_ALLOW_UNSAFE_FS`, `DASTEAM_PREFIX` (install), `DASTEAM_AS` and `DASTEAM_TOPIC` (identity), `DASTEAM_WAIT_SLICE`, `DASTEAM_STOP_HOOK=off`, `DASTEAM_SUBAGENT_HOOK=off`, `DASTEAM_CGROUP=off`, `DASTEAM_MIRROR_ROOT`.
+Environment: `DASTEAM_HOME`, `DASTEAM_URL`, `DASTEAM_TOKEN`, `DASTEAM_ARTIFACTS_DIR`, `DASTEAM_TZ`, `DASTEAM_ALLOW_UNSAFE_FS`, `DASTEAM_PREFIX` (install), `DASTEAM_AS` and `DASTEAM_TOPIC` (identity), `DASTEAM_WAIT_SLICE`, `DASTEAM_STOP_HOOK=off`, `DASTEAM_SUBAGENT_HOOK=off`, `DASTEAM_CGROUP=off`.

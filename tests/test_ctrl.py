@@ -137,15 +137,15 @@ class TestCtrl(unittest.TestCase):
         (self.home / "config.toml").write_text(
             "[queues.q.worker]\n"
             f'checkouts = "{checkout}"\nname = "native"\n'
-            f'mirror_root = "{self.home}/mirror"\ncache_dirs = ["{self.home}/cache"]\n'
+            f'cache_dirs = ["{self.home}/cache"]\n'
             "cache_cap = 1.5\ncheckout_limit = 2\n"
             "[queues.q]\nmem_kill_gib = 0.125\n[machine]\nexclusive = true\n"
             f'remote = "{self.home}/bare"\n', encoding="utf-8")
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         wcfg = self.cfg.queue_config("q").worker
         self.assertTrue(wcfg.present)
-        self.assertEqual([wcfg.checkouts, wcfg.name, wcfg.mirror_root, wcfg.cache_cap, wcfg.checkout_limit],
-                         [str(checkout), "native", str(self.home / "mirror"), 1.5, 2])
+        self.assertEqual([wcfg.checkouts, wcfg.name, wcfg.cache_cap, wcfg.checkout_limit],
+                         [str(checkout), "native", 1.5, 2])
         c = ctrl.Ctrl(self.cfg, "q")
         self.assertEqual(c.lock_path("worker"), self.home / "worker-q-native.lock")
         self.assertEqual(c.command("worker")[-3:], ["--queue", "q", "worker"])
@@ -174,7 +174,7 @@ class TestCtrl(unittest.TestCase):
         (self.home / "config.toml").write_text(
             "[queues.q.worker]\n"
             f'checkouts = "{checkout}"\nname = "configured"\n'
-            f'mirror_root = "{self.home}/mirror"\ncache_dirs = ["{self.home}/cache"]\n'
+            f'cache_dirs = ["{self.home}/cache"]\n'
             "cache_cap = 1.5\ncheckout_limit = 2\n[machine]\nexclusive = true\n"
             f'remote = "{self.home}/bare"\n', encoding="utf-8")
         cfg = load_config(home=self.home, allow_unsafe_fs=True)
@@ -183,17 +183,15 @@ class TestCtrl(unittest.TestCase):
             worker = QueueWorker(store, cfg, qcfg_override=cfg.queue_config("q"), work_home=self.home)
             self.assertEqual(worker.name, "configured")
             self.assertEqual(worker.checkouts.url, str(self.home / "bare"))
-            self.assertEqual(worker.mirror_root, str(self.home / "mirror"))
             self.assertEqual(worker.checkouts.limit, 2)
             self.assertIsNotNone(worker.cache_pruner)
             self.assertTrue(worker.config.machine.exclusive)
             flag = QueueWorker(store, cfg, name="flagged", checkouts_dir=flag_checkout,
-                               mirror_root=str(self.home / "flag-mirror"), cache_dirs=[],
+                               cache_dirs=[],
                                qcfg_override=cfg.queue_config("q"), work_home=self.home)
             self.assertEqual(flag.name, "flagged")
             self.assertEqual(flag.checkouts.limit, 2)
             self.assertEqual(str(flag.checkouts.root), str(flag_checkout))
-            self.assertEqual(flag.mirror_root, str(self.home / "flag-mirror"))
             self.assertIsNone(flag.cache_pruner)
             self.assertTrue(flag.config.machine.exclusive)
         finally:
@@ -206,13 +204,12 @@ class TestCtrl(unittest.TestCase):
         (self.home / "config.toml").write_text(
             "[queues.q.worker]\n"
             f'checkouts = "~/checkouts"\nname = "configured"\n'
-            "mirror_root = \"~/mirror\"\ncache_dirs = [\"~/cache\"]\n"
+            "cache_dirs = [\"~/cache\"]\n"
             "cache_cap = 1.5\ncheckout_limit = 2\n"
             f'[machine]\nremote = "{self.home}/bare"\n', encoding="utf-8")
         cfg = load_config(home=self.home, allow_unsafe_fs=True)
         settings = cfg.queue_config("q").worker
         self.assertEqual(settings.checkouts, os.path.expanduser("~/checkouts"))
-        self.assertEqual(settings.mirror_root, os.path.expanduser("~/mirror"))
         self.assertEqual(settings.cache_dirs, [os.path.expanduser("~/cache")])
         store = LocalStore(cfg)
         workers = []
@@ -240,7 +237,6 @@ class TestCtrl(unittest.TestCase):
             self.assertIsNotNone(worker.cache_pruner)
             self.assertEqual(worker.cache_pruner.cap_bytes, int(cap * (1024 ** 3)))
             self.assertEqual(worker.checkouts_dir, Path(expected_checkouts))
-            self.assertEqual(worker.mirror_root, os.path.expanduser("~/mirror"))
             self.assertEqual(worker.cache_dirs, [os.path.expanduser("~/cache")])
 
     def test_worker_table_options_are_strict_and_do_not_start_a_worker(self) -> None:

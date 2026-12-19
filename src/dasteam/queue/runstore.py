@@ -45,7 +45,6 @@ from pathlib import Path
 from typing import Any
 
 from ..config import UNSAFE_SQLITE_FSTYPES, detect_fs_type
-from ..platform.fstype import is_network_fs
 from .runrecord import Neighbour, RunRecord
 
 MAGIC = b"DTRUNS\x00\x01"
@@ -88,11 +87,8 @@ def key_hash(key_exact: str) -> int:
 def unsafe_fs(path: Path) -> str | None:
     """The filesystem type of `path`'s directory when it is a network or shared one (NFS,
     SMB/CIFS, virtiofs, 9p, ...), on which a shared mmap file is not coherent; else None.
-    Detected by `statfs(2)` (`platform.fstype`) and the mount table (`config.detect_fs_type`)."""
-    d = path.parent
-    if is_network_fs(d):
-        return "network"
-    t = detect_fs_type(d)
+    Detected by the mount table (`config.detect_fs_type`), as for the store's SQLite file."""
+    t = detect_fs_type(path.parent)
     return t if t and t.lower() in UNSAFE_SQLITE_FSTYPES else None
 
 

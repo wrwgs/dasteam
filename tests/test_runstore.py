@@ -162,8 +162,8 @@ class TestRunStore(unittest.TestCase):
         RunStoreWriter(self.path).close()
 
     def test_a_network_filesystem_is_refused(self) -> None:
-        with mock.patch.object(runstore, "is_network_fs", return_value=True):
-            with self.assertRaisesRegex(RunStoreError, "network filesystem"):
+        with mock.patch.object(runstore, "detect_fs_type", return_value="nfs4"):
+            with self.assertRaisesRegex(RunStoreError, "nfs4 filesystem"):
                 RunStoreWriter(self.path)
         with mock.patch.object(runstore, "detect_fs_type", return_value="virtiofs"):
             with self.assertRaisesRegex(RunStoreError, "virtiofs filesystem"):

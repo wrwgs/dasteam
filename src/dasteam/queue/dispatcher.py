@@ -135,12 +135,6 @@ MIN_REST_S = 0.5
 BUSY_STALE_S = 60.0
 
 
-def _nfs_fields(rec: dict[str, Any]) -> dict[str, Any]:
-    """A receipt's NFS metadata figures for the run's host (`runner.run_attempt`), for its `end`
-    event and series line; empty when the host had no NFS metadata ops during the run."""
-    return {k: rec[k] for k in ("nfs_meta_ops_s", "nfs_meta_exec_ms") if rec.get(k) is not None}
-
-
 # Each worker's host CPU in the tick event (its `workers` entry): the tick event's names, from the
 # worker state's keys.
 WORKER_CPU_FIELDS = (
@@ -729,7 +723,7 @@ class Dispatcher:
             kind=spec.get("kind"), cores=spec["cores"],
             wall_s=round(wall_s, 3), exit=rc, state=state, peak_gib=round(peak_gib, 4), mean_gib=rec.get("mean_gib"),
             peak_at_s=rec.get("peak_at_s"),
-            started_at=sh.get("started_at"), series=series, tokens=self._tokens(spec), **_nfs_fields(rec),
+            started_at=sh.get("started_at"), series=series, tokens=self._tokens(spec),
             **fields,
         )
         self._store_run(line)
@@ -2161,7 +2155,6 @@ class Dispatcher:
                         bound_gib=round(bound_gib, 2), cap_gib=round(cap_gib, 2), oom_killed=oom_killed,
                         queue_oom=is_queue_oom,
                         backend=str((wstate or {}).get("containment") or "remote"), times=times,
-                        **_nfs_fields(rec),
                         **self._build_completion_fields(
                             spec, rec, success=final_sh_state == "done" and rc == 0 and not oom_killed),
                         **self._workload_fields(spec),
@@ -2876,8 +2869,6 @@ class Dispatcher:
                 "capabilities": (None if self._probes and (wstate.get("capabilities") or {}).get("probes") != self._probes
                                  else sorted(worker_caps[wname])),
             }
-            if wstate.get("nfs"):
-                workers_summary[wname]["nfs"] = wstate["nfs"]
             # Its host's CPU as the worker measured it (`WORKER_CPU_FIELDS`); absent what a worker of
             # an earlier version does not report.
             for key, wkey in WORKER_CPU_FIELDS:

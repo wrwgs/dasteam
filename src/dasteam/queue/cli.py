@@ -1090,8 +1090,6 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--checkouts", dest="checkouts_dir", metavar="DIR",
                      help="where the checkouts live: every shard runs in a checkout of its job's commit, fetched from "
                           "the git server of this machine's [machine] remote")
-    pwk.add_argument("--mirror-root", dest="mirror_root", metavar="DIR",
-                     help="the mirror store of `dasteam mirror`, which the worker collects (default: $DASTEAM_MIRROR_ROOT)")
     pwk.add_argument("--cache-dir", dest="cache_dirs", action="append", metavar="DIR",
                      help="a Lake cache of this host, pruned every 10 minutes under --cache-cap (repeatable)")
     pwk.add_argument("--cache-cap", dest="cache_cap", type=float, default=None, metavar="GIB",
@@ -1567,7 +1565,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 qcfg_override=wcfg,
                 stop_shards_on_exit=bool(args.stop_shards),
                 checkouts_dir=args.checkouts_dir,
-                mirror_root=args.mirror_root,
                 cache_dirs=args.cache_dirs,
                 cache_cap_gib=args.cache_cap,
                 host_cgroups=bool(args.host_cgroups),
