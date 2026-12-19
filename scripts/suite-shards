@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""Generate measured dasteam unittest shards, or run and measure test modules."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+from collections import Counter
+import json
+from pathlib import Path
+import sys
+import time
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TIMINGS = ROOT / "tests" / "suite-durations.json"
+TARGET_SECONDS = 60
+UNKNOWN_MODULE_SECONDS = TARGET_SECONDS
+
+
+def module_names(root: Path = ROOT) -> list[str]:
+    """Discover precisely the modules selected by unittest's test_*.py pattern."""
+    return sorted(path.stem for path in (root / "tests").glob("test_*.py"))
+
+
+def requirements(path: Path) -> set[str]:
+    """Derive host capabilities from tests which skip without Node or torch."""
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import) and any(
+                alias.name.partition(".")[0] == "torch" for alias in node.names):
+            found.add("torch")
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").partition(".")[0] == "torch":
+            found.add("torch")
+        elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
+            capability = node.args[0].value
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "which" and capability == "node":
+                found.add("node")
+            if (isinstance(node.func, ast.Attribute) and node.func.attr == "find_spec"
+                    and capability == "torch"):
+                found.add("torch")
+    return found
+
+
+def load_durations(path: Path = TIMINGS) -> dict[str, float]:
+    if not path.is_file():
+        return {}
+    document = json.loads(path.read_text(encoding="utf-8"))
+    if document.get("version") != 1 or not isinstance(document.get("modules"), dict):
+        raise ValueError(f"{path}: expected version 1 with a modules object")
+    durations = {}
+    for name, record in document["modules"].items():
+        seconds = record["seconds"]
+        if not isinstance(seconds, (int, float)) or not 0 <= seconds < float("inf"):
+            raise ValueError(f"{path}: invalid duration for {name}: {seconds!r}")
+        durations[name] = float(seconds)
+    return durations
+
+
+def pack(durations: dict[str, float], names: list[str]) -> list[tuple[list[str], float]]:
+    """First-fit decreasing packing, targeting 60-second groups."""
+    groups: list[list[str]] = []
+    totals: list[float] = []
+    ordered = sorted(names, key=lambda name: (-durations.get(name, UNKNOWN_MODULE_SECONDS), name))
+    for name in ordered:
+        seconds = durations.get(name, UNKNOWN_MODULE_SECONDS)
+        for index, total in enumerate(totals):
+            if total + seconds <= TARGET_SECONDS:
+                groups[index].append(name)
+                totals[index] += seconds
+                break
+        else:
+            groups.append([name])
+            totals.append(seconds)
+    return list(zip(groups, totals))
+
+
+def generate(root: Path = ROOT) -> dict[str, object]:
+    names = module_names(root)
+    capabilities = {name: requirements(root / "tests" / f"{name}.py") for name in names}
+    groups = pack(load_durations(root / "tests" / "suite-durations.json"), names)
+    shards = []
+    for index, (group, seconds) in enumerate(groups):
+        shards.append({
+            "id": f"suite-{index:02d}",
+            "profile": "test/dasteam-suite-shard",
+            "kind": "task",
+            "after": [],
+            "cmd": [
+                "python3",
+                "-W", "error::ResourceWarning",
+                "-W", "error::RuntimeWarning",
+                "scripts/suite-shards", "--run", *group,
+            ],
+            "outputs": [],
+            "cores": 1,
+            "expected_s": max(1, round(seconds)),
+            "timeout_s": 300,
+            "idempotent": True,
+            "env": {"PYTHONPATH": "src"},
+            "requires": sorted(set().union(*(capabilities[name] for name in group))),
+        })
+    return {"shards": shards}
+
+
+class TimingResult(unittest.TextTestResult):
+    """A normal verbose-capable unittest result which also times each module."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.durations: Counter[str] = Counter()
+        self.counts: Counter[str] = Counter()
+        self._started = 0.0
+
+    def startTest(self, test: unittest.TestCase) -> None:
+        super().startTest(test)
+        self._started = time.perf_counter()
+
+    def stopTest(self, test: unittest.TestCase) -> None:
+        elapsed = time.perf_counter() - self._started
+        name = test.id().split(".", 1)[0]
+        self.durations[name] += elapsed
+        self.counts[name] += 1
+        super().stopTest(test)
+
+
+def run_modules(names: list[str], timings: Path | None = None) -> int:
+    """Run selected modules as one unittest run, preserving its standard report."""
+    tests_dir = ROOT / "tests"
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite()
+    for name in names:
+        if name not in module_names():
+            raise ValueError(f"not a discovered test module: {name}")
+        suite.addTests(loader.discover(str(tests_dir), pattern=f"{name}.py", top_level_dir=str(tests_dir)))
+    runner = unittest.TextTestRunner(resultclass=TimingResult)
+    result = runner.run(suite)
+    if timings is not None:
+        document = {
+            "version": 1,
+            "modules": {
+                name: {
+                    "seconds": round(result.durations[name], 6),
+                    "tests": result.counts[name],
+                }
+                for name in names
+            },
+        }
+        timings.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return 0 if result.wasSuccessful() else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--measure", action="store_true", help="run every module and write measured durations")
+    action.add_argument("--run", nargs="+", metavar="MODULE", help="run only these discovered modules")
+    parser.add_argument("--output", type=Path, help="measurement JSON destination")
+    args = parser.parse_args()
+    if args.measure:
+        if args.output is None:
+            parser.error("--measure requires --output")
+        return run_modules(module_names(), args.output)
+    if args.run:
+        if args.output is not None:
+            parser.error("--output is only valid with --measure")
+        return run_modules(args.run)
+    if args.output is not None:
+        parser.error("--output is only valid with --measure")
+    print(json.dumps(generate()))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

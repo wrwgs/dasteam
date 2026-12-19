@@ -1,0 +1,429 @@
+{
+  "modules": {
+    "test_addmember": {
+      "seconds": 0.227499,
+      "tests": 3
+    },
+    "test_addmember_dialog": {
+      "seconds": 0.390948,
+      "tests": 5
+    },
+    "test_addmember_ssh": {
+      "seconds": 1.233034,
+      "tests": 18
+    },
+    "test_after_required": {
+      "seconds": 0.889838,
+      "tests": 12
+    },
+    "test_alert_recipients": {
+      "seconds": 0.654615,
+      "tests": 10
+    },
+    "test_archive": {
+      "seconds": 0.339937,
+      "tests": 12
+    },
+    "test_archive_placement": {
+      "seconds": 0.025475,
+      "tests": 8
+    },
+    "test_archive_transfer": {
+      "seconds": 13.158312,
+      "tests": 7
+    },
+    "test_attempt_times": {
+      "seconds": 1.347781,
+      "tests": 4
+    },
+    "test_build_outcome": {
+      "seconds": 1.147775,
+      "tests": 5
+    },
+    "test_busy": {
+      "seconds": 2.545896,
+      "tests": 15
+    },
+    "test_cache_prune": {
+      "seconds": 1.29625,
+      "tests": 9
+    },
+    "test_censored_reservations": {
+      "seconds": 0.498343,
+      "tests": 10
+    },
+    "test_cgroup_limits": {
+      "seconds": 0.766746,
+      "tests": 3
+    },
+    "test_checkout_identity": {
+      "seconds": 0.001971,
+      "tests": 3
+    },
+    "test_checkouts": {
+      "seconds": 14.045814,
+      "tests": 30
+    },
+    "test_collection_window": {
+      "seconds": 0.121007,
+      "tests": 7
+    },
+    "test_containment": {
+      "seconds": 0.113565,
+      "tests": 8
+    },
+    "test_cpu_accounting": {
+      "seconds": 2.831241,
+      "tests": 6
+    },
+    "test_cpu_display": {
+      "seconds": 2.488505,
+      "tests": 9
+    },
+    "test_ctrl": {
+      "seconds": 2.736756,
+      "tests": 8
+    },
+    "test_delivered": {
+      "seconds": 3.599754,
+      "tests": 17
+    },
+    "test_discipline": {
+      "seconds": 15.567778,
+      "tests": 42
+    },
+    "test_event_handoff": {
+      "seconds": 0.625647,
+      "tests": 2
+    },
+    "test_exclusive": {
+      "seconds": 0.408365,
+      "tests": 4
+    },
+    "test_free_levels": {
+      "seconds": 0.938982,
+      "tests": 6
+    },
+    "test_generations": {
+      "seconds": 1.109037,
+      "tests": 9
+    },
+    "test_git_source": {
+      "seconds": 1.134868,
+      "tests": 23
+    },
+    "test_github": {
+      "seconds": 2.504681,
+      "tests": 34
+    },
+    "test_github_usage": {
+      "seconds": 0.176472,
+      "tests": 6
+    },
+    "test_gittree": {
+      "seconds": 0.169724,
+      "tests": 10
+    },
+    "test_history_kept": {
+      "seconds": 1.023828,
+      "tests": 3
+    },
+    "test_host_tree_lost_review": {
+      "seconds": 4.913904,
+      "tests": 3
+    },
+    "test_host_tree_rewrite_review": {
+      "seconds": 0.00059,
+      "tests": 3
+    },
+    "test_host_trees": {
+      "seconds": 5.257698,
+      "tests": 28
+    },
+    "test_host_waits": {
+      "seconds": 0.364093,
+      "tests": 8
+    },
+    "test_inputs_size": {
+      "seconds": 3.063233,
+      "tests": 9
+    },
+    "test_job_env": {
+      "seconds": 3.417492,
+      "tests": 13
+    },
+    "test_job_menu": {
+      "seconds": 5.019214,
+      "tests": 15
+    },
+    "test_job_order": {
+      "seconds": 0.255516,
+      "tests": 5
+    },
+    "test_job_placement": {
+      "seconds": 25.380502,
+      "tests": 23
+    },
+    "test_lake_cache_plan": {
+      "seconds": 0.689875,
+      "tests": 7
+    },
+    "test_layout": {
+      "seconds": 0.207245,
+      "tests": 16
+    },
+    "test_levels": {
+      "seconds": 0.483886,
+      "tests": 8
+    },
+    "test_listener_takeover": {
+      "seconds": 3.933578,
+      "tests": 15
+    },
+    "test_machine_card": {
+      "seconds": 1.502509,
+      "tests": 8
+    },
+    "test_managed": {
+      "seconds": 33.714341,
+      "tests": 57
+    },
+    "test_manager_alert": {
+      "seconds": 1.203256,
+      "tests": 7
+    },
+    "test_manager_capacity": {
+      "seconds": 0.901986,
+      "tests": 7
+    },
+    "test_mem_spread": {
+      "seconds": 0.319133,
+      "tests": 29
+    },
+    "test_member_naming": {
+      "seconds": 2.598386,
+      "tests": 10
+    },
+    "test_memory_v1": {
+      "seconds": 3.574997,
+      "tests": 9
+    },
+    "test_mirror": {
+      "seconds": 0.884503,
+      "tests": 22
+    },
+    "test_model_status": {
+      "seconds": 0.002658,
+      "tests": 8
+    },
+    "test_model_weights": {
+      "seconds": 0.048338,
+      "tests": 14
+    },
+    "test_nfs_metrics": {
+      "seconds": 0.597077,
+      "tests": 11
+    },
+    "test_outage": {
+      "seconds": 0.317382,
+      "tests": 7
+    },
+    "test_owner_questions": {
+      "seconds": 5.114395,
+      "tests": 22
+    },
+    "test_pin": {
+      "seconds": 2.612765,
+      "tests": 18
+    },
+    "test_plan_estimates": {
+      "seconds": 3.11679,
+      "tests": 13
+    },
+    "test_platform_and_adapters": {
+      "seconds": 2.661451,
+      "tests": 22
+    },
+    "test_predictor": {
+      "seconds": 0.079231,
+      "tests": 8
+    },
+    "test_private_memory": {
+      "seconds": 0.014691,
+      "tests": 39
+    },
+    "test_queue": {
+      "seconds": 31.317011,
+      "tests": 39
+    },
+    "test_queue_memory_alert": {
+      "seconds": 0.136113,
+      "tests": 2
+    },
+    "test_queue_prio": {
+      "seconds": 0.961293,
+      "tests": 9
+    },
+    "test_recovery": {
+      "seconds": 0.345689,
+      "tests": 3
+    },
+    "test_remote_ignored": {
+      "seconds": 0.950409,
+      "tests": 9
+    },
+    "test_requires": {
+      "seconds": 4.07313,
+      "tests": 19
+    },
+    "test_routing": {
+      "seconds": 0.852307,
+      "tests": 7
+    },
+    "test_runstore": {
+      "seconds": 0.62204,
+      "tests": 24
+    },
+    "test_scratch": {
+      "seconds": 0.950676,
+      "tests": 8
+    },
+    "test_scratch_clean": {
+      "seconds": 1.375854,
+      "tests": 10
+    },
+    "test_scratch_report": {
+      "seconds": 1.616941,
+      "tests": 18
+    },
+    "test_scratch_tier2": {
+      "seconds": 7.298517,
+      "tests": 29
+    },
+    "test_shadow": {
+      "seconds": 25.655892,
+      "tests": 19
+    },
+    "test_shard_placement": {
+      "seconds": 0.45482,
+      "tests": 23
+    },
+    "test_sigterm": {
+      "seconds": 1.804144,
+      "tests": 5
+    },
+    "test_speech_input": {
+      "seconds": 0.247782,
+      "tests": 22
+    },
+    "test_stalled_shards": {
+      "seconds": 2.898327,
+      "tests": 15
+    },
+    "test_stop_hook_giveup": {
+      "seconds": 0.643086,
+      "tests": 7
+    },
+    "test_store_and_msg": {
+      "seconds": 3.715858,
+      "tests": 14
+    },
+    "test_subagent_capacity": {
+      "seconds": 0.560664,
+      "tests": 4
+    },
+    "test_subagents": {
+      "seconds": 1.512605,
+      "tests": 15
+    },
+    "test_submit_checks": {
+      "seconds": 2.621186,
+      "tests": 21
+    },
+    "test_suite_recipe": {
+      "seconds": 0.000348,
+      "tests": 1
+    },
+    "test_task_levels": {
+      "seconds": 0.304659,
+      "tests": 3
+    },
+    "test_tasks": {
+      "seconds": 0.474994,
+      "tests": 5
+    },
+    "test_team_channel": {
+      "seconds": 1.708339,
+      "tests": 16
+    },
+    "test_terminal_cards": {
+      "seconds": 0.26649,
+      "tests": 21
+    },
+    "test_terminal_link": {
+      "seconds": 6.043973,
+      "tests": 3
+    },
+    "test_thp": {
+      "seconds": 0.576791,
+      "tests": 5
+    },
+    "test_tick_host_cpu": {
+      "seconds": 0.169056,
+      "tests": 2
+    },
+    "test_torch_guard": {
+      "seconds": 0.25662,
+      "tests": 4
+    },
+    "test_train_eval": {
+      "seconds": 1.373597,
+      "tests": 7
+    },
+    "test_train_init": {
+      "seconds": 1.293467,
+      "tests": 7
+    },
+    "test_trainer": {
+      "seconds": 1.110619,
+      "tests": 19
+    },
+    "test_tree_preparation": {
+      "seconds": 20.135757,
+      "tests": 4
+    },
+    "test_wait_status": {
+      "seconds": 3.297163,
+      "tests": 8
+    },
+    "test_web": {
+      "seconds": 11.430835,
+      "tests": 28
+    },
+    "test_web_header": {
+      "seconds": 0.028234,
+      "tests": 5
+    },
+    "test_web_palettes": {
+      "seconds": 0.001993,
+      "tests": 6
+    },
+    "test_worker": {
+      "seconds": 8.346985,
+      "tests": 17
+    },
+    "test_workload": {
+      "seconds": 0.173539,
+      "tests": 13
+    },
+    "test_workload_shadow": {
+      "seconds": 0.071831,
+      "tests": 13
+    },
+    "test_write_scope": {
+      "seconds": 0.00071,
+      "tests": 8
+    }
+  },
+  "version": 1
+}
