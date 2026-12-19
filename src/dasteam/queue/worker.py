@@ -25,7 +25,6 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ..adapters.base import without_agent_identity
 from ..config import DasteamConfig, QueueConfig
 from ..platform import singleton
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
@@ -33,7 +32,7 @@ from ..platform.metrics import HostSampler, NfsSampler, boot_id, mapped_file_sam
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, now_ts
-from . import cache_prune, checkouts, generations, mirror
+from . import cache_prune, checkouts, generations, mirror, runner
 from .capabilities import Prober
 from .mirror import rewrite_run_spec
 from .queue_cpu import QueueCpuMeter
@@ -423,7 +422,6 @@ class QueueWorker:
         cwd = str(spec.get("cwd") or os.getcwd())
         cap_gib = float(spec.get("cap_gib", self.qcfg.max_shard_mem_cap_gib))
         shared_io = bool(spec.get("shared_io", False))
-        unset_env = [str(k) for k in (spec.get("unset_env") or [])]
 
         token_p, claim_p, receipt_p, wreceipt_p, local_log_p, local_out_dir = self._local_attempt_paths(
             job_id, shard_id, attempt_n, token
@@ -530,6 +528,7 @@ class QueueWorker:
             "started_at": now,
             "who": spec.get("who"),
             "env": shard_env,
+            "unset_env": [str(k) for k in (spec.get("unset_env") or [])],
             "claim_path": str(claim_p),
             "receipt_path": str(receipt_p),
             "wreceipt_path": str(wreceipt_p),
@@ -544,7 +543,7 @@ class QueueWorker:
             token_payload["tree"] = tree
         atomic_write_text(token_p, json.dumps(token_payload))
 
-        spawn_env = self._runner_env(unset_env)
+        spawn_env = self._runner_env()
         # The runner exits just after durably writing its receipt. Its inherited write end then
         # closes, so `_rest` can wake on EOF instead of waiting for the next receipt poll.
         exit_r, exit_w = os.pipe()
@@ -588,11 +587,10 @@ class QueueWorker:
         }
 
     @staticmethod
-    def _runner_env(unset_env: list[str]) -> dict[str, str]:
-        """The environment a runner process starts with."""
+    def _runner_env() -> dict[str, str]:
+        """The environment a runner process starts with: the worker's own (the runner gives the
+        command what `runner.inherited_env` keeps of it)."""
         env = dict(os.environ)
-        for k in unset_env:
-            env.pop(k, None)
         pkg_src = str(Path(__file__).resolve().parents[2])
         pp_parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
         if pkg_src not in pp_parts:
@@ -618,7 +616,7 @@ class QueueWorker:
         if self.pool.limit > 0:  # a worker without generations reads and hashes nothing
             try:
                 # The environment the runner gives the command, before the workspace is mapped
-                env = {**without_agent_identity(self._runner_env([str(k) for k in spec.get("unset_env") or []])),
+                env = {**runner.inherited_env(self._runner_env(), spec),
                        **self.shard_env(spec, Path(os.devnull), in_tree=True)}
                 toolchain = generations.toolchain_identity(workspace, [str(p) for p in want.get("packages") or []])
                 if toolchain is not None:
