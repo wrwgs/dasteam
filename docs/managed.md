@@ -93,7 +93,7 @@ The test suite builds and checks this command without executing it. **No real SS
 
 The **resume id** is the CLI session id the Stop hook already records for the member. `start` and `restore` resume by default, so a member keeps its conversation across a crash, a `stop`, or a host restart; `--fresh` starts a new conversation with the first prompt, and `reset` a new one with the reset prompt (the pane runs `dasteam managed run NAME --team T` with `--fresh` or `--reset`).
 
-When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status. `start` respawns the pane (`respawn-pane`) in the same session. `add`, every successful `start` (including those through `restart` and `reset`), and every member pane that `restore` creates or respawns store a fresh start token before launching it; checking a running pane or leaving it running during `restore` does not rotate the token.
+When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status. `start` respawns the pane (`respawn-pane`) in the same session. `add`, every successful `start` (including those through `restart` and `reset`), and every member pane that `restore` creates or respawns store a fresh start token before launching it; checking a running pane or leaving it running during `restore` does not rotate the token. The token is never listed or returned in CLI, bridge, or dashboard member payloads.
 
 ### The first prompt
 

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import shlex
 import sqlite3
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stdout
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
@@ -108,13 +110,15 @@ class TestCommandAndRegistration(SSHMemberCase):
         self.mg.tmux.session_name.return_value = None
         member = self.mg.add("Hermes", cli="claude", role="developer", cwd=self.tmp.name, host="box")
         self.assertEqual(member["host"], "box")
-        self.assertTrue(member["start_token"])
-        self.assertNotEqual(member["start_token"], "current-start")
-        self.assertEqual(self.store.managed_member(topic="alpha", name="Hermes")["host"], "box")
+        self.assertNotIn("start_token", member)
+        stored = self.store.managed_member(topic="alpha", name="Hermes")
+        self.assertTrue(stored["start_token"])
+        self.assertNotEqual(stored["start_token"], "current-start")
+        self.assertEqual(stored["host"], "box")
         name, cwd, argv = self.mg.tmux.new_session.call_args.args
         self.assertEqual((name, cwd), ("Hermes", self.tmp.name))
         expected = self.mg.run_argv("alpha", "Hermes", fresh=True, host="box", cwd=self.tmp.name,
-                                    start_token=member["start_token"])
+                                    start_token=stored["start_token"])
         self.assertEqual(argv, expected)
         self.assertIsNone(self.mg.tmux.new_session.call_args.kwargs.get("env"))
 
@@ -122,17 +126,18 @@ class TestCommandAndRegistration(SSHMemberCase):
         self.mg.tmux.running.return_value = True
         self.mg.tmux.session_name.return_value = None
         member = self.mg.add("Local", cli="claude", role="developer", cwd=self.tmp.name)
-        self.assertTrue(member["start_token"])
-        self.assertEqual(self.mg.tmux.new_session.call_args.kwargs["env"],
-                         {"DASTEAM_MANAGED_START": member["start_token"]})
+        self.assertNotIn("start_token", member)
+        token = self.store.managed_member(topic="alpha", name="Local")["start_token"]
+        self.assertTrue(token)
+        self.assertEqual(self.mg.tmux.new_session.call_args.kwargs["env"], {"DASTEAM_MANAGED_START": token})
         local = self.mg.tmux.new_session.call_args.args[2]
-        self.assertNotIn(member["start_token"], local)
+        self.assertNotIn(token, local)
 
     def test_start_and_restore_rotate_token_only_when_they_respawn(self) -> None:
         self.mg.tmux.running.return_value = True
         self.mg.tmux.session_name.return_value = None
-        member = self.mg.add("Local", cli="claude", role="developer", cwd=self.tmp.name)
-        first = member["start_token"]
+        self.mg.add("Local", cli="claude", role="developer", cwd=self.tmp.name)
+        first = self.store.managed_member(topic="alpha", name="Local")["start_token"]
         self.mg.tmux.session_name.return_value = "Local"
         self.mg.tmux.panes.return_value = {"Local": mock.Mock(dead=False, pid=123)}
         with self.assertRaisesRegex(UsageError, "Local is running"):
@@ -246,6 +251,60 @@ class TestRemoteJoinRule(SSHMemberCase):
 
 
 class TestBridgeAndDashboard(SSHMemberCase):
+    def assert_external_member_output(self, value: object) -> None:
+        text = value if isinstance(value, str) else json.dumps(value, default=str)
+        self.assertNotIn("test-value", text)
+        if isinstance(value, dict):
+            self.assertNotIn("start_token", value)
+            for nested in value.values():
+                self.assert_external_member_output(nested)
+        elif isinstance(value, list):
+            for nested in value:
+                self.assert_external_member_output(nested)
+
+    def test_cli_list_text_and_json_never_contain_the_start_token(self) -> None:
+        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd="/w",
+                                      host="box", start_token="test-value")
+        self.mg.tmux.running.return_value = False
+        for json_output in (False, True):
+            with self.subTest(json=json_output), mock.patch("dasteam.managed.cli.Managed", return_value=self.mg):
+                out = io.StringIO()
+                argv = ["--home", str(self.config.home), *(["--json"] if json_output else []), "managed", "list"]
+                with redirect_stdout(out):
+                    self.assertEqual(run_cli(argv), 0)
+                text = out.getvalue()
+                self.assertIn("Remote", text)
+                self.assert_external_member_output(text)
+                if json_output:
+                    self.assert_external_member_output(json.loads(text))
+
+    def test_bridge_add_and_move_never_return_the_start_token(self) -> None:
+        self.mg.tmux.running.return_value = True
+        self.mg.tmux.session_name.return_value = None
+        bridge = Bridge.__new__(Bridge)
+        bridge.mg = self.mg
+        bridge._controls_lock = threading.Lock()
+        bridge._controls = {}
+        for moved in (False, True):
+            with self.subTest(moved=moved):
+                name = "Moved" if moved else "Added"
+                req = {"name": name, "cli": "claude", "role": "developer", "cwd": self.tmp.name}
+                running = {"agent_disp": name, "parent_agent": None}
+                with mock.patch.object(self.store, "get_session", return_value=running if moved else None), \
+                        mock.patch.object(self.mg, "_check_movable"), mock.patch.object(self.mg, "_move"):
+                    answer = bridge.add(req)
+                self.assertEqual(answer["moved"], moved)
+                self.assert_external_member_output(answer)
+                self.assertTrue(self.store.managed_member(topic="alpha", name=name)["start_token"])
+
+    def test_list_web_payload_and_remove_never_contain_the_start_token(self) -> None:
+        self.store.add_managed_member(topic="alpha", name="Remote", cli="claude", role="developer", cwd="/w",
+                                      host="box", start_token="test-value")
+        self.mg.tmux.running.return_value = False
+        self.assert_external_member_output(self.mg.list())
+        self.assert_external_member_output(Dashboard(self.store, self.config).managed_teams())
+        self.assert_external_member_output(self.mg.remove("Remote", force=True))
+
     def test_bridge_dashboard_and_relay_keep_host_and_choices(self) -> None:
         bridge = Bridge.__new__(Bridge)
         bridge.mg = mock.Mock()

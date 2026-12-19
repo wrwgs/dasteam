@@ -155,6 +155,12 @@ def root_name(name: str) -> str:
     return disp
 
 
+def external_member(member: dict[str, Any]) -> dict[str, Any]:
+    """The one member-registration serialization for CLI, bridge and web clients. Launch and join
+    authorization read the credential from the store; no external member representation carries it."""
+    return {key: value for key, value in member.items() if key != "start_token"}
+
+
 def dasteam_argv() -> list[str]:
     """How to run this dasteam: the checkout's launcher, else the installed command."""
     launcher = Path(__file__).resolve().parents[3] / "bin" / "dasteam"
@@ -419,7 +425,7 @@ class Managed:
             self.tmux.kill_session(member["name"])
             self.store.remove_managed_member(topic=team["topic"], name=member["name"])
             raise
-        return {**member, "moved": running is not None, "named": name is None}
+        return {**external_member(member), "moved": running is not None, "named": name is None}
 
     # -- naming a member --------------------------------------------------------------------
 
@@ -716,7 +722,7 @@ class Managed:
         if live is not None and team["topic"] in (live.get("topics") or []) and not force:
             raise UsageError(f"{m['name']} has not retired (`msg retire --as {m['name']}`, or `remove --force`)")
         self.tmux.kill_session(self.tmux.session_name(m["name"]) or m["name"])
-        return self.store.remove_managed_member(topic=team["topic"], name=m["name"])
+        return external_member(self.store.remove_managed_member(topic=team["topic"], name=m["name"]))
 
     def attach_argv(self, name: str) -> tuple[list[str], dict[str, str]]:
         """The command that attaches this terminal to the member's session, and its environment:
@@ -765,7 +771,7 @@ class Managed:
             sessions = {k.lower(): v for k, v in ((state or {}).get("sessions") or {}).items()}
             members = []
             for m in self.store.list_managed_members(topic=team["topic"]):
-                members.append({**m, "session": sessions.get(m["name"].lower()), "state_known": state is not None})
+                members.append({**external_member(m), "session": sessions.get(m["name"].lower()), "state_known": state is not None})
             out.append({"topic": team["topic"], "host": team["host"], "bridge_url": team.get("bridge_url"),
                         "online": state is not None, "server": (state or {}).get("server"), "members": members})
         return out
