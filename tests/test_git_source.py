@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -21,7 +22,7 @@ from dasteam.config import load_config
 from dasteam.queue import source
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.store.db import LocalStore
-from dasteam.util import EX_USAGE
+from dasteam.util import EX_USAGE, UnknownMethod
 
 ENV = {"GIT_AUTHOR_NAME": "T", "GIT_AUTHOR_EMAIL": "t@example.com",
        "GIT_COMMITTER_NAME": "T", "GIT_COMMITTER_EMAIL": "t@example.com"}
@@ -100,6 +101,40 @@ def coordinator(git_root: Path) -> Any:
     def ensure(project: str) -> None:
         source.ensure_bare(source.bare_path(git_root, project))
     return ensure
+
+
+FAKE_SSH = """#!{python}
+import os, shlex, sys
+args = sys.argv[1:]
+if "-G" in args:  # git asks whether this is OpenSSH
+    sys.exit(0)
+while args and args[0].startswith("-"):
+    args = args[2:] if args[0] in ("-o", "-p", "-l", "-i") else args[1:]
+host, command = args[0], " ".join(args[1:])
+with open({log!r}, "a") as f:
+    f.write(host + " " + command + "\\n")
+service, path = shlex.split(command)
+if host != "coordinator" or not path.startswith({served!r} + "/"):
+    sys.exit("fake ssh: no such repository: " + host + ":" + path)
+os.execvp("git", ["git", service.removeprefix("git-"), {root!r} + path[len({served!r}):]])
+"""
+
+
+@contextlib.contextmanager
+def over_ssh(tmp: Path, git_root: Path) -> Iterator[tuple[str, Path]]:
+    """The git server `git_root` served over ssh as `ssh://coordinator/<path>`, where `<path>` is
+    no directory on this machine: an `ssh` first on `PATH` (git runs it by name) maps the path to
+    `git_root` and runs the git service there. Yields the URL and the log of the ssh commands."""
+    served = f"/nonexistent-{os.urandom(6).hex()}/git"
+    assert not os.path.exists(served)
+    bin_dir, log = tmp / "ssh-bin", tmp / "ssh.log"
+    bin_dir.mkdir()
+    (bin_dir / "ssh").write_text(FAKE_SSH.format(python=sys.executable, log=str(log), served=served,
+                                                 root=str(git_root)))
+    (bin_dir / "ssh").chmod(0o755)
+    log.write_text("")
+    with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}):
+        yield f"ssh://coordinator{served}", log
 
 
 class _Case(unittest.TestCase):
@@ -479,8 +514,7 @@ class TestSubmitCli(_Case):
         self.ws = _repo(self.tmp / "ws", {"a.txt": "a1"})
         self.home = self.tmp / "home"
         self.home.mkdir()
-        (self.home / "config.toml").write_text(
-            f"[queues.default]\ngit_root = \"{self.git_root}\"\nsubmit_untracked_max_mib = 1\nsubmit_untracked_total_mib = 3\n")
+        self.configure(str(self.git_root))  # the coordinator's machine: the fast path
         self.cfg = load_config(home=self.home, allow_unsafe_fs=True)
         self.store = LocalStore(self.cfg)
         env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDE", "CODEX", "ANTIGRAVITY", "DASTEAM_", "QUEUE_"))}
@@ -491,6 +525,13 @@ class TestSubmitCli(_Case):
         self._env.stop()
         self.store.close()
         super().tearDown()
+
+    def configure(self, remote: str | None) -> None:
+        """The config of the store's home: the coordinator's `git_root`, and this machine's
+        `[machine] remote` (None: none)."""
+        (self.home / "config.toml").write_text(
+            (f"[machine]\nremote = \"{remote}\"\n" if remote is not None else "")
+            + f"[queues.default]\ngit_root = \"{self.git_root}\"\nsubmit_untracked_max_mib = 1\nsubmit_untracked_total_mib = 3\n")
 
     def submit(self) -> tuple[int, str]:
         err = io.StringIO()
@@ -537,6 +578,45 @@ class TestSubmitCli(_Case):
         self.assertEqual(calls[0][1], {"queue_name": "default", "project": src["project"]})
         self.assertEqual(calls[1][1]["job_id"], job["id"])
         self.assertTrue(calls[1][1]["incoming"].startswith(source.INCOMING))
+
+    def test_a_submit_over_ssh_pushes_to_the_remote_of_the_machine_config(self) -> None:
+        # The git server's directory is no path on this machine: the push goes over ssh, to the
+        # `[machine] remote` of this machine's config, and the job names its commit.
+        (self.ws / "a.txt").write_text("a2")
+        with over_ssh(self.tmp, self.git_root) as (url, ssh_log):
+            self.configure(url)
+            rc, err = self.submit()
+        self.assertEqual((rc, err), (0, ""))
+        [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
+        src = job["manifest"]["source"]
+        served = url.removeprefix("ssh://coordinator")
+        self.assertIn(f"coordinator git-receive-pack '{served}/{src['project']}.git'", ssh_log.read_text().splitlines())
+        bare = source.bare_path(self.git_root, src["project"])
+        self.assertEqual(_git(bare, "rev-parse", f"refs/queue/{job['id']}").strip(), src["commit"])
+        self.assertEqual(_ls_tree(bare, src["commit"])["a.txt"], ("100644", "a2"))
+
+    def test_without_a_remote_in_the_machine_config_the_job_has_no_commit_and_the_store_is_not_asked(self) -> None:
+        self.configure(None)
+        with mock.patch.object(LocalStore, "queue_project", side_effect=AssertionError("asked")):
+            rc, err = self.submit()
+        self.assertEqual((rc, err), (0, ""))
+        [job] = self.store.list_jobs(queue_name="default", active_only=True, limit=10)
+        self.assertNotIn("source", job["manifest"])
+        self.assertFalse(self.git_root.exists())
+
+    def test_a_store_daemon_without_queue_project_refuses_the_submit(self) -> None:
+        # A daemon from before the coordinator created repositories answers "method not allowed":
+        # the submit stops and queues nothing, rather than a job without its commit.
+        def old_daemon(store: LocalStore, **kw: Any) -> Any:
+            raise UnknownMethod("method not allowed: queue_project (this daemon has no such method)")
+
+        with mock.patch.object(LocalStore, "queue_project", old_daemon):
+            rc, err = self.submit()
+        self.assertEqual(rc, EX_USAGE)
+        self.assertIn("the store daemon has no queue_project", err)
+        self.assertIn("nothing was submitted", err)
+        self.assertEqual(self.store.list_jobs(queue_name="default", active_only=False, limit=10), [])
+        self.assertFalse(self.git_root.exists())
 
     def test_a_coordinator_that_refuses_the_project_leaves_the_job_without_a_commit(self) -> None:
         with mock.patch.object(LocalStore, "queue_project", lambda store, **kw: "no room"):

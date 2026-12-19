@@ -8,7 +8,9 @@ branch and object store are never written), the tree whose name is the checkout'
 (`gittree.identity`). The commit's parent is `HEAD`.
 
 The git server is one bare repository per project under the queue's `git_root` on the coordinator
-(the host of the store). A project is named by the smallest root commit of `HEAD`'s history, so
+(the host of the store). Every other machine reaches it at its own `[machine] remote`: an `ssh://`
+(or any git) URL, or the directory itself where the machine sees it (the fast path: git copies by
+path); the project's repository is `project_url`. A project is named by the smallest root commit of `HEAD`'s history, so
 every clone and worktree of one repository shares one object store. The submitter only pushes: the
 coordinator creates a project's repository (`ensure_bare`, asked through the store before the push)
 and names the job's commit (`promote`, asked through the store once the job is inserted). Submit
@@ -82,6 +84,11 @@ class Snapshot:
 def bare_path(git_root: str | os.PathLike[str], project: str) -> Path:
     """The bare repository of `project` under `git_root`."""
     return Path(git_root) / f"{project}.git"
+
+
+def project_url(remote: str | os.PathLike[str], project: str) -> str:
+    """The bare repository of `project` at the git server a machine reaches at `remote`."""
+    return f"{os.fspath(remote).rstrip('/')}/{project}.git"
 
 
 def _base_used_path(bare: Path, parent: str) -> Path:
@@ -161,11 +168,11 @@ def project_of(root: str) -> str:
     return min(roots)[:16]
 
 
-def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str], *,
+def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], *,
              ensure_project: Callable[[str], str | None],
              max_untracked_bytes: int, max_untracked_total_bytes: int) -> tuple[Snapshot | None, str | None]:
     """The commit of the checkout holding `workspace`, pushed to its project's bare repository
-    under `git_root` (module docstring), which `ensure_project(project)` has the coordinator create
+    at the git server `remote` (module docstring), which `ensure_project(project)` has the coordinator create
     before the push (it returns why it could not, or None); else None and the reason the job has no
     commit.
     Raises `SnapshotRefused` for an untracked file over `max_untracked_bytes`, else for untracked
@@ -191,7 +198,6 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
         refused = ensure_project(project)
         if refused is not None:
             return None, f"the coordinator has no repository for project {project}: {refused}"
-        bare = bare_path(git_root, project)
         with tempfile.TemporaryDirectory(prefix="queue-snapshot-") as td:
             tree, env = write_tree(root, td)
             if tree is None:
@@ -201,7 +207,7 @@ def snapshot(workspace: str | os.PathLike[str], git_root: str | os.PathLike[str]
                          env=env).decode().strip()
             incoming = f"{INCOMING}{int(time.time())}-{os.urandom(6).hex()}"
             git("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
-                "push", "--quiet", "--no-verify", str(bare), f"{commit}:{incoming}", env=env)
+                "push", "--quiet", "--no-verify", project_url(remote, project), f"{commit}:{incoming}", env=env)
     except GitError as e:
         return None, f"git: {e}"
     return Snapshot(project=project, commit=commit, tree=tree, root=root, incoming=incoming), None

@@ -28,6 +28,7 @@ from ..util import (
     VALID_QUEUE_PRIOS,
     Conflict,
     NotFound,
+    UnknownMethod,
     UsageError,
     flatten_one_line,
     fmt_age,
@@ -444,12 +445,24 @@ def _busy_words(busy: dict[str, Any]) -> str:
             f"(busy above {float(busy.get('busy_core_h') or 0.0):g}, room at {float(busy.get('room_core_h') or 0.0):g})")
 
 
+def _queue_project(store: Any, queue_name: str, project: str) -> str | None:
+    """Have the coordinator create `project`'s repository (`queue_project`): why it could not, or
+    None. A store daemon from before it is refused: the submit stops, as its job would carry no
+    commit."""
+    try:
+        return store.queue_project(queue_name=queue_name, project=project)
+    except UnknownMethod:
+        raise UsageError("the store daemon has no queue_project, which creates a job's repository on the "
+                         "coordinator: restart it on the current dasteam; nothing was submitted") from None
+
+
 def _submit_manifest(
     store: Any,
     args: argparse.Namespace,
     *,
     queue_name: str,
     qcfg: Any,
+    remote: str | None,
     manifest: dict[str, Any],
     label: str | None,
     hist: History,
@@ -506,9 +519,9 @@ def _submit_manifest(
         rules_graph.carry_project_env(manifest, os.environ)
     size_inputs(manifest)  # once, here: the dispatcher never reads the inputs
     snap = None
-    if qcfg.git_root:  # the job's commit on the git server (`queue/source.py`), before the job exists
-        snap, why = source.snapshot(manifest["workspace"], qcfg.git_root,
-                                    ensure_project=lambda p: store.queue_project(queue_name=queue_name, project=p),
+    if remote:  # the job's commit on the git server (`queue/source.py`), before the job exists
+        snap, why = source.snapshot(manifest["workspace"], remote,
+                                    ensure_project=lambda p: _queue_project(store, queue_name, p),
                                     max_untracked_bytes=int(qcfg.submit_untracked_max_mib * 2**20),
                                     max_untracked_total_bytes=int(qcfg.submit_untracked_total_mib * 2**20))
         if snap is not None:
@@ -1023,14 +1036,8 @@ def build_parser() -> StrictQueueParser:
     pwk.add_argument("--persistent-trees", dest="persistent_trees", type=int, metavar="N",
                      help="with --host-trees: host trees kept from one job to the next for persistent_tree jobs "
                           "(default: the queue config's persistent_tree_limit, else 0)")
-    pwk.add_argument("--git-url", dest="git_url", metavar="URL",
-                     help="with --host-trees: the queue's git server as this host reaches it (a git URL or path "
-                          "whose <project>.git are the dispatcher's bare repositories); a job that names a commit "
-                          "then runs in a checkout of it instead of a host tree. Given, it wins over the URL the "
-                          "dispatcher sends (its [queues.<q>.workers.<name>] git_url, else its git_root); "
-                          "\"\": none")
     pwk.add_argument("--checkout-limit", dest="checkout_limit", type=int, metavar="N",
-                     help="with a git URL: ready checkouts kept from one job to the next "
+                     help="with --host-trees and the git server of this machine's [machine] remote: ready checkouts kept from one job to the next "
                           "(default: the queue config's checkout_limit)")
 
     sub.add_parser("workers", help="list registered remote workers for this queue")
@@ -1266,7 +1273,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                 capabilities=_defined_capabilities(store, queue_name),
             )
             return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
+                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote, manifest=manifest,
                 label=args.label or manifest.get("label") or args.target, hist=hist, rules_graph=bg,
                 remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
             )
@@ -1322,7 +1329,7 @@ def run_cli(argv: list[str] | None = None) -> int:
                     if w != REMOTE_IGNORED:  # `_submit_manifest` prints it
                         print(f"note: {w}", file=sys.stderr)
             return _submit_manifest(
-                store, args, queue_name=queue_name, qcfg=qcfg, manifest=manifest,
+                store, args, queue_name=queue_name, qcfg=qcfg, remote=config.machine.remote, manifest=manifest,
                 label=args.label or manifest.get("label"), hist=hist,
                 rules_graph=_rules_graph(args, bg, manifest["workspace"]),
                 remote_ignored=args.local_only or REMOTE_IGNORED in warns, submitted=raw,
@@ -1488,7 +1495,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 tree_env=_parse_tree_env(args.tree_env),
                 host_cgroups=bool(args.host_cgroups),
                 persistent_trees=args.persistent_trees,
-                git_url=args.git_url,
                 checkout_limit=args.checkout_limit,
             )
             try:
@@ -1556,8 +1562,6 @@ def run_cli(argv: list[str] | None = None) -> int:
                 co = it.get("checkouts") or {}
                 cos = (f" checkouts={co.get('ready', 0)}/{co.get('checkouts', 0)}/{co.get('limit', 0)} ready"
                        f" from {co.get('url')}") if co.get("url") else ""
-                if isinstance(co.get("unusable"), dict):  # the dispatcher's git URL it did not adopt
-                    cos += f" checkouts: unusable {co['unusable'].get('url')}: {co['unusable'].get('reason')}"
                 print(
                     f"{it['name']:<14} {st:<12} accepts={acc:<10} run={it['running']} "
                     f"cpu={float(it.get('queue_busy_cores') or 0):.1f}/{float(it.get('cpu_budget') or 0):.1f} "

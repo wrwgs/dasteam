@@ -245,7 +245,7 @@ A test of the queue itself (dasteam's own tests: placement, a worker's behaviour
 - **The reason is required**: a pin without `pin_reason` (or with an empty one), and a reason without a pin, are refused at submit.
 - **Only a team in `pin_teams` may pin**: `[queues.<q>] pin_teams = ["<team>", ...]` names the teams whose jobs may pin (by default none). The team is the job's (`--team`, else the submitter's), and a pin from any other is refused at submit (`pin refused: team 'X' is not in this queue's pin_teams`). A job without a pin is unaffected.
 - **The host must be the queue's**: the dispatcher's host (by the name it publishes, `queue workers`) or a registered worker, online or not; any other name is refused at submit, naming the hosts.
-- **An offline host makes the job wait**, as a shard whose capabilities no online host has does (`queue show`: `pinned to mac2: it is not online`, glyph `⚙`); when the pinned host is online but may not run a shard whatever the load, the shard waits with that host's reason (`pinned to mac2, which may not run it: it lacks torch`).
+- **An offline host makes the job wait**, as a shard whose capabilities no online host has does (`queue show`: `pinned to m2: it is not online`, glyph `⚙`); when the pinned host is online but may not run a shard whatever the load, the shard waits with that host's reason (`pinned to mac2, which may not run it: it lacks torch`).
 - **Recorded on the job**: the manifest keeps `pin` (`{"host", "reason"}`), `queue show` prints `pinned to <host>: <reason>`, and every start event of the job carries `pin`.
 
 ## The scheduler
@@ -454,11 +454,10 @@ The `worker_received_at` and `worker_launch_at` keys are present only for a run 
 | `tree_prepare_timeout_s` | 600 | Separate remote host-tree preparation ceiling in seconds |
 | `tree_max_files` | 60000 | Maximum regular files in a remote host-tree snapshot |
 | `persistent_tree_limit` | 0 | Host-tree generations a worker keeps for `persistent_tree` jobs, unless started with `--persistent-trees` ([machines.md](machines.md#persistent-generations)) |
-| `git_root` | unset | Directory of the git server's bare repositories on the dispatcher's host; set, a job is submitted as a commit, and every worker is told to fetch commits from it ([machines.md](machines.md#git-server-and-checkouts)). It must be a path every worker sees at the same path, outside the dispatcher's state directory (which a worker container sees empty) |
-| `workers.<name>.git_url` | unset | The git server worker `<name>` fetches commits from instead of `git_root` (`[queues.<q>.workers.<name>]`); `""`: none, it runs commits in host trees. Precedence: the worker's `--git-url`, else this, else `git_root`. A URL from the dispatcher (not `--git-url`) that is a local path which is no directory on the worker is not adopted (`queue workers`: `checkouts: unusable <url>: <reason>`) and is probed again every 60 s; a remote URL is not probed |
+| `git_root` | unset | Directory of the git server's bare repositories on the coordinator, where the store creates a project's repository and names a job's commit; each machine reaches it at its own `[machine] remote` ([machines.md](machines.md#git-server-and-checkouts)) |
 | `submit_untracked_max_mib` | 50 | Largest untracked file a job's commit takes; a larger one refuses the submit |
 | `submit_untracked_total_mib` | 500 | Most the untracked, not ignored files together may total in a job's commit; more refuses the submit |
-| `checkout_limit` | 4 | Ready checkouts a worker with a git URL keeps, unless started with `--checkout-limit` |
+| `checkout_limit` | 4 | Ready checkouts a worker with a git server keeps, unless started with `--checkout-limit` |
 | `max_starts_per_tick` | auto | Start pacing |
 | `job_cap` | none | Running jobs at once |
 | `max_preemptions`, `max_attempts` | 3, 3 | Re-queues of an idempotent shard after eviction; its attempts when lost |
@@ -473,4 +472,4 @@ The `worker_received_at` and `worker_launch_at` keys are present only for a run 
 | `delivered_window_s`, `log_archive_gib` | 300, 2 | Delivered-work window; log archive size |
 | `predictor`, `predictor_shadow`, `train_*` | | [prediction.md](prediction.md#settings) |
 
-Machine-wide: `[queue] local_name` (what the dashboard calls the dispatcher's host), `[capabilities]`, `[local]`. A removed key (`mem_tail_k`) is ignored and named at the dispatcher's start.
+Machine-wide: `[queue] local_name` (what the dashboard calls the dispatcher's host), `[capabilities]`, `[local]`, `[machine] remote` (the git server as this machine reaches it, [machines.md](machines.md#git-server-and-checkouts)). A removed key (`mem_tail_k`, the per-worker `workers` table) is ignored and named at the dispatcher's start.
