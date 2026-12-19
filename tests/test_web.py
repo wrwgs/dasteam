@@ -151,7 +151,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("matches"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"),
+      fn("memberParts"), fn("memberStatus"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("shellsRow"),
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
       "globalThis.renderRoster = renderRoster; globalThis.section = section; globalThis.rosterView = rosterView;"].join("\n"));

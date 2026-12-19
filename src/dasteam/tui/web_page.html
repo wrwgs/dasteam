@@ -782,6 +782,13 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
 .tmember.asleep > .line > :not(.tstart), .tmember.asleep > .status { opacity: .5; }
 .tmember .tnote { padding: 0 0 4px; }
 .tnote:empty { display: none; }
+/* A managed team's plain shells, after its members: an entry per shell and + Terminal. */
+.tshells { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 4px 0 2px 18px; }
+.tshells .tshellbtn { margin-left: 0; }
+.tshells .tshellbtn.bad { border-color: var(--red); color: var(--red); }
+.tshellent { font-family: var(--mono); font-size: 12px; padding: 1px 6px; border: 1px solid var(--line); border-radius: 5px; cursor: pointer; }
+.tshellent:hover { border-color: var(--accent); }
+.tcard .x.armed { color: var(--red); font-size: 12px; }
 .tsess.running { color: var(--green); } .tsess.exited { color: var(--red); } .tsess.none { color: var(--faint); }
 .tsess { font-size: 12px; }
 /* A terminal card: the member's name and session state, Files, the lifecycle buttons and its x;
@@ -2014,7 +2021,7 @@ function renderRoster(s) {
     }
   setText("rcount", String(rs.length));
   const box = document.getElementById("roster");
-  if (!rs.length) {
+  if (!rs.length && !term.teams.length) {
     rosterView.tree = null; rosterView.teams.clear(); rosterView.items.clear();
     return box.replaceChildren(el("div", { class: "empty", text: "nobody here" }));
   }
@@ -2028,6 +2035,7 @@ function renderRoster(s) {
     if (!teams.has(t)) teams.set(t, []);
     teams.get(t).push(node);
   }
+  for (const t of term.teams) if (!teams.has(t.topic)) teams.set(t.topic, []);  // its + Terminal, with no member shown
   // A member with sub-agents is folded unless this browser opened it (ui.openKids). Folded, its toggle
   // shows how many sub-agents it hides: those the roster shows under the current team and search
   // filter, at every depth (a sub-agent's own sub-agents count in its parent's total). Opened, each
@@ -2084,12 +2092,27 @@ function renderRoster(s) {
       fold = [it.node, ...(open ? sleepers.map(li) : [])];
     }
     setChildren(tn.list, [...awake.map(li), ...fold]);
-    setChildren(tn.node, [tn.label, tn.list]);
+    setChildren(tn.node, [tn.label, tn.list, shellsRow(t, tn)]);
     return tn.node;
   }));
   for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
   setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
+}
+// A managed team's plain shells, apart from its members (they are none): an entry per shell, whose
+// click brings its card into view, and + Terminal, which opens a new one (shellOpen). Null for a team
+// that is not managed here. Kept per team (`tn.shells`), its children set in place.
+function shellsRow(topic, tn) {
+  const t = term.teams.find(x => x.topic === topic);
+  if (!t) return null;
+  tn.shells ||= { node: el("div", { class: "tshells" }),
+                  open: el("button", { type: "button", class: "taddbtn tshellbtn", text: "+ Terminal", title: SHELL_OPEN_TITLE,
+                                       onclick: ev => { ev.stopPropagation(); shellOpen(tn.shells.team, ev.currentTarget || tn.shells.open); } }) };
+  tn.shells.team = t;
+  const entries = (t.shells || []).map(sh => term.cards.get(termId(t.topic, "_" + sh.name))).filter(Boolean)
+    .map(c => el("span", { class: "tshellent", title: "show the shell", text: c.name, onclick: () => termShow(c) }));
+  setChildren(tn.shells.node, [...entries, tn.shells.open]);
+  return tn.shells.node;
 }
 // Open or fold a member's sub-agents and keep the choice in this browser. The stored choices are
 // those of members on the roster now, so the list does not grow with members that left.
@@ -2651,7 +2674,7 @@ document.getElementById("qmodal").addEventListener("click", e => { if (e.target.
 // team's host; closing detaches. Cards persist across snapshots (an open terminal must survive a
 // refresh); only their texts change. `teams` are the managed teams shown, `cards` their members'
 // cards by id (`termId`: team and member), `add` the Add member form of the selected team.
-const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null };
+const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null };
 function loadScript(src) {
   return new Promise((ok, fail) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => fail(new Error("cannot load " + src)); document.head.append(e); });
 }
@@ -2663,8 +2686,10 @@ function loadXterm() {
   }
   return term.xterm;
 }
-function termUrl(topic, name, cols, rows) {
-  const u = new URL(`term/${encodeURIComponent(topic)}/${encodeURIComponent(name)}`, location.href);
+// The WebSocket URL of a card's terminal: `path` is the card's (`c.path`), a member's
+// `term/<topic>/<NAME>` or a plain shell's `term/<topic>/shells/<N>`.
+function termUrl(path, cols, rows) {
+  const u = new URL(path, location.href);
   u.protocol = location.protocol === "https:" ? "wss:" : "ws:";
   u.search = new URLSearchParams({ token: snap.token, cols, rows }).toString();
   return u.toString();
@@ -3592,7 +3617,8 @@ document.addEventListener("keydown", ev => {
 // the x that closes it; the terminal fills its body. Its roster entry (managedEntry) has the session
 // state too, and Start while it is asleep.
 function termCard(topic, name) {
-  const c = { topic, name, id: termId(topic, name.toLowerCase()), open: false, ws: null, xt: null, fit: null, busy: false,
+  const c = { topic, name, id: termId(topic, name.toLowerCase()), path: `term/${encodeURIComponent(topic)}/${encodeURIComponent(name)}`,
+              shell: false, open: false, ws: null, xt: null, fit: null, busy: false,
               asleep: false, runHost: null, sess: ["", "none"], heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
   c.fields = { team: el("span", { class: "tteam faint", title: "team" }),
                runHost: el("span", { class: "runhost faint", title: "where its CLI runs" }), sess: el("span", { class: "tsess" }),
@@ -3617,6 +3643,69 @@ function termCard(topic, name) {
     el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
   for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
   return c;
+}
+// A plain shell's card (docs/managed.md, "Plain shells"): a login shell in its own session of the team's
+// server, `_shell-<N>`, shown as `shell-<N>`; no member. Its header has its name, its team in the
+// all-teams view, Mic and the x, which ends the shell (shellClose); the terminal fills its body as in a
+// member's card, with copy, paste and the Mic alike, but no Files and no file links (a member's
+// directory is what the file card reads). It is open while its shell runs, in every browser.
+function shellCard(topic, sh) {
+  const c = { topic, name: sh.name, number: sh.number, id: termId(topic, "_" + sh.name), path: `term/${encodeURIComponent(topic)}/shells/${sh.number}`,
+              shell: true, open: false, ws: null, xt: null, fit: null, busy: false, asleep: false, runHost: null, sess: ["", "none"],
+              heldCopy: null, copyAttempt: 0, copyTimer: null, copyNote: false };
+  c.fields = { team: el("span", { class: "tteam faint", title: "team" }) };
+  c.note = el("div", { class: "tnote" });
+  c.rowNote = el("div", { class: "tnote" });
+  c.heard = el("div", { class: "tnote tspeech" });
+  c.mic = speechMic(c);
+  c.host = el("div", { class: "tterm" });
+  c.close = el("button", { type: "button", class: "x", text: "×", title: "close: ends the shell", onclick: () => shellClose(c) });
+  c.box = el("section", { class: "tcard tshell", "aria-label": `plain shell ${sh.name} in ${topic}` },
+    el("h2", {}, el("span", { class: "tname", text: sh.name }), c.fields.team, el("span", { class: "faint", text: "shell" }),
+      el("span", { class: "tbtns" }, c.mic), c.close),
+    el("div", { class: "cbody" }, c.note, c.heard, c.host), el("div", { class: "hgrip", title: "drag to size the card" }));
+  for (const kind of ["keydown", "mousedown"]) c.box.addEventListener(kind, () => termRetryCopy(c), true);
+  return c;
+}
+// "+ Terminal" of a managed team: the bridge opens a plain shell, and the card comes with the
+// snapshot that lists it (termSync), brought into view (`term.focusShell`).
+async function shellOpen(t, b) {
+  b.disabled = true;
+  try {
+    const res = await termPost(`term/${encodeURIComponent(t.topic)}/shells`, {});
+    const id = termId(t.topic, "_" + res.name);
+    term.closedShells.delete(id);  // its number may be one closed a moment ago
+    term.focusShell = id;
+  } catch (e) { b.title = String(e.message || e); b.classList.add("bad"); setTimeout(() => { b.classList.remove("bad"); b.title = SHELL_OPEN_TITLE; }, 5000); }
+  b.disabled = false;
+}
+const SHELL_OPEN_TITLE = "open a plain terminal: a login shell in $HOME of the team's host (not a member)";
+// A plain shell card's x ends its shell. While a process other than the shell runs in it, the bridge
+// leaves it and names them; the x asks once more ("end?", 5 s), and a second click ends it with them.
+async function shellClose(c) {
+  if (c.busy) return;
+  const force = c.close.classList.contains("armed");
+  c.close.classList.remove("armed"); c.close.textContent = "×";
+  c.busy = true;
+  try {
+    const res = await termPost(`${c.path}/close`, { force });
+    if (!res.closed) {
+      c.close.classList.add("armed"); c.close.textContent = "end?";
+      termNote(c, `${(res.running || []).join(", ")} still runs in ${c.name}: click "end?" to end it with the shell`, true);
+      setTimeout(() => { c.close.classList.remove("armed"); c.close.textContent = "×"; }, 5000);
+    } else shellGone(c);
+  } catch (e) { termNote(c, String(e.message || e), true); }
+  c.busy = false;
+}
+// A closed shell's card goes at once, and what this browser saved of it; until a snapshot no longer
+// lists the shell, it is not shown again (`term.closedShells`).
+function shellGone(c) {
+  termDetach(c);
+  c.box.remove();
+  term.cards.delete(c.id);
+  term.closedShells.add(c.id);
+  layoutStore(layoutForget(layoutRec(), [c.id]));
+  render();
 }
 // A click on a managed member's roster entry: its terminal card opens (layoutShow places it), or,
 // open, comes into view and takes the keys.
@@ -3647,7 +3736,7 @@ async function termAttach(c) {
   // the file in the file card (termFileLinks).
   const openLink = (_ev, uri) => {
     if (/^https?:/i.test(uri)) window.open(uri, "_blank", "noopener");
-    else if (/^file:/i.test(uri)) openFile(c, decodeURIComponent(new URL(uri).pathname), null);
+    else if (/^file:/i.test(uri) && !c.shell) openFile(c, decodeURIComponent(new URL(uri).pathname), null);
   };
   const over = uri => () => { c.overLink = ev => openLink(ev, uri); }, off = () => { c.overLink = null; };
   c.overLink = null;
@@ -3661,7 +3750,7 @@ async function termAttach(c) {
   });
   c.fit = new FitAddon.FitAddon(); c.xt.loadAddon(c.fit);
   c.xt.loadAddon(new WebLinksAddon.WebLinksAddon(openLink, { hover: (_ev, uri) => over(uri)(), leave: off }));
-  c.xt.registerLinkProvider(termFileLinks(c));
+  if (!c.shell) c.xt.registerLinkProvider(termFileLinks(c));  // the file card reads from a member's directory
   c.xt.onSelectionChange(() => { if (c.xt && c.xt.hasSelection()) term.selected = c; });
   termLinkClicks(c);
   c.xt.open(c.host); c.fit.fit();
@@ -3681,7 +3770,7 @@ async function termAttach(c) {
 // bridge (`termLinkStep` says when to connect and when to drop it). Terminal bytes come binary; a
 // text message is the server's heartbeat, which only says the link is alive.
 function termConnect(c) {
-  const ws = new WebSocket(termUrl(c.topic, c.name, c.xt.cols, c.xt.rows));
+  const ws = new WebSocket(termUrl(c.path, c.xt.cols, c.xt.rows));
   ws.binaryType = "arraybuffer"; c.ws = ws;
   ws.onopen = () => { if (c.ws === ws) termLink(c, "open"); };
   ws.onmessage = e => {
@@ -3869,13 +3958,28 @@ function termSync(s) {
       c.asleep = memberAsleep(m);
       f.act.textContent = m.session && m.session.activity ? age(s.t - m.session.activity) : "";
     }
-    // the team's saved cards: its prefix and a member's key, which has no "/"
-    gone.push(...saved.filter(id => id.startsWith(prefix) && !id.slice(prefix.length).includes("/") && !here.has(id)));
+    // Its plain shells (`_shell-<N>` keys, which no member's can be): open while they run. While its
+    // host is offline they are not known: their cards go, but this browser keeps their places.
+    for (const sh of t.shells || []) {
+      const id = termId(t.topic, "_" + sh.name);
+      here.add(id);
+      if (term.closedShells.has(id)) continue;
+      seen.add(id);
+      if (!term.cards.has(id)) term.cards.set(id, shellCard(t.topic, sh));
+      term.cards.get(id).fields.team.textContent = ui.topic ? "" : t.topic;
+      if (!layoutRec().open.includes(id)) layoutStore(layoutOpen(layoutRec(), id, true));
+    }
+    const known = id => t.online || !id.slice(prefix.length).startsWith("_");
+    // the team's saved cards: its prefix and a member's or shell's key, which has no "/"
+    gone.push(...saved.filter(id => id.startsWith(prefix) && !id.slice(prefix.length).includes("/") && !here.has(id) && known(id)));
+    for (const id of term.closedShells) if (id.startsWith(prefix) && !here.has(id)) term.closedShells.delete(id);
   }
   for (const [id, c] of term.cards) if (!seen.has(id)) { termDetach(c); c.box.remove(); term.cards.delete(id); }
-  if (gone.length) layoutStore(layoutForget(rec, gone));
+  if (gone.length) layoutStore(layoutForget(layoutRec(), gone));
   const open = new Set(layoutRec().open);
   for (const c of term.cards.values()) if (!c.open && open.has(c.id)) termAttach(c);
+  const focus = term.focusShell && term.cards.get(term.focusShell);
+  if (focus) { term.focusShell = null; requestAnimationFrame(() => termShow(focus)); }
   // Add member is a popup (the Team header's button): its form is built once per team.
   if (team && !term.add) {
     term.add = addCard(team);
@@ -3894,7 +3998,8 @@ function render() {
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
   // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.
   const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, m.host, sessionText(m), memberAsleep(m),
-    !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open])]);
+    !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open]),
+    (t.shells || []).map(x => x.name).filter(n => term.cards.has(termId(t.topic, "_" + n)))]);  // the shells with a card (none closed here)
   section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));

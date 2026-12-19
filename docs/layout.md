@@ -56,6 +56,8 @@ A terminal card is a view of a member's tmux session ([managed.md](managed.md#te
 5. **Exited session.** The card stays, shows the exit status, and offers **Start**.
 6. **Member removed.** The card is removed with the member, and so is what the browser saved of it.
 
+A plain shell's card ([managed.md](managed.md#plain-shells)) is a terminal card of the same kind, `term:<team>/_shell-<N>` in the saved state (no member's key starts with `_`): it opens where a member's would (1) when its shell is opened, and is placed, sized, moved and kept like one. It differs in being open exactly while its shell runs: its **×** ends the shell, and a shell gone takes its card and what the browser saved of it with it. While its team's host is offline, its card waits with its place kept.
+
 Several terminal cards can be open at once, in any columns. The file viewer that **Files** or a path in a terminal opens is the file card, placed and sized like the others; it does not take the keys from the terminal it was opened from.
 
 ## Saved state

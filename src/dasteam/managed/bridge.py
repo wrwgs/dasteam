@@ -5,7 +5,8 @@ pseudo-terminal, bytes relayed both ways, resize messages applied), runs the lif
 and `add` with the code of the `dasteam managed` commands (`/control/<NAME>`, `/add`), serves
 the files a member's terminal names, read-only (`/file/<NAME>?path=...`: text; `/raw/<NAME>`: the
 images a Markdown file shows; `/list/<NAME>`: a directory, for the file explorer), lists host
-subdirectory names for the add-member picker (`/dirs`), and publishes the host's state every
+subdirectory names for the add-member picker (`/dirs`), opens, attaches and closes plain shells,
+which are no members (`/shells`, `/shells/<N>`, `/shells/<N>/close`), and publishes the host's state every
 STATE_INTERVAL_S. It never starts the tmux server: it holds only
 tmux clients, so restarting it detaches viewers and nothing else. Every request carries the
 team's bridge token (`Authorization: Bearer ...`).
@@ -36,7 +37,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..util import Conflict, NotFound, StoreBusy, UsageError
 from . import websocket
-from .team import CONTROLS, MOVE_WAIT_S, STATE_INTERVAL_S, Managed
+from .team import CONTROLS, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, shell_session
 from .tmux import TmuxError
 
 DEFAULT_LISTEN = "127.0.0.1:8767"
@@ -57,6 +58,8 @@ RAW_CSP = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
 # resize), then become the client.
 _CTTY = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"
 WILDCARD_HOSTS = ("", "0.0.0.0", "::")
+# A plain shell's routes, by its number: `/shells/<N>` (its terminal), `/shells/<N>/close`.
+SHELL_PATH = r"/shells/([1-9][0-9]{0,5})"
 
 
 def lock_name(host: str) -> str:
@@ -110,6 +113,7 @@ class Bridge:
         self.stop = threading.Event()
         self._controls: dict[str, threading.Lock] = {}
         self._controls_lock = threading.Lock()
+        self._shells_lock = threading.Lock()
         self.refresh()
 
     def refresh(self) -> None:
@@ -162,6 +166,15 @@ class Bridge:
             return getattr(self.mg, action)(name, fresh=fresh, start_server=False)
         finally:
             lock.release()
+
+    def open_shell(self) -> dict[str, Any]:
+        """A new plain shell (`Managed.open_shell`), one open at a time, so each takes its own number."""
+        with self._shells_lock:
+            return self.mg.open_shell()
+
+    def close_shell(self, number: int, force: bool) -> dict[str, Any]:
+        with self._shells_lock:
+            return self.mg.close_shell(number, force=force)
 
     def add(self, req: dict[str, Any]) -> dict[str, Any]:
         args = req.get("args") or []
@@ -417,14 +430,22 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
                 except (UsageError, StoreBusy) as e:
                     self._json({"error": str(e)}, 503 if isinstance(e, StoreBusy) else 400)
                 return
+            # A member's terminal (`/attach/<NAME>`) or a plain shell's (`/shells/<N>`).
             m = re.fullmatch(r"/attach/([A-Za-z0-9][A-Za-z0-9_-]*)", path)
-            if not m or not websocket.is_upgrade(self.headers):
+            shell = re.fullmatch(SHELL_PATH, path)
+            if not (m or shell) or not websocket.is_upgrade(self.headers):
                 self._json({"error": "not found"}, 404)
                 return
-            session = bridge.mg.tmux.session_name(m.group(1))
-            if session is None:
-                self._json({"error": f"no session {m.group(1)}"}, 404)
-                return
+            if shell:
+                session = shell_session(int(shell.group(1)))
+                if session not in bridge.mg.tmux.panes():
+                    self._json({"error": f"no plain shell shell-{shell.group(1)}"}, 404)
+                    return
+            else:
+                session = bridge.mg.tmux.session_name(m.group(1))
+                if session is None:
+                    self._json({"error": f"no session {m.group(1)}"}, 404)
+                    return
             params = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
             try:
                 cols, rows = int(params.get("cols", 80)), int(params.get("rows", 24))
@@ -453,6 +474,13 @@ def make_handler(bridge: Bridge) -> type[BaseHTTPRequestHandler]:
                     self._json(bridge.control(m.group(1), str(req.get("action") or ""), bool(req.get("fresh"))))
                 elif path == "/add":
                     self._json(bridge.add(req))
+                elif path == "/shells":
+                    self._json(bridge.open_shell())
+                elif m := re.fullmatch(SHELL_PATH + "/close", path):
+                    force = req.get("force", False)
+                    if not isinstance(force, bool):
+                        raise UsageError("force is true or false")
+                    self._json(bridge.close_shell(int(m.group(1)), force))
                 else:
                     self._json({"error": "not found"}, 404)
             except NotFound as e:

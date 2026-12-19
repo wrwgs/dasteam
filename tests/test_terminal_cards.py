@@ -38,6 +38,11 @@ class Node {
   replaceChildren(...kids) { for (const k of this.children) k.parentNode = null; this.children = []; this.append(...kids); }
   scrollIntoView() { this.views++; }
   all() { return [this, ...this.children.flatMap(c => c.all())]; }
+  get classList() {
+    const n = this, has = k => n.className.split(" ").includes(k);
+    return { contains: has, add: k => { if (!has(k)) n.className = (n.className + " " + k).trim(); },
+             remove: k => { n.className = n.className.split(" ").filter(x => x && x !== k).join(" "); } };
+  }
 }
 const ids = { roster: new Node("div"), addbody: new Node("div"), termaddbtn: new Node("button") };
 const document = { getElementById: id => ids[id] || (ids[id] = new Node("x")), activeElement: null, documentElement: { clientWidth: 1600 } };
@@ -59,11 +64,14 @@ const attached = [], termAttach = c => { c.open = true; attached.push(c.name); }
 let renders = 0; const render = () => { renders++; };
 const speechMic = () => new Node("button"), speechCancel = () => {};  // the speech input is tested in test_speech_input.py
 const openDir = () => {}, addCard = team => ({ team, box: new Node("add") });  // as the page's: its team and its form
-eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState"]
+eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "termId", "layoutCopy", "layoutState",
+       "SHELL_OPEN_TITLE"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberParts", "memberStatus", "memberEntry", "managedEntry",
         "renderRoster", "termCard", "termShow", "termClose", "termClearHeldCopy", "termDetach", "termDrop", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
-        "layoutRec", "layoutStore"].map(fn).join("\n") + "\n" + line("termNote")
+        "layoutRec", "layoutStore", "shellCard", "shellsRow", "shellGone", "layoutFind", "layoutHide", "layoutShow", "layoutReconcile",
+        "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
+     + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
      + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
 const row = (agent, extra) => ({ agent, agent_key: agent.toLowerCase(), role: "developer", state: "listening", cli: "claude",
                                  topics: ["t"], age_s: 5, ...extra });
@@ -334,6 +342,104 @@ assert.deepEqual([termControlBody("stop", true), termControlBody("restart", true
 assert.deepEqual([termControlDone("restart", false, {}), termControlDone("stop", false, { stopped: false, why: "not running" })],
                  ["started (resuming)", "not running"]);
 })().catch(e => { console.error(e); process.exit(1); });
+""", str(PAGE)], check=True)
+
+    def test_plain_shells_are_cards_beside_the_members(self) -> None:
+        subprocess.run(["node", "-e", ROSTER + r"""
+const timers = [], setTimeout = f => timers.push(f);
+globalThis.requestAnimationFrame = f => f();  // the page brings a new shell into view after its placement
+const posted = []; let reply = null; const termPost = async (path, body) => { posted.push([path, body]); return reply; };
+(async () => {
+const shell = n => ({ name: `shell-${n}`, number: n, session: { running: true, pid: 9 } });
+const team = (topic, shells, extra) => ({ topic, host: "h", online: true, members: [member("Ada")], shells, ...extra });
+const at = (...ts) => ({ token: "k", t: 10, roster: [row("Ada")], managed: ts });
+const shellsOf = i => ids.roster.firstElementChild.children[i].children[2];  // a team node: label, members, shells
+// A team's shells: a card each, open while they run (attached in every browser, in the saved
+// record), by team and `_shell-<N>` (no member's key starts with "_"); not roster entries: a line of
+// their own after the members, with + Terminal.
+show(at(team("t", [shell(1), shell(2)])));
+const s1 = T.term.cards.get("term:t/_shell-1"), s2 = T.term.cards.get("term:t/_shell-2");
+assert.deepEqual([s1.shell, s1.name, s1.path, s2.path], [true, "shell-1", "term/t/shells/1", "term/t/shells/2"]);
+assert.deepEqual([attached, T.layoutRec().open], [["shell-1", "shell-2"], ["term:t/_shell-1", "term:t/_shell-2"]]);
+assert.deepEqual(names(), ["T:Ada"]);
+assert.equal(texts.rcount, "1");
+assert.deepEqual(texts_(shellsOf(0)), ["shell-1", "shell-2", "+ Terminal"]);
+assert.ok(!texts_(s1.box).includes("Files") && !texts_(s1.box).includes("Start"));  // no member's buttons
+assert.ok(s1.box.all().includes(s1.mic));
+shellsOf(0).children[1].on.click();  // an entry brings its card into view
+assert.deepEqual([s2.box.views, s1.box.views, attached.length], [1, 0, 2]);
+
+// + Terminal opens one through the bridge; its card comes with the snapshot that lists it, in view.
+reply = { name: "shell-3", number: 3 };
+await shellOpen(team("t", []), shellsOf(0).children[2]);
+assert.deepEqual(posted.pop(), ["term/t/shells", {}]);
+show(at(team("t", [shell(1), shell(2), shell(3)])));
+const s3 = T.term.cards.get("term:t/_shell-3");
+assert.deepEqual([attached.at(-1), s3.box.views, T.term.focusShell], ["shell-3", 1, null]);
+
+// Layout memory: a shell card's column, place and size are kept in the record and survive a reload,
+// which re-attaches every shell the host lists.
+let rec = layoutReconcile(T.layoutRec(), ["team", "queue", "messages", "term:t/_shell-1", "term:t/_shell-2", "term:t/_shell-3"], () => 0);
+rec = layoutMove(rec, "term:t/_shell-2", rec.cols[1].id, 0);
+rec = layoutSizeCard(rec, "term:t/_shell-2", 500);
+T.layoutState.rec = null; T.layoutState.rec = layoutLoad(JSON.stringify(rec));
+assert.deepEqual(T.layoutState.rec.cols[1].cards[0], { id: "term:t/_shell-2", h: 500 });
+for (const c of T.term.cards.values()) c.open = false;
+T.term.cards.clear(); attached.length = 0;
+show(at(team("t", [shell(1), shell(2), shell(3)])));
+assert.deepEqual([attached, T.layoutRec().cols[1].cards[0]], [["shell-1", "shell-2", "shell-3"], { id: "term:t/_shell-2", h: 500 }]);
+
+// A shell that ended (exit, or closed elsewhere) takes its card and its saved place with it.
+show(at(team("t", [shell(2), shell(3)])));
+assert.deepEqual([T.term.cards.has("term:t/_shell-1"), T.layoutRec().open.includes("term:t/_shell-1")], [false, false]);
+// Its host offline: the shells are not known; their cards go, their places stay.
+show(at(team("t", [], { online: false })));
+assert.deepEqual([T.term.cards.has("term:t/_shell-2"), T.layoutRec().cols[1].cards.length + Object.keys(T.layoutRec().places).length > 0,
+                  T.layoutRec().open], [false, true, ["term:t/_shell-2", "term:t/_shell-3"]]);
+show(at(team("t", [shell(2), shell(3)])));
+assert.ok(T.term.cards.get("term:t/_shell-2").open);
+
+// x: a busy shell asks once more ("end?", the programs named); the second click ends it with them.
+const c2 = T.term.cards.get("term:t/_shell-2"), x = c2.close;
+reply = { name: "shell-2", closed: false, running: ["vim"] };
+await shellClose(c2);
+assert.deepEqual([posted.pop(), x.textContent, x.classList.contains("armed"), T.term.cards.has(c2.id)],
+                 [["term/t/shells/2/close", { force: false }], "end?", true, true]);
+assert.match(c2.note.textContent, /^vim still runs in shell-2/);
+reply = { name: "shell-2", closed: true, running: ["vim"] };
+await shellClose(c2);
+assert.deepEqual([posted.pop(), T.term.cards.has(c2.id), c2.open, T.layoutRec().open], [["term/t/shells/2/close", { force: true }], false, false, ["term:t/_shell-3"]]);
+// The snapshots that still list it (the host publishes every 2 s) do not bring it back.
+show(at(team("t", [shell(2), shell(3)])));
+assert.deepEqual([T.term.cards.has(c2.id), texts_(shellsOf(0))], [false, ["shell-3", "+ Terminal"]]);
+show(at(team("t", [shell(3)])));
+assert.equal(T.term.closedShells.size, 0);
+// An idle shell closes at the first click.
+reply = { name: "shell-3", closed: true, running: [] };
+await shellClose(T.term.cards.get("term:t/_shell-3"));
+assert.deepEqual([posted.pop()[1], T.term.cards.size], [{ force: false }, 1]);
+
+// All teams: + Terminal per managed team (one per host), each with its own shells.
+ui.topic = null;
+show(at(team("t", [shell(1)]), { ...team("u", [shell(1)]), host: "g" }));
+assert.deepEqual([texts_(shellsOf(0)), texts_(shellsOf(1))], [["shell-1", "+ Terminal"], ["shell-1", "+ Terminal"]]);
+const u1 = T.term.cards.get("term:u/_shell-1");
+assert.deepEqual([u1.path, texts_(u1.box.children[0]).slice(0, 2)], ["term/u/shells/1", ["shell-1", "u"]]);
+// A managed team with no member shown still has its + Terminal.
+ui.topic = "t";
+show({ ...at({ ...team("t", []), members: [] }), roster: [] });
+assert.deepEqual(texts_(shellsOf(0)), ["+ Terminal"]);
+})().catch(e => { console.error(e); process.exit(1); });
+""", str(PAGE)], check=True)
+
+    def test_a_cards_websocket_url_is_its_path(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const location = { href: "https://box.ts.net/dash/", protocol: "https:" }, snap = { token: "k" };
+eval(page.match(/^function termUrl\(.*?^}/ms)[0]);
+assert.equal(termUrl("term/t/shells/2", 80, 24), "wss://box.ts.net/dash/term/t/shells/2?token=k&cols=80&rows=24");
+assert.equal(termUrl("term/t/Ada", 80, 24), "wss://box.ts.net/dash/term/t/Ada?token=k&cols=80&rows=24");
 """, str(PAGE)], check=True)
 
     def test_a_terminal_link_reattaches_by_itself(self) -> None:

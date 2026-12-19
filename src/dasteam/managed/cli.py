@@ -198,6 +198,8 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
                     execution = f" on {m['host']}" if m.get("host") else ""
                     print(f"  {m['name']} ({m['cli']}{model}, {m['role']}{execution}): "
                           f"{_session_text(s, m['state_known'])}{act}")
+                if t.get("shells"):  # sessions of the server that are no members (the dashboard's Terminal)
+                    print(f"  plain shells, not members: {', '.join(x['name'] for x in t['shells'])}")
             return 0
         else:
             raise UsageError(f"unknown managed command {cmd!r}")
