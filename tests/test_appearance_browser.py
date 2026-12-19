@@ -17,6 +17,9 @@ class TestAppearanceBrowser(unittest.TestCase):
     def test_popup_migration_modes_terminal_themes_and_phone_sheet(self) -> None:
         subprocess.run(["node", "-e", BROWSER, str(PAGE)], check=True, env=os.environ)
 
+    def test_team_select_filter_reload_and_phone(self) -> None:
+        subprocess.run(["node", "-e", TEAM_SELECT_BROWSER, str(PAGE)], check=True, env=os.environ)
+
 
 BROWSER = r"""
 const assert = require("node:assert/strict");
@@ -152,6 +155,84 @@ const server = http.createServer((req, res) => {
       check(actual.terminalSelectionForeground === expected.selectionText, `${label} terminal selection text`);
     }
     console.log(`Appearance Chromium checks: ${checks}`);
+  } finally {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+  }
+})().catch(error => { console.error(error); server.close(); process.exitCode = 1; });
+"""
+
+TEAM_SELECT_BROWSER = r"""
+const assert = require("node:assert/strict");
+const http = require("node:http");
+const fs = require("node:fs");
+const { chromium } = require(process.env.DASTEAM_TEST_PLAYWRIGHT);
+let checks = 0;
+const check = (value, message) => { assert.ok(value, message); checks++; };
+const html = fs.readFileSync(process.argv[1], "utf8");
+const snapshot = {
+  t: 2000, clock: "10:25 PST", timezone: "America/Los_Angeles", token: "", page: "team-select-test",
+  ui: { layout: { top: ["queue", "prs", "alerts", "tasks", "team", "messages"] } },
+  host: { cpu_busy_pct: 0, cores_effective: 1, runq: 0, mem_used_gib: 0, mem_total_gib: 1,
+          mem_headroom_gib: 1, mem_slab_gib: 0, disk_summary: "", swap_out_mib_s: 0, pressure_level: "normal" },
+  queue: { running: 0, ready: 0, delivered: null, workers: [], mem: null, model: {} },
+  roster: [], jobs: [], prs: [], alerts: [], managed: [], mail: null, questions: [],
+  messages: ["alpha", "beta"].map((topic, i) => ({ id: i + 1, topic, time: "10:20", sender_disp: "Alice", kind: "note",
+    priority: "normal", subject: `${topic}-message`, to: [], cc: [], broadcast: false })),
+  tasks: ["alpha", "beta"].map((topic, i) => ({ id: i + 1, topic, state: "assigned", priority: "medium", kind: "task",
+    title: `${topic}-task`, owner_disp: "Alice", updated_at: 1990, summary: "", pr: null })),
+};
+const server = http.createServer((req, res) => {
+  if (req.url === "/") { res.setHeader("content-type", "text/html"); res.end(html); return; }
+  if (req.url === "/favicon.ico") { res.writeHead(204); res.end(); return; }
+  res.writeHead(404); res.end();
+});
+(async () => {
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.DASTEAM_TEST_CHROMIUM });
+  try {
+    const page = await browser.newPage();
+    page.on("pageerror", error => console.error("Page error:", error));
+    await page.route("**/events*", route => route.abort());
+    await page.goto(`http://127.0.0.1:${server.address().port}/`);
+    await page.evaluate(s => accept(s), snapshot);
+    check(await page.locator("#teamselect").count() === 1 && await page.locator("#teamselect").evaluate(e => e.tagName) === "SELECT"
+          && await page.locator("#chips").count() === 0, "one native select and no team-button container");
+    check(await page.locator("#teamselect option").allTextContents().then(xs => xs.join(",")) === "all teams,alpha,beta",
+          "all teams precedes sorted team options");
+    check(await page.locator("#mcount").textContent() === "2" && await page.locator("#tcount").textContent() === "2",
+          "all teams initially shows both messages and tasks");
+    await page.selectOption("#teamselect", "alpha");
+    check(await page.evaluate(() => ui.topic === "alpha" && localStorage.getItem("dasteam-topic") === "alpha")
+          && await page.locator("#filterbadge").textContent() === "alpha", "selection uses setTopic persistence and the header badge");
+    check(await page.locator("#mcount").textContent() === "1" && await page.locator("#tcount").textContent() === "1",
+          "selection filters message and task sections");
+    const subjects = await page.locator("#messages .subj").allTextContents();
+    check(subjects.length === 1 && subjects[0] === "alpha-message", "the filtered card leaves only the selected team's content");
+    await page.reload();
+    await page.evaluate(s => accept(s), snapshot);
+    check(await page.locator("#teamselect").inputValue() === "alpha" && await page.evaluate(() => ui.topic === "alpha"),
+          "reload restores the stored selected option");
+    check(await page.locator("#mcount").textContent() === "1" && await page.locator("#tcount").textContent() === "1"
+          && (await page.locator("#messages .subj").allTextContents()).join() === "alpha-message",
+          "reload keeps sections filtered");
+    await page.selectOption("#teamselect", "");
+    check(await page.evaluate(() => ui.topic === null && localStorage.getItem("dasteam-topic") === "")
+          && await page.locator("#mcount").textContent() === "2" && await page.locator("#tcount").textContent() === "2",
+          "all teams is the one clear action");
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.click("#filterbtn");
+    const phoneBox = await page.locator("#teamselect").boundingBox();
+    check(await page.locator("body").getAttribute("data-popup") === "filter" && await page.locator("#teamselect").isVisible()
+          && phoneBox.x >= 0 && phoneBox.x + phoneBox.width <= 375, "the Filter sheet keeps the native select inside the phone viewport");
+    await page.selectOption("#teamselect", "beta");
+    check(await page.locator("#teamselect").inputValue() === "beta" && await page.evaluate(() => ui.topic === "beta")
+          && await page.locator("body").getAttribute("data-popup") === "filter", "phone selection commits without closing the sheet");
+    await page.click("#filterclose");
+    check(await page.locator("#filterbadge").textContent() === "beta" && await page.locator("#mcount").textContent() === "1"
+          && (await page.locator("#messages .subj").allTextContents()).join() === "beta-message",
+          "phone selection remains visible in the header and filtered card");
+    console.log(`Team select Chromium checks: ${checks}/12`);
   } finally {
     await browser.close();
     await new Promise(resolve => server.close(resolve));

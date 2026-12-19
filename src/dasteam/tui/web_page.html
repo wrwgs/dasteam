@@ -619,15 +619,12 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
     box-shadow: 0 12px 36px rgb(0 0 0 / .28); }
   .fhead { display: flex; flex: 1 1 100%; align-items: center; gap: 8px; padding-bottom: 10px; border-bottom: 1px solid var(--line); }
   .fhead .ftitle { font-size: 15px; font-weight: 650; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); }
-  .fhead .fclear { margin-left: auto; border: 1px solid var(--line); background: var(--chip); color: var(--text);
-    border-radius: 8px; padding: 5px 12px; font: inherit; font-size: 14px; cursor: pointer; }
-  .fhead .fclear[hidden] { display: none; }
   .fhead .sheet-close { margin-left: 4px; }
-  .fhead .fclear[hidden] + .sheet-close { margin-left: auto; }
   .sheet-close { display: inline-flex; align-items: center; justify-content: center; margin-left: auto;
     min-width: 36px; min-height: 36px; border: 0; background: none; color: var(--muted);
     font-size: 24px; line-height: 1; cursor: pointer; padding: 0 6px; border-radius: 8px; }
   .chip { min-height: 38px; padding: 6px 14px; border-radius: 19px; font-size: 15px; }
+  .filters #teamselect { max-width: 100%; }
   .filters #clock { font-size: 13.5px; margin-right: auto; }
   button.theme, select.theme { min-height: 38px; padding: 6px 14px; font-size: 14.5px; border-radius: 8px; }
 
@@ -942,10 +939,10 @@ body[data-popup="addmember"] #backdrop.on { display: block; position: fixed; ins
   <!-- The page's own row of controls: on a wide screen its items are the header's (one row that
        wraps); on a phone it is the Filter sheet. -->
   <div class="filters" id="filters">
-    <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="fclear" id="filterclear" hidden>clear</button><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
+    <div class="fhead"><span class="ftitle">Filter</span><button type="button" class="sheet-close" id="filterclose" title="close (Esc)">×</button></div>
     <span class="pageactions" id="pageactions"><button class="mailbtn" id="mailbtn" hidden title="mail the team">✉ Mail <span class="badge" id="mailbadge"></span></button>
     <button type="button" class="qbtn" id="qbtn" hidden title="questions for you">Questions <span class="badge" id="qbadge"></span></button></span>
-    <span id="chips" style="display:contents"></span>
+    <select class="theme" id="teamselect" aria-label="Team" title="Filter by team"></select>
     <span class="muted" id="clock"></span>
     <button type="button" class="theme" id="appearance-btn" data-open-popup="appearance">Appearance</button>
     <button class="theme" id="layoutreset" title="the default arrangement of the cards">reset layout</button>
@@ -1610,14 +1607,21 @@ function renderFilters(s) {
   const topics = new Set();
   for (const r of s.roster) for (const t of r.topics || []) topics.add(t);
   for (const m of s.messages) topics.add(m.topic);
-  const chips = [el("button", { class: "chip" + (ui.topic ? "" : " on"), text: "all teams", onclick: () => setTopic(null) })];
-  for (const t of [...topics].sort()) chips.push(el("button", { class: "chip" + (ui.topic === t ? " on" : ""), text: t, onclick: () => setTopic(t) }));
-  replace("chips", chips);
+  if (ui.topic) topics.add(ui.topic);  // a saved team may not be in this snapshot yet
+  const sorted = [...topics].sort(), signature = JSON.stringify(sorted), select = document.getElementById("teamselect");
+  // A live native popup keeps its own pending value and open option list. Reconcile on blur instead.
+  if (document.activeElement !== select) {
+    if (select.dataset.topics !== signature) {
+      replace("teamselect", [el("option", { value: "", text: "all teams" }),
+                            ...sorted.map(t => el("option", { value: t, text: t }))]);
+      select.dataset.topics = signature;
+    }
+    select.value = ui.topic || "";
+  }
   setText("clock", s.clock);
   const active = Boolean(ui.topic);
   document.getElementById("filterbtn").classList.toggle("on", active || activePopup === "filter");
   setText("filterbadge", ui.topic || "");
-  document.getElementById("filterclear").hidden = !active;
 }
 let activePopup = null;  // "filter" | "appearance" | "queue" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
 function setPopup(kind) {
@@ -1641,9 +1645,8 @@ document.getElementById("fileclose").addEventListener("click", () => setFileOpen
 for (const b of document.querySelectorAll(".sheet-close")) {
   b.addEventListener("click", () => setPopup(null));
 }
-document.getElementById("filterclear").addEventListener("click", () => {
-  setTopic(null);
-});
+document.getElementById("teamselect").addEventListener("change", e => setTopic(e.target.value || null));
+document.getElementById("teamselect").addEventListener("blur", () => { if (snap) renderFilters(snap); });
 document.getElementById("backdrop").addEventListener("click", () => setPopup(null));
 function renderAppearanceControls() {
   const active = appearanceResolve(appearance, matchMedia("(prefers-color-scheme: dark)").matches);
@@ -2709,7 +2712,7 @@ async function sendMail() {
 function placePageActions(narrow) {
   const box = document.getElementById("pageactions");
   if (narrow) document.querySelector("header .hactions").append(box);
-  else document.getElementById("chips").before(box);
+  else document.getElementById("teamselect").before(box);
 }
 placePageActions(narrowLayout());
 if (narrowQuery && narrowQuery.addEventListener) narrowQuery.addEventListener("change", () => placePageActions(narrowLayout()));
