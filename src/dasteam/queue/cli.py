@@ -709,7 +709,16 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
                   file=sys.stderr)
             rc = 1
             continue
+        paths = list(result_writers(job).get(sid) or [])
         if args.diff:
+            try:
+                for line in results.leftover_lines(str(src["root"]), bare, commit, job=str(job["id"]),
+                                                   shard=sid, paths=paths):
+                    print(line, file=sys.stderr)
+            except results.ResultError as e:
+                print(f"{sid}: cannot report interrupted-apply leftovers: {e}", file=sys.stderr)
+                rc = 1
+                continue
             sys.stdout.buffer.write(results.diff_text(bare, commit))
             sys.stdout.flush()
             continue
@@ -721,8 +730,11 @@ def _apply_fetched(store: Any, job: dict[str, Any], src: dict[str, Any], bare: s
             rc = 1
             continue
         try:
+            for line in results.leftover_lines(str(src["root"]), bare, commit, job=str(job["id"]),
+                                               shard=sid, paths=paths):
+                print(line, file=sys.stderr)
             got = results.apply_result(str(src["root"]), bare, commit, job=str(job["id"]), shard=sid,
-                                       paths=list(result_writers(job).get(sid) or []), force=args.force)
+                                       paths=paths, force=args.force)
         except results.ResultError as e:
             store.record_result_apply(job["id"], sid, {"state": "error", "error": str(e), "by": "queue apply"},
                                       owner=owner)
