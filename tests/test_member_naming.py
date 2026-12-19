@@ -273,7 +273,7 @@ class TestBlankAdd(unittest.TestCase):
         code, res = http_json(bridge.url or "", "POST", "/add", {**base, "name": " "}, token=token)
         self.assertEqual((code, res["name"]), (200, "Athena"), res)
         code, res = http_json(bridge.url or "", "POST", "/add", {**base, "name": 7}, token=token)
-        self.assertEqual((code, res["error"]), (400, "name, model, prompt and proxy are strings"))
+        self.assertEqual((code, res["error"]), (400, "name, model, prompt, proxy and host are strings or null"))
 
 
 if __name__ == "__main__":

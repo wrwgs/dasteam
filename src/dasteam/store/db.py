@@ -537,8 +537,10 @@ CREATE TABLE IF NOT EXISTS managed_teams (
 
 -- The members of a managed team, each a session in its server named after it (case kept, matched
 -- without case). `args`: the CLI's extra arguments (JSON list); `prompt`: this member's own first
--- prompt, replacing the team's template; `cwd`: where its CLI runs, on the team's host; `proxy`:
--- the LLM gateway its CLI's launcher takes (`prod`, `staging`), or none.
+-- prompt, replacing the team's template; `cwd`: where its CLI runs, on its execution host; `proxy`:
+-- the LLM gateway its CLI's launcher takes (`prod`, `staging`), or none; `host`: the configured SSH
+-- host the CLI runs on, NULL when it runs on the team's host. `start_token`: the credential of the
+-- latest pane start, NULL for a registration from before start tokens.
 CREATE TABLE IF NOT EXISTS managed_members (
     topic       TEXT NOT NULL REFERENCES topics(name),
     name        TEXT NOT NULL COLLATE NOCASE,
@@ -550,6 +552,8 @@ CREATE TABLE IF NOT EXISTS managed_members (
     prompt      TEXT,
     created_at  REAL NOT NULL,
     proxy       TEXT,
+    host        TEXT,
+    start_token TEXT,
     PRIMARY KEY (topic, name)
 );
 """
@@ -805,6 +809,8 @@ class LocalStore:
         again: an instance row `B@H` runs build `B` on host `H` when a shard placed there needs its
         outputs. The same version writes `build_hosts` rows for the builds done in jobs before it, where
         their attempt ran (`_backfill_build_hosts`), so that they do not run again there;
+        version 44 adds the nullable `managed_members.host`, the configured SSH host a member runs on;
+        version 45 adds the nullable `managed_members.start_token`, the credential of its latest pane start.
         version 46 adds the nullable `build_hosts.via` (how a host gets a build's outputs: built,
         or fetched as another host's archive), `build_hosts.source` (the source identity they
         were made from) and `shards.archive_source` (the source identity an archive row packs or
@@ -939,6 +945,10 @@ class LocalStore:
                 conn.execute("ALTER TABLE managed_teams ADD COLUMN resume_template TEXT")
             if "proxy" not in {r[1] for r in conn.execute("PRAGMA table_info(managed_members)")}:  # version 41
                 conn.execute("ALTER TABLE managed_members ADD COLUMN proxy TEXT")
+            if "host" not in {r[1] for r in conn.execute("PRAGMA table_info(managed_members)")}:  # version 44
+                conn.execute("ALTER TABLE managed_members ADD COLUMN host TEXT")
+            if "start_token" not in {r[1] for r in conn.execute("PRAGMA table_info(managed_members)")}:  # version 45
+                conn.execute("ALTER TABLE managed_members ADD COLUMN start_token TEXT")
             if "reset_template" not in managed_cols:  # version 42
                 conn.execute("ALTER TABLE managed_teams ADD COLUMN reset_template TEXT")
             if version < 43:
@@ -5248,13 +5258,15 @@ class LocalStore:
     def add_managed_member(
         self, *, topic: str, name: str, cli: str, role: str, cwd: str, model: str | None = None,
         args: list[str] | None = None, prompt: str | None = None, proxy: str | None = None, unused: bool = False,
+        host: str | None = None, start_token: str | None = None,
     ) -> dict[str, Any]:
         """Register a root member of a managed team. Its name is a session name, so it is a root
         member's (no `.`), unique in the team without case. `proxy`: the LLM gateway its CLI's
-        launcher takes (`managed.team` checks it, as its CLI). With `unused` (a name a model
-        proposed for a blank add) the name must also be no member's of any team and no session's,
-        retired ones included: checked and registered in one transaction, so concurrent adds get
-        distinct names; Conflict when it is taken."""
+        launcher takes (`managed.team` checks it, as its CLI). `host`: its configured SSH host,
+        None when it runs on the team's host; `start_token`: the credential of this first pane start.
+        With `unused` (a name a model proposed for a blank add) the name must also be no member's of
+        any team and no session's, retired ones included: checked and registered in one transaction,
+        so concurrent adds get distinct names; Conflict when it is taken."""
         slug, _ = validate_topic(topic)
         _, disp = validate_agent(name)
         if "." in disp:
@@ -5277,12 +5289,25 @@ class LocalStore:
                 if taken is not None:
                     raise Conflict(f"{taken['name']} is taken: a member or a session has that name")
             conn.execute(
-                "INSERT INTO managed_members(topic, name, cli, role, cwd, model, args, prompt, proxy, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (slug, disp, cli, role, cwd, model, json.dumps(list(args or [])), prompt, proxy, ts),
+                "INSERT INTO managed_members(topic, name, cli, role, cwd, model, args, prompt, proxy, host, "
+                "start_token, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (slug, disp, cli, role, cwd, model, json.dumps(list(args or [])), prompt, proxy, host, start_token, ts),
             )
             return self._managed_member_dict(conn.execute(
                 "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, disp)).fetchone())
+
+    def update_managed_member_start_token(self, *, topic: str, name: str, start_token: str) -> dict[str, Any]:
+        """Replace a managed member's pane-start credential and return its registration."""
+        with self._tx(write=True) as conn:
+            slug, _ = validate_topic(topic)
+            row = conn.execute("SELECT name FROM managed_members WHERE topic = ? AND name = ?",
+                               (slug, name)).fetchone()
+            if row is None:
+                raise NotFound(f"{name} is not a member of managed team {slug}")
+            conn.execute("UPDATE managed_members SET start_token = ? WHERE topic = ? AND name = ?",
+                         (start_token, slug, row["name"]))
+            return self._managed_member_dict(conn.execute(
+                "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, row["name"])).fetchone())
 
     def managed_member(self, *, topic: str, name: str) -> dict[str, Any] | None:
         """The member `name` (any case) of managed team `topic`; None when it has none."""
