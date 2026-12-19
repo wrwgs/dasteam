@@ -59,7 +59,7 @@ Every build, test suite, benchmark or verification run goes through `queue`: wor
 
 To move a queued or running job to another class: `queue prio <job> high|medium|low` (its submitter, or a manager or architect of its team). Shards not yet started run in the new class from the next plan; running shards keep theirs. `high` needs `--reason "<why>"` and runs as `medium` until approved, as at submit.
 
-Never place the queue on `HOLD` without the owner's approval.
+Only a manager or architect of any team may `hold` or `resume`: a hold stops every team's work. Never place the queue on `HOLD` without the owner's approval.
 
 ## When the queue is busy
 When the queue holds more waiting work than it can start soon, `queue submit` and `queue run` refuse with `queue busy` (exit 76). The refused job is not queued, and you get one `queue_room` mail when the queue has room again. `queue list` shows `[BUSY]` and the waiting core-hours.
@@ -81,7 +81,7 @@ A job's result is mailed to its submitter: a failure at once, successes together
 | Someone else should get the result | `--notify <Name> [--on-fail-only]` | "Queued" or "saw job X" mail |
 | No joined session in this shell | `--who <Name>` (or the prefix `QUEUE_WHO=<Name> queue ...`) | A job without a submitter: it is refused |
 
-Identity precedence is `--who`, `QUEUE_WHO`, the active registered CLI session, then `DASTEAM_AS`. A sub-agent names itself on every queue command that acts (`run`, `submit`, `wait`, `prio`, `approve`, `deny`): `--who <Name>`, or the one-call prefix `QUEUE_WHO=<Name> queue ...` (an `export` does not persist between Claude Code tool calls). A root with active registered sub-agents must do the same: root and sub-agent shells cannot be distinguished, so an unscoped acting command is refused rather than credited to even an only child. Read-only commands (`list`, `show`, `status`, `workers`, `load`, `graph`, `validate`, ...) use no identity and are never refused; `list --who` only filters by submitter. With no active children, root resolution is unchanged; inherited `DASTEAM_AS` does not redirect a registered session. `--notify` independently chooses the result recipient.
+Identity precedence is `--who`, `QUEUE_WHO`, the active registered CLI session, then `DASTEAM_AS`. A sub-agent names itself on every queue command that acts (`run`, `submit`, `cancel`, `hold`, `resume`, `wait`, `prio`, `approve`, `deny`): `--who <Name>`, or the one-call prefix `QUEUE_WHO=<Name> queue ...` (an `export` does not persist between Claude Code tool calls). A root with active registered sub-agents must do the same: root and sub-agent shells cannot be distinguished, so an unscoped acting command is refused rather than credited to even an only child. Read-only commands (`list`, `show`, `status`, `workers`, `load`, `graph`, `validate`, ...) use no identity and are never refused; `list --who` only filters by submitter. With no active children, root resolution is unchanged; inherited `DASTEAM_AS` does not redirect a registered session. `--notify` independently chooses the result recipient.
 
 ## What the tool tells you
 - **A refusal** naming a `queue.toml` rule: run what it says instead. Override only with `--allow "<reason>"`; the reason is stored with the job.
